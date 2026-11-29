@@ -1,0 +1,922 @@
+Subject: Forza Horizon 3 plays: PackageCatalog, null PropertySet values, no "." and ".." save containers, exiting
+
+What Forza Horizon 3 needed to get from its loading screen to driving, and to quit:
+- windows.applicationmodel: Windows.ApplicationModel.PackageCatalog (OpenForCurrentPackage and OpenForCurrentUser;
+  its package events are accepted and never raised, since nothing installs packages under Wine). The game opens it
+  for its DLC while loading and stopped with an exception when the class was missing.
+- wintypes: maps (PropertySet, ValueSet) hold null values, as on Windows; Insert(key, nullptr) crashed in AddRef
+- twinapi.appcore: the local Xbox connected storage no longer lists the "." and ".." directory entries as containers;
+  the game took the two extra containers for a damaged save and showed "Invalid profile"
+- twinapi.appcore: CoreApplication.Exit and closing the window tell the UI thread to quit (Exit used PostQuitMessage
+  on the calling thread, a worker thread in this game), then end the process if the app is still running 3 seconds
+  later, as Windows ends an app told to exit. "Exit to Windows" and the window's close button did nothing before.
+
+diff --git a/dlls/twinapi.appcore/core_gen.c b/dlls/twinapi.appcore/core_gen.c
+index b020e56..164bf67 100644
+--- a/dlls/twinapi.appcore/core_gen.c
++++ b/dlls/twinapi.appcore/core_gen.c
+@@ -158,6 +158,7 @@ struct core_app
+     LONG ref;
+     struct core_view *view;
+     BOOL exit_requested;
++    DWORD ui_thread;         /* the thread running CoreApplication.Run */
+ };
+ 
+ static struct core_app core_app_instance;
+@@ -1963,6 +1964,7 @@ static HRESULT WINAPI core_app_Run(ICoreApplication *iface, __x_ABI_CWindows_CAp
+ 
+     if (!view_source) return E_INVALIDARG;
+     if (!(view = get_core_view())) return E_OUTOFMEMORY;
++    impl->ui_thread = GetCurrentThreadId();
+     if (FAILED(hr = IFrameworkViewSource_CreateView(view_source, &fview))) return hr;
+ 
+     if (!view->window->hwnd)
+@@ -2060,12 +2062,35 @@ static HRESULT WINAPI core_app_exit_GetRuntimeClassName(ICoreApplicationExit *if
+ static HRESULT WINAPI core_app_exit_GetTrustLevel(ICoreApplicationExit *iface, TrustLevel *level)
+ { *level = BaseTrust; return S_OK; }
+ 
++/* CoreApplication.Exit, or the user closing the window: the UI thread is told to quit (XAML's and other
++ * ProcessUntilQuit loops return), and as Windows ends an app that was told to exit, the process is ended if Run hasn't
++ * returned a few seconds later. Games such as Forza Horizon 3 call Exit from a worker thread and keep running their
++ * own loop until the window's Closed event, which isn't raised here; PostQuitMessage on the calling thread did nothing. */
++static DWORD WINAPI exit_watchdog(void *arg)
++{
++    Sleep(3000);
++    FIXME("%s: the app is still running, ending the process.\n", (const char *)arg);
++    TerminateProcess(GetCurrentProcess(), 0);
++    return 0;
++}
++
++static void core_app_request_exit(const char *why)
++{
++    static LONG requested;
++    HANDLE thread;
++
++    if (InterlockedExchange(&requested, 1)) return;
++    FIXME("%s: quitting.\n", why);
++    core_app_instance.exit_requested = TRUE;
++    if (core_app_instance.ui_thread) PostThreadMessageW(core_app_instance.ui_thread, WM_QUIT, 0, 0);
++    else PostQuitMessage(0);
++    if ((thread = CreateThread(NULL, 0, exit_watchdog, (void *)why, 0, NULL))) CloseHandle(thread);
++}
++
+ static HRESULT WINAPI core_app_exit_Exit(ICoreApplicationExit *iface)
+ {
+-    struct core_app *impl __attribute__((unused)) = impl_from_core_app_exit(iface);
+-    FIXME("iface %p semi-stub!\n", iface);
+-    impl->exit_requested = TRUE;
+-    PostQuitMessage(0);
++    TRACE("iface %p.\n", iface);
++    core_app_request_exit("CoreApplication.Exit");
+     return S_OK;
+ }
+ 
+@@ -2297,8 +2322,7 @@ static LRESULT CALLBACK core_window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPA
+         }
+         return 0;
+     case WM_CLOSE:
+-        FIXME("WM_CLOSE: posting quit.\n");
+-        PostQuitMessage(0);
++        core_app_request_exit("window closed");
+         return 0;
+     }
+     if (window && core_input_message(hwnd, msg, wparam, lparam, &window->ICoreWindow_iface))
+diff --git a/dlls/twinapi.appcore/game_save.c b/dlls/twinapi.appcore/game_save.c
+index d1815c2..21bf030 100644
+--- a/dlls/twinapi.appcore/game_save.c
++++ b/dlls/twinapi.appcore/game_save.c
+@@ -635,7 +635,10 @@ static void enum_containers( struct provider *provider, void (*callback)( void *
+     if ((find = FindFirstFileW( pattern, &data )) == INVALID_HANDLE_VALUE) return;
+     do
+     {
+-        if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !decode_name( data.cFileName, name, ARRAY_SIZE(name) )) continue;
++        /* not "." and "..": stored names never contain a bare '.', and listing them gave apps two bogus containers
++         * (Forza Horizon 3 then called its profile invalid) */
++        if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !wcscmp( data.cFileName, L"." ) ||
++            !wcscmp( data.cFileName, L".." ) || !decode_name( data.cFileName, name, ARRAY_SIZE(name) )) continue;
+         if (join_path( dir, provider->root, data.cFileName )) callback( ctx, name, dir );
+     } while (FindNextFileW( find, &data ));
+     FindClose( find );
+diff --git a/dlls/windows.applicationmodel/Makefile.in b/dlls/windows.applicationmodel/Makefile.in
+index 125a40b..8b33dd7 100644
+--- a/dlls/windows.applicationmodel/Makefile.in
++++ b/dlls/windows.applicationmodel/Makefile.in
+@@ -7,5 +7,6 @@ SOURCES = \
+ 	designmode.c \
+ 	main.c \
+ 	package.c \
++	package_catalog.c \
+ 	packageid_gen.c \
+ 	packagestatus_gen.c
+diff --git a/dlls/windows.applicationmodel/classes.idl b/dlls/windows.applicationmodel/classes.idl
+index 36e6ae8..49001a7 100644
+--- a/dlls/windows.applicationmodel/classes.idl
++++ b/dlls/windows.applicationmodel/classes.idl
+@@ -30,4 +30,5 @@ namespace Windows.ApplicationModel {
+     runtimeclass AppInfo;
+     runtimeclass Package;
+     runtimeclass DesignMode;
++    runtimeclass PackageCatalog;
+ }
+diff --git a/dlls/windows.applicationmodel/main.c b/dlls/windows.applicationmodel/main.c
+index c910667..4dffcc5 100644
+--- a/dlls/windows.applicationmodel/main.c
++++ b/dlls/windows.applicationmodel/main.c
+@@ -44,6 +44,8 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
+         IActivationFactory_QueryInterface( app_info_factory, &IID_IActivationFactory, (void **)factory );
+     else if (!wcscmp( buffer, RuntimeClass_Windows_ApplicationModel_DesignMode ))
+         IActivationFactory_QueryInterface( design_mode_factory, &IID_IActivationFactory, (void **)factory );
++    else if (!wcscmp( buffer, RuntimeClass_Windows_ApplicationModel_PackageCatalog ))
++        IActivationFactory_QueryInterface( package_catalog_factory, &IID_IActivationFactory, (void **)factory );
+ 
+     if (*factory) return S_OK;
+     return CLASS_E_CLASSNOTAVAILABLE;
+diff --git a/dlls/windows.applicationmodel/package_catalog.c b/dlls/windows.applicationmodel/package_catalog.c
+new file mode 100644
+index 0000000..157ce94
+--- /dev/null
++++ b/dlls/windows.applicationmodel/package_catalog.c
+@@ -0,0 +1,322 @@
++/* WinRT Windows.ApplicationModel.PackageCatalog Implementation
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* Apps open the catalog to hear about packages (their DLC, optional packages) being staged, installed, updated or
++ * removed while they run. Nothing installs packages under Wine, so the catalog takes handlers and never raises them.
++ * Forza Horizon 3 opens it for its DLC while loading, and stops with an exception when the class is missing. */
++
++#include "private.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(model);
++
++struct package_catalog
++{
++    IPackageCatalog IPackageCatalog_iface;
++    IPackageCatalog2 IPackageCatalog2_iface;
++    LONG next_token;
++};
++
++static inline struct package_catalog *impl_from_IPackageCatalog( IPackageCatalog *iface )
++{
++    return CONTAINING_RECORD( iface, struct package_catalog, IPackageCatalog_iface );
++}
++
++static HRESULT WINAPI catalog_QueryInterface( IPackageCatalog *iface, REFIID iid, void **out )
++{
++    struct package_catalog *impl = impl_from_IPackageCatalog( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid(iid), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IPackageCatalog ))
++        *out = &impl->IPackageCatalog_iface;
++    else if (IsEqualGUID( iid, &IID_IPackageCatalog2 ))
++        *out = &impl->IPackageCatalog2_iface;
++    else
++    {
++        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IInspectable_AddRef( (IInspectable *)*out );
++    return S_OK;
++}
++
++/* one catalog for the process, never freed */
++static ULONG WINAPI catalog_AddRef( IPackageCatalog *iface ) { return 2; }
++static ULONG WINAPI catalog_Release( IPackageCatalog *iface ) { return 1; }
++
++static HRESULT WINAPI catalog_GetIids( IPackageCatalog *iface, ULONG *iid_count, IID **iids )
++{
++    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI catalog_GetRuntimeClassName( IPackageCatalog *iface, HSTRING *class_name )
++{
++    return WindowsCreateString( RuntimeClass_Windows_ApplicationModel_PackageCatalog,
++                                wcslen( RuntimeClass_Windows_ApplicationModel_PackageCatalog ), class_name );
++}
++
++static HRESULT WINAPI catalog_GetTrustLevel( IPackageCatalog *iface, TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT catalog_add_handler( struct package_catalog *impl, const char *event, void *handler,
++                                    EventRegistrationToken *token )
++{
++    TRACE( "%s handler %p: never raised.\n", event, handler );
++    if (!handler || !token) return E_POINTER;
++    token->value = InterlockedIncrement( &impl->next_token );
++    return S_OK;
++}
++
++static HRESULT WINAPI catalog_add_PackageStaging( IPackageCatalog *iface,
++        ITypedEventHandler_PackageCatalog_PackageStagingEventArgs *handler, EventRegistrationToken *token )
++{
++    return catalog_add_handler( impl_from_IPackageCatalog( iface ), "PackageStaging", handler, token );
++}
++
++static HRESULT WINAPI catalog_remove_PackageStaging( IPackageCatalog *iface, EventRegistrationToken token )
++{
++    return S_OK;
++}
++
++static HRESULT WINAPI catalog_add_PackageInstalling( IPackageCatalog *iface,
++        ITypedEventHandler_PackageCatalog_PackageInstallingEventArgs *handler, EventRegistrationToken *token )
++{
++    return catalog_add_handler( impl_from_IPackageCatalog( iface ), "PackageInstalling", handler, token );
++}
++
++static HRESULT WINAPI catalog_remove_PackageInstalling( IPackageCatalog *iface, EventRegistrationToken token )
++{
++    return S_OK;
++}
++
++static HRESULT WINAPI catalog_add_PackageUpdating( IPackageCatalog *iface,
++        ITypedEventHandler_PackageCatalog_PackageUpdatingEventArgs *handler, EventRegistrationToken *token )
++{
++    return catalog_add_handler( impl_from_IPackageCatalog( iface ), "PackageUpdating", handler, token );
++}
++
++static HRESULT WINAPI catalog_remove_PackageUpdating( IPackageCatalog *iface, EventRegistrationToken token )
++{
++    return S_OK;
++}
++
++static HRESULT WINAPI catalog_add_PackageUninstalling( IPackageCatalog *iface,
++        ITypedEventHandler_PackageCatalog_PackageUninstallingEventArgs *handler, EventRegistrationToken *token )
++{
++    return catalog_add_handler( impl_from_IPackageCatalog( iface ), "PackageUninstalling", handler, token );
++}
++
++static HRESULT WINAPI catalog_remove_PackageUninstalling( IPackageCatalog *iface, EventRegistrationToken token )
++{
++    return S_OK;
++}
++
++static HRESULT WINAPI catalog_add_PackageStatusChanged( IPackageCatalog *iface,
++        ITypedEventHandler_PackageCatalog_PackageStatusChangedEventArgs *handler, EventRegistrationToken *token )
++{
++    return catalog_add_handler( impl_from_IPackageCatalog( iface ), "PackageStatusChanged", handler, token );
++}
++
++static HRESULT WINAPI catalog_remove_PackageStatusChanged( IPackageCatalog *iface, EventRegistrationToken token )
++{
++    return S_OK;
++}
++
++static const struct IPackageCatalogVtbl catalog_vtbl =
++{
++    catalog_QueryInterface,
++    catalog_AddRef,
++    catalog_Release,
++    /* IInspectable methods */
++    catalog_GetIids,
++    catalog_GetRuntimeClassName,
++    catalog_GetTrustLevel,
++    /* IPackageCatalog methods */
++    catalog_add_PackageStaging,
++    catalog_remove_PackageStaging,
++    catalog_add_PackageInstalling,
++    catalog_remove_PackageInstalling,
++    catalog_add_PackageUpdating,
++    catalog_remove_PackageUpdating,
++    catalog_add_PackageUninstalling,
++    catalog_remove_PackageUninstalling,
++    catalog_add_PackageStatusChanged,
++    catalog_remove_PackageStatusChanged,
++};
++
++DEFINE_IINSPECTABLE( catalog2, IPackageCatalog2, struct package_catalog, IPackageCatalog_iface )
++
++static HRESULT WINAPI catalog2_add_PackageContentGroupStaging( IPackageCatalog2 *iface,
++        ITypedEventHandler_PackageCatalog_PackageContentGroupStagingEventArgs *handler, EventRegistrationToken *token )
++{
++    return catalog_add_handler( impl_from_IPackageCatalog2( iface ), "PackageContentGroupStaging", handler, token );
++}
++
++static HRESULT WINAPI catalog2_remove_PackageContentGroupStaging( IPackageCatalog2 *iface, EventRegistrationToken token )
++{
++    return S_OK;
++}
++
++static HRESULT WINAPI catalog2_AddOptionalPackageAsync( IPackageCatalog2 *iface, HSTRING name,
++        IAsyncOperation_PackageCatalogAddOptionalPackageResult **value )
++{
++    FIXME( "iface %p, name %s, value %p: no Store to install packages from.\n", iface, debugstr_hstring(name), value );
++    return E_NOTIMPL;
++}
++
++static const struct IPackageCatalog2Vtbl catalog2_vtbl =
++{
++    catalog2_QueryInterface,
++    catalog2_AddRef,
++    catalog2_Release,
++    /* IInspectable methods */
++    catalog2_GetIids,
++    catalog2_GetRuntimeClassName,
++    catalog2_GetTrustLevel,
++    /* IPackageCatalog2 methods */
++    catalog2_add_PackageContentGroupStaging,
++    catalog2_remove_PackageContentGroupStaging,
++    catalog2_AddOptionalPackageAsync,
++};
++
++static struct package_catalog package_catalog =
++{
++    {&catalog_vtbl},
++    {&catalog2_vtbl},
++    0,
++};
++
++/* ---- the class's statics ---- */
++
++struct catalog_statics
++{
++    IActivationFactory IActivationFactory_iface;
++    IPackageCatalogStatics IPackageCatalogStatics_iface;
++};
++
++static inline struct catalog_statics *impl_from_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct catalog_statics, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct catalog_statics *impl = impl_from_IActivationFactory( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid(iid), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++        *out = &impl->IActivationFactory_iface;
++    else if (IsEqualGUID( iid, &IID_IPackageCatalogStatics ))
++        *out = &impl->IPackageCatalogStatics_iface;
++    else
++    {
++        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IInspectable_AddRef( (IInspectable *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface ) { return 2; }
++static ULONG WINAPI factory_Release( IActivationFactory *iface ) { return 1; }
++
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *iid_count, IID **iids )
++{
++    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *class_name )
++{
++    FIXME( "iface %p, class_name %p stub!\n", iface, class_name );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *trust_level )
++{
++    *trust_level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    FIXME( "iface %p, instance %p stub!\n", iface, instance );
++    return E_NOTIMPL;
++}
++
++static const struct IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface,
++    factory_AddRef,
++    factory_Release,
++    /* IInspectable methods */
++    factory_GetIids,
++    factory_GetRuntimeClassName,
++    factory_GetTrustLevel,
++    /* IActivationFactory methods */
++    factory_ActivateInstance,
++};
++
++DEFINE_IINSPECTABLE( statics, IPackageCatalogStatics, struct catalog_statics, IActivationFactory_iface )
++
++static HRESULT WINAPI statics_OpenForCurrentPackage( IPackageCatalogStatics *iface, IPackageCatalog **value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = &package_catalog.IPackageCatalog_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI statics_OpenForCurrentUser( IPackageCatalogStatics *iface, IPackageCatalog **value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = &package_catalog.IPackageCatalog_iface;
++    return S_OK;
++}
++
++static const struct IPackageCatalogStaticsVtbl statics_vtbl =
++{
++    statics_QueryInterface,
++    statics_AddRef,
++    statics_Release,
++    /* IInspectable methods */
++    statics_GetIids,
++    statics_GetRuntimeClassName,
++    statics_GetTrustLevel,
++    /* IPackageCatalogStatics methods */
++    statics_OpenForCurrentPackage,
++    statics_OpenForCurrentUser,
++};
++
++static struct catalog_statics catalog_statics =
++{
++    {&factory_vtbl},
++    {&statics_vtbl},
++};
++
++IActivationFactory *package_catalog_factory = &catalog_statics.IActivationFactory_iface;
+diff --git a/dlls/windows.applicationmodel/private.h b/dlls/windows.applicationmodel/private.h
+index d7a8266..b68924c 100644
+--- a/dlls/windows.applicationmodel/private.h
++++ b/dlls/windows.applicationmodel/private.h
+@@ -41,6 +41,7 @@ extern HRESULT package_id_create( IPackageId **out );
+ extern HRESULT package_status_create( IPackageStatus **out );
+ extern IActivationFactory *design_mode_factory;
+ extern IActivationFactory *app_info_factory;
++extern IActivationFactory *package_catalog_factory;
+ 
+ #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
+     static inline impl_type *impl_from( iface_type *iface )                                        \
+diff --git a/dlls/wintypes/map.c b/dlls/wintypes/map.c
+index c9ff251..5e14a41 100644
+--- a/dlls/wintypes/map.c
++++ b/dlls/wintypes/map.c
+@@ -34,7 +34,8 @@ static HRESULT map_entry_init( HSTRING key, IInspectable *value, struct map_entr
+ {
+     HRESULT hr;
+     if (FAILED(hr = WindowsDuplicateString( key, &entry->key ))) return hr;
+-    IInspectable_AddRef( (entry->value = value) );
++    /* values can be null: PropertySet.Insert(key, nullptr) stores a null value (Forza Horizon 3) */
++    if ((entry->value = value)) IInspectable_AddRef( value );
+     return S_OK;
+ }
+ 
+@@ -42,14 +43,14 @@ static void map_entry_copy( struct map_entry *dst, const struct map_entry *src )
+ {
+     /* key has been duplicated already and further duplication cannot fail */
+     WindowsDuplicateString( src->key, &dst->key );
+-    IInspectable_AddRef( (dst->value = src->value) );
++    if ((dst->value = src->value)) IInspectable_AddRef( dst->value );
+ }
+ 
+ static void map_entry_clear( struct map_entry *entry )
+ {
+     WindowsDeleteString( entry->key );
+     entry->key = NULL;
+-    IInspectable_Release( entry->value );
++    if (entry->value) IInspectable_Release( entry->value );
+     entry->value = NULL;
+ }
+ 
+@@ -159,7 +160,7 @@ static HRESULT WINAPI pair_get_Value( IKeyValuePair_HSTRING_IInspectable *iface,
+ {
+     struct pair *impl = impl_from_IKeyValuePair_HSTRING_IInspectable( iface );
+     TRACE( "iface %p, value %p\n", iface, value );
+-    IInspectable_AddRef( (*value = impl->entry.value) );
++    if ((*value = impl->entry.value)) IInspectable_AddRef( *value );
+     return S_OK;
+ }
+ 
+@@ -456,7 +457,7 @@ static HRESULT WINAPI map_view_Lookup( IMapView_HSTRING_IInspectable *iface, HST
+ 
+     if (FAILED(hr = map_view_check_serial( impl ))) return hr;
+     if (!(entry = map_entries_lower_bound( impl->entries, impl->size, key, &order )) || order) return E_BOUNDS;
+-    IInspectable_AddRef( (*value = entry->value ));
++    if ((*value = entry->value)) IInspectable_AddRef( *value );
+     return S_OK;
+ }
+ 
+@@ -677,7 +678,7 @@ static HRESULT WINAPI map_Lookup( IMap_HSTRING_IInspectable *iface, HSTRING key,
+     TRACE( "iface %p, key %s, value %p\n", iface, debugstr_hstring( key ), value );
+ 
+     if (!(entry = map_entries_lower_bound( impl->entries, impl->size, key, &order )) || order) return E_BOUNDS;
+-    IInspectable_AddRef( (*value = entry->value ));
++    if ((*value = entry->value)) IInspectable_AddRef( *value );
+     return S_OK;
+ }
+ 
+diff --git a/include/windows.applicationmodel.idl b/include/windows.applicationmodel.idl
+index fcbaff4..a005efd 100644
+--- a/include/windows.applicationmodel.idl
++++ b/include/windows.applicationmodel.idl
+@@ -459,3 +459,386 @@ namespace Windows.ApplicationModel {
+         [default] interface Windows.ApplicationModel.ISuspendingOperation;
+     }
+ }
++
++/* PackageCatalog (Forza Horizon 3 watches it for DLC), generated with scripts/winmd2idl.py */
++
++namespace Windows.ApplicationModel {
++    typedef enum AddResourcePackageOptions AddResourcePackageOptions;
++    interface IPackageCatalog;
++    interface IPackageCatalog2;
++    interface IPackageCatalog3;
++    interface IPackageCatalog4;
++    interface IPackageCatalogAddOptionalPackageResult;
++    interface IPackageCatalogAddResourcePackageResult;
++    interface IPackageCatalogRemoveOptionalPackagesResult;
++    interface IPackageCatalogRemoveResourcePackagesResult;
++    interface IPackageCatalogStatics;
++    interface IPackageCatalogStatics2;
++    interface IPackageContentGroupStagingEventArgs;
++    interface IPackageInstallingEventArgs;
++    interface IPackageStagingEventArgs;
++    interface IPackageStatusChangedEventArgs;
++    interface IPackageUninstallingEventArgs;
++    interface IPackageUpdatingEventArgs;
++    runtimeclass PackageCatalog;
++    runtimeclass PackageCatalogAddOptionalPackageResult;
++    runtimeclass PackageCatalogAddResourcePackageResult;
++    runtimeclass PackageCatalogRemoveOptionalPackagesResult;
++    runtimeclass PackageCatalogRemoveResourcePackagesResult;
++    runtimeclass PackageContentGroupStagingEventArgs;
++    typedef struct PackageInstallProgress PackageInstallProgress;
++    runtimeclass PackageInstallingEventArgs;
++    runtimeclass PackageStagingEventArgs;
++    runtimeclass PackageStatusChangedEventArgs;
++    runtimeclass PackageUninstallingEventArgs;
++    runtimeclass PackageUpdatingEventArgs;
++}
++
++namespace Windows.ApplicationModel {
++    declare {
++        interface Windows.Foundation.TypedEventHandler<Windows.ApplicationModel.PackageCatalog *, Windows.ApplicationModel.PackageStagingEventArgs *>;
++        interface Windows.Foundation.TypedEventHandler<Windows.ApplicationModel.PackageCatalog *, Windows.ApplicationModel.PackageInstallingEventArgs *>;
++        interface Windows.Foundation.TypedEventHandler<Windows.ApplicationModel.PackageCatalog *, Windows.ApplicationModel.PackageUpdatingEventArgs *>;
++        interface Windows.Foundation.TypedEventHandler<Windows.ApplicationModel.PackageCatalog *, Windows.ApplicationModel.PackageUninstallingEventArgs *>;
++        interface Windows.Foundation.TypedEventHandler<Windows.ApplicationModel.PackageCatalog *, Windows.ApplicationModel.PackageStatusChangedEventArgs *>;
++        interface Windows.Foundation.TypedEventHandler<Windows.ApplicationModel.PackageCatalog *, Windows.ApplicationModel.PackageContentGroupStagingEventArgs *>;
++        interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.ApplicationModel.PackageCatalogAddOptionalPackageResult *>;
++        interface Windows.Foundation.IAsyncOperation<Windows.ApplicationModel.PackageCatalogAddOptionalPackageResult *>;
++        interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.ApplicationModel.PackageCatalogRemoveOptionalPackagesResult *>;
++        interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.ApplicationModel.PackageCatalogRemoveResourcePackagesResult *>;
++        interface Windows.Foundation.AsyncOperationProgressHandler<Windows.ApplicationModel.PackageCatalogAddResourcePackageResult *, Windows.ApplicationModel.PackageInstallProgress>;
++        interface Windows.Foundation.AsyncOperationWithProgressCompletedHandler<Windows.ApplicationModel.PackageCatalogAddResourcePackageResult *, Windows.ApplicationModel.PackageInstallProgress>;
++        interface Windows.Foundation.IAsyncOperation<Windows.ApplicationModel.PackageCatalogRemoveOptionalPackagesResult *>;
++        interface Windows.Foundation.IAsyncOperationWithProgress<Windows.ApplicationModel.PackageCatalogAddResourcePackageResult *, Windows.ApplicationModel.PackageInstallProgress>;
++        interface Windows.Foundation.IAsyncOperation<Windows.ApplicationModel.PackageCatalogRemoveResourcePackagesResult *>;
++    }
++}
++
++namespace Windows.ApplicationModel {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 6.0)
++    ]
++    enum AddResourcePackageOptions
++    {
++        None = 0,
++        ForceTargetAppShutdown = 1,
++        ApplyUpdateIfAvailable = 2
++    };
++
++}
++
++namespace Windows.ApplicationModel {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 6.0)
++    ]
++    struct PackageInstallProgress
++    {
++        UINT32 PercentComplete;
++    };
++
++}
++
++namespace Windows.ApplicationModel {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        exclusiveto(Windows.ApplicationModel.PackageCatalog),
++        uuid(230a3751-9de3-4445-be74-91fb325abefe)
++    ]
++    interface IPackageCatalog : IInspectable
++    {
++        [eventadd] HRESULT PackageStaging([in] Windows.Foundation.TypedEventHandler<Windows.ApplicationModel.PackageCatalog *, Windows.ApplicationModel.PackageStagingEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT PackageStaging([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT PackageInstalling([in] Windows.Foundation.TypedEventHandler<Windows.ApplicationModel.PackageCatalog *, Windows.ApplicationModel.PackageInstallingEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT PackageInstalling([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT PackageUpdating([in] Windows.Foundation.TypedEventHandler<Windows.ApplicationModel.PackageCatalog *, Windows.ApplicationModel.PackageUpdatingEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT PackageUpdating([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT PackageUninstalling([in] Windows.Foundation.TypedEventHandler<Windows.ApplicationModel.PackageCatalog *, Windows.ApplicationModel.PackageUninstallingEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT PackageUninstalling([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT PackageStatusChanged([in] Windows.Foundation.TypedEventHandler<Windows.ApplicationModel.PackageCatalog *, Windows.ApplicationModel.PackageStatusChangedEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT PackageStatusChanged([in] Windows.Foundation.EventRegistrationToken token);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 4.0),
++        exclusiveto(Windows.ApplicationModel.PackageCatalog),
++        uuid(96a60c36-8ff7-4344-b6bf-ee64c2207ed2)
++    ]
++    interface IPackageCatalog2 : IInspectable
++    {
++        [eventadd] HRESULT PackageContentGroupStaging([in] Windows.Foundation.TypedEventHandler<Windows.ApplicationModel.PackageCatalog *, Windows.ApplicationModel.PackageContentGroupStagingEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT PackageContentGroupStaging([in] Windows.Foundation.EventRegistrationToken token);
++        HRESULT AddOptionalPackageAsync([in] HSTRING optionalPackageFamilyName, [out, retval] Windows.Foundation.IAsyncOperation<Windows.ApplicationModel.PackageCatalogAddOptionalPackageResult *> * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 5.0),
++        exclusiveto(Windows.ApplicationModel.PackageCatalog),
++        uuid(96dd5c88-8837-43f9-9015-033434ba14f3)
++    ]
++    interface IPackageCatalog3 : IInspectable
++    {
++        HRESULT RemoveOptionalPackagesAsync([in] Windows.Foundation.Collections.IIterable<HSTRING> * optionalPackageFamilyNames, [out, retval] Windows.Foundation.IAsyncOperation<Windows.ApplicationModel.PackageCatalogRemoveOptionalPackagesResult *> * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 6.0),
++        exclusiveto(Windows.ApplicationModel.PackageCatalog),
++        uuid(c37c399b-44cc-4b7b-8baf-796c04ead3b9)
++    ]
++    interface IPackageCatalog4 : IInspectable
++    {
++        HRESULT AddResourcePackageAsync([in] HSTRING resourcePackageFamilyName, [in] HSTRING resourceID, [in] Windows.ApplicationModel.AddResourcePackageOptions options, [out, retval] Windows.Foundation.IAsyncOperationWithProgress<Windows.ApplicationModel.PackageCatalogAddResourcePackageResult *, Windows.ApplicationModel.PackageInstallProgress> * *value);
++        HRESULT RemoveResourcePackagesAsync([in] Windows.Foundation.Collections.IIterable<Windows.ApplicationModel.Package *> * resourcePackages, [out, retval] Windows.Foundation.IAsyncOperation<Windows.ApplicationModel.PackageCatalogRemoveResourcePackagesResult *> * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 4.0),
++        exclusiveto(Windows.ApplicationModel.PackageCatalogAddOptionalPackageResult),
++        uuid(3bf10cd4-b4df-47b3-a963-e2fa832f7dd3)
++    ]
++    interface IPackageCatalogAddOptionalPackageResult : IInspectable
++    {
++        [propget] HRESULT Package([out, retval] Windows.ApplicationModel.Package * *value);
++        [propget] HRESULT ExtendedError([out, retval] HRESULT *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 6.0),
++        exclusiveto(Windows.ApplicationModel.PackageCatalogAddResourcePackageResult),
++        uuid(9636ce0d-3e17-493f-aa08-ccec6fdef699)
++    ]
++    interface IPackageCatalogAddResourcePackageResult : IInspectable
++    {
++        [propget] HRESULT Package([out, retval] Windows.ApplicationModel.Package * *value);
++        [propget] HRESULT IsComplete([out, retval] boolean *value);
++        [propget] HRESULT ExtendedError([out, retval] HRESULT *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 5.0),
++        exclusiveto(Windows.ApplicationModel.PackageCatalogRemoveOptionalPackagesResult),
++        uuid(29d2f97b-d974-4e64-9359-22cadfd79828)
++    ]
++    interface IPackageCatalogRemoveOptionalPackagesResult : IInspectable
++    {
++        [propget] HRESULT PackagesRemoved([out, retval] Windows.Foundation.Collections.IVectorView<Windows.ApplicationModel.Package *> * *value);
++        [propget] HRESULT ExtendedError([out, retval] HRESULT *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 6.0),
++        exclusiveto(Windows.ApplicationModel.PackageCatalogRemoveResourcePackagesResult),
++        uuid(ae719709-1a52-4321-87b3-e5a1a17981a7)
++    ]
++    interface IPackageCatalogRemoveResourcePackagesResult : IInspectable
++    {
++        [propget] HRESULT PackagesRemoved([out, retval] Windows.Foundation.Collections.IVectorView<Windows.ApplicationModel.Package *> * *value);
++        [propget] HRESULT ExtendedError([out, retval] HRESULT *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        exclusiveto(Windows.ApplicationModel.PackageCatalog),
++        uuid(a18c9696-e65b-4634-ba21-5e63eb7244a7)
++    ]
++    interface IPackageCatalogStatics : IInspectable
++    {
++        HRESULT OpenForCurrentPackage([out, retval] Windows.ApplicationModel.PackageCatalog * *value);
++        HRESULT OpenForCurrentUser([out, retval] Windows.ApplicationModel.PackageCatalog * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 15.0),
++        uuid(4c11c159-9a28-598c-b185-55e1899b2be4)
++    ]
++    interface IPackageCatalogStatics2 : IInspectable
++    {
++        HRESULT OpenForPackage([in] Windows.ApplicationModel.Package * package, [out, retval] Windows.ApplicationModel.PackageCatalog * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 4.0),
++        exclusiveto(Windows.ApplicationModel.PackageContentGroupStagingEventArgs),
++        uuid(3d7bc27e-6f27-446c-986e-d4733d4d9113)
++    ]
++    interface IPackageContentGroupStagingEventArgs : IInspectable
++    {
++        [propget] HRESULT ActivityId([out, retval] GUID *value);
++        [propget] HRESULT Package([out, retval] Windows.ApplicationModel.Package * *value);
++        [propget] HRESULT Progress([out, retval] DOUBLE *value);
++        [propget] HRESULT IsComplete([out, retval] boolean *value);
++        [propget] HRESULT ErrorCode([out, retval] HRESULT *value);
++        [propget] HRESULT ContentGroupName([out, retval] HSTRING *value);
++        [propget] HRESULT IsContentGroupRequired([out, retval] boolean *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        exclusiveto(Windows.ApplicationModel.PackageInstallingEventArgs),
++        uuid(97741eb7-ab7a-401a-8b61-eb0e7faff237)
++    ]
++    interface IPackageInstallingEventArgs : IInspectable
++    {
++        [propget] HRESULT ActivityId([out, retval] GUID *value);
++        [propget] HRESULT Package([out, retval] Windows.ApplicationModel.Package * *value);
++        [propget] HRESULT Progress([out, retval] DOUBLE *value);
++        [propget] HRESULT IsComplete([out, retval] boolean *value);
++        [propget] HRESULT ErrorCode([out, retval] HRESULT *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        exclusiveto(Windows.ApplicationModel.PackageStagingEventArgs),
++        uuid(1041682d-54e2-4f51-b828-9ef7046c210f)
++    ]
++    interface IPackageStagingEventArgs : IInspectable
++    {
++        [propget] HRESULT ActivityId([out, retval] GUID *value);
++        [propget] HRESULT Package([out, retval] Windows.ApplicationModel.Package * *value);
++        [propget] HRESULT Progress([out, retval] DOUBLE *value);
++        [propget] HRESULT IsComplete([out, retval] boolean *value);
++        [propget] HRESULT ErrorCode([out, retval] HRESULT *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        exclusiveto(Windows.ApplicationModel.PackageStatusChangedEventArgs),
++        uuid(437d714d-bd80-4a70-bc50-f6e796509575)
++    ]
++    interface IPackageStatusChangedEventArgs : IInspectable
++    {
++        [propget] HRESULT Package([out, retval] Windows.ApplicationModel.Package * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        exclusiveto(Windows.ApplicationModel.PackageUninstallingEventArgs),
++        uuid(4443aa52-ab22-44cd-82bb-4ec9b827367a)
++    ]
++    interface IPackageUninstallingEventArgs : IInspectable
++    {
++        [propget] HRESULT ActivityId([out, retval] GUID *value);
++        [propget] HRESULT Package([out, retval] Windows.ApplicationModel.Package * *value);
++        [propget] HRESULT Progress([out, retval] DOUBLE *value);
++        [propget] HRESULT IsComplete([out, retval] boolean *value);
++        [propget] HRESULT ErrorCode([out, retval] HRESULT *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        exclusiveto(Windows.ApplicationModel.PackageUpdatingEventArgs),
++        uuid(cd7b4228-fd74-443e-b114-23e677b0e86f)
++    ]
++    interface IPackageUpdatingEventArgs : IInspectable
++    {
++        [propget] HRESULT ActivityId([out, retval] GUID *value);
++        [propget] HRESULT SourcePackage([out, retval] Windows.ApplicationModel.Package * *value);
++        [propget] HRESULT TargetPackage([out, retval] Windows.ApplicationModel.Package * *value);
++        [propget] HRESULT Progress([out, retval] DOUBLE *value);
++        [propget] HRESULT IsComplete([out, retval] boolean *value);
++        [propget] HRESULT ErrorCode([out, retval] HRESULT *value);
++    }
++
++}
++
++namespace Windows.ApplicationModel {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        static(Windows.ApplicationModel.IPackageCatalogStatics, Windows.Foundation.UniversalApiContract, 3.0),
++        static(Windows.ApplicationModel.IPackageCatalogStatics2, Windows.Foundation.UniversalApiContract, 15.0),
++        marshaling_behavior(agile),
++        threading(both)
++    ]
++    runtimeclass PackageCatalog
++    {
++        [default] interface Windows.ApplicationModel.IPackageCatalog;
++        [contract(Windows.Foundation.UniversalApiContract, 4.0)] interface Windows.ApplicationModel.IPackageCatalog2;
++        [contract(Windows.Foundation.UniversalApiContract, 5.0)] interface Windows.ApplicationModel.IPackageCatalog3;
++        [contract(Windows.Foundation.UniversalApiContract, 6.0)] interface Windows.ApplicationModel.IPackageCatalog4;
++    }
++
++}
++
++namespace Windows.ApplicationModel {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 4.0)
++    ]
++    runtimeclass PackageCatalogAddOptionalPackageResult
++    {
++        [default] interface Windows.ApplicationModel.IPackageCatalogAddOptionalPackageResult;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 6.0)
++    ]
++    runtimeclass PackageCatalogAddResourcePackageResult
++    {
++        [default] interface Windows.ApplicationModel.IPackageCatalogAddResourcePackageResult;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 5.0)
++    ]
++    runtimeclass PackageCatalogRemoveOptionalPackagesResult
++    {
++        [default] interface Windows.ApplicationModel.IPackageCatalogRemoveOptionalPackagesResult;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 6.0)
++    ]
++    runtimeclass PackageCatalogRemoveResourcePackagesResult
++    {
++        [default] interface Windows.ApplicationModel.IPackageCatalogRemoveResourcePackagesResult;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 4.0)
++    ]
++    runtimeclass PackageContentGroupStagingEventArgs
++    {
++        [default] interface Windows.ApplicationModel.IPackageContentGroupStagingEventArgs;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0)
++    ]
++    runtimeclass PackageInstallingEventArgs
++    {
++        [default] interface Windows.ApplicationModel.IPackageInstallingEventArgs;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0)
++    ]
++    runtimeclass PackageStagingEventArgs
++    {
++        [default] interface Windows.ApplicationModel.IPackageStagingEventArgs;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0)
++    ]
++    runtimeclass PackageStatusChangedEventArgs
++    {
++        [default] interface Windows.ApplicationModel.IPackageStatusChangedEventArgs;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0)
++    ]
++    runtimeclass PackageUninstallingEventArgs
++    {
++        [default] interface Windows.ApplicationModel.IPackageUninstallingEventArgs;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0)
++    ]
++    runtimeclass PackageUpdatingEventArgs
++    {
++        [default] interface Windows.ApplicationModel.IPackageUpdatingEventArgs;
++    }
++
++}
++
