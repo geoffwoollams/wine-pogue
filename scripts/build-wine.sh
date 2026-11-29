@@ -32,7 +32,11 @@ docker build -q -t wine-uwp-build -f "$REPO/docker/Dockerfile.wine" "$REPO/docke
 info "Configuring and building Wine ($JOBS jobs; a first build takes a while)"
 docker run --rm -u "$(id -u):$(id -g)" -v "$BUILD:/build" -w /build/obj/wine wine-uwp-build bash -c "
     set -e
-    [ -f Makefile ] || /build/src/wine/configure --enable-win64 --without-oss --without-gstreamer > configure.log
+    # 64-bit Wine with WoW64 (i386 PE DLLs in syswow64): 32-bit programs, such as most game installers, run too,
+    # without any 32-bit libraries on the host. A build tree configured before (64-bit only) is configured again.
+    if [ ! -f Makefile ] || ! grep -q -- '--enable-archs=i386,x86_64' config.status; then
+        /build/src/wine/configure --enable-archs=i386,x86_64 --without-oss --without-gstreamer > configure.log
+    fi
     make -j$JOBS > make.log 2>&1 || { tail -30 make.log; exit 1; }
     make install DESTDIR=/build/wine-root > install.log 2>&1"
 [ -x "$WINE_ROOT/bin/wine" ] || die "build finished but $WINE_ROOT/bin/wine is missing"
