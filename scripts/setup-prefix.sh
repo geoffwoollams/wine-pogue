@@ -76,6 +76,14 @@ if [ "$UPDATE_ALL" = 1 ]; then
     exit $failed
 fi
 [ -n "$PKG_DIR" ] || die "usage: $0 /path/to/package-folder [--vclibs path] [--verify] [--shortcut | --no-shortcut], or $0 --update-all"
+# a framework package (the VC++ runtime from a game's redist folder, say) isn't an app: it goes into the framework store,
+# where every app that depends on it finds it
+if python3 -I "$REPO/scripts/uwptool.py" is-framework "$PKG_DIR" 2>/dev/null; then
+    info "$(basename "$PKG_DIR") is a framework package (a runtime apps depend on), not an app: importing it into $FRAMEWORKS"
+    python3 -I "$REPO/scripts/uwptool.py" import-frameworks "$PKG_DIR" "$FRAMEWORKS" | sed 's/^/  /'
+    info "Done. Apps that depend on it get it when they are set up."
+    exit 0
+fi
 [ -x "$WINE_ROOT/bin/wine" ] || die "patched Wine not found in $WINE_ROOT: run scripts/fetch-release.sh or scripts/build-wine.sh first"
 [ -f "$DXVK_DXGI" ] || die "patched dxgi.dll not found at $DXVK_DXGI: run scripts/fetch-release.sh or scripts/build-dxvk.sh first"
 if [ -f "$PKG_DIR" ]; then

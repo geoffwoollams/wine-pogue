@@ -82,6 +82,13 @@ check "set up again unslotted: the saves link is still there" '[ -L "$SAVES" ]'
 quiet "$S/remove-app.sh" WineUwp.Test --data --yes
 check "remove-app.sh --data: saves gone" '[ ! -e "$SAVES" ] && [ ! -L "$SAVES" ] && [ ! -e "$DATA/versions/WineUwp.Test" ]'
 check "remove-app.sh --data: package folder still untouched" '[ -f "$T/v1/test.exe" ]'
+mkdir -p "$T/fw"
+cat > "$T/fw/AppxManifest.xml" <<EOT
+<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"><Identity Name="WineUwp.TestFramework" Publisher="CN=t" Version="1.2.3.4" ProcessorArchitecture="x64"/><Properties><DisplayName>fw</DisplayName><Framework>true</Framework></Properties></Package>
+EOT
+quiet "$S/setup-prefix.sh" "$T/fw" --no-shortcut --no-download
+check "a framework package is imported, not set up as an app" '[ -d "$DATA/frameworks/WineUwp.TestFramework_1.2.3.4_x64" ] && [ ! -e "$DATA/apps/WineUwp.TestFramework.source" ]'
 check "remove-app.sh refuses odd names" '! "$S/remove-app.sh" "../x" --yes >/dev/null 2>&1'
 
 [ "$fails" = 0 ] && echo "all passed" || { echo "$fails failed"; exit 1; }

@@ -25,6 +25,7 @@
   uwptool.py family PACKAGE_DIR            print the package family name wine-uwp gives the app (its saves folder name)
   uwptool.py version PACKAGE_DIR           print the package version
   uwptool.py package-identity FILE         print the name and version of a package file (name<TAB>version)
+  uwptool.py is-framework PATH             succeed if the package folder or file is a framework package, not an app
   uwptool.py unregister REG_FILE           print a REGEDIT4 file removing what a registry file made by "registry"
                                            added for the app alone (its own WinRT classes, see remove-app.sh)
   uwptool.py extract-package FILE ROOT    unpack an .appx/.msix (or the x64 app package of an .appxbundle/.msixbundle) into
@@ -1083,6 +1084,17 @@ def package_file_identity(source):
     sys.exit("%s has no AppxManifest.xml: is it a UWP package?" % source)
 
 
+def is_framework(path):
+    """Is a package folder or file a framework package (VCLibs, .NET Native, WinUI ...) rather than an app?"""
+    if os.path.isdir(path):
+        manifest = os.path.join(path, "AppxManifest.xml")
+        text = open(manifest, encoding="utf-8", errors="replace").read() if os.path.exists(manifest) else ""
+    else:
+        z = open_package_file(path)
+        text = z.read("AppxManifest.xml").decode("utf-8", "replace") if "AppxManifest.xml" in z.namelist() else ""
+    return bool(re.search(r"<(?:\w+:)?Framework>\s*true\s*</(?:\w+:)?Framework>", text, re.I))
+
+
 def extract_package(source, root):
     """Unpack a package file into root/<package name>, replacing an older version there; returns the folder."""
     z = open_package_file(source)
@@ -1181,6 +1193,8 @@ if __name__ == "__main__":
                                      errors="replace").read())[1])
     elif len(sys.argv) == 3 and sys.argv[1] == "package-identity":
         print("%s\t%s" % package_file_identity(sys.argv[2]))
+    elif len(sys.argv) == 3 and sys.argv[1] == "is-framework":
+        sys.exit(0 if is_framework(sys.argv[2]) else 1)
     elif len(sys.argv) == 3 and sys.argv[1] == "unregister":
         unregister(sys.argv[2])
     elif len(sys.argv) == 4 and sys.argv[1] == "native-copy":
