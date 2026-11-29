@@ -25,6 +25,7 @@ UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplica
 | ✅ | Microsoft Mahjong (`Microsoft.MicrosoftMahjong`, XAML, .NET Native) | Playable offline: answer "OK" and "Play Offline" at the download questions, then menus and games with the mouse and keyboard. Its Xbox sign-in, downloads and ads fail as offline. |
 | ✅ | Microsoft Ultimate Word Games / Wordament (`Microsoft.Studios.Wordament`, Unity, XAML, .NET Native) | Playable offline. Its [`apps/` file](apps/Microsoft.Studios.Wordament.conf) reports no internet connection, so it doesn't keep asking about Xbox cloud saves. |
 | ✅ | Asphalt 7: Heat (`GAMELOFTSA.Asphalt7HeatByGameloft`, D3D11, XAML `SwapChainBackgroundPanel`) | Playable offline: menus, races and keyboard driving (choose "Keyboard" under controls in its settings: there's no tilt sensor). Xbox Live and its network features fail as offline. Its [`apps/` file](apps/GAMELOFTSA.Asphalt7HeatByGameloft.conf) makes it use the package's own `msvcr110.dll`/`msvcp110.dll`. |
+| ✅ | Forza Horizon 3 (`Microsoft.OpusPG`, D3D12) | Plays offline: its hardware warning is answered (see [its `apps/` file](apps/Microsoft.OpusPG.conf)), the first start spends a few minutes "optimizing for your PC", then the opening cutscene and driving. Saves are kept locally. Its Xbox Live and online features fail as offline. |
 | ❌ | Forza Motorsport 7 (`Microsoft.ApolloBaseGame`, D3D12) | Not working: it starts and its hardware warning is answered, but it isn't playable yet. |
 | ❌ | Microsoft Solitaire Collection (`Microsoft.MicrosoftSolitaireCollection`, XAML, WinUI 2.8) | Not working: a blank window. Its interface is all XAML with WinUI 2 controls, which the partial XAML doesn't support yet (like Calculator). |
 | ❌ | Windows Calculator (`Microsoft.WindowsCalculator`, XAML, WinUI 2.8) | Not working yet: it now gets through start-up and into its main page, then stops because WinUI 2 controls (NavigationView and others) can't yet derive from the XAML Control and ContentControl classes. Work in progress. |
@@ -181,7 +182,7 @@ tests/xaml/run.sh
 | `WINE_CORE_WINDOWED=1` | Run in a normal 1280x720 window instead of borderless fullscreen |
 | `WINE_CORE_SCALE=1.5` | Report a display scale (like Windows' 150% setting); leave unset for 100% |
 | `WINE_APP_STORE_ID=...` | The Store ID reported for the app (it is not in the package manifest); apps that care need it set in [`apps/<package name>.conf`](apps/README.md) |
-| `WINE_MESSAGEDIALOG_AUTO=Continue` | Answer an app's pop-up dialogs without showing them: the first button whose label starts with this text (or a button number). Set for Gears of War 4 and Forza Motorsport 7 in their `apps/` files, to get past their hardware warnings; `WINE_MESSAGEDIALOG_AUTO=` (empty) shows them again |
+| `WINE_MESSAGEDIALOG_AUTO=Continue` | Answer an app's pop-up dialogs without showing them: the first button whose label starts with this text (or a button number). Set for Gears of War 4 and Forza Motorsport 7 and Horizon 3 in their `apps/` files, to get past their hardware warnings; `WINE_MESSAGEDIALOG_AUTO=` (empty) shows them again |
 | `WINE_UWP_OFFLINE=1` | Report no internet connection to the app (`NetworkInformation`), as Windows does offline. Set for apps that otherwise keep retrying their online services; Xbox Live itself always looks unreachable to apps |
 | `WINE_UWP_GAMERTAG=name` | The player name apps see for the offline Xbox user, and Minecraft's LAN name (default: your Linux user name). The user ID always differs between computers, so two people on the same LAN don't clash. |
 | `WINE_REPORT_HOSTNAMES=1` | Report the PC's real IP addresses to the app (off by default) |
@@ -341,7 +342,8 @@ patches/wine/   patches against the wine-11.22 tag (apply in order with git appl
                 CreateFileAsync make missing parent folders, GetFoldersAsync/GetFilesAsync/GetItemsAsync, and
                 IStorageItemProperties (launch data such as mcg\user_data\Guest\launch_data was never written), 0118
                 IStorageFolder2.TryGetItemAsync (their ad-consent files), GetItemAsync and deleting a folder
-patches/dxvk/   patches against DXVK f90f1bf1 (v3.1.1-235): CoreWindow and composition swap chains
+patches/dxvk/   patches against DXVK f90f1bf1 (v3.1.1-235): CoreWindow and composition swap chains (shown in
+                the core window for XAML apps, windowless otherwise)
 docker/         build containers
 apps/           optional per-app settings
 scripts/        fetch-release.sh, build-wine.sh, build-dxvk.sh, setup-prefix.sh, run-app.sh, list-apps.sh,
