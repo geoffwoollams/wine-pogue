@@ -188,6 +188,7 @@ tests/xaml/run.sh
 | `WINE_REPORT_HOSTNAMES=1` | Report the PC's real IP addresses to the app (off by default) |
 | `WINEDEBUG=-all` | Turn off logging (default logs errors, fixmes and the WinRT channel) |
 | `UWP_WRAPPER="mangohud gamemoderun"` | A command to start the app's Wine through, such as MangoHud or GameMode |
+| `UWP_OPEN_FILE=/path/to/file` | Start the app to open that file (file activation: `Activated` with `ActivationKind.File` and the file as a `StorageFile`), as a file type association does on Windows. A link (`minecraft://...`) starts the app with protocol activation instead (`ActivationKind.Protocol`, with the `Uri`) |
 | `UWP_LAUNCHER_EXEC=...` | The command launchers made by `setup-prefix.sh` run, followed by the package name (default: this repo's `run-app.sh`); UWP Launcher sets it to its own `--run` |
 | `UWP_PREFIX`, `UWP_DATA_DIR`, `UWP_LOGS`, `UWP_BUILD_DIR` | Move the shared prefix, data, logs or build folders |
 | `UWP_RELEASE_REPO` | GitHub `owner/repo` that `fetch-release.sh` downloads from (default: this project) |
