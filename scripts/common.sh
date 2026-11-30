@@ -16,11 +16,11 @@ PACKAGES="$DATA/packages"   # apps set up from .appx/.msix files, unpacked: one 
 VERSIONS="$DATA/versions"   # <package>/<version slot>/: versions kept apart (setup-prefix.sh --data-slot): source, data/
 APPLICATIONS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"   # where launchers go
 
-WINE_TAG="wine-11.22"
-UWP_VERSION="8"                                              # wine-uwp's own version, a whole number: raise it by one for each GitHub release
-RELEASE_VERSION="${WINE_TAG#wine-}-uwp$UWP_VERSION"          # e.g. 11.22-uwp5: the release tag, and Wine's version as wine-11.22-uwp5
+WINE_TAG="wine-11.23"
+UWP_VERSION="9"                                              # wine-uwp's own version, a whole number: raise it by one for each GitHub release
+RELEASE_VERSION="${WINE_TAG#wine-}-uwp$UWP_VERSION"          # e.g. 11.23-uwp9: the release tag, and Wine's version as wine-11.23-uwp9
 WINE_GIT="https://gitlab.winehq.org/wine/wine.git"
-DXVK_COMMIT="f90f1bf180f41356695ddf3df6af62119fb64a3e"     # DXVK master the patch was made against (v3.1.1-235)
+DXVK_COMMIT="1011dd97474a1c8c2608f3466429e4df45b36b7c"     # DXVK v3.2
 DXVK_GIT="https://github.com/doitsujin/dxvk.git"
 GE_PROTON_VERSION="GE-Proton11-14"
 RELEASE_REPO="${UWP_RELEASE_REPO:-geoffwoollams/wine-uwp}"   # GitHub repository whose releases fetch-release.sh downloads
