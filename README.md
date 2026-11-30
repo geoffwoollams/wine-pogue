@@ -16,7 +16,7 @@ UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplica
 
 | | App | Status |
 |---|---|---|
-| ✅ | Minecraft for Windows (`Microsoft.MinecraftUWP`, D3D11) | Starts and plays offline: menus, worlds. Xbox sign-in and online features (Servers tab, Realms) fail as offline. LAN games work between computers (tested with two Linux PCs; firewall must let UDP 19132, 19133 and 7551 through). Players are named after the Linux user (see [its `apps/` file](apps/Microsoft.MinecraftUWP.conf)).<br><br>✅ 1.21.114<br>✅ 1.19.83<br>✅ 1.16.221.1<br>❌ 1.0.0.16<br>❓ 0.14.0.1|
+| ✅ | Minecraft for Windows (`Microsoft.MinecraftUWP`, D3D11) | Starts and plays offline: menus, worlds. Xbox sign-in and online features (Servers tab, Realms) fail as offline. LAN games work between computers (tested with two Linux PCs; firewall must let UDP 19132, 19133 and 7551 through). Players are named after the Linux user (see [its `apps/` file](apps/Microsoft.MinecraftUWP.conf)).<br><br>✅ 1.21.114<br>✅ 1.19.83<br>✅ 1.16.221.1<br>⚠️ 1.0.0.16 (controller only, no mouse yet)<br>✅ 0.14.0.1|
 | ✅ | Halo Wars 2 (`Microsoft.HoganThreshold`, D3D12) | Playable offline: videos, menus, skirmish, native-resolution fullscreen, mouse and keyboard, settings and local saves. See [the example](#example-halo-wars-2). |
 | ✅ | Gears of War 4 (`Microsoft.SpartaUWP`, Unreal Engine 4, D3D12) | Campaign playable offline in fullscreen: menus, videos, mouse look and aiming, keyboard; the built-in benchmark runs. No multiplayer or co-op. See [the example](#example-gears-of-war-4). |
 | ✅ | Crackdown 3 (`Microsoft.48248D2C77101`, Unreal Engine 4) | Campaign playable offline: menus with the mouse, keyboard movement, mouse look; saves kept locally. Holding the mouse button doesn't skip the intro video; let it play. Its online services fail as offline. |
@@ -40,7 +40,7 @@ The easiest way to use wine-uwp is **[UWP Launcher](https://github.com/geoffwool
 chmod +x wine-uwp-gui-x86_64 && ./wine-uwp-gui-x86_64
 ```
 
-It offers to add itself to your applications menu under Games, then downloads wine-uwp's latest release and keeps it up to date (no git needed). From there you install apps from package files, folders or install discs (ISOs), or add the ones already on this PC, and play them from a library with their artwork, play time, logs, per-app options, versions kept side by side, and Steam shortcuts. It uses the same data folder as the scripts below, so you can use both. It needs wine-uwp 11.22-uwp6 or later.
+It offers to add itself to your applications menu under Games, then downloads wine-uwp's latest release and keeps it up to date (no git needed). From there you install apps from package files, folders or install discs (ISOs), or add the ones already on this PC, and play them from a library with their artwork, play time, logs, per-app options, versions kept side by side, and Steam shortcuts. It uses the same data folder as the scripts below, so you can use both.
 
 The rest of this README covers the scripts themselves, which UWP Launcher runs for you.
 
@@ -182,8 +182,12 @@ tests/xaml/run.sh
 | `WINE_CORE_WINDOWED=1` | Run in a normal 1280x720 window instead of borderless fullscreen |
 | `WINE_CORE_SCALE=1.5` | Report a display scale (like Windows' 150% setting); leave unset for 100% |
 | `WINE_APP_STORE_ID=...` | The Store ID reported for the app (it is not in the package manifest); apps that care need it set in [`apps/<package name>.conf`](apps/README.md) |
+| `WINE_APP_STORE_PACKAGES=...` | Free add-ons (DLC) reported as owned: `StoreId:InAppOfferToken:Kind` entries separated by `;`, Kind `Durable` (default) or `Consumable`. Set in [`apps/<package name>.conf`](apps/README.md) |
 | `WINE_MESSAGEDIALOG_AUTO=Continue` | Answer an app's pop-up dialogs without showing them: the first button whose label starts with this text (or a button number). Set for Gears of War 4 and Forza Motorsport 7 and Horizon 3 in their `apps/` files, to get past their hardware warnings; `WINE_MESSAGEDIALOG_AUTO=` (empty) shows them again |
 | `WINE_UWP_OFFLINE=1` | Report no internet connection to the app (`NetworkInformation`), as Windows does offline. Set for apps that otherwise keep retrying their online services; Xbox Live itself always looks unreachable to apps |
+| `WINE_UWP_BLOCK_NET=1` | No network beyond this computer: names other than `localhost` don't resolve, and connecting or sending to anything but loopback fails as with the cable out. For apps that play better offline; the Microsoft casual games' `apps/` files set it together with `WINE_UWP_OFFLINE=1` (set either empty or `0` in `~/.local/share/wine-uwp/apps/<package>.env` to switch it off) |
+| `WINE_UWP_XBL_FAKE=0` | Turn off the fake Xbox Live. Requests an app makes to `*.xboxlive.com` through `IXMLHTTPRequest2` (Xbox Live's C++ SDK) are answered in the process as for a signed-in player with an empty history: profile, "Online" presence, no stats, achievements or friends, an auth token. Nothing is sent over the network. Off by itself with `WINE_UWP_OFFLINE` or `WINE_UWP_BLOCK_NET` |
+| `WINE_UWP_XBL_LOG=1` | List each request the fake Xbox Live answers, and with what, on stderr (and so in the run log) |
 | `WINE_UWP_GAMERTAG=name` | The player name apps see for the offline Xbox user, and Minecraft's LAN name (default: your Linux user name). The user ID always differs between computers, so two people on the same LAN don't clash. |
 | `WINE_REPORT_HOSTNAMES=1` | Report the PC's real IP addresses to the app (off by default) |
 | `WINEDEBUG=-all` | Turn off logging (default logs errors, fixmes and the WinRT channel) |
