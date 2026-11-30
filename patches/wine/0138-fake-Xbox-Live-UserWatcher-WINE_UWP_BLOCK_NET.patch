@@ -1,0 +1,804 @@
+Subject: msxml3, twinapi.appcore, ws2_32: a fake Xbox Live for IXMLHTTPRequest2, Windows.System.UserWatcher, WINE_UWP_BLOCK_NET=1 (no network beyond this computer)
+
+diff --git a/dlls/msxml3/httprequest2.c b/dlls/msxml3/httprequest2.c
+index b637a25..53aa740 100644
+--- a/dlls/msxml3/httprequest2.c
++++ b/dlls/msxml3/httprequest2.c
+@@ -4,6 +4,7 @@
+  * Prototype: this implementation performs no network access. Open() records the callback; Send() reports a
+  * network error through IXMLHTTPRequest2Callback::OnError() from a worker thread, as an unreachable server would.
+  * It lets applications that use IXMLHTTPRequest2 for optional online services run in an offline mode.
++ * Requests to Xbox Live hosts are answered by a fake Xbox Live instead (xbl_fake.c).
+  */
+ 
+ #define COBJMACROS
+@@ -26,9 +27,15 @@ struct httprequest2
+     IXMLHTTPRequest2 IXMLHTTPRequest2_iface;
+     LONG ref;
+     IXMLHTTPRequest2Callback *callback;
+-    WCHAR *url;
++    WCHAR *url, *method;
++    ISequentialStream *custom_stream;
++    DWORD status;       /* a fake Xbox Live answer, if the request got one */
++    char *response;
++    size_t response_len;
+ };
+ 
++extern BOOL xbl_fake_response( const WCHAR *method, const WCHAR *url, const char *req, DWORD *status, char **body, size_t *body_len );
++
+ static inline struct httprequest2 *impl_from_IXMLHTTPRequest2( IXMLHTTPRequest2 *iface )
+ {
+     return CONTAINING_RECORD( iface, struct httprequest2, IXMLHTTPRequest2_iface );
+@@ -65,7 +72,10 @@ static ULONG WINAPI httprequest2_Release( IXMLHTTPRequest2 *iface )
+     if (!ref)
+     {
+         if (request->callback) IXMLHTTPRequest2Callback_Release( request->callback );
++        if (request->custom_stream) ISequentialStream_Release( request->custom_stream );
+         free( request->url );
++        free( request->method );
++        free( request->response );
+         free( request );
+     }
+     return ref;
+@@ -84,6 +94,8 @@ static HRESULT WINAPI httprequest2_Open( IXMLHTTPRequest2 *iface, const WCHAR *m
+     if ((request->callback = callback)) IXMLHTTPRequest2Callback_AddRef( callback );
+     free( request->url );
+     request->url = wcsdup( url );
++    free( request->method );
++    request->method = wcsdup( method );
+     return S_OK;
+ }
+ 
+@@ -103,9 +115,71 @@ static DWORD CALLBACK report_error( void *arg )
+     return 0;
+ }
+ 
++static const WCHAR *status_text( DWORD status ) { return status == 404 ? L"Not Found" : L"OK"; }
++
++/* a fake Xbox Live answer: headers, then the body (once through OnDataAvailable and again as the whole response) */
++static DWORD CALLBACK deliver_response( void *arg )
++{
++    struct httprequest2 *request = arg;
++    IXMLHTTPRequest2Callback *callback = request->callback;
++    ISequentialStream *stream = request->custom_stream;
++    IStream *mem = NULL;
++    LARGE_INTEGER zero = { 0 };
++    ULONG written;
++
++    if (callback)
++    {
++        if (stream) ISequentialStream_AddRef( stream );
++        else if (SUCCEEDED(CreateStreamOnHGlobal( NULL, TRUE, &mem )))
++            IStream_QueryInterface( mem, &IID_ISequentialStream, (void **)&stream );
++        if (stream && request->response_len) ISequentialStream_Write( stream, request->response, request->response_len, &written );
++        if (mem) IStream_Seek( mem, zero, STREAM_SEEK_SET, NULL );
++        IXMLHTTPRequest2Callback_AddRef( callback );
++        IXMLHTTPRequest2Callback_OnHeadersAvailable( callback, &request->IXMLHTTPRequest2_iface, request->status,
++                                                     status_text( request->status ) );
++        if (stream && request->response_len)
++        {
++            IXMLHTTPRequest2Callback_OnDataAvailable( callback, &request->IXMLHTTPRequest2_iface, stream );
++            if (mem) IStream_Seek( mem, zero, STREAM_SEEK_SET, NULL );
++        }
++        IXMLHTTPRequest2Callback_OnResponseReceived( callback, &request->IXMLHTTPRequest2_iface, stream );
++        IXMLHTTPRequest2Callback_Release( callback );
++        if (stream) ISequentialStream_Release( stream );
++        if (mem) IStream_Release( mem );
++    }
++    IXMLHTTPRequest2_Release( &request->IXMLHTTPRequest2_iface );
++    return 0;
++}
++
+ static HRESULT WINAPI httprequest2_Send( IXMLHTTPRequest2 *iface, ISequentialStream *body, ULONGLONG length )
+ {
+     struct httprequest2 *request = impl_from_IXMLHTTPRequest2( iface );
++    char *data = NULL;
++    size_t size = 0;
++
++    if (request->callback && body && length)
++    {
++        ULONG read;
++        if ((data = calloc( 1, min( length, 1 << 20 ) + 1 )))
++            while (size < min( length, 1 << 20 ) &&
++                   SUCCEEDED(ISequentialStream_Read( body, data + size, min( length, 1 << 20 ) - size, &read )) && read)
++                size += read;
++    }
++    free( request->response );
++    request->response = NULL;
++    if (request->callback && request->url && request->method &&
++        xbl_fake_response( request->method, request->url, data, &request->status, &request->response, &request->response_len ))
++    {
++        free( data );
++        IXMLHTTPRequest2_AddRef( iface );
++        if (!QueueUserWorkItem( deliver_response, request, WT_EXECUTEDEFAULT ))
++        {
++            IXMLHTTPRequest2_Release( iface );
++            return HRESULT_FROM_WIN32( GetLastError() );
++        }
++        return S_OK;
++    }
++    free( data );
+ 
+     FIXME( "%p, %p, %I64u: no network access, reporting an error for %s.\n", iface, body, length, debugstr_w(request->url) );
+ 
+@@ -129,7 +203,13 @@ static HRESULT WINAPI httprequest2_SetCookie( IXMLHTTPRequest2 *iface, const XHR
+ }
+ 
+ static HRESULT WINAPI httprequest2_SetCustomResponseStream( IXMLHTTPRequest2 *iface, ISequentialStream *stream )
+-{ return S_OK; }
++{
++    struct httprequest2 *request = impl_from_IXMLHTTPRequest2( iface );
++
++    if (request->custom_stream) ISequentialStream_Release( request->custom_stream );
++    if ((request->custom_stream = stream)) ISequentialStream_AddRef( stream );
++    return S_OK;
++}
+ 
+ static HRESULT WINAPI httprequest2_SetProperty( IXMLHTTPRequest2 *iface, XHR_PROPERTY property, ULONGLONG value )
+ {
+@@ -145,8 +225,15 @@ static HRESULT WINAPI httprequest2_SetRequestHeader( IXMLHTTPRequest2 *iface, co
+ 
+ static HRESULT WINAPI httprequest2_GetAllResponseHeaders( IXMLHTTPRequest2 *iface, WCHAR **headers )
+ {
++    struct httprequest2 *request = impl_from_IXMLHTTPRequest2( iface );
++    WCHAR text[96];
++
+     *headers = NULL;
+-    return E_NOTIMPL;
++    if (!request->response) return E_NOTIMPL;
++    swprintf( text, ARRAY_SIZE(text), L"Content-Type: application/json\r\nContent-Length: %Iu\r\n", request->response_len );
++    if (!(*headers = CoTaskMemAlloc( (wcslen( text ) + 1) * sizeof(WCHAR) ))) return E_OUTOFMEMORY;
++    wcscpy( *headers, text );
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI httprequest2_GetCookie( IXMLHTTPRequest2 *iface, const WCHAR *url, const WCHAR *name, DWORD flags,
+@@ -159,8 +246,17 @@ static HRESULT WINAPI httprequest2_GetCookie( IXMLHTTPRequest2 *iface, const WCH
+ 
+ static HRESULT WINAPI httprequest2_GetResponseHeader( IXMLHTTPRequest2 *iface, const WCHAR *header, WCHAR **value )
+ {
++    struct httprequest2 *request = impl_from_IXMLHTTPRequest2( iface );
++    WCHAR text[32];
++
+     *value = NULL;
+-    return E_NOTIMPL;
++    if (!request->response) return E_NOTIMPL;
++    if (!wcsicmp( header, L"Content-Type" )) wcscpy( text, L"application/json" );
++    else if (!wcsicmp( header, L"Content-Length" )) swprintf( text, ARRAY_SIZE(text), L"%Iu", request->response_len );
++    else return S_FALSE;   /* no such header */
++    if (!(*value = CoTaskMemAlloc( (wcslen( text ) + 1) * sizeof(WCHAR) ))) return E_OUTOFMEMORY;
++    wcscpy( *value, text );
++    return S_OK;
+ }
+ 
+ static const IXMLHTTPRequest2Vtbl httprequest2_vtbl =
+diff --git a/dlls/msxml3/Makefile.in b/dlls/msxml3/Makefile.in
+index fd0d68a..2308abd 100644
+--- a/dlls/msxml3/Makefile.in
++++ b/dlls/msxml3/Makefile.in
+@@ -22,6 +22,7 @@ SOURCES = \
+ 	factory.c \
+ 	httprequest.c \
+ 	httprequest2.c \
++	xbl_fake.c \
+ 	main.c \
+ 	msxml.mc \
+ 	msxml3_v1.idl \
+diff --git a/dlls/msxml3/xbl_fake.c b/dlls/msxml3/xbl_fake.c
+new file mode 100644
+index 0000000..3ed8bc9
+--- /dev/null
++++ b/dlls/msxml3/xbl_fake.c
+@@ -0,0 +1,341 @@
++/*
++ * A fake Xbox Live for IXMLHTTPRequest2 (what Xbox Live's C++ SDK uses to talk to the services in a UWP app).
++ *
++ * Wine has no Xbox Live client, and the apps are signed in to it only offline, with a placeholder token (twinapi.appcore),
++ * so the services could never answer.  Requests to Xbox Live hosts are answered here, in the process, as for a signed-in
++ * player with an empty history: the player's profile, "Online" presence, no stats, achievements, friends or titles, and
++ * a token for the authentication services.  Nothing is sent over the network.  The player is the one twinapi.appcore
++ * reports as the offline Xbox user (WINE_UWP_XUID and WINE_UWP_GAMERTAG, which it sets when the identity is first used).
++ *
++ * WINE_UWP_XBL_FAKE=0 turns it off; so do WINE_UWP_OFFLINE and WINE_UWP_BLOCK_NET, which mean the app is to have no
++ * online services at all.  WINE_UWP_XBL_LOG=1 lists every request to stderr, with what it was answered with.
++ */
++
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include "windef.h"
++#include "winbase.h"
++#include "winnls.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(msxml);
++
++struct sbuf { char *data; size_t len, size; };
++
++static void sb_add( struct sbuf *sb, const char *fmt, ... )
++{
++    va_list args;
++    int n;
++
++    va_start( args, fmt );
++    n = vsnprintf( NULL, 0, fmt, args );
++    va_end( args );
++    if (n < 0) return;
++    if (sb->len + n + 1 > sb->size)
++    {
++        size_t size = max( 1024, (sb->len + n + 1) * 2 );
++        char *data = realloc( sb->data, size );
++        if (!data) return;
++        sb->data = data;
++        sb->size = size;
++    }
++    va_start( args, fmt );
++    vsnprintf( sb->data + sb->len, sb->size - sb->len, fmt, args );
++    va_end( args );
++    sb->len += n;
++}
++
++static BOOL env_set( const char *name )
++{
++    char value[8];
++    return GetEnvironmentVariableA( name, value, sizeof(value) ) && value[0] && value[0] != '0';
++}
++
++static BOOL fake_enabled(void)
++{
++    char value[8];
++    if (GetEnvironmentVariableA( "WINE_UWP_XBL_FAKE", value, sizeof(value) ) && value[0] == '0') return FALSE;
++    return !env_set( "WINE_UWP_OFFLINE" ) && !env_set( "WINE_UWP_BLOCK_NET" );
++}
++
++/* the lowercased host of an https:// or http:// URL if it is xboxlive.com or one of its subdomains */
++static BOOL is_xbox_host( const WCHAR *url, char *host, size_t host_size )
++{
++    const WCHAR *p = url, *end;
++    size_t len, i;
++
++    if (!wcsnicmp( p, L"https://", 8 )) p += 8;
++    else if (!wcsnicmp( p, L"http://", 7 )) p += 7;
++    else return FALSE;
++    for (end = p; *end && *end != '/' && *end != ':' && *end != '?'; end++) ;
++    len = end - p;
++    if (!len || len >= host_size) return FALSE;
++    for (i = 0; i < len; i++) host[i] = p[i] < 128 ? tolower( p[i] ) : '?';
++    host[len] = 0;
++    if (!strcmp( host, "xboxlive.com" )) return TRUE;
++    return len > 12 && !strcmp( host + len - 13, ".xboxlive.com" );
++}
++
++static const char *player_name( char *buf, size_t size )
++{
++    WCHAR name[64];
++    if (GetEnvironmentVariableW( L"WINE_UWP_GAMERTAG", name, ARRAY_SIZE(name) ) && name[0] &&
++        WideCharToMultiByte( CP_UTF8, 0, name, -1, buf, size, NULL, NULL ) > 0) return buf;
++    snprintf( buf, size, "Player" );
++    return buf;
++}
++
++static const char *player_xuid( char *buf, size_t size )
++{
++    if (GetEnvironmentVariableA( "WINE_UWP_XUID", buf, size ) && buf[0]) return buf;
++    snprintf( buf, size, "2535400000000000" );
++    return buf;
++}
++
++/* the quoted strings of the array that follows "key": in a JSON body */
++static unsigned int json_strings( const char *body, const char *key, char out[][64], unsigned int max )
++{
++    char pattern[64];
++    const char *p;
++    unsigned int n = 0;
++
++    if (!body) return 0;
++    snprintf( pattern, sizeof(pattern), "\"%s\"", key );
++    if (!(p = strstr( body, pattern ))) return 0;
++    if (!(p = strchr( p, '[' ))) return 0;
++    for (p++; *p && *p != ']' && n < max; p++)
++    {
++        const char *q;
++        size_t len;
++        if (*p != '"') continue;
++        if (!(q = strchr( p + 1, '"' ))) break;
++        len = min( (size_t)(q - p - 1), 63 );
++        memcpy( out[n], p + 1, len );
++        out[n++][len] = 0;
++        p = q;
++    }
++    return n;
++}
++
++/* the comma separated names after "key=" in a URL's query */
++static unsigned int query_list( const char *url, const char *key, char out[][64], unsigned int max )
++{
++    char pattern[64];
++    const char *p, *q;
++    unsigned int n = 0;
++
++    snprintf( pattern, sizeof(pattern), "%s=", key );
++    if (!(p = strstr( url, "?" ))) return 0;
++    if (!(p = strstr( p, pattern ))) return 0;
++    for (p += strlen( pattern ); *p && *p != '&' && n < max; p = q + (*q == ','))
++    {
++        size_t len;
++        for (q = p; *q && *q != ',' && *q != '&'; q++) ;
++        len = min( (size_t)(q - p), 63 );
++        memcpy( out[n], p, len );
++        out[n++][len] = 0;
++        if (!*q || *q == '&') break;
++    }
++    return n;
++}
++
++static const char *setting_value( const char *id, const char *gamertag, char *buf, size_t size )
++{
++    if (!strcmp( id, "Gamertag" ) || !strcmp( id, "GameDisplayName" ) || !strcmp( id, "ModernGamertag" ) ||
++        !strcmp( id, "UniqueModernGamertag" ) || !strcmp( id, "RealNameOverride" ) || !strcmp( id, "RealName" ) ||
++        !strcmp( id, "FirstName" ))
++        return gamertag;
++    if (!strcmp( id, "Gamerscore" ) || !strcmp( id, "TenureLevel" )) return "0";
++    if (!strcmp( id, "AccountTier" )) return "Gold";
++    if (!strcmp( id, "XboxOneRep" )) return "GoodPlayer";
++    if (!strcmp( id, "AgeGroup" )) return "Adult";
++    if (!strcmp( id, "IsQuarantined" ) || !strcmp( id, "ShowUserAsAvatar" )) return "false";
++    if (!strcmp( id, "PreferredColor" ))
++    {
++        snprintf( buf, size, "{\\\"primaryColor\\\":\\\"107c10\\\",\\\"secondaryColor\\\":\\\"0e6b0e\\\",\\\"tertiaryColor\\\":\\\"0b5a0b\\\"}" );
++        return buf;
++    }
++    if (!strcmp( id, "GameDisplayPicRaw" ) || !strcmp( id, "DisplayPic" ) || !strcmp( id, "AppDisplayPicRaw" ) ||
++        !strcmp( id, "PublicGamerpic" ))
++        return "https://images-eds-ssl.xboxlive.com/image?url=default&format=png";
++    return "";
++}
++
++static void add_profile_user( struct sbuf *sb, const char *xuid, const char *gamertag, char settings[][64], unsigned int count )
++{
++    char buf[256];
++    unsigned int i;
++
++    sb_add( sb, "{\"id\":\"%s\",\"hostId\":\"%s\",\"settings\":[", xuid, xuid );
++    for (i = 0; i < count; i++)
++        sb_add( sb, "%s{\"id\":\"%s\",\"value\":\"%s\"}", i ? "," : "", settings[i], setting_value( settings[i], gamertag, buf, sizeof(buf) ) );
++    sb_add( sb, "],\"isSponsoredUser\":false}" );
++}
++
++static void time_string( char *buf, size_t size, int add_days )
++{
++    SYSTEMTIME st;
++    FILETIME ft;
++    ULARGE_INTEGER u;
++
++    GetSystemTimeAsFileTime( &ft );
++    u.LowPart = ft.dwLowDateTime; u.HighPart = ft.dwHighDateTime;
++    u.QuadPart += (ULONGLONG)add_days * 86400 * 10000000ull;
++    ft.dwLowDateTime = u.LowPart; ft.dwHighDateTime = u.HighPart;
++    FileTimeToSystemTime( &ft, &st );
++    snprintf( buf, size, "%04d-%02d-%02dT%02d:%02d:%02d.0000000Z", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond );
++}
++
++/* Answers a request to an Xbox Live host: TRUE with the status and body (malloc'd; may be empty), or FALSE if it is not
++ * one (or the fake is off), when the caller reports no network as before.  req is the request body (NUL terminated). */
++BOOL xbl_fake_response( const WCHAR *method_w, const WCHAR *url_w, const char *req, DWORD *status, char **body, size_t *body_len )
++{
++    char host[128], name[64], xuid[32], issued[40], expires[40], url[1024], path[1024], method[16];
++    char ids[24][64], settings[48][64];
++    struct sbuf sb = { 0 };
++    unsigned int i, n, ns;
++    const char *route = "default";
++    size_t len;
++
++    if (!fake_enabled() || !is_xbox_host( url_w, host, sizeof(host) )) return FALSE;
++
++    WideCharToMultiByte( CP_UTF8, 0, url_w, -1, url, sizeof(url), NULL, NULL );
++    WideCharToMultiByte( CP_UTF8, 0, method_w, -1, method, sizeof(method), NULL, NULL );
++    for (len = 0; url[len] && len < sizeof(path) - 1; len++) path[len] = tolower( (unsigned char)url[len] );
++    path[len] = 0;
++    player_name( name, sizeof(name) );
++    player_xuid( xuid, sizeof(xuid) );
++    time_string( issued, sizeof(issued), 0 );
++    time_string( expires, sizeof(expires), 1 );
++    *status = 200;
++
++    if (!strncmp( host, "images-eds", 10 ))
++    {
++        /* gamer pictures and other artwork: a 1x1 transparent PNG */
++        static const unsigned char png[] =
++        {
++            0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a,0x00,0x00,0x00,0x0d,0x49,0x48,0x44,0x52,0x00,0x00,0x00,0x01,
++            0x00,0x00,0x00,0x01,0x08,0x06,0x00,0x00,0x00,0x1f,0x15,0xc4,0x89,0x00,0x00,0x00,0x0b,0x49,0x44,0x41,
++            0x54,0x78,0x9c,0x63,0x60,0x00,0x02,0x00,0x00,0x05,0x00,0x01,0x7a,0x5e,0xab,0x3f,0x00,0x00,0x00,0x00,
++            0x49,0x45,0x4e,0x44,0xae,0x42,0x60,0x82
++        };
++        route = "image";
++        if (!(sb.data = malloc( sizeof(png) ))) return FALSE;
++        memcpy( sb.data, png, sizeof(png) );
++        sb.len = sizeof(png);
++    }
++    else if (!strncmp( host, "profile.", 8 ))
++    {
++        route = "profile";
++        ns = json_strings( req, "settings", settings, ARRAY_SIZE(settings) );
++        if (!ns) ns = query_list( url, "settings", settings, ARRAY_SIZE(settings) );
++        n = json_strings( req, "userIds", ids, ARRAY_SIZE(ids) );
++        if (!n) { snprintf( ids[0], sizeof(ids[0]), "%s", xuid ); n = 1; }   /* users/xuid(X)/..., users/me/..., users/gt(name)/... */
++        sb_add( &sb, "{\"profileUsers\":[" );
++        for (i = 0; i < n; i++)
++        {
++            if (i) sb_add( &sb, "," );
++            add_profile_user( &sb, ids[i], !strcmp( ids[i], xuid ) ? name : "Player", settings, ns );
++        }
++        sb_add( &sb, "]}" );
++    }
++    else if (!strncmp( host, "userpresence.", 13 ))
++    {
++        route = "presence";
++        if (!strcmp( method, "GET" ) && strstr( path, "/users/xuid(" ))
++            sb_add( &sb, "{\"xuid\":\"%s\",\"state\":\"Online\",\"devices\":[]}", xuid );
++        else if (!strcmp( method, "POST" ) && strstr( path, "/users/batch" ))
++        {
++            n = json_strings( req, "users", ids, ARRAY_SIZE(ids) );
++            if (!n) { snprintf( ids[0], sizeof(ids[0]), "%s", xuid ); n = 1; }
++            sb_add( &sb, "[" );
++            for (i = 0; i < n; i++) sb_add( &sb, "%s{\"xuid\":\"%s\",\"state\":\"Online\",\"devices\":[]}", i ? "," : "", ids[i] );
++            sb_add( &sb, "]" );
++        }
++        /* a presence heartbeat (PUT/POST .../devices/current/titles/current) is answered with an empty 200 */
++    }
++    else if (!strncmp( host, "userstats.", 10 ))
++    {
++        route = "userstats";
++        if (!strcmp( method, "POST" ) && strstr( path, "operation=read" ))
++        {
++            n = json_strings( req, "xuids", ids, ARRAY_SIZE(ids) );
++            if (!n) { snprintf( ids[0], sizeof(ids[0]), "%s", xuid ); n = 1; }
++            sb_add( &sb, "{\"statlistscollection\":[" );
++            for (i = 0; i < n; i++)
++                sb_add( &sb, "%s{\"arrangebyfield\":\"xuid\",\"arrangebyfieldid\":\"%s\",\"stats\":[]}", i ? "," : "", ids[i] );
++            sb_add( &sb, "],\"groups\":[],\"timestamp\":\"%s\"}", issued );
++        }
++        else if (!strcmp( method, "GET" ))
++            sb_add( &sb, "{\"statlistscollection\":[{\"arrangebyfield\":\"xuid\",\"arrangebyfieldid\":\"%s\",\"stats\":[]}],\"groups\":[],\"timestamp\":\"%s\"}", xuid, issued );
++    }
++    else if (!strncmp( host, "achievements.", 13 ))
++    {
++        route = "achievements";
++        if (!strcmp( method, "GET" ))
++            sb_add( &sb, "{\"achievements\":[],\"pagingInfo\":{\"continuationToken\":null,\"totalRecords\":0}}" );
++    }
++    else if (!strncmp( host, "social.", 7 ) || !strncmp( host, "peoplehub.", 10 ))
++    {
++        route = "social";
++        if (strstr( path, "/summary" ))
++            sb_add( &sb, "{\"targetFollowingCount\":0,\"targetFollowerCount\":0,\"isCallerFollowingTarget\":false,\"isTargetFollowingCaller\":false,"
++                         "\"hasCallerMarkedTargetAsFavorite\":false,\"hasCallerMarkedTargetAsIdentityShared\":false,\"legacyFriendStatus\":\"\","
++                         "\"availablePeopleSlots\":null,\"recentChangeCount\":0,\"watermark\":\"\"}" );
++        else if (!strcmp( method, "GET" ) || strstr( path, "/people" ))
++            sb_add( &sb, "{\"people\":[],\"totalCount\":0}" );
++    }
++    else if (!strncmp( host, "titlehub.", 9 ))
++    {
++        route = "titlehub";
++        sb_add( &sb, "{\"xuid\":\"%s\",\"titles\":[]}", xuid );
++    }
++    else if (!strncmp( host, "privacy.", 8 ))
++    {
++        route = "privacy";
++        if (strstr( path, "/batch" )) sb_add( &sb, "{\"responses\":[]}" );
++        else sb_add( &sb, "{\"isAllowed\":true,\"reasons\":[]}" );
++    }
++    else if (!strncmp( host, "titlestorage.", 13 ))
++    {
++        route = "titlestorage";
++        if (!strcmp( method, "GET" ))
++        {
++            *status = 404;   /* nothing stored in the cloud yet */
++            sb_add( &sb, "{\"code\":404,\"message\":\"Not found\"}" );
++        }
++    }
++    else if (!strncmp( host, "user.auth.", 10 ) || !strncmp( host, "xsts.auth.", 10 ) || !strncmp( host, "device.auth.", 12 ) ||
++             !strncmp( host, "title.auth.", 11 ))
++    {
++        route = "auth";
++        sb_add( &sb, "{\"IssueInstant\":\"%s\",\"NotAfter\":\"%s\",\"Token\":\"offline-token\",\"DisplayClaims\":{\"xui\":[{\"gtg\":\"%s\","
++                     "\"xid\":\"%s\",\"uhs\":\"%s\",\"agg\":\"Adult\",\"usr\":\"\",\"utr\":\"\",\"prv\":\"\"}]}}",
++                 issued, expires, name, xuid, xuid );
++    }
++    else if (!strncmp( host, "sessiondirectory.", 17 ) || !strncmp( host, "multiplayeractivity.", 20 ))
++    {
++        route = "sessions";
++        /* a session the app creates or joins comes back as it was sent, as the service's first revision of it */
++        if (req && req[0] == '{' && (!strcmp( method, "PUT" ) || !strcmp( method, "POST" )))
++        {
++            sb_add( &sb, "{\"contractVersion\":107,\"correlationId\":\"00000000-0000-0000-0000-000000000001\",\"branch\":\"00000000-0000-0000-0000-000000000002\","
++                         "\"changeNumber\":1,\"startTime\":\"%s\",\"nextTimer\":\"%s\",\"members\":{}", issued, expires );
++            if (strstr( req, "\"properties\"" )) sb_add( &sb, ",\"properties\":{}" );
++            sb_add( &sb, "}" );
++        }
++        else if (!strcmp( method, "GET" )) sb_add( &sb, "{\"results\":[]}" );
++    }
++    else if (!strcmp( method, "GET"))
++        sb_add( &sb, "{}" );
++
++    if (env_set( "WINE_UWP_XBL_LOG" ))
++        fprintf( stderr, "xbl_fake: %s %s -> %lu %s (%lu bytes)\n", method, url, (unsigned long)*status, route, (unsigned long)sb.len );
++    TRACE( "%s %s -> %lu (%s), %lu bytes\n", method, debugstr_a(url), (unsigned long)*status, route, (unsigned long)sb.len );
++    if (!sb.data) sb.data = calloc( 1, 1 );
++    *body = sb.data;
++    *body_len = sb.len;
++    return TRUE;
++}
+diff --git a/dlls/twinapi.appcore/user_statics.c b/dlls/twinapi.appcore/user_statics.c
+index 340c193..a77fef0 100644
+--- a/dlls/twinapi.appcore/user_statics.c
++++ b/dlls/twinapi.appcore/user_statics.c
+@@ -103,7 +103,114 @@ static HRESULT user_list_op(void **op)
+     if (FAILED(hr)) return hr;
+     return completed_ptr_operation(v, op);
+ }
+-static HRESULT WINAPI us_CreateWatcher(void *i, void **w) { FIXME("User::CreateWatcher stub\n"); *w = NULL; return E_NOTIMPL; }
++/* ---- UserWatcher: Start raises Added for the one user, then Enumerated (what Xbox Live's sign-in waits for) ----
++ * IUserWatcher: 6 Status, 7 Start, 8 Stop, then an add/remove pair for each of Added, AuthenticationStatusChanged,
++ * AuthenticationStatusChanging, Enumerated, Removed, Stopped, Updated (slots 9 to 22). Handlers are run on their own thread, as
++ * Windows runs them, since a handler may wait for Start to return. */
++enum { EVT_ADDED, EVT_AUTH_CHANGED, EVT_AUTH_CHANGING, EVT_ENUMERATED, EVT_REMOVED, EVT_STOPPED, EVT_UPDATED, EVT_COUNT };
++#define MAX_WATCHER_HANDLERS 4
++struct uwatcher
++{
++    const void *const *lpVtbl;
++    INT32 status;   /* 0 Created, 1 Started, 2 EnumerationCompleted, 3 Stopped */
++    struct { void *handler; INT64 token; } handlers[EVT_COUNT][MAX_WATCHER_HANDLERS];
++    CRITICAL_SECTION cs;
++};
++struct changed_args { const void *const *lpVtbl; void *user; };
++static HRESULT WINAPI ca_get_User(struct changed_args *a, void **v) { *v = a->user; return S_OK; }
++static const void *const changed_args_vtbl[] = { vi_QI, vi_AddRef, vi_Release, vi_GetIids, vi_GetRuntimeClassName, vi_GetTrustLevel, ca_get_User };
++
++static LONG watcher_token_counter;
++static HRESULT watcher_add(struct uwatcher *w, int evt, void *handler, EventRegistrationToken *token)
++{
++    int i;
++    token->value = InterlockedIncrement(&watcher_token_counter);
++    if (!handler) return S_OK;
++    EnterCriticalSection(&w->cs);
++    for (i = 0; i < MAX_WATCHER_HANDLERS; i++)
++        if (!w->handlers[evt][i].handler)
++        {
++            ((ULONG (WINAPI *)(void *))(*(void ***)handler)[1])(handler);
++            w->handlers[evt][i].handler = handler; w->handlers[evt][i].token = token->value;
++            break;
++        }
++    LeaveCriticalSection(&w->cs);
++    return S_OK;
++}
++static HRESULT watcher_remove(struct uwatcher *w, int evt, EventRegistrationToken token)
++{
++    int i;
++    EnterCriticalSection(&w->cs);
++    for (i = 0; i < MAX_WATCHER_HANDLERS; i++)
++        if (w->handlers[evt][i].handler && w->handlers[evt][i].token == token.value)
++        {
++            ((ULONG (WINAPI *)(void *))(*(void ***)w->handlers[evt][i].handler)[2])(w->handlers[evt][i].handler);
++            w->handlers[evt][i].handler = NULL;
++        }
++    LeaveCriticalSection(&w->cs);
++    return S_OK;
++}
++static void watcher_raise(struct uwatcher *w, int evt, void *args)
++{
++    void *list[MAX_WATCHER_HANDLERS];
++    int i, n = 0;
++    EnterCriticalSection(&w->cs);
++    for (i = 0; i < MAX_WATCHER_HANDLERS; i++) if (w->handlers[evt][i].handler) list[n++] = w->handlers[evt][i].handler;
++    LeaveCriticalSection(&w->cs);
++    TRACE("raising event %d for %d handlers.\n", evt, n);
++    for (i = 0; i < n; i++)
++        ((HRESULT (WINAPI *)(void *, void *, void *))(*(void ***)list[i])[3])(list[i], w, args);
++}
++static DWORD WINAPI watcher_thread(void *arg)
++{
++    struct uwatcher *w = arg;
++    struct changed_args *args = calloc(1, sizeof(*args));
++    if (args) { args->lpVtbl = changed_args_vtbl; args->user = offline_user(); }
++    Sleep(10);
++    if (args) watcher_raise(w, EVT_ADDED, args);
++    w->status = 2;
++    watcher_raise(w, EVT_ENUMERATED, NULL);
++    return 0;
++}
++static HRESULT WINAPI uw_Status(struct uwatcher *w, INT32 *v) { *v = w->status; return S_OK; }
++static HRESULT WINAPI uw_Start(struct uwatcher *w)
++{
++    HANDLE thread;
++    TRACE("UserWatcher::Start\n");
++    if (w->status == 1 || w->status == 2) return S_OK;
++    w->status = 1;
++    if ((thread = CreateThread(NULL, 0, watcher_thread, w, 0, NULL))) CloseHandle(thread);
++    return S_OK;
++}
++static HRESULT WINAPI uw_Stop(struct uwatcher *w)
++{
++    TRACE("UserWatcher::Stop\n");
++    w->status = 3;
++    watcher_raise(w, EVT_STOPPED, NULL);
++    return S_OK;
++}
++#define WATCHER_EVENT(name, idx) \
++    static HRESULT WINAPI uw_add_##name(struct uwatcher *w, void *h, EventRegistrationToken *t) { return watcher_add(w, idx, h, t); } \
++    static HRESULT WINAPI uw_remove_##name(struct uwatcher *w, EventRegistrationToken t) { return watcher_remove(w, idx, t); }
++WATCHER_EVENT(Added, EVT_ADDED) WATCHER_EVENT(AuthChanged, EVT_AUTH_CHANGED) WATCHER_EVENT(AuthChanging, EVT_AUTH_CHANGING)
++WATCHER_EVENT(Enumerated, EVT_ENUMERATED) WATCHER_EVENT(Removed, EVT_REMOVED) WATCHER_EVENT(Stopped, EVT_STOPPED)
++WATCHER_EVENT(Updated, EVT_UPDATED)
++static const void *const watcher_vtbl[] = { vi_QI, vi_AddRef, vi_Release, vi_GetIids, vi_GetRuntimeClassName, vi_GetTrustLevel,
++    uw_Status, uw_Start, uw_Stop,
++    uw_add_Added, uw_remove_Added, uw_add_AuthChanged, uw_remove_AuthChanged, uw_add_AuthChanging, uw_remove_AuthChanging,
++    uw_add_Enumerated, uw_remove_Enumerated, uw_add_Removed, uw_remove_Removed, uw_add_Stopped, uw_remove_Stopped,
++    uw_add_Updated, uw_remove_Updated };
++
++static HRESULT WINAPI us_CreateWatcher(void *i, void **w)
++{
++    struct uwatcher *watcher = calloc(1, sizeof(*watcher));
++    TRACE("User::CreateWatcher\n");
++    if (!watcher) return E_OUTOFMEMORY;
++    watcher->lpVtbl = watcher_vtbl;
++    InitializeCriticalSection(&watcher->cs);
++    *w = watcher;
++    return S_OK;
++}
+ static HRESULT WINAPI us_FindAllAsync(void *i, void **op)
+ { TRACE("User::FindAllAsync\n"); return user_list_op(op); }
+ static HRESULT WINAPI us_FindAllAsyncByType(void *i, INT32 type, void **op)
+diff --git a/dlls/twinapi.appcore/user_gen.c b/dlls/twinapi.appcore/user_gen.c
+index d30b5cf..1ec7767 100644
+--- a/dlls/twinapi.appcore/user_gen.c
++++ b/dlls/twinapi.appcore/user_gen.c
+@@ -78,12 +78,14 @@ static HRESULT WINAPI user_i_get_NonRoamableId(IUser *iface, HSTRING *value)
+ {
+     struct user *impl __attribute__((unused)) = impl_from_user_i(iface);
+     const WCHAR *id = get_xbox_identity()->user_id;
++    TRACE("NonRoamableId -> %s\n", debugstr_w(id));
+     return WindowsCreateString(id, wcslen(id), value);
+ }
+ 
+ static HRESULT WINAPI user_i_get_AuthenticationStatus(IUser *iface, __x_ABI_CWindows_CSystem_CUserAuthenticationStatus *value)
+ {
+     struct user *impl __attribute__((unused)) = impl_from_user_i(iface);
++    TRACE("AuthenticationStatus -> LocallyAuthenticated\n");
+     *value = UserAuthenticationStatus_LocallyAuthenticated;
+     return S_OK;
+ }
+diff --git a/dlls/twinapi.appcore/xbox_identity.c b/dlls/twinapi.appcore/xbox_identity.c
+index 279196b..ba999e4 100644
+--- a/dlls/twinapi.appcore/xbox_identity.c
++++ b/dlls/twinapi.appcore/xbox_identity.c
+@@ -35,6 +35,9 @@ static BOOL CALLBACK init_identity(INIT_ONCE *once, void *param, void **ctx)
+     swprintf(identity.user_id, ARRAY_SIZE(identity.user_id), L"%I64u", 2000000000000000ull + hash % 1000000000000000ull);
+     swprintf(identity.email, ARRAY_SIZE(identity.email), L"%s@localhost.invalid", identity.gamertag);
+     TRACE("offline identity: gamertag %s, id %s\n", debugstr_w(identity.gamertag), debugstr_w(identity.user_id));
++    /* for the fake Xbox Live in msxml3, which answers requests for this player */
++    SetEnvironmentVariableW(L"WINE_UWP_XUID", identity.user_id);
++    if (!GetEnvironmentVariableW(L"WINE_UWP_GAMERTAG", name, ARRAY_SIZE(name))) SetEnvironmentVariableW(L"WINE_UWP_GAMERTAG", identity.gamertag);
+     return TRUE;
+ }
+ 
+diff --git a/dlls/ws2_32/socket.c b/dlls/ws2_32/socket.c
+index b398d80..7c4516d 100644
+--- a/dlls/ws2_32/socket.c
++++ b/dlls/ws2_32/socket.c
+@@ -28,6 +28,8 @@
+ 
+ #include "ws2_32_private.h"
+ 
++extern BOOL net_blocked_addr( const struct sockaddr *addr );
++
+ #define FILE_USE_FILE_POINTER_POSITION ((LONGLONG)-2)
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(winsock);
+@@ -1146,6 +1148,12 @@ static int WS2_sendto( SOCKET s, WSABUF *buffers, DWORD buffer_count, DWORD *ret
+            "addr_len %d, overlapped %p, completion %p\n",
+            s, buffers, buffer_count, flags, addr, addr_len, overlapped, completion );
+ 
++    if (net_blocked_addr( addr ))
++    {
++        SetLastError( WSAENETUNREACH );
++        return SOCKET_ERROR;
++    }
++
+     if (!is_valid_socket( s ))
+     {
+         SetLastError( WSAENOTSOCK );
+@@ -1376,6 +1384,13 @@ int WINAPI connect( SOCKET s, const struct sockaddr *addr, int len )
+ 
+     TRACE( "socket %#Ix, addr %s, len %d\n", s, debugstr_sockaddr(addr), len );
+ 
++    if (net_blocked_addr( addr ))
++    {
++        TRACE( "WINE_UWP_BLOCK_NET: connect refused.\n" );
++        SetLastError( WSAENETUNREACH );
++        return -1;
++    }
++
+     if (!(sync_event = get_sync_event())) return -1;
+ 
+     if (!(params = malloc( sizeof(*params) + len )))
+@@ -1429,6 +1444,12 @@ static BOOL WINAPI WS2_ConnectEx( SOCKET s, const struct sockaddr *name, int nam
+     TRACE( "socket %#Ix, ptr %p %s, length %d, send_buffer %p, send_len %lu, overlapped %p\n",
+            s, name, debugstr_sockaddr(name), namelen, send_buffer, send_len, overlapped );
+ 
++    if (net_blocked_addr( name ))
++    {
++        SetLastError( WSAENETUNREACH );
++        return FALSE;
++    }
++
+     if (!overlapped)
+     {
+         SetLastError( WSA_INVALID_PARAMETER );
+diff --git a/dlls/ws2_32/protocol.c b/dlls/ws2_32/protocol.c
+index 860d220..76b667f 100644
+--- a/dlls/ws2_32/protocol.c
++++ b/dlls/ws2_32/protocol.c
+@@ -70,6 +70,42 @@ static BOOL is_offline_host( const char *name )
+     return packaged;
+ }
+ 
++/* WINE_UWP_BLOCK_NET=1: the app has no network beyond this computer. For apps that play better offline (Microsoft's
++ * casual games keep retrying their Xbox Live and ad services): names other than the local ones do not resolve, and
++ * connecting or sending to any address other than loopback fails as it does with the network cable out. */
++static BOOL net_blocked(void)
++{
++    static int blocked = -1;
++    if (blocked == -1)
++    {
++        char value[4];
++        blocked = GetEnvironmentVariableA( "WINE_UWP_BLOCK_NET", value, sizeof(value) ) && value[0] && value[0] != '0';
++    }
++    return blocked;
++}
++
++BOOL net_blocked_addr( const struct sockaddr *addr )
++{
++    if (!net_blocked() || !addr) return FALSE;
++    if (addr->sa_family == AF_INET)
++        return (((const struct sockaddr_in *)addr)->sin_addr.s_addr & 0xff) != 127;
++    if (addr->sa_family == AF_INET6)
++    {
++        const struct sockaddr_in6 *in6 = (const struct sockaddr_in6 *)addr;
++        const BYTE *b = in6->sin6_addr.u.Byte;
++        int i;
++        for (i = 0; i < 15; i++) if (b[i]) return TRUE;
++        return b[15] != 1;
++    }
++    return FALSE;   /* AF_UNIX and the like stay on this computer */
++}
++
++static BOOL net_blocked_name( const char *name )
++{
++    if (!net_blocked() || !name || !name[0]) return FALSE;
++    return _stricmp( name, "localhost" ) && _stricmp( name, "localhost." ) && strcmp( name, "127.0.0.1" ) && strcmp( name, "::1" );
++}
++
+ /* call Unix getaddrinfo, allocating a large enough buffer */
+ static int do_getaddrinfo( const char *node, const char *service,
+                            const struct addrinfo *hints, struct addrinfo **info )
+@@ -300,7 +336,7 @@ int WINAPI getaddrinfo( const char *node, const char *service,
+         return WSAHOST_NOT_FOUND;
+     }
+ 
+-    if (is_offline_host( node ))
++    if (is_offline_host( node ) || net_blocked_name( node ))
+     {
+         SetLastError( WSAHOST_NOT_FOUND );
+         return WSAHOST_NOT_FOUND;
+@@ -1084,7 +1120,7 @@ struct hostent * WINAPI gethostbyname( const char *name )
+         return NULL;
+     }
+ 
+-    if (is_offline_host( name ))
++    if (is_offline_host( name ) || net_blocked_name( name ))
+     {
+         SetLastError( WSAHOST_NOT_FOUND );
+         return NULL;
