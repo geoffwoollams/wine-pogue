@@ -13,6 +13,13 @@ if [ ! -d "$BUILD/src/dxvk/.git" ]; then
     git -C "$BUILD/src/dxvk" submodule update -q --init --recursive
 fi
 cd "$BUILD/src/dxvk"
+# A tree at another DXVK_COMMIT (wine-uwp moved to a newer DXVK): fetch and start again from it, unpatched
+if [ "$(git rev-parse HEAD)" != "$DXVK_COMMIT" ]; then
+    info "Switching the DXVK source to $DXVK_COMMIT"
+    git cat-file -e "$DXVK_COMMIT^{commit}" 2>/dev/null || git fetch -q origin
+    git reset -q --hard && git clean -fdq && git checkout -q "$DXVK_COMMIT"
+    git submodule update -q --init --recursive
+fi
 if [ -z "$(git status --porcelain --ignore-submodules)" ]; then
     info "Applying DXVK patch"
     for p in "$REPO"/patches/dxvk/*.patch; do git apply "$p" || die "patch failed: $p"; done

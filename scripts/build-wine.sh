@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds Wine 11.22 with the patches in patches/wine/ inside a Debian container and installs it to build/wine-root.
+# Builds Wine (WINE_TAG in common.sh) with the patches in patches/wine/ inside a Debian container and installs it to build/wine-root.
 # Usage: scripts/build-wine.sh [-j jobs]
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
@@ -13,6 +13,12 @@ if [ ! -d "$BUILD/src/wine/.git" ]; then
     git clone --depth 1 --branch "$WINE_TAG" "$WINE_GIT" "$BUILD/src/wine"
 fi
 cd "$BUILD/src/wine"
+# A tree from an older WINE_TAG (wine-uwp moved to a newer Wine): fetch the new tag and start again from it, unpatched
+if [ "$(git rev-parse -q --verify "$WINE_TAG^{commit}" 2>/dev/null)" != "$(git rev-parse HEAD)" ]; then
+    info "Switching the Wine source to $WINE_TAG"
+    git rev-parse -q --verify "$WINE_TAG^{commit}" >/dev/null || git fetch -q --depth 1 origin tag "$WINE_TAG"
+    git reset -q --hard && git clean -fdq && git checkout -q --detach "$WINE_TAG"
+fi
 if [ -z "$(git status --porcelain)" ]; then
     info "Applying Wine patches"
     for p in "$REPO"/patches/wine/*.patch; do git apply --index "$p" || die "patch failed: $p"; done
@@ -21,7 +27,7 @@ else
 fi
 
 # Wine's version (wine --version, winecfg) comes from git describe in the source tree: an annotated tag on the same
-# commit, newer than Wine's own, makes it wine-11.22-uwp5
+# commit, newer than Wine's own, makes it e.g. wine-11.23-uwp9
 if [ "$(git describe HEAD 2>/dev/null)" != "wine-$RELEASE_VERSION" ]; then
     git -c user.name=wine-uwp -c user.email=wine-uwp@localhost tag -a -f "wine-$RELEASE_VERSION" -m "wine-uwp $RELEASE_VERSION" HEAD >/dev/null
 fi
@@ -34,7 +40,8 @@ docker run --rm -u "$(id -u):$(id -g)" -v "$BUILD:/build" -w /build/obj/wine win
     set -e
     # 64-bit Wine with WoW64 (i386 PE DLLs in syswow64): 32-bit programs, such as most game installers, run too,
     # without any 32-bit libraries on the host. A build tree configured before (64-bit only) is configured again.
-    if [ ! -f Makefile ] || ! grep -q -- '--enable-archs=i386,x86_64' config.status; then
+    # Configured again too when configure is newer (a new Wine version).
+    if [ ! -f Makefile ] || ! grep -q -- '--enable-archs=i386,x86_64' config.status || [ /build/src/wine/configure -nt config.status ]; then
         /build/src/wine/configure --enable-archs=i386,x86_64 --without-oss --without-gstreamer > configure.log
     fi
     make -j$JOBS > make.log 2>&1 || { tail -30 make.log; exit 1; }

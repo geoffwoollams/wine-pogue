@@ -1,8 +1,8 @@
 # wine-uwp
 
-Run **UWP (Microsoft Store) apps and games** on Linux with a patched Wine 11.22 (development release).
+Run **UWP (Microsoft Store) apps and games** on Linux with a patched Wine 11.23 (development release).
 
-UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplication`, get a `CoreWindow`, and read their identity, storage, licence and sign-in from WinRT classes that Wine 11.22 mostly lacks. This project adds the missing pieces, without touching the app's files:
+UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplication`, get a `CoreWindow`, and read their identity, storage, licence and sign-in from WinRT classes that Wine 11.23 mostly lacks. This project adds the missing pieces, without touching the app's files:
 
 - a `CoreApplication`/`CoreWindow` host (window with the app's own icon, fullscreen, lifecycle, keyboard, and mouse input including pointer events, raw mouse motion for mouse look and a hideable cursor)
 - package identity read from the app's `AppxManifest.xml`
@@ -209,7 +209,7 @@ Local files and settings are written where Windows would put them, inside the pr
 - **Offline only.** You are signed in as your Linux user name; there is no Xbox Live. Multiplayer and LAN may work for some games.
 - **No add-ons.** Wine has no Store client, so only the app's own licence is reported; add-ons and DLC that require a licence are unavailable.
 - **Xbox cloud saves stay on this PC.** Nothing is synchronised with Xbox Live, so saves from Windows or Xbox do not appear, and the reverse.
-- **The screen can still blank.** `DisplayRequest` asks Wine to keep the display on, but Wine 11.22 does not pass that on to the desktop, so a screensaver or display power-off may still happen.
+- **The screen can still blank.** `DisplayRequest` asks Wine to keep the display on, but Wine 11.23 does not pass that on to the desktop, so a screensaver or display power-off may still happen.
 - **Fullscreen or windowed is chosen at launch.** The window is created borderless at your screen's resolution, or as a 1280x720 window with a title bar with `WINE_CORE_WINDOWED=1` or when the app last asked to launch windowed (its `PreferredLaunchWindowingMode`, which casual games such as Minesweeper set; it is kept per app in `HKCU\Software\Wine\WindowsRuntime\Packages\<package name>`). Its style is not changed while you play, because resizing a mapped window under its Vulkan swapchain can leave it without mouse input under XWayland. An app's own windowed-mode option may lose the mouse the same way; set `WINE_CORE_WINDOWED=1` instead.
 - **Resource strings.** `ms-resource:` names in the manifest are not resolved (no `resources.pri` support), so an app with such a display name gets its package name as the window title.
 - **D3D12 and D3D11 only.** The graphics setup covers D3D12 (vkd3d-proton) and D3D11 (DXVK, tested with Minecraft and the Unity games); other renderers on a CoreWindow are untested.
@@ -259,10 +259,10 @@ For maintainers. After building (see above) and committing, with GE-Proton 11-14
 ```bash
 scripts/build-wine.sh
 scripts/package-release.sh
-gh release create 11.22-uwp5 --title wine-11.22-uwp5 dist/wine-uwp-x86_64.tar.xz dist/wine-uwp-x86_64.tar.xz.sha256 --notes-file dist/NOTES.md
+gh release create 11.23-uwp9 --title wine-11.23-uwp9 dist/wine-uwp-x86_64.tar.xz dist/wine-uwp-x86_64.tar.xz.sha256 --notes-file dist/NOTES.md
 ```
 
-**Version numbers** look like `11.22-uwp4`: the Wine release the patches are based on, then wine-uwp's own version, a whole number. Raise `UWP_VERSION` in `scripts/common.sh` by one for each GitHub release (`4`, `5`, ...; releases before 4 were `3.0`, `v2.1` and so on) and change `WINE_TAG` when moving to a newer Wine; `RELEASE_VERSION` is made from both. `build-wine.sh` tags its source checkout so that `wine --version` reports `wine-11.22-uwp4`, and `package-release.sh` refuses a build whose version doesn't match. The download keeps the same file name, `wine-uwp-x86_64.tar.xz`, in every release, which is what lets `fetch-release.sh` find the latest one.
+**Version numbers** look like `11.23-uwp9`: the Wine release the patches are based on, then wine-uwp's own version, a whole number. Raise `UWP_VERSION` in `scripts/common.sh` by one for each GitHub release (`4`, `5`, ...; releases before 4 were `3.0`, `v2.1` and so on) and change `WINE_TAG` when moving to a newer Wine; `RELEASE_VERSION` is made from both. `build-wine.sh` tags its source checkout so that `wine --version` reports `wine-11.23-uwp9`, and `package-release.sh` refuses a build whose version doesn't match. The download keeps the same file name, `wine-uwp-x86_64.tar.xz`, in every release, which is what lets `fetch-release.sh` find the latest one.
 
 The archive contains the Wine install tree, DXVK's `dxgi.dll`, `d3d11.dll` and `d3d10core.dll` (D3D11 games and XAML's Direct2D drawing need them with that dxgi), the four component DLLs (`d3d12.dll`, `d3d12core.dll`, `wintypes.dll`, `windows.storage.dll`), the licence texts, `SOURCE.txt` (where to get every part's source) and a copy of `patches/`, `docker/` and `scripts/` (the recipe that built it). The script refuses to run with uncommitted changes in those folders, and refuses a Wine build containing add-on unlocking code.
 
@@ -284,7 +284,7 @@ This is not legal advice. The LGPL requires that anyone who gets the binaries ca
 ## Repository layout
 
 ```
-patches/wine/   patches against the wine-11.22 tag (apply in order with git apply): 0001-0007 the UWP host and
+patches/wine/   patches against the wine-11.23 tag (apply in order with git apply): 0001-0007 the UWP host and
                 services (0004 replaces Wine's stub CoreApplication factory; 0007's JsonObject works with Wine's
                 JsonValue and JsonArray), 0008 CurrentApp, 0009 DisplayRequest, 0010 GameSaveProvider,
                 0011 class registration (CoreWindow and DisplayInformation come from twinapi.appcore, not Wine's
@@ -347,7 +347,7 @@ patches/wine/   patches against the wine-11.22 tag (apply in order with git appl
                 CreateFileAsync make missing parent folders, GetFoldersAsync/GetFilesAsync/GetItemsAsync, and
                 IStorageItemProperties (launch data such as mcg\user_data\Guest\launch_data was never written), 0118
                 IStorageFolder2.TryGetItemAsync (their ad-consent files), GetItemAsync and deleting a folder
-patches/dxvk/   patches against DXVK f90f1bf1 (v3.1.1-235): CoreWindow and composition swap chains (shown in
+patches/dxvk/   patches against DXVK v3.2: CoreWindow and composition swap chains (shown in
                 the core window for XAML apps, windowless otherwise)
 docker/         build containers
 apps/           optional per-app settings
