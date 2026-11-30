@@ -64,7 +64,7 @@ scripts/run-app.sh /path/to/MyGame.appx
 
 ## Build from source instead
 
-Needs Docker (the build runs in a Debian container, so you don't need Wine's build dependencies), about 10 GB of disk, and **GE-Proton 11-14** (for vkd3d-proton and two WinRT DLLs) installed where Steam or Lutris keeps compatibility tools, for example with ProtonUp-Qt, or anywhere if you set `GE_PROTON=/path/to/GE-Proton11-14`.
+Needs Docker (the build runs in a Debian container, so you don't need Wine's build dependencies), about 10 GB of disk, and **GE-Proton 11-15** (for vkd3d-proton and two WinRT DLLs) installed where Steam or Lutris keeps compatibility tools, for example with ProtonUp-Qt, or anywhere if you set `GE_PROTON=/path/to/GE-Proton11-15`.
 
 ```bash
 git clone https://github.com/geoffwoollams/wine-uwp.git
@@ -196,7 +196,7 @@ tests/xaml/run.sh
 | `UWP_LAUNCHER_EXEC=...` | The command launchers made by `setup-prefix.sh` run, followed by the package name (default: this repo's `run-app.sh`); UWP Launcher sets it to its own `--run` |
 | `UWP_PREFIX`, `UWP_DATA_DIR`, `UWP_LOGS`, `UWP_BUILD_DIR` | Move the shared prefix, data, logs or build folders |
 | `UWP_RELEASE_REPO` | GitHub `owner/repo` that `fetch-release.sh` downloads from (default: this project) |
-| `GE_PROTON` | Path to GE-Proton 11-14 when building from source, if it isn't found automatically |
+| `GE_PROTON` | Path to GE-Proton 11-15 when building from source, if it isn't found automatically |
 
 To set any of these for one app only, put `export` lines in `~/.local/share/wine-uwp/apps/<package name>.env` (or `<package name>@<slot>.env` for a [version kept apart](#set-up-an-app)): `run-app.sh` reads it after the repo's [`apps/<package name>.conf`](apps/README.md), so it wins, and launchers use it too. For example `export WINE_CORE_WINDOWED=1`.
 
@@ -254,7 +254,7 @@ Each run writes `~/.local/share/wine-uwp/logs/run-<package>-<time>.log` (`run-<p
 
 ## Publishing a release
 
-For maintainers. After building (see above) and committing, with GE-Proton 11-14 installed:
+For maintainers. After building (see above) and committing, with GE-Proton 11-15 installed:
 
 ```bash
 scripts/build-wine.sh
