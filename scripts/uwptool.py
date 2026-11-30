@@ -52,6 +52,8 @@ BLOCKMAP_NS = ("{http://schemas.microsoft.com/appx/2015/blockmap}", "{http://sch
 WINE_CLASSES = {
     "uwp-wintypes.dll": ["Windows.Storage.Streams.DataReader"],
     "windows.storage.dll": ["Windows.Storage.Streams.InMemoryRandomAccessStream"],
+    # URL query decoding for link activation (Uri.QueryParsed); older prefixes lack the registration
+    "iertutil.dll": ["Windows.Foundation.WwwFormUrlDecoder"],
     # stand-ins for managed WinRT components that Windows hosts with its own CLRHost.dll (not in the package)
     "wpnapps.dll": ["NotificationsExtensions.TileContent.TileContentFactory", "GA.GoogleAnalytics"],
 }
@@ -119,6 +121,16 @@ def vclibs(source, dest):
 
 
 # ---- framework packages ----
+
+def strip_comments(xml):
+    """The manifest without its XML comments: a commented-out <PackageDependency> or extension isn't declared."""
+    return re.sub(r"<!--.*?-->", "", xml, flags=re.S)
+
+
+def read_manifest(path, **kw):
+    with open(path, encoding="utf-8", **kw) as f:
+        return strip_comments(f.read())
+
 
 def manifest_identity(manifest):
     ident = re.search(r"<Identity\b([^>]*)>", manifest)
@@ -199,7 +211,7 @@ SYSTEM_DLLS = {"mrt100.dll": "Microsoft.NET.Native.Runtime."}
 
 def matched_frameworks(package_dir, store):
     """[(name, min version, store folder or None)] for the package's dependencies"""
-    manifest = open(os.path.join(package_dir, "AppxManifest.xml"), encoding="utf-8").read()
+    manifest = read_manifest(os.path.join(package_dir, "AppxManifest.xml"))
     have = os.listdir(store) if os.path.isdir(store) else []
     result = []
     for dep in re.findall(r"<PackageDependency\b([^>]*)>", manifest):
@@ -434,13 +446,13 @@ def package_reg_key(package, cls):
 
 def registry(game_dir, app_dir, store=None):
     out = ["REGEDIT4", ""]
-    manifest = open(os.path.join(game_dir, "AppxManifest.xml"), encoding="utf-8").read()
+    manifest = read_manifest(os.path.join(game_dir, "AppxManifest.xml"))
     package = re.search(r"<Identity\b[^>]*\bName=\"([^\"]+)\"", manifest).group(1)
     # the frameworks' own classes too: their DLLs are linked into the app's folder
     if store:
         for _, _, folder in matched_frameworks(game_dir, store):
             if folder:
-                manifest += open(os.path.join(store, folder, "AppxManifest.xml"), encoding="utf-8", errors="replace").read()
+                manifest += read_manifest(os.path.join(store, folder, "AppxManifest.xml"), errors="replace")
     for server in re.findall(r"<InProcessServer>(.*?)</InProcessServer>", manifest, re.S):
         dll = re.search(r"<Path>([^<]+)</Path>", server).group(1)
         for cls in re.findall(r'ActivatableClassId="([^"]+)"', server):
@@ -909,7 +921,7 @@ def package_family(manifest):
 
 def app_details(package_dir):
     """Everything a front end shows about a package folder, as a dict."""
-    manifest = open(os.path.join(package_dir, "AppxManifest.xml"), encoding="utf-8").read()
+    manifest = read_manifest(os.path.join(package_dir, "AppxManifest.xml"))
     visual = re.search(r"<(?:\w+:)?VisualElements\b[^>]*>", manifest)
     visual = visual.group(0) if visual else ""
     tile = re.search(r"<(?:\w+:)?DefaultTile\b[^>]*>", manifest)

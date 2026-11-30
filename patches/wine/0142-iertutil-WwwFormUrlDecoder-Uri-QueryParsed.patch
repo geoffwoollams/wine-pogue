@@ -1,0 +1,449 @@
+Subject: iertutil: Windows.Foundation.WwwFormUrlDecoder, and Uri.QueryParsed
+
+- The decoder splits a URL query into name/value pairs (percent escapes as UTF-8, + as a space): GetFirstValueByName, and
+  the entries as IVectorView and IIterable of IWwwFormUrlDecoderEntry. Minecraft reads the query of the
+  minecraft://?addExternalServer=... link it is started with through it, and failed without the class.
+
+diff --git a/dlls/iertutil/main.c b/dlls/iertutil/main.c
+index 0ad7e38..9f56d78 100644
+--- a/dlls/iertutil/main.c
++++ b/dlls/iertutil/main.c
+@@ -18,6 +18,7 @@
+ 
+ #include "private.h"
+ #include "iertutil_classes.h"
++#include "www_form.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(iertutil);
+ 
+@@ -203,8 +204,16 @@ static HRESULT STDMETHODCALLTYPE uri_Query(IUriRuntimeClass *iface, HSTRING *val
+ static HRESULT STDMETHODCALLTYPE uri_QueryParsed(IUriRuntimeClass *iface,
+                                                  IWwwFormUrlDecoderRuntimeClass **decoder)
+ {
+-    FIXME("iface %p, decoder %p stub!\n", iface, decoder);
+-    return E_NOTIMPL;
++    struct uri *impl = impl_from_IUriRuntimeClass(iface);
++    BSTR query;
++    HRESULT hr;
++
++    TRACE("iface %p, decoder %p.\n", iface, decoder);
++
++    if (FAILED(hr = IUri_GetPropertyBSTR(impl->uri, Uri_PROPERTY_QUERY, &query, 0))) return hr;
++    hr = www_form_decoder_create(SysStringLen(query) ? query : L"", (void **)decoder);
++    SysFreeString(query);
++    return hr;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE uri_RawUri(IUriRuntimeClass *iface, HSTRING *value)
+@@ -329,6 +338,11 @@ static HRESULT STDMETHODCALLTYPE iertutil_QueryInterface(IActivationFactory *ifa
+         *out = iface;
+         return S_OK;
+     }
++    else if (IsEqualGUID(iid, &IID_IWwwFormUrlDecoderRuntimeClassFactory))
++    {
++        *out = www_form_factory();
++        return S_OK;
++    }
+     else if (IsEqualGUID(iid, &IID_IUriRuntimeClassFactory))
+     {
+         IUriRuntimeClassFactory_AddRef(&impl->IUriRuntimeClassFactory_iface);
+diff --git a/dlls/iertutil/classes.idl b/dlls/iertutil/classes.idl
+index bbfce01..a75faac 100644
+--- a/dlls/iertutil/classes.idl
++++ b/dlls/iertutil/classes.idl
+@@ -25,4 +25,5 @@ import "windows.foundation.idl";
+ 
+ namespace Windows.Foundation {
+     runtimeclass Uri;
++    runtimeclass WwwFormUrlDecoder;
+ }
+diff --git a/dlls/iertutil/Makefile.in b/dlls/iertutil/Makefile.in
+index 769dea3..2e1f681 100644
+--- a/dlls/iertutil/Makefile.in
++++ b/dlls/iertutil/Makefile.in
+@@ -6,4 +6,5 @@ SOURCES = \
+ 	classes.idl \
+ 	iertutil_classes.idl \
+ 	main.c \
+-	uri.c
++	uri.c \
++	www_form.c
+diff --git a/dlls/iertutil/www_form.c b/dlls/iertutil/www_form.c
+new file mode 100644
+index 0000000..e51c1e7
+--- /dev/null
++++ b/dlls/iertutil/www_form.c
+@@ -0,0 +1,360 @@
++/*
++ * Windows.Foundation.WwwFormUrlDecoder: the name/value pairs of a URL query ("?addExternalServer=Name|1.2.3.4:19132"),
++ * as Uri.QueryParsed and the class's own factory return them. The decoder is the list of its entries too
++ * (IVectorView and IIterable of IWwwFormUrlDecoderEntry), which the collection interfaces here declare by hand.
++ */
++
++#include <stdarg.h>
++#include <stdlib.h>
++#include <wchar.h>
++
++#define COBJMACROS
++#include "private.h"
++#include "windef.h"
++#include "winbase.h"
++#include "winnls.h"
++#include "winstring.h"
++#include "roapi.h"
++#include "wine/debug.h"
++
++#include "www_form.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(iertutil);
++
++struct entry
++{
++    const void *const *lpVtbl;   /* IWwwFormUrlDecoderEntry: Name, Value */
++    LONG ref;
++    HSTRING name, value;
++};
++
++struct decoder
++{
++    const void *const *lpVtbl;            /* IWwwFormUrlDecoderRuntimeClass: GetFirstValueByName */
++    const void *const *vector_vtbl;       /* IVectorView<IWwwFormUrlDecoderEntry> */
++    const void *const *iterable_vtbl;     /* IIterable<IWwwFormUrlDecoderEntry> */
++    LONG ref;
++    UINT32 count;
++    struct entry **entries;
++};
++
++struct iterator
++{
++    const void *const *lpVtbl;   /* IIterator<IWwwFormUrlDecoderEntry> */
++    LONG ref;
++    struct decoder *decoder;
++    UINT32 pos;
++};
++
++#define E_BOUNDS_ ((HRESULT)0x8000000b)
++#define E_NOT_FOUND_ HRESULT_FROM_WIN32(ERROR_NOT_FOUND)
++
++static HRESULT inspectable_qi(void *self, REFIID iid, void **out)
++{
++    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IInspectable) || IsEqualGUID(iid, &IID_IAgileObject))
++    {
++        *out = self;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static HRESULT WINAPI no_iids(void *iface, ULONG *count, IID **iids) { return E_NOTIMPL; }
++static HRESULT WINAPI trust(void *iface, TrustLevel *level) { *level = BaseTrust; return S_OK; }
++static HRESULT class_name(const WCHAR *name, HSTRING *out) { return WindowsCreateString(name, wcslen(name), out); }
++
++/* ---- IWwwFormUrlDecoderEntry ---- */
++static HRESULT WINAPI entry_QueryInterface(void *iface, REFIID iid, void **out)
++{
++    struct entry *e = iface;
++    HRESULT hr = IsEqualGUID(iid, &IID_IWwwFormUrlDecoderEntry) ? (*out = iface, S_OK) : inspectable_qi(iface, iid, out);
++    if (SUCCEEDED(hr)) InterlockedIncrement(&e->ref);
++    return hr;
++}
++static ULONG WINAPI entry_AddRef(void *iface) { return InterlockedIncrement(&((struct entry *)iface)->ref); }
++static ULONG WINAPI entry_Release(void *iface)
++{
++    struct entry *e = iface;
++    ULONG ref = InterlockedDecrement(&e->ref);
++    if (!ref)
++    {
++        WindowsDeleteString(e->name);
++        WindowsDeleteString(e->value);
++        free(e);
++    }
++    return ref;
++}
++static HRESULT WINAPI entry_GetRuntimeClassName(void *iface, HSTRING *name)
++{ return class_name(L"Windows.Foundation.WwwFormUrlDecoderEntry", name); }
++static HRESULT WINAPI entry_get_Name(void *iface, HSTRING *value) { return WindowsDuplicateString(((struct entry *)iface)->name, value); }
++static HRESULT WINAPI entry_get_Value(void *iface, HSTRING *value) { return WindowsDuplicateString(((struct entry *)iface)->value, value); }
++static const void *const entry_vtbl[] = { entry_QueryInterface, entry_AddRef, entry_Release, no_iids, entry_GetRuntimeClassName,
++    trust, entry_get_Name, entry_get_Value };
++
++/* ---- IIterator ---- */
++static HRESULT WINAPI iter_QueryInterface(void *iface, REFIID iid, void **out)
++{
++    struct iterator *it = iface;
++    HRESULT hr = IsEqualGUID(iid, &IID___FIIterator_1_Windows__CFoundation__CIWwwFormUrlDecoderEntry) ? (*out = iface, S_OK) : inspectable_qi(iface, iid, out);
++    if (SUCCEEDED(hr)) InterlockedIncrement(&it->ref);
++    return hr;
++}
++static ULONG WINAPI iter_AddRef(void *iface) { return InterlockedIncrement(&((struct iterator *)iface)->ref); }
++static ULONG WINAPI iter_Release(void *iface)
++{
++    struct iterator *it = iface;
++    ULONG ref = InterlockedDecrement(&it->ref);
++    if (!ref)
++    {
++        IUnknown_Release((IUnknown *)it->decoder);
++        free(it);
++    }
++    return ref;
++}
++static HRESULT WINAPI iter_GetRuntimeClassName(void *iface, HSTRING *name)
++{ return class_name(L"Windows.Foundation.Collections.IIterator`1<Windows.Foundation.IWwwFormUrlDecoderEntry>", name); }
++static HRESULT WINAPI iter_get_Current(void *iface, void **value)
++{
++    struct iterator *it = iface;
++    if (it->pos >= it->decoder->count) return E_BOUNDS_;
++    *value = it->decoder->entries[it->pos];
++    entry_AddRef(*value);
++    return S_OK;
++}
++static HRESULT WINAPI iter_get_HasCurrent(void *iface, boolean *value)
++{
++    struct iterator *it = iface;
++    *value = it->pos < it->decoder->count;
++    return S_OK;
++}
++static HRESULT WINAPI iter_MoveNext(void *iface, boolean *value)
++{
++    struct iterator *it = iface;
++    if (it->pos < it->decoder->count) it->pos++;
++    *value = it->pos < it->decoder->count;
++    return S_OK;
++}
++static HRESULT WINAPI iter_GetMany(void *iface, UINT32 capacity, void **items, UINT32 *actual)
++{
++    struct iterator *it = iface;
++    *actual = 0;
++    while (*actual < capacity && it->pos < it->decoder->count)
++    {
++        items[*actual] = it->decoder->entries[it->pos++];
++        entry_AddRef(items[(*actual)++]);
++    }
++    return S_OK;
++}
++static const void *const iter_vtbl[] = { iter_QueryInterface, iter_AddRef, iter_Release, no_iids, iter_GetRuntimeClassName,
++    trust, iter_get_Current, iter_get_HasCurrent, iter_MoveNext, iter_GetMany };
++
++/* ---- the decoder: IWwwFormUrlDecoderRuntimeClass, IVectorView and IIterable on one object ---- */
++static struct decoder *decoder_from_vector(void *iface) { return CONTAINING_RECORD(iface, struct decoder, vector_vtbl); }
++static struct decoder *decoder_from_iterable(void *iface) { return CONTAINING_RECORD(iface, struct decoder, iterable_vtbl); }
++
++static HRESULT decoder_qi(struct decoder *d, REFIID iid, void **out)
++{
++    if (IsEqualGUID(iid, &IID_IWwwFormUrlDecoderRuntimeClass) || IsEqualGUID(iid, &IID_IUnknown) ||
++        IsEqualGUID(iid, &IID_IInspectable) || IsEqualGUID(iid, &IID_IAgileObject))
++        *out = &d->lpVtbl;
++    else if (IsEqualGUID(iid, &IID___FIVectorView_1_Windows__CFoundation__CIWwwFormUrlDecoderEntry)) *out = &d->vector_vtbl;
++    else if (IsEqualGUID(iid, &IID___FIIterable_1_Windows__CFoundation__CIWwwFormUrlDecoderEntry)) *out = &d->iterable_vtbl;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    InterlockedIncrement(&d->ref);
++    return S_OK;
++}
++static ULONG decoder_release(struct decoder *d)
++{
++    ULONG ref = InterlockedDecrement(&d->ref);
++    UINT32 i;
++    if (!ref)
++    {
++        for (i = 0; i < d->count; i++) entry_Release(d->entries[i]);
++        free(d->entries);
++        free(d);
++    }
++    return ref;
++}
++
++static HRESULT WINAPI dec_QueryInterface(void *iface, REFIID iid, void **out) { return decoder_qi(iface, iid, out); }
++static ULONG WINAPI dec_AddRef(void *iface) { return InterlockedIncrement(&((struct decoder *)iface)->ref); }
++static ULONG WINAPI dec_Release(void *iface) { return decoder_release(iface); }
++static HRESULT WINAPI dec_GetRuntimeClassName(void *iface, HSTRING *name)
++{ return class_name(L"Windows.Foundation.WwwFormUrlDecoder", name); }
++static HRESULT WINAPI dec_GetFirstValueByName(void *iface, HSTRING name, HSTRING *value)
++{
++    struct decoder *d = iface;
++    const WCHAR *want = WindowsGetStringRawBuffer(name, NULL);
++    UINT32 i;
++
++    *value = NULL;
++    for (i = 0; i < d->count; i++)
++        if (!wcscmp(WindowsGetStringRawBuffer(d->entries[i]->name, NULL), want))
++            return WindowsDuplicateString(d->entries[i]->value, value);
++    return E_NOT_FOUND_;
++}
++static const void *const dec_vtbl[] = { dec_QueryInterface, dec_AddRef, dec_Release, no_iids, dec_GetRuntimeClassName, trust,
++    dec_GetFirstValueByName };
++
++static HRESULT WINAPI vec_QueryInterface(void *iface, REFIID iid, void **out) { return decoder_qi(decoder_from_vector(iface), iid, out); }
++static ULONG WINAPI vec_AddRef(void *iface) { return dec_AddRef(decoder_from_vector(iface)); }
++static ULONG WINAPI vec_Release(void *iface) { return decoder_release(decoder_from_vector(iface)); }
++static HRESULT WINAPI vec_GetRuntimeClassName(void *iface, HSTRING *name)
++{ return class_name(L"Windows.Foundation.Collections.IVectorView`1<Windows.Foundation.IWwwFormUrlDecoderEntry>", name); }
++static HRESULT WINAPI vec_GetAt(void *iface, UINT32 index, void **item)
++{
++    struct decoder *d = decoder_from_vector(iface);
++    *item = NULL;
++    if (index >= d->count) return E_BOUNDS_;
++    *item = d->entries[index];
++    entry_AddRef(*item);
++    return S_OK;
++}
++static HRESULT WINAPI vec_get_Size(void *iface, UINT32 *size) { *size = decoder_from_vector(iface)->count; return S_OK; }
++static HRESULT WINAPI vec_IndexOf(void *iface, void *value, UINT32 *index, boolean *found)
++{
++    struct decoder *d = decoder_from_vector(iface);
++    UINT32 i;
++    *index = 0;
++    *found = FALSE;
++    for (i = 0; i < d->count; i++)
++        if (d->entries[i] == value) { *index = i; *found = TRUE; break; }
++    return S_OK;
++}
++static HRESULT WINAPI vec_GetMany(void *iface, UINT32 start, UINT32 capacity, void **items, UINT32 *actual)
++{
++    struct decoder *d = decoder_from_vector(iface);
++    *actual = 0;
++    if (start > d->count) return E_BOUNDS_;
++    while (*actual < capacity && start + *actual < d->count)
++    {
++        items[*actual] = d->entries[start + *actual];
++        entry_AddRef(items[(*actual)++]);
++    }
++    return S_OK;
++}
++static const void *const vec_vtbl[] = { vec_QueryInterface, vec_AddRef, vec_Release, no_iids, vec_GetRuntimeClassName, trust,
++    vec_GetAt, vec_get_Size, vec_IndexOf, vec_GetMany };
++
++static HRESULT WINAPI iterable_QueryInterface(void *iface, REFIID iid, void **out) { return decoder_qi(decoder_from_iterable(iface), iid, out); }
++static ULONG WINAPI iterable_AddRef(void *iface) { return dec_AddRef(decoder_from_iterable(iface)); }
++static ULONG WINAPI iterable_Release(void *iface) { return decoder_release(decoder_from_iterable(iface)); }
++static HRESULT WINAPI iterable_GetRuntimeClassName(void *iface, HSTRING *name)
++{ return class_name(L"Windows.Foundation.Collections.IIterable`1<Windows.Foundation.IWwwFormUrlDecoderEntry>", name); }
++static HRESULT WINAPI iterable_First(void *iface, void **iterator)
++{
++    struct decoder *d = decoder_from_iterable(iface);
++    struct iterator *it;
++
++    if (!(it = calloc(1, sizeof(*it)))) return E_OUTOFMEMORY;
++    it->lpVtbl = iter_vtbl;
++    it->ref = 1;
++    it->decoder = d;
++    InterlockedIncrement(&d->ref);
++    *iterator = it;
++    return S_OK;
++}
++static const void *const iterable_vtbl[] = { iterable_QueryInterface, iterable_AddRef, iterable_Release, no_iids,
++    iterable_GetRuntimeClassName, trust, iterable_First };
++
++/* %XX escapes are UTF-8, + is a space */
++static HRESULT decode_part(const WCHAR *s, UINT32 len, HSTRING *out)
++{
++    char *bytes;
++    WCHAR *wide;
++    UINT32 i, n = 0;
++    int wlen;
++    HRESULT hr;
++
++    if (!(bytes = malloc(len * 3 + 1))) return E_OUTOFMEMORY;
++    for (i = 0; i < len; i++)
++    {
++        if (s[i] == '+') bytes[n++] = ' ';
++        else if (s[i] == '%' && i + 2 < len && iswxdigit(s[i + 1]) && iswxdigit(s[i + 2]))
++        {
++            WCHAR hex[3] = { s[i + 1], s[i + 2], 0 };
++            bytes[n++] = (char)wcstoul(hex, NULL, 16);
++            i += 2;
++        }
++        else if (s[i] < 0x80) bytes[n++] = (char)s[i];
++        else n += WideCharToMultiByte(CP_UTF8, 0, s + i, 1, bytes + n, 3, NULL, NULL);
++    }
++    wlen = MultiByteToWideChar(CP_UTF8, 0, bytes, n, NULL, 0);
++    if (!(wide = malloc((wlen + 1) * sizeof(WCHAR))))
++    {
++        free(bytes);
++        return E_OUTOFMEMORY;
++    }
++    MultiByteToWideChar(CP_UTF8, 0, bytes, n, wide, wlen);
++    hr = WindowsCreateString(wide, wlen, out);
++    free(wide);
++    free(bytes);
++    return hr;
++}
++
++HRESULT www_form_decoder_create(const WCHAR *query, void **out)
++{
++    struct decoder *d;
++    const WCHAR *p;
++
++    if (!(d = calloc(1, sizeof(*d)))) return E_OUTOFMEMORY;
++    d->lpVtbl = dec_vtbl;
++    d->vector_vtbl = vec_vtbl;
++    d->iterable_vtbl = iterable_vtbl;
++    d->ref = 1;
++    if (*query == '?') query++;
++    for (p = query; *p;)
++    {
++        const WCHAR *end = wcschr(p, '&'), *eq;
++        struct entry *e, **more;
++        UINT32 len = end ? end - p : wcslen(p);
++
++        if (len)
++        {
++            eq = wmemchr(p, '=', len);
++            if (!(e = calloc(1, sizeof(*e))) || !(more = realloc(d->entries, (d->count + 1) * sizeof(*more))))
++            {
++                free(e);
++                decoder_release(d);
++                return E_OUTOFMEMORY;
++            }
++            e->lpVtbl = entry_vtbl;
++            e->ref = 1;
++            decode_part(p, eq ? eq - p : len, &e->name);
++            if (eq) decode_part(eq + 1, len - (eq - p) - 1, &e->value);
++            else WindowsCreateString(L"", 0, &e->value);
++            d->entries = more;
++            d->entries[d->count++] = e;
++        }
++        p += len;
++        if (*p == '&') p++;
++    }
++    *out = &d->lpVtbl;
++    return S_OK;
++}
++
++/* ---- the class's factory: CreateWwwFormUrlDecoder(query) ---- */
++static HRESULT WINAPI wfactory_QueryInterface(void *iface, REFIID iid, void **out)
++{
++    if (IsEqualGUID(iid, &IID_IWwwFormUrlDecoderRuntimeClassFactory)) { *out = iface; return S_OK; }
++    return inspectable_qi(iface, iid, out);
++}
++static ULONG WINAPI wfactory_AddRef(void *iface) { return 2; }
++static ULONG WINAPI wfactory_Release(void *iface) { return 1; }
++static HRESULT WINAPI wfactory_GetRuntimeClassName(void *iface, HSTRING *name)
++{ return class_name(L"Windows.Foundation.WwwFormUrlDecoder", name); }
++static HRESULT WINAPI wfactory_Create(void *iface, HSTRING query, void **instance)
++{
++    if (!query) return E_POINTER;
++    return www_form_decoder_create(WindowsGetStringRawBuffer(query, NULL), instance);
++}
++static const void *const wfactory_vtbl[] = { wfactory_QueryInterface, wfactory_AddRef, wfactory_Release, no_iids,
++    wfactory_GetRuntimeClassName, trust, wfactory_Create };
++static struct { const void *const *lpVtbl; } www_form_factory_object = { wfactory_vtbl };
++
++void *www_form_factory(void) { return &www_form_factory_object; }
+diff --git a/dlls/iertutil/www_form.h b/dlls/iertutil/www_form.h
+new file mode 100644
+index 0000000..f0f9e9c
+--- /dev/null
++++ b/dlls/iertutil/www_form.h
+@@ -0,0 +1,7 @@
++#ifndef __WINE_IERTUTIL_WWW_FORM_H
++#define __WINE_IERTUTIL_WWW_FORM_H
++
++extern HRESULT www_form_decoder_create(const WCHAR *query, void **out);
++extern void *www_form_factory(void);
++
++#endif
