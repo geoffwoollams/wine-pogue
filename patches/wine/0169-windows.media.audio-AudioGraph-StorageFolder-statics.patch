@@ -1,0 +1,2353 @@
+Subject: windows.media.audio: AudioGraph with silent nodes; StorageFolder.GetFolderFromPathAsync
+
+Minecraft 1.14 asks for Windows.Media.Audio.AudioGraph (a device output node and file input nodes) and Windows.Storage.StorageFolder at start-up and stopped at the missing classes. AudioGraphSettings, AudioGraph.CreateAsync, the device output node and the file input node exist and play nothing; the other node kinds fail as not implemented. The IDL is generated from Windows.winmd (windows.media.audio.idl) and the classes are served by windows.media.devices. StorageFolder gets its statics (GetFolderFromPathAsync) in windows.storage.applicationdata, which Package.InstalledLocation also uses.
+
+diff --git a/dlls/windows.media.devices/Makefile.in b/dlls/windows.media.devices/Makefile.in
+index 44a63bf..95cee64 100644
+--- a/dlls/windows.media.devices/Makefile.in
++++ b/dlls/windows.media.devices/Makefile.in
+@@ -2,5 +2,6 @@ MODULE = windows.media.devices.dll
+ IMPORTS = combase
+ 
+ SOURCES = \
++	audio.c \
+ 	classes.idl \
+ 	main.c
+diff --git a/dlls/windows.media.devices/audio.c b/dlls/windows.media.devices/audio.c
+new file mode 100644
+index 0000000..385d7ab
+--- /dev/null
++++ b/dlls/windows.media.devices/audio.c
+@@ -0,0 +1,575 @@
++/*
++ * Windows.Media.Audio: AudioGraph with silent nodes
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++
++#define COBJMACROS
++#include "windef.h"
++#include "winbase.h"
++#include "winstring.h"
++#include "wine/debug.h"
++#include "objbase.h"
++#include "activation.h"
++
++#define WIDL_using_Windows_Foundation
++#define WIDL_using_Windows_Foundation_Collections
++#include "windows.foundation.h"
++#define WIDL_using_Windows_Media
++#define WIDL_using_Windows_Media_Audio
++#define WIDL_using_Windows_Media_Render
++#include "windows.media.audio.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(mmdevapi);
++
++/* An AudioGraph that makes silence: games start one for their music and sound effects, and wait for its nodes. There is
++ * no mixing: the nodes accept what is connected to them and play nothing, and a file input node never reaches the end of
++ * its file (FileCompleted is never raised). */
++
++typedef const void *const *vtbl_t;
++struct iface { vtbl_t lpVtbl; };
++
++static LONG next_token;
++static inline EventRegistrationToken new_token(void) { EventRegistrationToken t; t.value = InterlockedIncrement( &next_token ); return t; }
++
++/* ---- IAsyncOperation<T *> that has finished: the nodes and graph are made at once ---- */
++
++struct delegate;
++struct delegate_vtbl
++{
++    HRESULT (WINAPI *QueryInterface)( struct delegate *, REFIID, void ** );
++    ULONG (WINAPI *AddRef)( struct delegate * );
++    ULONG (WINAPI *Release)( struct delegate * );
++    HRESULT (WINAPI *Invoke)( struct delegate *, void *operation, AsyncStatus status );
++};
++struct delegate { const struct delegate_vtbl *lpVtbl; };
++
++struct done_op
++{
++    vtbl_t lpVtbl;
++    IAsyncInfo IAsyncInfo_iface;
++    LONG ref;
++    const IID *iid;
++    IUnknown *result;
++    struct delegate *completed;
++};
++
++static inline struct done_op *op_from( void *iface ) { return CONTAINING_RECORD( iface, struct done_op, lpVtbl ); }
++static inline struct done_op *op_from_info( IAsyncInfo *iface ) { return CONTAINING_RECORD( iface, struct done_op, IAsyncInfo_iface ); }
++
++static HRESULT WINAPI op_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    struct done_op *op = op_from( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, op->iid )) *out = &op->lpVtbl;
++    else if (IsEqualGUID( iid, &IID_IAsyncInfo )) *out = &op->IAsyncInfo_iface;
++    else { *out = NULL; return E_NOINTERFACE; }
++    InterlockedIncrement( &op->ref );
++    return S_OK;
++}
++static ULONG WINAPI op_AddRef( void *iface ) { return InterlockedIncrement( &op_from( iface )->ref ); }
++static ULONG WINAPI op_Release( void *iface )
++{
++    struct done_op *op = op_from( iface );
++    ULONG ref = InterlockedDecrement( &op->ref );
++    if (!ref)
++    {
++        if (op->result) IUnknown_Release( op->result );
++        if (op->completed) op->completed->lpVtbl->Release( op->completed );
++        free( op );
++    }
++    return ref;
++}
++static HRESULT WINAPI op_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI op_GetRuntimeClassName( void *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI op_GetTrustLevel( void *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++static HRESULT WINAPI op_put_Completed( void *iface, struct delegate *handler )
++{
++    struct done_op *op = op_from( iface );
++    if (handler) handler->lpVtbl->AddRef( handler );
++    if (op->completed) op->completed->lpVtbl->Release( op->completed );
++    op->completed = handler;
++    if (handler)   /* it has finished already */
++    {
++        handler->lpVtbl->AddRef( handler );
++        handler->lpVtbl->Invoke( handler, iface, Completed );
++        handler->lpVtbl->Release( handler );
++    }
++    return S_OK;
++}
++static HRESULT WINAPI op_get_Completed( void *iface, struct delegate **handler )
++{
++    if ((*handler = op_from( iface )->completed)) (*handler)->lpVtbl->AddRef( *handler );
++    return S_OK;
++}
++static HRESULT WINAPI op_GetResults( void *iface, IUnknown **out )
++{
++    if ((*out = op_from( iface )->result)) IUnknown_AddRef( *out );
++    return S_OK;
++}
++static const void *const op_vtbl[] =
++{
++    op_QueryInterface, op_AddRef, op_Release, op_GetIids, op_GetRuntimeClassName, op_GetTrustLevel,
++    op_put_Completed, op_get_Completed, op_GetResults,
++};
++
++static HRESULT info_QI( IAsyncInfo *iface, REFIID iid, void **out ) { return op_QueryInterface( &op_from_info( iface )->lpVtbl, iid, out ); }
++static HRESULT WINAPI info_QueryInterface( IAsyncInfo *iface, REFIID iid, void **out ) { return info_QI( iface, iid, out ); }
++static ULONG WINAPI info_AddRef( IAsyncInfo *iface ) { return op_AddRef( &op_from_info( iface )->lpVtbl ); }
++static ULONG WINAPI info_Release( IAsyncInfo *iface ) { return op_Release( &op_from_info( iface )->lpVtbl ); }
++static HRESULT WINAPI info_GetIids( IAsyncInfo *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI info_GetRuntimeClassName( IAsyncInfo *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI info_GetTrustLevel( IAsyncInfo *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++static HRESULT WINAPI info_get_Id( IAsyncInfo *iface, UINT32 *id ) { *id = 1; return S_OK; }
++static HRESULT WINAPI info_get_Status( IAsyncInfo *iface, AsyncStatus *status ) { *status = Completed; return S_OK; }
++static HRESULT WINAPI info_get_ErrorCode( IAsyncInfo *iface, HRESULT *error ) { *error = S_OK; return S_OK; }
++static HRESULT WINAPI info_Cancel( IAsyncInfo *iface ) { return S_OK; }
++static HRESULT WINAPI info_Close( IAsyncInfo *iface ) { return S_OK; }
++static const IAsyncInfoVtbl info_vtbl =
++{
++    info_QueryInterface, info_AddRef, info_Release, info_GetIids, info_GetRuntimeClassName, info_GetTrustLevel,
++    info_get_Id, info_get_Status, info_get_ErrorCode, info_Cancel, info_Close,
++};
++
++/* takes a reference to result */
++static HRESULT done_operation( const IID *iid, IUnknown *result, void **out )
++{
++    struct done_op *op;
++
++    if (!(op = calloc( 1, sizeof(*op) ))) return E_OUTOFMEMORY;
++    op->lpVtbl = op_vtbl;
++    op->IAsyncInfo_iface.lpVtbl = &info_vtbl;
++    op->ref = 1;
++    op->iid = iid;
++    if ((op->result = result)) IUnknown_AddRef( result );
++    *out = &op->lpVtbl;
++    return S_OK;
++}
++
++/* ---- a plain refcounted object with several interfaces: each a "struct iface" at a fixed index ---- */
++
++enum { N_PRIMARY, N_CLOSABLE, N_NODE, N_INPUT, N_FILE, N_OUTPUT, N_COUNT };
++
++struct object
++{
++    LONG ref;
++    const IID *iids[N_COUNT];
++    void (*destroy)( struct object * );
++    /* what the kinds below keep */
++    INT32 kind;
++    double gain, speed;
++    boolean consume;
++    IUnknown *file;
++    INT32 category, quantum_mode, samples, processing;
++    IUnknown *graph;
++    INT32 status;
++    IUnknown *object;
++};
++
++enum kind { K_SETTINGS, K_GRAPH, K_OUTPUT_NODE, K_FILE_NODE, K_RESULT_GRAPH, K_RESULT_OUTPUT, K_RESULT_FILE };
++
++/* each interface pointer points at a struct idx_iface, whose owner is the object */
++struct idx_iface { vtbl_t lpVtbl; struct object *owner; };
++
++static void *iface_at( struct object *o, int n );
++
++static HRESULT WINAPI obj_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    struct idx_iface *i = iface;
++    struct object *o = i->owner;
++    int n;
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ))
++    {
++        *out = iface_at( o, N_PRIMARY );
++        InterlockedIncrement( &o->ref );
++        return S_OK;
++    }
++    for (n = 0; n < N_COUNT; n++)
++    {
++        if (o->iids[n] && IsEqualGUID( iid, o->iids[n] ))
++        {
++            *out = iface_at( o, n );
++            InterlockedIncrement( &o->ref );
++            return S_OK;
++        }
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI obj_AddRef( void *iface ) { return InterlockedIncrement( &((struct idx_iface *)iface)->owner->ref ); }
++
++static ULONG WINAPI obj_Release( void *iface )
++{
++    struct object *o = ((struct idx_iface *)iface)->owner;
++    ULONG ref = InterlockedDecrement( &o->ref );
++    if (!ref)
++    {
++        if (o->file) IUnknown_Release( o->file );
++        if (o->graph) IUnknown_Release( o->graph );
++        if (o->object) IUnknown_Release( o->object );
++        free( o );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI obj_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI obj_GetRuntimeClassName( void *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI obj_GetTrustLevel( void *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++#define OBJ_HEAD obj_QueryInterface, obj_AddRef, obj_Release, obj_GetIids, obj_GetRuntimeClassName, obj_GetTrustLevel
++
++/* the owner is the first member of every interface, which here is struct idx_iface: lay the object out accordingly */
++struct full
++{
++    struct idx_iface ifaces[N_COUNT];
++    struct object o;
++};
++
++static void *iface_at( struct object *o, int n )
++{
++    struct full *f = CONTAINING_RECORD( o, struct full, o );
++    return &f->ifaces[n];
++}
++
++/* ---- Close, shared by every node and the graph ---- */
++static HRESULT WINAPI closable_Close( void *iface ) { return S_OK; }
++static const void *const closable_vtbl[] = { OBJ_HEAD, closable_Close };
++
++/* ---- IAudioNode ---- */
++static HRESULT WINAPI node_get_EffectDefinitions( void *iface, void **value ) { *value = NULL; return S_OK; }
++static HRESULT WINAPI node_put_OutgoingGain( void *iface, double value ) { ((struct idx_iface *)iface)->owner->gain = value; return S_OK; }
++static HRESULT WINAPI node_get_OutgoingGain( void *iface, double *value ) { *value = ((struct idx_iface *)iface)->owner->gain; return S_OK; }
++static HRESULT WINAPI node_get_EncodingProperties( void *iface, void **value ) { *value = NULL; return S_OK; }
++static HRESULT WINAPI node_get_ConsumeInput( void *iface, boolean *value ) { *value = ((struct idx_iface *)iface)->owner->consume; return S_OK; }
++static HRESULT WINAPI node_put_ConsumeInput( void *iface, boolean value ) { ((struct idx_iface *)iface)->owner->consume = value; return S_OK; }
++static HRESULT WINAPI node_Start( void *iface ) { return S_OK; }
++static HRESULT WINAPI node_Stop( void *iface ) { return S_OK; }
++static HRESULT WINAPI node_Reset( void *iface ) { return S_OK; }
++static HRESULT WINAPI node_effect( void *iface, void *definition ) { return S_OK; }
++static const void *const node_vtbl[] =
++{
++    OBJ_HEAD, node_get_EffectDefinitions, node_put_OutgoingGain, node_get_OutgoingGain, node_get_EncodingProperties,
++    node_get_ConsumeInput, node_put_ConsumeInput, node_Start, node_Stop, node_Reset, node_effect, node_effect,
++};
++
++/* ---- IAudioInputNode ---- */
++static HRESULT WINAPI input_get_OutgoingConnections( void *iface, void **value ) { *value = NULL; return S_OK; }
++static HRESULT WINAPI input_Add( void *iface, void *destination ) { return S_OK; }
++static HRESULT WINAPI input_AddWithGain( void *iface, void *destination, double gain ) { return S_OK; }
++static HRESULT WINAPI input_Remove( void *iface, void *destination ) { return S_OK; }
++static const void *const input_vtbl[] = { OBJ_HEAD, input_get_OutgoingConnections, input_Add, input_AddWithGain, input_Remove };
++
++/* ---- IAudioFileInputNode ---- */
++static HRESULT WINAPI file_put_PlaybackSpeedFactor( void *iface, double value ) { ((struct idx_iface *)iface)->owner->speed = value; return S_OK; }
++static HRESULT WINAPI file_get_PlaybackSpeedFactor( void *iface, double *value ) { *value = ((struct idx_iface *)iface)->owner->speed; return S_OK; }
++static HRESULT WINAPI file_get_Position( void *iface, INT64 *value ) { *value = 0; return S_OK; }
++static HRESULT WINAPI file_Seek( void *iface, INT64 position ) { return S_OK; }
++static HRESULT WINAPI file_get_reference( void *iface, void **value ) { *value = NULL; return S_OK; }
++static HRESULT WINAPI file_put_reference( void *iface, void *value ) { return S_OK; }
++static HRESULT WINAPI file_get_Duration( void *iface, INT64 *value ) { *value = 0; return S_OK; }
++static HRESULT WINAPI file_get_SourceFile( void *iface, IUnknown **value )
++{
++    if ((*value = ((struct idx_iface *)iface)->owner->file)) IUnknown_AddRef( *value );
++    return S_OK;
++}
++static HRESULT WINAPI file_add_FileCompleted( void *iface, void *handler, EventRegistrationToken *token ) { *token = new_token(); return S_OK; }
++static HRESULT WINAPI file_remove_FileCompleted( void *iface, EventRegistrationToken token ) { return S_OK; }
++static const void *const file_vtbl[] =
++{
++    OBJ_HEAD, file_put_PlaybackSpeedFactor, file_get_PlaybackSpeedFactor, file_get_Position, file_Seek,
++    file_get_reference, file_put_reference, file_get_reference, file_put_reference, file_get_reference, file_put_reference,
++    file_get_Duration, file_get_SourceFile, file_add_FileCompleted, file_remove_FileCompleted,
++};
++
++/* ---- IAudioDeviceOutputNode ---- */
++static HRESULT WINAPI output_get_Device( void *iface, void **value ) { *value = NULL; return S_OK; }
++static const void *const output_vtbl[] = { OBJ_HEAD, output_get_Device };
++
++/* ---- the results ---- */
++static HRESULT WINAPI result_get_Status( void *iface, INT32 *value ) { *value = ((struct idx_iface *)iface)->owner->status; return S_OK; }
++static HRESULT WINAPI result_get_Object( void *iface, IUnknown **value )
++{
++    if ((*value = ((struct idx_iface *)iface)->owner->object)) IUnknown_AddRef( *value );
++    return S_OK;
++}
++static const void *const result_vtbl[] = { OBJ_HEAD, result_get_Status, result_get_Object };
++
++/* ---- IAudioGraphSettings ---- */
++#define SETTING( name, field, type )                                                                                \
++    static HRESULT WINAPI settings_get_##name( void *iface, type *value ) { *value = ((struct idx_iface *)iface)->owner->field; return S_OK; } \
++    static HRESULT WINAPI settings_put_##name( void *iface, type value ) { ((struct idx_iface *)iface)->owner->field = value; return S_OK; }
++SETTING( QuantumSizeSelectionMode, quantum_mode, INT32 )
++SETTING( DesiredSamplesPerQuantum, samples, INT32 )
++SETTING( AudioRenderCategory, category, INT32 )
++SETTING( DesiredRenderDeviceAudioProcessing, processing, INT32 )
++static HRESULT WINAPI settings_get_object( void *iface, void **value ) { *value = NULL; return S_OK; }
++static HRESULT WINAPI settings_put_object( void *iface, void *value ) { return S_OK; }
++static const void *const settings_vtbl[] =
++{
++    OBJ_HEAD, settings_get_object, settings_put_object, settings_get_object, settings_put_object,
++    settings_get_QuantumSizeSelectionMode, settings_put_QuantumSizeSelectionMode,
++    settings_get_DesiredSamplesPerQuantum, settings_put_DesiredSamplesPerQuantum,
++    settings_get_AudioRenderCategory, settings_put_AudioRenderCategory,
++    settings_get_DesiredRenderDeviceAudioProcessing, settings_put_DesiredRenderDeviceAudioProcessing,
++};
++
++/* ---- construction ---- */
++static struct object *object_create( enum kind kind )
++{
++    struct full *f;
++    int n;
++
++    if (!(f = calloc( 1, sizeof(*f) ))) return NULL;
++    f->o.ref = 1;
++    f->o.kind = kind;
++    f->o.gain = f->o.speed = 1.0;
++    f->o.consume = TRUE;
++    for (n = 0; n < N_COUNT; n++) f->ifaces[n].owner = &f->o;
++    return &f->o;
++}
++
++static void set_iface( struct object *o, int n, vtbl_t vtbl, const IID *iid )
++{
++    struct full *f = CONTAINING_RECORD( o, struct full, o );
++    f->ifaces[n].lpVtbl = vtbl;
++    o->iids[n] = iid;
++}
++
++static struct object *node_create( enum kind kind, IUnknown *file )
++{
++    struct object *o = object_create( kind );
++
++    if (!o) return NULL;
++    if (kind == K_FILE_NODE)
++    {
++        set_iface( o, N_PRIMARY, file_vtbl, &IID_IAudioFileInputNode );
++        set_iface( o, N_INPUT, input_vtbl, &IID_IAudioInputNode );
++        if ((o->file = file)) IUnknown_AddRef( file );
++    }
++    else set_iface( o, N_PRIMARY, output_vtbl, &IID_IAudioDeviceOutputNode );
++    set_iface( o, N_NODE, node_vtbl, &IID_IAudioNode );
++    set_iface( o, N_CLOSABLE, closable_vtbl, &IID_IClosable );
++    return o;
++}
++
++static HRESULT result_create( enum kind kind, INT32 status, struct object *obj, const IID *iid, void **out )
++{
++    struct object *o = object_create( kind );
++
++    if (!o) return E_OUTOFMEMORY;
++    set_iface( o, N_PRIMARY, result_vtbl, iid );
++    o->status = status;
++    if (obj) { o->object = (IUnknown *)iface_at( obj, N_PRIMARY ); IUnknown_AddRef( o->object ); }
++    *out = iface_at( o, N_PRIMARY );
++    return S_OK;
++}
++
++/* ---- IAudioGraph ---- */
++static HRESULT WINAPI graph_unsupported_1( void *iface, void **value )
++{
++    FIXME( "iface %p: this kind of node isn't made.\n", iface );
++    *value = NULL;
++    return E_NOTIMPL;
++}
++static HRESULT WINAPI graph_unsupported_2( void *iface, void *a, void **value )
++{
++    FIXME( "iface %p: this kind of node isn't made.\n", iface );
++    *value = NULL;
++    return E_NOTIMPL;
++}
++static HRESULT WINAPI graph_unsupported_3( void *iface, void *a, void *b, void **value )
++{
++    FIXME( "iface %p: this kind of node isn't made.\n", iface );
++    *value = NULL;
++    return E_NOTIMPL;
++}
++static HRESULT WINAPI graph_unsupported_4( void *iface, void *a, void *b, void *c, void **value )
++{
++    FIXME( "iface %p: this kind of node isn't made.\n", iface );
++    *value = NULL;
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI graph_CreateDeviceOutputNodeAsync( void *iface, void **value )
++{
++    struct object *node = node_create( K_OUTPUT_NODE, NULL );
++    void *result = NULL;
++    HRESULT hr;
++
++    TRACE( "iface %p.\n", iface );
++    if (!node) return E_OUTOFMEMORY;
++    if (SUCCEEDED(hr = result_create( K_RESULT_OUTPUT, 0, node, &IID_ICreateAudioDeviceOutputNodeResult, &result )))
++        hr = done_operation( &IID_IAsyncOperation_CreateAudioDeviceOutputNodeResult, result, value );
++    if (result) IUnknown_Release( (IUnknown *)result );
++    IUnknown_Release( (IUnknown *)iface_at( node, N_PRIMARY ) );
++    return hr;
++}
++
++static HRESULT WINAPI graph_CreateFileInputNodeAsync( void *iface, IUnknown *file, void **value )
++{
++    struct object *node = node_create( K_FILE_NODE, file );
++    void *result = NULL;
++    HRESULT hr;
++
++    TRACE( "iface %p, file %p.\n", iface, file );
++    if (!node) return E_OUTOFMEMORY;
++    if (SUCCEEDED(hr = result_create( K_RESULT_FILE, 0, node, &IID_ICreateAudioFileInputNodeResult, &result )))
++        hr = done_operation( &IID_IAsyncOperation_CreateAudioFileInputNodeResult, result, value );
++    if (result) IUnknown_Release( (IUnknown *)result );
++    IUnknown_Release( (IUnknown *)iface_at( node, N_PRIMARY ) );
++    return hr;
++}
++
++static HRESULT WINAPI graph_Start( void *iface ) { return S_OK; }
++static HRESULT WINAPI graph_Stop( void *iface ) { return S_OK; }
++static HRESULT WINAPI graph_ResetAllNodes( void *iface ) { return S_OK; }
++static HRESULT WINAPI graph_add_event( void *iface, void *handler, EventRegistrationToken *token ) { *token = new_token(); return S_OK; }
++static HRESULT WINAPI graph_remove_event( void *iface, EventRegistrationToken token ) { return S_OK; }
++static HRESULT WINAPI graph_get_CompletedQuantumCount( void *iface, UINT64 *value ) { *value = 0; return S_OK; }
++static HRESULT WINAPI graph_get_object( void *iface, void **value ) { *value = NULL; return S_OK; }
++static HRESULT WINAPI graph_get_samples( void *iface, INT32 *value ) { *value = 480; return S_OK; }   /* 10 ms at 48 kHz */
++static HRESULT WINAPI graph_get_latency( void *iface, INT32 *value ) { *value = 0; return S_OK; }
++static HRESULT WINAPI graph_get_processing( void *iface, INT32 *value ) { *value = 0; return S_OK; }
++
++/* IAudioGraph's vtable, in the order of the IDL; a method taking N in-arguments before its out pointer uses unsupported_N */
++static const void *const graph_vtbl[] =
++{
++    OBJ_HEAD,
++    graph_unsupported_1,        /* CreateFrameInputNode */
++    graph_unsupported_2,        /* CreateFrameInputNodeWithFormat */
++    graph_unsupported_2,        /* CreateDeviceInputNodeAsync(category) */
++    graph_unsupported_3,        /* CreateDeviceInputNodeWithFormatAsync */
++    graph_unsupported_4,        /* CreateDeviceInputNodeWithFormatOnDeviceAsync */
++    graph_unsupported_1,        /* CreateFrameOutputNode */
++    graph_unsupported_2,        /* CreateFrameOutputNodeWithFormat */
++    graph_CreateDeviceOutputNodeAsync,
++    graph_CreateFileInputNodeAsync,
++    graph_unsupported_2,        /* CreateFileOutputNodeAsync(file) */
++    graph_unsupported_3,        /* CreateFileOutputNodeWithFileProfileAsync */
++    graph_unsupported_1,        /* CreateSubmixNode */
++    graph_unsupported_2,        /* CreateSubmixNodeWithFormat */
++    graph_Start, graph_Stop, graph_ResetAllNodes,
++    graph_add_event, graph_remove_event,      /* QuantumStarted */
++    graph_add_event, graph_remove_event,      /* QuantumProcessed */
++    graph_add_event, graph_remove_event,      /* UnrecoverableErrorOccurred */
++    graph_get_CompletedQuantumCount, graph_get_object /* EncodingProperties */, graph_get_latency /* LatencyInSamples */,
++    graph_get_object /* PrimaryRenderDevice */, graph_get_processing /* RenderDeviceAudioProcessing */, graph_get_samples,
++};
++
++/* ---- activation ---- */
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out );
++
++struct statics { IActivationFactory IActivationFactory_iface; struct iface settings_factory, graph_statics; BOOL settings; };
++
++static HRESULT WINAPI sfactory_Create( void *iface, INT32 category, void **value )
++{
++    struct object *o = object_create( K_SETTINGS );
++
++    if (!o) return E_OUTOFMEMORY;
++    set_iface( o, N_PRIMARY, settings_vtbl, &IID_IAudioGraphSettings );
++    o->category = category;
++    o->samples = 0;
++    *value = iface_at( o, N_PRIMARY );
++    return S_OK;
++}
++static const void *const sfactory_vtbl[];
++static HRESULT WINAPI statics_QueryInterface( void *iface, REFIID iid, void **out );
++static ULONG WINAPI statics_AddRef( void *iface ) { return 2; }
++static ULONG WINAPI statics_Release( void *iface ) { return 1; }
++
++static HRESULT WINAPI gstatics_CreateAsync( void *iface, void *settings, void **value )
++{
++    struct object *o = object_create( K_GRAPH );
++    void *result = NULL;
++    HRESULT hr;
++
++    TRACE( "iface %p, settings %p.\n", iface, settings );
++    if (!o) return E_OUTOFMEMORY;
++    set_iface( o, N_PRIMARY, graph_vtbl, &IID_IAudioGraph );
++    set_iface( o, N_CLOSABLE, closable_vtbl, &IID_IClosable );
++    if (SUCCEEDED(hr = result_create( K_RESULT_GRAPH, 0, o, &IID_ICreateAudioGraphResult, &result )))
++        hr = done_operation( &IID_IAsyncOperation_CreateAudioGraphResult, result, value );
++    if (result) IUnknown_Release( (IUnknown *)result );
++    IUnknown_Release( (IUnknown *)iface_at( o, N_PRIMARY ) );
++    return hr;
++}
++
++static HRESULT WINAPI statics_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI statics_GetRuntimeClassName( void *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI statics_GetTrustLevel( void *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++static const void *const sfactory_vtbl[] =
++{
++    statics_QueryInterface, statics_AddRef, statics_Release, statics_GetIids, statics_GetRuntimeClassName,
++    statics_GetTrustLevel, sfactory_Create,
++};
++static const void *const gstatics_vtbl[] =
++{
++    statics_QueryInterface, statics_AddRef, statics_Release, statics_GetIids, statics_GetRuntimeClassName,
++    statics_GetTrustLevel, gstatics_CreateAsync,
++};
++
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    FIXME( "iface %p: AudioGraphSettings needs a category.\n", iface );
++    *instance = NULL;
++    return E_NOTIMPL;
++}
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface ) { return 2; }
++static ULONG WINAPI factory_Release( IActivationFactory *iface ) { return 1; }
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++static const IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface, factory_AddRef, factory_Release, factory_GetIids, factory_GetRuntimeClassName,
++    factory_GetTrustLevel, factory_ActivateInstance,
++};
++
++static struct statics settings_statics = { { &factory_vtbl }, { sfactory_vtbl }, { gstatics_vtbl }, TRUE };
++static struct statics graph_statics = { { &factory_vtbl }, { sfactory_vtbl }, { gstatics_vtbl }, FALSE };
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct statics *s = CONTAINING_RECORD( iface, struct statics, IActivationFactory_iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IActivationFactory )) *out = iface;
++    else if (s->settings && IsEqualGUID( iid, &IID_IAudioGraphSettingsFactory )) *out = &s->settings_factory;
++    else if (!s->settings && IsEqualGUID( iid, &IID_IAudioGraphStatics )) *out = &s->graph_statics;
++    else { *out = NULL; return E_NOINTERFACE; }
++    return S_OK;
++}
++
++static HRESULT WINAPI statics_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    struct iface *i = iface;
++    struct statics *s = i->lpVtbl == sfactory_vtbl ? CONTAINING_RECORD( i, struct statics, settings_factory )
++                                                   : CONTAINING_RECORD( i, struct statics, graph_statics );
++    return factory_QueryInterface( &s->IActivationFactory_iface, iid, out );
++}
++
++HRESULT audio_get_activation_factory( const WCHAR *name, IActivationFactory **factory )
++{
++    *factory = NULL;
++    if (!wcscmp( name, L"Windows.Media.Audio.AudioGraphSettings" )) *factory = &settings_statics.IActivationFactory_iface;
++    else if (!wcscmp( name, L"Windows.Media.Audio.AudioGraph" )) *factory = &graph_statics.IActivationFactory_iface;
++    return *factory ? S_OK : CLASS_E_CLASSNOTAVAILABLE;
++}
+diff --git a/dlls/windows.media.devices/classes.idl b/dlls/windows.media.devices/classes.idl
+index 4a53fde..f03c904 100644
+--- a/dlls/windows.media.devices/classes.idl
++++ b/dlls/windows.media.devices/classes.idl
+@@ -23,7 +23,13 @@
+ #pragma winrt ns_prefix
+ 
+ import "windows.media.devices.idl";
++import "windows.media.audio.idl";
+ 
+ namespace Windows.Media.Devices {
+     runtimeclass MediaDevice;
+ }
++
++namespace Windows.Media.Audio {
++    runtimeclass AudioGraph;
++    runtimeclass AudioGraphSettings;
++}
+diff --git a/dlls/windows.media.devices/main.c b/dlls/windows.media.devices/main.c
+index 8ca51b7..204e440 100644
+--- a/dlls/windows.media.devices/main.c
++++ b/dlls/windows.media.devices/main.c
+@@ -35,6 +35,7 @@
+ #include "windows.foundation.h"
+ #define WIDL_using_Windows_Media_Devices
+ #include "windows.media.devices.h"
++#include "windows.media.audio.h"   /* with initguid.h above: defines its IIDs, which audio.c uses */
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(mmdevapi);
+ 
+@@ -370,9 +371,12 @@ HRESULT WINAPI DllGetClassObject(REFCLSID clsid, REFIID riid, void **out)
+     return CLASS_E_CLASSNOTAVAILABLE;
+ }
+ 
++extern HRESULT audio_get_activation_factory(const WCHAR *name, IActivationFactory **factory);
++
+ HRESULT WINAPI DllGetActivationFactory(HSTRING classid, IActivationFactory **factory)
+ {
+     TRACE("classid %s, factory %p.\n", debugstr_hstring(classid), factory);
++    if (SUCCEEDED(audio_get_activation_factory(WindowsGetStringRawBuffer(classid, NULL), factory))) return S_OK;
+     *factory = &windows_media_devices.IActivationFactory_iface;
+     IUnknown_AddRef(*factory);
+     return S_OK;
+diff --git a/dlls/windows.storage.applicationdata/Makefile.in b/dlls/windows.storage.applicationdata/Makefile.in
+index 15586bb..bab856f 100644
+--- a/dlls/windows.storage.applicationdata/Makefile.in
++++ b/dlls/windows.storage.applicationdata/Makefile.in
+@@ -7,4 +7,5 @@ SOURCES = \
+ 	main.c \
+ 	storagefile.c \
+ 	storagefolder_gen.c \
+-	propertyset.c
++	propertyset.c \
++	windows.storage.applicationdata.rc
+diff --git a/dlls/windows.storage.applicationdata/main.c b/dlls/windows.storage.applicationdata/main.c
+index 6791015..cdfd157 100644
+--- a/dlls/windows.storage.applicationdata/main.c
++++ b/dlls/windows.storage.applicationdata/main.c
+@@ -43,6 +43,9 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
+     if (!wcscmp( buffer, RuntimeClass_Windows_Storage_FileIO ))
+         IActivationFactory_QueryInterface( file_io_factory, &IID_IActivationFactory, (void **)factory );
+ 
++    if (!wcscmp( buffer, L"Windows.Storage.StorageFolder" ))
++        IActivationFactory_QueryInterface( storagefolder_factory, &IID_IActivationFactory, (void **)factory );
++
+     if (*factory) return S_OK;
+     return CLASS_E_CLASSNOTAVAILABLE;
+ }
+diff --git a/dlls/windows.storage.applicationdata/private.h b/dlls/windows.storage.applicationdata/private.h
+index 86d555f..8415f82 100644
+--- a/dlls/windows.storage.applicationdata/private.h
++++ b/dlls/windows.storage.applicationdata/private.h
+@@ -50,6 +50,7 @@ DEFINE_GUID(IID_IStorageFolder2, 0xe827e8b9, 0x08d9, 0x4a8e, 0xa0,0xac, 0xfe,0x5
+ extern IActivationFactory *application_data_factory;
+ extern HRESULT item_properties_create( IUnknown *outer, const WCHAR *path, BOOL folder, void **out );
+ extern IActivationFactory *file_io_factory;
++extern IActivationFactory *storagefolder_factory;
+ extern HRESULT storage_folder_create( const WCHAR *path, IStorageFolder **out );
+ extern HRESULT storage_file_create( const WCHAR *path, IStorageFile **out );
+ extern HRESULT storage_file_operation( HRESULT hr, IStorageFile *file, IAsyncOperation_StorageFile **operation );
+diff --git a/dlls/windows.storage.applicationdata/storagefolder_gen.c b/dlls/windows.storage.applicationdata/storagefolder_gen.c
+index 8b07760..73753b8 100644
+--- a/dlls/windows.storage.applicationdata/storagefolder_gen.c
++++ b/dlls/windows.storage.applicationdata/storagefolder_gen.c
+@@ -930,3 +930,69 @@ HRESULT storage_folder_create( const WCHAR *path, IStorageFolder **out )
+     *out = &impl->IStorageFolder_iface;
+     return S_OK;
+ }
++
++
++/* ---- the StorageFolder class: IStorageFolderStatics (not in Wine's IDL; GetFolderFromPathAsync is slot 6) ---- */
++static const GUID IID_IStorageFolderStatics_local = {0x08f327ff,0x85d5,0x48b9,{0xae,0xe9,0x28,0x51,0x1e,0x33,0x9f,0x8f}};
++
++struct folder_statics
++{
++    IActivationFactory IActivationFactory_iface;
++    struct { const void *const *lpVtbl; } IStorageFolderStatics_iface;
++};
++extern IActivationFactory *storagefolder_factory;
++static struct folder_statics folder_statics;
++
++static HRESULT WINAPI folder_factory_QueryInterface(IActivationFactory *iface, REFIID iid, void **out)
++{
++    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IInspectable) || IsEqualGUID(iid, &IID_IAgileObject) ||
++        IsEqualGUID(iid, &IID_IActivationFactory)) *out = &folder_statics.IActivationFactory_iface;
++    else if (IsEqualGUID(iid, &IID_IStorageFolderStatics_local)) *out = &folder_statics.IStorageFolderStatics_iface;
++    else { *out = NULL; return E_NOINTERFACE; }
++    return S_OK;
++}
++static ULONG WINAPI folder_factory_AddRef(IActivationFactory *iface) { return 2; }
++static ULONG WINAPI folder_factory_Release(IActivationFactory *iface) { return 1; }
++static HRESULT WINAPI folder_factory_GetIids(IActivationFactory *iface, ULONG *count, IID **iids) { return E_NOTIMPL; }
++static HRESULT WINAPI folder_factory_GetRuntimeClassName(IActivationFactory *iface, HSTRING *name) { return E_NOTIMPL; }
++static HRESULT WINAPI folder_factory_GetTrustLevel(IActivationFactory *iface, TrustLevel *level) { *level = BaseTrust; return S_OK; }
++static HRESULT WINAPI folder_factory_ActivateInstance(IActivationFactory *iface, IInspectable **instance) { *instance = NULL; return E_NOTIMPL; }
++static const IActivationFactoryVtbl folder_factory_vtbl =
++{
++    folder_factory_QueryInterface, folder_factory_AddRef, folder_factory_Release, folder_factory_GetIids,
++    folder_factory_GetRuntimeClassName, folder_factory_GetTrustLevel, folder_factory_ActivateInstance,
++};
++
++static HRESULT WINAPI folder_statics_QueryInterface(void *iface, REFIID iid, void **out)
++{ return folder_factory_QueryInterface(&folder_statics.IActivationFactory_iface, iid, out); }
++static ULONG WINAPI folder_statics_AddRef(void *iface) { return 2; }
++static ULONG WINAPI folder_statics_Release(void *iface) { return 1; }
++static HRESULT WINAPI folder_statics_GetIids(void *iface, ULONG *count, IID **iids) { return E_NOTIMPL; }
++static HRESULT WINAPI folder_statics_GetRuntimeClassName(void *iface, HSTRING *name) { return E_NOTIMPL; }
++static HRESULT WINAPI folder_statics_GetTrustLevel(void *iface, TrustLevel *level) { *level = BaseTrust; return S_OK; }
++
++/* StorageFolder.GetFolderFromPathAsync: an existing folder, as an absolute path (Windows or Unix) */
++static HRESULT WINAPI folder_statics_GetFolderFromPathAsync(void *iface, HSTRING path, IAsyncOperation_StorageFolder **operation)
++{
++    WCHAR full[MAX_PATH];
++    IStorageFolder *folder = NULL;
++    DWORD attr;
++    HRESULT hr;
++
++    TRACE("iface %p, path %s, operation %p.\n", iface, debugstr_hstring(path), operation);
++    if (!operation) return E_POINTER;
++    if (!GetFullPathNameW(WindowsGetStringRawBuffer(path, NULL), MAX_PATH, full, NULL)) hr = HRESULT_FROM_WIN32(GetLastError());
++    else if ((attr = GetFileAttributesW(full)) == INVALID_FILE_ATTRIBUTES) hr = HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
++    else if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) hr = HRESULT_FROM_WIN32(ERROR_DIRECTORY);
++    else hr = storage_folder_create(full, &folder);
++    return folder_op_create(hr, folder, operation);   /* which owns the folder */
++}
++
++static const void *const folder_statics_vtbl[] =
++{
++    folder_statics_QueryInterface, folder_statics_AddRef, folder_statics_Release, folder_statics_GetIids,
++    folder_statics_GetRuntimeClassName, folder_statics_GetTrustLevel, folder_statics_GetFolderFromPathAsync,
++};
++
++static struct folder_statics folder_statics = { { &folder_factory_vtbl }, { folder_statics_vtbl } };
++IActivationFactory *storagefolder_factory = &folder_statics.IActivationFactory_iface;
+diff --git a/dlls/windows.storage.applicationdata/windows.storage.applicationdata.rc b/dlls/windows.storage.applicationdata/windows.storage.applicationdata.rc
+new file mode 100644
+index 0000000..01f38b6
+--- /dev/null
++++ b/dlls/windows.storage.applicationdata/windows.storage.applicationdata.rc
+@@ -0,0 +1,4 @@
++/* StorageFolder has no activation attributes in Wine's IDL, so classes.idl cannot register it: this file does,
++ * so that RoGetActivationFactory finds it in a new prefix. */
++/* @makedep: windows.storage.applicationdata.rgs */
++1 WINE_REGISTRY windows.storage.applicationdata.rgs
+diff --git a/dlls/windows.storage.applicationdata/windows.storage.applicationdata.rgs b/dlls/windows.storage.applicationdata/windows.storage.applicationdata.rgs
+new file mode 100644
+index 0000000..a8c85ac
+--- /dev/null
++++ b/dlls/windows.storage.applicationdata/windows.storage.applicationdata.rgs
+@@ -0,0 +1,19 @@
++HKLM
++{
++    NoRemove Software
++    {
++        NoRemove Microsoft
++        {
++            NoRemove WindowsRuntime
++            {
++                NoRemove ActivatableClassId
++                {
++                    ForceRemove Windows.Storage.StorageFolder
++                    {
++                        val 'DllPath' = s '%MODULE%'
++                    }
++                }
++            }
++        }
++    }
++}
+diff --git a/include/Makefile.in b/include/Makefile.in
+index 6b263f3..b7d19c3 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -1065,6 +1065,7 @@ SOURCES = \
+ 	windows.graphics.imaging.idl \
+ 	windows.h \
+ 	windows.management.deployment.idl \
++	windows.media.audio.idl \
+ 	windows.media.capture.idl \
+ 	windows.media.closedcaptioning.idl \
+ 	windows.media.core.idl \
+diff --git a/include/windows.media.audio.idl b/include/windows.media.audio.idl
+new file mode 100644
+index 0000000..54fbbe8
+--- /dev/null
++++ b/include/windows.media.audio.idl
+@@ -0,0 +1,1550 @@
++/*
++ * Windows.Media.Audio, generated from Windows.winmd by scripts/winmd2idl.py (AudioGraph and the nodes it makes).
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifdef __WIDL__
++#pragma winrt ns_prefix
++#endif
++
++import "inspectable.idl";
++import "asyncinfo.idl";
++import "eventtoken.idl";
++import "windowscontracts.idl";
++import "windows.foundation.idl";
++import "windows.foundation.numerics.idl";
++import "windows.devices.enumeration.idl";
++import "windows.media.idl";
++import "windows.media.capture.idl";
++import "windows.media.mediaproperties.idl";
++import "windows.media.render.idl";
++import "windows.media.transcoding.idl";
++import "windows.storage.idl";
++
++namespace Windows.Media {
++    runtimeclass AudioBuffer;
++    typedef enum AudioBufferAccessMode AudioBufferAccessMode;
++    runtimeclass AudioFrame;
++    interface IAudioBuffer;
++    interface IAudioFrame;
++    interface IMediaFrame;
++}
++
++namespace Windows.Media.Audio {
++    runtimeclass AudioDeviceInputNode;
++    typedef enum AudioDeviceNodeCreationStatus AudioDeviceNodeCreationStatus;
++    runtimeclass AudioDeviceOutputNode;
++    runtimeclass AudioFileInputNode;
++    typedef enum AudioFileNodeCreationStatus AudioFileNodeCreationStatus;
++    runtimeclass AudioFileOutputNode;
++    runtimeclass AudioFrameCompletedEventArgs;
++    runtimeclass AudioFrameInputNode;
++    runtimeclass AudioFrameOutputNode;
++    runtimeclass AudioGraph;
++    runtimeclass AudioGraphBatchUpdater;
++    runtimeclass AudioGraphConnection;
++    typedef enum AudioGraphCreationStatus AudioGraphCreationStatus;
++    runtimeclass AudioGraphSettings;
++    typedef enum AudioGraphUnrecoverableError AudioGraphUnrecoverableError;
++    runtimeclass AudioGraphUnrecoverableErrorOccurredEventArgs;
++    runtimeclass AudioNodeEmitter;
++    runtimeclass AudioNodeEmitterConeProperties;
++    typedef enum AudioNodeEmitterDecayKind AudioNodeEmitterDecayKind;
++    runtimeclass AudioNodeEmitterDecayModel;
++    runtimeclass AudioNodeEmitterNaturalDecayModelProperties;
++    typedef enum AudioNodeEmitterSettings AudioNodeEmitterSettings;
++    runtimeclass AudioNodeEmitterShape;
++    typedef enum AudioNodeEmitterShapeKind AudioNodeEmitterShapeKind;
++    runtimeclass AudioNodeListener;
++    runtimeclass AudioSubmixNode;
++    runtimeclass CreateAudioDeviceInputNodeResult;
++    runtimeclass CreateAudioDeviceOutputNodeResult;
++    runtimeclass CreateAudioFileInputNodeResult;
++    runtimeclass CreateAudioFileOutputNodeResult;
++    runtimeclass CreateAudioGraphResult;
++    runtimeclass CreateMediaSourceAudioInputNodeResult;
++    runtimeclass FrameInputNodeQuantumStartedEventArgs;
++    interface IAudioDeviceInputNode;
++    interface IAudioDeviceOutputNode;
++    interface IAudioFileInputNode;
++    interface IAudioFileOutputNode;
++    interface IAudioFrameCompletedEventArgs;
++    interface IAudioFrameInputNode;
++    interface IAudioFrameOutputNode;
++    interface IAudioGraph;
++    interface IAudioGraph2;
++    interface IAudioGraph3;
++    interface IAudioGraphConnection;
++    interface IAudioGraphSettings;
++    interface IAudioGraphSettings2;
++    interface IAudioGraphSettingsFactory;
++    interface IAudioGraphStatics;
++    interface IAudioGraphUnrecoverableErrorOccurredEventArgs;
++    interface IAudioInputNode;
++    interface IAudioInputNode2;
++    interface IAudioNode;
++    interface IAudioNodeEmitter;
++    interface IAudioNodeEmitter2;
++    interface IAudioNodeEmitterConeProperties;
++    interface IAudioNodeEmitterDecayModel;
++    interface IAudioNodeEmitterFactory;
++    interface IAudioNodeEmitterNaturalDecayModelProperties;
++    interface IAudioNodeEmitterShape;
++    interface IAudioNodeListener;
++    interface IAudioNodeWithListener;
++    interface ICreateAudioDeviceInputNodeResult;
++    interface ICreateAudioDeviceInputNodeResult2;
++    interface ICreateAudioDeviceOutputNodeResult;
++    interface ICreateAudioDeviceOutputNodeResult2;
++    interface ICreateAudioFileInputNodeResult;
++    interface ICreateAudioFileInputNodeResult2;
++    interface ICreateAudioFileOutputNodeResult;
++    interface ICreateAudioFileOutputNodeResult2;
++    interface ICreateAudioGraphResult;
++    interface ICreateAudioGraphResult2;
++    interface ICreateMediaSourceAudioInputNodeResult;
++    interface ICreateMediaSourceAudioInputNodeResult2;
++    interface IFrameInputNodeQuantumStartedEventArgs;
++    interface IMediaSourceAudioInputNode;
++    runtimeclass MediaSourceAudioInputNode;
++    typedef enum MediaSourceAudioInputNodeCreationStatus MediaSourceAudioInputNodeCreationStatus;
++    typedef enum QuantumSizeSelectionMode QuantumSizeSelectionMode;
++    typedef enum SpatialAudioModel SpatialAudioModel;
++}
++
++namespace Windows.Media.Core {
++    interface IMediaCue;
++    interface IMediaCueEventArgs;
++    interface IMediaSource2;
++    interface IMediaSourceError;
++    interface IMediaSourceOpenOperationCompletedEventArgs;
++    interface IMediaTrack;
++    interface ITimedMetadataTrack;
++    interface ITimedMetadataTrackError;
++    interface ITimedMetadataTrackFailedEventArgs;
++    interface ITimedTextSource;
++    interface ITimedTextSourceResolveResultEventArgs;
++    runtimeclass MediaCueEventArgs;
++    runtimeclass MediaSource;
++    runtimeclass MediaSourceError;
++    runtimeclass MediaSourceOpenOperationCompletedEventArgs;
++    typedef enum MediaTrackKind MediaTrackKind;
++    typedef enum TimedMetadataKind TimedMetadataKind;
++    runtimeclass TimedMetadataTrack;
++    runtimeclass TimedMetadataTrackError;
++    typedef enum TimedMetadataTrackErrorCode TimedMetadataTrackErrorCode;
++    runtimeclass TimedMetadataTrackFailedEventArgs;
++    runtimeclass TimedTextSource;
++    runtimeclass TimedTextSourceResolveResultEventArgs;
++}
++
++namespace Windows.Media.Effects {
++    interface IAudioEffectDefinition;
++}
++
++namespace Windows.Media.Playback {
++    interface IMediaPlaybackSource;
++}
++
++namespace Windows.UI.Xaml {
++    declare {
++        interface Windows.Foundation.IReference<Windows.Foundation.TimeSpan>;
++        interface Windows.Foundation.Collections.IIterator<Windows.Media.Audio.AudioGraphConnection *>;
++        interface Windows.Foundation.Collections.IIterable<Windows.Media.Audio.AudioGraphConnection *>;
++        interface Windows.Foundation.Collections.IVectorView<Windows.Media.Audio.AudioGraphConnection *>;
++        interface Windows.Foundation.Collections.IIterator<Windows.Media.Effects.IAudioEffectDefinition *>;
++        interface Windows.Foundation.Collections.IIterable<Windows.Media.Effects.IAudioEffectDefinition *>;
++        interface Windows.Foundation.Collections.IVectorView<Windows.Media.Effects.IAudioEffectDefinition *>;
++        interface Windows.Foundation.Collections.IVector<Windows.Media.Effects.IAudioEffectDefinition *>;
++        interface Windows.Foundation.TypedEventHandler<Windows.Media.Audio.AudioFrameInputNode *, Windows.Media.Audio.AudioFrameCompletedEventArgs *>;
++        interface Windows.Foundation.TypedEventHandler<Windows.Media.Audio.AudioFrameInputNode *, Windows.Media.Audio.FrameInputNodeQuantumStartedEventArgs *>;
++        interface Windows.Foundation.IAsyncOperation<Windows.Media.Audio.CreateAudioDeviceInputNodeResult *>;
++        interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Media.Audio.CreateAudioDeviceInputNodeResult *>;
++        interface Windows.Foundation.IAsyncOperation<Windows.Media.Audio.CreateAudioDeviceOutputNodeResult *>;
++        interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Media.Audio.CreateAudioDeviceOutputNodeResult *>;
++        interface Windows.Foundation.IReference<INT32>;
++        interface Windows.Foundation.TypedEventHandler<Windows.Media.Audio.AudioFileInputNode *, IInspectable *>;
++        interface Windows.Foundation.IAsyncOperation<Windows.Media.Audio.CreateAudioFileInputNodeResult *>;
++        interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Media.Audio.CreateAudioFileInputNodeResult *>;
++        interface Windows.Foundation.IAsyncOperation<Windows.Media.Transcoding.TranscodeFailureReason>;
++        interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Media.Transcoding.TranscodeFailureReason>;
++        interface Windows.Foundation.IAsyncOperation<Windows.Media.Audio.CreateAudioFileOutputNodeResult *>;
++        interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Media.Audio.CreateAudioFileOutputNodeResult *>;
++        interface Windows.Foundation.TypedEventHandler<Windows.Media.Audio.AudioGraph *, IInspectable *>;
++        interface Windows.Foundation.TypedEventHandler<Windows.Media.Audio.AudioGraph *, Windows.Media.Audio.AudioGraphUnrecoverableErrorOccurredEventArgs *>;
++        interface Windows.Foundation.TypedEventHandler<Windows.Media.Core.MediaSource *, Windows.Media.Core.MediaSourceOpenOperationCompletedEventArgs *>;
++        interface Windows.Foundation.TypedEventHandler<Windows.Media.Core.TimedMetadataTrack *, Windows.Media.Core.MediaCueEventArgs *>;
++        interface Windows.Foundation.TypedEventHandler<Windows.Media.Core.TimedMetadataTrack *, Windows.Media.Core.TimedMetadataTrackFailedEventArgs *>;
++        interface Windows.Foundation.Collections.IIterator<Windows.Media.Core.IMediaCue *>;
++        interface Windows.Foundation.Collections.IIterable<Windows.Media.Core.IMediaCue *>;
++        interface Windows.Foundation.Collections.IVectorView<Windows.Media.Core.IMediaCue *>;
++        interface Windows.Foundation.Collections.IIterator<Windows.Media.Core.TimedMetadataTrack *>;
++        interface Windows.Foundation.Collections.IIterable<Windows.Media.Core.TimedMetadataTrack *>;
++        interface Windows.Foundation.Collections.IVectorView<Windows.Media.Core.TimedMetadataTrack *>;
++        interface Windows.Foundation.TypedEventHandler<Windows.Media.Core.TimedTextSource *, Windows.Media.Core.TimedTextSourceResolveResultEventArgs *>;
++        interface Windows.Foundation.Collections.IIterator<Windows.Media.Core.TimedTextSource *>;
++        interface Windows.Foundation.Collections.IIterable<Windows.Media.Core.TimedTextSource *>;
++        interface Windows.Foundation.Collections.IVectorView<Windows.Media.Core.TimedTextSource *>;
++        interface Windows.Foundation.Collections.IVector<Windows.Media.Core.TimedTextSource *>;
++        interface Windows.Foundation.Collections.VectorChangedEventHandler<Windows.Media.Core.TimedTextSource *>;
++        interface Windows.Foundation.Collections.IObservableVector<Windows.Media.Core.TimedTextSource *>;
++        interface Windows.Foundation.Collections.IVector<Windows.Media.Core.TimedMetadataTrack *>;
++        interface Windows.Foundation.Collections.VectorChangedEventHandler<Windows.Media.Core.TimedMetadataTrack *>;
++        interface Windows.Foundation.Collections.IObservableVector<Windows.Media.Core.TimedMetadataTrack *>;
++        interface Windows.Foundation.TypedEventHandler<Windows.Media.Audio.MediaSourceAudioInputNode *, IInspectable *>;
++        interface Windows.Foundation.IAsyncOperation<Windows.Media.Audio.CreateMediaSourceAudioInputNodeResult *>;
++        interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Media.Audio.CreateMediaSourceAudioInputNodeResult *>;
++        interface Windows.Foundation.IAsyncOperation<Windows.Media.Audio.CreateAudioGraphResult *>;
++        interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Media.Audio.CreateAudioGraphResult *>;
++    }
++}
++
++namespace Windows.Media {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum AudioBufferAccessMode
++    {
++        Read = 0,
++        ReadWrite = 1,
++        Write = 2
++    };
++
++}
++
++namespace Windows.Media.Audio {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum AudioDeviceNodeCreationStatus
++    {
++        Success = 0,
++        DeviceNotAvailable = 1,
++        FormatNotSupported = 2,
++        UnknownFailure = 3,
++        AccessDenied = 4
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum AudioFileNodeCreationStatus
++    {
++        Success = 0,
++        FileNotFound = 1,
++        InvalidFileType = 2,
++        FormatNotSupported = 3,
++        UnknownFailure = 4
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum AudioGraphCreationStatus
++    {
++        Success = 0,
++        DeviceNotAvailable = 1,
++        FormatNotSupported = 2,
++        UnknownFailure = 3
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum AudioGraphUnrecoverableError
++    {
++        None = 0,
++        AudioDeviceLost = 1,
++        AudioSessionDisconnected = 2,
++        UnknownFailure = 3
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0)
++    ]
++    enum AudioNodeEmitterDecayKind
++    {
++        Natural = 0,
++        Custom = 1
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0)
++    ]
++    enum AudioNodeEmitterSettings
++    {
++        None = 0,
++        DisableDoppler = 1
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0)
++    ]
++    enum AudioNodeEmitterShapeKind
++    {
++        Omnidirectional = 0,
++        Cone = 1
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 6.0)
++    ]
++    enum MediaSourceAudioInputNodeCreationStatus
++    {
++        Success = 0,
++        FormatNotSupported = 1,
++        NetworkError = 2,
++        UnknownFailure = 3
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum QuantumSizeSelectionMode
++    {
++        SystemDefault = 0,
++        LowestLatency = 1,
++        ClosestToDesired = 2
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0)
++    ]
++    enum SpatialAudioModel
++    {
++        ObjectBased = 0,
++        FoldDown = 1
++    };
++
++}
++
++namespace Windows.Media.Core {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum MediaTrackKind
++    {
++        Audio = 0,
++        Video = 1,
++        TimedMetadata = 2
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum TimedMetadataKind
++    {
++        Caption = 0,
++        Chapter = 1,
++        Custom = 2,
++        Data = 3,
++        Description = 4,
++        Subtitle = 5,
++        ImageSubtitle = 6,
++        Speech = 7
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum TimedMetadataTrackErrorCode
++    {
++        None = 0,
++        DataFormatError = 1,
++        NetworkError = 2,
++        InternalError = 3
++    };
++
++}
++
++namespace Windows.Media {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Media.AudioBuffer),
++        uuid(35175827-724b-4c6a-b130-f6537f9ae0d0)
++    ]
++    interface IAudioBuffer : IInspectable
++        requires Windows.Foundation.IMemoryBuffer, Windows.Foundation.IClosable
++    {
++        [propget] HRESULT Capacity([out, retval] UINT32 *value);
++        [propget] HRESULT Length([out, retval] UINT32 *value);
++        [propput] HRESULT Length([in] UINT32 value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Media.AudioFrame),
++        uuid(e36ac304-aab2-4277-9ed0-43cedf8e29c6)
++    ]
++    interface IAudioFrame : IInspectable
++        requires Windows.Media.IMediaFrame, Windows.Foundation.IClosable
++    {
++        HRESULT LockBuffer([in] Windows.Media.AudioBufferAccessMode mode, [out, retval] Windows.Media.AudioBuffer * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        uuid(bfb52f8c-5943-47d8-8e10-05308aa5fbd0)
++    ]
++    interface IMediaFrame : IInspectable
++        requires Windows.Foundation.IClosable
++    {
++        [propget] HRESULT Type([out, retval] HSTRING *value);
++        [propget] HRESULT IsReadOnly([out, retval] boolean *value);
++        [propput] HRESULT RelativeTime([in] Windows.Foundation.IReference<Windows.Foundation.TimeSpan> * value);
++        [propget] HRESULT RelativeTime([out, retval] Windows.Foundation.IReference<Windows.Foundation.TimeSpan> * *value);
++        [propput] HRESULT SystemRelativeTime([in] Windows.Foundation.IReference<Windows.Foundation.TimeSpan> * value);
++        [propget] HRESULT SystemRelativeTime([out, retval] Windows.Foundation.IReference<Windows.Foundation.TimeSpan> * *value);
++        [propput] HRESULT Duration([in] Windows.Foundation.IReference<Windows.Foundation.TimeSpan> * value);
++        [propget] HRESULT Duration([out, retval] Windows.Foundation.IReference<Windows.Foundation.TimeSpan> * *value);
++        [propput] HRESULT IsDiscontinuous([in] boolean value);
++        [propget] HRESULT IsDiscontinuous([out, retval] boolean *value);
++        [propget] HRESULT ExtendedProperties([out, retval] Windows.Foundation.Collections.IPropertySet * *value);
++    }
++
++}
++
++namespace Windows.Media.Audio {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Media.Audio.AudioDeviceInputNode),
++        uuid(b01b6be1-6f4e-49e2-ac01-559d62beb3a9)
++    ]
++    interface IAudioDeviceInputNode : IInspectable
++        requires Windows.Media.Audio.IAudioInputNode, Windows.Media.Audio.IAudioNode, Windows.Foundation.IClosable
++    {
++        [propget] HRESULT Device([out, retval] Windows.Devices.Enumeration.DeviceInformation * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Media.Audio.AudioDeviceOutputNode),
++        uuid(362edbff-ff1c-4434-9e0f-bd2ef522ac82)
++    ]
++    interface IAudioDeviceOutputNode : IInspectable
++        requires Windows.Media.Audio.IAudioNode, Windows.Foundation.IClosable
++    {
++        [propget] HRESULT Device([out, retval] Windows.Devices.Enumeration.DeviceInformation * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Media.Audio.AudioFileInputNode),
++        uuid(905b67c8-6f65-4cd4-8890-4694843c276d)
++    ]
++    interface IAudioFileInputNode : IInspectable
++        requires Windows.Media.Audio.IAudioInputNode, Windows.Media.Audio.IAudioNode, Windows.Foundation.IClosable
++    {
++        [propput] HRESULT PlaybackSpeedFactor([in] DOUBLE value);
++        [propget] HRESULT PlaybackSpeedFactor([out, retval] DOUBLE *value);
++        [propget] HRESULT Position([out, retval] Windows.Foundation.TimeSpan *value);
++        HRESULT Seek([in] Windows.Foundation.TimeSpan position);
++        [propget] HRESULT StartTime([out, retval] Windows.Foundation.IReference<Windows.Foundation.TimeSpan> * *value);
++        [propput] HRESULT StartTime([in] Windows.Foundation.IReference<Windows.Foundation.TimeSpan> * value);
++        [propget] HRESULT EndTime([out, retval] Windows.Foundation.IReference<Windows.Foundation.TimeSpan> * *value);
++        [propput] HRESULT EndTime([in] Windows.Foundation.IReference<Windows.Foundation.TimeSpan> * value);
++        [propget] HRESULT LoopCount([out, retval] Windows.Foundation.IReference<INT32> * *value);
++        [propput] HRESULT LoopCount([in] Windows.Foundation.IReference<INT32> * value);
++        [propget] HRESULT Duration([out, retval] Windows.Foundation.TimeSpan *value);
++        [propget] HRESULT SourceFile([out, retval] Windows.Storage.StorageFile * *value);
++        [eventadd] HRESULT FileCompleted([in] Windows.Foundation.TypedEventHandler<Windows.Media.Audio.AudioFileInputNode *, IInspectable *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT FileCompleted([in] Windows.Foundation.EventRegistrationToken token);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Media.Audio.AudioFileOutputNode),
++        uuid(50e01980-5166-4093-80f8-ada00089e9cf)
++    ]
++    interface IAudioFileOutputNode : IInspectable
++        requires Windows.Media.Audio.IAudioNode, Windows.Foundation.IClosable
++    {
++        [propget] HRESULT File([out, retval] Windows.Storage.IStorageFile * *value);
++        [propget] HRESULT FileEncodingProfile([out, retval] Windows.Media.MediaProperties.MediaEncodingProfile * *value);
++        HRESULT FinalizeAsync([out, retval] Windows.Foundation.IAsyncOperation<Windows.Media.Transcoding.TranscodeFailureReason> * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Media.Audio.AudioFrameCompletedEventArgs),
++        uuid(dc7c829e-0208-4504-a5a8-f0f268920a65)
++    ]
++    interface IAudioFrameCompletedEventArgs : IInspectable
++    {
++        [propget] HRESULT Frame([out, retval] Windows.Media.AudioFrame * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Media.Audio.AudioFrameInputNode),
++        uuid(01b266c7-fd96-4ff5-a3c5-d27a9bf44237)
++    ]
++    interface IAudioFrameInputNode : IInspectable
++        requires Windows.Media.Audio.IAudioInputNode, Windows.Media.Audio.IAudioNode, Windows.Foundation.IClosable
++    {
++        [propput] HRESULT PlaybackSpeedFactor([in] DOUBLE value);
++        [propget] HRESULT PlaybackSpeedFactor([out, retval] DOUBLE *value);
++        HRESULT AddFrame([in] Windows.Media.AudioFrame * frame);
++        HRESULT DiscardQueuedFrames();
++        [propget] HRESULT QueuedSampleCount([out, retval] UINT64 *value);
++        [eventadd] HRESULT AudioFrameCompleted([in] Windows.Foundation.TypedEventHandler<Windows.Media.Audio.AudioFrameInputNode *, Windows.Media.Audio.AudioFrameCompletedEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT AudioFrameCompleted([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT QuantumStarted([in] Windows.Foundation.TypedEventHandler<Windows.Media.Audio.AudioFrameInputNode *, Windows.Media.Audio.FrameInputNodeQuantumStartedEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT QuantumStarted([in] Windows.Foundation.EventRegistrationToken token);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Media.Audio.AudioFrameOutputNode),
++        uuid(b847371b-3299-45f5-88b3-c9d12a3f1cc8)
++    ]
++    interface IAudioFrameOutputNode : IInspectable
++        requires Windows.Media.Audio.IAudioNode, Windows.Foundation.IClosable
++    {
++        HRESULT GetFrame([out, retval] Windows.Media.AudioFrame * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Media.Audio.AudioGraph),
++        uuid(1ad46eed-e48c-4e14-9660-2c4f83e9cdd8)
++    ]
++    interface IAudioGraph : IInspectable
++        requires Windows.Foundation.IClosable
++    {
++        [overload("CreateFrameInputNode")] HRESULT CreateFrameInputNode([out, retval] Windows.Media.Audio.AudioFrameInputNode * *value);
++        [overload("CreateFrameInputNode")] HRESULT CreateFrameInputNodeWithFormat([in] Windows.Media.MediaProperties.AudioEncodingProperties * encodingProperties, [out, retval] Windows.Media.Audio.AudioFrameInputNode * *value);
++        [overload("CreateDeviceInputNodeAsync")] HRESULT CreateDeviceInputNodeAsync([in] Windows.Media.Capture.MediaCategory category, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Media.Audio.CreateAudioDeviceInputNodeResult *> * *value);
++        [overload("CreateDeviceInputNodeAsync")] HRESULT CreateDeviceInputNodeWithFormatAsync([in] Windows.Media.Capture.MediaCategory category, [in] Windows.Media.MediaProperties.AudioEncodingProperties * encodingProperties, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Media.Audio.CreateAudioDeviceInputNodeResult *> * *value);
++        [overload("CreateDeviceInputNodeAsync")] HRESULT CreateDeviceInputNodeWithFormatOnDeviceAsync([in] Windows.Media.Capture.MediaCategory category, [in] Windows.Media.MediaProperties.AudioEncodingProperties * encodingProperties, [in] Windows.Devices.Enumeration.DeviceInformation * device, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Media.Audio.CreateAudioDeviceInputNodeResult *> * *value);
++        [overload("CreateFrameOutputNode")] HRESULT CreateFrameOutputNode([out, retval] Windows.Media.Audio.AudioFrameOutputNode * *value);
++        [overload("CreateFrameOutputNode")] HRESULT CreateFrameOutputNodeWithFormat([in] Windows.Media.MediaProperties.AudioEncodingProperties * encodingProperties, [out, retval] Windows.Media.Audio.AudioFrameOutputNode * *value);
++        HRESULT CreateDeviceOutputNodeAsync([out, retval] Windows.Foundation.IAsyncOperation<Windows.Media.Audio.CreateAudioDeviceOutputNodeResult *> * *value);
++        HRESULT CreateFileInputNodeAsync([in] Windows.Storage.IStorageFile * file, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Media.Audio.CreateAudioFileInputNodeResult *> * *value);
++        [overload("CreateFileOutputNodeAsync")] HRESULT CreateFileOutputNodeAsync([in] Windows.Storage.IStorageFile * file, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Media.Audio.CreateAudioFileOutputNodeResult *> * *value);
++        [overload("CreateFileOutputNodeAsync")] HRESULT CreateFileOutputNodeWithFileProfileAsync([in] Windows.Storage.IStorageFile * file, [in] Windows.Media.MediaProperties.MediaEncodingProfile * fileEncodingProfile, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Media.Audio.CreateAudioFileOutputNodeResult *> * *value);
++        [overload("CreateSubmixNode")] HRESULT CreateSubmixNode([out, retval] Windows.Media.Audio.AudioSubmixNode * *value);
++        [overload("CreateSubmixNode")] HRESULT CreateSubmixNodeWithFormat([in] Windows.Media.MediaProperties.AudioEncodingProperties * encodingProperties, [out, retval] Windows.Media.Audio.AudioSubmixNode * *value);
++        HRESULT Start();
++        HRESULT Stop();
++        HRESULT ResetAllNodes();
++        [eventadd] HRESULT QuantumStarted([in] Windows.Foundation.TypedEventHandler<Windows.Media.Audio.AudioGraph *, IInspectable *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT QuantumStarted([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT QuantumProcessed([in] Windows.Foundation.TypedEventHandler<Windows.Media.Audio.AudioGraph *, IInspectable *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT QuantumProcessed([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT UnrecoverableErrorOccurred([in] Windows.Foundation.TypedEventHandler<Windows.Media.Audio.AudioGraph *, Windows.Media.Audio.AudioGraphUnrecoverableErrorOccurredEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT UnrecoverableErrorOccurred([in] Windows.Foundation.EventRegistrationToken token);
++        [propget] HRESULT CompletedQuantumCount([out, retval] UINT64 *value);
++        [propget] HRESULT EncodingProperties([out, retval] Windows.Media.MediaProperties.AudioEncodingProperties * *value);
++        [propget] HRESULT LatencyInSamples([out, retval] INT32 *value);
++        [propget] HRESULT PrimaryRenderDevice([out, retval] Windows.Devices.Enumeration.DeviceInformation * *value);
++        [propget] HRESULT RenderDeviceAudioProcessing([out, retval] Windows.Media.AudioProcessing *value);
++        [propget] HRESULT SamplesPerQuantum([out, retval] INT32 *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        exclusiveto(Windows.Media.Audio.AudioGraph),
++        uuid(4e4c3bd5-4fc1-45f6-a947-3cd38f4fd839)
++    ]
++    interface IAudioGraph2 : IInspectable
++        requires Windows.Foundation.IClosable, Windows.Media.Audio.IAudioGraph
++    {
++        [overload("CreateFrameInputNode")] HRESULT CreateFrameInputNodeWithFormatAndEmitter([in] Windows.Media.MediaProperties.AudioEncodingProperties * encodingProperties, [in] Windows.Media.Audio.AudioNodeEmitter * emitter, [out, retval] Windows.Media.Audio.AudioFrameInputNode * *value);
++        [overload("CreateDeviceInputNodeAsync")] HRESULT CreateDeviceInputNodeWithFormatAndEmitterOnDeviceAsync([in] Windows.Media.Capture.MediaCategory category, [in] Windows.Media.MediaProperties.AudioEncodingProperties * encodingProperties, [in] Windows.Devices.Enumeration.DeviceInformation * device, [in] Windows.Media.Audio.AudioNodeEmitter * emitter, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Media.Audio.CreateAudioDeviceInputNodeResult *> * *value);
++        [overload("CreateFileInputNodeAsync")] HRESULT CreateFileInputNodeWithEmitterAsync([in] Windows.Storage.IStorageFile * file, [in] Windows.Media.Audio.AudioNodeEmitter * emitter, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Media.Audio.CreateAudioFileInputNodeResult *> * *value);
++        [overload("CreateSubmixNode")] HRESULT CreateSubmixNodeWithFormatAndEmitter([in] Windows.Media.MediaProperties.AudioEncodingProperties * encodingProperties, [in] Windows.Media.Audio.AudioNodeEmitter * emitter, [out, retval] Windows.Media.Audio.AudioSubmixNode * *value);
++        HRESULT CreateBatchUpdater([out, retval] Windows.Media.Audio.AudioGraphBatchUpdater * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 6.0),
++        exclusiveto(Windows.Media.Audio.AudioGraph),
++        uuid(ddcd25ae-1185-42a7-831d-6a9b0fc86820)
++    ]
++    interface IAudioGraph3 : IInspectable
++    {
++        [overload("CreateMediaSourceAudioInputNodeAsync")] HRESULT CreateMediaSourceAudioInputNodeAsync([in] Windows.Media.Core.MediaSource * mediaSource, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Media.Audio.CreateMediaSourceAudioInputNodeResult *> * *value);
++        [overload("CreateMediaSourceAudioInputNodeAsync")] HRESULT CreateMediaSourceAudioInputNodeWithEmitterAsync([in] Windows.Media.Core.MediaSource * mediaSource, [in] Windows.Media.Audio.AudioNodeEmitter * emitter, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Media.Audio.CreateMediaSourceAudioInputNodeResult *> * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Media.Audio.AudioGraphConnection),
++        uuid(763070ed-d04e-4fac-b233-600b42edd469)
++    ]
++    interface IAudioGraphConnection : IInspectable
++    {
++        [propget] HRESULT Destination([out, retval] Windows.Media.Audio.IAudioNode * *value);
++        [propput] HRESULT Gain([in] DOUBLE value);
++        [propget] HRESULT Gain([out, retval] DOUBLE *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Media.Audio.AudioGraphSettings),
++        uuid(1d59647f-e6fe-4628-84f8-9d8bdba25785)
++    ]
++    interface IAudioGraphSettings : IInspectable
++    {
++        [propget] HRESULT EncodingProperties([out, retval] Windows.Media.MediaProperties.AudioEncodingProperties * *value);
++        [propput] HRESULT EncodingProperties([in] Windows.Media.MediaProperties.AudioEncodingProperties * value);
++        [propget] HRESULT PrimaryRenderDevice([out, retval] Windows.Devices.Enumeration.DeviceInformation * *value);
++        [propput] HRESULT PrimaryRenderDevice([in] Windows.Devices.Enumeration.DeviceInformation * value);
++        [propget] HRESULT QuantumSizeSelectionMode([out, retval] Windows.Media.Audio.QuantumSizeSelectionMode *value);
++        [propput] HRESULT QuantumSizeSelectionMode([in] Windows.Media.Audio.QuantumSizeSelectionMode value);
++        [propget] HRESULT DesiredSamplesPerQuantum([out, retval] INT32 *value);
++        [propput] HRESULT DesiredSamplesPerQuantum([in] INT32 value);
++        [propget] HRESULT AudioRenderCategory([out, retval] Windows.Media.Render.AudioRenderCategory *value);
++        [propput] HRESULT AudioRenderCategory([in] Windows.Media.Render.AudioRenderCategory value);
++        [propget] HRESULT DesiredRenderDeviceAudioProcessing([out, retval] Windows.Media.AudioProcessing *value);
++        [propput] HRESULT DesiredRenderDeviceAudioProcessing([in] Windows.Media.AudioProcessing value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 6.0),
++        exclusiveto(Windows.Media.Audio.AudioGraphSettings),
++        uuid(72919787-4dab-46e3-b4c9-d8e1a2636062)
++    ]
++    interface IAudioGraphSettings2 : IInspectable
++    {
++        [propput] HRESULT MaxPlaybackSpeedFactor([in] DOUBLE value);
++        [propget] HRESULT MaxPlaybackSpeedFactor([out, retval] DOUBLE *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Media.Audio.AudioGraphSettings),
++        uuid(a5d91cc6-c2eb-4a61-a214-1d66d75f83da)
++    ]
++    interface IAudioGraphSettingsFactory : IInspectable
++    {
++        HRESULT Create([in] Windows.Media.Render.AudioRenderCategory audioRenderCategory, [out, retval] Windows.Media.Audio.AudioGraphSettings * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Media.Audio.AudioGraph),
++        uuid(76ec3132-e159-4ab7-a82a-17beb4b31e94)
++    ]
++    interface IAudioGraphStatics : IInspectable
++    {
++        HRESULT CreateAsync([in] Windows.Media.Audio.AudioGraphSettings * settings, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Media.Audio.CreateAudioGraphResult *> * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Media.Audio.AudioGraphUnrecoverableErrorOccurredEventArgs),
++        uuid(c3d9cbe0-3ff6-4fb3-b262-50d435c55423)
++    ]
++    interface IAudioGraphUnrecoverableErrorOccurredEventArgs : IInspectable
++    {
++        [propget] HRESULT Error([out, retval] Windows.Media.Audio.AudioGraphUnrecoverableError *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        uuid(d148005c-8428-4784-b7fd-a99d468c5d20)
++    ]
++    interface IAudioInputNode : IInspectable
++        requires Windows.Media.Audio.IAudioNode, Windows.Foundation.IClosable
++    {
++        [propget] HRESULT OutgoingConnections([out, retval] Windows.Foundation.Collections.IVectorView<Windows.Media.Audio.AudioGraphConnection *> * *value);
++        [overload("AddOutgoingConnection")] HRESULT AddOutgoingConnection([in] Windows.Media.Audio.IAudioNode * destination);
++        [overload("AddOutgoingConnection")] HRESULT AddOutgoingConnectionWithGain([in] Windows.Media.Audio.IAudioNode * destination, [in] DOUBLE gain);
++        HRESULT RemoveOutgoingConnection([in] Windows.Media.Audio.IAudioNode * destination);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        uuid(905156b7-ca68-4c6d-a8bc-e3ee17fe3fd2)
++    ]
++    interface IAudioInputNode2 : IInspectable
++        requires Windows.Media.Audio.IAudioNode, Windows.Foundation.IClosable, Windows.Media.Audio.IAudioInputNode
++    {
++        [propget] HRESULT Emitter([out, retval] Windows.Media.Audio.AudioNodeEmitter * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        uuid(15389d7f-dbd8-4819-bf03-668e9357cd6d)
++    ]
++    interface IAudioNode : IInspectable
++        requires Windows.Foundation.IClosable
++    {
++        [propget] HRESULT EffectDefinitions([out, retval] Windows.Foundation.Collections.IVector<Windows.Media.Effects.IAudioEffectDefinition *> * *value);
++        [propput] HRESULT OutgoingGain([in] DOUBLE value);
++        [propget] HRESULT OutgoingGain([out, retval] DOUBLE *value);
++        [propget] HRESULT EncodingProperties([out, retval] Windows.Media.MediaProperties.AudioEncodingProperties * *value);
++        [propget] HRESULT ConsumeInput([out, retval] boolean *value);
++        [propput] HRESULT ConsumeInput([in] boolean value);
++        HRESULT Start();
++        HRESULT Stop();
++        HRESULT Reset();
++        HRESULT DisableEffectsByDefinition([in] Windows.Media.Effects.IAudioEffectDefinition * definition);
++        HRESULT EnableEffectsByDefinition([in] Windows.Media.Effects.IAudioEffectDefinition * definition);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        exclusiveto(Windows.Media.Audio.AudioNodeEmitter),
++        uuid(3676971d-880a-47b8-adf7-1323a9d965be)
++    ]
++    interface IAudioNodeEmitter : IInspectable
++    {
++        [propget] HRESULT Position([out, retval] Windows.Foundation.Numerics.Vector3 *value);
++        [propput] HRESULT Position([in] Windows.Foundation.Numerics.Vector3 value);
++        [propget] HRESULT Direction([out, retval] Windows.Foundation.Numerics.Vector3 *value);
++        [propput] HRESULT Direction([in] Windows.Foundation.Numerics.Vector3 value);
++        [propget] HRESULT Shape([out, retval] Windows.Media.Audio.AudioNodeEmitterShape * *value);
++        [propget] HRESULT DecayModel([out, retval] Windows.Media.Audio.AudioNodeEmitterDecayModel * *value);
++        [propget] HRESULT Gain([out, retval] DOUBLE *value);
++        [propput] HRESULT Gain([in] DOUBLE value);
++        [propget] HRESULT DistanceScale([out, retval] DOUBLE *value);
++        [propput] HRESULT DistanceScale([in] DOUBLE value);
++        [propget] HRESULT DopplerScale([out, retval] DOUBLE *value);
++        [propput] HRESULT DopplerScale([in] DOUBLE value);
++        [propget] HRESULT DopplerVelocity([out, retval] Windows.Foundation.Numerics.Vector3 *value);
++        [propput] HRESULT DopplerVelocity([in] Windows.Foundation.Numerics.Vector3 value);
++        [propget] HRESULT IsDopplerDisabled([out, retval] boolean *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        exclusiveto(Windows.Media.Audio.AudioNodeEmitter),
++        uuid(4ab6eecb-ec29-47f8-818c-b6b660a5aeb1)
++    ]
++    interface IAudioNodeEmitter2 : IInspectable
++    {
++        [propget] HRESULT SpatialAudioModel([out, retval] Windows.Media.Audio.SpatialAudioModel *value);
++        [propput] HRESULT SpatialAudioModel([in] Windows.Media.Audio.SpatialAudioModel value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        exclusiveto(Windows.Media.Audio.AudioNodeEmitterConeProperties),
++        uuid(e99b2cee-02ca-4375-9326-0c6ae4bcdfb5)
++    ]
++    interface IAudioNodeEmitterConeProperties : IInspectable
++    {
++        [propget] HRESULT InnerAngle([out, retval] DOUBLE *value);
++        [propget] HRESULT OuterAngle([out, retval] DOUBLE *value);
++        [propget] HRESULT OuterAngleGain([out, retval] DOUBLE *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        exclusiveto(Windows.Media.Audio.AudioNodeEmitterDecayModel),
++        uuid(1d1d5af7-0d53-4fa9-bd84-d5816a86f3ff)
++    ]
++    interface IAudioNodeEmitterDecayModel : IInspectable
++    {
++        [propget] HRESULT Kind([out, retval] Windows.Media.Audio.AudioNodeEmitterDecayKind *value);
++        [propget] HRESULT MinGain([out, retval] DOUBLE *value);
++        [propget] HRESULT MaxGain([out, retval] DOUBLE *value);
++        [propget] HRESULT NaturalProperties([out, retval] Windows.Media.Audio.AudioNodeEmitterNaturalDecayModelProperties * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        exclusiveto(Windows.Media.Audio.AudioNodeEmitter),
++        uuid(fdc8489a-6ad6-4ce4-b7f7-a99370df7ee9)
++    ]
++    interface IAudioNodeEmitterFactory : IInspectable
++    {
++        HRESULT CreateAudioNodeEmitter([in] Windows.Media.Audio.AudioNodeEmitterShape * shape, [in] Windows.Media.Audio.AudioNodeEmitterDecayModel * decayModel, [in] Windows.Media.Audio.AudioNodeEmitterSettings settings, [out, retval] Windows.Media.Audio.AudioNodeEmitter * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        exclusiveto(Windows.Media.Audio.AudioNodeEmitterNaturalDecayModelProperties),
++        uuid(48934bcf-cf2c-4efc-9331-75bd22df1f0c)
++    ]
++    interface IAudioNodeEmitterNaturalDecayModelProperties : IInspectable
++    {
++        [propget] HRESULT UnityGainDistance([out, retval] DOUBLE *value);
++        [propget] HRESULT CutoffDistance([out, retval] DOUBLE *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        exclusiveto(Windows.Media.Audio.AudioNodeEmitterShape),
++        uuid(ea0311c5-e73d-44bc-859c-45553bbc4828)
++    ]
++    interface IAudioNodeEmitterShape : IInspectable
++    {
++        [propget] HRESULT Kind([out, retval] Windows.Media.Audio.AudioNodeEmitterShapeKind *value);
++        [propget] HRESULT ConeProperties([out, retval] Windows.Media.Audio.AudioNodeEmitterConeProperties * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        exclusiveto(Windows.Media.Audio.AudioNodeListener),
++        uuid(d9722e16-0c0a-41da-b755-6c77835fb1eb)
++    ]
++    interface IAudioNodeListener : IInspectable
++    {
++        [propget] HRESULT Position([out, retval] Windows.Foundation.Numerics.Vector3 *value);
++        [propput] HRESULT Position([in] Windows.Foundation.Numerics.Vector3 value);
++        [propget] HRESULT Orientation([out, retval] Windows.Foundation.Numerics.Quaternion *value);
++        [propput] HRESULT Orientation([in] Windows.Foundation.Numerics.Quaternion value);
++        [propget] HRESULT SpeedOfSound([out, retval] DOUBLE *value);
++        [propput] HRESULT SpeedOfSound([in] DOUBLE value);
++        [propget] HRESULT DopplerVelocity([out, retval] Windows.Foundation.Numerics.Vector3 *value);
++        [propput] HRESULT DopplerVelocity([in] Windows.Foundation.Numerics.Vector3 value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        uuid(0e0f907c-79ff-4544-9eeb-01257b15105a)
++    ]
++    interface IAudioNodeWithListener : IInspectable
++        requires Windows.Foundation.IClosable, Windows.Media.Audio.IAudioNode
++    {
++        [propput] HRESULT Listener([in] Windows.Media.Audio.AudioNodeListener * value);
++        [propget] HRESULT Listener([out, retval] Windows.Media.Audio.AudioNodeListener * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Media.Audio.CreateAudioDeviceInputNodeResult),
++        uuid(16eec7a8-1ca7-40ef-91a4-d346e0aa1bba)
++    ]
++    interface ICreateAudioDeviceInputNodeResult : IInspectable
++    {
++        [propget] HRESULT Status([out, retval] Windows.Media.Audio.AudioDeviceNodeCreationStatus *value);
++        [propget] HRESULT DeviceInputNode([out, retval] Windows.Media.Audio.AudioDeviceInputNode * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 7.0),
++        exclusiveto(Windows.Media.Audio.CreateAudioDeviceInputNodeResult),
++        uuid(921c69ce-3f35-41c7-9622-79f608baedc2)
++    ]
++    interface ICreateAudioDeviceInputNodeResult2 : IInspectable
++    {
++        [propget] HRESULT ExtendedError([out, retval] HRESULT *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Media.Audio.CreateAudioDeviceOutputNodeResult),
++        uuid(f7776d27-1d9a-47f7-9cd4-2859cc1b7bff)
++    ]
++    interface ICreateAudioDeviceOutputNodeResult : IInspectable
++    {
++        [propget] HRESULT Status([out, retval] Windows.Media.Audio.AudioDeviceNodeCreationStatus *value);
++        [propget] HRESULT DeviceOutputNode([out, retval] Windows.Media.Audio.AudioDeviceOutputNode * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 7.0),
++        exclusiveto(Windows.Media.Audio.CreateAudioDeviceOutputNodeResult),
++        uuid(4864269f-bdce-4ab1-bd38-fbae93aedaca)
++    ]
++    interface ICreateAudioDeviceOutputNodeResult2 : IInspectable
++    {
++        [propget] HRESULT ExtendedError([out, retval] HRESULT *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Media.Audio.CreateAudioFileInputNodeResult),
++        uuid(ce83d61c-e297-4c50-9ce7-1c7a69d6bd09)
++    ]
++    interface ICreateAudioFileInputNodeResult : IInspectable
++    {
++        [propget] HRESULT Status([out, retval] Windows.Media.Audio.AudioFileNodeCreationStatus *value);
++        [propget] HRESULT FileInputNode([out, retval] Windows.Media.Audio.AudioFileInputNode * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 7.0),
++        exclusiveto(Windows.Media.Audio.CreateAudioFileInputNodeResult),
++        uuid(f9082020-3d80-4fe0-81c1-768fea7ca7e0)
++    ]
++    interface ICreateAudioFileInputNodeResult2 : IInspectable
++    {
++        [propget] HRESULT ExtendedError([out, retval] HRESULT *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Media.Audio.CreateAudioFileOutputNodeResult),
++        uuid(47d6ba7b-e909-453f-866e-5540cda734ff)
++    ]
++    interface ICreateAudioFileOutputNodeResult : IInspectable
++    {
++        [propget] HRESULT Status([out, retval] Windows.Media.Audio.AudioFileNodeCreationStatus *value);
++        [propget] HRESULT FileOutputNode([out, retval] Windows.Media.Audio.AudioFileOutputNode * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 7.0),
++        exclusiveto(Windows.Media.Audio.CreateAudioFileOutputNodeResult),
++        uuid(9f01b50d-3318-47b3-a60a-1b492be7fc0d)
++    ]
++    interface ICreateAudioFileOutputNodeResult2 : IInspectable
++    {
++        [propget] HRESULT ExtendedError([out, retval] HRESULT *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Media.Audio.CreateAudioGraphResult),
++        uuid(5453ef7e-7bde-4b76-bb5d-48f79cfc8c0b)
++    ]
++    interface ICreateAudioGraphResult : IInspectable
++    {
++        [propget] HRESULT Status([out, retval] Windows.Media.Audio.AudioGraphCreationStatus *value);
++        [propget] HRESULT Graph([out, retval] Windows.Media.Audio.AudioGraph * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 7.0),
++        exclusiveto(Windows.Media.Audio.CreateAudioGraphResult),
++        uuid(6d738dfc-88c6-4fcb-a534-85cedd4050a1)
++    ]
++    interface ICreateAudioGraphResult2 : IInspectable
++    {
++        [propget] HRESULT ExtendedError([out, retval] HRESULT *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 6.0),
++        exclusiveto(Windows.Media.Audio.CreateMediaSourceAudioInputNodeResult),
++        uuid(46a658a3-53c0-4d59-9e51-cc1d1044a4c4)
++    ]
++    interface ICreateMediaSourceAudioInputNodeResult : IInspectable
++    {
++        [propget] HRESULT Status([out, retval] Windows.Media.Audio.MediaSourceAudioInputNodeCreationStatus *value);
++        [propget] HRESULT Node([out, retval] Windows.Media.Audio.MediaSourceAudioInputNode * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 7.0),
++        exclusiveto(Windows.Media.Audio.CreateMediaSourceAudioInputNodeResult),
++        uuid(63514ce8-6a1a-49e3-97ec-28fd5be114e5)
++    ]
++    interface ICreateMediaSourceAudioInputNodeResult2 : IInspectable
++    {
++        [propget] HRESULT ExtendedError([out, retval] HRESULT *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Media.Audio.FrameInputNodeQuantumStartedEventArgs),
++        uuid(3d9bd498-a306-4f06-bd9f-e9efc8226304)
++    ]
++    interface IFrameInputNodeQuantumStartedEventArgs : IInspectable
++    {
++        [propget] HRESULT RequiredSamples([out, retval] INT32 *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 6.0),
++        exclusiveto(Windows.Media.Audio.MediaSourceAudioInputNode),
++        uuid(99d8983b-a88a-4041-8e4f-ddbac0c91fd3)
++    ]
++    interface IMediaSourceAudioInputNode : IInspectable
++        requires Windows.Media.Audio.IAudioInputNode, Windows.Media.Audio.IAudioNode, Windows.Foundation.IClosable, Windows.Media.Audio.IAudioInputNode2
++    {
++        [propput] HRESULT PlaybackSpeedFactor([in] DOUBLE value);
++        [propget] HRESULT PlaybackSpeedFactor([out, retval] DOUBLE *value);
++        [propget] HRESULT Position([out, retval] Windows.Foundation.TimeSpan *value);
++        HRESULT Seek([in] Windows.Foundation.TimeSpan position);
++        [propget] HRESULT StartTime([out, retval] Windows.Foundation.IReference<Windows.Foundation.TimeSpan> * *value);
++        [propput] HRESULT StartTime([in] Windows.Foundation.IReference<Windows.Foundation.TimeSpan> * value);
++        [propget] HRESULT EndTime([out, retval] Windows.Foundation.IReference<Windows.Foundation.TimeSpan> * *value);
++        [propput] HRESULT EndTime([in] Windows.Foundation.IReference<Windows.Foundation.TimeSpan> * value);
++        [propget] HRESULT LoopCount([out, retval] Windows.Foundation.IReference<INT32> * *value);
++        [propput] HRESULT LoopCount([in] Windows.Foundation.IReference<INT32> * value);
++        [propget] HRESULT Duration([out, retval] Windows.Foundation.TimeSpan *value);
++        [propget] HRESULT MediaSource([out, retval] Windows.Media.Core.MediaSource * *value);
++        [eventadd] HRESULT MediaSourceCompleted([in] Windows.Foundation.TypedEventHandler<Windows.Media.Audio.MediaSourceAudioInputNode *, IInspectable *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT MediaSourceCompleted([in] Windows.Foundation.EventRegistrationToken token);
++    }
++
++}
++
++namespace Windows.Media.Core {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        uuid(c7d15e5d-59dc-431f-a0ee-27744323b36d)
++    ]
++    interface IMediaCue : IInspectable
++    {
++        [propput] HRESULT StartTime([in] Windows.Foundation.TimeSpan value);
++        [propget] HRESULT StartTime([out, retval] Windows.Foundation.TimeSpan *value);
++        [propput] HRESULT Duration([in] Windows.Foundation.TimeSpan value);
++        [propget] HRESULT Duration([out, retval] Windows.Foundation.TimeSpan *value);
++        [propput] HRESULT Id([in] HSTRING value);
++        [propget] HRESULT Id([out, retval] HSTRING *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Media.Core.MediaCueEventArgs),
++        uuid(d12f47f7-5fa4-4e68-9fe5-32160dcee57e)
++    ]
++    interface IMediaCueEventArgs : IInspectable
++    {
++        [propget] HRESULT Cue([out, retval] Windows.Media.Core.IMediaCue * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Media.Core.MediaSource),
++        uuid(2eb61048-655f-4c37-b813-b4e45dfa0abe)
++    ]
++    interface IMediaSource2 : IInspectable
++        requires Windows.Media.Playback.IMediaPlaybackSource, Windows.Foundation.IClosable
++    {
++        [eventadd] HRESULT OpenOperationCompleted([in] Windows.Foundation.TypedEventHandler<Windows.Media.Core.MediaSource *, Windows.Media.Core.MediaSourceOpenOperationCompletedEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT OpenOperationCompleted([in] Windows.Foundation.EventRegistrationToken token);
++        [propget] HRESULT CustomProperties([out, retval] Windows.Foundation.Collections.ValueSet * *value);
++        [propget] HRESULT Duration([out, retval] Windows.Foundation.IReference<Windows.Foundation.TimeSpan> * *value);
++        [propget] HRESULT IsOpen([out, retval] boolean *value);
++        [propget] HRESULT ExternalTimedTextSources([out, retval] Windows.Foundation.Collections.IObservableVector<Windows.Media.Core.TimedTextSource *> * *value);
++        [propget] HRESULT ExternalTimedMetadataTracks([out, retval] Windows.Foundation.Collections.IObservableVector<Windows.Media.Core.TimedMetadataTrack *> * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Media.Core.MediaSourceError),
++        uuid(5c0a8965-37c5-4e9d-8d21-1cdee90cecc6)
++    ]
++    interface IMediaSourceError : IInspectable
++    {
++        [propget] HRESULT ExtendedError([out, retval] HRESULT *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Media.Core.MediaSourceOpenOperationCompletedEventArgs),
++        uuid(fc682ceb-e281-477c-a8e0-1acd654114c8)
++    ]
++    interface IMediaSourceOpenOperationCompletedEventArgs : IInspectable
++    {
++        [propget] HRESULT Error([out, retval] Windows.Media.Core.MediaSourceError * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        uuid(03e1fafc-c931-491a-b46b-c10ee8c256b7)
++    ]
++    interface IMediaTrack : IInspectable
++    {
++        [propget] HRESULT Id([out, retval] HSTRING *value);
++        [propget] HRESULT Language([out, retval] HSTRING *value);
++        [propget] HRESULT TrackKind([out, retval] Windows.Media.Core.MediaTrackKind *value);
++        [propput] HRESULT Label([in] HSTRING value);
++        [propget] HRESULT Label([out, retval] HSTRING *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Media.Core.TimedMetadataTrack),
++        uuid(9e6aed9e-f67a-49a9-b330-cf03b0e9cf07)
++    ]
++    interface ITimedMetadataTrack : IInspectable
++        requires Windows.Media.Core.IMediaTrack
++    {
++        [eventadd] HRESULT CueEntered([in] Windows.Foundation.TypedEventHandler<Windows.Media.Core.TimedMetadataTrack *, Windows.Media.Core.MediaCueEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT CueEntered([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT CueExited([in] Windows.Foundation.TypedEventHandler<Windows.Media.Core.TimedMetadataTrack *, Windows.Media.Core.MediaCueEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT CueExited([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT TrackFailed([in] Windows.Foundation.TypedEventHandler<Windows.Media.Core.TimedMetadataTrack *, Windows.Media.Core.TimedMetadataTrackFailedEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT TrackFailed([in] Windows.Foundation.EventRegistrationToken token);
++        [propget] HRESULT Cues([out, retval] Windows.Foundation.Collections.IVectorView<Windows.Media.Core.IMediaCue *> * *value);
++        [propget] HRESULT ActiveCues([out, retval] Windows.Foundation.Collections.IVectorView<Windows.Media.Core.IMediaCue *> * *value);
++        [propget] HRESULT TimedMetadataKind([out, retval] Windows.Media.Core.TimedMetadataKind *value);
++        [propget] HRESULT DispatchType([out, retval] HSTRING *value);
++        HRESULT AddCue([in] Windows.Media.Core.IMediaCue * cue);
++        HRESULT RemoveCue([in] Windows.Media.Core.IMediaCue * cue);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Media.Core.TimedMetadataTrackError),
++        uuid(b3767915-4114-4819-b9d9-dd76089e72f8)
++    ]
++    interface ITimedMetadataTrackError : IInspectable
++    {
++        [propget] HRESULT ErrorCode([out, retval] Windows.Media.Core.TimedMetadataTrackErrorCode *value);
++        [propget] HRESULT ExtendedError([out, retval] HRESULT *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Media.Core.TimedMetadataTrackFailedEventArgs),
++        uuid(a57fc9d1-6789-4d4d-b07f-84b4f31acb70)
++    ]
++    interface ITimedMetadataTrackFailedEventArgs : IInspectable
++    {
++        [propget] HRESULT Error([out, retval] Windows.Media.Core.TimedMetadataTrackError * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Media.Core.TimedTextSource),
++        uuid(c4ed9ba6-101f-404d-a949-82f33fcd93b7)
++    ]
++    interface ITimedTextSource : IInspectable
++    {
++        [eventadd] HRESULT Resolved([in] Windows.Foundation.TypedEventHandler<Windows.Media.Core.TimedTextSource *, Windows.Media.Core.TimedTextSourceResolveResultEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT Resolved([in] Windows.Foundation.EventRegistrationToken token);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Media.Core.TimedTextSourceResolveResultEventArgs),
++        uuid(48907c9c-dcd8-4c33-9ad3-6cdce7b1c566)
++    ]
++    interface ITimedTextSourceResolveResultEventArgs : IInspectable
++    {
++        [propget] HRESULT Error([out, retval] Windows.Media.Core.TimedMetadataTrackError * *value);
++        [propget] HRESULT Tracks([out, retval] Windows.Foundation.Collections.IVectorView<Windows.Media.Core.TimedMetadataTrack *> * *value);
++    }
++
++}
++
++namespace Windows.Media.Effects {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        uuid(e4d7f974-7d80-4f73-9089-e31c9db9c294)
++    ]
++    interface IAudioEffectDefinition : IInspectable
++    {
++        [propget] HRESULT ActivatableClassId([out, retval] HSTRING *value);
++        [propget] HRESULT Properties([out, retval] Windows.Foundation.Collections.IPropertySet * *value);
++    }
++
++}
++
++namespace Windows.Media.Playback {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        uuid(ef9dc2bc-9317-4696-b051-2bad643177b5)
++    ]
++    interface IMediaPlaybackSource : IInspectable
++    {
++    }
++
++}
++
++namespace Windows.Media.Audio {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        threading(both)
++    ]
++    runtimeclass AudioDeviceInputNode
++    {
++        [default] interface Windows.Media.Audio.IAudioDeviceInputNode;
++        interface Windows.Media.Audio.IAudioInputNode;
++        interface Windows.Media.Audio.IAudioNode;
++        interface Windows.Foundation.IClosable;
++        [contract(Windows.Foundation.UniversalApiContract, 3.0)] interface Windows.Media.Audio.IAudioInputNode2;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        threading(both)
++    ]
++    runtimeclass AudioDeviceOutputNode
++    {
++        [default] interface Windows.Media.Audio.IAudioDeviceOutputNode;
++        interface Windows.Media.Audio.IAudioNode;
++        interface Windows.Foundation.IClosable;
++        [contract(Windows.Foundation.UniversalApiContract, 3.0)] interface Windows.Media.Audio.IAudioNodeWithListener;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        threading(both)
++    ]
++    runtimeclass AudioFileInputNode
++    {
++        [default] interface Windows.Media.Audio.IAudioFileInputNode;
++        interface Windows.Media.Audio.IAudioInputNode;
++        interface Windows.Media.Audio.IAudioNode;
++        interface Windows.Foundation.IClosable;
++        [contract(Windows.Foundation.UniversalApiContract, 3.0)] interface Windows.Media.Audio.IAudioInputNode2;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        threading(both)
++    ]
++    runtimeclass AudioFileOutputNode
++    {
++        [default] interface Windows.Media.Audio.IAudioFileOutputNode;
++        interface Windows.Media.Audio.IAudioNode;
++        interface Windows.Foundation.IClosable;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        threading(both)
++    ]
++    runtimeclass AudioFrameInputNode
++    {
++        [default] interface Windows.Media.Audio.IAudioFrameInputNode;
++        interface Windows.Media.Audio.IAudioInputNode;
++        interface Windows.Media.Audio.IAudioNode;
++        interface Windows.Foundation.IClosable;
++        [contract(Windows.Foundation.UniversalApiContract, 3.0)] interface Windows.Media.Audio.IAudioInputNode2;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        threading(both)
++    ]
++    runtimeclass AudioFrameOutputNode
++    {
++        [default] interface Windows.Media.Audio.IAudioFrameOutputNode;
++        interface Windows.Media.Audio.IAudioNode;
++        interface Windows.Foundation.IClosable;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        static(Windows.Media.Audio.IAudioGraphStatics, Windows.Foundation.UniversalApiContract, 1.0),
++        threading(both)
++    ]
++    runtimeclass AudioGraph
++    {
++        [default] interface Windows.Media.Audio.IAudioGraph;
++        interface Windows.Foundation.IClosable;
++        [contract(Windows.Foundation.UniversalApiContract, 3.0)] interface Windows.Media.Audio.IAudioGraph2;
++        [contract(Windows.Foundation.UniversalApiContract, 6.0)] interface Windows.Media.Audio.IAudioGraph3;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        marshaling_behavior(agile),
++        threading(both)
++    ]
++    runtimeclass AudioGraphBatchUpdater
++    {
++        [default] interface Windows.Foundation.IClosable;
++    }
++
++    [
++        activatable(Windows.Media.Audio.IAudioGraphSettingsFactory, Windows.Foundation.UniversalApiContract, 1.0),
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        threading(both)
++    ]
++    runtimeclass AudioGraphSettings
++    {
++        [default] interface Windows.Media.Audio.IAudioGraphSettings;
++        [contract(Windows.Foundation.UniversalApiContract, 6.0)] interface Windows.Media.Audio.IAudioGraphSettings2;
++    }
++
++    [
++        activatable(Windows.Foundation.UniversalApiContract, 3.0),
++        activatable(Windows.Media.Audio.IAudioNodeEmitterFactory, Windows.Foundation.UniversalApiContract, 3.0),
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        marshaling_behavior(agile),
++        threading(both)
++    ]
++    runtimeclass AudioNodeEmitter
++    {
++        [default] interface Windows.Media.Audio.IAudioNodeEmitter;
++        interface Windows.Media.Audio.IAudioNodeEmitter2;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        threading(both)
++    ]
++    runtimeclass AudioSubmixNode
++    {
++        [default] interface Windows.Media.Audio.IAudioInputNode;
++        interface Windows.Media.Audio.IAudioNode;
++        interface Windows.Foundation.IClosable;
++        [contract(Windows.Foundation.UniversalApiContract, 3.0)] interface Windows.Media.Audio.IAudioInputNode2;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        threading(both)
++    ]
++    runtimeclass CreateAudioDeviceInputNodeResult
++    {
++        [default] interface Windows.Media.Audio.ICreateAudioDeviceInputNodeResult;
++        [contract(Windows.Foundation.UniversalApiContract, 7.0)] interface Windows.Media.Audio.ICreateAudioDeviceInputNodeResult2;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        threading(both)
++    ]
++    runtimeclass CreateAudioDeviceOutputNodeResult
++    {
++        [default] interface Windows.Media.Audio.ICreateAudioDeviceOutputNodeResult;
++        [contract(Windows.Foundation.UniversalApiContract, 7.0)] interface Windows.Media.Audio.ICreateAudioDeviceOutputNodeResult2;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        threading(both)
++    ]
++    runtimeclass CreateAudioFileInputNodeResult
++    {
++        [default] interface Windows.Media.Audio.ICreateAudioFileInputNodeResult;
++        [contract(Windows.Foundation.UniversalApiContract, 7.0)] interface Windows.Media.Audio.ICreateAudioFileInputNodeResult2;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        threading(both)
++    ]
++    runtimeclass CreateAudioFileOutputNodeResult
++    {
++        [default] interface Windows.Media.Audio.ICreateAudioFileOutputNodeResult;
++        [contract(Windows.Foundation.UniversalApiContract, 7.0)] interface Windows.Media.Audio.ICreateAudioFileOutputNodeResult2;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        threading(both)
++    ]
++    runtimeclass CreateAudioGraphResult
++    {
++        [default] interface Windows.Media.Audio.ICreateAudioGraphResult;
++        [contract(Windows.Foundation.UniversalApiContract, 7.0)] interface Windows.Media.Audio.ICreateAudioGraphResult2;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 6.0),
++        marshaling_behavior(agile),
++        threading(both)
++    ]
++    runtimeclass CreateMediaSourceAudioInputNodeResult
++    {
++        [default] interface Windows.Media.Audio.ICreateMediaSourceAudioInputNodeResult;
++        [contract(Windows.Foundation.UniversalApiContract, 7.0)] interface Windows.Media.Audio.ICreateMediaSourceAudioInputNodeResult2;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 6.0),
++        marshaling_behavior(agile),
++        threading(both)
++    ]
++    runtimeclass MediaSourceAudioInputNode
++    {
++        [default] interface Windows.Media.Audio.IMediaSourceAudioInputNode;
++        interface Windows.Media.Audio.IAudioInputNode2;
++        interface Windows.Media.Audio.IAudioInputNode;
++        interface Windows.Media.Audio.IAudioNode;
++        interface Windows.Foundation.IClosable;
++    }
++
++}
++
++namespace Windows.Media {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass AudioBuffer
++    {
++        [default] interface Windows.Media.IAudioBuffer;
++        interface Windows.Foundation.IMemoryBuffer;
++        interface Windows.Foundation.IClosable;
++        interface Windows.Foundation.IClosable;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass AudioFrame
++    {
++        [default] interface Windows.Media.IAudioFrame;
++        interface Windows.Media.IMediaFrame;
++        interface Windows.Foundation.IClosable;
++        interface Windows.Foundation.IClosable;
++    }
++
++}
++
++namespace Windows.Media.Audio {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass AudioFrameCompletedEventArgs
++    {
++        [default] interface Windows.Media.Audio.IAudioFrameCompletedEventArgs;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass AudioGraphConnection
++    {
++        [default] interface Windows.Media.Audio.IAudioGraphConnection;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass AudioGraphUnrecoverableErrorOccurredEventArgs
++    {
++        [default] interface Windows.Media.Audio.IAudioGraphUnrecoverableErrorOccurredEventArgs;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0)
++    ]
++    runtimeclass AudioNodeEmitterConeProperties
++    {
++        [default] interface Windows.Media.Audio.IAudioNodeEmitterConeProperties;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0)
++    ]
++    runtimeclass AudioNodeEmitterDecayModel
++    {
++        [default] interface Windows.Media.Audio.IAudioNodeEmitterDecayModel;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0)
++    ]
++    runtimeclass AudioNodeEmitterNaturalDecayModelProperties
++    {
++        [default] interface Windows.Media.Audio.IAudioNodeEmitterNaturalDecayModelProperties;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0)
++    ]
++    runtimeclass AudioNodeEmitterShape
++    {
++        [default] interface Windows.Media.Audio.IAudioNodeEmitterShape;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0)
++    ]
++    runtimeclass AudioNodeListener
++    {
++        [default] interface Windows.Media.Audio.IAudioNodeListener;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass FrameInputNodeQuantumStartedEventArgs
++    {
++        [default] interface Windows.Media.Audio.IFrameInputNodeQuantumStartedEventArgs;
++    }
++
++}
++
++namespace Windows.Media.Core {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass MediaCueEventArgs
++    {
++        [default] interface Windows.Media.Core.IMediaCueEventArgs;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass MediaSource
++    {
++        [default] interface Windows.Media.Core.IMediaSource2;
++        interface Windows.Media.Playback.IMediaPlaybackSource;
++        interface Windows.Foundation.IClosable;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass MediaSourceError
++    {
++        [default] interface Windows.Media.Core.IMediaSourceError;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass MediaSourceOpenOperationCompletedEventArgs
++    {
++        [default] interface Windows.Media.Core.IMediaSourceOpenOperationCompletedEventArgs;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass TimedMetadataTrack
++    {
++        [default] interface Windows.Media.Core.ITimedMetadataTrack;
++        interface Windows.Media.Core.IMediaTrack;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass TimedMetadataTrackError
++    {
++        [default] interface Windows.Media.Core.ITimedMetadataTrackError;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass TimedMetadataTrackFailedEventArgs
++    {
++        [default] interface Windows.Media.Core.ITimedMetadataTrackFailedEventArgs;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass TimedTextSource
++    {
++        [default] interface Windows.Media.Core.ITimedTextSource;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass TimedTextSourceResolveResultEventArgs
++    {
++        [default] interface Windows.Media.Core.ITimedTextSourceResolveResultEventArgs;
++    }
++
++}
++
