@@ -370,7 +370,7 @@ patches/wine/   patches against the wine-11.23 tag (apply in order with git appl
                 the Windows 8.1 OnlineIdAuthenticator (an offline Xbox sign-in), and closing the window ending the process
                 as Windows does (the game aborted in its own shutdown), and CoreApplication.Suspending with
                 deferrals, raised when the window is closed (games save there), and the Accelerometer, Gyrometer,
-                Inclinometer and orientation sensors from a Switch Pro, DualSense or DualShock 4 motion sensor, and DataTransferManager.GetForCurrentView (Jetpack Joyride quit without it)
+                Inclinometer and orientation sensors from a Switch Pro, DualSense or DualShock 4 motion sensor, DataTransferManager.GetForCurrentView (Jetpack Joyride quit without it), 0161 WebView (offline), 0162 kept XAML properties, 0163 real StreamSocket, StreamSocketListener and DatagramSocket, 0164 connection profile name and Package.InstalledLocation, 0165 ApplicationData clear and DataChanged, 0166 CurrentAppSimulator
 patches/dxvk/   patches against DXVK v3.2: CoreWindow and composition swap chains (shown in
                 the core window for XAML apps, windowless otherwise)
 docker/         build containers
