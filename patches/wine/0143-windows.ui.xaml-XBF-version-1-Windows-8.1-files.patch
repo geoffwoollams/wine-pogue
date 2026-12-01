@@ -1,0 +1,303 @@
+Subject: windows.ui.xaml: read XBF version 1 (Windows 8.1) files
+
+- Windows 8.1 apps ship their compiled XAML as XBF 1.0: the same metadata sections as version 2, then one node stream of
+  plain object-writer records (start and end object and member, text and typed constant values, namespaces, source
+  positions). It is translated to the version 2 nodes when the file is read and run by the same machine. Covers objects,
+  collections held by a member (PushScopeGetValue), x:Class, x:Name, x:ConnectionId and x:Uid, and bool, float, int,
+  string and thickness constants; other records are reported as unsupported.
+
+diff --git a/dlls/windows.ui.xaml/xbf.c b/dlls/windows.ui.xaml/xbf.c
+index 629bc99..8f3cd17 100644
+--- a/dlls/windows.ui.xaml/xbf.c
++++ b/dlls/windows.ui.xaml/xbf.c
+@@ -108,6 +108,8 @@ struct xbf
+     UINT32 xmlns_count;
+     struct xbf_stream *streams;
+     UINT32 stream_count;
++    SIZE_T synth_size;
++    BYTE *synth;               /* the node stream of an XBF version 1 file, translated to version 2 nodes */
+ };
+ 
+ struct reader
+@@ -189,10 +191,239 @@ void xbf_free( struct xbf *xbf )
+     free( xbf->properties );
+     free( xbf->xmlns );
+     free( xbf->streams );
++    free( xbf->synth );
+     free( (void *)xbf->data );
+     free( xbf );
+ }
+ 
++
++/* ---- XBF version 1 (Windows 8.1) ----
++ *
++ * Version 1 files have the same metadata sections as version 2 (without the null terminators of 2.1 strings) and
++ * one node stream, a plain list of XAML object-writer records:
++ *   0a <i16> <i16>                 source position, ignored
++ *   07 <xmlns> <u32> <string>      namespace declaration
++ *   01 <type> <flags>              start object (u32s; flags 1: the collection already held by the member)
++ *   02                             end object
++ *   03 <property> <u32>            start member
++ *   04                             end member
++ *   05 <string> <u32>              text value (index into the string table), converted by the property's type
++ *   06 <kind> <data>               typed constant: 1 false, 2 true, 3 and 8 float, 4 int32, 5 string, 7 thickness
++ * The records are translated to the nodes of version 2 once, when the file is read, and run by the same machine. */
++
++struct v1_frame
++{
++    BOOL member;        /* a member, otherwise an object */
++    BOOL collection;    /* an object that is the collection a member holds */
++    UINT16 prop;
++    UINT32 flags;       /* of the member's property */
++};
++
++struct v1_out
++{
++    BYTE *data;
++    SIZE_T size, capacity;
++    BOOL error;
++};
++
++static void v1_put( struct v1_out *o, const void *bytes, SIZE_T len )
++{
++    if (o->error) return;
++    if (o->size + len > o->capacity)
++    {
++        SIZE_T cap = max( 256, max( o->capacity * 2, o->size + len ) );
++        BYTE *data = realloc( o->data, cap );
++        if (!data) { o->error = TRUE; return; }
++        o->data = data;
++        o->capacity = cap;
++    }
++    memcpy( o->data + o->size, bytes, len );
++    o->size += len;
++}
++
++static void v1_put_u8( struct v1_out *o, BYTE v ) { v1_put( o, &v, 1 ); }
++static void v1_put_u16( struct v1_out *o, UINT16 v ) { v1_put( o, &v, 2 ); }
++static void v1_put_u32( struct v1_out *o, UINT32 v ) { v1_put( o, &v, 4 ); }
++
++static void v1_put_string( struct v1_out *o, const WCHAR *str )
++{
++    UINT32 len = wcslen( str );
++    v1_put_u32( o, len );
++    v1_put( o, str, len * sizeof(WCHAR) );
++}
++
++static BOOL v1_translate( struct xbf *xbf, const BYTE *nodes, SIZE_T size )
++{
++    struct reader r = { .xbf = xbf, .start = nodes, .p = nodes, .end = nodes + size };
++    struct v1_out o = {0};
++    struct v1_frame *frames = NULL, *f;
++    SIZE_T depth = 0, capacity = 0;
++    BOOL ok = FALSE;
++
++    while (r.p < r.end && !r.error && !o.error)
++    {
++        BYTE node = read_u8( &r ), kind;
++        UINT32 index, flags;
++        struct v1_frame *member = depth && frames[depth - 1].member ? &frames[depth - 1] : NULL;
++        const WCHAR *name = L"";
++
++        if (depth == capacity)
++        {
++            struct v1_frame *grown = realloc( frames, (capacity = max( 16, capacity * 2 )) * sizeof(*frames) );
++            if (!grown) goto done;
++            frames = grown;
++            member = depth && frames[depth - 1].member ? &frames[depth - 1] : NULL;
++        }
++        if (member && member->prop < xbf->property_count)
++            name = xbf_string( xbf, xbf->properties[member->prop].name );
++
++        switch (node)
++        {
++        case 0x0a:  /* position */
++            read_u16( &r );
++            read_u16( &r );
++            break;
++        case 0x07:  /* namespace declaration: nothing to run */
++            read_u32( &r );
++            read_u32( &r );
++            free( read_string( &r ) );
++            break;
++        case 0x01:  /* start object */
++            index = read_u32( &r );
++            flags = read_u32( &r );
++            if (index >= xbf->type_count) { r.error = TRUE; break; }
++            f = &frames[depth++];
++            memset( f, 0, sizeof(*f) );
++            if ((flags & 1) && member && !(member->flags & 4))
++            {
++                f->collection = TRUE;
++                v1_put_u8( &o, NODE_PUSH_SCOPE_GET_VALUE );
++                v1_put_u16( &o, member->prop );
++            }
++            else
++            {
++                v1_put_u8( &o, NODE_PUSH_SCOPE_CREATE_TYPE );
++                v1_put_u16( &o, index );
++            }
++            break;
++        case 0x02:  /* end object */
++            if (!depth || frames[depth - 1].member) { r.error = TRUE; break; }
++            f = &frames[--depth];
++            v1_put_u8( &o, f->collection ? NODE_POP_SCOPE : NODE_END_INIT_POP_SCOPE );
++            if (depth && frames[depth - 1].member && !f->collection)
++            {
++                member = &frames[depth - 1];
++                if (member->flags & 4) v1_put_u8( &o, NODE_ADD_TO_COLLECTION );
++                else
++                {
++                    v1_put_u8( &o, NODE_SET_VALUE );
++                    v1_put_u16( &o, member->prop );
++                }
++            }
++            break;
++        case 0x03:  /* start member */
++            index = read_u32( &r );
++            read_u32( &r );
++            if (index >= xbf->property_count) { r.error = TRUE; break; }
++            f = &frames[depth++];
++            memset( f, 0, sizeof(*f) );
++            f->member = TRUE;
++            f->prop = index;
++            f->flags = xbf->properties[index].flags;
++            break;
++        case 0x04:  /* end member */
++            if (!depth || !frames[depth - 1].member) { r.error = TRUE; break; }
++            depth--;
++            break;
++        case 0x05:  /* text from the string table */
++        case 0x06:  /* typed constant */
++        {
++            WCHAR *text = NULL;
++            const WCHAR *str = NULL;
++            BYTE data[16];
++            SIZE_T data_size = 0;
++            BYTE ckind = 0;
++
++            if (!member) { r.error = TRUE; break; }
++            if (node == 0x05)
++            {
++                index = read_u32( &r );
++                read_u32( &r );
++                str = xbf_string( xbf, index );
++                ckind = CONST_UNIQUE_STRING;
++            }
++            else
++            {
++                kind = read_u8( &r );
++                switch (kind)
++                {
++                case 1: ckind = CONST_BOOL_FALSE; break;
++                case 2: ckind = CONST_BOOL_TRUE; break;
++                case 3:
++                case 8: ckind = CONST_FLOAT; data_size = 4; break;
++                case 4: ckind = CONST_SIGNED; data_size = 4; break;
++                case 7: ckind = CONST_THICKNESS; data_size = 16; break;
++                case 5: ckind = CONST_UNIQUE_STRING; str = text = read_string( &r ); break;
++                default:
++                    FIXME( "XBF 1 constant type %u is not supported.\n", kind );
++                    r.error = TRUE;
++                    break;
++                }
++                if (data_size) read_bytes( &r, data, data_size );
++            }
++            if (r.error) { free( text ); break; }
++
++            if (member->flags & 2)  /* a directive */
++            {
++                BYTE directive = 0;
++                if (!wcscmp( name, L"Class" )) directive = NODE_CHECK_PEER_TYPE;
++                else if (!wcscmp( name, L"Name" )) directive = NODE_SET_NAME;
++                else if (!wcscmp( name, L"ConnectionId" )) directive = NODE_SET_CONNECTION_ID;
++                else if (!wcscmp( name, L"Uid" )) directive = NODE_GET_RESOURCE_PROPERTY_BAG;
++                if (!directive) TRACE( "ignoring directive %s.\n", debugstr_w(name) );
++                else
++                {
++                    v1_put_u8( &o, directive );
++                    if (directive == NODE_CHECK_PEER_TYPE) v1_put_string( &o, str ? str : L"" );
++                    else
++                    {
++                        v1_put_u8( &o, ckind );
++                        if (str) v1_put_string( &o, str );
++                        else v1_put( &o, data, data_size );
++                    }
++                }
++            }
++            else
++            {
++                v1_put_u8( &o, NODE_SET_VALUE_CONSTANT );
++                v1_put_u16( &o, member->prop );
++                v1_put_u8( &o, ckind );
++                if (str) v1_put_string( &o, str );
++                else v1_put( &o, data, data_size );
++            }
++            free( text );
++            break;
++        }
++        default:
++            FIXME( "XBF 1 node type %#x at offset %Iu is not supported.\n", node, (SIZE_T)(r.p - r.start - 1) );
++            r.error = TRUE;
++            break;
++        }
++    }
++    if (!r.error && !o.error && !depth)
++    {
++        xbf->synth = o.data;
++        xbf->synth_size = o.size;
++        o.data = NULL;
++        ok = TRUE;
++    }
++    else WARN( "malformed XBF 1 node stream.\n" );
++done:
++    free( frames );
++    free( o.data );
++    return ok;
++}
++
+ /* takes ownership of data */
+ HRESULT xbf_parse( BYTE *data, SIZE_T size, struct xbf **out )
+ {
+@@ -200,7 +431,7 @@ HRESULT xbf_parse( BYTE *data, SIZE_T size, struct xbf **out )
+     UINT64 offsets[6];
+     struct xbf *xbf;
+     const BYTE *metadata;
+-    UINT32 metadata_size, i, count, a, b;
++    UINT32 metadata_size, node_size, i, count, a, b;
+ 
+     *out = NULL;
+     if (size < 20 || memcmp( data, "XBF", 4 ))
+@@ -221,12 +452,12 @@ HRESULT xbf_parse( BYTE *data, SIZE_T size, struct xbf **out )
+     r.end = data + size;
+ 
+     metadata_size = read_u32( &r );
+-    read_u32( &r );  /* node section size */
++    node_size = read_u32( &r );
+     metadata = r.p;
+     xbf->major = read_u32( &r );
+     xbf->minor = read_u32( &r );
+     TRACE( "XBF %u.%u, metadata %u bytes.\n", xbf->major, xbf->minor, metadata_size );
+-    if (xbf->major != 2)
++    if (xbf->major != 2 && xbf->major != 1)
+     {
+         FIXME( "XBF version %u.%u is not supported.\n", xbf->major, xbf->minor );
+         xbf_free( xbf );
+@@ -290,6 +521,17 @@ HRESULT xbf_parse( BYTE *data, SIZE_T size, struct xbf **out )
+ 
+     /* node streams */
+     r.p = metadata + metadata_size;
++    if (xbf->major == 1)
++    {
++        /* Windows 8.1: one node stream without a table, in an older instruction set */
++        if (r.error || node_size > data + size - r.p || !(xbf->streams = calloc( 1, sizeof(*xbf->streams) ))) goto bad;
++        if (!v1_translate( xbf, r.p, node_size )) goto bad;
++        xbf->stream_count = 1;
++        xbf->streams[0].start = xbf->synth;
++        xbf->streams[0].end = xbf->synth + xbf->synth_size;
++        *out = xbf;
++        return S_OK;
++    }
+     count = read_u32( &r );
+     if (r.error || count > size / 8 || !(xbf->streams = calloc( max( 1, count ), sizeof(*xbf->streams) ))) goto bad;
+     xbf->stream_count = count;

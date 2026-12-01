@@ -5,6 +5,7 @@ WINE_ROOT="$BUILD/wine-root/usr/local"                       # patched Wine inst
 DXVK_DXGI="$BUILD/dxvk/dxgi.dll"                             # patched DXVK dxgi.dll
 DXVK_D3D11="$BUILD/dxvk/d3d11.dll"                           # DXVK d3d11.dll: Wine's d3d11 needs Wine's dxgi
 DXVK_D3D10CORE="$BUILD/dxvk/d3d10core.dll"                   # and d3d10core.dll, which Wine's d2d1 (XAML drawing) uses
+DXVK32="$BUILD/dxvk32"                                       # the same three DLLs built for 32-bit (x86) apps
 COMPONENTS="$BUILD/components"                               # d3d12, d3d12core, wintypes, windows.storage (from a release)
 DATA="${UWP_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/wine-uwp}"
 PREFIX="${UWP_PREFIX:-$DATA/prefix}"                         # the Wine prefix the apps run in
@@ -51,6 +52,15 @@ find_components() {
     if [ -f "$COMPONENTS/d3d12.dll" ] && [ -f "$COMPONENTS/wintypes.dll" ]; then echo "$COMPONENTS $COMPONENTS"; return 0; fi
     ge="$(find_ge_proton)" || return 1
     echo "$ge/files/lib/wine/vkd3d-proton/x86_64-windows $ge/files/lib/wine/x86_64-windows"
+}
+
+# The same for 32-bit (x86) apps: "<vkd3d-proton i386 dir> <wine i386 dll dir>".
+find_components32() {
+    local ge
+    if [ -f "$COMPONENTS/i386/d3d12.dll" ] && [ -f "$COMPONENTS/i386/wintypes.dll" ]; then echo "$COMPONENTS/i386 $COMPONENTS/i386"; return 0; fi
+    ge="$(find_ge_proton)" || return 1
+    [ -f "$ge/files/lib/wine/i386-windows/wintypes.dll" ] || return 1
+    echo "$ge/files/lib/wine/vkd3d-proton/i386-windows $ge/files/lib/wine/i386-windows"
 }
 
 # The prefix an app was set up in: the one recorded for it with setup-prefix.sh --prefix, or the shared one.
