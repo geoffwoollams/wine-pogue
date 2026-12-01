@@ -1,0 +1,548 @@
+Subject: twinapi.appcore: CoreApplication.Suspending with deferrals, raised when the window is closed; XAML Application lifecycle events
+
+- Suspending was accepted and ignored. Closing the window now raises it (with the five-second deadline and SuspendingDeferral, so a game
+  can finish saving asynchronously) before the Exiting handlers, and the process is ended once the deferrals are complete (at most five
+  seconds). Windows.UI.Xaml.Application.Suspending and Resuming subscribe to CoreApplication's events. Resuming handlers are kept
+  (nothing resumes yet).
+
+diff --git a/dlls/twinapi.appcore/Makefile.in b/dlls/twinapi.appcore/Makefile.in
+index a1ba7f3..26fd8b7 100644
+--- a/dlls/twinapi.appcore/Makefile.in
++++ b/dlls/twinapi.appcore/Makefile.in
+@@ -15,6 +15,7 @@ SOURCES = \
+ 	clipboard.c \
+ 	core_gen.c \
+ 	core_input_gen.c \
++	suspending.c \
+ 	current_app.c \
+ 	data_transfer.c \
+ 	diagnostics_settings.c \
+diff --git a/dlls/twinapi.appcore/core_gen.c b/dlls/twinapi.appcore/core_gen.c
+index 3e6eb56..5614b49 100644
+--- a/dlls/twinapi.appcore/core_gen.c
++++ b/dlls/twinapi.appcore/core_gen.c
+@@ -2102,23 +2102,21 @@ static HRESULT WINAPI core_app_get_Id(ICoreApplication *iface, HSTRING *value)
+ 
+ static HRESULT WINAPI core_app_add_Suspending(ICoreApplication *iface, __FIEventHandler_1_Windows__CApplicationModel__CSuspendingEventArgs *handler, EventRegistrationToken *token)
+ {
+-    TRACE("iface %p, add_Suspending (event ignored).\n", iface);
+-    token->value = InterlockedIncrement(&event_token_counter);
+-    return S_OK;
++    TRACE("iface %p, handler %p.\n", iface, handler);
++    return suspending_add(handler, token);
+ }
+ 
+ static HRESULT WINAPI core_app_remove_Suspending(ICoreApplication *iface, EventRegistrationToken token)
+-{ return S_OK; }
++{ return suspending_remove(token); }
+ 
+ static HRESULT WINAPI core_app_add_Resuming(ICoreApplication *iface, __FIEventHandler_1_IInspectable *handler, EventRegistrationToken *token)
+ {
+-    TRACE("iface %p, add_Resuming (event ignored).\n", iface);
+-    token->value = InterlockedIncrement(&event_token_counter);
+-    return S_OK;
++    TRACE("iface %p, handler %p.\n", iface, handler);
++    return resuming_add(handler, token);
+ }
+ 
+ static HRESULT WINAPI core_app_remove_Resuming(ICoreApplication *iface, EventRegistrationToken token)
+-{ return S_OK; }
++{ return resuming_remove(token); }
+ 
+ static HRESULT WINAPI core_app_get_Properties(ICoreApplication *iface, __x_ABI_CWindows_CFoundation_CCollections_CIPropertySet **value)
+ {
+@@ -2256,7 +2254,14 @@ static DWORD WINAPI exit_watchdog(void *arg)
+     /* CoreApplication.Exit: Windows ends the process once the Exiting handlers have run, so only a moment is allowed;
+      * the app's UI loop is not told to quit, as its shutdown then races its other threads (Halo Wars 2 crashed in its
+      * own shutdown, using a memory pool its UI thread had already freed) */
+-    Sleep(!strcmp((const char *)arg, "CoreApplication.Exit") || !strcmp((const char *)arg, "window closed") ? 1000 : 3000);
++    if (!strcmp((const char *)arg, "window closed"))
++    {
++        /* the app was suspended: it has up to five seconds, and as long as it holds a deferral, to save; then a moment
++         * for what it does after that */
++        suspending_wait(5000);
++        Sleep(500);
++    }
++    else Sleep(!strcmp((const char *)arg, "CoreApplication.Exit") ? 1000 : 3000);
+     FIXME("%s: the app is still running, ending the process.\n", (const char *)arg);
+     TerminateProcess(GetCurrentProcess(), 0);
+     return 0;
+@@ -2292,6 +2297,7 @@ static void core_app_request_exit(const char *why)
+ 
+     if (InterlockedExchange(&requested, 1)) return;
+     FIXME("%s: quitting.\n", why);
++    if (!strcmp(why, "window closed")) suspending_raise((IInspectable *)&core_app_instance);
+     raise_exiting();
+     if (!strcmp(why, "CoreApplication.Exit"))
+     {
+diff --git a/dlls/twinapi.appcore/private.h b/dlls/twinapi.appcore/private.h
+index a35364a..542bf2a 100644
+--- a/dlls/twinapi.appcore/private.h
++++ b/dlls/twinapi.appcore/private.h
+@@ -144,6 +144,12 @@ extern IActivationFactory *data_transfer_manager_statics_factory;
+ extern float core_view_scale(void);
+ extern BOOL manifest_property(const char *element, WCHAR *out, UINT32 out_len);
+ extern HRESULT pri_lookup_string(const WCHAR *prefix, const WCHAR *name, HSTRING *value);
++extern HRESULT suspending_add(__FIEventHandler_1_Windows__CApplicationModel__CSuspendingEventArgs *handler, EventRegistrationToken *token);
++extern HRESULT suspending_remove(EventRegistrationToken token);
++extern HRESULT resuming_add(__FIEventHandler_1_IInspectable *handler, EventRegistrationToken *token);
++extern HRESULT resuming_remove(EventRegistrationToken token);
++extern void suspending_raise(IInspectable *sender);
++extern BOOL suspending_wait(DWORD max_ms);
+ extern BOOL manifest_app_visual(const char *attribute, WCHAR *out, UINT32 out_len);
+ extern void app_display_name(WCHAR *out, UINT32 out_len);
+ extern void core_window_set_icons( HWND hwnd );   /* app_icon.c */
+diff --git a/dlls/twinapi.appcore/suspending.c b/dlls/twinapi.appcore/suspending.c
+new file mode 100644
+index 0000000..3a95a72
+--- /dev/null
++++ b/dlls/twinapi.appcore/suspending.c
+@@ -0,0 +1,373 @@
++/* CoreApplication.Suspending and Resuming. Windows suspends an app whose window is closed (or minimized for a while) and
++ * ends it later: the app gets the Suspending event first, with a deadline of about five seconds in which to save, and
++ * may ask for more time until it is done with a deferral. Games save their progress there.
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
++
++typedef __x_ABI_CWindows_CApplicationModel_CISuspendingEventArgs ISuspendingEventArgsT;
++typedef __x_ABI_CWindows_CApplicationModel_CISuspendingOperation ISuspendingOperationT;
++typedef __x_ABI_CWindows_CApplicationModel_CISuspendingDeferral ISuspendingDeferralT;
++typedef __FIEventHandler_1_Windows__CApplicationModel__CSuspendingEventArgs SuspendingHandler;
++
++#define SUSPEND_SECONDS 5
++#define MAX_HANDLERS 8
++
++static struct { SuspendingHandler *handler; INT64 token; } suspending_handlers[MAX_HANDLERS];
++static struct { __FIEventHandler_1_IInspectable *handler; INT64 token; } resuming_handlers[MAX_HANDLERS];
++static INT64 token_counter = 0x5000;
++static CRITICAL_SECTION cs;
++static CRITICAL_SECTION_DEBUG cs_debug = { 0, 0, &cs, { &cs_debug.ProcessLocksList, &cs_debug.ProcessLocksList },
++    0, 0, { (DWORD_PTR)(__FILE__ ": cs") } };
++static CRITICAL_SECTION cs = { &cs_debug, -1, 0, 0, 0, 0 };
++
++/* ---- the event's arguments: SuspendingEventArgs, its SuspendingOperation and the deferrals ---- */
++
++struct suspend
++{
++    ISuspendingEventArgsT args_iface;
++    ISuspendingOperationT operation_iface;
++    LONG ref;
++    LONG pending;           /* the handlers still running, and the deferrals not completed yet */
++    HANDLE done;            /* set when nothing is pending */
++    UINT64 deadline;        /* FILETIME */
++};
++
++struct deferral
++{
++    ISuspendingDeferralT iface;
++    LONG ref;
++    struct suspend *suspend;
++    LONG completed;
++};
++
++static struct suspend *current_suspend;
++
++static inline struct suspend *suspend_from_args( ISuspendingEventArgsT *iface )
++{
++    return CONTAINING_RECORD( iface, struct suspend, args_iface );
++}
++
++static inline struct suspend *suspend_from_operation( ISuspendingOperationT *iface )
++{
++    return CONTAINING_RECORD( iface, struct suspend, operation_iface );
++}
++
++static inline struct deferral *deferral_from( ISuspendingDeferralT *iface )
++{
++    return CONTAINING_RECORD( iface, struct deferral, iface );
++}
++
++static void suspend_release( struct suspend *s )
++{
++    if (!InterlockedDecrement( &s->ref ))
++    {
++        CloseHandle( s->done );
++        free( s );
++    }
++}
++
++static void suspend_done_one( struct suspend *s )
++{
++    if (!InterlockedDecrement( &s->pending )) SetEvent( s->done );
++}
++
++/* the deferral */
++static ULONG WINAPI deferral_AddRef( ISuspendingDeferralT *iface );
++static HRESULT WINAPI deferral_QueryInterface( ISuspendingDeferralT *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID___x_ABI_CWindows_CApplicationModel_CISuspendingDeferral ))
++    {
++        deferral_AddRef( (*out = iface) );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI deferral_AddRef( ISuspendingDeferralT *iface ) { return InterlockedIncrement( &deferral_from( iface )->ref ); }
++
++static ULONG WINAPI deferral_Release( ISuspendingDeferralT *iface )
++{
++    struct deferral *d = deferral_from( iface );
++    ULONG ref = InterlockedDecrement( &d->ref );
++
++    if (!ref)
++    {
++        /* a deferral that is let go without Complete counts as done: nothing could finish it any more */
++        if (!InterlockedExchange( &d->completed, 1 )) suspend_done_one( d->suspend );
++        suspend_release( d->suspend );
++        free( d );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI deferral_GetIids( ISuspendingDeferralT *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI deferral_GetRuntimeClassName( ISuspendingDeferralT *iface, HSTRING *name )
++{
++    return WindowsCreateString( L"Windows.ApplicationModel.SuspendingDeferral", 44, name );
++}
++static HRESULT WINAPI deferral_GetTrustLevel( ISuspendingDeferralT *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI deferral_Complete( ISuspendingDeferralT *iface )
++{
++    struct deferral *d = deferral_from( iface );
++
++    TRACE( "iface %p.\n", iface );
++    if (!InterlockedExchange( &d->completed, 1 )) suspend_done_one( d->suspend );
++    return S_OK;
++}
++
++static const __x_ABI_CWindows_CApplicationModel_CISuspendingDeferralVtbl deferral_vtbl =
++{
++    deferral_QueryInterface, deferral_AddRef, deferral_Release, deferral_GetIids, deferral_GetRuntimeClassName,
++    deferral_GetTrustLevel, deferral_Complete,
++};
++
++/* the operation */
++static HRESULT WINAPI operation_QueryInterface( ISuspendingOperationT *iface, REFIID iid, void **out )
++{
++    struct suspend *s = suspend_from_operation( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID___x_ABI_CWindows_CApplicationModel_CISuspendingOperation ))
++        *out = &s->operation_iface;
++    else if (IsEqualGUID( iid, &IID___x_ABI_CWindows_CApplicationModel_CISuspendingEventArgs ))
++        *out = &s->args_iface;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    InterlockedIncrement( &s->ref );
++    return S_OK;
++}
++
++static ULONG WINAPI operation_AddRef( ISuspendingOperationT *iface ) { return InterlockedIncrement( &suspend_from_operation( iface )->ref ); }
++
++static ULONG WINAPI operation_Release( ISuspendingOperationT *iface )
++{
++    struct suspend *s = suspend_from_operation( iface );
++    ULONG ref = InterlockedDecrement( &s->ref );
++
++    if (!ref)
++    {
++        CloseHandle( s->done );
++        free( s );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI operation_GetIids( ISuspendingOperationT *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI operation_GetRuntimeClassName( ISuspendingOperationT *iface, HSTRING *name )
++{
++    return WindowsCreateString( L"Windows.ApplicationModel.SuspendingOperation", 45, name );
++}
++static HRESULT WINAPI operation_GetTrustLevel( ISuspendingOperationT *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI operation_GetDeferral( ISuspendingOperationT *iface, __x_ABI_CWindows_CApplicationModel_CISuspendingDeferral **value )
++{
++    struct suspend *s = suspend_from_operation( iface );
++    struct deferral *d;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!(d = calloc( 1, sizeof(*d) ))) return E_OUTOFMEMORY;
++    d->iface.lpVtbl = &deferral_vtbl;
++    d->ref = 1;
++    d->suspend = s;
++    InterlockedIncrement( &s->ref );
++    InterlockedIncrement( &s->pending );
++    *value = &d->iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI operation_get_Deadline( ISuspendingOperationT *iface, __x_ABI_CWindows_CFoundation_CDateTime *value )
++{
++    value->UniversalTime = suspend_from_operation( iface )->deadline;
++    return S_OK;
++}
++
++static const __x_ABI_CWindows_CApplicationModel_CISuspendingOperationVtbl operation_vtbl =
++{
++    operation_QueryInterface, operation_AddRef, operation_Release, operation_GetIids, operation_GetRuntimeClassName,
++    operation_GetTrustLevel, operation_GetDeferral, operation_get_Deadline,
++};
++
++/* the event arguments */
++static HRESULT WINAPI args_QueryInterface( ISuspendingEventArgsT *iface, REFIID iid, void **out )
++{
++    return operation_QueryInterface( &suspend_from_args( iface )->operation_iface, iid, out );
++}
++static ULONG WINAPI args_AddRef( ISuspendingEventArgsT *iface ) { return InterlockedIncrement( &suspend_from_args( iface )->ref ); }
++static ULONG WINAPI args_Release( ISuspendingEventArgsT *iface ) { return operation_Release( &suspend_from_args( iface )->operation_iface ); }
++static HRESULT WINAPI args_GetIids( ISuspendingEventArgsT *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI args_GetRuntimeClassName( ISuspendingEventArgsT *iface, HSTRING *name )
++{
++    return WindowsCreateString( L"Windows.ApplicationModel.SuspendingEventArgs", 44, name );
++}
++static HRESULT WINAPI args_GetTrustLevel( ISuspendingEventArgsT *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI args_get_SuspendingOperation( ISuspendingEventArgsT *iface, __x_ABI_CWindows_CApplicationModel_CISuspendingOperation **value )
++{
++    struct suspend *s = suspend_from_args( iface );
++
++    InterlockedIncrement( &s->ref );
++    *value = &s->operation_iface;
++    return S_OK;
++}
++
++static const __x_ABI_CWindows_CApplicationModel_CISuspendingEventArgsVtbl args_vtbl =
++{
++    args_QueryInterface, args_AddRef, args_Release, args_GetIids, args_GetRuntimeClassName, args_GetTrustLevel,
++    args_get_SuspendingOperation,
++};
++
++/* ---- the events ---- */
++
++HRESULT suspending_add( SuspendingHandler *handler, EventRegistrationToken *token )
++{
++    UINT i;
++
++    token->value = InterlockedIncrement64( &token_counter );
++    if (!handler) return S_OK;
++    EnterCriticalSection( &cs );
++    for (i = 0; i < MAX_HANDLERS; i++)
++        if (!suspending_handlers[i].handler)
++        {
++            __FIEventHandler_1_Windows__CApplicationModel__CSuspendingEventArgs_AddRef( handler );
++            suspending_handlers[i].handler = handler;
++            suspending_handlers[i].token = token->value;
++            break;
++        }
++    LeaveCriticalSection( &cs );
++    if (i == MAX_HANDLERS) FIXME( "too many Suspending handlers.\n" );
++    return S_OK;
++}
++
++HRESULT suspending_remove( EventRegistrationToken token )
++{
++    UINT i;
++
++    EnterCriticalSection( &cs );
++    for (i = 0; i < MAX_HANDLERS; i++)
++        if (suspending_handlers[i].handler && suspending_handlers[i].token == token.value)
++        {
++            __FIEventHandler_1_Windows__CApplicationModel__CSuspendingEventArgs_Release( suspending_handlers[i].handler );
++            suspending_handlers[i].handler = NULL;
++        }
++    LeaveCriticalSection( &cs );
++    return S_OK;
++}
++
++HRESULT resuming_add( __FIEventHandler_1_IInspectable *handler, EventRegistrationToken *token )
++{
++    UINT i;
++
++    token->value = InterlockedIncrement64( &token_counter );
++    if (!handler) return S_OK;
++    EnterCriticalSection( &cs );
++    for (i = 0; i < MAX_HANDLERS; i++)
++        if (!resuming_handlers[i].handler)
++        {
++            __FIEventHandler_1_IInspectable_AddRef( handler );
++            resuming_handlers[i].handler = handler;
++            resuming_handlers[i].token = token->value;
++            break;
++        }
++    LeaveCriticalSection( &cs );
++    return S_OK;
++}
++
++HRESULT resuming_remove( EventRegistrationToken token )
++{
++    UINT i;
++
++    EnterCriticalSection( &cs );
++    for (i = 0; i < MAX_HANDLERS; i++)
++        if (resuming_handlers[i].handler && resuming_handlers[i].token == token.value)
++        {
++            __FIEventHandler_1_IInspectable_Release( resuming_handlers[i].handler );
++            resuming_handlers[i].handler = NULL;
++        }
++    LeaveCriticalSection( &cs );
++    return S_OK;
++}
++
++/* Raise Suspending on the calling thread (the UI thread). The handlers may take deferrals and finish later:
++ * suspending_wait() waits for that. */
++void suspending_raise( IInspectable *sender )
++{
++    SuspendingHandler *handlers[MAX_HANDLERS];
++    struct suspend *s;
++    FILETIME now;
++    UINT i, count = 0;
++
++    EnterCriticalSection( &cs );
++    for (i = 0; i < MAX_HANDLERS; i++)
++        if (suspending_handlers[i].handler)
++        {
++            handlers[count] = suspending_handlers[i].handler;
++            __FIEventHandler_1_Windows__CApplicationModel__CSuspendingEventArgs_AddRef( handlers[count++] );
++        }
++    LeaveCriticalSection( &cs );
++    if (!count) return;
++
++    if (!(s = calloc( 1, sizeof(*s) ))) return;
++    s->args_iface.lpVtbl = &args_vtbl;
++    s->operation_iface.lpVtbl = &operation_vtbl;
++    s->ref = 2;                 /* the caller's, and the one kept in current_suspend */
++    s->pending = 1;             /* the handlers themselves */
++    s->done = CreateEventW( NULL, TRUE, FALSE, NULL );
++    GetSystemTimeAsFileTime( &now );
++    s->deadline = (((UINT64)now.dwHighDateTime << 32) | now.dwLowDateTime) + (UINT64)SUSPEND_SECONDS * 10000000;
++    EnterCriticalSection( &cs );
++    current_suspend = s;
++    LeaveCriticalSection( &cs );
++
++    TRACE( "raising Suspending for %u handlers.\n", count );
++    for (i = 0; i < count; i++)
++    {
++        __FIEventHandler_1_Windows__CApplicationModel__CSuspendingEventArgs_Invoke( handlers[i], sender, &s->args_iface );
++        __FIEventHandler_1_Windows__CApplicationModel__CSuspendingEventArgs_Release( handlers[i] );
++    }
++    suspend_done_one( s );
++    suspend_release( s );
++}
++
++/* Wait until the handlers and their deferrals are done, or the time the app is given is over. */
++BOOL suspending_wait( DWORD max_ms )
++{
++    struct suspend *s;
++    BOOL done = TRUE;
++
++    EnterCriticalSection( &cs );
++    if ((s = current_suspend)) InterlockedIncrement( &s->ref );
++    LeaveCriticalSection( &cs );
++    if (!s) return TRUE;
++    if (WaitForSingleObject( s->done, max_ms ) != WAIT_OBJECT_0)
++    {
++        FIXME( "the app did not finish suspending in %lu ms.\n", max_ms );
++        done = FALSE;
++    }
++    suspend_release( s );
++    return done;
++}
+diff --git a/dlls/windows.ui.xaml/application.c b/dlls/windows.ui.xaml/application.c
+index 054d980..7d15b3e 100644
+--- a/dlls/windows.ui.xaml/application.c
++++ b/dlls/windows.ui.xaml/application.c
+@@ -328,28 +328,66 @@ static HRESULT WINAPI application_remove_UnhandledException( IApplication *iface
+     return event_list_remove( &impl_from_IApplication( iface )->unhandled_exception, token );
+ }
+ 
++/* The app's lifecycle events are CoreApplication's: Application.Suspending and Resuming subscribe to those (the handler
++ * types differ in name only, the vtables are the same). */
++static ICoreApplication *core_application_for_events( void )
++{
++    static const WCHAR core_application_name[] = L"Windows.ApplicationModel.Core.CoreApplication";
++    ICoreApplication *core_application = NULL;
++    HSTRING_HEADER header;
++    HSTRING name;
++
++    WindowsCreateStringReference( core_application_name, wcslen( core_application_name ), &header, &name );
++    if (FAILED(RoGetActivationFactory( name, &IID_ICoreApplication, (void **)&core_application ))) return NULL;
++    return core_application;
++}
++
+ static HRESULT WINAPI application_add_Suspending( IApplication *iface, ISuspendingEventHandler *handler,
+                                                  EventRegistrationToken *token )
+ {
++    ICoreApplication *core = core_application_for_events();
++    HRESULT hr;
++
+     TRACE( "iface %p, handler %p.\n", iface, handler );
+-    return event_list_add( &impl_from_IApplication( iface )->suspending, (IUnknown *)handler, token );
++    if (!core) return event_list_add( &impl_from_IApplication( iface )->suspending, (IUnknown *)handler, token );
++    hr = ICoreApplication_add_Suspending( core, (__FIEventHandler_1_Windows__CApplicationModel__CSuspendingEventArgs *)handler, token );
++    ICoreApplication_Release( core );
++    return hr;
+ }
+ 
+ static HRESULT WINAPI application_remove_Suspending( IApplication *iface, EventRegistrationToken token )
+ {
+-    return event_list_remove( &impl_from_IApplication( iface )->suspending, token );
++    ICoreApplication *core = core_application_for_events();
++    HRESULT hr;
++
++    if (!core) return event_list_remove( &impl_from_IApplication( iface )->suspending, token );
++    hr = ICoreApplication_remove_Suspending( core, token );
++    ICoreApplication_Release( core );
++    return hr;
+ }
+ 
+ static HRESULT WINAPI application_add_Resuming( IApplication *iface, __FIEventHandler_1_IInspectable *handler,
+                                                EventRegistrationToken *token )
+ {
++    ICoreApplication *core = core_application_for_events();
++    HRESULT hr;
++
+     TRACE( "iface %p, handler %p.\n", iface, handler );
+-    return event_list_add( &impl_from_IApplication( iface )->resuming, (IUnknown *)handler, token );
++    if (!core) return event_list_add( &impl_from_IApplication( iface )->resuming, (IUnknown *)handler, token );
++    hr = ICoreApplication_add_Resuming( core, handler, token );
++    ICoreApplication_Release( core );
++    return hr;
+ }
+ 
+ static HRESULT WINAPI application_remove_Resuming( IApplication *iface, EventRegistrationToken token )
+ {
+-    return event_list_remove( &impl_from_IApplication( iface )->resuming, token );
++    ICoreApplication *core = core_application_for_events();
++    HRESULT hr;
++
++    if (!core) return event_list_remove( &impl_from_IApplication( iface )->resuming, token );
++    hr = ICoreApplication_remove_Resuming( core, token );
++    ICoreApplication_Release( core );
++    return hr;
+ }
+ 
+ static HRESULT WINAPI application_Exit( IApplication *iface )
