@@ -211,7 +211,7 @@ Local files and settings are written where Windows would put them, inside the pr
 
 ## Limitations
 
-- **Offline only.** You are signed in as your Linux user name; there is no Xbox Live. Multiplayer and LAN may work for some games.
+- **Offline only.** You are signed in as your Linux user name; there is no Xbox Live. Multiplayer and LAN may work for some games. `Windows.Networking.Sockets` is real: `StreamSocket`, `StreamSocketListener` and `DatagramSocket` use the computer's own network (not with `WINE_UWP_BLOCK_NET`), so a game with its own LAN or direct-connect multiplayer can work. `tests/sockets` checks it over loopback.
 - **No add-ons.** Wine has no Store client, so only the app's own licence is reported; add-ons and DLC that require a licence are unavailable.
 - **Xbox cloud saves stay on this PC.** Nothing is synchronised with Xbox Live, so saves from Windows or Xbox do not appear, and the reverse.
 - **The screen can still blank.** `DisplayRequest` asks Wine to keep the display on, but Wine 11.23 does not pass that on to the desktop, so a screensaver or display power-off may still happen.
