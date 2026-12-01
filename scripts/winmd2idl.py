@@ -208,7 +208,7 @@ def uncompress(b, p):
 
 PRIM = {0x01: 'void', 0x02: 'boolean', 0x03: 'WCHAR', 0x04: 'INT8', 0x05: 'BYTE', 0x06: 'INT16', 0x07: 'UINT16',
         0x08: 'INT32', 0x09: 'UINT32', 0x0a: 'INT64', 0x0b: 'UINT64', 0x0c: 'FLOAT', 0x0d: 'DOUBLE', 0x0e: 'HSTRING',
-        0x1c: 'IInspectable'}
+        0x18: 'INT_PTR', 0x19: 'UINT_PTR', 0x1c: 'IInspectable'}
 
 
 class Type:

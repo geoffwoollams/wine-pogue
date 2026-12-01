@@ -103,12 +103,16 @@ if [ -f "$REG" ]; then
     if [ -x "$WINE_ROOT/bin/wine" ] && [ -f "$PREFIX/system.reg" ]; then
         python3 -I "$REPO/scripts/uwptool.py" unregister "$REG" > "$PREFIX/drive_c/uwp-$NAME-remove.reg"
         (PREFIX="$PREFIX"; wine_env; export WINEDEBUG=-all
-         wine regedit /S "C:\\uwp-$NAME-remove.reg" && wineserver -w) || echo "warning: could not remove its registry entries" >&2
+         wine regedit /S "C:\\uwp-$NAME-remove.reg"
+         [ -f "$PREFIX/drive_c/windows/syswow64/regedit.exe" ] && wine "C:\\windows\\syswow64\\regedit.exe" /S "C:\\uwp-$NAME-remove.reg"
+         wineserver -w) || echo "warning: could not remove its registry entries" >&2
         rm -f "$PREFIX/drive_c/uwp-$NAME-remove.reg"
         echo "  removed its WinRT class registrations"
     fi
     rm -f "$REG"
 fi
+
+rm -f "$PREFIX/drive_c/uwp-$NAME.components"
 
 # launchers
 DESKTOP_DIR="$(xdg-user-dir DESKTOP 2>/dev/null || echo "$HOME/Desktop")"

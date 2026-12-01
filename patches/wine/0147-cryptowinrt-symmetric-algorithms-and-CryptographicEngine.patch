@@ -1,0 +1,785 @@
+Subject: cryptowinrt: SymmetricAlgorithmNames, SymmetricKeyAlgorithmProvider, CryptographicKey, CryptographicEngine Encrypt and Decrypt
+
+- AES, DES, 3DES, RC2 (CBC and ECB, with or without PKCS7 padding) and RC4 through BCrypt. Authenticated modes (GCM, CCM),
+  signing and key derivation are not supported. Gameloft's WCPToolkit Encryptor uses these.
+
+diff --git a/dlls/cryptowinrt/Makefile.in b/dlls/cryptowinrt/Makefile.in
+index 259e8ee..3b690f6 100644
+--- a/dlls/cryptowinrt/Makefile.in
++++ b/dlls/cryptowinrt/Makefile.in
+@@ -8,4 +8,6 @@ SOURCES = \
+ 	classes.idl \
+ 	credentials.c \
+ 	hash.c \
+-	main.c
++	main.c \
++	symmetric.c \
++	symmetric.idl
+diff --git a/dlls/cryptowinrt/classes.idl b/dlls/cryptowinrt/classes.idl
+index 624c186..dd94009 100644
+--- a/dlls/cryptowinrt/classes.idl
++++ b/dlls/cryptowinrt/classes.idl
+@@ -22,6 +22,7 @@
+ import "windows.security.cryptography.idl";
+ import "windows.security.credentials.idl";
+ import "windows.security.cryptography.core.idl";
++import "symmetric.idl";
+ 
+ namespace Windows.Security.Cryptography {
+     runtimeclass CryptographicBuffer;
+@@ -29,6 +30,9 @@ namespace Windows.Security.Cryptography {
+ namespace Windows.Security.Cryptography.Core {
+     runtimeclass HashAlgorithmNames;
+     runtimeclass HashAlgorithmProvider;
++    runtimeclass SymmetricAlgorithmNames;
++    runtimeclass SymmetricKeyAlgorithmProvider;
++    runtimeclass CryptographicEngine;
+ }
+ namespace Windows.Security.Credentials {
+     runtimeclass KeyCredentialManager;
+diff --git a/dlls/cryptowinrt/main.c b/dlls/cryptowinrt/main.c
+index eaa062f..7266ff4 100644
+--- a/dlls/cryptowinrt/main.c
++++ b/dlls/cryptowinrt/main.c
+@@ -519,6 +519,12 @@ HRESULT WINAPI DllGetActivationFactory(HSTRING classid, IActivationFactory **fac
+         IActivationFactory_QueryInterface(hash_names_factory, &IID_IActivationFactory, (void **)factory);
+     if (!wcscmp(name, L"Windows.Security.Cryptography.Core.HashAlgorithmProvider"))
+         IActivationFactory_QueryInterface(hash_provider_factory, &IID_IActivationFactory, (void **)factory);
++    if (!wcscmp(name, L"Windows.Security.Cryptography.Core.SymmetricAlgorithmNames"))
++        IActivationFactory_QueryInterface(symmetric_names_factory, &IID_IActivationFactory, (void **)factory);
++    if (!wcscmp(name, L"Windows.Security.Cryptography.Core.SymmetricKeyAlgorithmProvider"))
++        IActivationFactory_QueryInterface(symmetric_provider_factory, &IID_IActivationFactory, (void **)factory);
++    if (!wcscmp(name, L"Windows.Security.Cryptography.Core.CryptographicEngine"))
++        IActivationFactory_QueryInterface(symmetric_engine_factory, &IID_IActivationFactory, (void **)factory);
+     if (!wcscmp(name, RuntimeClass_Windows_Security_Credentials_KeyCredentialManager))
+         IActivationFactory_QueryInterface(credentials_activation_factory, &IID_IActivationFactory, (void **)factory);
+ 
+diff --git a/dlls/cryptowinrt/private.h b/dlls/cryptowinrt/private.h
+index ffad039..071d915 100644
+--- a/dlls/cryptowinrt/private.h
++++ b/dlls/cryptowinrt/private.h
+@@ -40,6 +40,7 @@
+ #include "async_private.h"
+ 
+ extern IActivationFactory *credentials_activation_factory;
++extern IActivationFactory *symmetric_names_factory, *symmetric_provider_factory, *symmetric_engine_factory;
+ 
+ extern HRESULT async_operation_boolean_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
+                                                IAsyncOperation_boolean **out );
+diff --git a/dlls/cryptowinrt/symmetric.c b/dlls/cryptowinrt/symmetric.c
+new file mode 100644
+index 0000000..7a80e00
+--- /dev/null
++++ b/dlls/cryptowinrt/symmetric.c
+@@ -0,0 +1,464 @@
++/* WinRT Windows.Security.Cryptography.Core: SymmetricAlgorithmNames, SymmetricKeyAlgorithmProvider, CryptographicKey
++ * and CryptographicEngine's Encrypt and Decrypt (AES, DES, 3DES and RC4 in the chaining modes BCrypt has).
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#define WIDL_using_Windows_Security_Cryptography_Core
++#include "private.h"
++
++#include "bcrypt.h"
++#include "initguid.h"
++#include "symmetric.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(crypto);
++
++#define STATUS_INVALID_PARAMETER ((NTSTATUS)0xc000000d)
++#define STATUS_BUFFER_TOO_SMALL ((NTSTATUS)0xc0000023)
++
++/* the WinRT names (SymmetricAlgorithmNames) in the order of its properties, and what they mean */
++static const struct
++{
++    const WCHAR *name;
++    const WCHAR *bcrypt;   /* NULL: not supported */
++    const WCHAR *mode;
++    BOOL pkcs7;
++    ULONG block;
++}
++algorithms[] =
++{
++    { L"DES_CBC", BCRYPT_DES_ALGORITHM, BCRYPT_CHAIN_MODE_CBC, FALSE, 8 },
++    { L"DES_ECB", BCRYPT_DES_ALGORITHM, BCRYPT_CHAIN_MODE_ECB, FALSE, 8 },
++    { L"3DES_CBC", BCRYPT_3DES_ALGORITHM, BCRYPT_CHAIN_MODE_CBC, FALSE, 8 },
++    { L"3DES_ECB", BCRYPT_3DES_ALGORITHM, BCRYPT_CHAIN_MODE_ECB, FALSE, 8 },
++    { L"RC2_CBC", BCRYPT_RC2_ALGORITHM, BCRYPT_CHAIN_MODE_CBC, FALSE, 8 },
++    { L"RC2_ECB", BCRYPT_RC2_ALGORITHM, BCRYPT_CHAIN_MODE_ECB, FALSE, 8 },
++    { L"AES_CBC", BCRYPT_AES_ALGORITHM, BCRYPT_CHAIN_MODE_CBC, FALSE, 16 },
++    { L"AES_ECB", BCRYPT_AES_ALGORITHM, BCRYPT_CHAIN_MODE_ECB, FALSE, 16 },
++    { L"AES_GCM", NULL },
++    { L"AES_CCM", NULL },
++    { L"AES_CBC_PKCS7", BCRYPT_AES_ALGORITHM, BCRYPT_CHAIN_MODE_CBC, TRUE, 16 },
++    { L"AES_ECB_PKCS7", BCRYPT_AES_ALGORITHM, BCRYPT_CHAIN_MODE_ECB, TRUE, 16 },
++    { L"DES_CBC_PKCS7", BCRYPT_DES_ALGORITHM, BCRYPT_CHAIN_MODE_CBC, TRUE, 8 },
++    { L"DES_ECB_PKCS7", BCRYPT_DES_ALGORITHM, BCRYPT_CHAIN_MODE_ECB, TRUE, 8 },
++    { L"3DES_CBC_PKCS7", BCRYPT_3DES_ALGORITHM, BCRYPT_CHAIN_MODE_CBC, TRUE, 8 },
++    { L"3DES_ECB_PKCS7", BCRYPT_3DES_ALGORITHM, BCRYPT_CHAIN_MODE_ECB, TRUE, 8 },
++    { L"RC2_CBC_PKCS7", BCRYPT_RC2_ALGORITHM, BCRYPT_CHAIN_MODE_CBC, TRUE, 8 },
++    { L"RC2_ECB_PKCS7", BCRYPT_RC2_ALGORITHM, BCRYPT_CHAIN_MODE_ECB, TRUE, 8 },
++    { L"RC4", BCRYPT_RC4_ALGORITHM, NULL, FALSE, 0 },
++};
++
++/* ---- boilerplate for objects that live as long as the dll ---- */
++
++static HRESULT WINAPI sym_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI sym_GetTrustLevel( void *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++static ULONG WINAPI sym_static_AddRef( void *iface ) { return 2; }
++static ULONG WINAPI sym_static_Release( void *iface ) { return 1; }
++static HRESULT WINAPI sym_static_GetRuntimeClassName( void *iface, HSTRING *name ) { return E_NOTIMPL; }
++
++/* ---- CryptographicKey ---- */
++
++struct key
++{
++    ICryptographicKey ICryptographicKey_iface;
++    LONG ref;
++    BCRYPT_ALG_HANDLE alg;
++    BCRYPT_KEY_HANDLE handle;
++    BOOL pkcs7, stream;
++    UINT32 bits;
++};
++
++static inline struct key *impl_from_ICryptographicKey( ICryptographicKey *iface )
++{
++    return CONTAINING_RECORD( iface, struct key, ICryptographicKey_iface );
++}
++
++static HRESULT WINAPI key_QueryInterface( ICryptographicKey *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_ICryptographicKey ))
++    {
++        ICryptographicKey_AddRef( iface );
++        *out = iface;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI key_AddRef( ICryptographicKey *iface ) { return InterlockedIncrement( &impl_from_ICryptographicKey( iface )->ref ); }
++
++static ULONG WINAPI key_Release( ICryptographicKey *iface )
++{
++    struct key *impl = impl_from_ICryptographicKey( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        BCryptDestroyKey( impl->handle );
++        BCryptCloseAlgorithmProvider( impl->alg, 0 );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI key_GetIids( ICryptographicKey *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI key_GetRuntimeClassName( ICryptographicKey *iface, HSTRING *name )
++{
++    return WindowsCreateString( L"Windows.Security.Cryptography.Core.CryptographicKey", 51, name );
++}
++static HRESULT WINAPI key_GetTrustLevel( ICryptographicKey *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI key_get_KeySize( ICryptographicKey *iface, UINT32 *value )
++{
++    *value = impl_from_ICryptographicKey( iface )->bits;
++    return S_OK;
++}
++
++static HRESULT WINAPI key_export_default( ICryptographicKey *iface, IBuffer **value )
++{
++    FIXME( "iface %p: exporting a symmetric key is not supported.\n", iface );
++    *value = NULL;
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI key_export_blob_type( ICryptographicKey *iface, UINT32 type, IBuffer **value )
++{
++    return key_export_default( iface, value );
++}
++
++static const ICryptographicKeyVtbl key_vtbl =
++{
++    key_QueryInterface, key_AddRef, key_Release, key_GetIids, key_GetRuntimeClassName, key_GetTrustLevel,
++    key_get_KeySize, key_export_default, (void *)key_export_blob_type, key_export_default, (void *)key_export_blob_type,
++};
++
++/* ---- SymmetricKeyAlgorithmProvider ---- */
++
++struct provider
++{
++    ISymmetricKeyAlgorithmProvider ISymmetricKeyAlgorithmProvider_iface;
++    LONG ref;
++    UINT32 index;
++};
++
++static inline struct provider *impl_from_provider( ISymmetricKeyAlgorithmProvider *iface )
++{
++    return CONTAINING_RECORD( iface, struct provider, ISymmetricKeyAlgorithmProvider_iface );
++}
++
++static HRESULT WINAPI provider_QueryInterface( ISymmetricKeyAlgorithmProvider *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_ISymmetricKeyAlgorithmProvider ))
++    {
++        ISymmetricKeyAlgorithmProvider_AddRef( iface );
++        *out = iface;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI provider_AddRef( ISymmetricKeyAlgorithmProvider *iface ) { return InterlockedIncrement( &impl_from_provider( iface )->ref ); }
++
++static ULONG WINAPI provider_Release( ISymmetricKeyAlgorithmProvider *iface )
++{
++    struct provider *impl = impl_from_provider( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref) free( impl );
++    return ref;
++}
++
++static HRESULT WINAPI provider_GetIids( ISymmetricKeyAlgorithmProvider *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI provider_GetRuntimeClassName( ISymmetricKeyAlgorithmProvider *iface, HSTRING *name )
++{
++    return WindowsCreateString( L"Windows.Security.Cryptography.Core.SymmetricKeyAlgorithmProvider", 63, name );
++}
++static HRESULT WINAPI provider_GetTrustLevel( ISymmetricKeyAlgorithmProvider *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI provider_get_AlgorithmName( ISymmetricKeyAlgorithmProvider *iface, HSTRING *value )
++{
++    const WCHAR *name = algorithms[impl_from_provider( iface )->index].name;
++    return WindowsCreateString( name, wcslen( name ), value );
++}
++
++static HRESULT WINAPI provider_get_BlockLength( ISymmetricKeyAlgorithmProvider *iface, UINT32 *value )
++{
++    *value = algorithms[impl_from_provider( iface )->index].block;
++    return S_OK;
++}
++
++static HRESULT WINAPI provider_CreateSymmetricKey( ISymmetricKeyAlgorithmProvider *iface, IBuffer *material,
++                                                   ICryptographicKey **value )
++{
++    struct provider *provider = impl_from_provider( iface );
++    UINT32 length;
++    BYTE *bytes;
++    struct key *key;
++    NTSTATUS status;
++    HRESULT hr;
++
++    TRACE( "iface %p, material %p, value %p.\n", iface, material, value );
++
++    *value = NULL;
++    if (FAILED(hr = buffer_bytes( material, &bytes, &length ))) return hr;
++    if (!(key = calloc( 1, sizeof(*key) ))) return E_OUTOFMEMORY;
++    key->ICryptographicKey_iface.lpVtbl = &key_vtbl;
++    key->ref = 1;
++    key->pkcs7 = algorithms[provider->index].pkcs7;
++    key->stream = !algorithms[provider->index].mode;
++    key->bits = length * 8;
++
++    if ((status = BCryptOpenAlgorithmProvider( &key->alg, algorithms[provider->index].bcrypt, NULL, 0 ))) goto failed;
++    if (algorithms[provider->index].mode &&
++        (status = BCryptSetProperty( key->alg, BCRYPT_CHAINING_MODE, (UCHAR *)algorithms[provider->index].mode,
++                                     (wcslen( algorithms[provider->index].mode ) + 1) * sizeof(WCHAR), 0 ))) goto failed;
++    if ((status = BCryptGenerateSymmetricKey( key->alg, &key->handle, NULL, 0, bytes, length, 0 ))) goto failed;
++    *value = &key->ICryptographicKey_iface;
++    return S_OK;
++
++failed:
++    WARN( "creating the key failed, status %#lx.\n", status );
++    if (key->alg) BCryptCloseAlgorithmProvider( key->alg, 0 );
++    free( key );
++    return status == STATUS_INVALID_PARAMETER ? E_INVALIDARG : HRESULT_FROM_NT( status );
++}
++
++static const ISymmetricKeyAlgorithmProviderVtbl provider_vtbl =
++{
++    provider_QueryInterface, provider_AddRef, provider_Release, provider_GetIids, provider_GetRuntimeClassName,
++    provider_GetTrustLevel, provider_get_AlgorithmName, provider_get_BlockLength, provider_CreateSymmetricKey,
++};
++
++/* ---- the factories: SymmetricAlgorithmNames, SymmetricKeyAlgorithmProvider and CryptographicEngine ---- */
++
++struct sym_factory
++{
++    IActivationFactory IActivationFactory_iface;
++    const void *const *statics[2];     /* the statics interfaces: vtable pointers */
++    const GUID *iids[2];
++};
++
++static HRESULT WINAPI sym_factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct sym_factory *impl = CONTAINING_RECORD( iface, struct sym_factory, IActivationFactory_iface );
++    int i;
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++    {
++        *out = iface;
++        return S_OK;
++    }
++    for (i = 0; i < 2; i++)
++    {
++        if (impl->iids[i] && IsEqualGUID( iid, impl->iids[i] ))
++        {
++            *out = &impl->statics[i];
++            return S_OK;
++        }
++    }
++    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++static ULONG WINAPI sym_factory_AddRef( IActivationFactory *iface ) { return 2; }
++static ULONG WINAPI sym_factory_Release( IActivationFactory *iface ) { return 1; }
++static HRESULT WINAPI sym_factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI sym_factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI sym_factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++static HRESULT WINAPI sym_factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance ) { return E_NOTIMPL; }
++
++static const IActivationFactoryVtbl sym_factory_vtbl =
++{
++    sym_factory_QueryInterface, sym_factory_AddRef, sym_factory_Release,
++    sym_factory_GetIids, sym_factory_GetRuntimeClassName, sym_factory_GetTrustLevel,
++    sym_factory_ActivateInstance,
++};
++
++/* SymmetricAlgorithmNames: one string property each, in the order of the algorithms table */
++static HRESULT name_property( UINT32 index, HSTRING *value )
++{
++    if (!value) return E_POINTER;
++    return WindowsCreateString( algorithms[index].name, wcslen( algorithms[index].name ), value );
++}
++
++#define NAME_PROPERTY( n ) static HRESULT WINAPI names_get_##n( void *iface, HSTRING *value ) { return name_property( n, value ); }
++NAME_PROPERTY( 0 ) NAME_PROPERTY( 1 ) NAME_PROPERTY( 2 ) NAME_PROPERTY( 3 ) NAME_PROPERTY( 4 ) NAME_PROPERTY( 5 )
++NAME_PROPERTY( 6 ) NAME_PROPERTY( 7 ) NAME_PROPERTY( 8 ) NAME_PROPERTY( 9 ) NAME_PROPERTY( 10 ) NAME_PROPERTY( 11 )
++NAME_PROPERTY( 12 ) NAME_PROPERTY( 13 ) NAME_PROPERTY( 14 ) NAME_PROPERTY( 15 ) NAME_PROPERTY( 16 ) NAME_PROPERTY( 17 )
++NAME_PROPERTY( 18 )
++
++static HRESULT WINAPI sym_names_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    return sym_factory_QueryInterface( &CONTAINING_RECORD( (const void *const **)iface, struct sym_factory, statics[0] )->IActivationFactory_iface, iid, out );
++}
++
++static const void *const names_vtbl[] =
++{
++    sym_names_QueryInterface, sym_static_AddRef, sym_static_Release, sym_GetIids, sym_static_GetRuntimeClassName, sym_GetTrustLevel,
++    names_get_0, names_get_1, names_get_2, names_get_3, names_get_4, names_get_5, names_get_6, names_get_7, names_get_8,
++    names_get_9, names_get_10, names_get_11, names_get_12, names_get_13, names_get_14, names_get_15, names_get_16,
++    names_get_17, names_get_18,
++};
++
++static struct sym_factory names_factory =
++{
++    { &sym_factory_vtbl }, { names_vtbl }, { &IID_ISymmetricAlgorithmNamesStatics },
++};
++IActivationFactory *symmetric_names_factory = &names_factory.IActivationFactory_iface;
++
++/* SymmetricKeyAlgorithmProvider.OpenAlgorithm */
++static HRESULT WINAPI provider_statics_OpenAlgorithm( void *iface, HSTRING algorithm, ISymmetricKeyAlgorithmProvider **value )
++{
++    const WCHAR *name = WindowsGetStringRawBuffer( algorithm, NULL );
++    struct provider *provider;
++    UINT32 i;
++
++    TRACE( "iface %p, algorithm %s, value %p.\n", iface, debugstr_hstring( algorithm ), value );
++
++    *value = NULL;
++    for (i = 0; i < ARRAY_SIZE(algorithms); i++) if (!wcscmp( name, algorithms[i].name )) break;
++    if (i == ARRAY_SIZE(algorithms)) return E_INVALIDARG;
++    if (!algorithms[i].bcrypt)
++    {
++        FIXME( "%s is not supported.\n", debugstr_w( name ) );
++        return E_NOTIMPL;
++    }
++    if (!(provider = calloc( 1, sizeof(*provider) ))) return E_OUTOFMEMORY;
++    provider->ISymmetricKeyAlgorithmProvider_iface.lpVtbl = &provider_vtbl;
++    provider->ref = 1;
++    provider->index = i;
++    *value = &provider->ISymmetricKeyAlgorithmProvider_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI sym_provider_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    return sym_factory_QueryInterface( &CONTAINING_RECORD( (const void *const **)iface, struct sym_factory, statics[0] )->IActivationFactory_iface, iid, out );
++}
++
++static const void *const provider_statics_vtbl[] =
++{
++    sym_provider_QueryInterface, sym_static_AddRef, sym_static_Release, sym_GetIids, sym_static_GetRuntimeClassName, sym_GetTrustLevel,
++    provider_statics_OpenAlgorithm,
++};
++
++static struct sym_factory provider_factory =
++{
++    { &sym_factory_vtbl }, { provider_statics_vtbl }, { &IID_ISymmetricKeyAlgorithmProviderStatics },
++};
++IActivationFactory *symmetric_provider_factory = &provider_factory.IActivationFactory_iface;
++
++/* CryptographicEngine.Encrypt and Decrypt */
++static HRESULT engine_crypt( BOOL encrypt, ICryptographicKey *key_iface, IBuffer *data, IBuffer *iv, IBuffer **value )
++{
++    struct key *key;
++    BYTE *input, *iv_bytes, *iv_copy = NULL, *output = NULL;
++    UINT32 input_len, iv_len = 0;
++    ULONG output_len = 0, flags;
++    NTSTATUS status;
++    HRESULT hr;
++
++    *value = NULL;
++    if (!key_iface || key_iface->lpVtbl != &key_vtbl) return E_INVALIDARG;
++    key = impl_from_ICryptographicKey( key_iface );
++    if (FAILED(hr = buffer_bytes( data, &input, &input_len ))) return hr;
++    if (iv && FAILED(hr = buffer_bytes( iv, &iv_bytes, &iv_len ))) return hr;
++    if (iv_len && !(iv_copy = malloc( iv_len ))) return E_OUTOFMEMORY;
++    if (iv_len) memcpy( iv_copy, iv_bytes, iv_len );
++
++    flags = key->pkcs7 ? BCRYPT_BLOCK_PADDING : 0;
++    status = (encrypt ? BCryptEncrypt : BCryptDecrypt)( key->handle, input, input_len, NULL, iv_copy, iv_len, NULL, 0,
++                                                        &output_len, flags );
++    if (!status)
++    {
++        if (!(output = malloc( max( output_len, 1 ) ))) { free( iv_copy ); return E_OUTOFMEMORY; }
++        if (iv_len) memcpy( iv_copy, iv_bytes, iv_len );
++        status = (encrypt ? BCryptEncrypt : BCryptDecrypt)( key->handle, input, input_len, NULL, iv_copy, iv_len,
++                                                            output, output_len, &output_len, flags );
++    }
++    free( iv_copy );
++    if (status)
++    {
++        WARN( "%s failed, status %#lx.\n", encrypt ? "encrypt" : "decrypt", status );
++        free( output );
++        return status == STATUS_INVALID_PARAMETER || status == STATUS_BUFFER_TOO_SMALL ? E_INVALIDARG : HRESULT_FROM_NT( status );
++    }
++    hr = create_buffer( output, output_len, value );
++    free( output );
++    return hr;
++}
++
++static HRESULT WINAPI engine_Encrypt( void *iface, ICryptographicKey *key, IBuffer *data, IBuffer *iv, IBuffer **value )
++{
++    TRACE( "iface %p, key %p, data %p, iv %p, value %p.\n", iface, key, data, iv, value );
++    return engine_crypt( TRUE, key, data, iv, value );
++}
++
++static HRESULT WINAPI engine_Decrypt( void *iface, ICryptographicKey *key, IBuffer *data, IBuffer *iv, IBuffer **value )
++{
++    TRACE( "iface %p, key %p, data %p, iv %p, value %p.\n", iface, key, data, iv, value );
++    return engine_crypt( FALSE, key, data, iv, value );
++}
++
++static HRESULT WINAPI engine_unsupported( void *iface )
++{
++    FIXME( "iface %p: not supported.\n", iface );
++    return E_NOTIMPL;
++}
++
++/* the other methods take 2 to 4 arguments plus the result (pointer sized): one stub per size keeps the stack right */
++static HRESULT WINAPI engine_unsupported3( void *iface, UINT_PTR a, UINT_PTR b, UINT_PTR c ) { return engine_unsupported( iface ); }
++static HRESULT WINAPI engine_unsupported4( void *iface, UINT_PTR a, UINT_PTR b, UINT_PTR c, UINT_PTR d ) { return engine_unsupported( iface ); }
++static HRESULT WINAPI engine_unsupported5( void *iface, UINT_PTR a, UINT_PTR b, UINT_PTR c, UINT_PTR d, UINT_PTR e ) { return engine_unsupported( iface ); }
++
++static HRESULT WINAPI sym_engine_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    return sym_factory_QueryInterface( &CONTAINING_RECORD( (const void *const **)iface, struct sym_factory, statics[0] )->IActivationFactory_iface, iid, out );
++}
++
++static const void *const engine_vtbl[] =
++{
++    sym_engine_QueryInterface, sym_static_AddRef, sym_static_Release, sym_GetIids, sym_static_GetRuntimeClassName, sym_GetTrustLevel,
++    engine_Encrypt, engine_Decrypt,
++    engine_unsupported4,    /* EncryptAndAuthenticate(key, data, nonce, authenticatedData, value) */
++    engine_unsupported5,    /* DecryptAndAuthenticate(key, data, nonce, tag, authenticatedData, value) */
++    engine_unsupported3,    /* Sign(key, data, value) */
++    engine_unsupported4,    /* VerifySignature(key, data, signature, value) */
++    engine_unsupported4,    /* DeriveKeyMaterial(key, parameters, desiredKeySize, value) */
++};
++
++static const void *const engine2_vtbl[] =
++{
++    sym_engine_QueryInterface, sym_static_AddRef, sym_static_Release, sym_GetIids, sym_static_GetRuntimeClassName, sym_GetTrustLevel,
++    engine_unsupported3,    /* SignHashedData(key, data, value) */
++    engine_unsupported4,    /* VerifySignatureWithHashInput(key, data, signature, value) */
++    engine_unsupported4,    /* DecryptAsync(key, data, iv, value) */
++    engine_unsupported3,    /* SignAsync(key, data, value) */
++    engine_unsupported3,    /* SignHashedDataAsync(key, data, value) */
++};
++
++static struct sym_factory engine_factory =
++{
++    { &sym_factory_vtbl }, { engine_vtbl, engine2_vtbl },
++    { &IID_ICryptographicEngineStatics, &IID_ICryptographicEngineStatics2 },
++};
++IActivationFactory *symmetric_engine_factory = &engine_factory.IActivationFactory_iface;
+diff --git a/dlls/cryptowinrt/symmetric.idl b/dlls/cryptowinrt/symmetric.idl
+new file mode 100644
+index 0000000..1479642
+--- /dev/null
++++ b/dlls/cryptowinrt/symmetric.idl
+@@ -0,0 +1,241 @@
++/*
++ * Interfaces of Windows.Security.Cryptography.Core's symmetric algorithms and engine. Generated with
++ * scripts/winmd2idl.py.
++ */
++
++#pragma makedep header
++
++#ifdef __WIDL__
++#pragma winrt ns_prefix
++#endif
++
++import "inspectable.idl";
++import "asyncinfo.idl";
++import "eventtoken.idl";
++import "windowscontracts.idl";
++import "windows.foundation.idl";
++import "windows.storage.streams.idl";
++import "windows.security.cryptography.core.idl";
++
++
++namespace Windows.Security.Cryptography.Core {
++    runtimeclass CryptographicEngine;
++    runtimeclass CryptographicKey;
++    typedef enum CryptographicPrivateKeyBlobType CryptographicPrivateKeyBlobType;
++    runtimeclass EncryptedAndAuthenticatedData;
++    interface ICryptographicEngineStatics;
++    interface ICryptographicEngineStatics2;
++    interface ICryptographicKey;
++    interface IEncryptedAndAuthenticatedData;
++    interface IKeyDerivationParameters;
++    interface ISymmetricAlgorithmNamesStatics;
++    interface ISymmetricKeyAlgorithmProvider;
++    interface ISymmetricKeyAlgorithmProviderStatics;
++    runtimeclass KeyDerivationParameters;
++    runtimeclass SymmetricAlgorithmNames;
++    runtimeclass SymmetricKeyAlgorithmProvider;
++}
++
++namespace Windows.UI.Xaml {
++    declare {
++        interface Windows.Foundation.IAsyncOperation<Windows.Storage.Streams.IBuffer *>;
++    }
++}
++
++namespace Windows.Security.Cryptography.Core {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum CryptographicPrivateKeyBlobType
++    {
++        Pkcs8RawPrivateKeyInfo = 0,
++        Pkcs1RsaPrivateKey = 1,
++        BCryptPrivateKey = 2,
++        Capi1PrivateKey = 3,
++        BCryptEccFullPrivateKey = 4
++    };
++
++}
++
++namespace Windows.Security.Cryptography.Core {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Security.Cryptography.Core.CryptographicEngine),
++        uuid(9fea0639-6ff7-4c85-a095-95eb31715eb9)
++    ]
++    interface ICryptographicEngineStatics : IInspectable
++    {
++        HRESULT Encrypt([in] Windows.Security.Cryptography.Core.CryptographicKey * key, [in] Windows.Storage.Streams.IBuffer * data, [in] Windows.Storage.Streams.IBuffer * iv, [out, retval] Windows.Storage.Streams.IBuffer * *value);
++        HRESULT Decrypt([in] Windows.Security.Cryptography.Core.CryptographicKey * key, [in] Windows.Storage.Streams.IBuffer * data, [in] Windows.Storage.Streams.IBuffer * iv, [out, retval] Windows.Storage.Streams.IBuffer * *value);
++        HRESULT EncryptAndAuthenticate([in] Windows.Security.Cryptography.Core.CryptographicKey * key, [in] Windows.Storage.Streams.IBuffer * data, [in] Windows.Storage.Streams.IBuffer * nonce, [in] Windows.Storage.Streams.IBuffer * authenticatedData, [out, retval] Windows.Security.Cryptography.Core.EncryptedAndAuthenticatedData * *value);
++        HRESULT DecryptAndAuthenticate([in] Windows.Security.Cryptography.Core.CryptographicKey * key, [in] Windows.Storage.Streams.IBuffer * data, [in] Windows.Storage.Streams.IBuffer * nonce, [in] Windows.Storage.Streams.IBuffer * authenticationTag, [in] Windows.Storage.Streams.IBuffer * authenticatedData, [out, retval] Windows.Storage.Streams.IBuffer * *value);
++        HRESULT Sign([in] Windows.Security.Cryptography.Core.CryptographicKey * key, [in] Windows.Storage.Streams.IBuffer * data, [out, retval] Windows.Storage.Streams.IBuffer * *value);
++        HRESULT VerifySignature([in] Windows.Security.Cryptography.Core.CryptographicKey * key, [in] Windows.Storage.Streams.IBuffer * data, [in] Windows.Storage.Streams.IBuffer * signature, [out, retval] boolean *value);
++        HRESULT DeriveKeyMaterial([in] Windows.Security.Cryptography.Core.CryptographicKey * key, [in] Windows.Security.Cryptography.Core.KeyDerivationParameters * parameters, [in] UINT32 desiredKeySize, [out, retval] Windows.Storage.Streams.IBuffer * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Security.Cryptography.Core.CryptographicEngine),
++        uuid(675948fe-df9f-4191-92c7-6ce6f58420e0)
++    ]
++    interface ICryptographicEngineStatics2 : IInspectable
++    {
++        HRESULT SignHashedData([in] Windows.Security.Cryptography.Core.CryptographicKey * key, [in] Windows.Storage.Streams.IBuffer * data, [out, retval] Windows.Storage.Streams.IBuffer * *value);
++        HRESULT VerifySignatureWithHashInput([in] Windows.Security.Cryptography.Core.CryptographicKey * key, [in] Windows.Storage.Streams.IBuffer * data, [in] Windows.Storage.Streams.IBuffer * signature, [out, retval] boolean *value);
++        HRESULT DecryptAsync([in] Windows.Security.Cryptography.Core.CryptographicKey * key, [in] Windows.Storage.Streams.IBuffer * data, [in] Windows.Storage.Streams.IBuffer * iv, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Storage.Streams.IBuffer *> * *value);
++        HRESULT SignAsync([in] Windows.Security.Cryptography.Core.CryptographicKey * key, [in] Windows.Storage.Streams.IBuffer * data, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Storage.Streams.IBuffer *> * *value);
++        HRESULT SignHashedDataAsync([in] Windows.Security.Cryptography.Core.CryptographicKey * key, [in] Windows.Storage.Streams.IBuffer * data, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Storage.Streams.IBuffer *> * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Security.Cryptography.Core.CryptographicKey),
++        uuid(ed2a3b70-8e7b-4009-8401-ffd1a62eeb27)
++    ]
++    interface ICryptographicKey : IInspectable
++    {
++        [propget] HRESULT KeySize([out, retval] UINT32 *value);
++        [overload("Export")] HRESULT ExportDefaultPrivateKeyBlobType([out, retval] Windows.Storage.Streams.IBuffer * *value);
++        [overload("Export")] HRESULT ExportPrivateKeyWithBlobType([in] Windows.Security.Cryptography.Core.CryptographicPrivateKeyBlobType BlobType, [out, retval] Windows.Storage.Streams.IBuffer * *value);
++        [overload("ExportPublicKey")] HRESULT ExportDefaultPublicKeyBlobType([out, retval] Windows.Storage.Streams.IBuffer * *value);
++        [overload("ExportPublicKey")] HRESULT ExportPublicKeyWithBlobType([in] Windows.Security.Cryptography.Core.CryptographicPublicKeyBlobType BlobType, [out, retval] Windows.Storage.Streams.IBuffer * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Security.Cryptography.Core.EncryptedAndAuthenticatedData),
++        uuid(6fa42fe7-1ecb-4b00-bea5-60b83f862f17)
++    ]
++    interface IEncryptedAndAuthenticatedData : IInspectable
++    {
++        [propget] HRESULT EncryptedData([out, retval] Windows.Storage.Streams.IBuffer * *value);
++        [propget] HRESULT AuthenticationTag([out, retval] Windows.Storage.Streams.IBuffer * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Security.Cryptography.Core.KeyDerivationParameters),
++        uuid(7bf05967-047b-4a8c-964a-469ffd5522e2)
++    ]
++    interface IKeyDerivationParameters : IInspectable
++    {
++        [propget] HRESULT KdfGenericBinary([out, retval] Windows.Storage.Streams.IBuffer * *value);
++        [propput] HRESULT KdfGenericBinary([in] Windows.Storage.Streams.IBuffer * value);
++        [propget] HRESULT IterationCount([out, retval] UINT32 *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Security.Cryptography.Core.SymmetricAlgorithmNames),
++        uuid(6870727b-c996-4eae-84d7-79b2aeb73b9c)
++    ]
++    interface ISymmetricAlgorithmNamesStatics : IInspectable
++    {
++        [propget] HRESULT DesCbc([out, retval] HSTRING *value);
++        [propget] HRESULT DesEcb([out, retval] HSTRING *value);
++        [propget] HRESULT TripleDesCbc([out, retval] HSTRING *value);
++        [propget] HRESULT TripleDesEcb([out, retval] HSTRING *value);
++        [propget] HRESULT Rc2Cbc([out, retval] HSTRING *value);
++        [propget] HRESULT Rc2Ecb([out, retval] HSTRING *value);
++        [propget] HRESULT AesCbc([out, retval] HSTRING *value);
++        [propget] HRESULT AesEcb([out, retval] HSTRING *value);
++        [propget] HRESULT AesGcm([out, retval] HSTRING *value);
++        [propget] HRESULT AesCcm([out, retval] HSTRING *value);
++        [propget] HRESULT AesCbcPkcs7([out, retval] HSTRING *value);
++        [propget] HRESULT AesEcbPkcs7([out, retval] HSTRING *value);
++        [propget] HRESULT DesCbcPkcs7([out, retval] HSTRING *value);
++        [propget] HRESULT DesEcbPkcs7([out, retval] HSTRING *value);
++        [propget] HRESULT TripleDesCbcPkcs7([out, retval] HSTRING *value);
++        [propget] HRESULT TripleDesEcbPkcs7([out, retval] HSTRING *value);
++        [propget] HRESULT Rc2CbcPkcs7([out, retval] HSTRING *value);
++        [propget] HRESULT Rc2EcbPkcs7([out, retval] HSTRING *value);
++        [propget] HRESULT Rc4([out, retval] HSTRING *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Security.Cryptography.Core.SymmetricKeyAlgorithmProvider),
++        uuid(3d7e4a33-3bd0-4902-8ac8-470d50d21376)
++    ]
++    interface ISymmetricKeyAlgorithmProvider : IInspectable
++    {
++        [propget] HRESULT AlgorithmName([out, retval] HSTRING *value);
++        [propget] HRESULT BlockLength([out, retval] UINT32 *value);
++        HRESULT CreateSymmetricKey([in] Windows.Storage.Streams.IBuffer * keyMaterial, [out, retval] Windows.Security.Cryptography.Core.CryptographicKey * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Security.Cryptography.Core.SymmetricKeyAlgorithmProvider),
++        uuid(8d3b2326-1f37-491f-b60e-f5431b26b483)
++    ]
++    interface ISymmetricKeyAlgorithmProviderStatics : IInspectable
++    {
++        HRESULT OpenAlgorithm([in] HSTRING algorithm, [out, retval] Windows.Security.Cryptography.Core.SymmetricKeyAlgorithmProvider * *value);
++    }
++
++}
++
++namespace Windows.Security.Cryptography.Core {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        static(Windows.Security.Cryptography.Core.ICryptographicEngineStatics, Windows.Foundation.UniversalApiContract, 1.0),
++        static(Windows.Security.Cryptography.Core.ICryptographicEngineStatics2, Windows.Foundation.UniversalApiContract, 1.0),
++        threading(both)
++    ]
++    runtimeclass CryptographicEngine
++    {
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass CryptographicKey
++    {
++        [default] interface Windows.Security.Cryptography.Core.ICryptographicKey;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        static(Windows.Security.Cryptography.Core.ISymmetricAlgorithmNamesStatics, Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass SymmetricAlgorithmNames
++    {
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        static(Windows.Security.Cryptography.Core.ISymmetricKeyAlgorithmProviderStatics, Windows.Foundation.UniversalApiContract, 1.0),
++        threading(both)
++    ]
++    runtimeclass SymmetricKeyAlgorithmProvider
++    {
++        [default] interface Windows.Security.Cryptography.Core.ISymmetricKeyAlgorithmProvider;
++    }
++
++}
++
++namespace Windows.Security.Cryptography.Core {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass EncryptedAndAuthenticatedData
++    {
++        [default] interface Windows.Security.Cryptography.Core.IEncryptedAndAuthenticatedData;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass KeyDerivationParameters
++    {
++        [default] interface Windows.Security.Cryptography.Core.IKeyDerivationParameters;
++    }
++
++}
++

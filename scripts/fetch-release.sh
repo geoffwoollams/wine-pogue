@@ -19,7 +19,7 @@ curl -fsSL -o "$TMP/$RELEASE_ASSET.sha256" "$URL/$RELEASE_ASSET.sha256" || die "
 (cd "$TMP" && sha256sum -c "$RELEASE_ASSET.sha256") || die "checksum mismatch"
 
 info "Unpacking into $BUILD"
-rm -rf "$BUILD/wine-root" "$BUILD/dxvk" "$BUILD/components"
+rm -rf "$BUILD/wine-root" "$BUILD/dxvk" "$BUILD/dxvk32" "$BUILD/components"
 mkdir -p "$BUILD"
 tar -C "$BUILD" -xf "$TMP/$RELEASE_ASSET"
 [ -x "$WINE_ROOT/bin/wine" ] || die "the release did not contain Wine"

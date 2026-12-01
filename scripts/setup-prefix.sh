@@ -5,6 +5,7 @@
 #        [--verify] [--shortcut | --no-shortcut] [--prefix DIR] [--no-download] [--data-slot NAME]
 #        scripts/setup-prefix.sh --switch PACKAGE-NAME SLOT
 #        scripts/setup-prefix.sh --update-all
+# 32-bit (x86) apps, such as Windows 8.1 games, get the 32-bit DXVK, WinRT and D3D12 DLLs in the prefix's syswow64 too.
 # Run it again for each app; they share the prefix. It offers to add a launcher (a .desktop file with the app's icon) to
 # the applications menu and the desktop; --shortcut adds it without asking, --no-shortcut skips it.
 # --prefix DIR uses another Wine prefix for this app instead of the shared one (it is remembered for later runs).
@@ -152,6 +153,22 @@ for dll in "$DXVK_D3D11" "$DXVK_D3D10CORE"; do
 done
 # a prefix made by an older build lacks classes our patches register (msxml6: FreeThreadedXMLHTTP60, for Xbox Live)
 wine regsvr32 /s msxml6.dll >/dev/null 2>&1 || echo "warning: could not register msxml6.dll" >&2
+# 32-bit (x86) apps run in WoW64 and load the DLLs of syswow64: the same components, built for i386
+if [ "$(python3 -I "$REPO/scripts/uwptool.py" arch "$PKG_DIR")" = x86 ]; then
+    info "Installing the 32-bit DLLs (DXVK, vkd3d-proton and the WinRT DLLs) for this x86 app"
+    SYSWOW="$PREFIX/drive_c/windows/syswow64"
+    read -r VKD3D32 WINEDLL32 < <(find_components32) ||
+        die "the 32-bit d3d12/wintypes/windows.storage DLLs were not found: run scripts/fetch-release.sh (11.23-uwp10 or newer), or install $GE_PROTON_VERSION (see README) or set GE_PROTON"
+    for dll in "$DXVK32/dxgi.dll" "$DXVK32/d3d11.dll" "$DXVK32/d3d10core.dll" "$WINE_ROOT/lib/wine/i386-windows/wintypes.dll"; do
+        [ -f "$dll" ] || die "$dll not found: run scripts/fetch-release.sh or scripts/build-dxvk.sh and scripts/build-wine.sh (x86 apps need the 32-bit DXVK)"
+    done
+    cp "$VKD3D32/d3d12.dll" "$VKD3D32/d3d12core.dll" "$SYSWOW/"
+    python3 -I "$REPO/scripts/uwptool.py" native-copy "$WINEDLL32/windows.storage.dll" "$SYSWOW/windows.storage.dll"
+    python3 -I "$REPO/scripts/uwptool.py" native-copy "$WINEDLL32/wintypes.dll" "$SYSWOW/uwp-wintypes.dll"
+    cp "$WINE_ROOT/lib/wine/i386-windows/wintypes.dll" "$SYSWOW/wintypes.dll"
+    cp "$DXVK32/dxgi.dll" "$DXVK32/d3d11.dll" "$DXVK32/d3d10core.dll" "$SYSWOW/"
+fi
+
 # Controllers: games see a pad only if it is an XInput (Xbox-style) gamepad. Wine's SDL backend presents every
 # controller SDL knows that way, but takes Sony (054C: DualShock 4, DualSense) and Nintendo (057E: Switch Pro,
 # Joy-Con) pads through raw hidraw instead, where they stay plain HID devices. Send them through SDL too, unless the
@@ -161,6 +178,22 @@ for vid in 054C 057E; do
     wine reg query "$key" /v Hidraw >/dev/null 2>&1 || wine reg add "$key" /v Hidraw /t REG_DWORD /d 0 /f >/dev/null 2>&1 ||
         echo "warning: could not set up $vid controllers (WineBus\\Devices\\$vid)" >&2
 done
+
+# Before 11.23-uwp10 every package family name of another publisher than Microsoft ended in thirteen zeros; it now has
+# the publisher id Windows makes, so saves made until then (or copied from a Windows install) are found. Move them.
+FAMILY="$(python3 -I "$REPO/scripts/uwptool.py" family "$PKG_DIR")"
+FAMILIES_DIR="$PREFIX/drive_c/users/$(prefix_user)/AppData/Local/Packages"
+OLD_FAMILY="${FAMILY%_*}_0000000000000"
+if [ "$OLD_FAMILY" != "$FAMILY" ] && [ -e "$FAMILIES_DIR/$OLD_FAMILY" ]; then
+    if [ -L "$FAMILIES_DIR/$OLD_FAMILY" ]; then
+        rm "$FAMILIES_DIR/$OLD_FAMILY"      # a version slot's link: made again below under the new name
+    elif [ ! -e "$FAMILIES_DIR/$FAMILY" ]; then
+        mv "$FAMILIES_DIR/$OLD_FAMILY" "$FAMILIES_DIR/$FAMILY"
+        info "Moved its saves and settings from $OLD_FAMILY to $FAMILY"
+    else
+        echo "warning: both $OLD_FAMILY and $FAMILY exist in $FAMILIES_DIR: the app uses $FAMILY; move saves over by hand" >&2
+    fi
+fi
 
 # Version slots: the app's saves folder becomes a link to the slot's data folder, so each version has its own
 OLD_SRC="" OLD_SLOT=""
@@ -244,6 +277,11 @@ printf '%s\n%s\n%s\n%s\n' "$PKG_DIR" "" "$OWN_PREFIX" "$SLOT" > "$SOURCES/$PKG_N
 info "Registering WinRT classes"
 python3 -I "$REPO/scripts/uwptool.py" registry "$PKG_DIR" "C:\\$APPS_DIR_NAME\\$PKG_NAME" "$FRAMEWORKS" > "$PREFIX/drive_c/uwp-$PKG_NAME.reg"
 wine regedit /S "C:\\uwp-$PKG_NAME.reg"
+# the package's managed WinRT components (what Windows hosts with its CLRHost.dll): wpnapps.dll builds them from this
+python3 -I "$REPO/scripts/uwptool.py" components "$PKG_DIR" > "$PREFIX/drive_c/uwp-$PKG_NAME.components"
+[ -s "$PREFIX/drive_c/uwp-$PKG_NAME.components" ] || rm -f "$PREFIX/drive_c/uwp-$PKG_NAME.components"
+# a 32-bit (x86) app reads its own registry view: register the classes there too
+[ -f "$SYS32/../syswow64/regedit.exe" ] && wine "C:\\windows\\syswow64\\regedit.exe" /S "C:\\uwp-$PKG_NAME.reg"
 # time zones without their MUI names: IL2CPP apps' DateTime.Now fails on them (see uwptool.py timezone-mui)
 wine regedit /E "C:\\uwp-timezones.reg" "HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Time Zones"
 python3 -I "$REPO/scripts/uwptool.py" timezone-mui "$PREFIX/drive_c/uwp-timezones.reg" > "$PREFIX/drive_c/uwp-timezones-mui.reg"

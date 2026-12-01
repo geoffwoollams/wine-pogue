@@ -16,10 +16,13 @@
   uwptool.py timezone-mui EXPORTED_REG    print a REGEDIT4 file deleting the time zones' MUI_* names (IL2CPP apps)
   uwptool.py link-package PACKAGE_DIR APP_DIR  link the package's files into APP_DIR, with percent-encoded names (from a
                                            plain unzip of an .appx) under their real names
-  uwptool.py download-framework NAME STORE  download and import one of FRAMEWORK_DOWNLOADS (Microsoft.VCLibs.140.00 ...)
+  uwptool.py download-framework NAME STORE [x64|x86]
+                                           download and import one of FRAMEWORK_DOWNLOADS (Microsoft.VCLibs.140.00 ...)
   uwptool.py download-frameworks PACKAGE_DIR STORE
                                            download and import the frameworks the package needs that STORE lacks and
                                            Microsoft publishes (FRAMEWORK_DOWNLOADS); print DOWNLOADED/FAILED<TAB>name
+  uwptool.py arch PACKAGE_DIR              print x86 for a 32-bit app, otherwise x64
+  uwptool.py components PACKAGE_DIR        describe the package's managed WinRT components (CLRHost.dll classes) for wpnapps.dll
   uwptool.py appinfo-json PACKAGE_DIR      print the app's manifest details (names, version, images, family) as JSON
   uwptool.py apps-json USER_DIR_NAME       turn list-apps.sh's lines on stdin into a JSON array (see list-apps.sh)
   uwptool.py family PACKAGE_DIR            print the package family name wine-uwp gives the app (its saves folder name)
@@ -54,8 +57,8 @@ WINE_CLASSES = {
     "windows.storage.dll": ["Windows.Storage.Streams.InMemoryRandomAccessStream"],
     # URL query decoding for link activation (Uri.QueryParsed); older prefixes lack the registration
     "iertutil.dll": ["Windows.Foundation.WwwFormUrlDecoder"],
-    # stand-ins for managed WinRT components that Windows hosts with its own CLRHost.dll (not in the package)
-    "wpnapps.dll": ["NotificationsExtensions.TileContent.TileContentFactory", "GA.GoogleAnalytics"],
+    # Windows.Security.Credentials: a credential store for the life of the process
+    "wpnapps.dll": ["Windows.Security.Credentials.PasswordVault", "Windows.Security.Credentials.PasswordCredential"],
 }
 
 
@@ -159,8 +162,8 @@ def import_one(source, store):
         except (zipfile.BadZipFile, KeyError, OSError):
             return None
     ident = manifest_identity(manifest)
-    if not ident or not ident[3] or ident[2] not in ("x64", "neutral"):
-        return None   # not a framework, or the 32-bit one
+    if not ident or not ident[3] or ident[2] not in ("x64", "x86", "neutral"):
+        return None   # not a framework, or an ARM one
     name, version, arch, _ = ident
     folder = "%s_%s_%s" % (name, version, arch)
     dest = os.path.join(store, folder)
@@ -212,6 +215,8 @@ SYSTEM_DLLS = {"mrt100.dll": "Microsoft.NET.Native.Runtime."}
 def matched_frameworks(package_dir, store):
     """[(name, min version, store folder or None)] for the package's dependencies"""
     manifest = read_manifest(os.path.join(package_dir, "AppxManifest.xml"))
+    app_arch = (manifest_identity(manifest) or (0, 0, "x64"))[2]
+    want = "x86" if app_arch == "x86" else "x64"
     have = os.listdir(store) if os.path.isdir(store) else []
     result = []
     for dep in re.findall(r"<PackageDependency\b([^>]*)>", manifest):
@@ -224,40 +229,60 @@ def matched_frameworks(package_dir, store):
             rest = folder[len(name) + 1:].rsplit("_", 1)
             if len(rest) != 2 or rest[0].count(".") != 3 or version_key(rest[0]) < version_key(minimum):
                 continue
+            if rest[1] not in (want, "neutral"):
+                continue
             if best is None or version_key(rest[0]) > version_key(best[1]):
                 best = (folder, rest[0])
         result.append((name, minimum, best[0] if best else None))
     return result
 
 
-# Framework packages with public downloads from Microsoft: name -> (version, URL, file inside it or None, SHA-256 of
-# the .appx). The VC++ runtimes come from winget's dependency bundle on GitHub, the others from Microsoft's NuGet
-# packages on nuget.org; only the .appx is read out of those (HTTP range requests), not the whole archive.
+# Framework packages with public downloads from Microsoft: name -> {architecture: (version, URL, file inside it or None,
+# SHA-256 of the .appx)}. The VC++ runtimes 140 come from winget's dependency bundle on GitHub, VCLibs 120 (Windows 8.1
+# apps) from the Win10_LTSC_VP9_Installer repository, which keeps Microsoft's own signed packages (pinned to a commit),
+# the others from Microsoft's NuGet packages on nuget.org; only the .appx is read out of the archives (HTTP range
+# requests), not the whole archive. x86 apps need the x86 packages.
 WINGET_DEPS = "https://github.com/microsoft/winget-cli/releases/download/v1.29.380/DesktopAppInstaller_Dependencies.zip"
 NUGET = "https://api.nuget.org/v3-flatcontainer/"
+LTSC_REPO = "https://raw.githubusercontent.com/M1k3G0/Win10_LTSC_VP9_Installer/1e9dc2df28527df2de01786148690966e0596799/"
 FRAMEWORK_DOWNLOADS = {
-    "Microsoft.VCLibs.140.00": (
-        "14.0.33519.0", WINGET_DEPS, "x64/Microsoft.VCLibs.140.00_14.0.33519.0_x64.appx",
-        "9c17b521f9d690a1f504da5108ed6eec5669eb3a8fd1331eef43e40d84e74283"),
-    "Microsoft.VCLibs.140.00.UWPDesktop": (
-        "14.0.33728.0", WINGET_DEPS, "x64/Microsoft.VCLibs.140.00.UWPDesktop_14.0.33728.0_x64.appx",
-        "077a3d1a5d0622bd3004dca85f5e192d6e98ec79b83d4aa06766759ea6c09c3d"),
-    "Microsoft.UI.Xaml.2.8": (
-        "8.2501.31001.0", NUGET + "microsoft.ui.xaml/2.8.7/microsoft.ui.xaml.2.8.7.nupkg",
-        "tools/AppX/x64/Release/Microsoft.UI.Xaml.2.8.appx",
-        "1421dba0b7f1da87e6ad52e17c25d38bcd2159bd7f91c85034cfa837238abaaa"),
-    "Microsoft.NET.Native.Framework.2.2": (
-        "2.2.29512.0",
-        NUGET + "runtime.win10-x64.microsoft.net.native.sharedlibrary/2.2.8-rel-29512-01/"
-        "runtime.win10-x64.microsoft.net.native.sharedlibrary.2.2.8-rel-29512-01.nupkg",
-        "tools/SharedLibrary/ret/Native/Microsoft.NET.Native.Framework.2.2.appx",
-        "c195047f4af9c3ff3d92c40e55a901cf7cfa08a679b8ca2543bb104bab2f7ff1"),
-    "Microsoft.NET.Native.Runtime.2.2": (
-        "2.2.28604.0",
-        NUGET + "runtime.win10-x64.microsoft.net.native.compiler/2.2.9-rel-29512-01/"
-        "runtime.win10-x64.microsoft.net.native.compiler.2.2.9-rel-29512-01.nupkg",
-        "tools/Runtime/x64/Microsoft.NET.Native.Runtime.2.2.appx",
-        "27fae660d8c609e020703bb463b6601e62811dc75db19975bcb7d68d959b527d"),
+    "Microsoft.VCLibs.120.00": {
+        "x64": ("12.0.21005.1", LTSC_REPO + "Microsoft.VCLibs.120.00_12.0.21005.1_x64__8wekyb3d8bbwe.appx", None,
+                "64dd765b88d1983c09ebb33dc631bdfefb415f45f29177ab423bbc12c506e64f"),
+        "x86": ("12.0.21005.1", LTSC_REPO + "Microsoft.VCLibs.120.00_12.0.21005.1_x86__8wekyb3d8bbwe.appx", None,
+                "f1302e899f015818b1b807f7a1dc44c221c184e3f34a19fe81b5874d4ab974bd"),
+    },
+    "Microsoft.VCLibs.140.00": {
+        "x64": ("14.0.33519.0", WINGET_DEPS, "x64/Microsoft.VCLibs.140.00_14.0.33519.0_x64.appx",
+                "9c17b521f9d690a1f504da5108ed6eec5669eb3a8fd1331eef43e40d84e74283"),
+        "x86": ("14.0.33519.0", WINGET_DEPS, "x86/Microsoft.VCLibs.140.00_14.0.33519.0_x86.appx",
+                "7ba6ea7bc32cd58b7e0683da588796086accfb74efb7a3e525e9f8014d2ad663"),
+    },
+    "Microsoft.VCLibs.140.00.UWPDesktop": {
+        "x64": ("14.0.33728.0", WINGET_DEPS, "x64/Microsoft.VCLibs.140.00.UWPDesktop_14.0.33728.0_x64.appx",
+                "077a3d1a5d0622bd3004dca85f5e192d6e98ec79b83d4aa06766759ea6c09c3d"),
+        "x86": ("14.0.33728.0", WINGET_DEPS, "x86/Microsoft.VCLibs.140.00.UWPDesktop_14.0.33728.0_x86.appx",
+                "596c7175c0b0fa27ed292a44f4681f687720a77e34e007bf6c403d1940e46005"),
+    },
+    "Microsoft.UI.Xaml.2.8": {
+        "x64": ("8.2501.31001.0", NUGET + "microsoft.ui.xaml/2.8.7/microsoft.ui.xaml.2.8.7.nupkg",
+                "tools/AppX/x64/Release/Microsoft.UI.Xaml.2.8.appx",
+                "1421dba0b7f1da87e6ad52e17c25d38bcd2159bd7f91c85034cfa837238abaaa"),
+    },
+    "Microsoft.NET.Native.Framework.2.2": {
+        "x64": ("2.2.29512.0",
+                NUGET + "runtime.win10-x64.microsoft.net.native.sharedlibrary/2.2.8-rel-29512-01/"
+                "runtime.win10-x64.microsoft.net.native.sharedlibrary.2.2.8-rel-29512-01.nupkg",
+                "tools/SharedLibrary/ret/Native/Microsoft.NET.Native.Framework.2.2.appx",
+                "c195047f4af9c3ff3d92c40e55a901cf7cfa08a679b8ca2543bb104bab2f7ff1"),
+    },
+    "Microsoft.NET.Native.Runtime.2.2": {
+        "x64": ("2.2.28604.0",
+                NUGET + "runtime.win10-x64.microsoft.net.native.compiler/2.2.9-rel-29512-01/"
+                "runtime.win10-x64.microsoft.net.native.compiler.2.2.9-rel-29512-01.nupkg",
+                "tools/Runtime/x64/Microsoft.NET.Native.Runtime.2.2.appx",
+                "27fae660d8c609e020703bb463b6601e62811dc75db19975bcb7d68d959b527d"),
+    },
 }
 
 
@@ -310,12 +335,14 @@ def fetch_zip_member(url, member, out):
     raise OSError("%s not found" % member)
 
 
-def download_framework(name, store):
+def download_framework(name, store, arch="x64"):
     """download one FRAMEWORK_DOWNLOADS package, check it and import it into the store; raises on failure"""
     import contextlib
     import tempfile
     import urllib.request
-    version, url, member, sha256 = FRAMEWORK_DOWNLOADS[name]
+    if arch not in FRAMEWORK_DOWNLOADS[name]:
+        raise OSError("no %s download of %s" % (arch, name))
+    version, url, member, sha256 = FRAMEWORK_DOWNLOADS[name][arch]
     with tempfile.TemporaryDirectory() as tmp:
         out = os.path.join(tmp, name + ".appx")
         if member:
@@ -334,11 +361,14 @@ def download_framework(name, store):
 
 
 def download_frameworks(package_dir, store):
+    manifest = read_manifest(os.path.join(package_dir, "AppxManifest.xml"))
+    arch = "x86" if (manifest_identity(manifest) or (0, 0, "x64"))[2] == "x86" else "x64"
     for name, minimum, folder in matched_frameworks(package_dir, store):
-        if folder or name not in FRAMEWORK_DOWNLOADS or version_key(FRAMEWORK_DOWNLOADS[name][0]) < version_key(minimum):
+        offered = FRAMEWORK_DOWNLOADS.get(name, {}).get(arch)
+        if folder or not offered or version_key(offered[0]) < version_key(minimum):
             continue
         try:
-            print("DOWNLOADED\t%s\t%s" % (name, download_framework(name, store)), flush=True)
+            print("DOWNLOADED\t%s\t%s" % (name, download_framework(name, store, arch)), flush=True)
         except Exception as e:
             print("FAILED\t%s\t%s" % (name, e), flush=True)
 
@@ -444,6 +474,181 @@ def package_reg_key(package, cls):
     return "[HKEY_LOCAL_MACHINE\\Software\\Wine\\WindowsRuntime\\Packages\\%s\\ActivatableClassId\\%s]" % (package, cls)
 
 
+# ---- managed WinRT components ----
+
+def _load_winmd2idl():
+    import importlib.util
+    sys.dont_write_bytecode = True
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "winmd2idl.py")
+    spec = importlib.util.spec_from_file_location("winmd2idl", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+# sizes (32-bit, 64-bit) of the structs of Windows' own metadata that components pass by value
+KNOWN_STRUCTS = {
+    "Windows.Foundation.DateTime": (8, 8), "Windows.Foundation.TimeSpan": (8, 8), "Windows.Foundation.Point": (8, 8),
+    "Windows.Foundation.Size": (8, 8), "Windows.Foundation.Rect": (16, 16), "Windows.UI.Color": (4, 4),
+    "Windows.Foundation.EventRegistrationToken": (8, 8), "Windows.UI.Xaml.Interop.TypeName": (12, 16),
+    "Windows.UI.Xaml.Thickness": (32, 32), "Windows.UI.Xaml.CornerRadius": (32, 32),
+}
+KNOWN_ENUMS_PREFIX = ("Windows.UI.Notifications.Tile", "Windows.UI.Notifications.Toast", "Windows.Web.")
+
+
+def components(game_dir):
+    """Describe the managed WinRT components a package ships, for wpnapps.dll's stand-in engine. Windows hosts them
+    through its CLRHost.dll, which Wine doesn't have; the engine builds objects with the right interfaces and vtable
+    layout from this description: properties keep what is set, objects are made on demand, other methods succeed.
+    The description is made from the package's .winmd files for the classes its manifest has CLRHost.dll serve, and
+    everything they reference. One record per line:
+      class NAME / iface NAME GUID          start a record
+      default|impl|static|factory IFACE     (class) its interfaces; activatable: has a default constructor
+      requires IFACE                        (iface) an interface it brings along
+      m NAME KIND RET ARG...                a method; KIND g(et) p(ut) a(dd) r(emove) m
+    and types: b c y i2 u2 i4 u4 i8 u8 f4 f8 s(tring) o(bject) g(uid) e(num) S:32:64 (struct by value) I:NAME D:NAME
+    (interface, class, delegate) G:NAME (generic: not supported) A (array), prefixed with * for an out parameter."""
+    manifest = read_manifest(os.path.join(game_dir, "AppxManifest.xml"))
+    wanted = []
+    for server in re.findall(r"<InProcessServer>(.*?)</InProcessServer>", manifest, re.S):
+        if re.search(r"<Path>([^<]+)</Path>", server).group(1).lower() == "clrhost.dll":
+            wanted += re.findall(r'ActivatableClassId="([^"]+)"', server)
+    if not wanted:
+        return ""
+    w2i = _load_winmd2idl()
+    models = []
+    for name in sorted(os.listdir(game_dir)):
+        if name.lower().endswith(".winmd"):
+            try:
+                models.append(w2i.WinRT(w2i.Metadata(os.path.join(game_dir, name))))
+            except Exception as e:
+                print("warning: could not read %s: %s" % (name, e), file=sys.stderr)
+
+    def find(full):
+        for m in models:
+            if full in m.types:
+                return m
+        return None
+
+    prims = {"boolean": "b", "WCHAR": "c", "INT8": "y", "BYTE": "y", "INT16": "i2", "UINT16": "u2", "INT32": "i4",
+             "UINT32": "u4", "INT64": "i8", "UINT64": "u8", "FLOAT": "f4", "DOUBLE": "f8", "HSTRING": "s",
+             "IInspectable": "o", "GUID": "g", "HRESULT": "i4", "INT_PTR": "p", "UINT_PTR": "p", "void": "v"}
+    prim_size = {"b": 1, "c": 2, "y": 1, "i2": 2, "u2": 2, "i4": 4, "u4": 4, "i8": 8, "u8": 8, "f4": 4, "f8": 8,
+                 "s": "ptr", "o": "ptr", "g": 16, "p": "ptr"}
+
+    def struct_size(model, name, ptr):
+        fields = [t for _, _, t, _ in model.fields(model.types[name])]
+        size = align = 0
+        align = 1
+        for t in fields:
+            if t.kind == "prim":
+                token = prims.get(t.name, "i4")
+                n = prim_size.get(token, 4)
+                n = ptr if n == "ptr" else n
+                a = min(n, 8) if n != 16 else 4
+            elif t.kind == "named" and t.name in model.types and model.kind(model.types[t.name]) == "struct":
+                n, a = struct_size(model, t.name, ptr), 4
+            elif t.kind == "named" and t.name in model.types and model.kind(model.types[t.name]) == "enum":
+                n = a = 4
+            else:
+                n = a = ptr
+            size = (size + a - 1) // a * a + n
+            align = max(align, a)
+        return (size + align - 1) // align * align
+
+    needed = []           # type names to describe, in order
+    seen = set()
+
+    def need(full):
+        if full not in seen and find(full):
+            seen.add(full)
+            needed.append(full)
+
+    def token(model, t, out=False):
+        if t.kind == "byref":
+            return token(model, t.inner, True)
+        star = "*" if out else ""
+        if t.kind == "array":
+            return star + "A"
+        if t.kind == "prim":
+            return star + prims.get(t.name, "i4")
+        if t.kind == "generic":
+            return star + "G:" + t.name.split("`")[0]
+        if t.kind == "var":
+            return star + "o"
+        full = t.name
+        m = find(full)
+        if m:
+            kind = m.kind(m.types[full])
+            if kind == "enum":
+                return star + "e"
+            if kind == "struct":
+                return "%sS:%d:%d" % (star, struct_size(m, full, 4), struct_size(m, full, 8))
+            need(full)
+            return star + ("D:" if kind == "delegate" else "I:") + full
+        if full in KNOWN_STRUCTS:
+            return "%sS:%d:%d" % ((star,) + KNOWN_STRUCTS[full])
+        if full.startswith(KNOWN_ENUMS_PREFIX) and not full.rsplit(".", 1)[1].startswith(("ITile", "IToast", "Tile", "Toast")) \
+                or full.endswith(("Branding", "Flavor", "Kind", "Status", "Type", "Mode", "Option", "Options")):
+            return star + "e"
+        return star + "I:" + full
+
+    for full in wanted:
+        need(full)
+    lines = ["# wine-uwp managed components, made by uwptool.py components (%s)" % os.path.basename(game_dir.rstrip("/\\"))]
+    i = 0
+    while i < len(needed):
+        full = needed[i]
+        i += 1
+        model = find(full)
+        idx = model.types[full]
+        kind = model.kind(idx)
+        if kind == "runtimeclass":
+            lines.append("class " + full)
+            for iface, ii in model.ifaces[idx]:
+                t = model.typespec(iface)
+                if t.kind != "named":
+                    continue
+                need(t.name)
+                lines.append(" %s %s" % ("default" if model.attr(ii, "DefaultAttribute") else "impl", t.name))
+            for attr, word in (("StaticAttribute", "static"), ("ActivatableAttribute", "factory"),
+                               ("ComposableAttribute", "factory")):
+                for v in model.attr((0x02, idx + 1), attr):
+                    name, _ = w2i.attr_string(v, 2)
+                    if name and find(name):
+                        need(name)
+                        lines.append(" %s %s" % (word, name))
+                    elif attr == "ActivatableAttribute":
+                        lines.append(" activatable")
+        elif kind in ("interface", "delegate"):
+            lines.append("%s %s %s" % ("iface" if kind == "interface" else "delegate", full, model.guid(idx) or "-"))
+            for req, _ in model.ifaces[idx]:
+                t = model.typespec(req)
+                if t.kind == "named":
+                    need(t.name)
+                    lines.append(" requires " + t.name)
+            for method in model.methods(idx):
+                name = method["name"]
+                if method["flags"] & 0x800 and name.startswith("get_"):
+                    mk = "g"
+                elif method["flags"] & 0x800 and name.startswith("put_"):
+                    mk = "p"
+                elif method["flags"] & 0x800 and name.startswith("add_"):
+                    mk = "a"
+                elif method["flags"] & 0x800 and name.startswith("remove_"):
+                    mk = "r"
+                else:
+                    mk = "m"
+                ret = token(model, method["ret"])
+                args = []
+                for _, t, pflags in method["args"]:
+                    args.append(token(model, t, bool(pflags & 2) and t.kind != "byref"))
+                if ret != "v":
+                    args.append("*" + ret)       # the return value is the last, out parameter of the ABI
+                lines.append(" m %s %s %s" % (name, mk, " ".join(["v"] + args)))
+    return "\n".join(lines) + "\n"
+
+
 def registry(game_dir, app_dir, store=None):
     out = ["REGEDIT4", ""]
     manifest = read_manifest(os.path.join(game_dir, "AppxManifest.xml"))
@@ -456,8 +661,11 @@ def registry(game_dir, app_dir, store=None):
     for server in re.findall(r"<InProcessServer>(.*?)</InProcessServer>", manifest, re.S):
         dll = re.search(r"<Path>([^<]+)</Path>", server).group(1)
         for cls in re.findall(r'ActivatableClassId="([^"]+)"', server):
-            if dll.lower() == "clrhost.dll" and any(cls in c for c in WINE_CLASSES.values()):
-                out += ["[-" + package_reg_key(package, cls)[1:], ""]
+            if dll.lower() == "clrhost.dll":
+                # a managed WinRT component Windows hosts through its own CLRHost.dll, which isn't in the package: Wine's
+                # wpnapps.dll stands in, building the objects from the package's .winmd (see components())
+                out += ["[-" + reg_key(cls)[1:], "", package_reg_key(package, cls),
+                        '"DllPath"="C:\\\\windows\\\\system32\\\\wpnapps.dll"', ""]
                 continue
             # the manifest's Path (GearGame\Binaries\x.dll) is a Windows path relative to the package: escape it
             # for .reg. The global key an older setup wrote for the class is removed.
@@ -911,12 +1119,19 @@ def manifest_display_name(manifest, visual, package_dir=None):
     return re.search(r"<Identity\b[^>]*\bName=\"([^\"]+)\"", manifest).group(1)
 
 
+def publisher_id(publisher):
+    """The 13 characters after the name in a package family name: the first 8 bytes of the SHA-256 of the publisher
+    string (UTF-16), in base 32 without a, i, l, o and u ("CN=Microsoft Corporation, ..." gives 8wekyb3d8bbwe)."""
+    digest = hashlib.sha256(publisher.encode("utf-16-le")).digest()[:8]
+    bits = "".join(format(b, "08b") for b in digest) + "0"
+    return "".join("0123456789abcdefghjkmnpqrstvwxyz"[int(bits[i:i + 5], 2)] for i in range(0, 65, 5))
+
+
 def package_family(manifest):
-    """The package family name, made the way wine-uwp's kernelbase makes it (patch 0001): Microsoft's publisher id
-    for Microsoft's publisher string, otherwise thirteen zeros. Saves live in AppData\\Local\\Packages\\<family>."""
+    """The package family name, made the way wine-uwp's kernelbase makes it (Windows' own way: the name and the
+    publisher id). Saves live in AppData\\Local\\Packages\\<family>."""
     ident = dict(re.findall(r'(\w+)="([^"]*)"', re.search(r"<Identity\b([^>]*)>", manifest).group(1)))
-    ms = "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US"
-    return "%s_%s" % (ident["Name"], "8wekyb3d8bbwe" if html.unescape(ident.get("Publisher", "")) == ms else "0000000000000")
+    return "%s_%s" % (ident["Name"], publisher_id(html.unescape(ident.get("Publisher", ""))))
 
 
 def app_details(package_dir):
@@ -1135,8 +1350,8 @@ def extract_package(source, root):
     if not ident or not ident[0]:
         sys.exit("%s: no package identity in AppxManifest.xml" % source)
     name, version, arch, _ = ident
-    if arch not in ("x64", "neutral"):
-        sys.exit("%s is a %s package; only x64 ones run here" % (source, arch))
+    if arch not in ("x64", "x86", "neutral"):
+        sys.exit("%s is a %s package; only x64 and x86 ones run here" % (source, arch))
     dest = os.path.join(root, name)
     manifest = os.path.join(dest, "AppxManifest.xml")
     if os.path.exists(manifest):
@@ -1211,15 +1426,20 @@ if __name__ == "__main__":
         unregister(sys.argv[2])
     elif len(sys.argv) == 4 and sys.argv[1] == "native-copy":
         native_copy(sys.argv[2], sys.argv[3])
+    elif len(sys.argv) == 3 and sys.argv[1] == "arch":
+        ident = manifest_identity(read_manifest(os.path.join(sys.argv[2], "AppxManifest.xml")))
+        print("x86" if ident and ident[2] == "x86" else "x64")
+    elif len(sys.argv) == 3 and sys.argv[1] == "components":
+        sys.stdout.write(components(sys.argv[2]))
     elif len(sys.argv) in (4, 5) and sys.argv[1] == "registry":
         registry(sys.argv[2], sys.argv[3], sys.argv[4] if len(sys.argv) == 5 else None)
     elif len(sys.argv) == 4 and sys.argv[1] == "import-frameworks":
         import_frameworks(sys.argv[2], sys.argv[3])
     elif len(sys.argv) == 4 and sys.argv[1] == "link-package":
         link_package(sys.argv[2], sys.argv[3])
-    elif len(sys.argv) == 4 and sys.argv[1] == "download-framework" and sys.argv[2] in FRAMEWORK_DOWNLOADS:
+    elif len(sys.argv) in (4, 5) and sys.argv[1] == "download-framework" and sys.argv[2] in FRAMEWORK_DOWNLOADS:
         try:
-            download_framework(sys.argv[2], sys.argv[3])
+            download_framework(sys.argv[2], sys.argv[3], *sys.argv[4:])
         except Exception as e:
             sys.exit("%s: %s" % (sys.argv[2], e))
     elif len(sys.argv) == 4 and sys.argv[1] == "download-frameworks":
