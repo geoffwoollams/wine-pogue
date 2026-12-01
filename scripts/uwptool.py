@@ -249,7 +249,14 @@ def matched_frameworks(package_dir, store):
 WINGET_DEPS = "https://github.com/microsoft/winget-cli/releases/download/v1.29.380/DesktopAppInstaller_Dependencies.zip"
 NUGET = "https://api.nuget.org/v3-flatcontainer/"
 LTSC_REPO = "https://raw.githubusercontent.com/M1k3G0/Win10_LTSC_VP9_Installer/1e9dc2df28527df2de01786148690966e0596799/"
+APPXBOX = "https://appxbox.dankassassin368.com/download/"
 FRAMEWORK_DOWNLOADS = {
+    "Microsoft.VCLibs.110.00": {   # Windows 8 apps (APPXBox keeps Microsoft's signed package; the hash is checked)
+        "x64": ("11.0.51106.1", APPXBOX + "11PUPp1mR5MhpI2w5qMbGd5aipGKei5-a/Microsoft.VCLibs.110.00_11.0.51106.1_x64__8wekyb3d8bbwe.Appx",
+                None, "b3383e6543e9ad90968143347f2ec5cb7b1e24acdd1c797af4a1ba98df98ae85"),
+        "x86": ("11.0.51106.1", APPXBOX + "1HXS6lngJvNCuCYm6AH3DoQdUYWkaWxSB/Microsoft.VCLibs.110.00_11.0.51106.1_x86__8wekyb3d8bbwe.Appx",
+                None, "22d49fa295486e0955a305bea65cfa4ff5d154d296878a1c577ec5507b602c9c"),
+    },
     "Microsoft.VCLibs.120.00": {
         "x64": ("12.0.21005.1", LTSC_REPO + "Microsoft.VCLibs.120.00_12.0.21005.1_x64__8wekyb3d8bbwe.appx", None,
                 "64dd765b88d1983c09ebb33dc631bdfefb415f45f29177ab423bbc12c506e64f"),
