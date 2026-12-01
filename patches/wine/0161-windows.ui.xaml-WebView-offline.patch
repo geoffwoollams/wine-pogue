@@ -1,0 +1,1682 @@
+Subject: windows.ui.xaml: Controls.WebView, offline
+
+A WebView with no browser engine behind it, as on a computer with no network: web pages fail (NavigationStarting, NavigationFailed and NavigationCompleted with HostNameNotResolved), the app's own content (NavigateToString, ms-appx-web:) loads and draws nothing. Events come from a UI-thread timer. Games with an in-app web page (Minion Rush's IGP) no longer stop at the missing class.
+
+diff --git a/dlls/windows.ui.xaml/Makefile.in b/dlls/windows.ui.xaml/Makefile.in
+index f09d92c..a9b0c2f 100644
+--- a/dlls/windows.ui.xaml/Makefile.in
++++ b/dlls/windows.ui.xaml/Makefile.in
+@@ -46,6 +46,7 @@ SOURCES = \
+ 	timer.c \
+ 	uid.c \
+ 	viewbox.c \
++	webview.c \
+ 	visual_tree.c \
+ 	vsm.c \
+ 	window.c \
+diff --git a/dlls/windows.ui.xaml/classes.idl b/dlls/windows.ui.xaml/classes.idl
+index e88ff38..99b0f64 100644
+--- a/dlls/windows.ui.xaml/classes.idl
++++ b/dlls/windows.ui.xaml/classes.idl
+@@ -55,6 +55,7 @@ namespace Windows.UI.Xaml.Controls {
+     runtimeclass AppBarToggleButton;
+     runtimeclass Border;
+     runtimeclass Viewbox;
++    runtimeclass WebView;
+     runtimeclass Button;
+     runtimeclass Flyout;
+     runtimeclass CheckBox;
+diff --git a/dlls/windows.ui.xaml/main.c b/dlls/windows.ui.xaml/main.c
+index aace15b..6242db3 100644
+--- a/dlls/windows.ui.xaml/main.c
++++ b/dlls/windows.ui.xaml/main.c
+@@ -52,6 +52,8 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
+         IActivationFactory_QueryInterface( grid_factory, &IID_IActivationFactory, (void **)factory );
+     if (!wcscmp( buffer, RuntimeClass_Windows_UI_Xaml_Controls_Border ))
+         IActivationFactory_QueryInterface( border_factory, &IID_IActivationFactory, (void **)factory );
++    if (!wcscmp( buffer, RuntimeClass_Windows_UI_Xaml_Controls_WebView ))
++        IActivationFactory_QueryInterface( webview_factory, &IID_IActivationFactory, (void **)factory );
+     if (!wcscmp( buffer, RuntimeClass_Windows_UI_Xaml_Controls_Viewbox ))
+         IActivationFactory_QueryInterface( viewbox_factory, &IID_IActivationFactory, (void **)factory );
+     if (!wcscmp( buffer, RuntimeClass_Windows_UI_Xaml_Controls_Button ))
+diff --git a/dlls/windows.ui.xaml/private.h b/dlls/windows.ui.xaml/private.h
+index 29543cd..77c1077 100644
+--- a/dlls/windows.ui.xaml/private.h
++++ b/dlls/windows.ui.xaml/private.h
+@@ -56,6 +56,10 @@
+ #define WIDL_using_Windows_UI_Xaml_Data
+ #define WIDL_using_Windows_UI_Xaml_Input
+ #define WIDL_using_Windows_System
++#define WIDL_using_Windows_Web
++#define WIDL_using_Windows_Web_Http
++#define WIDL_using_Windows_ApplicationModel_DataTransfer
++#define WIDL_using_Windows_Storage_Streams
+ #include "windows.system.h"
+ #define WIDL_using_Windows_UI_Xaml_Interop
+ #define WIDL_using_Windows_UI_Xaml_Markup
+@@ -607,6 +611,8 @@ void text_draw_argb( struct layout_context *ctx, const struct text_format *forma
+                      const struct layout_rect *rect, Color color );
+ 
+ void window_invalidate(void);
++extern IActivationFactory *webview_factory;
++BOOL webview_set_markup( IInspectable *target, const WCHAR *name, const WCHAR *str );
+ BOOL viewbox_set_markup( IInspectable *target, const WCHAR *name, IInspectable *object, INT32 number );
+ void element_raise_layout_events(void);   /* element.c: Loaded and SizeChanged, after a layout pass */
+ void window_theme_changed(void);   /* re-resolve the whole tree's theme resources on the next layout */
+diff --git a/dlls/windows.ui.xaml/webview.c b/dlls/windows.ui.xaml/webview.c
+new file mode 100644
+index 0000000..3994bfc
+--- /dev/null
++++ b/dlls/windows.ui.xaml/webview.c
+@@ -0,0 +1,801 @@
++/* WinRT Windows.UI.Xaml.Controls.WebView implementation
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "wine/list.h"
++#include "private.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(xaml);
++
++typedef __x_ABI_CWindows_CStorage_CStreams_CIRandomAccessStream IRandomAccessStream;
++typedef __x_ABI_CWindows_CWeb_CIUriToStreamResolver IUriToStreamResolver;
++
++/* There is no browser engine behind this WebView, which is faithful to a computer with no network: pages on the
++ * web fail to load (NavigationStarting, then NavigationFailed and NavigationCompleted with IsSuccess false and
++ * WebErrorStatus HostNameNotResolved), and the app's own content (NavigateToString, ms-appx-web: pages) loads
++ * "successfully" (ContentLoading, DOMContentLoaded, NavigationCompleted, LoadCompleted) but draws nothing.
++ * The events come from a UI-thread timer, not from inside the Navigate call, as a real WebView's do. */
++
++enum webview_event
++{
++    EV_LOADCOMPLETED, EV_SCRIPTNOTIFY, EV_FAILED, EV_STARTING, EV_CONTENTLOADING, EV_DOMLOADED, EV_COMPLETED,
++    EV_FRAME_STARTING, EV_FRAME_CONTENT, EV_FRAME_DOM, EV_FRAME_COMPLETED, EV_LONGSCRIPT, EV_UNSAFE, EV_UNVIEWABLE,
++    EV_FULLSCREEN, EV_UNSUPPORTED, EV_NEWWINDOW, EV_PERMISSION, EV_PROCLOST, EV_WEBRESOURCE, EV_COUNT
++};
++
++struct webview
++{
++    struct xaml_element element;
++    IWebView IWebView_iface;
++    IWebView2 IWebView2_iface;
++    IWebView3 IWebView3_iface;
++    IWebView4 IWebView4_iface;
++    IWebView6 IWebView6_iface;
++    IWebView7 IWebView7_iface;
++    struct event_list events[EV_COUNT];
++    IUriRuntimeClass *source;
++    Color background;
++    boolean js_enabled, indexeddb_enabled;
++    IWebViewSettings *settings;
++    struct list pending;    /* navigations waiting for the timer */
++};
++
++static inline struct webview *impl_from_element( struct xaml_element *element )
++{
++    return CONTAINING_RECORD( element, struct webview, element );
++}
++
++/* ---- event arguments: one object answering for all the WebView event argument interfaces ---- */
++
++struct args_sub { const void *vtbl; struct webview_args *args; };
++
++struct webview_args
++{
++    struct args_sub failed, completed, starting, loading, dom;
++    LONG ref;
++    IUriRuntimeClass *uri;
++    boolean success, cancel;
++    WebErrorStatus status;
++};
++
++static HRESULT WINAPI args_QueryInterface( IInspectable *iface, REFIID iid, void **out )
++{
++    struct webview_args *args = ((struct args_sub *)iface)->args;
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ))
++        *out = iface;
++    else if (IsEqualGUID( iid, &IID_IWebViewNavigationFailedEventArgs )) *out = &args->failed;
++    else if (IsEqualGUID( iid, &IID_IWebViewNavigationCompletedEventArgs )) *out = &args->completed;
++    else if (IsEqualGUID( iid, &IID_IWebViewNavigationStartingEventArgs )) *out = &args->starting;
++    else if (IsEqualGUID( iid, &IID_IWebViewContentLoadingEventArgs )) *out = &args->loading;
++    else if (IsEqualGUID( iid, &IID_IWebViewDOMContentLoadedEventArgs )) *out = &args->dom;
++    else { *out = NULL; return E_NOINTERFACE; }
++    InterlockedIncrement( &args->ref );
++    return S_OK;
++}
++
++static ULONG WINAPI args_AddRef( IInspectable *iface )
++{
++    return InterlockedIncrement( &((struct args_sub *)iface)->args->ref );
++}
++
++static ULONG WINAPI args_Release( IInspectable *iface )
++{
++    struct webview_args *args = ((struct args_sub *)iface)->args;
++    ULONG ref = InterlockedDecrement( &args->ref );
++    if (!ref)
++    {
++        if (args->uri) IUriRuntimeClass_Release( args->uri );
++        free( args );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI args_GetIids( IInspectable *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI args_GetRuntimeClassName( IInspectable *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI args_GetTrustLevel( IInspectable *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI args_get_Uri( IInspectable *iface, IUriRuntimeClass **value )
++{
++    if (!value) return E_POINTER;
++    if ((*value = ((struct args_sub *)iface)->args->uri)) IUriRuntimeClass_AddRef( *value );
++    return S_OK;
++}
++
++static HRESULT WINAPI args_get_IsSuccess( IInspectable *iface, boolean *value )
++{
++    *value = ((struct args_sub *)iface)->args->success;
++    return S_OK;
++}
++
++static HRESULT WINAPI args_get_WebErrorStatus( IInspectable *iface, WebErrorStatus *value )
++{
++    *value = ((struct args_sub *)iface)->args->status;
++    return S_OK;
++}
++
++static HRESULT WINAPI args_get_Cancel( IInspectable *iface, boolean *value )
++{
++    *value = ((struct args_sub *)iface)->args->cancel;
++    return S_OK;
++}
++
++static HRESULT WINAPI args_put_Cancel( IInspectable *iface, boolean value )
++{
++    ((struct args_sub *)iface)->args->cancel = value;
++    return S_OK;
++}
++
++#define ARGS_HEAD (void *)args_QueryInterface, (void *)args_AddRef, (void *)args_Release, (void *)args_GetIids, \
++                  (void *)args_GetRuntimeClassName, (void *)args_GetTrustLevel
++static const void *failed_vtbl[] = { ARGS_HEAD, args_get_Uri, args_get_WebErrorStatus };
++static const void *completed_vtbl[] = { ARGS_HEAD, args_get_Uri, args_get_IsSuccess, args_get_WebErrorStatus };
++static const void *starting_vtbl[] = { ARGS_HEAD, args_get_Uri, args_get_Cancel, args_put_Cancel };
++static const void *uri_only_vtbl[] = { ARGS_HEAD, args_get_Uri };
++
++static struct webview_args *args_create( IUriRuntimeClass *uri, boolean success, WebErrorStatus status )
++{
++    struct webview_args *args;
++
++    if (!(args = calloc( 1, sizeof(*args) ))) return NULL;
++    args->failed.vtbl = failed_vtbl;
++    args->completed.vtbl = completed_vtbl;
++    args->starting.vtbl = starting_vtbl;
++    args->loading.vtbl = uri_only_vtbl;
++    args->dom.vtbl = uri_only_vtbl;
++    args->failed.args = args->completed.args = args->starting.args = args->loading.args = args->dom.args = args;
++    args->ref = 1;
++    if ((args->uri = uri)) IUriRuntimeClass_AddRef( uri );
++    args->success = success;
++    args->status = status;
++    return args;
++}
++
++/* Invoke(sender, args) is slot 3 of every handler here (TypedEventHandler and the older delegates alike) */
++typedef HRESULT (WINAPI *handler_invoke)( IUnknown *handler, IInspectable *sender, IInspectable *args );
++
++static void raise_event( struct webview *impl, enum webview_event ev, IInspectable *args )
++{
++    struct event_list *list = &impl->events[ev];
++    IUnknown **handlers;
++    UINT32 i, count = list->count;
++
++    if (!count || !(handlers = calloc( count, sizeof(*handlers) ))) return;
++    for (i = 0; i < count; i++) if ((handlers[i] = list->handlers[i])) IUnknown_AddRef( handlers[i] );
++    for (i = 0; i < count; i++)
++    {
++        if (!handlers[i]) continue;
++        ((handler_invoke *)*(void ***)handlers[i])[3]( handlers[i], (IInspectable *)&impl->IWebView_iface, args );
++        IUnknown_Release( handlers[i] );
++    }
++    free( handlers );
++}
++
++/* ---- navigations, run from a timer ---- */
++
++struct navigation
++{
++    struct list entry;
++    struct webview *impl;
++    IUriRuntimeClass *uri;
++    BOOL local;
++};
++
++static struct list navigations = LIST_INIT( navigations );
++static UINT_PTR navigation_timer;
++
++static BOOL uri_is_local( IUriRuntimeClass *uri )
++{
++    HSTRING scheme;
++    const WCHAR *s;
++    BOOL local = FALSE;
++
++    if (!uri) return TRUE;   /* NavigateToString */
++    if (SUCCEEDED(IUriRuntimeClass_get_SchemeName( uri, &scheme )))
++    {
++        s = WindowsGetStringRawBuffer( scheme, NULL );
++        local = !wcsicmp( s, L"ms-appx-web" ) || !wcsicmp( s, L"ms-appx" ) || !wcsicmp( s, L"ms-appdata" ) ||
++                !wcsicmp( s, L"ms-local-stream" ) || !wcsicmp( s, L"about" ) || !wcsicmp( s, L"data" );
++        WindowsDeleteString( scheme );
++    }
++    return local;
++}
++
++static void run_navigation( struct webview *impl, IUriRuntimeClass *uri, BOOL local )
++{
++    struct webview_args *args;
++
++    if ((args = args_create( uri, FALSE, WebErrorStatus_Unknown )))
++    {
++        raise_event( impl, EV_STARTING, (IInspectable *)&args->starting );
++        if (args->cancel) { IInspectable_Release( (IInspectable *)&args->starting ); return; }
++        IInspectable_Release( (IInspectable *)&args->starting );
++    }
++    if (local)
++    {
++        if ((args = args_create( uri, TRUE, WebErrorStatus_Unknown )))
++        {
++            raise_event( impl, EV_CONTENTLOADING, (IInspectable *)&args->loading );
++            raise_event( impl, EV_DOMLOADED, (IInspectable *)&args->dom );
++            raise_event( impl, EV_COMPLETED, (IInspectable *)&args->completed );
++            IInspectable_Release( (IInspectable *)&args->completed );
++        }
++        if (impl->events[EV_LOADCOMPLETED].count)
++        {
++            INavigationEventArgs *nav = NULL;
++            TypeName type = { 0 };
++            if (SUCCEEDED(navigation_args_create( NULL, NULL, &type, NavigationMode_New, &nav )))
++            {
++                raise_event( impl, EV_LOADCOMPLETED, (IInspectable *)nav );
++                INavigationEventArgs_Release( nav );
++            }
++        }
++    }
++    else if ((args = args_create( uri, FALSE, WebErrorStatus_HostNameNotResolved )))
++    {
++        TRACE( "%p: no network, failing.\n", impl );
++        raise_event( impl, EV_FAILED, (IInspectable *)&args->failed );
++        raise_event( impl, EV_COMPLETED, (IInspectable *)&args->completed );
++        IInspectable_Release( (IInspectable *)&args->completed );
++    }
++    window_invalidate();
++}
++
++static void CALLBACK navigation_proc( HWND hwnd, UINT msg, UINT_PTR id, DWORD time )
++{
++    struct navigation *nav, *next;
++    struct list run = LIST_INIT( run );
++
++    KillTimer( NULL, navigation_timer );
++    navigation_timer = 0;
++    LIST_FOR_EACH_ENTRY_SAFE( nav, next, &navigations, struct navigation, entry )
++    {
++        list_remove( &nav->entry );
++        list_add_tail( &run, &nav->entry );
++    }
++    LIST_FOR_EACH_ENTRY_SAFE( nav, next, &run, struct navigation, entry )
++    {
++        list_remove( &nav->entry );
++        run_navigation( nav->impl, nav->uri, nav->local );
++        IWebView_Release( &nav->impl->IWebView_iface );
++        if (nav->uri) IUriRuntimeClass_Release( nav->uri );
++        free( nav );
++    }
++}
++
++static HRESULT schedule_navigation( struct webview *impl, IUriRuntimeClass *uri )
++{
++    struct navigation *nav;
++
++    if (!(nav = calloc( 1, sizeof(*nav) ))) return E_OUTOFMEMORY;
++    nav->impl = impl;
++    nav->uri = uri;
++    nav->local = uri_is_local( uri );
++    if (uri) IUriRuntimeClass_AddRef( uri );
++    IWebView_AddRef( &impl->IWebView_iface );
++    list_add_tail( &navigations, &nav->entry );
++    if (!navigation_timer) navigation_timer = SetTimer( NULL, 0, 10, navigation_proc );
++    return S_OK;
++}
++
++/* ---- the element ---- */
++
++static HRESULT webview_query_interface( struct xaml_element *element, REFIID iid, void **out )
++{
++    struct webview *impl = impl_from_element( element );
++
++    if (IsEqualGUID( iid, &IID_IWebView )) *out = &impl->IWebView_iface;
++    else if (IsEqualGUID( iid, &IID_IWebView2 )) *out = &impl->IWebView2_iface;
++    else if (IsEqualGUID( iid, &IID_IWebView3 )) *out = &impl->IWebView3_iface;
++    else if (IsEqualGUID( iid, &IID_IWebView4 )) *out = &impl->IWebView4_iface;
++    else if (IsEqualGUID( iid, &IID_IWebView6 )) *out = &impl->IWebView6_iface;
++    else if (IsEqualGUID( iid, &IID_IWebView7 )) *out = &impl->IWebView7_iface;
++    else return E_NOINTERFACE;
++    IInspectable_AddRef( (IInspectable *)*out );
++    return S_OK;
++}
++
++static void webview_measure( struct xaml_element *element, struct layout_context *ctx, float avail_width,
++                             float avail_height, float *width, float *height )
++{
++    *width = *height = 0;
++}
++
++static void webview_render( struct xaml_element *element, struct layout_context *ctx )
++{
++}
++
++static BOOL webview_hit_self( struct xaml_element *element, float x, float y )
++{
++    return TRUE;
++}
++
++static void webview_destroy( struct xaml_element *element )
++{
++    struct webview *impl = impl_from_element( element );
++    UINT32 i;
++
++    for (i = 0; i < EV_COUNT; i++) event_list_clear( &impl->events[i] );
++    if (impl->source) IUriRuntimeClass_Release( impl->source );
++    if (impl->settings) IWebViewSettings_Release( impl->settings );
++    free( impl );
++}
++
++static const struct element_ops webview_ops =
++{
++    .query_interface = webview_query_interface,
++    .measure = webview_measure,
++    .render = webview_render,
++    .hit_self = webview_hit_self,
++    .destroy = webview_destroy,
++};
++
++/* ---- IWebView ---- */
++
++DEFINE_IINSPECTABLE_( webview_iface, IWebView, struct webview, impl_from_IWebView, IWebView_iface, impl->element.outer )
++DEFINE_IINSPECTABLE_( webview2_iface, IWebView2, struct webview, impl_from_IWebView2, IWebView2_iface, impl->element.outer )
++DEFINE_IINSPECTABLE_( webview3_iface, IWebView3, struct webview, impl_from_IWebView3, IWebView3_iface, impl->element.outer )
++DEFINE_IINSPECTABLE_( webview4_iface, IWebView4, struct webview, impl_from_IWebView4, IWebView4_iface, impl->element.outer )
++DEFINE_IINSPECTABLE_( webview6_iface, IWebView6, struct webview, impl_from_IWebView6, IWebView6_iface, impl->element.outer )
++DEFINE_IINSPECTABLE_( webview7_iface, IWebView7, struct webview, impl_from_IWebView7, IWebView7_iface, impl->element.outer )
++
++#define EVENT( pfx, IFACE, ev, handler_type, list )                                                       \
++    static HRESULT WINAPI pfx##_add_##ev( IFACE *iface, handler_type *handler, EventRegistrationToken *token ) \
++    {                                                                                                     \
++        struct webview *impl = impl_from_##IFACE( iface );                                                \
++        if (!handler || !token) return E_POINTER;                                                         \
++        return event_list_add( &impl->events[list], (IUnknown *)handler, token );                         \
++    }                                                                                                     \
++    static HRESULT WINAPI pfx##_remove_##ev( IFACE *iface, EventRegistrationToken token )                 \
++    {                                                                                                     \
++        return event_list_remove( &impl_from_##IFACE( iface )->events[list], token );                     \
++    }
++
++EVENT( webview_iface, IWebView, LoadCompleted, ILoadCompletedEventHandler, EV_LOADCOMPLETED )
++EVENT( webview_iface, IWebView, ScriptNotify, INotifyEventHandler, EV_SCRIPTNOTIFY )
++EVENT( webview_iface, IWebView, NavigationFailed, IWebViewNavigationFailedEventHandler, EV_FAILED )
++
++static HRESULT WINAPI webview_iface_get_Source( IWebView *iface, IUriRuntimeClass **value )
++{
++    struct webview *impl = impl_from_IWebView( iface );
++    if (!value) return E_POINTER;
++    if ((*value = impl->source)) IUriRuntimeClass_AddRef( *value );
++    return S_OK;
++}
++
++static HRESULT WINAPI webview_iface_put_Source( IWebView *iface, IUriRuntimeClass *value )
++{
++    struct webview *impl = impl_from_IWebView( iface );
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (value) IUriRuntimeClass_AddRef( value );
++    if (impl->source) IUriRuntimeClass_Release( impl->source );
++    impl->source = value;
++    return value ? schedule_navigation( impl, value ) : S_OK;
++}
++
++static HRESULT WINAPI webview_iface_get_AllowedScriptNotifyUris( IWebView *iface, IVector_Uri **value )
++{
++    FIXME( "iface %p, value %p stub!\n", iface, value );
++    *value = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI webview_iface_put_AllowedScriptNotifyUris( IWebView *iface, IVector_Uri *value )
++{
++    return S_OK;
++}
++
++static HRESULT WINAPI webview_iface_get_DataTransferPackage( IWebView *iface, IDataPackage **value )
++{
++    *value = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI webview_iface_InvokeScript( IWebView *iface, HSTRING name, UINT32 size, HSTRING *args, HSTRING *value )
++{
++    TRACE( "iface %p, name %s: no scripts run.\n", iface, debugstr_hstring( name ) );
++    return WindowsCreateString( L"", 0, value );
++}
++
++static HRESULT WINAPI webview_iface_Navigate( IWebView *iface, IUriRuntimeClass *source )
++{
++    return webview_iface_put_Source( iface, source );
++}
++
++static HRESULT WINAPI webview_iface_NavigateToString( IWebView *iface, HSTRING text )
++{
++    struct webview *impl = impl_from_IWebView( iface );
++
++    TRACE( "iface %p, text %s.\n", iface, debugstr_hstring( text ) );
++    return schedule_navigation( impl, NULL );
++}
++
++static const struct IWebViewVtbl webview_iface_vtbl =
++{
++    webview_iface_QueryInterface, webview_iface_AddRef, webview_iface_Release, webview_iface_GetIids,
++    webview_iface_GetRuntimeClassName, webview_iface_GetTrustLevel,
++    webview_iface_get_Source, webview_iface_put_Source, webview_iface_get_AllowedScriptNotifyUris,
++    webview_iface_put_AllowedScriptNotifyUris, webview_iface_get_DataTransferPackage,
++    webview_iface_add_LoadCompleted, webview_iface_remove_LoadCompleted,
++    webview_iface_add_ScriptNotify, webview_iface_remove_ScriptNotify,
++    webview_iface_add_NavigationFailed, webview_iface_remove_NavigationFailed,
++    webview_iface_InvokeScript, webview_iface_Navigate, webview_iface_NavigateToString,
++};
++
++/* ---- IWebView2 ---- */
++
++EVENT( webview2_iface, IWebView2, NavigationStarting, ITypedEventHandler_WebView_WebViewNavigationStartingEventArgs, EV_STARTING )
++EVENT( webview2_iface, IWebView2, ContentLoading, ITypedEventHandler_WebView_WebViewContentLoadingEventArgs, EV_CONTENTLOADING )
++EVENT( webview2_iface, IWebView2, DOMContentLoaded, ITypedEventHandler_WebView_WebViewDOMContentLoadedEventArgs, EV_DOMLOADED )
++EVENT( webview2_iface, IWebView2, NavigationCompleted, ITypedEventHandler_WebView_WebViewNavigationCompletedEventArgs, EV_COMPLETED )
++EVENT( webview2_iface, IWebView2, FrameNavigationStarting, ITypedEventHandler_WebView_WebViewNavigationStartingEventArgs, EV_FRAME_STARTING )
++EVENT( webview2_iface, IWebView2, FrameContentLoading, ITypedEventHandler_WebView_WebViewContentLoadingEventArgs, EV_FRAME_CONTENT )
++EVENT( webview2_iface, IWebView2, FrameDOMContentLoaded, ITypedEventHandler_WebView_WebViewDOMContentLoadedEventArgs, EV_FRAME_DOM )
++EVENT( webview2_iface, IWebView2, FrameNavigationCompleted, ITypedEventHandler_WebView_WebViewNavigationCompletedEventArgs, EV_FRAME_COMPLETED )
++EVENT( webview2_iface, IWebView2, LongRunningScriptDetected, ITypedEventHandler_WebView_WebViewLongRunningScriptDetectedEventArgs, EV_LONGSCRIPT )
++EVENT( webview2_iface, IWebView2, UnsafeContentWarningDisplaying, ITypedEventHandler_WebView_IInspectable, EV_UNSAFE )
++EVENT( webview2_iface, IWebView2, UnviewableContentIdentified, ITypedEventHandler_WebView_WebViewUnviewableContentIdentifiedEventArgs, EV_UNVIEWABLE )
++
++static HRESULT WINAPI webview2_iface_get_CanGoBack( IWebView2 *iface, boolean *value ) { *value = FALSE; return S_OK; }
++static HRESULT WINAPI webview2_iface_get_CanGoForward( IWebView2 *iface, boolean *value ) { *value = FALSE; return S_OK; }
++
++static HRESULT WINAPI webview2_iface_get_DocumentTitle( IWebView2 *iface, HSTRING *value )
++{
++    return WindowsCreateString( L"", 0, value );
++}
++
++static HRESULT WINAPI webview2_iface_GoForward( IWebView2 *iface ) { return S_OK; }
++static HRESULT WINAPI webview2_iface_GoBack( IWebView2 *iface ) { return S_OK; }
++
++static HRESULT WINAPI webview2_iface_Refresh( IWebView2 *iface )
++{
++    struct webview *impl = impl_from_IWebView2( iface );
++    return impl->source ? schedule_navigation( impl, impl->source ) : S_OK;
++}
++
++static HRESULT WINAPI webview2_iface_Stop( IWebView2 *iface ) { return S_OK; }
++
++static HRESULT WINAPI webview2_iface_CapturePreviewToStreamAsync( IWebView2 *iface, IRandomAccessStream *stream,
++                                                                  IAsyncAction **value )
++{
++    FIXME( "iface %p, stream %p, value %p stub!\n", iface, stream, value );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI webview2_iface_InvokeScriptAsync( IWebView2 *iface, HSTRING name, IIterable_HSTRING *args,
++                                                        IAsyncOperation_HSTRING **value )
++{
++    FIXME( "iface %p, name %s, value %p stub!\n", iface, debugstr_hstring( name ), value );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI webview2_iface_CaptureSelectedContentToDataPackageAsync( IWebView2 *iface,
++                                                                                IAsyncOperation_DataPackage **value )
++{
++    FIXME( "iface %p, value %p stub!\n", iface, value );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI webview2_iface_NavigateToLocalStreamUri( IWebView2 *iface, IUriRuntimeClass *source,
++                                                               IUriToStreamResolver *resolver )
++{
++    struct webview *impl = impl_from_IWebView2( iface );
++    return schedule_navigation( impl, source );
++}
++
++static HRESULT WINAPI webview2_iface_BuildLocalStreamUri( IWebView2 *iface, HSTRING id, HSTRING path, IUriRuntimeClass **value )
++{
++    IUriRuntimeClassFactory *factory = NULL;
++    HSTRING class_name, uri;
++    WCHAR buf[MAX_PATH + 64];
++    HRESULT hr;
++
++    swprintf( buf, ARRAY_SIZE(buf), L"ms-local-stream://%s_%s/%s", L"app", WindowsGetStringRawBuffer( id, NULL ),
++              WindowsGetStringRawBuffer( path, NULL ) );
++    WindowsCreateString( L"Windows.Foundation.Uri", 22, &class_name );
++    hr = RoGetActivationFactory( class_name, &IID_IUriRuntimeClassFactory, (void **)&factory );
++    WindowsDeleteString( class_name );
++    if (FAILED(hr)) return hr;
++    WindowsCreateString( buf, wcslen( buf ), &uri );
++    hr = IUriRuntimeClassFactory_CreateUri( factory, uri, value );
++    WindowsDeleteString( uri );
++    IUriRuntimeClassFactory_Release( factory );
++    return hr;
++}
++
++static HRESULT WINAPI webview2_iface_get_DefaultBackgroundColor( IWebView2 *iface, Color *value )
++{
++    *value = impl_from_IWebView2( iface )->background;
++    return S_OK;
++}
++
++static HRESULT WINAPI webview2_iface_put_DefaultBackgroundColor( IWebView2 *iface, Color value )
++{
++    impl_from_IWebView2( iface )->background = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI webview2_iface_NavigateWithHttpRequestMessage( IWebView2 *iface, IHttpRequestMessage *message )
++{
++    struct webview *impl = impl_from_IWebView2( iface );
++    IUriRuntimeClass *uri = NULL;
++    HRESULT hr;
++
++    if (FAILED(hr = IHttpRequestMessage_get_RequestUri( message, &uri ))) return hr;
++    hr = schedule_navigation( impl, uri );
++    if (uri) IUriRuntimeClass_Release( uri );
++    return hr;
++}
++
++static HRESULT WINAPI webview2_iface_Focus( IWebView2 *iface, FocusState state, boolean *result )
++{
++    *result = FALSE;
++    return S_OK;
++}
++
++static const struct IWebView2Vtbl webview2_iface_vtbl =
++{
++    webview2_iface_QueryInterface, webview2_iface_AddRef, webview2_iface_Release, webview2_iface_GetIids,
++    webview2_iface_GetRuntimeClassName, webview2_iface_GetTrustLevel,
++    webview2_iface_get_CanGoBack, webview2_iface_get_CanGoForward, webview2_iface_get_DocumentTitle,
++    webview2_iface_add_NavigationStarting, webview2_iface_remove_NavigationStarting,
++    webview2_iface_add_ContentLoading, webview2_iface_remove_ContentLoading,
++    webview2_iface_add_DOMContentLoaded, webview2_iface_remove_DOMContentLoaded,
++    webview2_iface_GoForward, webview2_iface_GoBack, webview2_iface_Refresh, webview2_iface_Stop,
++    webview2_iface_CapturePreviewToStreamAsync, webview2_iface_InvokeScriptAsync,
++    webview2_iface_CaptureSelectedContentToDataPackageAsync, webview2_iface_NavigateToLocalStreamUri,
++    webview2_iface_BuildLocalStreamUri, webview2_iface_get_DefaultBackgroundColor, webview2_iface_put_DefaultBackgroundColor,
++    webview2_iface_add_NavigationCompleted, webview2_iface_remove_NavigationCompleted,
++    webview2_iface_add_FrameNavigationStarting, webview2_iface_remove_FrameNavigationStarting,
++    webview2_iface_add_FrameContentLoading, webview2_iface_remove_FrameContentLoading,
++    webview2_iface_add_FrameDOMContentLoaded, webview2_iface_remove_FrameDOMContentLoaded,
++    webview2_iface_add_FrameNavigationCompleted, webview2_iface_remove_FrameNavigationCompleted,
++    webview2_iface_add_LongRunningScriptDetected, webview2_iface_remove_LongRunningScriptDetected,
++    webview2_iface_add_UnsafeContentWarningDisplaying, webview2_iface_remove_UnsafeContentWarningDisplaying,
++    webview2_iface_add_UnviewableContentIdentified, webview2_iface_remove_UnviewableContentIdentified,
++    webview2_iface_NavigateWithHttpRequestMessage, webview2_iface_Focus,
++};
++
++/* ---- IWebView3, IWebView4, IWebView6, IWebView7 ---- */
++
++EVENT( webview3_iface, IWebView3, ContainsFullScreenElementChanged, ITypedEventHandler_WebView_IInspectable, EV_FULLSCREEN )
++
++static HRESULT WINAPI webview3_iface_get_ContainsFullScreenElement( IWebView3 *iface, boolean *value )
++{
++    *value = FALSE;
++    return S_OK;
++}
++
++static const struct IWebView3Vtbl webview3_iface_vtbl =
++{
++    webview3_iface_QueryInterface, webview3_iface_AddRef, webview3_iface_Release, webview3_iface_GetIids,
++    webview3_iface_GetRuntimeClassName, webview3_iface_GetTrustLevel,
++    webview3_iface_get_ContainsFullScreenElement, webview3_iface_add_ContainsFullScreenElementChanged,
++    webview3_iface_remove_ContainsFullScreenElementChanged,
++};
++
++EVENT( webview4_iface, IWebView4, UnsupportedUriSchemeIdentified, ITypedEventHandler_WebView_WebViewUnsupportedUriSchemeIdentifiedEventArgs, EV_UNSUPPORTED )
++EVENT( webview4_iface, IWebView4, NewWindowRequested, ITypedEventHandler_WebView_WebViewNewWindowRequestedEventArgs, EV_NEWWINDOW )
++EVENT( webview4_iface, IWebView4, PermissionRequested, ITypedEventHandler_WebView_WebViewPermissionRequestedEventArgs, EV_PERMISSION )
++
++static HRESULT WINAPI webview4_iface_get_ExecutionMode( IWebView4 *iface, WebViewExecutionMode *value )
++{
++    *value = WebViewExecutionMode_SameThread;
++    return S_OK;
++}
++
++static HRESULT WINAPI webview4_iface_get_DeferredPermissionRequests( IWebView4 *iface, IVector_WebViewDeferredPermissionRequest **value )
++{
++    FIXME( "iface %p, value %p stub!\n", iface, value );
++    *value = NULL;
++    return E_NOTIMPL;
++}
++
++/* IWebViewSettings: kept values */
++struct webview_settings
++{
++    IWebViewSettings IWebViewSettings_iface;
++    LONG ref;
++    boolean script, indexeddb;
++};
++
++static HRESULT WINAPI settings_QueryInterface( IWebViewSettings *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IWebViewSettings ))
++    {
++        *out = iface;
++        IWebViewSettings_AddRef( iface );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI settings_AddRef( IWebViewSettings *iface )
++{
++    return InterlockedIncrement( &CONTAINING_RECORD( iface, struct webview_settings, IWebViewSettings_iface )->ref );
++}
++
++static ULONG WINAPI settings_Release( IWebViewSettings *iface )
++{
++    struct webview_settings *impl = CONTAINING_RECORD( iface, struct webview_settings, IWebViewSettings_iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref) free( impl );
++    return ref;
++}
++
++static HRESULT WINAPI settings_GetIids( IWebViewSettings *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI settings_GetRuntimeClassName( IWebViewSettings *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI settings_GetTrustLevel( IWebViewSettings *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++#define SETTINGS_IMPL CONTAINING_RECORD( iface, struct webview_settings, IWebViewSettings_iface )
++static HRESULT WINAPI settings_get_IsJavaScriptEnabled( IWebViewSettings *iface, boolean *value ) { *value = SETTINGS_IMPL->script; return S_OK; }
++static HRESULT WINAPI settings_put_IsJavaScriptEnabled( IWebViewSettings *iface, boolean value ) { SETTINGS_IMPL->script = value; return S_OK; }
++static HRESULT WINAPI settings_get_IsIndexedDBEnabled( IWebViewSettings *iface, boolean *value ) { *value = SETTINGS_IMPL->indexeddb; return S_OK; }
++static HRESULT WINAPI settings_put_IsIndexedDBEnabled( IWebViewSettings *iface, boolean value ) { SETTINGS_IMPL->indexeddb = value; return S_OK; }
++
++static const struct IWebViewSettingsVtbl settings_vtbl =
++{
++    settings_QueryInterface, settings_AddRef, settings_Release, settings_GetIids, settings_GetRuntimeClassName,
++    settings_GetTrustLevel, settings_get_IsJavaScriptEnabled, settings_put_IsJavaScriptEnabled,
++    settings_get_IsIndexedDBEnabled, settings_put_IsIndexedDBEnabled,
++};
++
++static HRESULT WINAPI webview4_iface_get_Settings( IWebView4 *iface, IWebViewSettings **value )
++{
++    struct webview *impl = impl_from_IWebView4( iface );
++
++    if (!impl->settings)
++    {
++        struct webview_settings *s;
++        if (!(s = calloc( 1, sizeof(*s) ))) return E_OUTOFMEMORY;
++        s->IWebViewSettings_iface.lpVtbl = &settings_vtbl;
++        s->ref = 1;
++        s->script = s->indexeddb = TRUE;
++        impl->settings = &s->IWebViewSettings_iface;
++    }
++    *value = impl->settings;
++    IWebViewSettings_AddRef( *value );
++    return S_OK;
++}
++
++static HRESULT WINAPI webview4_iface_AddWebAllowedObject( IWebView4 *iface, HSTRING name, IInspectable *object )
++{
++    TRACE( "iface %p, name %s, object %p.\n", iface, debugstr_hstring( name ), object );
++    return S_OK;
++}
++
++static HRESULT WINAPI webview4_iface_DeferredPermissionRequestById( IWebView4 *iface, UINT32 id,
++                                                                    IWebViewDeferredPermissionRequest **value )
++{
++    *value = NULL;
++    return E_INVALIDARG;
++}
++
++static const struct IWebView4Vtbl webview4_iface_vtbl =
++{
++    webview4_iface_QueryInterface, webview4_iface_AddRef, webview4_iface_Release, webview4_iface_GetIids,
++    webview4_iface_GetRuntimeClassName, webview4_iface_GetTrustLevel,
++    webview4_iface_get_ExecutionMode, webview4_iface_get_DeferredPermissionRequests, webview4_iface_get_Settings,
++    webview4_iface_add_UnsupportedUriSchemeIdentified, webview4_iface_remove_UnsupportedUriSchemeIdentified,
++    webview4_iface_add_NewWindowRequested, webview4_iface_remove_NewWindowRequested,
++    webview4_iface_add_PermissionRequested, webview4_iface_remove_PermissionRequested,
++    webview4_iface_AddWebAllowedObject, webview4_iface_DeferredPermissionRequestById,
++};
++
++EVENT( webview6_iface, IWebView6, SeparateProcessLost, ITypedEventHandler_WebView_WebViewSeparateProcessLostEventArgs, EV_PROCLOST )
++
++static const struct IWebView6Vtbl webview6_iface_vtbl =
++{
++    webview6_iface_QueryInterface, webview6_iface_AddRef, webview6_iface_Release, webview6_iface_GetIids,
++    webview6_iface_GetRuntimeClassName, webview6_iface_GetTrustLevel,
++    webview6_iface_add_SeparateProcessLost, webview6_iface_remove_SeparateProcessLost,
++};
++
++EVENT( webview7_iface, IWebView7, WebResourceRequested, ITypedEventHandler_WebView_WebViewWebResourceRequestedEventArgs, EV_WEBRESOURCE )
++
++static const struct IWebView7Vtbl webview7_iface_vtbl =
++{
++    webview7_iface_QueryInterface, webview7_iface_AddRef, webview7_iface_Release, webview7_iface_GetIids,
++    webview7_iface_GetRuntimeClassName, webview7_iface_GetTrustLevel,
++    webview7_iface_add_WebResourceRequested, webview7_iface_remove_WebResourceRequested,
++};
++
++/* ---- factory ---- */
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++    {
++        *out = iface;
++        return S_OK;
++    }
++    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface ) { return 2; }
++static ULONG WINAPI factory_Release( IActivationFactory *iface ) { return 1; }
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *iid_count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *class_name ) { return E_NOTIMPL; }
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *trust_level ) { *trust_level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    struct webview *impl;
++
++    TRACE( "iface %p, instance %p.\n", iface, instance );
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    element_init( &impl->element, &webview_ops, RuntimeClass_Windows_UI_Xaml_Controls_WebView, NULL );
++    impl->IWebView_iface.lpVtbl = &webview_iface_vtbl;
++    impl->IWebView2_iface.lpVtbl = &webview2_iface_vtbl;
++    impl->IWebView3_iface.lpVtbl = &webview3_iface_vtbl;
++    impl->IWebView4_iface.lpVtbl = &webview4_iface_vtbl;
++    impl->IWebView6_iface.lpVtbl = &webview6_iface_vtbl;
++    impl->IWebView7_iface.lpVtbl = &webview7_iface_vtbl;
++    impl->background.A = impl->background.R = impl->background.G = impl->background.B = 255;
++    *instance = (IInspectable *)&impl->IWebView_iface;
++    return S_OK;
++}
++
++static const struct IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface, factory_AddRef, factory_Release,
++    /* IInspectable methods */
++    factory_GetIids, factory_GetRuntimeClassName, factory_GetTrustLevel,
++    /* IActivationFactory methods */
++    factory_ActivateInstance,
++};
++
++static IActivationFactory webview_statics = { &factory_vtbl };
++IActivationFactory *webview_factory = &webview_statics;
++
++/* markup: Source="..." (an address or an ms-appx-web: page) */
++BOOL webview_set_markup( IInspectable *target, const WCHAR *name, const WCHAR *str )
++{
++    IWebView *webview;
++    IUriRuntimeClassFactory *factory = NULL;
++    IUriRuntimeClass *uri = NULL;
++    HSTRING hstr;
++    BOOL done = FALSE;
++
++    if (!target || !str || wcscmp( name, L"Source" ) ||
++        FAILED(IInspectable_QueryInterface( target, &IID_IWebView, (void **)&webview ))) return FALSE;
++    WindowsCreateString( L"Windows.Foundation.Uri", 22, &hstr );
++    RoGetActivationFactory( hstr, &IID_IUriRuntimeClassFactory, (void **)&factory );
++    WindowsDeleteString( hstr );
++    if (factory)
++    {
++        WindowsCreateString( str, wcslen( str ), &hstr );
++        IUriRuntimeClassFactory_CreateUri( factory, hstr, &uri );
++        WindowsDeleteString( hstr );
++        IUriRuntimeClassFactory_Release( factory );
++    }
++    if (uri)
++    {
++        IWebView_put_Source( webview, uri );
++        IUriRuntimeClass_Release( uri );
++        done = TRUE;
++    }
++    IWebView_Release( webview );
++    return done;
++}
+diff --git a/dlls/windows.ui.xaml/xbf.c b/dlls/windows.ui.xaml/xbf.c
+index 8f3cd17..8ee1a0e 100644
+--- a/dlls/windows.ui.xaml/xbf.c
++++ b/dlls/windows.ui.xaml/xbf.c
+@@ -2362,6 +2362,8 @@ static HRESULT set_property( struct writer *w, IInspectable *target, const struc
+         }
+         goto unsupported;
+     }
++    if (prop_is( prop, L"Source" ) && value->kind == XV_STRING && webview_set_markup( target, L"Source", value->s ))
++        return S_OK;
+     if (prop_is( prop, L"Source" ) && value->kind == XV_STRING)
+     {
+         IResourceDictionary *dict;
+@@ -3326,6 +3328,7 @@ IInspectable *create_builtin( const WCHAR *name )
+         { L"Grid", &grid_factory },
+         { L"Page", &page_factory },
+         { L"Viewbox", &viewbox_factory },
++        { L"WebView", &webview_factory },
+         { L"RadioButton", &radio_button_factory },
+         { L"ResourceDictionary", &resource_dictionary_factory },
+         { L"RowDefinition", &row_definition_factory },
+diff --git a/include/windows.ui.xaml.idl b/include/windows.ui.xaml.idl
+index abafbd3..0961830 100644
+--- a/include/windows.ui.xaml.idl
++++ b/include/windows.ui.xaml.idl
+@@ -39,6 +39,7 @@ import "windows.ui.xaml.interop.idl";
+ import "windows.applicationmodel.datatransfer.idl";
+ import "windows.ui.notifications.idl";
+ import "windows.storage.streams.idl";
++import "windows.web.http.idl";
+ 
+ namespace Windows.UI.Xaml {
+     interface IDataTemplateKey;
+@@ -15887,3 +15888,776 @@ namespace Windows.UI.Xaml {
+         [default] interface Windows.UI.Xaml.IVisualStateManager;
+     }
+ }
++
++namespace Windows.UI.Xaml.Controls {
++    interface INotifyEventArgs;
++    interface IWebView;
++    interface IWebView2;
++    interface IWebView3;
++    interface IWebView4;
++    interface IWebView5;
++    interface IWebView6;
++    interface IWebView7;
++    interface IWebViewContentLoadingEventArgs;
++    interface IWebViewDOMContentLoadedEventArgs;
++    interface IWebViewDeferredPermissionRequest;
++    interface IWebViewFactory4;
++    interface IWebViewLongRunningScriptDetectedEventArgs;
++    interface IWebViewNavigationCompletedEventArgs;
++    interface IWebViewNavigationFailedEventArgs;
++    interface IWebViewNavigationStartingEventArgs;
++    interface IWebViewNewWindowRequestedEventArgs;
++    interface IWebViewPermissionRequest;
++    interface IWebViewPermissionRequestedEventArgs;
++    interface IWebViewSeparateProcessLostEventArgs;
++    interface IWebViewSettings;
++    interface IWebViewStatics;
++    interface IWebViewStatics2;
++    interface IWebViewStatics3;
++    interface IWebViewStatics4;
++    interface IWebViewStatics5;
++    interface IWebViewUnsupportedUriSchemeIdentifiedEventArgs;
++    interface IWebViewUnviewableContentIdentifiedEventArgs;
++    interface IWebViewWebResourceRequestedEventArgs;
++    runtimeclass NotifyEventArgs;
++    runtimeclass WebView;
++    runtimeclass WebViewContentLoadingEventArgs;
++    runtimeclass WebViewDOMContentLoadedEventArgs;
++    runtimeclass WebViewDeferredPermissionRequest;
++    typedef enum WebViewExecutionMode WebViewExecutionMode;
++    runtimeclass WebViewLongRunningScriptDetectedEventArgs;
++    runtimeclass WebViewNavigationCompletedEventArgs;
++    runtimeclass WebViewNavigationFailedEventArgs;
++    runtimeclass WebViewNavigationStartingEventArgs;
++    runtimeclass WebViewNewWindowRequestedEventArgs;
++    runtimeclass WebViewPermissionRequest;
++    runtimeclass WebViewPermissionRequestedEventArgs;
++    typedef enum WebViewPermissionState WebViewPermissionState;
++    typedef enum WebViewPermissionType WebViewPermissionType;
++    runtimeclass WebViewSeparateProcessLostEventArgs;
++    runtimeclass WebViewSettings;
++    runtimeclass WebViewUnsupportedUriSchemeIdentifiedEventArgs;
++    runtimeclass WebViewUnviewableContentIdentifiedEventArgs;
++    runtimeclass WebViewWebResourceRequestedEventArgs;
++}
++
++namespace Windows.Web {
++    interface IUriToStreamResolver;
++    typedef enum WebErrorStatus WebErrorStatus;
++}
++
++namespace Windows.UI.Xaml {
++    declare {
++        interface Windows.Foundation.Collections.IIterator<Windows.Foundation.Uri *>;
++        interface Windows.Foundation.Collections.IIterable<Windows.Foundation.Uri *>;
++        interface Windows.Foundation.Collections.IVectorView<Windows.Foundation.Uri *>;
++        interface Windows.Foundation.Collections.IVector<Windows.Foundation.Uri *>;
++        interface Windows.Foundation.TypedEventHandler<Windows.UI.Xaml.Controls.WebView *, Windows.UI.Xaml.Controls.WebViewNavigationStartingEventArgs *>;
++        interface Windows.Foundation.TypedEventHandler<Windows.UI.Xaml.Controls.WebView *, Windows.UI.Xaml.Controls.WebViewContentLoadingEventArgs *>;
++        interface Windows.Foundation.TypedEventHandler<Windows.UI.Xaml.Controls.WebView *, Windows.UI.Xaml.Controls.WebViewDOMContentLoadedEventArgs *>;
++        interface Windows.Foundation.IAsyncOperation<HSTRING>;
++        interface Windows.Foundation.Collections.IIterator<HSTRING>;
++        interface Windows.Foundation.Collections.IIterable<HSTRING>;
++        interface Windows.Foundation.IAsyncOperation<Windows.ApplicationModel.DataTransfer.DataPackage *>;
++        interface Windows.Foundation.TypedEventHandler<Windows.UI.Xaml.Controls.WebView *, Windows.UI.Xaml.Controls.WebViewNavigationCompletedEventArgs *>;
++        interface Windows.Foundation.TypedEventHandler<Windows.UI.Xaml.Controls.WebView *, Windows.UI.Xaml.Controls.WebViewLongRunningScriptDetectedEventArgs *>;
++        interface Windows.Foundation.TypedEventHandler<Windows.UI.Xaml.Controls.WebView *, IInspectable *>;
++        interface Windows.Foundation.TypedEventHandler<Windows.UI.Xaml.Controls.WebView *, Windows.UI.Xaml.Controls.WebViewUnviewableContentIdentifiedEventArgs *>;
++        interface Windows.Foundation.Collections.IIterator<Windows.UI.Xaml.Controls.WebViewDeferredPermissionRequest *>;
++        interface Windows.Foundation.Collections.IIterable<Windows.UI.Xaml.Controls.WebViewDeferredPermissionRequest *>;
++        interface Windows.Foundation.Collections.IVectorView<Windows.UI.Xaml.Controls.WebViewDeferredPermissionRequest *>;
++        interface Windows.Foundation.Collections.IVector<Windows.UI.Xaml.Controls.WebViewDeferredPermissionRequest *>;
++        interface Windows.Foundation.TypedEventHandler<Windows.UI.Xaml.Controls.WebView *, Windows.UI.Xaml.Controls.WebViewUnsupportedUriSchemeIdentifiedEventArgs *>;
++        interface Windows.Foundation.TypedEventHandler<Windows.UI.Xaml.Controls.WebView *, Windows.UI.Xaml.Controls.WebViewNewWindowRequestedEventArgs *>;
++        interface Windows.Foundation.TypedEventHandler<Windows.UI.Xaml.Controls.WebView *, Windows.UI.Xaml.Controls.WebViewPermissionRequestedEventArgs *>;
++        interface Windows.Foundation.TypedEventHandler<Windows.UI.Xaml.Controls.WebView *, Windows.UI.Xaml.Controls.WebViewSeparateProcessLostEventArgs *>;
++        interface Windows.Foundation.TypedEventHandler<Windows.UI.Xaml.Controls.WebView *, Windows.UI.Xaml.Controls.WebViewWebResourceRequestedEventArgs *>;
++    }
++}
++
++namespace Windows.UI.Xaml.Controls {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum WebViewExecutionMode
++    {
++        SameThread = 0,
++        SeparateThread = 1,
++        SeparateProcess = 2
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum WebViewPermissionState
++    {
++        Unknown = 0,
++        Defer = 1,
++        Allow = 2,
++        Deny = 3
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum WebViewPermissionType
++    {
++        Geolocation = 0,
++        UnlimitedIndexedDBQuota = 1,
++        Media = 2,
++        PointerLock = 3,
++        WebNotifications = 4,
++        Screen = 5,
++        ImmersiveView = 6
++    };
++
++}
++
++namespace Windows.Web {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum WebErrorStatus
++    {
++        Unknown = 0,
++        CertificateCommonNameIsIncorrect = 1,
++        CertificateExpired = 2,
++        CertificateContainsErrors = 3,
++        CertificateRevoked = 4,
++        CertificateIsInvalid = 5,
++        ServerUnreachable = 6,
++        Timeout = 7,
++        ErrorHttpInvalidServerResponse = 8,
++        ConnectionAborted = 9,
++        ConnectionReset = 10,
++        Disconnected = 11,
++        HttpToHttpsOnRedirection = 12,
++        HttpsToHttpOnRedirection = 13,
++        CannotConnect = 14,
++        HostNameNotResolved = 15,
++        OperationCanceled = 16,
++        RedirectFailed = 17,
++        UnexpectedStatusCode = 18,
++        UnexpectedRedirection = 19,
++        UnexpectedClientError = 20,
++        UnexpectedServerError = 21,
++        InsufficientRangeSupport = 22,
++        MissingContentLengthSupport = 23,
++        MultipleChoices = 300,
++        MovedPermanently = 301,
++        Found = 302,
++        SeeOther = 303,
++        NotModified = 304,
++        UseProxy = 305,
++        TemporaryRedirect = 307,
++        BadRequest = 400,
++        Unauthorized = 401,
++        PaymentRequired = 402,
++        Forbidden = 403,
++        NotFound = 404,
++        MethodNotAllowed = 405,
++        NotAcceptable = 406,
++        ProxyAuthenticationRequired = 407,
++        RequestTimeout = 408,
++        Conflict = 409,
++        Gone = 410,
++        LengthRequired = 411,
++        PreconditionFailed = 412,
++        RequestEntityTooLarge = 413,
++        RequestUriTooLong = 414,
++        UnsupportedMediaType = 415,
++        RequestedRangeNotSatisfiable = 416,
++        ExpectationFailed = 417,
++        InternalServerError = 500,
++        NotImplemented = 501,
++        BadGateway = 502,
++        ServiceUnavailable = 503,
++        GatewayTimeout = 504,
++        HttpVersionNotSupported = 505
++    };
++
++}
++
++namespace Windows.UI.Xaml.Controls {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        uuid(c2fdd1f8-7105-4a74-a109-de29dff56b98)
++    ]
++    delegate HRESULT NotifyEventHandler([in] IInspectable * sender, [in] Windows.UI.Xaml.Controls.NotifyEventArgs * e);
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        uuid(a31eafe1-41dc-47f8-ae22-9706c8f143d4)
++    ]
++    delegate HRESULT WebViewNavigationFailedEventHandler([in] IInspectable * sender, [in] Windows.UI.Xaml.Controls.WebViewNavigationFailedEventArgs * e);
++
++}
++
++namespace Windows.UI.Xaml.Navigation {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        uuid(aebaf785-43fc-4e2c-95c3-97ae84eabc8e)
++    ]
++    delegate HRESULT LoadCompletedEventHandler([in] IInspectable * sender, [in] Windows.UI.Xaml.Navigation.NavigationEventArgs * e);
++
++}
++
++namespace Windows.UI.Xaml.Controls {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Xaml.Controls.NotifyEventArgs),
++        uuid(af0e05f7-c4b7-44c5-b09d-5cb7052b3a97)
++    ]
++    interface INotifyEventArgs : IInspectable
++    {
++        [propget] HRESULT Value([out, retval] HSTRING *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Xaml.Controls.WebView),
++        uuid(5862cc46-1f7d-479b-92a6-de7858fe8d54)
++    ]
++    interface IWebView : IInspectable
++    {
++        [propget] HRESULT Source([out, retval] Windows.Foundation.Uri * *value);
++        [propput] HRESULT Source([in] Windows.Foundation.Uri * value);
++        [propget] HRESULT AllowedScriptNotifyUris([out, retval] Windows.Foundation.Collections.IVector<Windows.Foundation.Uri *> * *value);
++        [propput] HRESULT AllowedScriptNotifyUris([in] Windows.Foundation.Collections.IVector<Windows.Foundation.Uri *> * value);
++        [propget] HRESULT DataTransferPackage([out, retval] Windows.ApplicationModel.DataTransfer.DataPackage * *value);
++        [eventadd] HRESULT LoadCompleted([in] Windows.UI.Xaml.Navigation.LoadCompletedEventHandler * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT LoadCompleted([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT ScriptNotify([in] Windows.UI.Xaml.Controls.NotifyEventHandler * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT ScriptNotify([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT NavigationFailed([in] Windows.UI.Xaml.Controls.WebViewNavigationFailedEventHandler * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT NavigationFailed([in] Windows.Foundation.EventRegistrationToken token);
++        HRESULT InvokeScript([in] HSTRING scriptName, [in] UINT32 __argumentsSize, [in, size_is(__argumentsSize)] HSTRING *arguments, [out, retval] HSTRING *value);
++        HRESULT Navigate([in] Windows.Foundation.Uri * source);
++        HRESULT NavigateToString([in] HSTRING text);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Xaml.Controls.WebView),
++        uuid(d481759e-3eff-4462-823d-fd52f9ba4cc8)
++    ]
++    interface IWebView2 : IInspectable
++    {
++        [propget] HRESULT CanGoBack([out, retval] boolean *value);
++        [propget] HRESULT CanGoForward([out, retval] boolean *value);
++        [propget] HRESULT DocumentTitle([out, retval] HSTRING *value);
++        [eventadd] HRESULT NavigationStarting([in] Windows.Foundation.TypedEventHandler<Windows.UI.Xaml.Controls.WebView *, Windows.UI.Xaml.Controls.WebViewNavigationStartingEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT NavigationStarting([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT ContentLoading([in] Windows.Foundation.TypedEventHandler<Windows.UI.Xaml.Controls.WebView *, Windows.UI.Xaml.Controls.WebViewContentLoadingEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT ContentLoading([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT DOMContentLoaded([in] Windows.Foundation.TypedEventHandler<Windows.UI.Xaml.Controls.WebView *, Windows.UI.Xaml.Controls.WebViewDOMContentLoadedEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT DOMContentLoaded([in] Windows.Foundation.EventRegistrationToken token);
++        HRESULT GoForward();
++        HRESULT GoBack();
++        HRESULT Refresh();
++        HRESULT Stop();
++        HRESULT CapturePreviewToStreamAsync([in] Windows.Storage.Streams.IRandomAccessStream * stream, [out, retval] Windows.Foundation.IAsyncAction * *value);
++        HRESULT InvokeScriptAsync([in] HSTRING scriptName, [in] Windows.Foundation.Collections.IIterable<HSTRING> * arguments, [out, retval] Windows.Foundation.IAsyncOperation<HSTRING> * *value);
++        HRESULT CaptureSelectedContentToDataPackageAsync([out, retval] Windows.Foundation.IAsyncOperation<Windows.ApplicationModel.DataTransfer.DataPackage *> * *value);
++        HRESULT NavigateToLocalStreamUri([in] Windows.Foundation.Uri * source, [in] Windows.Web.IUriToStreamResolver * streamResolver);
++        HRESULT BuildLocalStreamUri([in] HSTRING contentIdentifier, [in] HSTRING relativePath, [out, retval] Windows.Foundation.Uri * *value);
++        [propget] HRESULT DefaultBackgroundColor([out, retval] Windows.UI.Color *value);
++        [propput] HRESULT DefaultBackgroundColor([in] Windows.UI.Color value);
++        [eventadd] HRESULT NavigationCompleted([in] Windows.Foundation.TypedEventHandler<Windows.UI.Xaml.Controls.WebView *, Windows.UI.Xaml.Controls.WebViewNavigationCompletedEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT NavigationCompleted([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT FrameNavigationStarting([in] Windows.Foundation.TypedEventHandler<Windows.UI.Xaml.Controls.WebView *, Windows.UI.Xaml.Controls.WebViewNavigationStartingEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT FrameNavigationStarting([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT FrameContentLoading([in] Windows.Foundation.TypedEventHandler<Windows.UI.Xaml.Controls.WebView *, Windows.UI.Xaml.Controls.WebViewContentLoadingEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT FrameContentLoading([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT FrameDOMContentLoaded([in] Windows.Foundation.TypedEventHandler<Windows.UI.Xaml.Controls.WebView *, Windows.UI.Xaml.Controls.WebViewDOMContentLoadedEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT FrameDOMContentLoaded([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT FrameNavigationCompleted([in] Windows.Foundation.TypedEventHandler<Windows.UI.Xaml.Controls.WebView *, Windows.UI.Xaml.Controls.WebViewNavigationCompletedEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT FrameNavigationCompleted([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT LongRunningScriptDetected([in] Windows.Foundation.TypedEventHandler<Windows.UI.Xaml.Controls.WebView *, Windows.UI.Xaml.Controls.WebViewLongRunningScriptDetectedEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT LongRunningScriptDetected([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT UnsafeContentWarningDisplaying([in] Windows.Foundation.TypedEventHandler<Windows.UI.Xaml.Controls.WebView *, IInspectable *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT UnsafeContentWarningDisplaying([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT UnviewableContentIdentified([in] Windows.Foundation.TypedEventHandler<Windows.UI.Xaml.Controls.WebView *, Windows.UI.Xaml.Controls.WebViewUnviewableContentIdentifiedEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT UnviewableContentIdentified([in] Windows.Foundation.EventRegistrationToken token);
++        HRESULT NavigateWithHttpRequestMessage([in] Windows.Web.Http.HttpRequestMessage * requestMessage);
++        HRESULT Focus([in] Windows.UI.Xaml.FocusState value, [out, retval] boolean *result);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Xaml.Controls.WebView),
++        uuid(c497789b-b499-4d69-b5c2-ae9d5d6d594e)
++    ]
++    interface IWebView3 : IInspectable
++    {
++        [propget] HRESULT ContainsFullScreenElement([out, retval] boolean *value);
++        [eventadd] HRESULT ContainsFullScreenElementChanged([in] Windows.Foundation.TypedEventHandler<Windows.UI.Xaml.Controls.WebView *, IInspectable *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT ContainsFullScreenElementChanged([in] Windows.Foundation.EventRegistrationToken token);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Xaml.Controls.WebView),
++        uuid(e28243bc-67f3-462a-b4e0-3bbf6c3dab0b)
++    ]
++    interface IWebView4 : IInspectable
++    {
++        [propget] HRESULT ExecutionMode([out, retval] Windows.UI.Xaml.Controls.WebViewExecutionMode *value);
++        [propget] HRESULT DeferredPermissionRequests([out, retval] Windows.Foundation.Collections.IVector<Windows.UI.Xaml.Controls.WebViewDeferredPermissionRequest *> * *value);
++        [propget] HRESULT Settings([out, retval] Windows.UI.Xaml.Controls.WebViewSettings * *value);
++        [eventadd] HRESULT UnsupportedUriSchemeIdentified([in] Windows.Foundation.TypedEventHandler<Windows.UI.Xaml.Controls.WebView *, Windows.UI.Xaml.Controls.WebViewUnsupportedUriSchemeIdentifiedEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT UnsupportedUriSchemeIdentified([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT NewWindowRequested([in] Windows.Foundation.TypedEventHandler<Windows.UI.Xaml.Controls.WebView *, Windows.UI.Xaml.Controls.WebViewNewWindowRequestedEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT NewWindowRequested([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT PermissionRequested([in] Windows.Foundation.TypedEventHandler<Windows.UI.Xaml.Controls.WebView *, Windows.UI.Xaml.Controls.WebViewPermissionRequestedEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT PermissionRequested([in] Windows.Foundation.EventRegistrationToken token);
++        HRESULT AddWebAllowedObject([in] HSTRING name, [in] IInspectable * pObject);
++        HRESULT DeferredPermissionRequestById([in] UINT32 id, [out, retval] Windows.UI.Xaml.Controls.WebViewDeferredPermissionRequest * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        exclusiveto(Windows.UI.Xaml.Controls.WebView),
++        uuid(8c9884a6-2f3b-4a55-a463-8444c2095d00)
++    ]
++    interface IWebView5 : IInspectable
++    {
++        [propget] HRESULT XYFocusLeft([out, retval] Windows.UI.Xaml.DependencyObject * *value);
++        [propput] HRESULT XYFocusLeft([in] Windows.UI.Xaml.DependencyObject * value);
++        [propget] HRESULT XYFocusRight([out, retval] Windows.UI.Xaml.DependencyObject * *value);
++        [propput] HRESULT XYFocusRight([in] Windows.UI.Xaml.DependencyObject * value);
++        [propget] HRESULT XYFocusUp([out, retval] Windows.UI.Xaml.DependencyObject * *value);
++        [propput] HRESULT XYFocusUp([in] Windows.UI.Xaml.DependencyObject * value);
++        [propget] HRESULT XYFocusDown([out, retval] Windows.UI.Xaml.DependencyObject * *value);
++        [propput] HRESULT XYFocusDown([in] Windows.UI.Xaml.DependencyObject * value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 6.0),
++        exclusiveto(Windows.UI.Xaml.Controls.WebView),
++        uuid(38ccd942-2536-467c-a211-af359c3b4fda)
++    ]
++    interface IWebView6 : IInspectable
++    {
++        [eventadd] HRESULT SeparateProcessLost([in] Windows.Foundation.TypedEventHandler<Windows.UI.Xaml.Controls.WebView *, Windows.UI.Xaml.Controls.WebViewSeparateProcessLostEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT SeparateProcessLost([in] Windows.Foundation.EventRegistrationToken token);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 7.0),
++        exclusiveto(Windows.UI.Xaml.Controls.WebView),
++        uuid(27707c2b-042f-5353-9021-55cd06585fdf)
++    ]
++    interface IWebView7 : IInspectable
++    {
++        [eventadd] HRESULT WebResourceRequested([in] Windows.Foundation.TypedEventHandler<Windows.UI.Xaml.Controls.WebView *, Windows.UI.Xaml.Controls.WebViewWebResourceRequestedEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT WebResourceRequested([in] Windows.Foundation.EventRegistrationToken token);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Xaml.Controls.WebViewContentLoadingEventArgs),
++        uuid(6e2980bb-98b8-413e-8129-971c6f7e4c8a)
++    ]
++    interface IWebViewContentLoadingEventArgs : IInspectable
++    {
++        [propget] HRESULT Uri([out, retval] Windows.Foundation.Uri * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Xaml.Controls.WebViewDOMContentLoadedEventArgs),
++        uuid(c47eba15-dc6b-4b36-9d80-82fb8817b988)
++    ]
++    interface IWebViewDOMContentLoadedEventArgs : IInspectable
++    {
++        [propget] HRESULT Uri([out, retval] Windows.Foundation.Uri * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Xaml.Controls.WebViewDeferredPermissionRequest),
++        uuid(a3dcc461-7350-4d3a-8fb9-40eeec2746c2)
++    ]
++    interface IWebViewDeferredPermissionRequest : IInspectable
++    {
++        [propget] HRESULT Uri([out, retval] Windows.Foundation.Uri * *value);
++        [propget] HRESULT PermissionType([out, retval] Windows.UI.Xaml.Controls.WebViewPermissionType *value);
++        [propget] HRESULT Id([out, retval] UINT32 *value);
++        HRESULT Allow();
++        HRESULT Deny();
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Xaml.Controls.WebView),
++        uuid(82edac58-ee6a-4c9b-a3a0-9347a7d0ef4c)
++    ]
++    interface IWebViewFactory4 : IInspectable
++    {
++        HRESULT CreateInstanceWithExecutionMode([in] Windows.UI.Xaml.Controls.WebViewExecutionMode executionMode, [out, retval] Windows.UI.Xaml.Controls.WebView * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Xaml.Controls.WebViewLongRunningScriptDetectedEventArgs),
++        uuid(f3f020ab-a46c-42b0-9efe-69764d5cffa6)
++    ]
++    interface IWebViewLongRunningScriptDetectedEventArgs : IInspectable
++    {
++        [propget] HRESULT ExecutionTime([out, retval] Windows.Foundation.TimeSpan *value);
++        [propget] HRESULT StopPageScriptExecution([out, retval] boolean *value);
++        [propput] HRESULT StopPageScriptExecution([in] boolean value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Xaml.Controls.WebViewNavigationCompletedEventArgs),
++        uuid(11e6f20b-eba7-44c0-889b-edeb6a064ddd)
++    ]
++    interface IWebViewNavigationCompletedEventArgs : IInspectable
++    {
++        [propget] HRESULT Uri([out, retval] Windows.Foundation.Uri * *value);
++        [propget] HRESULT IsSuccess([out, retval] boolean *value);
++        [propget] HRESULT WebErrorStatus([out, retval] Windows.Web.WebErrorStatus *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Xaml.Controls.WebViewNavigationFailedEventArgs),
++        uuid(af09609a-129c-4170-9e9c-e2cdf025dca4)
++    ]
++    interface IWebViewNavigationFailedEventArgs : IInspectable
++    {
++        [propget] HRESULT Uri([out, retval] Windows.Foundation.Uri * *value);
++        [propget] HRESULT WebErrorStatus([out, retval] Windows.Web.WebErrorStatus *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Xaml.Controls.WebViewNavigationStartingEventArgs),
++        uuid(94cb8668-8367-43d5-91bb-96eba37ec784)
++    ]
++    interface IWebViewNavigationStartingEventArgs : IInspectable
++    {
++        [propget] HRESULT Uri([out, retval] Windows.Foundation.Uri * *value);
++        [propget] HRESULT Cancel([out, retval] boolean *value);
++        [propput] HRESULT Cancel([in] boolean value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Xaml.Controls.WebViewNewWindowRequestedEventArgs),
++        uuid(470fa818-6862-44d9-b3d1-c0696373de35)
++    ]
++    interface IWebViewNewWindowRequestedEventArgs : IInspectable
++    {
++        [propget] HRESULT Uri([out, retval] Windows.Foundation.Uri * *value);
++        [propget] HRESULT Referrer([out, retval] Windows.Foundation.Uri * *value);
++        [propget] HRESULT Handled([out, retval] boolean *value);
++        [propput] HRESULT Handled([in] boolean value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Xaml.Controls.WebViewPermissionRequest),
++        uuid(17b76332-66c4-4131-999e-df7de20a8c9c)
++    ]
++    interface IWebViewPermissionRequest : IInspectable
++    {
++        [propget] HRESULT Uri([out, retval] Windows.Foundation.Uri * *value);
++        [propget] HRESULT PermissionType([out, retval] Windows.UI.Xaml.Controls.WebViewPermissionType *value);
++        [propget] HRESULT Id([out, retval] UINT32 *value);
++        [propget] HRESULT State([out, retval] Windows.UI.Xaml.Controls.WebViewPermissionState *value);
++        HRESULT Defer();
++        HRESULT Allow();
++        HRESULT Deny();
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Xaml.Controls.WebViewPermissionRequestedEventArgs),
++        uuid(dadecfd0-6e1e-473f-b0be-b02404d6a86d)
++    ]
++    interface IWebViewPermissionRequestedEventArgs : IInspectable
++    {
++        [propget] HRESULT PermissionRequest([out, retval] Windows.UI.Xaml.Controls.WebViewPermissionRequest * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 6.0),
++        exclusiveto(Windows.UI.Xaml.Controls.WebViewSeparateProcessLostEventArgs),
++        uuid(a405700a-c482-40b5-aaea-e10cfa9f5abe)
++    ]
++    interface IWebViewSeparateProcessLostEventArgs : IInspectable
++    {
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Xaml.Controls.WebViewSettings),
++        uuid(1d50ad4d-abf6-4785-8df3-fdebc1270301)
++    ]
++    interface IWebViewSettings : IInspectable
++    {
++        [propget] HRESULT IsJavaScriptEnabled([out, retval] boolean *value);
++        [propput] HRESULT IsJavaScriptEnabled([in] boolean value);
++        [propget] HRESULT IsIndexedDBEnabled([out, retval] boolean *value);
++        [propput] HRESULT IsIndexedDBEnabled([in] boolean value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Xaml.Controls.WebView),
++        uuid(a0b561de-5fdb-443b-b9f0-5c30f6b7a1f4)
++    ]
++    interface IWebViewStatics : IInspectable
++    {
++        [propget] HRESULT AnyScriptNotifyUri([out, retval] Windows.Foundation.Collections.IVector<Windows.Foundation.Uri *> * *value);
++        [propget] HRESULT SourceProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT AllowedScriptNotifyUrisProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT DataTransferPackageProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Xaml.Controls.WebView),
++        uuid(322f8780-e812-466b-9e50-8e9fec24018a)
++    ]
++    interface IWebViewStatics2 : IInspectable
++    {
++        [propget] HRESULT CanGoBackProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT CanGoForwardProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT DocumentTitleProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT DefaultBackgroundColorProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Xaml.Controls.WebView),
++        uuid(129bef8a-4509-4374-b0d1-a7104d0c3a2f)
++    ]
++    interface IWebViewStatics3 : IInspectable
++    {
++        [propget] HRESULT ContainsFullScreenElementProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Xaml.Controls.WebView),
++        uuid(44b197b0-b746-40f3-9936-4ebbff6b47b8)
++    ]
++    interface IWebViewStatics4 : IInspectable
++    {
++        [propget] HRESULT DefaultExecutionMode([out, retval] Windows.UI.Xaml.Controls.WebViewExecutionMode *value);
++        HRESULT ClearTemporaryWebDataAsync([out, retval] Windows.Foundation.IAsyncAction * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        exclusiveto(Windows.UI.Xaml.Controls.WebView),
++        uuid(08a0b8d1-508a-4db8-97ef-0fa505e19ec2)
++    ]
++    interface IWebViewStatics5 : IInspectable
++    {
++        [propget] HRESULT XYFocusLeftProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT XYFocusRightProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT XYFocusUpProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT XYFocusDownProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Xaml.Controls.WebViewUnsupportedUriSchemeIdentifiedEventArgs),
++        uuid(b9c9e1a7-620f-4895-935d-10fbac6fd29e)
++    ]
++    interface IWebViewUnsupportedUriSchemeIdentifiedEventArgs : IInspectable
++    {
++        [propget] HRESULT Uri([out, retval] Windows.Foundation.Uri * *value);
++        [propget] HRESULT Handled([out, retval] boolean *value);
++        [propput] HRESULT Handled([in] boolean value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Xaml.Controls.WebViewUnviewableContentIdentifiedEventArgs),
++        uuid(37bc16e1-6062-4678-b20b-6c36ac9c59ac)
++    ]
++    interface IWebViewUnviewableContentIdentifiedEventArgs : IInspectable
++    {
++        [propget] HRESULT Uri([out, retval] Windows.Foundation.Uri * *value);
++        [propget] HRESULT Referrer([out, retval] Windows.Foundation.Uri * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 7.0),
++        exclusiveto(Windows.UI.Xaml.Controls.WebViewWebResourceRequestedEventArgs),
++        uuid(378d21f6-c77f-5d8b-8f30-93c99df79435)
++    ]
++    interface IWebViewWebResourceRequestedEventArgs : IInspectable
++    {
++        [propget] HRESULT Request([out, retval] Windows.Web.Http.HttpRequestMessage * *value);
++        [propget] HRESULT Response([out, retval] Windows.Web.Http.HttpResponseMessage * *value);
++        [propput] HRESULT Response([in] Windows.Web.Http.HttpResponseMessage * value);
++        HRESULT GetDeferral([out, retval] Windows.Foundation.Deferral * *value);
++    }
++
++}
++
++namespace Windows.UI.Xaml.Controls {
++    [
++        activatable(Windows.Foundation.UniversalApiContract, 1.0),
++        activatable(Windows.UI.Xaml.Controls.IWebViewFactory4, Windows.Foundation.UniversalApiContract, 1.0),
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        static(Windows.UI.Xaml.Controls.IWebViewStatics, Windows.Foundation.UniversalApiContract, 1.0),
++        static(Windows.UI.Xaml.Controls.IWebViewStatics2, Windows.Foundation.UniversalApiContract, 1.0),
++        static(Windows.UI.Xaml.Controls.IWebViewStatics3, Windows.Foundation.UniversalApiContract, 1.0),
++        static(Windows.UI.Xaml.Controls.IWebViewStatics4, Windows.Foundation.UniversalApiContract, 1.0),
++        static(Windows.UI.Xaml.Controls.IWebViewStatics5, Windows.Foundation.UniversalApiContract, 3.0),
++        threading(both)
++    ]
++    runtimeclass WebView : Windows.UI.Xaml.FrameworkElement
++    {
++        [default] interface Windows.UI.Xaml.Controls.IWebView;
++        [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.UI.Xaml.Controls.IWebView2;
++        [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.UI.Xaml.Controls.IWebView3;
++        [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.UI.Xaml.Controls.IWebView4;
++        [contract(Windows.Foundation.UniversalApiContract, 3.0)] interface Windows.UI.Xaml.Controls.IWebView5;
++        [contract(Windows.Foundation.UniversalApiContract, 6.0)] interface Windows.UI.Xaml.Controls.IWebView6;
++        [contract(Windows.Foundation.UniversalApiContract, 7.0)] interface Windows.UI.Xaml.Controls.IWebView7;
++    }
++
++}
++
++namespace Windows.UI.Xaml.Controls {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass NotifyEventArgs
++    {
++        [default] interface Windows.UI.Xaml.Controls.INotifyEventArgs;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass WebViewContentLoadingEventArgs
++    {
++        [default] interface Windows.UI.Xaml.Controls.IWebViewContentLoadingEventArgs;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass WebViewDOMContentLoadedEventArgs
++    {
++        [default] interface Windows.UI.Xaml.Controls.IWebViewDOMContentLoadedEventArgs;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass WebViewDeferredPermissionRequest
++    {
++        [default] interface Windows.UI.Xaml.Controls.IWebViewDeferredPermissionRequest;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass WebViewLongRunningScriptDetectedEventArgs
++    {
++        [default] interface Windows.UI.Xaml.Controls.IWebViewLongRunningScriptDetectedEventArgs;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass WebViewNavigationCompletedEventArgs
++    {
++        [default] interface Windows.UI.Xaml.Controls.IWebViewNavigationCompletedEventArgs;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass WebViewNavigationFailedEventArgs
++    {
++        [default] interface Windows.UI.Xaml.Controls.IWebViewNavigationFailedEventArgs;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass WebViewNavigationStartingEventArgs
++    {
++        [default] interface Windows.UI.Xaml.Controls.IWebViewNavigationStartingEventArgs;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass WebViewNewWindowRequestedEventArgs
++    {
++        [default] interface Windows.UI.Xaml.Controls.IWebViewNewWindowRequestedEventArgs;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass WebViewPermissionRequest
++    {
++        [default] interface Windows.UI.Xaml.Controls.IWebViewPermissionRequest;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass WebViewPermissionRequestedEventArgs
++    {
++        [default] interface Windows.UI.Xaml.Controls.IWebViewPermissionRequestedEventArgs;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 6.0)
++    ]
++    runtimeclass WebViewSeparateProcessLostEventArgs
++    {
++        [default] interface Windows.UI.Xaml.Controls.IWebViewSeparateProcessLostEventArgs;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass WebViewSettings
++    {
++        [default] interface Windows.UI.Xaml.Controls.IWebViewSettings;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass WebViewUnsupportedUriSchemeIdentifiedEventArgs
++    {
++        [default] interface Windows.UI.Xaml.Controls.IWebViewUnsupportedUriSchemeIdentifiedEventArgs;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass WebViewUnviewableContentIdentifiedEventArgs
++    {
++        [default] interface Windows.UI.Xaml.Controls.IWebViewUnviewableContentIdentifiedEventArgs;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 7.0)
++    ]
++    runtimeclass WebViewWebResourceRequestedEventArgs
++    {
++        [default] interface Windows.UI.Xaml.Controls.IWebViewWebResourceRequestedEventArgs;
++    }
++
++}
++
