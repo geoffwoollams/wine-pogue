@@ -11,7 +11,7 @@ UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplica
 - `MessageDialog` (shown as a small window of its own) and other everyday WinRT classes games ask for
 - a partial `Windows.UI.Xaml`, so simple XAML apps start and draw; see [XAML apps](#xaml-apps)
 - 32-bit (x86) apps, such as Windows 8.1 games: they run in WoW64 with a 32-bit DXVK, and the managed WinRT components they ship (which Windows hosts with its own CLRHost.dll) are built from their `.winmd` files; see [32-bit apps](#32-bit-x86-apps)
-- a motion sensor from a Nintendo Switch Pro Controller or Joy-Con (USB or Bluetooth): `Windows.Devices.Sensors.Accelerometer` reads its accelerometer, so games that steer by tilt (Asphalt 7) can be played by tilting the controller; without one a PC has no accelerometer, as before. `WINE_UWP_IMU_AXES="x,y,z"` (in an app's `.env` file) chooses which controller axis is which of the game's (`"-y,x,z"`: a minus flips one)
+- motion sensors from a game controller: a Nintendo Switch Pro Controller or Joy-Con (USB or Bluetooth), a Sony DualSense or DualShock 4 (USB or Bluetooth; the Sony ones are written from the reports' documented layout and not yet tested on hardware) back `Windows.Devices.Sensors` (`Accelerometer`, `Gyrometer`, `Inclinometer`, `OrientationSensor`, `SimpleOrientationSensor`), so games that steer by tilt (Asphalt 7) can be played by tilting the controller; without one a PC has no sensors, as before. `WINE_UWP_IMU_AXES="x,y,z"` (in an app's `.env` file) chooses which controller axis is which of the game's (`"-y,x,z"`: a minus flips one); `WINE_UWP_IMU_FAKE=1` is a synthetic sensor for testing
 - a DXVK `dxgi.dll` with `CreateSwapChainForCoreWindow`, so D3D12 apps (through vkd3d-proton) and D3D11 apps (through DXVK's `d3d11.dll`) can draw into the CoreWindow
 
 **Tested apps:**
@@ -358,7 +358,7 @@ patches/wine/   patches against the wine-11.23 tag (apply in order with git appl
                 CreateFileAsync make missing parent folders, GetFoldersAsync/GetFilesAsync/GetItemsAsync, and
                 IStorageItemProperties (launch data such as mcg\user_data\Guest\launch_data was never written), 0118
                 IStorageFolder2.TryGetItemAsync (their ad-consent files), GetItemAsync and deleting a folder
-                0143-0154 for Despicable Me: Minion Rush (32-bit, Windows 8.1): compiled XAML version 1 (XBF 1.0),
+                0143-0155 for Despicable Me: Minion Rush (32-bit, Windows 8.1): compiled XAML version 1 (XBF 1.0),
                 ConnectionProfile.NetworkAdapter, ThreadPoolTimer's TimerDestroyedHandler (the C++ runtime's PPL
                 timers froze waiting for it), managed WinRT components built from the package's .winmd files
                 (replacing the Asphalt 7-only stand-ins) with PasswordVault and offline Facebook/MSN stand-ins,
@@ -367,8 +367,8 @@ patches/wine/   patches against the wine-11.23 tag (apply in order with git appl
                 ms-resource: names (the window title) read from resources.pri, FileStreamInformation,
                 the Windows 8.1 OnlineIdAuthenticator (an offline Xbox sign-in), and closing the window ending the process
                 as Windows does (the game aborted in its own shutdown), and CoreApplication.Suspending with
-                deferrals, raised when the window is closed (games save there), and an Accelerometer
-                from a Switch controller's motion sensor
+                deferrals, raised when the window is closed (games save there), and the Accelerometer, Gyrometer,
+                Inclinometer and orientation sensors from a Switch Pro, DualSense or DualShock 4 motion sensor
 patches/dxvk/   patches against DXVK v3.2: CoreWindow and composition swap chains (shown in
                 the core window for XAML apps, windowless otherwise)
 docker/         build containers
