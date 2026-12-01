@@ -59,6 +59,13 @@ APP="$PREFIX/drive_c/$APPS_DIR_NAME/$NAME"
 [ -d "$APP" ] || die "app $NAME is not set up in $PREFIX"
 IFS=$'\t' read -r _ EXE < <(python3 -I "$REPO/scripts/uwptool.py" info "$APP")
 
+# An app set up before this build, or with an older uwptool.py, may lack registrations or the description of its managed
+# WinRT components (made when an app is set up): register it again now, once
+SRC_DIR="$(sed -n 1p "$SOURCES/$NAME.source" 2>/dev/null || true)"
+if [ -f "$SRC_DIR/AppxManifest.xml" ] && { [ ! -f "$PREFIX/drive_c/uwp-$NAME.reg" ] || [ "$REPO/scripts/uwptool.py" -nt "$PREFIX/drive_c/uwp-$NAME.reg" ]; }; then
+    (PREFIX="$PREFIX"; wine_env; register_app "$NAME" "$SRC_DIR") || echo "warning: could not register $NAME again" >&2
+fi
+
 wine_env
 # A prefix set up by an older version has GE-Proton's wintypes as a native wintypes.dll: keep it for its DataReader only,
 # under the name setup-prefix.sh now uses, and put ours back (ours boxes values the way .NET apps need)
