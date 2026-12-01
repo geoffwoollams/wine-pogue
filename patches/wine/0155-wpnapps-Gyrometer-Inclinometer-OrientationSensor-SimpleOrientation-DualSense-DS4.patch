@@ -1,0 +1,1923 @@
+Subject: wpnapps: Gyrometer, Inclinometer, OrientationSensor and SimpleOrientationSensor; DualSense and DualShock 4 motion sensors
+
+- The motion sensor of a game controller now backs all of Windows.Devices.Sensors: Accelerometer, Gyrometer (degrees per second),
+  Inclinometer (pitch, roll, yaw), OrientationSensor (quaternion and rotation matrix, from a Madgwick filter over both sensors) and
+  SimpleOrientationSensor, with ReadingChanged/OrientationChanged events. One generic implementation serves the four new classes.
+- Sources: Nintendo Switch Pro Controller and Joy-Con (USB and Bluetooth), Sony DualSense and Edge (USB report 0x01, Bluetooth
+  0x31) and DualShock 4 (0x01, 0x11), read from the hidraw reports. The gyroscope's resting offset is tracked and removed; a
+  Nintendo controller whose motion sensor was switched off (Wine's own controller layer does at start-up) is asked to switch it on
+  again. WINE_UWP_IMU_FAKE=1 is a synthetic source for tests without a controller.
+
+diff --git a/dlls/wpnapps/Makefile.in b/dlls/wpnapps/Makefile.in
+index 9b8299f..98f9635 100644
+--- a/dlls/wpnapps/Makefile.in
++++ b/dlls/wpnapps/Makefile.in
+@@ -1,5 +1,5 @@
+ MODULE    = wpnapps.dll
+-IMPORTS   = combase
++IMPORTS   = combase ucrtbase
+ 
+ SOURCES = \
+ 	classes.idl \
+@@ -8,6 +8,8 @@ SOURCES = \
+ 	imu.c \
+ 	main.c \
+ 	sensors.c \
++	sensors_more.c \
++	sensors_more.idl \
+ 	password_vault.c \
+ 	winmd_components.c \
+ 	tile_notification.c \
+diff --git a/dlls/wpnapps/classes.idl b/dlls/wpnapps/classes.idl
+index 0e7c776..06b31da 100644
+--- a/dlls/wpnapps/classes.idl
++++ b/dlls/wpnapps/classes.idl
+@@ -21,10 +21,15 @@
+ 
+ import "windows.ui.notifications.idl";
+ import "windows.devices.sensors.idl";
++import "sensors_more.idl";
+ 
+ namespace Windows.Devices.Sensors
+ {
+     runtimeclass Accelerometer;
++    runtimeclass Gyrometer;
++    runtimeclass Inclinometer;
++    runtimeclass OrientationSensor;
++    runtimeclass SimpleOrientationSensor;
+ }
+ 
+ namespace Windows.UI.Notifications
+diff --git a/dlls/wpnapps/imu.c b/dlls/wpnapps/imu.c
+index 0533471..a3e5494 100644
+--- a/dlls/wpnapps/imu.c
++++ b/dlls/wpnapps/imu.c
+@@ -1,8 +1,11 @@
+ /*
+- * The motion sensor of a game controller, read from the controller's raw HID reports: Nintendo Switch Pro Controllers and
+- * Joy-Cons (USB or Bluetooth, through Linux's hid-nintendo) put three accelerometer and gyroscope samples in each report 0x30.
+- * Windows.Devices.Sensors.Accelerometer is built on it (sensors.c): a PC has no accelerometer of its own, and games that
+- * steer by tilt (Asphalt 7) then have nothing to read.
++ * The motion sensor of a game controller, read from the controller's raw HID reports (through the kernel's hidraw nodes):
++ *  - Nintendo Switch Pro Controllers and Joy-Cons, USB or Bluetooth: three accelerometer and gyroscope samples in report 0x30
++ *  - Sony DualSense (and Edge): the full input report, 0x01 over USB and 0x31 over Bluetooth
++ *  - Sony DualShock 4: report 0x01 over USB and 0x11 over Bluetooth
++ * Windows.Devices.Sensors (sensors.c, sensors_more.c) is built on it: a PC has no motion sensors of its own, and games that
++ * steer by tilt (Asphalt 7) then have nothing to read. The gyroscope's resting offset is tracked and removed, and the
++ * orientation is fused from both sensors (a Madgwick filter).
+  *
+  * Copyright 2026 wine-uwp contributors
+  *
+@@ -21,6 +24,7 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
++#include <math.h>
+ #include <stdlib.h>
+ #include <stdio.h>
+ #include <string.h>
+@@ -32,7 +36,7 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(wpnapps);
+ 
+-#define ACCEL_COUNTS_PER_G 4096.0   /* +-8 g in 16 bits */
++enum kind { KIND_NINTENDO, KIND_DUALSENSE, KIND_DS4 };
+ 
+ static CRITICAL_SECTION imu_cs;
+ static CRITICAL_SECTION_DEBUG imu_cs_debug =
+@@ -48,9 +52,8 @@ static struct imu_sample latest;
+ static BOOL have_sample;
+ static struct { imu_callback callback; void *context; } listeners[8];
+ 
+-/* The axes of the sample in Windows' accelerometer frame (x to the right, y toward the top, z out of the screen), from the
+- * controller's own: WINE_UWP_IMU_AXES="x,y,z" names the controller axis for each, with a "-" to flip it ("-y,x,z"). The
+- * sensor measures the reaction to gravity, which Windows reports the other way round (a device lying face up reads z = -1). */
++/* The axes of the sample in Windows' frame, from the controller's own: WINE_UWP_IMU_AXES="x,y,z" names the controller axis for
++ * each, with a "-" to flip it ("-y,x,z"). The same applies to the gyroscope. */
+ static void parse_axes( int index[3], int sign[3] )
+ {
+     WCHAR text[64], *p = text;
+@@ -87,31 +90,200 @@ static void deliver( const struct imu_sample *sample )
+     for (i = 0; i < count; i++) callbacks[i]( sample, contexts[i] );
+ }
+ 
++/* ---- the sensors' raw values, in the controller's own frame: accelerometer in g, gyroscope in degrees per second ---- */
++
++static INT16 s16( const BYTE *p ) { return (INT16)(p[0] | (p[1] << 8)); }
++
++static BOOL parse_report( enum kind kind, const BYTE *report, DWORD size, double accel[3], double gyro[3] )
++{
++    double accel_scale, gyro_scale;
++    UINT gyro_off, accel_off, samples = 1, step = 12, i, k;
++
++    memset( accel, 0, 3 * sizeof(double) );
++    memset( gyro, 0, 3 * sizeof(double) );
++    switch (kind)
++    {
++    case KIND_NINTENDO:
++        /* three samples, each accelerometer x y z then gyroscope x y z, from byte 13: 4096 counts per g, 0.07 degrees per second */
++        if (size < 49 || (report[0] != 0x30 && report[0] != 0x31)) return FALSE;
++        accel_off = 13; gyro_off = 19; samples = 3;
++        accel_scale = 1.0 / 4096; gyro_scale = 0.07;
++        break;
++    case KIND_DUALSENSE:
++        /* gyroscope then accelerometer, after the sticks, triggers and buttons */
++        if (report[0] == 0x01 && size >= 64) gyro_off = 16;
++        else if (report[0] == 0x31 && size >= 78) gyro_off = 17;
++        else return FALSE;
++        accel_off = gyro_off + 6;
++        accel_scale = 1.0 / 8192; gyro_scale = 1.0 / 1024;
++        break;
++    case KIND_DS4:
++        if (report[0] == 0x01 && size >= 64) gyro_off = 13;
++        else if (report[0] == 0x11 && size >= 78) gyro_off = 15;
++        else return FALSE;
++        accel_off = gyro_off + 6;
++        accel_scale = 1.0 / 8192; gyro_scale = 1.0 / 1024;
++        break;
++    default:
++        return FALSE;
++    }
++    for (k = 0; k < samples; k++)
++        for (i = 0; i < 3; i++)
++        {
++            accel[i] += s16( report + accel_off + k * step + 2 * i ) * accel_scale / samples;
++            gyro[i] += s16( report + gyro_off + k * step + 2 * i ) * gyro_scale / samples;
++        }
++    return TRUE;
++}
++
++/* ---- orientation: a Madgwick filter, in the frame Windows uses (z up from a device lying face up) ---- */
++
++struct fusion
++{
++    double q[4];                /* w x y z */
++    double bias[3];             /* the gyroscope's reading at rest */
++    UINT samples;
++};
++
++static void fusion_update( struct fusion *f, const double up[3], const double gyro_dps[3], double dt )
++{
++    const double beta = 0.1, rad = 3.14159265358979323846 / 180;
++    double q0 = f->q[0], q1 = f->q[1], q2 = f->q[2], q3 = f->q[3];
++    double gx = gyro_dps[0] * rad, gy = gyro_dps[1] * rad, gz = gyro_dps[2] * rad;
++    double ax = up[0], ay = up[1], az = up[2], norm;
++    double s0, s1, s2, s3, qd0, qd1, qd2, qd3;
++
++    qd0 = 0.5 * (-q1 * gx - q2 * gy - q3 * gz);
++    qd1 = 0.5 * (q0 * gx + q2 * gz - q3 * gy);
++    qd2 = 0.5 * (q0 * gy - q1 * gz + q3 * gx);
++    qd3 = 0.5 * (q0 * gz + q1 * gy - q2 * gx);
++    if ((norm = sqrt( ax * ax + ay * ay + az * az )) > 0.1)
++    {
++        double _2q0 = 2 * q0, _2q1 = 2 * q1, _2q2 = 2 * q2, _2q3 = 2 * q3, _4q0 = 4 * q0, _4q1 = 4 * q1, _4q2 = 4 * q2;
++        double _8q1 = 8 * q1, _8q2 = 8 * q2, q0q0 = q0 * q0, q1q1 = q1 * q1, q2q2 = q2 * q2, q3q3 = q3 * q3;
++
++        ax /= norm; ay /= norm; az /= norm;
++        s0 = _4q0 * q2q2 + _2q2 * ax + _4q0 * q1q1 - _2q1 * ay;
++        s1 = _4q1 * q3q3 - _2q3 * ax + 4 * q0q0 * q1 - _2q0 * ay - _4q1 + _8q1 * q1q1 + _8q1 * q2q2 + _4q1 * az;
++        s2 = 4 * q0q0 * q2 + _2q0 * ax + _4q2 * q3q3 - _2q3 * ay - _4q2 + _8q2 * q1q1 + _8q2 * q2q2 + _4q2 * az;
++        s3 = 4 * q1q1 * q3 - _2q1 * ax + 4 * q2q2 * q3 - _2q2 * ay;
++        if ((norm = sqrt( s0 * s0 + s1 * s1 + s2 * s2 + s3 * s3 )) > 0)
++        {
++            qd0 -= beta * s0 / norm; qd1 -= beta * s1 / norm; qd2 -= beta * s2 / norm; qd3 -= beta * s3 / norm;
++        }
++    }
++    q0 += qd0 * dt; q1 += qd1 * dt; q2 += qd2 * dt; q3 += qd3 * dt;
++    norm = sqrt( q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3 );
++    if (norm > 0) { f->q[0] = q0 / norm; f->q[1] = q1 / norm; f->q[2] = q2 / norm; f->q[3] = q3 / norm; }
++}
++
++
++/* WINE_UWP_IMU_FAKE=1: a synthetic motion sensor, for testing without a controller: the device rocks about its y axis (a
++ * steering wheel turned back and forth, +-30 degrees every four seconds) with matching accelerometer and gyroscope values. */
++static DWORD WINAPI fake_thread( void *param )
++{
++    struct fusion fusion = { { 1, 0, 0, 0 }, { 0, 0, 0 }, 0 };
++    UINT64 start = 0, last = 0;
++
++    for (;;)
++    {
++        struct imu_sample sample;
++        double t, phi, rate, up[3], g[3];
++        FILETIME now;
++        int i;
++
++        Sleep( 16 );
++        GetSystemTimeAsFileTime( &now );
++        sample.time = ((UINT64)now.dwHighDateTime << 32) | now.dwLowDateTime;
++        if (!start) start = last = sample.time;
++        t = (sample.time - start) / 1e7;
++        phi = 30 * sin( 2 * 3.14159265358979323846 * t / 4 ) * 3.14159265358979323846 / 180;
++        rate = 30 * cos( 2 * 3.14159265358979323846 * t / 4 ) * 2 * 3.14159265358979323846 / 4;      /* degrees per second */
++        up[0] = sin( phi ); up[1] = 0; up[2] = cos( phi );
++        g[0] = 0; g[1] = rate; g[2] = 0;
++        fusion_update( &fusion, up, g, (sample.time - last) / 1e7 );
++        last = sample.time;
++        for (i = 0; i < 3; i++) { sample.accel[i] = -up[i]; sample.gyro[i] = g[i]; }
++        for (i = 0; i < 4; i++) sample.quat[i] = fusion.q[i];
++        deliver( &sample );
++    }
++    return 0;
++}
++
++static void enable_nintendo_imu( HANDLE file );
++
+ static DWORD WINAPI reader_thread( void *param )
+ {
+-    HANDLE file = param;
+-    BYTE report[64];
++    struct { HANDLE file; enum kind kind; } *args = param;
++    HANDLE file = args->file;
++    enum kind kind = args->kind;
++    struct fusion fusion = { { 1, 0, 0, 0 }, { 0, 0, 0 }, 0 };
++    BYTE report[128];
+     DWORD size;
++    UINT64 last_time = 0, last_enable = 0;
++    UINT zero_reports = 0;
+     int index[3], sign[3];
+ 
++    free( args );
+     parse_axes( index, sign );
+     TRACE( "reading the controller's motion sensor, axes %d,%d,%d signs %d,%d,%d.\n", index[0], index[1], index[2],
+            sign[0], sign[1], sign[2] );
+     while (ReadFile( file, report, sizeof(report), &size, NULL ))
+     {
+-        double raw[3] = {0, 0, 0};
++        double raw_a[3], raw_g[3], up[3], g[3];
+         struct imu_sample sample;
+         FILETIME now;
+-        int i, k;
+-
+-        /* the full input report: three samples of accelerometer then gyroscope axes, 16 bits each */
+-        if (size < 49 || (report[0] != 0x30 && report[0] != 0x31)) continue;
+-        for (k = 0; k < 3; k++)
+-            for (i = 0; i < 3; i++)
+-                raw[i] += (INT16)(report[13 + 12 * k + 2 * i] | (report[14 + 12 * k + 2 * i] << 8)) / ACCEL_COUNTS_PER_G / 3;
+-        for (i = 0; i < 3; i++) sample.accel[i] = -sign[i] * raw[index[i]];
++        double dt;
++        int i;
++
++        if (!parse_report( kind, report, size, raw_a, raw_g )) continue;
++        /* a Nintendo controller streams zeros once something else (Wine's own game controller layer, at start-up) has switched its
++         * motion sensor off: ask again, at most once a second */
++        if (kind == KIND_NINTENDO && raw_a[0] == 0 && raw_a[1] == 0 && raw_a[2] == 0)
++        {
++            FILETIME t;
++            UINT64 now_time;
++
++            GetSystemTimeAsFileTime( &t );
++            now_time = ((UINT64)t.dwHighDateTime << 32) | t.dwLowDateTime;
++            if (++zero_reports >= 20 && now_time - last_enable > 10000000)
++            {
++                TRACE( "the motion sensor is off: switching it on.\n" );
++                enable_nintendo_imu( file );
++                last_enable = now_time;
++                zero_reports = 0;
++            }
++            continue;
++        }
++        zero_reports = 0;
++        for (i = 0; i < 3; i++)
++        {
++            up[i] = sign[i] * raw_a[index[i]];          /* the sensor measures the reaction to gravity: up */
++            g[i] = sign[i] * raw_g[index[i]];
++        }
+         GetSystemTimeAsFileTime( &now );
+         sample.time = ((UINT64)now.dwHighDateTime << 32) | now.dwLowDateTime;
++        dt = last_time ? (sample.time - last_time) / 1e7 : 0;
++        last_time = sample.time;
++        if (dt > 0.5) dt = 0;
++
++        /* the gyroscope's resting offset: followed while it is still (faster during the first moments) */
++        if (fabs( g[0] - fusion.bias[0] ) < 12 && fabs( g[1] - fusion.bias[1] ) < 12 && fabs( g[2] - fusion.bias[2] ) < 12)
++        {
++            double alpha = fusion.samples < 150 ? 0.05 : 0.004;
++            for (i = 0; i < 3; i++) fusion.bias[i] += alpha * (g[i] - fusion.bias[i]);
++        }
++        fusion.samples++;
++        for (i = 0; i < 3; i++) g[i] -= fusion.bias[i];
++        if (dt > 0) fusion_update( &fusion, up, g, dt );
++        else if (fusion.samples == 1) fusion_update( &fusion, up, g, 0.5 );   /* start from where the controller is */
++
++        for (i = 0; i < 3; i++)
++        {
++            sample.accel[i] = -up[i];       /* Windows reports gravity itself: a device lying face up reads z = -1 */
++            sample.gyro[i] = g[i];
++        }
++        for (i = 0; i < 4; i++) sample.quat[i] = fusion.q[i];
+         deliver( &sample );
+     }
+     TRACE( "the controller is gone.\n" );
+@@ -125,11 +297,23 @@ static DWORD WINAPI reader_thread( void *param )
+ }
+ 
+ /* a controller with a motion sensor: its hidraw node, from the uevent files of the kernel's HID devices */
+-static BOOL find_controller( WCHAR *node, SIZE_T node_len )
++static BOOL find_controller( WCHAR *node, SIZE_T node_len, enum kind *kind )
+ {
+-    unsigned int n;
++    static const struct { const char *id; enum kind kind; } known[] =
++    {
++        { ":0000057E:00002009", KIND_NINTENDO },    /* Pro Controller */
++        { ":0000057E:00002006", KIND_NINTENDO },    /* Joy-Con (L) */
++        { ":0000057E:00002007", KIND_NINTENDO },    /* Joy-Con (R) */
++        { ":0000057E:0000200E", KIND_NINTENDO },    /* charging grip */
++        { ":0000054C:00000CE6", KIND_DUALSENSE },   /* DualSense */
++        { ":0000054C:00000DF2", KIND_DUALSENSE },   /* DualSense Edge */
++        { ":0000054C:000005C4", KIND_DS4 },         /* DualShock 4 */
++        { ":0000054C:000009CC", KIND_DS4 },         /* DualShock 4 (2nd version) */
++        { ":0000054C:00000BA0", KIND_DS4 },         /* DualShock 4 USB wireless adaptor */
++    };
++    unsigned int n, i;
+ 
+-    for (n = 0; n < 32; n++)
++    for (n = 0; n < 64; n++)
+     {
+         WCHAR path[128];
+         char text[512];
+@@ -142,20 +326,20 @@ static BOOL find_controller( WCHAR *node, SIZE_T node_len )
+         if (!ReadFile( file, text, sizeof(text) - 1, &size, NULL )) size = 0;
+         CloseHandle( file );
+         text[size] = 0;
+-        /* HID_ID=<bus>:<vendor>:<product>: Nintendo (057E) Pro Controller, Joy-Con (L and R), charging grip */
+-        if (strstr( text, ":0000057E:00002009" ) || strstr( text, ":0000057E:00002006" ) ||
+-            strstr( text, ":0000057E:00002007" ) || strstr( text, ":0000057E:0000200E" ))
++        for (i = 0; i < ARRAY_SIZE(known); i++)
+         {
++            if (!strstr( text, known[i].id )) continue;
+             swprintf( node, node_len, L"\\\\?\\unix\\dev\\hidraw%u", n );
++            *kind = known[i].kind;
+             return TRUE;
+         }
+     }
+     return FALSE;
+ }
+ 
+-/* The controller only puts motion data in its reports once it has been asked to (the kernel driver does so only while its own
+- * motion sensor device is in use): output report 0x01 with a neutral rumble and the subcommand 0x40, enable IMU. */
+-static void enable_imu( HANDLE file )
++/* A Nintendo controller only puts motion data in its reports once it has been asked to (the kernel driver does so only while
++ * its own motion sensor device is in use): output report 0x01 with a neutral rumble and the subcommand 0x40, enable IMU. */
++static void enable_nintendo_imu( HANDLE file )
+ {
+     static const BYTE rumble[8] = { 0x00, 0x01, 0x40, 0x40, 0x00, 0x01, 0x40, 0x40 };
+     BYTE report[49] = { 0x01, 0x00 };
+@@ -169,37 +353,55 @@ static void enable_imu( HANDLE file )
+ 
+ BOOL imu_present( void )
+ {
++    struct { HANDLE file; enum kind kind; } *args;
++    enum kind kind;
+     WCHAR node[64];
+     HANDLE file;
+ 
+     EnterCriticalSection( &imu_cs );
+-    if (device != INVALID_HANDLE_VALUE)
++    if (device != INVALID_HANDLE_VALUE || reader_running)
+     {
+         LeaveCriticalSection( &imu_cs );
+         return TRUE;
+     }
+     LeaveCriticalSection( &imu_cs );
+ 
+-    if (!find_controller( node, ARRAY_SIZE(node) )) return FALSE;
++    if (GetEnvironmentVariableW( L"WINE_UWP_IMU_FAKE", node, ARRAY_SIZE(node) ))
++    {
++        EnterCriticalSection( &imu_cs );
++        if (!reader_running)
++        {
++            reader_running = TRUE;
++            CloseHandle( CreateThread( NULL, 0, fake_thread, NULL, 0, NULL ) );
++        }
++        LeaveCriticalSection( &imu_cs );
++        return TRUE;
++    }
++    if (!find_controller( node, ARRAY_SIZE(node), &kind )) return FALSE;
+     file = CreateFileW( node, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL );
++    if (file == INVALID_HANDLE_VALUE) file = CreateFileW( node, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL );
+     if (file == INVALID_HANDLE_VALUE)
+     {
+         WARN( "cannot read %s, error %lu.\n", debugstr_w( node ), GetLastError() );
+         return FALSE;
+     }
+-    enable_imu( file );
++    if (kind == KIND_NINTENDO) enable_nintendo_imu( file );
++    if (!(args = malloc( sizeof(*args) ))) { CloseHandle( file ); return FALSE; }
++    args->file = file;
++    args->kind = kind;
+     EnterCriticalSection( &imu_cs );
+     if (device != INVALID_HANDLE_VALUE || reader_running)
+     {
+         LeaveCriticalSection( &imu_cs );
+         CloseHandle( file );
++        free( args );
+         return TRUE;
+     }
+     device = file;
+     reader_running = TRUE;
+     LeaveCriticalSection( &imu_cs );
+-    CloseHandle( CreateThread( NULL, 0, reader_thread, file, 0, NULL ) );
+-    TRACE( "motion sensor of the controller at %s.\n", debugstr_w( node ) );
++    CloseHandle( CreateThread( NULL, 0, reader_thread, args, 0, NULL ) );
++    TRACE( "motion sensor of the controller at %s (kind %d).\n", debugstr_w( node ), kind );
+     return TRUE;
+ }
+ 
+diff --git a/dlls/wpnapps/imu.h b/dlls/wpnapps/imu.h
+index de3b87a..016fddd 100644
+--- a/dlls/wpnapps/imu.h
++++ b/dlls/wpnapps/imu.h
+@@ -3,7 +3,9 @@
+ 
+ struct imu_sample
+ {
+-    double accel[3];        /* in g, in Windows' accelerometer frame */
++    double accel[3];        /* in g, in Windows' accelerometer frame (x right, y top, z out of the screen; face up reads z = -1) */
++    double gyro[3];         /* in degrees per second about those axes */
++    double quat[4];         /* the device's orientation (w, x, y, z), from the two sensors */
+     UINT64 time;            /* FILETIME */
+ };
+ 
+diff --git a/dlls/wpnapps/main.c b/dlls/wpnapps/main.c
+index 536edfa..16d1056 100644
+--- a/dlls/wpnapps/main.c
++++ b/dlls/wpnapps/main.c
+@@ -50,6 +50,8 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
+     if (!wcscmp( nameW, RuntimeClass_Windows_UI_Notifications_TileNotification ))
+         return IActivationFactory_QueryInterface( tile_notification_factory, &IID_IActivationFactory, (void **)factory );
+ 
++    if (!wcsncmp( nameW, L"Windows.Devices.Sensors.", 24 ) && (component = motion_sensor_factory( nameW )))
++        return IActivationFactory_QueryInterface( component, &IID_IActivationFactory, (void **)factory );
+     if (!wcscmp( nameW, L"Windows.Devices.Sensors.Accelerometer" ))
+         return IActivationFactory_QueryInterface( accelerometer_factory, &IID_IActivationFactory, (void **)factory );
+     if (!wcscmp( nameW, L"Windows.Security.Credentials.PasswordVault" ))
+diff --git a/dlls/wpnapps/private.h b/dlls/wpnapps/private.h
+index 739a052..445ec5e 100644
+--- a/dlls/wpnapps/private.h
++++ b/dlls/wpnapps/private.h
+@@ -36,6 +36,7 @@ extern IActivationFactory *vault_factory_iface;
+ extern IActivationFactory *fb_factory_for_class( const WCHAR *name );
+ extern IActivationFactory *credential_factory_iface;
+ extern IActivationFactory *accelerometer_factory;
++extern IActivationFactory *motion_sensor_factory( const WCHAR *name );
+ 
+ #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
+     static inline impl_type *impl_from( iface_type *iface )                                        \
+diff --git a/dlls/wpnapps/sensors_more.c b/dlls/wpnapps/sensors_more.c
+new file mode 100644
+index 0000000..7453e2c
+--- /dev/null
++++ b/dlls/wpnapps/sensors_more.c
+@@ -0,0 +1,593 @@
++/*
++ * Windows.Devices.Sensors.Gyrometer, Inclinometer, OrientationSensor and SimpleOrientationSensor, from the motion sensor of a
++ * game controller (imu.c), as the Accelerometer is (sensors.c). A PC has none of these: without a controller GetDefault
++ * answers null.
++ *
++ * The four sensors share one implementation. Their interfaces are plain sequences of methods of a few shapes (get a reading,
++ * the report interval, an event, the reading transform; readings are objects with a getter for each value), so the vtables are
++ * arrays of generic functions and the objects are described by tables.
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#define COBJMACROS
++#include <math.h>
++#include <stdlib.h>
++#include <string.h>
++#include <winstring.h>
++
++#include "private.h"
++#include "imu.h"
++#include "windows.graphics.display.h"   /* before initguid.h: sensors.c defines the IIDs of its headers */
++#include <initguid.h>
++#define WIDL_using_Windows_Foundation
++#define WIDL_using_Windows_Devices_Sensors
++#include "sensors_more.h"
++
++#include <wine/debug.h>
++
++WINE_DEFAULT_DEBUG_CHANNEL(wpnapps);
++
++#define PI 3.14159265358979323846
++
++/* ---- the objects: readings, quaternions, matrices and event arguments ---- */
++
++struct value_object
++{
++    const void *const *vtbl;
++    LONG ref;
++    const GUID *iid;
++    const WCHAR *class_name;
++    double v[12];               /* the values its getters return */
++    UINT64 time;
++    IUnknown *child[2];
++};
++
++static HRESULT WINAPI vo_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    struct value_object *o = iface;
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, o->iid ))
++    {
++        InterlockedIncrement( &o->ref );
++        *out = iface;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI vo_AddRef( void *iface ) { return InterlockedIncrement( &((struct value_object *)iface)->ref ); }
++
++static ULONG WINAPI vo_Release( void *iface )
++{
++    struct value_object *o = iface;
++    ULONG ref = InterlockedDecrement( &o->ref );
++
++    if (!ref)
++    {
++        if (o->child[0]) IUnknown_Release( o->child[0] );
++        if (o->child[1]) IUnknown_Release( o->child[1] );
++        free( o );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI vo_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI vo_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    const WCHAR *text = ((struct value_object *)iface)->class_name;
++    return WindowsCreateString( text, wcslen( text ), name );
++}
++static HRESULT WINAPI vo_GetTrustLevel( void *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI vo_get_time( void *iface, __x_ABI_CWindows_CFoundation_CDateTime *value )
++{
++    value->UniversalTime = ((struct value_object *)iface)->time;
++    return S_OK;
++}
++
++#define VO_GETTERS( n )                                                                                                  \
++    static HRESULT WINAPI vo_get_double_##n( void *iface, double *value ) { *value = ((struct value_object *)iface)->v[n]; return S_OK; } \
++    static HRESULT WINAPI vo_get_float_##n( void *iface, float *value ) { *value = ((struct value_object *)iface)->v[n]; return S_OK; }
++VO_GETTERS( 0 ) VO_GETTERS( 1 ) VO_GETTERS( 2 ) VO_GETTERS( 3 ) VO_GETTERS( 4 ) VO_GETTERS( 5 )
++VO_GETTERS( 6 ) VO_GETTERS( 7 ) VO_GETTERS( 8 )
++
++static HRESULT WINAPI vo_get_enum( void *iface, int *value ) { *value = (int)((struct value_object *)iface)->v[0]; return S_OK; }
++
++static HRESULT vo_get_child( void *iface, UINT n, void **value )
++{
++    IUnknown *child = ((struct value_object *)iface)->child[n];
++
++    if ((*value = child)) IUnknown_AddRef( child );
++    return S_OK;
++}
++static HRESULT WINAPI vo_get_child_0( void *iface, void **value ) { return vo_get_child( iface, 0, value ); }
++static HRESULT WINAPI vo_get_child_1( void *iface, void **value ) { return vo_get_child( iface, 1, value ); }
++
++#define VO_BASE vo_QueryInterface, vo_AddRef, vo_Release, vo_GetIids, vo_GetRuntimeClassName, vo_GetTrustLevel
++
++static const void *const gyro_reading_vtbl[] = { VO_BASE, vo_get_time, vo_get_double_0, vo_get_double_1, vo_get_double_2 };
++static const void *const incl_reading_vtbl[] = { VO_BASE, vo_get_time, vo_get_float_0, vo_get_float_1, vo_get_float_2 };
++static const void *const orient_reading_vtbl[] = { VO_BASE, vo_get_time, vo_get_child_1 /* RotationMatrix */, vo_get_child_0 /* Quaternion */ };
++static const void *const quaternion_vtbl[] = { VO_BASE, vo_get_float_0, vo_get_float_1, vo_get_float_2, vo_get_float_3 };
++static const void *const matrix_vtbl[] =
++{
++    VO_BASE, vo_get_float_0, vo_get_float_1, vo_get_float_2, vo_get_float_3, vo_get_float_4, vo_get_float_5,
++    vo_get_float_6, vo_get_float_7, vo_get_float_8,
++};
++static const void *const reading_args_vtbl[] = { VO_BASE, vo_get_child_0 };
++static const void *const simple_args_vtbl[] = { VO_BASE, vo_get_time, vo_get_enum };
++
++static struct value_object *vo_create( const void *const *vtbl, const GUID *iid, const WCHAR *class_name )
++{
++    struct value_object *o;
++
++    if (!(o = calloc( 1, sizeof(*o) ))) return NULL;
++    o->vtbl = vtbl;
++    o->ref = 1;
++    o->iid = iid;
++    o->class_name = class_name;
++    return o;
++}
++
++/* ---- the sensors ---- */
++
++enum sensor_type { SENSOR_GYRO, SENSOR_INCLINOMETER, SENSOR_ORIENTATION, SENSOR_SIMPLE, SENSOR_COUNT };
++
++struct sensor;
++
++struct sensor_view
++{
++    const void *const *vtbl;
++    struct sensor *sensor;
++};
++
++#define MAX_HANDLERS 8
++struct handler_vtbl
++{
++    HRESULT (WINAPI *QueryInterface)( void *, REFIID, void ** );
++    ULONG (WINAPI *AddRef)( void * );
++    ULONG (WINAPI *Release)( void * );
++    HRESULT (WINAPI *Invoke)( void *, void *, void * );
++};
++
++struct sensor
++{
++    struct sensor_view views[2];      /* the sensor's interface, and its "2" (the reading transform) */
++    LONG ref;
++    enum sensor_type type;
++    UINT32 report_interval;
++    int transform;
++    int last_orientation;
++    CRITICAL_SECTION cs;
++    struct { void *handler; INT64 token; } handlers[MAX_HANDLERS];
++    INT64 token_counter;
++};
++
++static const struct
++{
++    const WCHAR *name;
++    const GUID *iid, *iid2, *reading_iid, *args_iid;
++    const WCHAR *reading_class, *args_class;
++} types[SENSOR_COUNT] =
++{
++    { L"Windows.Devices.Sensors.Gyrometer", &IID_IGyrometer, &IID_IGyrometer2, &IID_IGyrometerReading,
++      &IID_IGyrometerReadingChangedEventArgs, L"Windows.Devices.Sensors.GyrometerReading",
++      L"Windows.Devices.Sensors.GyrometerReadingChangedEventArgs" },
++    { L"Windows.Devices.Sensors.Inclinometer", &IID_IInclinometer, &IID_IInclinometer2, &IID_IInclinometerReading,
++      &IID_IInclinometerReadingChangedEventArgs, L"Windows.Devices.Sensors.InclinometerReading",
++      L"Windows.Devices.Sensors.InclinometerReadingChangedEventArgs" },
++    { L"Windows.Devices.Sensors.OrientationSensor", &IID_IOrientationSensor, &IID_IOrientationSensor2, &IID_IOrientationSensorReading,
++      &IID_IOrientationSensorReadingChangedEventArgs, L"Windows.Devices.Sensors.OrientationSensorReading",
++      L"Windows.Devices.Sensors.OrientationSensorReadingChangedEventArgs" },
++    { L"Windows.Devices.Sensors.SimpleOrientationSensor", &IID_ISimpleOrientationSensor, &IID_ISimpleOrientationSensor2, NULL,
++      &IID_ISimpleOrientationSensorOrientationChangedEventArgs, NULL,
++      L"Windows.Devices.Sensors.SimpleOrientationSensorOrientationChangedEventArgs" },
++};
++
++
++static inline struct sensor *sensor_of( void *iface ) { return ((struct sensor_view *)iface)->sensor; }
++
++static HRESULT WINAPI sensor_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    struct sensor *s = sensor_of( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, types[s->type].iid ))
++        *out = &s->views[0];
++    else if (IsEqualGUID( iid, types[s->type].iid2 ))
++        *out = &s->views[1];
++    else
++    {
++        *out = NULL;
++        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        return E_NOINTERFACE;
++    }
++    InterlockedIncrement( &s->ref );
++    return S_OK;
++}
++
++static ULONG WINAPI sensor_AddRef( void *iface ) { return InterlockedIncrement( &sensor_of( iface )->ref ); }
++
++static ULONG WINAPI sensor_Release( void *iface )
++{
++    struct sensor *s = sensor_of( iface );
++    ULONG ref = InterlockedDecrement( &s->ref );
++    UINT i;
++
++    if (!ref)
++    {
++        imu_unregister( s );
++        for (i = 0; i < MAX_HANDLERS; i++)
++            if (s->handlers[i].handler) ((struct handler_vtbl *)*(void **)s->handlers[i].handler)->Release( s->handlers[i].handler );
++        DeleteCriticalSection( &s->cs );
++        free( s );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI sensor_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI sensor_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    const WCHAR *text = types[sensor_of( iface )->type].name;
++    return WindowsCreateString( text, wcslen( text ), name );
++}
++static HRESULT WINAPI sensor_GetTrustLevel( void *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++/* the readings */
++static void *make_reading( enum sensor_type type, const struct imu_sample *sample )
++{
++    struct value_object *o;
++    const double *q = sample->quat;
++
++    switch (type)
++    {
++    case SENSOR_GYRO:
++        if (!(o = vo_create( gyro_reading_vtbl, &IID_IGyrometerReading, types[type].reading_class ))) return NULL;
++        memcpy( o->v, sample->gyro, 3 * sizeof(double) );
++        break;
++    case SENSOR_INCLINOMETER:
++    {
++        /* from gravity, with the heading from the fused orientation. up is the direction opposite to what the accelerometer reports */
++        double up_x = -sample->accel[0], up_y = -sample->accel[1], up_z = -sample->accel[2];
++        double yaw = atan2( 2 * (q[0] * q[3] + q[1] * q[2]), 1 - 2 * (q[2] * q[2] + q[3] * q[3]) ) * 180 / PI;
++
++        if (!(o = vo_create( incl_reading_vtbl, &IID_IInclinometerReading, types[type].reading_class ))) return NULL;
++        o->v[0] = atan2( up_y, up_z ) * 180 / PI;                           /* pitch, -180 to 180 */
++        o->v[1] = atan2( -up_x, sqrt( up_y * up_y + up_z * up_z ) ) * 180 / PI;   /* roll, -90 to 90 */
++        o->v[2] = yaw < 0 ? yaw + 360 : yaw;                                 /* yaw, 0 to 360 */
++        break;
++    }
++    case SENSOR_ORIENTATION:
++    {
++        struct value_object *quaternion, *matrix;
++
++        if (!(o = vo_create( orient_reading_vtbl, &IID_IOrientationSensorReading, types[type].reading_class ))) return NULL;
++        quaternion = vo_create( quaternion_vtbl, &IID_ISensorQuaternion, L"Windows.Devices.Sensors.SensorQuaternion" );
++        matrix = vo_create( matrix_vtbl, &IID_ISensorRotationMatrix, L"Windows.Devices.Sensors.SensorRotationMatrix" );
++        if (!quaternion || !matrix)
++        {
++            if (quaternion) vo_Release( quaternion );
++            if (matrix) vo_Release( matrix );
++            vo_Release( o );
++            return NULL;
++        }
++        /* Windows lists the quaternion's x, y, z, w; the properties are W, X, Y, Z */
++        quaternion->v[0] = q[0]; quaternion->v[1] = q[1]; quaternion->v[2] = q[2]; quaternion->v[3] = q[3];
++        matrix->v[0] = 1 - 2 * (q[2] * q[2] + q[3] * q[3]);
++        matrix->v[1] = 2 * (q[1] * q[2] - q[0] * q[3]);
++        matrix->v[2] = 2 * (q[1] * q[3] + q[0] * q[2]);
++        matrix->v[3] = 2 * (q[1] * q[2] + q[0] * q[3]);
++        matrix->v[4] = 1 - 2 * (q[1] * q[1] + q[3] * q[3]);
++        matrix->v[5] = 2 * (q[2] * q[3] - q[0] * q[1]);
++        matrix->v[6] = 2 * (q[1] * q[3] - q[0] * q[2]);
++        matrix->v[7] = 2 * (q[2] * q[3] + q[0] * q[1]);
++        matrix->v[8] = 1 - 2 * (q[1] * q[1] + q[2] * q[2]);
++        o->child[0] = (IUnknown *)quaternion;
++        o->child[1] = (IUnknown *)matrix;
++        break;
++    }
++    default:
++        return NULL;
++    }
++    o->time = sample->time;
++    return o;
++}
++
++/* SimpleOrientation: 0 NotRotated, 1 Rotated90DegreesCounterclockwise, 2 Rotated180DegreesCounterclockwise, 3 Rotated270..., 4 Faceup, 5 Facedown */
++static int simple_orientation( const struct imu_sample *sample )
++{
++    double x = -sample->accel[0], y = -sample->accel[1], z = -sample->accel[2];   /* up, in the device's frame */
++
++    if (z > 0.8) return 4;
++    if (z < -0.8) return 5;
++    if (fabs( y ) >= fabs( x )) return y > 0 ? 0 : 2;
++    return x > 0 ? 1 : 3;
++}
++
++static HRESULT WINAPI sensor_GetCurrentReading( void *iface, void **value )
++{
++    struct sensor *s = sensor_of( iface );
++    struct imu_sample sample;
++
++    *value = NULL;
++    if (!imu_latest( &sample )) return S_OK;
++    *value = make_reading( s->type, &sample );
++    return *value ? S_OK : E_OUTOFMEMORY;
++}
++
++static HRESULT WINAPI sensor_GetCurrentOrientation( void *iface, int *value )
++{
++    struct imu_sample sample;
++
++    *value = imu_latest( &sample ) ? simple_orientation( &sample ) : 4;
++    return S_OK;
++}
++
++static HRESULT WINAPI sensor_get_MinimumReportInterval( void *iface, UINT32 *value ) { *value = 8; return S_OK; }
++static HRESULT WINAPI sensor_put_ReportInterval( void *iface, UINT32 value ) { sensor_of( iface )->report_interval = value; return S_OK; }
++static HRESULT WINAPI sensor_get_ReportInterval( void *iface, UINT32 *value )
++{
++    *value = sensor_of( iface )->report_interval ? sensor_of( iface )->report_interval : 16;
++    return S_OK;
++}
++
++static HRESULT WINAPI sensor_add_event( void *iface, void *handler, EventRegistrationToken *token )
++{
++    struct sensor *s = sensor_of( iface );
++    UINT i;
++
++    token->value = 0;
++    if (!handler) return E_POINTER;
++    EnterCriticalSection( &s->cs );
++    for (i = 0; i < MAX_HANDLERS; i++)
++        if (!s->handlers[i].handler)
++        {
++            ((struct handler_vtbl *)*(void **)handler)->AddRef( handler );
++            s->handlers[i].handler = handler;
++            s->handlers[i].token = token->value = ++s->token_counter;
++            break;
++        }
++    LeaveCriticalSection( &s->cs );
++    return i == MAX_HANDLERS ? E_FAIL : S_OK;
++}
++
++static HRESULT WINAPI sensor_remove_event( void *iface, EventRegistrationToken token )
++{
++    struct sensor *s = sensor_of( iface );
++    UINT i;
++
++    EnterCriticalSection( &s->cs );
++    for (i = 0; i < MAX_HANDLERS; i++)
++        if (s->handlers[i].handler && s->handlers[i].token == token.value)
++        {
++            ((struct handler_vtbl *)*(void **)s->handlers[i].handler)->Release( s->handlers[i].handler );
++            s->handlers[i].handler = NULL;
++        }
++    LeaveCriticalSection( &s->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI sensor2_put_ReadingTransform( void *iface, int value ) { sensor_of( iface )->transform = value; return S_OK; }
++static HRESULT WINAPI sensor2_get_ReadingTransform( void *iface, int *value ) { *value = sensor_of( iface )->transform; return S_OK; }
++static HRESULT WINAPI sensor2_get_ReadingType( void *iface, int *value ) { *value = 0; return S_OK; }    /* absolute */
++
++#define SENSOR_BASE sensor_QueryInterface, sensor_AddRef, sensor_Release, sensor_GetIids, sensor_GetRuntimeClassName, sensor_GetTrustLevel
++
++static const void *const sensor_vtbl[] =
++{
++    SENSOR_BASE, sensor_GetCurrentReading, sensor_get_MinimumReportInterval, sensor_put_ReportInterval,
++    sensor_get_ReportInterval, sensor_add_event, sensor_remove_event,
++};
++static const void *const simple_sensor_vtbl[] = { SENSOR_BASE, sensor_GetCurrentOrientation, sensor_add_event, sensor_remove_event };
++static const void *const sensor2_vtbl[] = { SENSOR_BASE, sensor2_put_ReadingTransform, sensor2_get_ReadingTransform, sensor2_get_ReadingType };
++
++/* a new sample from the controller: tell the handlers */
++static void sensor_sample( const struct imu_sample *sample, void *context )
++{
++    struct sensor *s = context;
++    void *handlers[MAX_HANDLERS];
++    struct value_object *args = NULL;
++    UINT i, count = 0;
++
++    EnterCriticalSection( &s->cs );
++    for (i = 0; i < MAX_HANDLERS; i++)
++        if (s->handlers[i].handler)
++        {
++            handlers[count] = s->handlers[i].handler;
++            ((struct handler_vtbl *)*(void **)handlers[count++])->AddRef( s->handlers[i].handler );
++        }
++    LeaveCriticalSection( &s->cs );
++    if (!count) return;
++
++    if (s->type == SENSOR_SIMPLE)
++    {
++        int orientation = simple_orientation( sample );
++
++        if (orientation != s->last_orientation && (args = vo_create( simple_args_vtbl, types[s->type].args_iid, types[s->type].args_class )))
++        {
++            s->last_orientation = orientation;
++            args->v[0] = orientation;
++            args->time = sample->time;
++        }
++    }
++    else if ((args = vo_create( reading_args_vtbl, types[s->type].args_iid, types[s->type].args_class )))
++    {
++        if (!(args->child[0] = make_reading( s->type, sample ))) { vo_Release( args ); args = NULL; }
++    }
++    for (i = 0; i < count; i++)
++    {
++        if (args) ((struct handler_vtbl *)*(void **)handlers[i])->Invoke( handlers[i], &s->views[0], args );
++        ((struct handler_vtbl *)*(void **)handlers[i])->Release( handlers[i] );
++    }
++    if (args) vo_Release( args );
++}
++
++static HRESULT sensor_default( enum sensor_type type, void **value )
++{
++    struct sensor *s;
++
++    *value = NULL;
++    if (!imu_present()) return S_OK;     /* no controller with a motion sensor: no such sensor */
++    if (!(s = calloc( 1, sizeof(*s) ))) return E_OUTOFMEMORY;
++    s->views[0].vtbl = type == SENSOR_SIMPLE ? simple_sensor_vtbl : sensor_vtbl;
++    s->views[1].vtbl = sensor2_vtbl;
++    s->views[0].sensor = s->views[1].sensor = s;
++    s->ref = 1;
++    s->type = type;
++    s->last_orientation = -1;
++    InitializeCriticalSection( &s->cs );
++    imu_register( sensor_sample, s );
++    *value = &s->views[0];
++    return S_OK;
++}
++
++/* ---- the activation factories and their statics ---- */
++
++struct sfactory;
++
++struct statics_view
++{
++    const void *const *vtbl;
++    struct sfactory *factory;
++};
++
++#define MAX_STATICS 4
++struct sfactory
++{
++    IActivationFactory IActivationFactory_iface;
++    enum sensor_type type;
++    const GUID *iids[MAX_STATICS];
++    const void *const *vtbls[MAX_STATICS];
++    struct statics_view views[MAX_STATICS];
++};
++
++static inline struct sfactory *factory_of_view( void *iface ) { return ((struct statics_view *)iface)->factory; }
++
++static HRESULT WINAPI sfactory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct sfactory *f = CONTAINING_RECORD( iface, struct sfactory, IActivationFactory_iface );
++    UINT i;
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IActivationFactory ))
++    {
++        *out = iface;
++        return S_OK;
++    }
++    for (i = 0; i < MAX_STATICS; i++)
++        if (f->iids[i] && IsEqualGUID( iid, f->iids[i] ))
++        {
++            *out = &f->views[i];
++            return S_OK;
++        }
++    *out = NULL;
++    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    return E_NOINTERFACE;
++}
++static ULONG WINAPI sfactory_AddRef( IActivationFactory *iface ) { return 2; }
++static ULONG WINAPI sfactory_Release( IActivationFactory *iface ) { return 1; }
++static HRESULT WINAPI sfactory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI sfactory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI sfactory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++static HRESULT WINAPI sfactory_ActivateInstance( IActivationFactory *iface, IInspectable **instance ) { *instance = NULL; return E_NOTIMPL; }
++
++static const IActivationFactoryVtbl sfactory_vtbl =
++{
++    sfactory_QueryInterface, sfactory_AddRef, sfactory_Release, sfactory_GetIids, sfactory_GetRuntimeClassName,
++    sfactory_GetTrustLevel, sfactory_ActivateInstance,
++};
++
++static HRESULT WINAPI statics_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    return sfactory_QueryInterface( &factory_of_view( iface )->IActivationFactory_iface, iid, out );
++}
++static ULONG WINAPI statics_AddRef( void *iface ) { return 2; }
++static ULONG WINAPI statics_Release( void *iface ) { return 1; }
++static HRESULT WINAPI statics_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI statics_GetRuntimeClassName( void *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI statics_GetTrustLevel( void *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++/* GetDefault and its variants: the optional arguments (reading type, optimization goal) don't change the answer */
++static HRESULT WINAPI statics_default0( void *iface, void **value ) { return sensor_default( factory_of_view( iface )->type, value ); }
++static HRESULT WINAPI statics_default1( void *iface, UINT_PTR a, void **value ) { return sensor_default( factory_of_view( iface )->type, value ); }
++static HRESULT WINAPI statics_default2( void *iface, UINT_PTR a, UINT_PTR b, void **value ) { return sensor_default( factory_of_view( iface )->type, value ); }
++
++/* device selectors and FromIdAsync: sensors aren't enumerated as devices */
++static HRESULT WINAPI statics_unsupported1( void *iface, void **value ) { *value = NULL; return E_NOTIMPL; }
++static HRESULT WINAPI statics_unsupported2( void *iface, UINT_PTR a, void **value ) { *value = NULL; return E_NOTIMPL; }
++static HRESULT WINAPI statics_unsupported3( void *iface, UINT_PTR a, UINT_PTR b, void **value ) { *value = NULL; return E_NOTIMPL; }
++
++#define STATICS_BASE statics_QueryInterface, statics_AddRef, statics_Release, statics_GetIids, statics_GetRuntimeClassName, statics_GetTrustLevel
++static const void *const statics1_vtbl[] = { STATICS_BASE, statics_default0 };
++static const void *const relative_statics_vtbl[] = { STATICS_BASE, statics_default0 };       /* GetDefaultForRelativeReadings */
++static const void *const typed_statics_vtbl[] = { STATICS_BASE, statics_default1 };           /* with a reading type */
++static const void *const typed_goal_statics_vtbl[] = { STATICS_BASE, statics_default1, statics_default2 };
++static const void *const selector_statics_vtbl[] = { STATICS_BASE, statics_unsupported1, statics_unsupported2 };   /* GetDeviceSelector(), FromIdAsync */
++static const void *const typed_selector_statics_vtbl[] = { STATICS_BASE, statics_unsupported2, statics_unsupported2 };
++static const void *const orient_selector_statics_vtbl[] =
++    { STATICS_BASE, statics_unsupported2, statics_unsupported3, statics_unsupported2 };
++
++static struct sfactory factories[SENSOR_COUNT];
++static INIT_ONCE factories_once = INIT_ONCE_STATIC_INIT;
++
++static void setup_factory( struct sfactory *f, enum sensor_type type, UINT count, const GUID *const *iids, const void *const *const *vtbls )
++{
++    UINT i;
++
++    f->IActivationFactory_iface.lpVtbl = &sfactory_vtbl;
++    f->type = type;
++    for (i = 0; i < count; i++)
++    {
++        f->iids[i] = iids[i];
++        f->vtbls[i] = vtbls[i];
++        f->views[i].vtbl = vtbls[i];
++        f->views[i].factory = f;
++    }
++}
++
++static BOOL CALLBACK init_factories( INIT_ONCE *once, void *param, void **context )
++{
++    const GUID *gyro_iids[] = { &IID_IGyrometerStatics, &IID_IGyrometerStatics2 };
++    const void *const *gyro_vtbls[] = { statics1_vtbl, selector_statics_vtbl };
++    const GUID *incl_iids[] = { &IID_IInclinometerStatics, &IID_IInclinometerStatics2, &IID_IInclinometerStatics3, &IID_IInclinometerStatics4 };
++    const void *const *incl_vtbls[] = { statics1_vtbl, relative_statics_vtbl, typed_statics_vtbl, typed_selector_statics_vtbl };
++    const GUID *orient_iids[] = { &IID_IOrientationSensorStatics, &IID_IOrientationSensorStatics2, &IID_IOrientationSensorStatics3,
++                                  &IID_IOrientationSensorStatics4 };
++    const void *const *orient_vtbls[] = { statics1_vtbl, relative_statics_vtbl, typed_goal_statics_vtbl, orient_selector_statics_vtbl };
++    const GUID *simple_iids[] = { &IID_ISimpleOrientationSensorStatics, &IID_ISimpleOrientationSensorStatics2 };
++    const void *const *simple_vtbls[] = { statics1_vtbl, selector_statics_vtbl };
++
++    setup_factory( &factories[SENSOR_GYRO], SENSOR_GYRO, 2, gyro_iids, gyro_vtbls );
++    setup_factory( &factories[SENSOR_INCLINOMETER], SENSOR_INCLINOMETER, 4, incl_iids, incl_vtbls );
++    setup_factory( &factories[SENSOR_ORIENTATION], SENSOR_ORIENTATION, 4, orient_iids, orient_vtbls );
++    setup_factory( &factories[SENSOR_SIMPLE], SENSOR_SIMPLE, 2, simple_iids, simple_vtbls );
++    return TRUE;
++}
++
++/* the activation factory of one of these classes, or NULL */
++IActivationFactory *motion_sensor_factory( const WCHAR *name )
++{
++    UINT i;
++
++    InitOnceExecuteOnce( &factories_once, init_factories, NULL, NULL );
++    for (i = 0; i < SENSOR_COUNT; i++)
++        if (!wcscmp( name, types[i].name )) return &factories[i].IActivationFactory_iface;
++    return NULL;
++}
+diff --git a/dlls/wpnapps/sensors_more.idl b/dlls/wpnapps/sensors_more.idl
+new file mode 100644
+index 0000000..fb47953
+--- /dev/null
++++ b/dlls/wpnapps/sensors_more.idl
+@@ -0,0 +1,852 @@
++/*
++ * Windows.Devices.Sensors beyond the accelerometer (Wine's headers have only that): Gyrometer, Inclinometer,
++ * OrientationSensor and SimpleOrientationSensor. Generated with scripts/winmd2idl.py.
++ */
++
++#pragma makedep header
++
++#ifdef __WIDL__
++#pragma winrt ns_prefix
++#endif
++
++import "inspectable.idl";
++import "asyncinfo.idl";
++import "eventtoken.idl";
++import "windowscontracts.idl";
++import "windows.foundation.idl";
++import "windows.graphics.display.idl";
++
++
++namespace Windows.Devices.Sensors {
++    runtimeclass Gyrometer;
++    runtimeclass GyrometerDataThreshold;
++    runtimeclass GyrometerReading;
++    runtimeclass GyrometerReadingChangedEventArgs;
++    interface IGyrometer;
++    interface IGyrometer2;
++    interface IGyrometer3;
++    interface IGyrometer4;
++    interface IGyrometerDataThreshold;
++    interface IGyrometerDeviceId;
++    interface IGyrometerReading;
++    interface IGyrometerReading2;
++    interface IGyrometerReadingChangedEventArgs;
++    interface IGyrometerStatics;
++    interface IGyrometerStatics2;
++    interface IInclinometer;
++    interface IInclinometer2;
++    interface IInclinometer3;
++    interface IInclinometer4;
++    interface IInclinometerDataThreshold;
++    interface IInclinometerDeviceId;
++    interface IInclinometerReading;
++    interface IInclinometerReading2;
++    interface IInclinometerReadingChangedEventArgs;
++    interface IInclinometerReadingYawAccuracy;
++    interface IInclinometerStatics;
++    interface IInclinometerStatics2;
++    interface IInclinometerStatics3;
++    interface IInclinometerStatics4;
++    interface IOrientationSensor;
++    interface IOrientationSensor2;
++    interface IOrientationSensor3;
++    interface IOrientationSensorDeviceId;
++    interface IOrientationSensorReading;
++    interface IOrientationSensorReading2;
++    interface IOrientationSensorReadingChangedEventArgs;
++    interface IOrientationSensorReadingYawAccuracy;
++    interface IOrientationSensorStatics;
++    interface IOrientationSensorStatics2;
++    interface IOrientationSensorStatics3;
++    interface IOrientationSensorStatics4;
++    interface ISensorQuaternion;
++    interface ISensorRotationMatrix;
++    interface ISimpleOrientationSensor;
++    interface ISimpleOrientationSensor2;
++    interface ISimpleOrientationSensorDeviceId;
++    interface ISimpleOrientationSensorOrientationChangedEventArgs;
++    interface ISimpleOrientationSensorStatics;
++    interface ISimpleOrientationSensorStatics2;
++    runtimeclass Inclinometer;
++    runtimeclass InclinometerDataThreshold;
++    runtimeclass InclinometerReading;
++    runtimeclass InclinometerReadingChangedEventArgs;
++    typedef enum MagnetometerAccuracy MagnetometerAccuracy;
++    runtimeclass OrientationSensor;
++    runtimeclass OrientationSensorReading;
++    runtimeclass OrientationSensorReadingChangedEventArgs;
++    typedef enum SensorOptimizationGoal SensorOptimizationGoal;
++    runtimeclass SensorQuaternion;
++    typedef enum SensorReadingType SensorReadingType;
++    runtimeclass SensorRotationMatrix;
++    typedef enum SimpleOrientation SimpleOrientation;
++    runtimeclass SimpleOrientationSensor;
++    runtimeclass SimpleOrientationSensorOrientationChangedEventArgs;
++}
++
++namespace Windows.UI.Xaml {
++    declare {
++        interface Windows.Foundation.TypedEventHandler<Windows.Devices.Sensors.Gyrometer *, Windows.Devices.Sensors.GyrometerReadingChangedEventArgs *>;
++        interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Devices.Sensors.Gyrometer *>;
++        interface Windows.Foundation.IAsyncOperation<Windows.Devices.Sensors.Gyrometer *>;
++        interface Windows.Foundation.IReference<Windows.Foundation.TimeSpan>;
++        interface Windows.Foundation.Collections.IKeyValuePair<HSTRING, IInspectable *>;
++        interface Windows.Foundation.Collections.IIterator<Windows.Foundation.Collections.IKeyValuePair<HSTRING, IInspectable *> *>;
++        interface Windows.Foundation.Collections.IIterable<Windows.Foundation.Collections.IKeyValuePair<HSTRING, IInspectable *> *>;
++        interface Windows.Foundation.Collections.IMapView<HSTRING, IInspectable *>;
++        interface Windows.Foundation.TypedEventHandler<Windows.Devices.Sensors.Inclinometer *, Windows.Devices.Sensors.InclinometerReadingChangedEventArgs *>;
++        interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Devices.Sensors.Inclinometer *>;
++        interface Windows.Foundation.IAsyncOperation<Windows.Devices.Sensors.Inclinometer *>;
++        interface Windows.Foundation.TypedEventHandler<Windows.Devices.Sensors.OrientationSensor *, Windows.Devices.Sensors.OrientationSensorReadingChangedEventArgs *>;
++        interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Devices.Sensors.OrientationSensor *>;
++        interface Windows.Foundation.IAsyncOperation<Windows.Devices.Sensors.OrientationSensor *>;
++        interface Windows.Foundation.TypedEventHandler<Windows.Devices.Sensors.SimpleOrientationSensor *, Windows.Devices.Sensors.SimpleOrientationSensorOrientationChangedEventArgs *>;
++        interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Devices.Sensors.SimpleOrientationSensor *>;
++        interface Windows.Foundation.IAsyncOperation<Windows.Devices.Sensors.SimpleOrientationSensor *>;
++    }
++}
++
++namespace Windows.Devices.Sensors {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum MagnetometerAccuracy
++    {
++        Unknown = 0,
++        Unreliable = 1,
++        Approximate = 2,
++        High = 3
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0)
++    ]
++    enum SensorOptimizationGoal
++    {
++        Precision = 0,
++        PowerEfficiency = 1
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum SensorReadingType
++    {
++        Absolute = 0,
++        Relative = 1
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum SimpleOrientation
++    {
++        NotRotated = 0,
++        Rotated90DegreesCounterclockwise = 1,
++        Rotated180DegreesCounterclockwise = 2,
++        Rotated270DegreesCounterclockwise = 3,
++        Faceup = 4,
++        Facedown = 5
++    };
++
++}
++
++namespace Windows.Devices.Sensors {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Devices.Sensors.Gyrometer),
++        uuid(fdb9a9c4-84b1-4ca2-9763-9b589506c70c)
++    ]
++    interface IGyrometer : IInspectable
++    {
++        HRESULT GetCurrentReading([out, retval] Windows.Devices.Sensors.GyrometerReading * *value);
++        [propget] HRESULT MinimumReportInterval([out, retval] UINT32 *value);
++        [propput] HRESULT ReportInterval([in] UINT32 value);
++        [propget] HRESULT ReportInterval([out, retval] UINT32 *value);
++        [eventadd] HRESULT ReadingChanged([in] Windows.Foundation.TypedEventHandler<Windows.Devices.Sensors.Gyrometer *, Windows.Devices.Sensors.GyrometerReadingChangedEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT ReadingChanged([in] Windows.Foundation.EventRegistrationToken token);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Devices.Sensors.Gyrometer),
++        uuid(63df2443-8ce8-41c3-ac44-8698810b557f)
++    ]
++    interface IGyrometer2 : IInspectable
++    {
++        [propput] HRESULT ReadingTransform([in] Windows.Graphics.Display.DisplayOrientations value);
++        [propget] HRESULT ReadingTransform([out, retval] Windows.Graphics.Display.DisplayOrientations *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 5.0),
++        exclusiveto(Windows.Devices.Sensors.Gyrometer),
++        uuid(5d6f88d5-8fbc-4484-914b-528adfd947b1)
++    ]
++    interface IGyrometer3 : IInspectable
++    {
++        [propput] HRESULT ReportLatency([in] UINT32 value);
++        [propget] HRESULT ReportLatency([out, retval] UINT32 *value);
++        [propget] HRESULT MaxBatchSize([out, retval] UINT32 *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 10.0),
++        exclusiveto(Windows.Devices.Sensors.Gyrometer),
++        uuid(0628a60c-4c4b-5096-94e6-c356df68bef7)
++    ]
++    interface IGyrometer4 : IInspectable
++    {
++        [propget] HRESULT ReportThreshold([out, retval] Windows.Devices.Sensors.GyrometerDataThreshold * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 10.0),
++        exclusiveto(Windows.Devices.Sensors.GyrometerDataThreshold),
++        uuid(8648b31e-6e52-5259-bbad-242a69dc38c8)
++    ]
++    interface IGyrometerDataThreshold : IInspectable
++    {
++        [propget] HRESULT XAxisInDegreesPerSecond([out, retval] DOUBLE *value);
++        [propput] HRESULT XAxisInDegreesPerSecond([in] DOUBLE value);
++        [propget] HRESULT YAxisInDegreesPerSecond([out, retval] DOUBLE *value);
++        [propput] HRESULT YAxisInDegreesPerSecond([in] DOUBLE value);
++        [propget] HRESULT ZAxisInDegreesPerSecond([out, retval] DOUBLE *value);
++        [propput] HRESULT ZAxisInDegreesPerSecond([in] DOUBLE value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Devices.Sensors.Gyrometer),
++        uuid(1ee5e978-89a2-4275-9e95-7126f4708760)
++    ]
++    interface IGyrometerDeviceId : IInspectable
++    {
++        [propget] HRESULT DeviceId([out, retval] HSTRING *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Devices.Sensors.GyrometerReading),
++        uuid(b3d6de5c-1ee4-456f-9de7-e2493b5c8e03)
++    ]
++    interface IGyrometerReading : IInspectable
++    {
++        [propget] HRESULT Timestamp([out, retval] Windows.Foundation.DateTime *value);
++        [propget] HRESULT AngularVelocityX([out, retval] DOUBLE *value);
++        [propget] HRESULT AngularVelocityY([out, retval] DOUBLE *value);
++        [propget] HRESULT AngularVelocityZ([out, retval] DOUBLE *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 5.0),
++        exclusiveto(Windows.Devices.Sensors.GyrometerReading),
++        uuid(16afe13c-2b89-44bb-822b-d1e1556ff09b)
++    ]
++    interface IGyrometerReading2 : IInspectable
++    {
++        [propget] HRESULT PerformanceCount([out, retval] Windows.Foundation.IReference<Windows.Foundation.TimeSpan> * *value);
++        [propget] HRESULT Properties([out, retval] Windows.Foundation.Collections.IMapView<HSTRING, IInspectable *> * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Devices.Sensors.GyrometerReadingChangedEventArgs),
++        uuid(0fdf1895-6f9e-42ce-8d58-388c0ab8356d)
++    ]
++    interface IGyrometerReadingChangedEventArgs : IInspectable
++    {
++        [propget] HRESULT Reading([out, retval] Windows.Devices.Sensors.GyrometerReading * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Devices.Sensors.Gyrometer),
++        uuid(83b6e7c9-e49d-4b39-86e6-cd554be4c5c1)
++    ]
++    interface IGyrometerStatics : IInspectable
++    {
++        HRESULT GetDefault([out, retval] Windows.Devices.Sensors.Gyrometer * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 5.0),
++        exclusiveto(Windows.Devices.Sensors.Gyrometer),
++        uuid(ef83f7a1-d700-4204-9613-79c6b161df4e)
++    ]
++    interface IGyrometerStatics2 : IInspectable
++    {
++        HRESULT GetDeviceSelector([out, retval] HSTRING *value);
++        HRESULT FromIdAsync([in] HSTRING deviceId, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Devices.Sensors.Gyrometer *> * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Devices.Sensors.Inclinometer),
++        uuid(2648ca6f-2286-406f-9161-f0c4bd806ebf)
++    ]
++    interface IInclinometer : IInspectable
++    {
++        HRESULT GetCurrentReading([out, retval] Windows.Devices.Sensors.InclinometerReading * *value);
++        [propget] HRESULT MinimumReportInterval([out, retval] UINT32 *value);
++        [propput] HRESULT ReportInterval([in] UINT32 value);
++        [propget] HRESULT ReportInterval([out, retval] UINT32 *value);
++        [eventadd] HRESULT ReadingChanged([in] Windows.Foundation.TypedEventHandler<Windows.Devices.Sensors.Inclinometer *, Windows.Devices.Sensors.InclinometerReadingChangedEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT ReadingChanged([in] Windows.Foundation.EventRegistrationToken token);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Devices.Sensors.Inclinometer),
++        uuid(029f3393-28b2-45f8-bb16-61e86a7fae6e)
++    ]
++    interface IInclinometer2 : IInspectable
++    {
++        [propput] HRESULT ReadingTransform([in] Windows.Graphics.Display.DisplayOrientations value);
++        [propget] HRESULT ReadingTransform([out, retval] Windows.Graphics.Display.DisplayOrientations *value);
++        [propget] HRESULT ReadingType([out, retval] Windows.Devices.Sensors.SensorReadingType *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 5.0),
++        exclusiveto(Windows.Devices.Sensors.Inclinometer),
++        uuid(3a095004-d765-4384-a3d7-0283f3abe6ae)
++    ]
++    interface IInclinometer3 : IInspectable
++    {
++        [propput] HRESULT ReportLatency([in] UINT32 value);
++        [propget] HRESULT ReportLatency([out, retval] UINT32 *value);
++        [propget] HRESULT MaxBatchSize([out, retval] UINT32 *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 10.0),
++        exclusiveto(Windows.Devices.Sensors.Inclinometer),
++        uuid(43852618-8fca-548e-bbf5-5c50412b6aa4)
++    ]
++    interface IInclinometer4 : IInspectable
++    {
++        [propget] HRESULT ReportThreshold([out, retval] Windows.Devices.Sensors.InclinometerDataThreshold * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 10.0),
++        exclusiveto(Windows.Devices.Sensors.InclinometerDataThreshold),
++        uuid(f80a4783-7bfe-545e-bb60-a0ebc47bd2fb)
++    ]
++    interface IInclinometerDataThreshold : IInspectable
++    {
++        [propget] HRESULT PitchInDegrees([out, retval] FLOAT *value);
++        [propput] HRESULT PitchInDegrees([in] FLOAT value);
++        [propget] HRESULT RollInDegrees([out, retval] FLOAT *value);
++        [propput] HRESULT RollInDegrees([in] FLOAT value);
++        [propget] HRESULT YawInDegrees([out, retval] FLOAT *value);
++        [propput] HRESULT YawInDegrees([in] FLOAT value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Devices.Sensors.Inclinometer),
++        uuid(01e91982-41ff-4406-ae83-62210ff16fe3)
++    ]
++    interface IInclinometerDeviceId : IInspectable
++    {
++        [propget] HRESULT DeviceId([out, retval] HSTRING *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Devices.Sensors.InclinometerReading),
++        uuid(9f44f055-b6f6-497f-b127-1a775e501458)
++    ]
++    interface IInclinometerReading : IInspectable
++    {
++        [propget] HRESULT Timestamp([out, retval] Windows.Foundation.DateTime *value);
++        [propget] HRESULT PitchDegrees([out, retval] FLOAT *value);
++        [propget] HRESULT RollDegrees([out, retval] FLOAT *value);
++        [propget] HRESULT YawDegrees([out, retval] FLOAT *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 5.0),
++        exclusiveto(Windows.Devices.Sensors.InclinometerReading),
++        uuid(4f164781-e90b-4658-8915-0103e08a805a)
++    ]
++    interface IInclinometerReading2 : IInspectable
++    {
++        [propget] HRESULT PerformanceCount([out, retval] Windows.Foundation.IReference<Windows.Foundation.TimeSpan> * *value);
++        [propget] HRESULT Properties([out, retval] Windows.Foundation.Collections.IMapView<HSTRING, IInspectable *> * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Devices.Sensors.InclinometerReadingChangedEventArgs),
++        uuid(4ae91dc1-e7eb-4938-8511-ae0d6b440438)
++    ]
++    interface IInclinometerReadingChangedEventArgs : IInspectable
++    {
++        [propget] HRESULT Reading([out, retval] Windows.Devices.Sensors.InclinometerReading * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Devices.Sensors.InclinometerReading),
++        uuid(b453e880-1fe3-4986-a257-e6ece2723949)
++    ]
++    interface IInclinometerReadingYawAccuracy : IInspectable
++    {
++        [propget] HRESULT YawAccuracy([out, retval] Windows.Devices.Sensors.MagnetometerAccuracy *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Devices.Sensors.Inclinometer),
++        uuid(f22ec551-9c30-453a-8b49-3c3eeb33cb61)
++    ]
++    interface IInclinometerStatics : IInspectable
++    {
++        HRESULT GetDefault([out, retval] Windows.Devices.Sensors.Inclinometer * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Devices.Sensors.Inclinometer),
++        uuid(043f9775-6a1e-499c-86e0-638c1a864b00)
++    ]
++    interface IInclinometerStatics2 : IInspectable
++    {
++        HRESULT GetDefaultForRelativeReadings([out, retval] Windows.Devices.Sensors.Inclinometer * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        exclusiveto(Windows.Devices.Sensors.Inclinometer),
++        uuid(bd9a4280-b91a-4829-9392-abc0b6bdf2b4)
++    ]
++    interface IInclinometerStatics3 : IInspectable
++    {
++        [overload("GetDefault")] HRESULT GetDefaultWithSensorReadingType([in] Windows.Devices.Sensors.SensorReadingType sensorReadingtype, [out, retval] Windows.Devices.Sensors.Inclinometer * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 5.0),
++        exclusiveto(Windows.Devices.Sensors.Inclinometer),
++        uuid(e8ba96f9-6e85-4a83-aed0-d7cdcc9856c8)
++    ]
++    interface IInclinometerStatics4 : IInspectable
++    {
++        HRESULT GetDeviceSelector([in] Windows.Devices.Sensors.SensorReadingType readingType, [out, retval] HSTRING *value);
++        HRESULT FromIdAsync([in] HSTRING deviceId, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Devices.Sensors.Inclinometer *> * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Devices.Sensors.OrientationSensor),
++        uuid(5e354635-cf6b-4c63-abd8-10252b0bf6ec)
++    ]
++    interface IOrientationSensor : IInspectable
++    {
++        HRESULT GetCurrentReading([out, retval] Windows.Devices.Sensors.OrientationSensorReading * *value);
++        [propget] HRESULT MinimumReportInterval([out, retval] UINT32 *value);
++        [propput] HRESULT ReportInterval([in] UINT32 value);
++        [propget] HRESULT ReportInterval([out, retval] UINT32 *value);
++        [eventadd] HRESULT ReadingChanged([in] Windows.Foundation.TypedEventHandler<Windows.Devices.Sensors.OrientationSensor *, Windows.Devices.Sensors.OrientationSensorReadingChangedEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT ReadingChanged([in] Windows.Foundation.EventRegistrationToken token);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Devices.Sensors.OrientationSensor),
++        uuid(0d924cf9-2f1f-49c9-8042-4a1813d67760)
++    ]
++    interface IOrientationSensor2 : IInspectable
++    {
++        [propput] HRESULT ReadingTransform([in] Windows.Graphics.Display.DisplayOrientations value);
++        [propget] HRESULT ReadingTransform([out, retval] Windows.Graphics.Display.DisplayOrientations *value);
++        [propget] HRESULT ReadingType([out, retval] Windows.Devices.Sensors.SensorReadingType *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 5.0),
++        exclusiveto(Windows.Devices.Sensors.OrientationSensor),
++        uuid(2cce578d-646b-48c5-b7ee-44fdc4c6aafd)
++    ]
++    interface IOrientationSensor3 : IInspectable
++    {
++        [propput] HRESULT ReportLatency([in] UINT32 value);
++        [propget] HRESULT ReportLatency([out, retval] UINT32 *value);
++        [propget] HRESULT MaxBatchSize([out, retval] UINT32 *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Devices.Sensors.OrientationSensor),
++        uuid(5a69b648-4c29-49ec-b28f-ea1d117b66f0)
++    ]
++    interface IOrientationSensorDeviceId : IInspectable
++    {
++        [propget] HRESULT DeviceId([out, retval] HSTRING *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Devices.Sensors.OrientationSensorReading),
++        uuid(4756c993-6595-4897-bcc6-d537ee757564)
++    ]
++    interface IOrientationSensorReading : IInspectable
++    {
++        [propget] HRESULT Timestamp([out, retval] Windows.Foundation.DateTime *value);
++        [propget] HRESULT RotationMatrix([out, retval] Windows.Devices.Sensors.SensorRotationMatrix * *value);
++        [propget] HRESULT Quaternion([out, retval] Windows.Devices.Sensors.SensorQuaternion * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 5.0),
++        exclusiveto(Windows.Devices.Sensors.OrientationSensorReading),
++        uuid(00576e5f-49f8-4c05-9e07-24fac79408c3)
++    ]
++    interface IOrientationSensorReading2 : IInspectable
++    {
++        [propget] HRESULT PerformanceCount([out, retval] Windows.Foundation.IReference<Windows.Foundation.TimeSpan> * *value);
++        [propget] HRESULT Properties([out, retval] Windows.Foundation.Collections.IMapView<HSTRING, IInspectable *> * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Devices.Sensors.OrientationSensorReadingChangedEventArgs),
++        uuid(012c1186-c3ba-46bc-ae65-7a98996cbfb8)
++    ]
++    interface IOrientationSensorReadingChangedEventArgs : IInspectable
++    {
++        [propget] HRESULT Reading([out, retval] Windows.Devices.Sensors.OrientationSensorReading * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Devices.Sensors.OrientationSensorReading),
++        uuid(d1ac9824-3f5a-49a2-bc7b-1180bc38cd2b)
++    ]
++    interface IOrientationSensorReadingYawAccuracy : IInspectable
++    {
++        [propget] HRESULT YawAccuracy([out, retval] Windows.Devices.Sensors.MagnetometerAccuracy *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Devices.Sensors.OrientationSensor),
++        uuid(10ef8712-fb4c-428a-898b-2765e409e669)
++    ]
++    interface IOrientationSensorStatics : IInspectable
++    {
++        [overload("GetDefault")] HRESULT GetDefault([out, retval] Windows.Devices.Sensors.OrientationSensor * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Devices.Sensors.OrientationSensor),
++        uuid(59da0d0b-d40a-4c71-9276-8a272a0a6619)
++    ]
++    interface IOrientationSensorStatics2 : IInspectable
++    {
++        HRESULT GetDefaultForRelativeReadings([out, retval] Windows.Devices.Sensors.OrientationSensor * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        exclusiveto(Windows.Devices.Sensors.OrientationSensor),
++        uuid(d82ce920-2777-40ff-9f59-d654b085f12f)
++    ]
++    interface IOrientationSensorStatics3 : IInspectable
++    {
++        [overload("GetDefault")] HRESULT GetDefaultWithSensorReadingType([in] Windows.Devices.Sensors.SensorReadingType sensorReadingtype, [out, retval] Windows.Devices.Sensors.OrientationSensor * *value);
++        [overload("GetDefault")] HRESULT GetDefaultWithSensorReadingTypeAndSensorOptimizationGoal([in] Windows.Devices.Sensors.SensorReadingType sensorReadingType, [in] Windows.Devices.Sensors.SensorOptimizationGoal optimizationGoal, [out, retval] Windows.Devices.Sensors.OrientationSensor * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 5.0),
++        exclusiveto(Windows.Devices.Sensors.OrientationSensor),
++        uuid(a67feb55-2c85-4b28-a0fe-58c4b20495f5)
++    ]
++    interface IOrientationSensorStatics4 : IInspectable
++    {
++        [overload("GetDeviceSelector")] HRESULT GetDeviceSelector([in] Windows.Devices.Sensors.SensorReadingType readingType, [out, retval] HSTRING *value);
++        [overload("GetDeviceSelector")] HRESULT GetDeviceSelectorWithSensorReadingTypeAndSensorOptimizationGoal([in] Windows.Devices.Sensors.SensorReadingType readingType, [in] Windows.Devices.Sensors.SensorOptimizationGoal optimizationGoal, [out, retval] HSTRING *value);
++        HRESULT FromIdAsync([in] HSTRING deviceId, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Devices.Sensors.OrientationSensor *> * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Devices.Sensors.SensorQuaternion),
++        uuid(c9c5c827-c71c-46e7-9da3-36a193b232bc)
++    ]
++    interface ISensorQuaternion : IInspectable
++    {
++        [propget] HRESULT W([out, retval] FLOAT *value);
++        [propget] HRESULT X([out, retval] FLOAT *value);
++        [propget] HRESULT Y([out, retval] FLOAT *value);
++        [propget] HRESULT Z([out, retval] FLOAT *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Devices.Sensors.SensorRotationMatrix),
++        uuid(0a3d5a67-22f4-4392-9538-65d0bd064aa6)
++    ]
++    interface ISensorRotationMatrix : IInspectable
++    {
++        [propget] HRESULT M11([out, retval] FLOAT *value);
++        [propget] HRESULT M12([out, retval] FLOAT *value);
++        [propget] HRESULT M13([out, retval] FLOAT *value);
++        [propget] HRESULT M21([out, retval] FLOAT *value);
++        [propget] HRESULT M22([out, retval] FLOAT *value);
++        [propget] HRESULT M23([out, retval] FLOAT *value);
++        [propget] HRESULT M31([out, retval] FLOAT *value);
++        [propget] HRESULT M32([out, retval] FLOAT *value);
++        [propget] HRESULT M33([out, retval] FLOAT *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Devices.Sensors.SimpleOrientationSensor),
++        uuid(5ff53856-214a-4dee-a3f9-616f1ab06ffd)
++    ]
++    interface ISimpleOrientationSensor : IInspectable
++    {
++        HRESULT GetCurrentOrientation([out, retval] Windows.Devices.Sensors.SimpleOrientation *value);
++        [eventadd] HRESULT OrientationChanged([in] Windows.Foundation.TypedEventHandler<Windows.Devices.Sensors.SimpleOrientationSensor *, Windows.Devices.Sensors.SimpleOrientationSensorOrientationChangedEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT OrientationChanged([in] Windows.Foundation.EventRegistrationToken token);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Devices.Sensors.SimpleOrientationSensor),
++        uuid(a277a798-8870-453e-8bd6-b8f5d8d7941b)
++    ]
++    interface ISimpleOrientationSensor2 : IInspectable
++    {
++        [propput] HRESULT ReadingTransform([in] Windows.Graphics.Display.DisplayOrientations value);
++        [propget] HRESULT ReadingTransform([out, retval] Windows.Graphics.Display.DisplayOrientations *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Devices.Sensors.SimpleOrientationSensor),
++        uuid(fbc00acb-3b76-41f6-8091-30efe646d3cf)
++    ]
++    interface ISimpleOrientationSensorDeviceId : IInspectable
++    {
++        [propget] HRESULT DeviceId([out, retval] HSTRING *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Devices.Sensors.SimpleOrientationSensorOrientationChangedEventArgs),
++        uuid(bcd5c660-23d4-4b4c-a22e-ba81ade0c601)
++    ]
++    interface ISimpleOrientationSensorOrientationChangedEventArgs : IInspectable
++    {
++        [propget] HRESULT Timestamp([out, retval] Windows.Foundation.DateTime *value);
++        [propget] HRESULT Orientation([out, retval] Windows.Devices.Sensors.SimpleOrientation *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Devices.Sensors.SimpleOrientationSensor),
++        uuid(72ed066f-70aa-40c6-9b1b-3433f7459b4e)
++    ]
++    interface ISimpleOrientationSensorStatics : IInspectable
++    {
++        HRESULT GetDefault([out, retval] Windows.Devices.Sensors.SimpleOrientationSensor * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 7.0),
++        exclusiveto(Windows.Devices.Sensors.SimpleOrientationSensor),
++        uuid(848f9c7f-b138-4e11-8910-a2a2a3b56d83)
++    ]
++    interface ISimpleOrientationSensorStatics2 : IInspectable
++    {
++        HRESULT GetDeviceSelector([out, retval] HSTRING *value);
++        HRESULT FromIdAsync([in] HSTRING deviceId, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Devices.Sensors.SimpleOrientationSensor *> * *value);
++    }
++
++}
++
++namespace Windows.Devices.Sensors {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        static(Windows.Devices.Sensors.IGyrometerStatics, Windows.Foundation.UniversalApiContract, 1.0),
++        static(Windows.Devices.Sensors.IGyrometerStatics2, Windows.Foundation.UniversalApiContract, 5.0),
++        threading(both)
++    ]
++    runtimeclass Gyrometer
++    {
++        [default] interface Windows.Devices.Sensors.IGyrometer;
++        [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Devices.Sensors.IGyrometerDeviceId;
++        [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Devices.Sensors.IGyrometer2;
++        [contract(Windows.Foundation.UniversalApiContract, 5.0)] interface Windows.Devices.Sensors.IGyrometer3;
++        [contract(Windows.Foundation.UniversalApiContract, 10.0)] interface Windows.Devices.Sensors.IGyrometer4;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        threading(both)
++    ]
++    runtimeclass GyrometerReading
++    {
++        [default] interface Windows.Devices.Sensors.IGyrometerReading;
++        [contract(Windows.Foundation.UniversalApiContract, 5.0)] interface Windows.Devices.Sensors.IGyrometerReading2;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        threading(both)
++    ]
++    runtimeclass GyrometerReadingChangedEventArgs
++    {
++        [default] interface Windows.Devices.Sensors.IGyrometerReadingChangedEventArgs;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        static(Windows.Devices.Sensors.IInclinometerStatics, Windows.Foundation.UniversalApiContract, 1.0),
++        static(Windows.Devices.Sensors.IInclinometerStatics2, Windows.Foundation.UniversalApiContract, 1.0),
++        static(Windows.Devices.Sensors.IInclinometerStatics3, Windows.Foundation.UniversalApiContract, 3.0),
++        static(Windows.Devices.Sensors.IInclinometerStatics4, Windows.Foundation.UniversalApiContract, 5.0),
++        threading(both)
++    ]
++    runtimeclass Inclinometer
++    {
++        [default] interface Windows.Devices.Sensors.IInclinometer;
++        [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Devices.Sensors.IInclinometerDeviceId;
++        [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Devices.Sensors.IInclinometer2;
++        [contract(Windows.Foundation.UniversalApiContract, 5.0)] interface Windows.Devices.Sensors.IInclinometer3;
++        [contract(Windows.Foundation.UniversalApiContract, 10.0)] interface Windows.Devices.Sensors.IInclinometer4;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        threading(both)
++    ]
++    runtimeclass InclinometerReading
++    {
++        [default] interface Windows.Devices.Sensors.IInclinometerReading;
++        [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Devices.Sensors.IInclinometerReadingYawAccuracy;
++        [contract(Windows.Foundation.UniversalApiContract, 5.0)] interface Windows.Devices.Sensors.IInclinometerReading2;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        threading(both)
++    ]
++    runtimeclass InclinometerReadingChangedEventArgs
++    {
++        [default] interface Windows.Devices.Sensors.IInclinometerReadingChangedEventArgs;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        static(Windows.Devices.Sensors.IOrientationSensorStatics, Windows.Foundation.UniversalApiContract, 1.0),
++        static(Windows.Devices.Sensors.IOrientationSensorStatics2, Windows.Foundation.UniversalApiContract, 1.0),
++        static(Windows.Devices.Sensors.IOrientationSensorStatics3, Windows.Foundation.UniversalApiContract, 3.0),
++        static(Windows.Devices.Sensors.IOrientationSensorStatics4, Windows.Foundation.UniversalApiContract, 5.0),
++        threading(both)
++    ]
++    runtimeclass OrientationSensor
++    {
++        [default] interface Windows.Devices.Sensors.IOrientationSensor;
++        [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Devices.Sensors.IOrientationSensorDeviceId;
++        [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Devices.Sensors.IOrientationSensor2;
++        [contract(Windows.Foundation.UniversalApiContract, 5.0)] interface Windows.Devices.Sensors.IOrientationSensor3;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        threading(both)
++    ]
++    runtimeclass OrientationSensorReading
++    {
++        [default] interface Windows.Devices.Sensors.IOrientationSensorReading;
++        [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Devices.Sensors.IOrientationSensorReadingYawAccuracy;
++        [contract(Windows.Foundation.UniversalApiContract, 5.0)] interface Windows.Devices.Sensors.IOrientationSensorReading2;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        threading(both)
++    ]
++    runtimeclass OrientationSensorReadingChangedEventArgs
++    {
++        [default] interface Windows.Devices.Sensors.IOrientationSensorReadingChangedEventArgs;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        static(Windows.Devices.Sensors.ISimpleOrientationSensorStatics, Windows.Foundation.UniversalApiContract, 1.0),
++        static(Windows.Devices.Sensors.ISimpleOrientationSensorStatics2, Windows.Foundation.UniversalApiContract, 7.0),
++        threading(both)
++    ]
++    runtimeclass SimpleOrientationSensor
++    {
++        [default] interface Windows.Devices.Sensors.ISimpleOrientationSensor;
++        [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Devices.Sensors.ISimpleOrientationSensorDeviceId;
++        [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Devices.Sensors.ISimpleOrientationSensor2;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        threading(both)
++    ]
++    runtimeclass SimpleOrientationSensorOrientationChangedEventArgs
++    {
++        [default] interface Windows.Devices.Sensors.ISimpleOrientationSensorOrientationChangedEventArgs;
++    }
++
++}
++
++namespace Windows.Devices.Sensors {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 10.0)
++    ]
++    runtimeclass GyrometerDataThreshold
++    {
++        [default] interface Windows.Devices.Sensors.IGyrometerDataThreshold;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 10.0)
++    ]
++    runtimeclass InclinometerDataThreshold
++    {
++        [default] interface Windows.Devices.Sensors.IInclinometerDataThreshold;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass SensorQuaternion
++    {
++        [default] interface Windows.Devices.Sensors.ISensorQuaternion;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass SensorRotationMatrix
++    {
++        [default] interface Windows.Devices.Sensors.ISensorRotationMatrix;
++    }
++
++}
++
