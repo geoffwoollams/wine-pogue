@@ -357,13 +357,15 @@ patches/wine/   patches against the wine-11.23 tag (apply in order with git appl
                 CreateFileAsync make missing parent folders, GetFoldersAsync/GetFilesAsync/GetItemsAsync, and
                 IStorageItemProperties (launch data such as mcg\user_data\Guest\launch_data was never written), 0118
                 IStorageFolder2.TryGetItemAsync (their ad-consent files), GetItemAsync and deleting a folder
-                0143-0149 for Despicable Me: Minion Rush (32-bit, Windows 8.1): compiled XAML version 1 (XBF 1.0),
+                0143-0152 for Despicable Me: Minion Rush (32-bit, Windows 8.1): compiled XAML version 1 (XBF 1.0),
                 ConnectionProfile.NetworkAdapter, ThreadPoolTimer's TimerDestroyedHandler (the C++ runtime's PPL
                 timers froze waiting for it), managed WinRT components built from the package's .winmd files
                 (replacing the Asphalt 7-only stand-ins) with PasswordVault and offline Facebook/MSN stand-ins,
                 symmetric encryption (AES and others) in Windows.Security.Cryptography.Core, and the package
                 publisher id made as Windows makes it (saves from a Windows install need no renaming), and manifest
-                ms-resource: names (the window title) read from resources.pri
+                ms-resource: names (the window title) read from resources.pri, FileStreamInformation,
+                the Windows 8.1 OnlineIdAuthenticator (an offline Xbox sign-in), and closing the window ending the process
+                as Windows does (the game aborted in its own shutdown)
 patches/dxvk/   patches against DXVK v3.2: CoreWindow and composition swap chains (shown in
                 the core window for XAML apps, windowless otherwise)
 docker/         build containers
