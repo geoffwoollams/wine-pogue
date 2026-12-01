@@ -460,6 +460,12 @@ def link_frameworks(package_dir, store, app_dir):
                 os.unlink(target)
             os.symlink(os.path.join(src, entry), target)
         linked.append(folder)
+        # its resources.pri, as <package name>.pri: XAML finds the files ms-appx://<package name>/... in it
+        # (WinUI's theme resources)
+        pri = os.path.join(src, "resources.pri")
+        pri_target = os.path.join(app_dir, name + ".pri")
+        if os.path.exists(pri) and not os.path.lexists(pri_target):
+            os.symlink(pri, pri_target)
         # the system DLLs this framework needs
         for dll, prefix in SYSTEM_DLLS.items():
             path = os.path.join(store, "system", dll)
