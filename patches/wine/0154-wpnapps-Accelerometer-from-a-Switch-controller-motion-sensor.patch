@@ -1,0 +1,753 @@
+Subject: wpnapps: Windows.Devices.Sensors.Accelerometer from the motion sensor of a Nintendo Switch controller
+
+- A PC has no accelerometer, so games that steer by tilt (Asphalt 7) had nothing. With a Switch Pro Controller or Joy-Con plugged in
+  (USB or Bluetooth, found through the kernel HID devices), GetDefault returns an accelerometer fed by the controller's motion sensor,
+  read from its hidraw reports (the IMU is switched on with the enable subcommand; 4096 counts per g), with ReadingChanged events,
+  GetCurrentReading, ReportInterval and ReadingTransform. Without one GetDefault answers null as before. WINE_UWP_IMU_AXES ("x,y,z",
+  "-" flips) sets which controller axis is which of the accelerometer's.
+
+diff --git a/dlls/wpnapps/Makefile.in b/dlls/wpnapps/Makefile.in
+index 2b16358..9b8299f 100644
+--- a/dlls/wpnapps/Makefile.in
++++ b/dlls/wpnapps/Makefile.in
+@@ -5,6 +5,7 @@ SOURCES = \
+ 	classes.idl \
+ 	facebook.c \
+ 	facebookruntime.idl \
++	imu.c \
+ 	main.c \
+ 	sensors.c \
+ 	password_vault.c \
+diff --git a/dlls/wpnapps/imu.c b/dlls/wpnapps/imu.c
+new file mode 100644
+index 0000000..0533471
+--- /dev/null
++++ b/dlls/wpnapps/imu.c
+@@ -0,0 +1,234 @@
++/*
++ * The motion sensor of a game controller, read from the controller's raw HID reports: Nintendo Switch Pro Controllers and
++ * Joy-Cons (USB or Bluetooth, through Linux's hid-nintendo) put three accelerometer and gyroscope samples in each report 0x30.
++ * Windows.Devices.Sensors.Accelerometer is built on it (sensors.c): a PC has no accelerometer of its own, and games that
++ * steer by tilt (Asphalt 7) then have nothing to read.
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdlib.h>
++#include <stdio.h>
++#include <string.h>
++#include <windows.h>
++
++#include "imu.h"
++
++#include <wine/debug.h>
++
++WINE_DEFAULT_DEBUG_CHANNEL(wpnapps);
++
++#define ACCEL_COUNTS_PER_G 4096.0   /* +-8 g in 16 bits */
++
++static CRITICAL_SECTION imu_cs;
++static CRITICAL_SECTION_DEBUG imu_cs_debug =
++{
++    0, 0, &imu_cs, { &imu_cs_debug.ProcessLocksList, &imu_cs_debug.ProcessLocksList },
++    0, 0, { (DWORD_PTR)(__FILE__ ": imu_cs") }
++};
++static CRITICAL_SECTION imu_cs = { &imu_cs_debug, -1, 0, 0, 0, 0 };
++
++static HANDLE device = INVALID_HANDLE_VALUE;
++static BOOL reader_running;
++static struct imu_sample latest;
++static BOOL have_sample;
++static struct { imu_callback callback; void *context; } listeners[8];
++
++/* The axes of the sample in Windows' accelerometer frame (x to the right, y toward the top, z out of the screen), from the
++ * controller's own: WINE_UWP_IMU_AXES="x,y,z" names the controller axis for each, with a "-" to flip it ("-y,x,z"). The
++ * sensor measures the reaction to gravity, which Windows reports the other way round (a device lying face up reads z = -1). */
++static void parse_axes( int index[3], int sign[3] )
++{
++    WCHAR text[64], *p = text;
++    int i;
++
++    index[0] = 0; index[1] = 1; index[2] = 2;
++    sign[0] = sign[1] = sign[2] = 1;
++    if (!GetEnvironmentVariableW( L"WINE_UWP_IMU_AXES", text, ARRAY_SIZE(text) )) return;
++    for (i = 0; i < 3 && *p; i++)
++    {
++        while (*p == ' ' || *p == ',') p++;
++        sign[i] = 1;
++        if (*p == '-') { sign[i] = -1; p++; }
++        if (*p == 'x' || *p == 'X') index[i] = 0;
++        else if (*p == 'y' || *p == 'Y') index[i] = 1;
++        else if (*p == 'z' || *p == 'Z') index[i] = 2;
++        else break;
++        p++;
++    }
++}
++
++static void deliver( const struct imu_sample *sample )
++{
++    imu_callback callbacks[8];
++    void *contexts[8];
++    UINT i, count = 0;
++
++    EnterCriticalSection( &imu_cs );
++    latest = *sample;
++    have_sample = TRUE;
++    for (i = 0; i < ARRAY_SIZE(listeners); i++)
++        if (listeners[i].callback) { callbacks[count] = listeners[i].callback; contexts[count++] = listeners[i].context; }
++    LeaveCriticalSection( &imu_cs );
++    for (i = 0; i < count; i++) callbacks[i]( sample, contexts[i] );
++}
++
++static DWORD WINAPI reader_thread( void *param )
++{
++    HANDLE file = param;
++    BYTE report[64];
++    DWORD size;
++    int index[3], sign[3];
++
++    parse_axes( index, sign );
++    TRACE( "reading the controller's motion sensor, axes %d,%d,%d signs %d,%d,%d.\n", index[0], index[1], index[2],
++           sign[0], sign[1], sign[2] );
++    while (ReadFile( file, report, sizeof(report), &size, NULL ))
++    {
++        double raw[3] = {0, 0, 0};
++        struct imu_sample sample;
++        FILETIME now;
++        int i, k;
++
++        /* the full input report: three samples of accelerometer then gyroscope axes, 16 bits each */
++        if (size < 49 || (report[0] != 0x30 && report[0] != 0x31)) continue;
++        for (k = 0; k < 3; k++)
++            for (i = 0; i < 3; i++)
++                raw[i] += (INT16)(report[13 + 12 * k + 2 * i] | (report[14 + 12 * k + 2 * i] << 8)) / ACCEL_COUNTS_PER_G / 3;
++        for (i = 0; i < 3; i++) sample.accel[i] = -sign[i] * raw[index[i]];
++        GetSystemTimeAsFileTime( &now );
++        sample.time = ((UINT64)now.dwHighDateTime << 32) | now.dwLowDateTime;
++        deliver( &sample );
++    }
++    TRACE( "the controller is gone.\n" );
++    EnterCriticalSection( &imu_cs );
++    if (device == file) device = INVALID_HANDLE_VALUE;
++    have_sample = FALSE;
++    reader_running = FALSE;
++    LeaveCriticalSection( &imu_cs );
++    CloseHandle( file );
++    return 0;
++}
++
++/* a controller with a motion sensor: its hidraw node, from the uevent files of the kernel's HID devices */
++static BOOL find_controller( WCHAR *node, SIZE_T node_len )
++{
++    unsigned int n;
++
++    for (n = 0; n < 32; n++)
++    {
++        WCHAR path[128];
++        char text[512];
++        HANDLE file;
++        DWORD size = 0;
++
++        swprintf( path, ARRAY_SIZE(path), L"\\\\?\\unix\\sys\\class\\hidraw\\hidraw%u\\device\\uevent", n );
++        file = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL );
++        if (file == INVALID_HANDLE_VALUE) continue;
++        if (!ReadFile( file, text, sizeof(text) - 1, &size, NULL )) size = 0;
++        CloseHandle( file );
++        text[size] = 0;
++        /* HID_ID=<bus>:<vendor>:<product>: Nintendo (057E) Pro Controller, Joy-Con (L and R), charging grip */
++        if (strstr( text, ":0000057E:00002009" ) || strstr( text, ":0000057E:00002006" ) ||
++            strstr( text, ":0000057E:00002007" ) || strstr( text, ":0000057E:0000200E" ))
++        {
++            swprintf( node, node_len, L"\\\\?\\unix\\dev\\hidraw%u", n );
++            return TRUE;
++        }
++    }
++    return FALSE;
++}
++
++/* The controller only puts motion data in its reports once it has been asked to (the kernel driver does so only while its own
++ * motion sensor device is in use): output report 0x01 with a neutral rumble and the subcommand 0x40, enable IMU. */
++static void enable_imu( HANDLE file )
++{
++    static const BYTE rumble[8] = { 0x00, 0x01, 0x40, 0x40, 0x00, 0x01, 0x40, 0x40 };
++    BYTE report[49] = { 0x01, 0x00 };
++    DWORD written;
++
++    memcpy( report + 2, rumble, sizeof(rumble) );
++    report[10] = 0x40;      /* enable or disable the IMU */
++    report[11] = 0x01;      /* enable */
++    if (!WriteFile( file, report, sizeof(report), &written, NULL )) WARN( "could not enable the motion sensor, error %lu.\n", GetLastError() );
++}
++
++BOOL imu_present( void )
++{
++    WCHAR node[64];
++    HANDLE file;
++
++    EnterCriticalSection( &imu_cs );
++    if (device != INVALID_HANDLE_VALUE)
++    {
++        LeaveCriticalSection( &imu_cs );
++        return TRUE;
++    }
++    LeaveCriticalSection( &imu_cs );
++
++    if (!find_controller( node, ARRAY_SIZE(node) )) return FALSE;
++    file = CreateFileW( node, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL );
++    if (file == INVALID_HANDLE_VALUE)
++    {
++        WARN( "cannot read %s, error %lu.\n", debugstr_w( node ), GetLastError() );
++        return FALSE;
++    }
++    enable_imu( file );
++    EnterCriticalSection( &imu_cs );
++    if (device != INVALID_HANDLE_VALUE || reader_running)
++    {
++        LeaveCriticalSection( &imu_cs );
++        CloseHandle( file );
++        return TRUE;
++    }
++    device = file;
++    reader_running = TRUE;
++    LeaveCriticalSection( &imu_cs );
++    CloseHandle( CreateThread( NULL, 0, reader_thread, file, 0, NULL ) );
++    TRACE( "motion sensor of the controller at %s.\n", debugstr_w( node ) );
++    return TRUE;
++}
++
++BOOL imu_latest( struct imu_sample *out )
++{
++    BOOL ok;
++
++    EnterCriticalSection( &imu_cs );
++    if ((ok = have_sample)) *out = latest;
++    LeaveCriticalSection( &imu_cs );
++    return ok;
++}
++
++void imu_register( imu_callback callback, void *context )
++{
++    UINT i;
++
++    EnterCriticalSection( &imu_cs );
++    for (i = 0; i < ARRAY_SIZE(listeners); i++)
++        if (!listeners[i].callback) { listeners[i].callback = callback; listeners[i].context = context; break; }
++    LeaveCriticalSection( &imu_cs );
++}
++
++void imu_unregister( void *context )
++{
++    UINT i;
++
++    EnterCriticalSection( &imu_cs );
++    for (i = 0; i < ARRAY_SIZE(listeners); i++)
++        if (listeners[i].callback && listeners[i].context == context) listeners[i].callback = NULL;
++    LeaveCriticalSection( &imu_cs );
++}
+diff --git a/dlls/wpnapps/imu.h b/dlls/wpnapps/imu.h
+new file mode 100644
+index 0000000..de3b87a
+--- /dev/null
++++ b/dlls/wpnapps/imu.h
+@@ -0,0 +1,17 @@
++#ifndef __WPNAPPS_IMU_H
++#define __WPNAPPS_IMU_H
++
++struct imu_sample
++{
++    double accel[3];        /* in g, in Windows' accelerometer frame */
++    UINT64 time;            /* FILETIME */
++};
++
++typedef void (*imu_callback)( const struct imu_sample *sample, void *context );
++
++extern BOOL imu_present( void );
++extern BOOL imu_latest( struct imu_sample *out );
++extern void imu_register( imu_callback callback, void *context );
++extern void imu_unregister( void *context );
++
++#endif
+diff --git a/dlls/wpnapps/sensors.c b/dlls/wpnapps/sensors.c
+index baccdac..add33b9 100644
+--- a/dlls/wpnapps/sensors.c
++++ b/dlls/wpnapps/sensors.c
+@@ -1,24 +1,41 @@
+ /*
+- * Windows.Devices.Sensors.Accelerometer: a PC has none. GetDefault answers null, as it does on a Windows PC without
+- * one, and games that steer by tilt (Asphalt 7) then use the keyboard and gamepad.
++ * Windows.Devices.Sensors.Accelerometer: a PC has none, so GetDefault answers null, as it does on a Windows PC without one -
++ * unless a game controller with a motion sensor is plugged in (imu.c): then that is the accelerometer, and games that steer
++ * by tilt (Asphalt 7) can be played by tilting the controller.
+  */
+ 
+ #define COBJMACROS
+ #include <winstring.h>
+ 
+ #include "private.h"
++#include "imu.h"
+ #include <initguid.h>
+ #define WIDL_using_Windows_Devices_Sensors
++#define WIDL_using_Windows_Foundation
++#define WIDL_using_Windows_Graphics_Display
+ #include "windows.devices.sensors.h"
+ 
+ #include <wine/debug.h>
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(wpnapps);
+ 
++/* the generated headers' long names for what the code below uses */
++typedef __x_ABI_CWindows_CFoundation_CDateTime DateTime;
++typedef __x_ABI_CWindows_CGraphics_CDisplay_CDisplayOrientations DisplayOrientations;
++#define ITypedEventHandler_Accelerometer_AccelerometerReadingChangedEventArgs \
++    __FITypedEventHandler_2_Windows__CDevices__CSensors__CAccelerometer_Windows__CDevices__CSensors__CAccelerometerReadingChangedEventArgs
++#define ITypedEventHandler_Accelerometer_AccelerometerReadingChangedEventArgs_AddRef \
++    __FITypedEventHandler_2_Windows__CDevices__CSensors__CAccelerometer_Windows__CDevices__CSensors__CAccelerometerReadingChangedEventArgs_AddRef
++#define ITypedEventHandler_Accelerometer_AccelerometerReadingChangedEventArgs_Release \
++    __FITypedEventHandler_2_Windows__CDevices__CSensors__CAccelerometer_Windows__CDevices__CSensors__CAccelerometerReadingChangedEventArgs_Release
++#define ITypedEventHandler_Accelerometer_AccelerometerReadingChangedEventArgs_Invoke \
++    __FITypedEventHandler_2_Windows__CDevices__CSensors__CAccelerometer_Windows__CDevices__CSensors__CAccelerometerReadingChangedEventArgs_Invoke
++
+ struct acc_factory
+ {
+     IActivationFactory IActivationFactory_iface;
+     IAccelerometerStatics IAccelerometerStatics_iface;
++    IAccelerometerStatics2 IAccelerometerStatics2_iface;
+ };
+ 
+ static inline struct acc_factory *impl_from_IActivationFactory( IActivationFactory *iface )
+@@ -36,6 +53,8 @@ static HRESULT WINAPI acc_factory_QueryInterface( IActivationFactory *iface, REF
+         *out = &impl->IActivationFactory_iface;
+     else if (IsEqualGUID( iid, &IID_IAccelerometerStatics ))
+         *out = &impl->IAccelerometerStatics_iface;
++    else if (IsEqualGUID( iid, &IID_IAccelerometerStatics2 ))
++        *out = &impl->IAccelerometerStatics2_iface;
+     else
+     {
+         *out = NULL;
+@@ -71,13 +90,378 @@ static const IActivationFactoryVtbl acc_factory_vtbl =
+ 
+ DEFINE_IINSPECTABLE( acc_statics, IAccelerometerStatics, struct acc_factory, IActivationFactory_iface )
+ 
+-static HRESULT WINAPI acc_statics_GetDefault( IAccelerometerStatics *iface, IAccelerometer **value )
++/* ---- AccelerometerReading and its event arguments ---- */
++
++struct reading
++{
++    IAccelerometerReading IAccelerometerReading_iface;
++    LONG ref;
++    DateTime time;
++    double x, y, z;
++};
++
++static inline struct reading *impl_from_IAccelerometerReading( IAccelerometerReading *iface )
++{
++    return CONTAINING_RECORD( iface, struct reading, IAccelerometerReading_iface );
++}
++
++static HRESULT WINAPI reading_QueryInterface( IAccelerometerReading *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IAccelerometerReading ))
++    {
++        IAccelerometerReading_AddRef( (*out = iface) );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++static ULONG WINAPI reading_AddRef( IAccelerometerReading *iface ) { return InterlockedIncrement( &impl_from_IAccelerometerReading( iface )->ref ); }
++static ULONG WINAPI reading_Release( IAccelerometerReading *iface )
++{
++    struct reading *impl = impl_from_IAccelerometerReading( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref) free( impl );
++    return ref;
++}
++static HRESULT WINAPI reading_GetIids( IAccelerometerReading *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI reading_GetRuntimeClassName( IAccelerometerReading *iface, HSTRING *name )
++{
++    return WindowsCreateString( L"Windows.Devices.Sensors.AccelerometerReading", 45, name );
++}
++static HRESULT WINAPI reading_GetTrustLevel( IAccelerometerReading *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++static HRESULT WINAPI reading_get_Timestamp( IAccelerometerReading *iface, DateTime *value )
++{
++    *value = impl_from_IAccelerometerReading( iface )->time;
++    return S_OK;
++}
++static HRESULT WINAPI reading_get_X( IAccelerometerReading *iface, DOUBLE *value ) { *value = impl_from_IAccelerometerReading( iface )->x; return S_OK; }
++static HRESULT WINAPI reading_get_Y( IAccelerometerReading *iface, DOUBLE *value ) { *value = impl_from_IAccelerometerReading( iface )->y; return S_OK; }
++static HRESULT WINAPI reading_get_Z( IAccelerometerReading *iface, DOUBLE *value ) { *value = impl_from_IAccelerometerReading( iface )->z; return S_OK; }
++
++static const IAccelerometerReadingVtbl reading_vtbl =
++{
++    reading_QueryInterface, reading_AddRef, reading_Release, reading_GetIids, reading_GetRuntimeClassName,
++    reading_GetTrustLevel, reading_get_Timestamp, reading_get_X, reading_get_Y, reading_get_Z,
++};
++
++static IAccelerometerReading *reading_create( const struct imu_sample *sample )
++{
++    struct reading *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return NULL;
++    impl->IAccelerometerReading_iface.lpVtbl = &reading_vtbl;
++    impl->ref = 1;
++    impl->time.UniversalTime = sample->time;
++    impl->x = sample->accel[0];
++    impl->y = sample->accel[1];
++    impl->z = sample->accel[2];
++    return &impl->IAccelerometerReading_iface;
++}
++
++struct changed_args
++{
++    IAccelerometerReadingChangedEventArgs IAccelerometerReadingChangedEventArgs_iface;
++    LONG ref;
++    IAccelerometerReading *reading;
++};
++
++static inline struct changed_args *impl_from_IAccelerometerReadingChangedEventArgs( IAccelerometerReadingChangedEventArgs *iface )
++{
++    return CONTAINING_RECORD( iface, struct changed_args, IAccelerometerReadingChangedEventArgs_iface );
++}
++
++static HRESULT WINAPI args_QueryInterface( IAccelerometerReadingChangedEventArgs *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IAccelerometerReadingChangedEventArgs ))
++    {
++        IAccelerometerReadingChangedEventArgs_AddRef( (*out = iface) );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++static ULONG WINAPI args_AddRef( IAccelerometerReadingChangedEventArgs *iface )
++{
++    return InterlockedIncrement( &impl_from_IAccelerometerReadingChangedEventArgs( iface )->ref );
++}
++static ULONG WINAPI args_Release( IAccelerometerReadingChangedEventArgs *iface )
++{
++    struct changed_args *impl = impl_from_IAccelerometerReadingChangedEventArgs( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        IAccelerometerReading_Release( impl->reading );
++        free( impl );
++    }
++    return ref;
++}
++static HRESULT WINAPI args_GetIids( IAccelerometerReadingChangedEventArgs *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI args_GetRuntimeClassName( IAccelerometerReadingChangedEventArgs *iface, HSTRING *name )
++{
++    return WindowsCreateString( L"Windows.Devices.Sensors.AccelerometerReadingChangedEventArgs", 59, name );
++}
++static HRESULT WINAPI args_GetTrustLevel( IAccelerometerReadingChangedEventArgs *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++static HRESULT WINAPI args_get_Reading( IAccelerometerReadingChangedEventArgs *iface, IAccelerometerReading **value )
++{
++    IAccelerometerReading_AddRef( (*value = impl_from_IAccelerometerReadingChangedEventArgs( iface )->reading) );
++    return S_OK;
++}
++
++static const IAccelerometerReadingChangedEventArgsVtbl args_vtbl =
++{
++    args_QueryInterface, args_AddRef, args_Release, args_GetIids, args_GetRuntimeClassName, args_GetTrustLevel,
++    args_get_Reading,
++};
++
++/* ---- Accelerometer ---- */
++
++#define MAX_HANDLERS 8
++typedef ITypedEventHandler_Accelerometer_AccelerometerReadingChangedEventArgs ChangedHandler;
++
++struct accelerometer
++{
++    IAccelerometer IAccelerometer_iface;
++    IAccelerometer2 IAccelerometer2_iface;
++    LONG ref;
++    UINT32 report_interval;
++    DisplayOrientations transform;
++    CRITICAL_SECTION cs;
++    struct { ChangedHandler *handler; INT64 token; } handlers[MAX_HANDLERS];
++    INT64 token_counter;
++};
++
++static inline struct accelerometer *impl_from_IAccelerometer( IAccelerometer *iface )
++{
++    return CONTAINING_RECORD( iface, struct accelerometer, IAccelerometer_iface );
++}
++
++static inline struct accelerometer *impl_from_IAccelerometer2( IAccelerometer2 *iface )
++{
++    return CONTAINING_RECORD( iface, struct accelerometer, IAccelerometer2_iface );
++}
++
++static HRESULT WINAPI accelerometer_QueryInterface( IAccelerometer *iface, REFIID iid, void **out )
++{
++    struct accelerometer *impl = impl_from_IAccelerometer( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IAccelerometer ))
++        *out = &impl->IAccelerometer_iface;
++    else if (IsEqualGUID( iid, &IID_IAccelerometer2 ))
++        *out = &impl->IAccelerometer2_iface;
++    else
++    {
++        *out = NULL;
++        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI accelerometer_AddRef( IAccelerometer *iface ) { return InterlockedIncrement( &impl_from_IAccelerometer( iface )->ref ); }
++
++static void accelerometer_sample( const struct imu_sample *sample, void *context );
++
++static ULONG WINAPI accelerometer_Release( IAccelerometer *iface )
+ {
+-    TRACE( "(%p, %p): no accelerometer.\n", iface, value );
++    struct accelerometer *impl = impl_from_IAccelerometer( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    UINT i;
++
++    if (!ref)
++    {
++        imu_unregister( impl );
++        for (i = 0; i < MAX_HANDLERS; i++)
++            if (impl->handlers[i].handler) ITypedEventHandler_Accelerometer_AccelerometerReadingChangedEventArgs_Release( impl->handlers[i].handler );
++        DeleteCriticalSection( &impl->cs );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI accelerometer_GetIids( IAccelerometer *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI accelerometer_GetRuntimeClassName( IAccelerometer *iface, HSTRING *name )
++{
++    return WindowsCreateString( L"Windows.Devices.Sensors.Accelerometer", 37, name );
++}
++static HRESULT WINAPI accelerometer_GetTrustLevel( IAccelerometer *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI accelerometer_GetCurrentReading( IAccelerometer *iface, IAccelerometerReading **value )
++{
++    struct imu_sample sample;
++
++    *value = NULL;
++    if (!imu_latest( &sample )) return S_OK;    /* no reading yet: null, as for a sensor that has not reported */
++    *value = reading_create( &sample );
++    return *value ? S_OK : E_OUTOFMEMORY;
++}
++
++static HRESULT WINAPI accelerometer_get_MinimumReportInterval( IAccelerometer *iface, UINT32 *value ) { *value = 8; return S_OK; }
++
++static HRESULT WINAPI accelerometer_put_ReportInterval( IAccelerometer *iface, UINT32 value )
++{
++    impl_from_IAccelerometer( iface )->report_interval = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI accelerometer_get_ReportInterval( IAccelerometer *iface, UINT32 *value )
++{
++    struct accelerometer *impl = impl_from_IAccelerometer( iface );
++
++    *value = impl->report_interval ? impl->report_interval : 16;
++    return S_OK;
++}
++
++static HRESULT WINAPI accelerometer_add_ReadingChanged( IAccelerometer *iface, ChangedHandler *handler, EventRegistrationToken *token )
++{
++    struct accelerometer *impl = impl_from_IAccelerometer( iface );
++    UINT i;
++
++    TRACE( "iface %p, handler %p.\n", iface, handler );
++    token->value = 0;
++    if (!handler) return E_POINTER;
++    EnterCriticalSection( &impl->cs );
++    for (i = 0; i < MAX_HANDLERS; i++)
++        if (!impl->handlers[i].handler)
++        {
++            ITypedEventHandler_Accelerometer_AccelerometerReadingChangedEventArgs_AddRef( handler );
++            impl->handlers[i].handler = handler;
++            impl->handlers[i].token = token->value = ++impl->token_counter;
++            break;
++        }
++    LeaveCriticalSection( &impl->cs );
++    return i == MAX_HANDLERS ? E_FAIL : S_OK;
++}
++
++static HRESULT WINAPI accelerometer_remove_ReadingChanged( IAccelerometer *iface, EventRegistrationToken token )
++{
++    struct accelerometer *impl = impl_from_IAccelerometer( iface );
++    UINT i;
++
++    EnterCriticalSection( &impl->cs );
++    for (i = 0; i < MAX_HANDLERS; i++)
++        if (impl->handlers[i].handler && impl->handlers[i].token == token.value)
++        {
++            ITypedEventHandler_Accelerometer_AccelerometerReadingChangedEventArgs_Release( impl->handlers[i].handler );
++            impl->handlers[i].handler = NULL;
++        }
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++/* shaking is not detected */
++static HRESULT WINAPI accelerometer_add_Shaken( IAccelerometer *iface, void *handler, EventRegistrationToken *token )
++{
++    token->value = 0x7f;
++    return S_OK;
++}
++
++static HRESULT WINAPI accelerometer_remove_Shaken( IAccelerometer *iface, EventRegistrationToken token ) { return S_OK; }
++
++static const IAccelerometerVtbl accelerometer_vtbl =
++{
++    accelerometer_QueryInterface, accelerometer_AddRef, accelerometer_Release, accelerometer_GetIids,
++    accelerometer_GetRuntimeClassName, accelerometer_GetTrustLevel, accelerometer_GetCurrentReading,
++    accelerometer_get_MinimumReportInterval, accelerometer_put_ReportInterval, accelerometer_get_ReportInterval,
++    accelerometer_add_ReadingChanged, accelerometer_remove_ReadingChanged, (void *)accelerometer_add_Shaken,
++    accelerometer_remove_Shaken,
++};
++
++static HRESULT WINAPI accelerometer2_QueryInterface( IAccelerometer2 *iface, REFIID iid, void **out )
++{
++    return accelerometer_QueryInterface( &impl_from_IAccelerometer2( iface )->IAccelerometer_iface, iid, out );
++}
++static ULONG WINAPI accelerometer2_AddRef( IAccelerometer2 *iface )
++{
++    return accelerometer_AddRef( &impl_from_IAccelerometer2( iface )->IAccelerometer_iface );
++}
++static ULONG WINAPI accelerometer2_Release( IAccelerometer2 *iface )
++{
++    return accelerometer_Release( &impl_from_IAccelerometer2( iface )->IAccelerometer_iface );
++}
++static HRESULT WINAPI accelerometer2_GetIids( IAccelerometer2 *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI accelerometer2_GetRuntimeClassName( IAccelerometer2 *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI accelerometer2_GetTrustLevel( IAccelerometer2 *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++static HRESULT WINAPI accelerometer2_put_ReadingTransform( IAccelerometer2 *iface, DisplayOrientations value )
++{
++    impl_from_IAccelerometer2( iface )->transform = value;
++    return S_OK;
++}
++static HRESULT WINAPI accelerometer2_get_ReadingTransform( IAccelerometer2 *iface, DisplayOrientations *value )
++{
++    *value = impl_from_IAccelerometer2( iface )->transform;
++    return S_OK;
++}
++
++static const IAccelerometer2Vtbl accelerometer2_vtbl =
++{
++    accelerometer2_QueryInterface, accelerometer2_AddRef, accelerometer2_Release, accelerometer2_GetIids,
++    accelerometer2_GetRuntimeClassName, accelerometer2_GetTrustLevel, accelerometer2_put_ReadingTransform,
++    accelerometer2_get_ReadingTransform,
++};
++
++/* a new sample from the controller: tell the handlers */
++static void accelerometer_sample( const struct imu_sample *sample, void *context )
++{
++    struct accelerometer *impl = context;
++    ChangedHandler *handlers[MAX_HANDLERS];
++    UINT i, count = 0;
++    struct changed_args *args;
++
++    EnterCriticalSection( &impl->cs );
++    for (i = 0; i < MAX_HANDLERS; i++)
++        if (impl->handlers[i].handler)
++        {
++            handlers[count] = impl->handlers[i].handler;
++            ITypedEventHandler_Accelerometer_AccelerometerReadingChangedEventArgs_AddRef( handlers[count++] );
++        }
++    LeaveCriticalSection( &impl->cs );
++    if (!count) return;
++
++    if (!(args = calloc( 1, sizeof(*args) )))
++        count = 0;
++    else
++    {
++        args->IAccelerometerReadingChangedEventArgs_iface.lpVtbl = &args_vtbl;
++        args->ref = 1;
++        args->reading = reading_create( sample );
++    }
++    for (i = 0; i < count; i++)
++    {
++        ITypedEventHandler_Accelerometer_AccelerometerReadingChangedEventArgs_Invoke( handlers[i], &impl->IAccelerometer_iface,
++                                                                                    &args->IAccelerometerReadingChangedEventArgs_iface );
++        ITypedEventHandler_Accelerometer_AccelerometerReadingChangedEventArgs_Release( handlers[i] );
++    }
++    if (args) IAccelerometerReadingChangedEventArgs_Release( &args->IAccelerometerReadingChangedEventArgs_iface );
++}
++
++static HRESULT accelerometer_default( IAccelerometer **value )
++{
++    struct accelerometer *impl;
++
+     *value = NULL;
++    if (!imu_present()) return S_OK;     /* no controller with a motion sensor: no accelerometer */
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IAccelerometer_iface.lpVtbl = &accelerometer_vtbl;
++    impl->IAccelerometer2_iface.lpVtbl = &accelerometer2_vtbl;
++    impl->ref = 1;
++    InitializeCriticalSection( &impl->cs );
++    imu_register( accelerometer_sample, impl );
++    *value = &impl->IAccelerometer_iface;
+     return S_OK;
+ }
+ 
++
++static HRESULT WINAPI acc_statics_GetDefault( IAccelerometerStatics *iface, IAccelerometer **value )
++{
++    TRACE( "(%p, %p)\n", iface, value );
++    return accelerometer_default( value );
++}
++
+ static const IAccelerometerStaticsVtbl acc_statics_vtbl =
+ {
+     acc_statics_QueryInterface,
+@@ -89,10 +473,31 @@ static const IAccelerometerStaticsVtbl acc_statics_vtbl =
+     acc_statics_GetDefault,
+ };
+ 
++DEFINE_IINSPECTABLE( acc_statics2, IAccelerometerStatics2, struct acc_factory, IActivationFactory_iface )
++
++static HRESULT WINAPI acc_statics2_GetDefaultWithAccelerometerReadingType( IAccelerometerStatics2 *iface,
++                                                                           AccelerometerReadingType type, IAccelerometer **value )
++{
++    TRACE( "(%p, %d, %p)\n", iface, type, value );
++    return accelerometer_default( value );
++}
++
++static const IAccelerometerStatics2Vtbl acc_statics2_vtbl =
++{
++    acc_statics2_QueryInterface,
++    acc_statics2_AddRef,
++    acc_statics2_Release,
++    acc_statics2_GetIids,
++    acc_statics2_GetRuntimeClassName,
++    acc_statics2_GetTrustLevel,
++    acc_statics2_GetDefaultWithAccelerometerReadingType,
++};
++
+ static struct acc_factory acc_factory_impl =
+ {
+     { &acc_factory_vtbl },
+     { &acc_statics_vtbl },
++    { &acc_statics2_vtbl },
+ };
+ 
+ IActivationFactory *accelerometer_factory = &acc_factory_impl.IActivationFactory_iface;
