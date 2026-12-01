@@ -1,0 +1,307 @@
+Subject: wpnapps: Pro Controller sensor axes turned a quarter turn; every controller is read and the one being moved drives the sensors
+
+- A Switch Pro Controller's sensor frame is turned a quarter of a turn about the face from the body: it is mapped "-y,x,z" by default
+  (a DualSense needs no mapping), so a Pro held as a steering wheel steers correctly. WINE_UWP_IMU_AXES still overrides.
+- All controllers with a motion sensor are read at once; the sensors follow the one that was moved most recently.
+
+diff --git a/dlls/wpnapps/imu.c b/dlls/wpnapps/imu.c
+index a3e5494..4901eb0 100644
+--- a/dlls/wpnapps/imu.c
++++ b/dlls/wpnapps/imu.c
+@@ -46,22 +46,31 @@ static CRITICAL_SECTION_DEBUG imu_cs_debug =
+ };
+ static CRITICAL_SECTION imu_cs = { &imu_cs_debug, -1, 0, 0, 0, 0 };
+ 
+-static HANDLE device = INVALID_HANDLE_VALUE;
+-static BOOL reader_running;
++/* Every controller with a motion sensor is read; the sensors follow the one that is being moved. */
++#define MAX_NODES 64
++static BOOL opened[MAX_NODES];              /* by hidraw number: being read */
++static UINT64 activity[MAX_NODES];          /* when its motion last exceeded rest (FILETIME) */
++static int active = -1;                     /* the controller the sensors follow */
++static UINT open_count;
++static BOOL fake_running;
+ static struct imu_sample latest;
+ static BOOL have_sample;
+ static struct { imu_callback callback; void *context; } listeners[8];
+ 
+ /* The axes of the sample in Windows' frame, from the controller's own: WINE_UWP_IMU_AXES="x,y,z" names the controller axis for
+  * each, with a "-" to flip it ("-y,x,z"). The same applies to the gyroscope. */
+-static void parse_axes( int index[3], int sign[3] )
++static void parse_axes( int index[3], int sign[3], const WCHAR *default_axes )
+ {
+     WCHAR text[64], *p = text;
+     int i;
+ 
+     index[0] = 0; index[1] = 1; index[2] = 2;
+     sign[0] = sign[1] = sign[2] = 1;
+-    if (!GetEnvironmentVariableW( L"WINE_UWP_IMU_AXES", text, ARRAY_SIZE(text) )) return;
++    if (!GetEnvironmentVariableW( L"WINE_UWP_IMU_AXES", text, ARRAY_SIZE(text) ))
++    {
++        if (!default_axes) return;
++        lstrcpynW( text, default_axes, ARRAY_SIZE(text) );
++    }
+     for (i = 0; i < 3 && *p; i++)
+     {
+         while (*p == ' ' || *p == ',') p++;
+@@ -75,13 +84,28 @@ static void parse_axes( int index[3], int sign[3] )
+     }
+ }
+ 
+-static void deliver( const struct imu_sample *sample )
++/* a sample from controller node: whether it moved, to choose the controller the sensors follow */
++static void deliver( const struct imu_sample *sample, int node )
+ {
+     imu_callback callbacks[8];
+     void *contexts[8];
+     UINT i, count = 0;
++    static struct imu_sample previous[MAX_NODES];
++    BOOL moving;
+ 
+     EnterCriticalSection( &imu_cs );
++    moving = fabs( sample->gyro[0] ) > 25 || fabs( sample->gyro[1] ) > 25 || fabs( sample->gyro[2] ) > 25 ||
++             fabs( sample->accel[0] - previous[node].accel[0] ) > 0.08 || fabs( sample->accel[1] - previous[node].accel[1] ) > 0.08 ||
++             fabs( sample->accel[2] - previous[node].accel[2] ) > 0.08;
++    previous[node] = *sample;
++    if (moving) activity[node] = sample->time;
++    if (active < 0 || !opened[active] || (node != active && activity[node] > activity[active] + 5000000))   /* moved half a second more recently */
++        active = node;
++    if (node != active)
++    {
++        LeaveCriticalSection( &imu_cs );
++        return;
++    }
+     latest = *sample;
+     have_sample = TRUE;
+     for (i = 0; i < ARRAY_SIZE(listeners); i++)
+@@ -205,7 +229,7 @@ static DWORD WINAPI fake_thread( void *param )
+         last = sample.time;
+         for (i = 0; i < 3; i++) { sample.accel[i] = -up[i]; sample.gyro[i] = g[i]; }
+         for (i = 0; i < 4; i++) sample.quat[i] = fusion.q[i];
+-        deliver( &sample );
++        deliver( &sample, 0 );
+     }
+     return 0;
+ }
+@@ -214,9 +238,11 @@ static void enable_nintendo_imu( HANDLE file );
+ 
+ static DWORD WINAPI reader_thread( void *param )
+ {
+-    struct { HANDLE file; enum kind kind; } *args = param;
++    struct { HANDLE file; enum kind kind; const WCHAR *axes; int node; } *args = param;
+     HANDLE file = args->file;
++    int node = args->node;
+     enum kind kind = args->kind;
++    const WCHAR *axes = args->axes;
+     struct fusion fusion = { { 1, 0, 0, 0 }, { 0, 0, 0 }, 0 };
+     BYTE report[128];
+     DWORD size;
+@@ -225,8 +251,8 @@ static DWORD WINAPI reader_thread( void *param )
+     int index[3], sign[3];
+ 
+     free( args );
+-    parse_axes( index, sign );
+-    TRACE( "reading the controller's motion sensor, axes %d,%d,%d signs %d,%d,%d.\n", index[0], index[1], index[2],
++    parse_axes( index, sign, axes );
++    TRACE( "reading the controller's motion sensor, default axes %s, axes %d,%d,%d signs %d,%d,%d.\n", debugstr_w( axes ), index[0], index[1], index[2],
+            sign[0], sign[1], sign[2] );
+     while (ReadFile( file, report, sizeof(report), &size, NULL ))
+     {
+@@ -284,41 +310,65 @@ static DWORD WINAPI reader_thread( void *param )
+             sample.gyro[i] = g[i];
+         }
+         for (i = 0; i < 4; i++) sample.quat[i] = fusion.q[i];
+-        deliver( &sample );
++        deliver( &sample, node );
+     }
+     TRACE( "the controller is gone.\n" );
+     EnterCriticalSection( &imu_cs );
+-    if (device == file) device = INVALID_HANDLE_VALUE;
+-    have_sample = FALSE;
+-    reader_running = FALSE;
++    opened[node] = FALSE;
++    open_count--;
++    if (active == node) { active = -1; have_sample = FALSE; }
+     LeaveCriticalSection( &imu_cs );
+     CloseHandle( file );
+     return 0;
+ }
+ 
+-/* a controller with a motion sensor: its hidraw node, from the uevent files of the kernel's HID devices */
+-static BOOL find_controller( WCHAR *node, SIZE_T node_len, enum kind *kind )
++/* A Nintendo controller only puts motion data in its reports once it has been asked to (the kernel driver does so only while
++ * its own motion sensor device is in use): output report 0x01 with a neutral rumble and the subcommand 0x40, enable IMU. */
++static void enable_nintendo_imu( HANDLE file )
++{
++    static const BYTE rumble[8] = { 0x00, 0x01, 0x40, 0x40, 0x00, 0x01, 0x40, 0x40 };
++    BYTE report[49] = { 0x01, 0x00 };
++    DWORD written;
++
++    memcpy( report + 2, rumble, sizeof(rumble) );
++    report[10] = 0x40;      /* enable or disable the IMU */
++    report[11] = 0x01;      /* enable */
++    if (!WriteFile( file, report, sizeof(report), &written, NULL )) WARN( "could not enable the motion sensor, error %lu.\n", GetLastError() );
++}
++
++/* Controllers with a motion sensor, found among the kernel's HID devices (their uevent files); each is read by a thread of its own */
++static void scan_controllers( void )
+ {
+-    static const struct { const char *id; enum kind kind; } known[] =
++    /* The Pro Controller's sensor axes are turned a quarter of a turn about the face from the controller's body (x right, y top,
++     * z out of the face): held as a steering wheel it must be mapped "-y,x,z" for the game's x and y (checked on a Pro Controller
++     * against a DualSense, which needs no mapping). The Joy-Cons and the charging grip keep the sensor's own axes. */
++    static const struct { const char *id; enum kind kind; const WCHAR *axes; } known[] =
+     {
+-        { ":0000057E:00002009", KIND_NINTENDO },    /* Pro Controller */
+-        { ":0000057E:00002006", KIND_NINTENDO },    /* Joy-Con (L) */
+-        { ":0000057E:00002007", KIND_NINTENDO },    /* Joy-Con (R) */
+-        { ":0000057E:0000200E", KIND_NINTENDO },    /* charging grip */
+-        { ":0000054C:00000CE6", KIND_DUALSENSE },   /* DualSense */
+-        { ":0000054C:00000DF2", KIND_DUALSENSE },   /* DualSense Edge */
+-        { ":0000054C:000005C4", KIND_DS4 },         /* DualShock 4 */
+-        { ":0000054C:000009CC", KIND_DS4 },         /* DualShock 4 (2nd version) */
+-        { ":0000054C:00000BA0", KIND_DS4 },         /* DualShock 4 USB wireless adaptor */
++        { ":0000057E:00002009", KIND_NINTENDO, L"-y,x,z" },     /* Pro Controller */
++        { ":0000057E:00002006", KIND_NINTENDO, NULL },          /* Joy-Con (L) */
++        { ":0000057E:00002007", KIND_NINTENDO, NULL },          /* Joy-Con (R) */
++        { ":0000057E:0000200E", KIND_NINTENDO, NULL },          /* charging grip */
++        { ":0000054C:00000CE6", KIND_DUALSENSE, NULL },         /* DualSense */
++        { ":0000054C:00000DF2", KIND_DUALSENSE, NULL },         /* DualSense Edge */
++        { ":0000054C:000005C4", KIND_DS4, NULL },               /* DualShock 4 */
++        { ":0000054C:000009CC", KIND_DS4, NULL },               /* DualShock 4 (2nd version) */
++        { ":0000054C:00000BA0", KIND_DS4, NULL },               /* DualShock 4 USB wireless adaptor */
+     };
+     unsigned int n, i;
+ 
+-    for (n = 0; n < 64; n++)
++    for (n = 0; n < MAX_NODES; n++)
+     {
++        struct { HANDLE file; enum kind kind; const WCHAR *axes; int node; } *args;
+         WCHAR path[128];
+         char text[512];
+         HANDLE file;
+         DWORD size = 0;
++        BOOL busy;
++
++        EnterCriticalSection( &imu_cs );
++        busy = opened[n];
++        LeaveCriticalSection( &imu_cs );
++        if (busy) continue;
+ 
+         swprintf( path, ARRAY_SIZE(path), L"\\\\?\\unix\\sys\\class\\hidraw\\hidraw%u\\device\\uevent", n );
+         file = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL );
+@@ -326,83 +376,55 @@ static BOOL find_controller( WCHAR *node, SIZE_T node_len, enum kind *kind )
+         if (!ReadFile( file, text, sizeof(text) - 1, &size, NULL )) size = 0;
+         CloseHandle( file );
+         text[size] = 0;
+-        for (i = 0; i < ARRAY_SIZE(known); i++)
++        for (i = 0; i < ARRAY_SIZE(known); i++) if (strstr( text, known[i].id )) break;
++        if (i == ARRAY_SIZE(known)) continue;
++
++        swprintf( path, ARRAY_SIZE(path), L"\\\\?\\unix\\dev\\hidraw%u", n );
++        file = CreateFileW( path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL );
++        if (file == INVALID_HANDLE_VALUE) file = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL );
++        if (file == INVALID_HANDLE_VALUE)
+         {
+-            if (!strstr( text, known[i].id )) continue;
+-            swprintf( node, node_len, L"\\\\?\\unix\\dev\\hidraw%u", n );
+-            *kind = known[i].kind;
+-            return TRUE;
++            WARN( "cannot read %s, error %lu.\n", debugstr_w( path ), GetLastError() );
++            continue;
+         }
++        if (known[i].kind == KIND_NINTENDO) enable_nintendo_imu( file );
++        if (!(args = malloc( sizeof(*args) ))) { CloseHandle( file ); continue; }
++        args->file = file;
++        args->kind = known[i].kind;
++        args->axes = known[i].axes;
++        args->node = n;
++        EnterCriticalSection( &imu_cs );
++        opened[n] = TRUE;
++        open_count++;
++        LeaveCriticalSection( &imu_cs );
++        CloseHandle( CreateThread( NULL, 0, reader_thread, args, 0, NULL ) );
++        TRACE( "motion sensor of the controller at %s (kind %d).\n", debugstr_w( path ), known[i].kind );
+     }
+-    return FALSE;
+-}
+-
+-/* A Nintendo controller only puts motion data in its reports once it has been asked to (the kernel driver does so only while
+- * its own motion sensor device is in use): output report 0x01 with a neutral rumble and the subcommand 0x40, enable IMU. */
+-static void enable_nintendo_imu( HANDLE file )
+-{
+-    static const BYTE rumble[8] = { 0x00, 0x01, 0x40, 0x40, 0x00, 0x01, 0x40, 0x40 };
+-    BYTE report[49] = { 0x01, 0x00 };
+-    DWORD written;
+-
+-    memcpy( report + 2, rumble, sizeof(rumble) );
+-    report[10] = 0x40;      /* enable or disable the IMU */
+-    report[11] = 0x01;      /* enable */
+-    if (!WriteFile( file, report, sizeof(report), &written, NULL )) WARN( "could not enable the motion sensor, error %lu.\n", GetLastError() );
+ }
+ 
+ BOOL imu_present( void )
+ {
+-    struct { HANDLE file; enum kind kind; } *args;
+-    enum kind kind;
+-    WCHAR node[64];
+-    HANDLE file;
+-
+-    EnterCriticalSection( &imu_cs );
+-    if (device != INVALID_HANDLE_VALUE || reader_running)
+-    {
+-        LeaveCriticalSection( &imu_cs );
+-        return TRUE;
+-    }
+-    LeaveCriticalSection( &imu_cs );
++    WCHAR text[8];
++    BOOL present;
+ 
+-    if (GetEnvironmentVariableW( L"WINE_UWP_IMU_FAKE", node, ARRAY_SIZE(node) ))
++    if (GetEnvironmentVariableW( L"WINE_UWP_IMU_FAKE", text, ARRAY_SIZE(text) ))
+     {
+         EnterCriticalSection( &imu_cs );
+-        if (!reader_running)
++        if (!fake_running)
+         {
+-            reader_running = TRUE;
++            fake_running = TRUE;
++            opened[0] = TRUE;
++            open_count++;
+             CloseHandle( CreateThread( NULL, 0, fake_thread, NULL, 0, NULL ) );
+         }
+         LeaveCriticalSection( &imu_cs );
+         return TRUE;
+     }
+-    if (!find_controller( node, ARRAY_SIZE(node), &kind )) return FALSE;
+-    file = CreateFileW( node, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL );
+-    if (file == INVALID_HANDLE_VALUE) file = CreateFileW( node, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL );
+-    if (file == INVALID_HANDLE_VALUE)
+-    {
+-        WARN( "cannot read %s, error %lu.\n", debugstr_w( node ), GetLastError() );
+-        return FALSE;
+-    }
+-    if (kind == KIND_NINTENDO) enable_nintendo_imu( file );
+-    if (!(args = malloc( sizeof(*args) ))) { CloseHandle( file ); return FALSE; }
+-    args->file = file;
+-    args->kind = kind;
++    scan_controllers();     /* picks up controllers plugged in since the last call */
+     EnterCriticalSection( &imu_cs );
+-    if (device != INVALID_HANDLE_VALUE || reader_running)
+-    {
+-        LeaveCriticalSection( &imu_cs );
+-        CloseHandle( file );
+-        free( args );
+-        return TRUE;
+-    }
+-    device = file;
+-    reader_running = TRUE;
++    present = open_count > 0;
+     LeaveCriticalSection( &imu_cs );
+-    CloseHandle( CreateThread( NULL, 0, reader_thread, args, 0, NULL ) );
+-    TRACE( "motion sensor of the controller at %s (kind %d).\n", debugstr_w( node ), kind );
+-    return TRUE;
++    return present;
+ }
+ 
+ BOOL imu_latest( struct imu_sample *out )

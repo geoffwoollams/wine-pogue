@@ -358,7 +358,7 @@ patches/wine/   patches against the wine-11.23 tag (apply in order with git appl
                 CreateFileAsync make missing parent folders, GetFoldersAsync/GetFilesAsync/GetItemsAsync, and
                 IStorageItemProperties (launch data such as mcg\user_data\Guest\launch_data was never written), 0118
                 IStorageFolder2.TryGetItemAsync (their ad-consent files), GetItemAsync and deleting a folder
-                0143-0155 for Despicable Me: Minion Rush (32-bit, Windows 8.1): compiled XAML version 1 (XBF 1.0),
+                0143-0156 for Despicable Me: Minion Rush (32-bit, Windows 8.1): compiled XAML version 1 (XBF 1.0),
                 ConnectionProfile.NetworkAdapter, ThreadPoolTimer's TimerDestroyedHandler (the C++ runtime's PPL
                 timers froze waiting for it), managed WinRT components built from the package's .winmd files
                 (replacing the Asphalt 7-only stand-ins) with PasswordVault and offline Facebook/MSN stand-ins,
