@@ -1,0 +1,2433 @@
+Subject: windows.networking: real StreamSocket, StreamSocketListener and DatagramSocket
+
+StreamSocket connects over the host's sockets (ws2_32, so WINE_UWP_BLOCK_NET still applies), with InputStream and OutputStream (ReadAsync, WriteAsync, FlushAsync); the listener binds and accepts, raising ConnectionReceived with the new StreamSocket; DatagramSocket binds, connects, sends (OutputStream, GetOutputStreamAsync), joins multicast groups and raises MessageReceived with a DataReader. Games that don't go through Xbox Live can play over a LAN. tests/sockets runs a loopback conversation.
+
+diff --git a/dlls/windows.networking/Makefile.in b/dlls/windows.networking/Makefile.in
+index c36a0e3..67a7738 100644
+--- a/dlls/windows.networking/Makefile.in
++++ b/dlls/windows.networking/Makefile.in
+@@ -1,8 +1,10 @@
+ MODULE = windows.networking.dll
+-IMPORTS = combase
++IMPORTS = combase ws2_32
+ 
+ SOURCES = \
+ 	classes.idl \
+ 	main.c \
++	datagram.c \
++	sockets.c \
+ 	streamsocket.c \
+ 	streamsocketlistener.c
+diff --git a/dlls/windows.networking/classes.idl b/dlls/windows.networking/classes.idl
+index ac5f9fa..45edcd9 100644
+--- a/dlls/windows.networking/classes.idl
++++ b/dlls/windows.networking/classes.idl
+@@ -24,4 +24,5 @@ import "windows.networking.sockets.idl";
+ namespace Windows.Networking.Sockets {
+     runtimeclass StreamSocket;
+     runtimeclass StreamSocketListener;
++    runtimeclass DatagramSocket;
+ }
+diff --git a/dlls/windows.networking/datagram.c b/dlls/windows.networking/datagram.c
+new file mode 100644
+index 0000000..6430453
+--- /dev/null
++++ b/dlls/windows.networking/datagram.c
+@@ -0,0 +1,765 @@
++/*
++ * Windows.Networking.Sockets.DatagramSocket
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(winsock);
++
++/* UDP over the host's sockets (ws2_32), which refuses everything beyond this computer when WINE_UWP_BLOCK_NET is
++ * set. Binding or connecting starts a thread that raises MessageReceived for each datagram. */
++
++struct datagram
++{
++    IDatagramSocket IDatagramSocket_iface;
++    IDatagramSocket2 IDatagramSocket2_iface;
++    IClosable IClosable_iface;
++    LONG ref;
++    CRITICAL_SECTION cs;
++    SOCKET s;
++    HANDLE thread;
++    BOOL connected;
++    struct sockaddr_storage remote;
++    int remote_len;
++    IInspectable *streams;            /* the output stream, to the connected address */
++    IUnknown **handlers;              /* MessageReceived, token = index + 1 */
++    UINT32 handler_count;
++};
++
++static inline struct datagram *impl_from_IDatagramSocket( IDatagramSocket *iface ) { return CONTAINING_RECORD( iface, struct datagram, IDatagramSocket_iface ); }
++static inline struct datagram *impl_from_IDatagramSocket2( IDatagramSocket2 *iface ) { return CONTAINING_RECORD( iface, struct datagram, IDatagramSocket2_iface ); }
++static inline struct datagram *impl_from_IClosable( IClosable *iface ) { return CONTAINING_RECORD( iface, struct datagram, IClosable_iface ); }
++
++/* ---- the arguments of MessageReceived ---- */
++
++struct message_args
++{
++    IDatagramSocketMessageReceivedEventArgs IDatagramSocketMessageReceivedEventArgs_iface;
++    LONG ref;
++    WCHAR address[64];
++    WCHAR port[16];
++    WCHAR local[64];
++    IBuffer *buffer;
++};
++
++static inline struct message_args *impl_from_args( IDatagramSocketMessageReceivedEventArgs *iface )
++{
++    return CONTAINING_RECORD( iface, struct message_args, IDatagramSocketMessageReceivedEventArgs_iface );
++}
++
++static HRESULT WINAPI args_QueryInterface( IDatagramSocketMessageReceivedEventArgs *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IDatagramSocketMessageReceivedEventArgs ))
++    {
++        *out = iface;
++        IUnknown_AddRef( iface );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI args_AddRef( IDatagramSocketMessageReceivedEventArgs *iface )
++{
++    return InterlockedIncrement( &impl_from_args( iface )->ref );
++}
++
++static ULONG WINAPI args_Release( IDatagramSocketMessageReceivedEventArgs *iface )
++{
++    struct message_args *impl = impl_from_args( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref) { IBuffer_Release( impl->buffer ); free( impl ); }
++    return ref;
++}
++
++static HRESULT WINAPI args_GetIids( IDatagramSocketMessageReceivedEventArgs *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI args_GetRuntimeClassName( IDatagramSocketMessageReceivedEventArgs *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI args_GetTrustLevel( IDatagramSocketMessageReceivedEventArgs *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI args_get_RemoteAddress( IDatagramSocketMessageReceivedEventArgs *iface, IHostName **value )
++{
++    return hostname_create( impl_from_args( iface )->address, value );
++}
++
++static HRESULT WINAPI args_get_RemotePort( IDatagramSocketMessageReceivedEventArgs *iface, HSTRING *value )
++{
++    struct message_args *impl = impl_from_args( iface );
++    return WindowsCreateString( impl->port, wcslen( impl->port ), value );
++}
++
++static HRESULT WINAPI args_get_LocalAddress( IDatagramSocketMessageReceivedEventArgs *iface, IHostName **value )
++{
++    return hostname_create( impl_from_args( iface )->local, value );
++}
++
++static HRESULT WINAPI args_GetDataReader( IDatagramSocketMessageReceivedEventArgs *iface, IDataReader **value )
++{
++    struct message_args *impl = impl_from_args( iface );
++    IDataReaderStatics *statics = NULL;
++    HSTRING class_name;
++    HRESULT hr;
++
++    WindowsCreateString( L"Windows.Storage.Streams.DataReader", 34, &class_name );
++    hr = RoGetActivationFactory( class_name, &IID_IDataReaderStatics, (void **)&statics );
++    WindowsDeleteString( class_name );
++    if (FAILED(hr)) return hr;
++    hr = IDataReaderStatics_FromBuffer( statics, impl->buffer, value );
++    IDataReaderStatics_Release( statics );
++    return hr;
++}
++
++static HRESULT WINAPI args_GetDataStream( IDatagramSocketMessageReceivedEventArgs *iface, IInputStream **value )
++{
++    FIXME( "iface %p, value %p stub!\n", iface, value );
++    *value = NULL;
++    return E_NOTIMPL;
++}
++
++static const IDatagramSocketMessageReceivedEventArgsVtbl args_vtbl =
++{
++    args_QueryInterface, args_AddRef, args_Release, args_GetIids, args_GetRuntimeClassName, args_GetTrustLevel,
++    args_get_RemoteAddress, args_get_RemotePort, args_get_LocalAddress, args_GetDataReader, args_GetDataStream,
++};
++
++typedef HRESULT (WINAPI *handler_invoke)( IUnknown *handler, IInspectable *sender, IInspectable *args );
++
++static void address_strings( const struct sockaddr_storage *addr, WCHAR *host, DWORD host_len, WCHAR *port, DWORD port_len )
++{
++    DWORD len = host_len;
++    USHORT p = 0;
++
++    host[0] = 0;
++    if (addr->ss_family == AF_INET)
++    {
++        struct in_addr ip = ((struct sockaddr_in *)addr)->sin_addr;
++        InetNtopW( AF_INET, &ip, host, len );
++        p = ((struct sockaddr_in *)addr)->sin_port;
++    }
++    else if (addr->ss_family == AF_INET6)
++    {
++        struct in6_addr ip = ((struct sockaddr_in6 *)addr)->sin6_addr;
++        InetNtopW( AF_INET6, &ip, host, len );
++        p = ((struct sockaddr_in6 *)addr)->sin6_port;
++    }
++    swprintf( port, port_len, L"%u", ntohs( p ) );
++}
++
++static DWORD CALLBACK receive_thread( void *param )
++{
++    struct datagram *impl = param;
++    char *data = malloc( 65536 );
++    SOCKET s = impl->s;
++
++    while (data)
++    {
++        struct sockaddr_storage from, local;
++        int from_len = sizeof(from), local_len = sizeof(local), n;
++        struct message_args *args;
++        IUnknown **handlers;
++        UINT32 i, count;
++
++        n = recvfrom( s, data, 65536, 0, (struct sockaddr *)&from, &from_len );
++        if (n < 0)
++        {
++            int error = WSAGetLastError();
++            /* an ICMP "port unreachable" from an earlier send arrives as a failed read: go on */
++            if (error == WSAECONNRESET || error == WSAEMSGSIZE) continue;
++            break;
++        }
++        if (!(args = calloc( 1, sizeof(*args) ))) continue;
++        args->IDatagramSocketMessageReceivedEventArgs_iface.lpVtbl = &args_vtbl;
++        args->ref = 1;
++        address_strings( &from, args->address, ARRAY_SIZE(args->address), args->port, ARRAY_SIZE(args->port) );
++        lstrcpyW( args->local, L"0.0.0.0" );
++        if (!getsockname( s, (struct sockaddr *)&local, &local_len ))
++        {
++            WCHAR port[16];
++            address_strings( &local, args->local, ARRAY_SIZE(args->local), port, ARRAY_SIZE(port) );
++        }
++        if (FAILED(buffer_create( data, n, &args->buffer ))) { free( args ); continue; }
++
++        EnterCriticalSection( &impl->cs );
++        count = impl->handler_count;
++        handlers = calloc( count ? count : 1, sizeof(*handlers) );
++        for (i = 0; handlers && i < count; i++) if ((handlers[i] = impl->handlers[i])) IUnknown_AddRef( handlers[i] );
++        LeaveCriticalSection( &impl->cs );
++        for (i = 0; handlers && i < count; i++)
++        {
++            if (!handlers[i]) continue;
++            ((handler_invoke *)*(void ***)handlers[i])[3]( handlers[i], (IInspectable *)&impl->IDatagramSocket_iface,
++                                                           (IInspectable *)&args->IDatagramSocketMessageReceivedEventArgs_iface );
++            IUnknown_Release( handlers[i] );
++        }
++        free( handlers );
++        IDatagramSocketMessageReceivedEventArgs_Release( &args->IDatagramSocketMessageReceivedEventArgs_iface );
++    }
++    free( data );
++    return 0;
++}
++
++static void datagram_stop( struct datagram *impl )
++{
++    SOCKET s;
++    HANDLE thread;
++
++    EnterCriticalSection( &impl->cs );
++    s = impl->s;
++    thread = impl->thread;
++    impl->s = INVALID_SOCKET;
++    impl->thread = NULL;
++    if (impl->streams) { IInspectable_Release( impl->streams ); impl->streams = NULL; }
++    LeaveCriticalSection( &impl->cs );
++    if (s != INVALID_SOCKET) closesocket( s );
++    if (thread) { WaitForSingleObject( thread, 1000 ); CloseHandle( thread ); }
++}
++
++/* the socket is made when it is first needed, in the family of what it binds or connects to */
++static HRESULT datagram_open( struct datagram *impl, int family )
++{
++    BOOL on = TRUE;
++    SOCKET s;
++
++    EnterCriticalSection( &impl->cs );
++    if (impl->s != INVALID_SOCKET) { LeaveCriticalSection( &impl->cs ); return S_OK; }
++    if ((s = socket( family, SOCK_DGRAM, IPPROTO_UDP )) == INVALID_SOCKET)
++    {
++        LeaveCriticalSection( &impl->cs );
++        return HRESULT_FROM_WIN32( WSAGetLastError() );
++    }
++    setsockopt( s, SOL_SOCKET, SO_REUSEADDR, (char *)&on, sizeof(on) );
++    setsockopt( s, SOL_SOCKET, SO_BROADCAST, (char *)&on, sizeof(on) );
++    impl->s = s;
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static void datagram_listen( struct datagram *impl )
++{
++    EnterCriticalSection( &impl->cs );
++    if (!impl->thread && impl->s != INVALID_SOCKET) impl->thread = CreateThread( NULL, 0, receive_thread, impl, 0, NULL );
++    LeaveCriticalSection( &impl->cs );
++}
++
++static HRESULT resolve( const WCHAR *host, const WCHAR *service, int family, BOOL passive, ADDRINFOW **list )
++{
++    ADDRINFOW hints = { 0 };
++    int error;
++
++    hints.ai_family = family;
++    hints.ai_socktype = SOCK_DGRAM;
++    hints.ai_protocol = IPPROTO_UDP;
++    if (passive) hints.ai_flags = AI_PASSIVE;
++    if (host && !host[0]) host = NULL;
++    if ((error = GetAddrInfoW( host, service, &hints, list ))) return HRESULT_FROM_WIN32( error );
++    return S_OK;
++}
++
++/* ---- operations on the thread pool ---- */
++
++struct op_context
++{
++    struct datagram *socket;
++    WCHAR host[256];
++    WCHAR service[64];
++    BOOL bind_only;           /* bind, rather than connect */
++    BOOL output_stream;       /* GetOutputStreamAsync: the stream to this address */
++};
++
++static void op_free( void *data )
++{
++    struct op_context *ctx = data;
++    IDatagramSocket_Release( &ctx->socket->IDatagramSocket_iface );
++    free( ctx );
++}
++
++static HRESULT op_work( void *data, union async_result *result )
++{
++    struct op_context *ctx = data;
++    struct datagram *impl = ctx->socket;
++    ADDRINFOW *list = NULL;
++    HRESULT hr;
++
++    if (FAILED(hr = resolve( ctx->host, ctx->service, AF_INET, ctx->bind_only, &list ))) return hr;
++    if (ctx->bind_only)
++    {
++        if (SUCCEEDED(hr = datagram_open( impl, list->ai_family )))
++        {
++            if (bind( impl->s, list->ai_addr, list->ai_addrlen )) hr = HRESULT_FROM_WIN32( WSAGetLastError() );
++            else datagram_listen( impl );
++        }
++    }
++    else if (ctx->output_stream)
++    {
++        IInspectable *streams = NULL;
++        if (SUCCEEDED(hr = datagram_open( impl, list->ai_family )))
++        {
++            if (SUCCEEDED(hr = socket_streams_create( impl->s, TRUE, list->ai_addr, list->ai_addrlen, &streams )))
++            {
++                IOutputStream *out = NULL;
++                IInspectable_QueryInterface( streams, &IID_IOutputStream, (void **)&out );
++                IInspectable_Release( streams );
++                result->object = (IUnknown *)out;
++                datagram_listen( impl );   /* replies come to the same port */
++            }
++        }
++    }
++    else if (SUCCEEDED(hr = datagram_open( impl, list->ai_family )))
++    {
++        if (connect( impl->s, list->ai_addr, list->ai_addrlen )) hr = HRESULT_FROM_WIN32( WSAGetLastError() );
++        else
++        {
++            EnterCriticalSection( &impl->cs );
++            if (impl->streams) IInspectable_Release( impl->streams );
++            impl->streams = NULL;
++            socket_streams_create( impl->s, TRUE, NULL, 0, &impl->streams );
++            impl->connected = TRUE;
++            LeaveCriticalSection( &impl->cs );
++            datagram_listen( impl );
++        }
++    }
++    FreeAddrInfoW( list );
++    return hr;
++}
++
++static HRESULT op_start( struct datagram *impl, IHostName *host, HSTRING service, BOOL bind_only, BOOL output_stream,
++                         const IID *iid, void **value )
++{
++    struct op_context *ctx;
++    HRESULT hr;
++
++    if (!(ctx = calloc( 1, sizeof(*ctx) ))) return E_OUTOFMEMORY;
++    if (FAILED(hr = host_to_string( host, ctx->host, ARRAY_SIZE(ctx->host) ))) { free( ctx ); return hr; }
++    lstrcpynW( ctx->service, WindowsGetStringRawBuffer( service, NULL ), ARRAY_SIZE(ctx->service) );
++    ctx->socket = impl;
++    ctx->bind_only = bind_only;
++    ctx->output_stream = output_stream;
++    IDatagramSocket_AddRef( &impl->IDatagramSocket_iface );
++    TRACE( "%s %s:%s.\n", bind_only ? "bind" : output_stream ? "stream to" : "connect", debugstr_w( ctx->host ), debugstr_w( ctx->service ) );
++    return async_start( iid, output_stream ? ASYNC_OBJECT : ASYNC_ACTION, FALSE, op_work, ctx, op_free, value );
++}
++
++/* ---- Control and Information: kept values, and the socket's names ---- */
++
++struct control { IDatagramSocketControl IDatagramSocketControl_iface; LONG ref; SocketQualityOfService quality; BYTE hops; };
++
++static inline struct control *impl_from_control( IDatagramSocketControl *iface ) { return CONTAINING_RECORD( iface, struct control, IDatagramSocketControl_iface ); }
++
++static HRESULT WINAPI control_QueryInterface( IDatagramSocketControl *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IDatagramSocketControl ))
++    {
++        *out = iface;
++        IUnknown_AddRef( iface );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI control_AddRef( IDatagramSocketControl *iface ) { return InterlockedIncrement( &impl_from_control( iface )->ref ); }
++
++static ULONG WINAPI control_Release( IDatagramSocketControl *iface )
++{
++    struct control *impl = impl_from_control( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref) free( impl );
++    return ref;
++}
++
++static HRESULT WINAPI control_GetIids( IDatagramSocketControl *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI control_GetRuntimeClassName( IDatagramSocketControl *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI control_GetTrustLevel( IDatagramSocketControl *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++static HRESULT WINAPI control_get_QualityOfService( IDatagramSocketControl *iface, SocketQualityOfService *value ) { *value = impl_from_control( iface )->quality; return S_OK; }
++static HRESULT WINAPI control_put_QualityOfService( IDatagramSocketControl *iface, SocketQualityOfService value ) { impl_from_control( iface )->quality = value; return S_OK; }
++static HRESULT WINAPI control_get_OutboundUnicastHopLimit( IDatagramSocketControl *iface, BYTE *value ) { *value = impl_from_control( iface )->hops; return S_OK; }
++static HRESULT WINAPI control_put_OutboundUnicastHopLimit( IDatagramSocketControl *iface, BYTE value ) { impl_from_control( iface )->hops = value; return S_OK; }
++
++static const IDatagramSocketControlVtbl control_vtbl =
++{
++    control_QueryInterface, control_AddRef, control_Release, control_GetIids, control_GetRuntimeClassName,
++    control_GetTrustLevel, control_get_QualityOfService, control_put_QualityOfService,
++    control_get_OutboundUnicastHopLimit, control_put_OutboundUnicastHopLimit,
++};
++
++struct information { IDatagramSocketInformation IDatagramSocketInformation_iface; LONG ref; struct datagram *socket; };
++
++static inline struct information *impl_from_information( IDatagramSocketInformation *iface ) { return CONTAINING_RECORD( iface, struct information, IDatagramSocketInformation_iface ); }
++
++static HRESULT WINAPI information_QueryInterface( IDatagramSocketInformation *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IDatagramSocketInformation ))
++    {
++        *out = iface;
++        IUnknown_AddRef( iface );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI information_AddRef( IDatagramSocketInformation *iface ) { return InterlockedIncrement( &impl_from_information( iface )->ref ); }
++
++static ULONG WINAPI information_Release( IDatagramSocketInformation *iface )
++{
++    struct information *impl = impl_from_information( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref) { IDatagramSocket_Release( &impl->socket->IDatagramSocket_iface ); free( impl ); }
++    return ref;
++}
++
++static HRESULT WINAPI information_GetIids( IDatagramSocketInformation *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI information_GetRuntimeClassName( IDatagramSocketInformation *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI information_GetTrustLevel( IDatagramSocketInformation *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static BOOL information_name( struct information *impl, BOOL remote, WCHAR *host, WCHAR *port )
++{
++    struct sockaddr_storage addr;
++    int len = sizeof(addr);
++    BOOL ok = FALSE;
++
++    EnterCriticalSection( &impl->socket->cs );
++    if (impl->socket->s != INVALID_SOCKET)
++        ok = !(remote ? getpeername( impl->socket->s, (struct sockaddr *)&addr, &len )
++                      : getsockname( impl->socket->s, (struct sockaddr *)&addr, &len ));
++    LeaveCriticalSection( &impl->socket->cs );
++    if (ok) address_strings( &addr, host, 64, port, 16 );
++    return ok;
++}
++
++static HRESULT information_address( IDatagramSocketInformation *iface, BOOL remote, IHostName **value )
++{
++    WCHAR host[64], port[16];
++    if (!information_name( impl_from_information( iface ), remote, host, port )) { *value = NULL; return S_OK; }
++    return hostname_create( host, value );
++}
++
++static HRESULT information_port( IDatagramSocketInformation *iface, BOOL remote, HSTRING *value )
++{
++    WCHAR host[64], port[16] = L"";
++    information_name( impl_from_information( iface ), remote, host, port );
++    return WindowsCreateString( port, wcslen( port ), value );
++}
++
++static HRESULT WINAPI information_get_LocalAddress( IDatagramSocketInformation *iface, IHostName **value ) { return information_address( iface, FALSE, value ); }
++static HRESULT WINAPI information_get_LocalPort( IDatagramSocketInformation *iface, HSTRING *value ) { return information_port( iface, FALSE, value ); }
++static HRESULT WINAPI information_get_RemoteAddress( IDatagramSocketInformation *iface, IHostName **value ) { return information_address( iface, TRUE, value ); }
++static HRESULT WINAPI information_get_RemotePort( IDatagramSocketInformation *iface, HSTRING *value ) { return information_port( iface, TRUE, value ); }
++
++static const IDatagramSocketInformationVtbl information_vtbl =
++{
++    information_QueryInterface, information_AddRef, information_Release, information_GetIids,
++    information_GetRuntimeClassName, information_GetTrustLevel, information_get_LocalAddress,
++    information_get_LocalPort, information_get_RemoteAddress, information_get_RemotePort,
++};
++
++/* ---- IDatagramSocket ---- */
++
++static HRESULT WINAPI datagram_QueryInterface( IDatagramSocket *iface, REFIID iid, void **out )
++{
++    struct datagram *impl = impl_from_IDatagramSocket( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IDatagramSocket ))
++        *out = &impl->IDatagramSocket_iface;
++    else if (IsEqualGUID( iid, &IID_IDatagramSocket2 )) *out = &impl->IDatagramSocket2_iface;
++    else if (IsEqualGUID( iid, &IID_IClosable )) *out = &impl->IClosable_iface;
++    else
++    {
++        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI datagram_AddRef( IDatagramSocket *iface )
++{
++    return InterlockedIncrement( &impl_from_IDatagramSocket( iface )->ref );
++}
++
++static ULONG WINAPI datagram_Release( IDatagramSocket *iface )
++{
++    struct datagram *impl = impl_from_IDatagramSocket( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        UINT32 i;
++        datagram_stop( impl );
++        for (i = 0; i < impl->handler_count; i++) if (impl->handlers[i]) IUnknown_Release( impl->handlers[i] );
++        free( impl->handlers );
++        impl->cs.DebugInfo->Spare[0] = 0;
++        DeleteCriticalSection( &impl->cs );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI datagram_GetIids( IDatagramSocket *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI datagram_GetRuntimeClassName( IDatagramSocket *iface, HSTRING *name )
++{
++    return WindowsCreateString( RuntimeClass_Windows_Networking_Sockets_DatagramSocket,
++                                wcslen( RuntimeClass_Windows_Networking_Sockets_DatagramSocket ), name );
++}
++
++static HRESULT WINAPI datagram_GetTrustLevel( IDatagramSocket *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI datagram_get_Control( IDatagramSocket *iface, IDatagramSocketControl **value )
++{
++    struct control *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IDatagramSocketControl_iface.lpVtbl = &control_vtbl;
++    impl->ref = 1;
++    *value = &impl->IDatagramSocketControl_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI datagram_get_Information( IDatagramSocket *iface, IDatagramSocketInformation **value )
++{
++    struct information *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IDatagramSocketInformation_iface.lpVtbl = &information_vtbl;
++    impl->ref = 1;
++    impl->socket = impl_from_IDatagramSocket( iface );
++    IDatagramSocket_AddRef( iface );
++    *value = &impl->IDatagramSocketInformation_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI datagram_get_OutputStream( IDatagramSocket *iface, IOutputStream **value )
++{
++    struct datagram *impl = impl_from_IDatagramSocket( iface );
++    HRESULT hr = HRESULT_FROM_WIN32( WSAENOTCONN );
++
++    EnterCriticalSection( &impl->cs );
++    if (impl->streams) hr = IInspectable_QueryInterface( impl->streams, &IID_IOutputStream, (void **)value );
++    else *value = NULL;
++    LeaveCriticalSection( &impl->cs );
++    return hr;
++}
++
++static HRESULT WINAPI datagram_ConnectAsync( IDatagramSocket *iface, IHostName *host, HSTRING service, IAsyncAction **value )
++{
++    return op_start( impl_from_IDatagramSocket( iface ), host, service, FALSE, FALSE, &IID_IAsyncAction, (void **)value );
++}
++
++static HRESULT WINAPI datagram_ConnectWithEndpointPairAsync( IDatagramSocket *iface, IEndpointPair *pair, IAsyncAction **value )
++{
++    IHostName *host = NULL;
++    HSTRING service = NULL;
++    HRESULT hr;
++
++    if (FAILED(hr = IEndpointPair_get_RemoteHostName( pair, &host ))) return hr;
++    IEndpointPair_get_RemoteServiceName( pair, &service );
++    hr = op_start( impl_from_IDatagramSocket( iface ), host, service, FALSE, FALSE, &IID_IAsyncAction, (void **)value );
++    WindowsDeleteString( service );
++    IHostName_Release( host );
++    return hr;
++}
++
++static HRESULT WINAPI datagram_BindServiceNameAsync( IDatagramSocket *iface, HSTRING service, IAsyncAction **value )
++{
++    return op_start( impl_from_IDatagramSocket( iface ), NULL, service, TRUE, FALSE, &IID_IAsyncAction, (void **)value );
++}
++
++static HRESULT WINAPI datagram_BindEndpointAsync( IDatagramSocket *iface, IHostName *host, HSTRING service, IAsyncAction **value )
++{
++    return op_start( impl_from_IDatagramSocket( iface ), host, service, TRUE, FALSE, &IID_IAsyncAction, (void **)value );
++}
++
++static HRESULT WINAPI datagram_JoinMulticastGroup( IDatagramSocket *iface, IHostName *host )
++{
++    struct datagram *impl = impl_from_IDatagramSocket( iface );
++    struct ip_mreq mreq = { 0 };
++    WCHAR name[64];
++    ADDRINFOW *list = NULL;
++    HRESULT hr;
++
++    if (FAILED(hr = host_to_string( host, name, ARRAY_SIZE(name) ))) return hr;
++    if (FAILED(hr = resolve( name, NULL, AF_INET, FALSE, &list ))) return hr;
++    mreq.imr_multiaddr = ((struct sockaddr_in *)list->ai_addr)->sin_addr;
++    FreeAddrInfoW( list );
++    if (FAILED(hr = datagram_open( impl, AF_INET ))) return hr;
++    if (setsockopt( impl->s, IPPROTO_IP, IP_ADD_MEMBERSHIP, (char *)&mreq, sizeof(mreq) ))
++        return HRESULT_FROM_WIN32( WSAGetLastError() );
++    return S_OK;
++}
++
++static HRESULT WINAPI datagram_GetOutputStreamAsync( IDatagramSocket *iface, IHostName *host, HSTRING service,
++                                                     IAsyncOperation_IOutputStream **value )
++{
++    return op_start( impl_from_IDatagramSocket( iface ), host, service, FALSE, TRUE,
++                     &IID_IAsyncOperation_IOutputStream, (void **)value );
++}
++
++static HRESULT WINAPI datagram_GetOutputStreamWithEndpointPairAsync( IDatagramSocket *iface, IEndpointPair *pair,
++                                                                     IAsyncOperation_IOutputStream **value )
++{
++    IHostName *host = NULL;
++    HSTRING service = NULL;
++    HRESULT hr;
++
++    if (FAILED(hr = IEndpointPair_get_RemoteHostName( pair, &host ))) return hr;
++    IEndpointPair_get_RemoteServiceName( pair, &service );
++    hr = op_start( impl_from_IDatagramSocket( iface ), host, service, FALSE, TRUE, &IID_IAsyncOperation_IOutputStream, (void **)value );
++    WindowsDeleteString( service );
++    IHostName_Release( host );
++    return hr;
++}
++
++static HRESULT WINAPI datagram_add_MessageReceived( IDatagramSocket *iface, ITypedEventHandler_DatagramSocket_DatagramSocketMessageReceivedEventArgs *handler,
++                                                    EventRegistrationToken *token )
++{
++    struct datagram *impl = impl_from_IDatagramSocket( iface );
++    IUnknown **list;
++
++    TRACE( "iface %p, handler %p.\n", iface, handler );
++    if (!handler || !token) return E_POINTER;
++    EnterCriticalSection( &impl->cs );
++    if (!(list = realloc( impl->handlers, (impl->handler_count + 1) * sizeof(*list) )))
++    {
++        LeaveCriticalSection( &impl->cs );
++        return E_OUTOFMEMORY;
++    }
++    impl->handlers = list;
++    IUnknown_AddRef( (IUnknown *)handler );
++    list[impl->handler_count++] = (IUnknown *)handler;
++    token->value = impl->handler_count;
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI datagram_remove_MessageReceived( IDatagramSocket *iface, EventRegistrationToken token )
++{
++    struct datagram *impl = impl_from_IDatagramSocket( iface );
++    IUnknown *old = NULL;
++
++    EnterCriticalSection( &impl->cs );
++    if (token.value >= 1 && token.value <= impl->handler_count)
++    {
++        old = impl->handlers[token.value - 1];
++        impl->handlers[token.value - 1] = NULL;
++    }
++    LeaveCriticalSection( &impl->cs );
++    if (old) IUnknown_Release( old );
++    return S_OK;
++}
++
++static const IDatagramSocketVtbl datagram_vtbl =
++{
++    datagram_QueryInterface, datagram_AddRef, datagram_Release, datagram_GetIids, datagram_GetRuntimeClassName,
++    datagram_GetTrustLevel, datagram_get_Control, datagram_get_Information, datagram_get_OutputStream,
++    datagram_ConnectAsync, datagram_ConnectWithEndpointPairAsync, datagram_BindServiceNameAsync,
++    datagram_BindEndpointAsync, datagram_JoinMulticastGroup, datagram_GetOutputStreamAsync,
++    datagram_GetOutputStreamWithEndpointPairAsync, datagram_add_MessageReceived, datagram_remove_MessageReceived,
++};
++
++/* IDatagramSocket2 and IClosable share the object */
++
++#define FORWARD( pfx, type, from )                                                                                   \
++    static HRESULT WINAPI pfx##_QueryInterface( type *iface, REFIID iid, void **out ) { return datagram_QueryInterface( &from( iface )->IDatagramSocket_iface, iid, out ); } \
++    static ULONG WINAPI pfx##_AddRef( type *iface ) { return datagram_AddRef( &from( iface )->IDatagramSocket_iface ); } \
++    static ULONG WINAPI pfx##_Release( type *iface ) { return datagram_Release( &from( iface )->IDatagramSocket_iface ); } \
++    static HRESULT WINAPI pfx##_GetIids( type *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }              \
++    static HRESULT WINAPI pfx##_GetRuntimeClassName( type *iface, HSTRING *name ) { return E_NOTIMPL; }             \
++    static HRESULT WINAPI pfx##_GetTrustLevel( type *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++FORWARD( datagram2, IDatagramSocket2, impl_from_IDatagramSocket2 )
++FORWARD( closable, IClosable, impl_from_IClosable )
++
++static HRESULT WINAPI datagram2_BindServiceNameAndAdapterAsync( IDatagramSocket2 *iface, HSTRING service,
++                                                                INetworkAdapter *adapter, IAsyncAction **value )
++{
++    return datagram_BindServiceNameAsync( &impl_from_IDatagramSocket2( iface )->IDatagramSocket_iface, service, value );
++}
++
++static const IDatagramSocket2Vtbl datagram2_vtbl =
++{
++    datagram2_QueryInterface, datagram2_AddRef, datagram2_Release, datagram2_GetIids, datagram2_GetRuntimeClassName,
++    datagram2_GetTrustLevel, datagram2_BindServiceNameAndAdapterAsync,
++};
++
++static HRESULT WINAPI closable_Close( IClosable *iface )
++{
++    TRACE( "iface %p.\n", iface );
++    datagram_stop( impl_from_IClosable( iface ) );
++    return S_OK;
++}
++
++static const IClosableVtbl closable_vtbl =
++{
++    closable_QueryInterface, closable_AddRef, closable_Release, closable_GetIids, closable_GetRuntimeClassName,
++    closable_GetTrustLevel, closable_Close,
++};
++
++/* ---- the activation factory ---- */
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++    {
++        *out = iface;
++        return S_OK;
++    }
++    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface ) { return 2; }
++static ULONG WINAPI factory_Release( IActivationFactory *iface ) { return 1; }
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    struct datagram *impl;
++
++    TRACE( "iface %p, instance %p.\n", iface, instance );
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IDatagramSocket_iface.lpVtbl = &datagram_vtbl;
++    impl->IDatagramSocket2_iface.lpVtbl = &datagram2_vtbl;
++    impl->IClosable_iface.lpVtbl = &closable_vtbl;
++    impl->ref = 1;
++    impl->s = INVALID_SOCKET;
++    InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
++    impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": datagram.cs");
++    sockets_init();
++    *instance = (IInspectable *)&impl->IDatagramSocket_iface;
++    return S_OK;
++}
++
++static const IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface, factory_AddRef, factory_Release, factory_GetIids, factory_GetRuntimeClassName,
++    factory_GetTrustLevel, factory_ActivateInstance,
++};
++
++static IActivationFactory datagram_activation_factory = { &factory_vtbl };
++IActivationFactory *datagramsocket_factory = &datagram_activation_factory;
+diff --git a/dlls/windows.networking/main.c b/dlls/windows.networking/main.c
+index ed0ade4..ae390c8 100644
+--- a/dlls/windows.networking/main.c
++++ b/dlls/windows.networking/main.c
+@@ -30,6 +30,7 @@
+ 
+ extern IActivationFactory *streamsocket_factory;
+ extern IActivationFactory *streamsocketlistener_factory;
++extern IActivationFactory *datagramsocket_factory;
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(winsock);
+ 
+@@ -53,6 +54,9 @@ HRESULT WINAPI DllGetActivationFactory(HSTRING classid, void **factory)
+     if (!wcscmp(name, RuntimeClass_Windows_Networking_Sockets_StreamSocketListener))
+         return IActivationFactory_QueryInterface(streamsocketlistener_factory, &IID_IActivationFactory, factory);
+ 
++    if (!wcscmp(name, RuntimeClass_Windows_Networking_Sockets_DatagramSocket))
++        return IActivationFactory_QueryInterface(datagramsocket_factory, &IID_IActivationFactory, factory);
++
+     FIXME("class %s not implemented.\n", debugstr_hstring(classid));
+     return CLASS_E_CLASSNOTAVAILABLE;
+ }
+diff --git a/dlls/windows.networking/private.h b/dlls/windows.networking/private.h
+new file mode 100644
+index 0000000..ddcfeac
+--- /dev/null
++++ b/dlls/windows.networking/private.h
+@@ -0,0 +1,61 @@
++/*
++ * Windows.Networking.Sockets: shared declarations
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++
++#define COBJMACROS
++#include "windef.h"
++#include "winbase.h"
++#include "winerror.h"
++#include "winsock2.h"
++#include "ws2tcpip.h"
++#include "winstring.h"
++#include "activation.h"
++#include "roapi.h"
++#include "wine/debug.h"
++
++#define WIDL_using_Windows_Foundation
++#define WIDL_using_Windows_Networking
++#define WIDL_using_Windows_Networking_Sockets
++#define WIDL_using_Windows_Storage_Streams
++#define WIDL_using_Windows_Networking_Connectivity
++#include "windows.networking.sockets.h"
++#include "robuffer.h"
++
++/* sockets.c: operations that run on the thread pool, and real TCP streams */
++enum async_kind
++{
++    ASYNC_ACTION,      /* IAsyncAction */
++    ASYNC_BOOL,        /* IAsyncOperation<boolean> */
++    ASYNC_OBJECT,      /* IAsyncOperation<T *> and IAsyncOperationWithProgress<T *, P> */
++    ASYNC_UINT32,      /* IAsyncOperationWithProgress<UINT32, UINT32> */
++};
++union async_result { IUnknown *object; boolean value; UINT32 number; };
++typedef HRESULT (*async_work)( void *context, union async_result *result );
++HRESULT async_start( const IID *iid, enum async_kind kind, BOOL progress, async_work work, void *context,
++                     void (*free_context)( void * ), void **out );
++void sockets_init(void);
++HRESULT host_to_string( IHostName *host, WCHAR *buffer, UINT32 size );
++HRESULT hostname_create( const WCHAR *name, IHostName **out );
++HRESULT streamsocket_from_socket( SOCKET s, IStreamSocket **out );
++HRESULT socket_streams_create( SOCKET s, BOOL datagram, const struct sockaddr *to, int to_len, IInspectable **out );
++HRESULT buffer_create( const void *data, UINT32 size, IBuffer **out );
++void *buffer_data( IBuffer *buffer );
++HRESULT async_action_create( HRESULT error, IAsyncAction **out );
+diff --git a/dlls/windows.networking/sockets.c b/dlls/windows.networking/sockets.c
+new file mode 100644
+index 0000000..8f42f03
+--- /dev/null
++++ b/dlls/windows.networking/sockets.c
+@@ -0,0 +1,558 @@
++/*
++ * Windows.Networking.Sockets: operations on the thread pool and TCP streams
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "initguid.h"
++#include "private.h"
++#include "wine/list.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(winsock);
++
++void sockets_init(void)
++{
++    static LONG done;
++    WSADATA data;
++    if (!InterlockedExchange( &done, 1 )) WSAStartup( MAKEWORD(2, 2), &data );
++}
++
++/* ---- the operations: one object serves IAsyncAction, IAsyncOperation<T> and IAsyncOperationWithProgress<T, P>,
++ * which differ in their vtable only by Progress (first) and by whether GetResults has an out parameter ---- */
++
++struct aop;
++struct delegate;
++struct delegate_vtbl
++{
++    HRESULT (WINAPI *QueryInterface)( struct delegate *, REFIID, void ** );
++    ULONG (WINAPI *AddRef)( struct delegate * );
++    ULONG (WINAPI *Release)( struct delegate * );
++    HRESULT (WINAPI *Invoke)( struct delegate *, void *operation, AsyncStatus status );
++};
++struct delegate { const struct delegate_vtbl *lpVtbl; };
++
++struct aop
++{
++    const void *const *lpVtbl;       /* the operation's own interface */
++    IAsyncInfo IAsyncInfo_iface;
++    LONG ref;
++    const IID *iid;
++    enum async_kind kind;
++    CRITICAL_SECTION cs;
++    AsyncStatus status;
++    HRESULT error;
++    struct delegate *completed, *progress;
++    union async_result result;
++    async_work work;
++    void (*free_context)( void * );
++    void *context;
++};
++
++static inline struct aop *aop_from_iface( void *iface ) { return CONTAINING_RECORD( iface, struct aop, lpVtbl ); }
++static inline struct aop *aop_from_info( IAsyncInfo *iface ) { return CONTAINING_RECORD( iface, struct aop, IAsyncInfo_iface ); }
++
++static HRESULT WINAPI aop_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    struct aop *op = aop_from_iface( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, op->iid ))
++        *out = &op->lpVtbl;
++    else if (IsEqualGUID( iid, &IID_IAsyncInfo ))
++        *out = &op->IAsyncInfo_iface;
++    else { *out = NULL; return E_NOINTERFACE; }
++    InterlockedIncrement( &op->ref );
++    return S_OK;
++}
++
++static ULONG WINAPI aop_AddRef( void *iface )
++{
++    return InterlockedIncrement( &aop_from_iface( iface )->ref );
++}
++
++static ULONG WINAPI aop_Release( void *iface )
++{
++    struct aop *op = aop_from_iface( iface );
++    ULONG ref = InterlockedDecrement( &op->ref );
++
++    if (!ref)
++    {
++        if (op->kind == ASYNC_OBJECT && op->result.object) IUnknown_Release( op->result.object );
++        if (op->completed) op->completed->lpVtbl->Release( op->completed );
++        if (op->progress) op->progress->lpVtbl->Release( op->progress );
++        if (op->free_context) op->free_context( op->context );
++        op->cs.DebugInfo->Spare[0] = 0;
++        DeleteCriticalSection( &op->cs );
++        free( op );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI aop_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI aop_GetRuntimeClassName( void *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI aop_GetTrustLevel( void *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI aop_put_Progress( void *iface, struct delegate *handler )
++{
++    struct aop *op = aop_from_iface( iface );
++    if (handler) handler->lpVtbl->AddRef( handler );
++    EnterCriticalSection( &op->cs );
++    if (op->progress) op->progress->lpVtbl->Release( op->progress );
++    op->progress = handler;
++    LeaveCriticalSection( &op->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI aop_get_Progress( void *iface, struct delegate **handler )
++{
++    struct aop *op = aop_from_iface( iface );
++    EnterCriticalSection( &op->cs );
++    if ((*handler = op->progress)) (*handler)->lpVtbl->AddRef( *handler );
++    LeaveCriticalSection( &op->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI aop_put_Completed( void *iface, struct delegate *handler )
++{
++    struct aop *op = aop_from_iface( iface );
++    AsyncStatus status;
++
++    if (handler) handler->lpVtbl->AddRef( handler );
++    EnterCriticalSection( &op->cs );
++    if (op->completed) op->completed->lpVtbl->Release( op->completed );
++    op->completed = handler;
++    status = op->status;
++    LeaveCriticalSection( &op->cs );
++    /* already finished: tell it now (the worker told whoever was set before it finished) */
++    if (handler && status != Started)
++    {
++        handler->lpVtbl->AddRef( handler );
++        handler->lpVtbl->Invoke( handler, iface, status );
++        handler->lpVtbl->Release( handler );
++    }
++    return S_OK;
++}
++
++static HRESULT WINAPI aop_get_Completed( void *iface, struct delegate **handler )
++{
++    struct aop *op = aop_from_iface( iface );
++    EnterCriticalSection( &op->cs );
++    if ((*handler = op->completed)) (*handler)->lpVtbl->AddRef( *handler );
++    LeaveCriticalSection( &op->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI aop_GetResults_action( void *iface )
++{
++    return aop_from_iface( iface )->error;
++}
++
++static HRESULT WINAPI aop_GetResults_object( void *iface, IUnknown **out )
++{
++    struct aop *op = aop_from_iface( iface );
++    if (FAILED(op->error)) { *out = NULL; return op->error; }
++    if ((*out = op->result.object)) IUnknown_AddRef( *out );
++    return S_OK;
++}
++
++static HRESULT WINAPI aop_GetResults_bool( void *iface, boolean *out )
++{
++    struct aop *op = aop_from_iface( iface );
++    *out = op->result.value;
++    return op->error;
++}
++
++static HRESULT WINAPI aop_GetResults_uint32( void *iface, UINT32 *out )
++{
++    struct aop *op = aop_from_iface( iface );
++    *out = op->result.number;
++    return op->error;
++}
++
++#define HEAD aop_QueryInterface, aop_AddRef, aop_Release, aop_GetIids, aop_GetRuntimeClassName, aop_GetTrustLevel
++static const void *const vtbl_action[] = { HEAD, aop_put_Completed, aop_get_Completed, aop_GetResults_action };
++static const void *const vtbl_object[] = { HEAD, aop_put_Completed, aop_get_Completed, aop_GetResults_object };
++static const void *const vtbl_bool[] = { HEAD, aop_put_Completed, aop_get_Completed, aop_GetResults_bool };
++static const void *const vtbl_object_p[] = { HEAD, aop_put_Progress, aop_get_Progress, aop_put_Completed, aop_get_Completed, aop_GetResults_object };
++static const void *const vtbl_uint32_p[] = { HEAD, aop_put_Progress, aop_get_Progress, aop_put_Completed, aop_get_Completed, aop_GetResults_uint32 };
++
++static HRESULT WINAPI info_QueryInterface( IAsyncInfo *iface, REFIID iid, void **out )
++{
++    return aop_QueryInterface( &aop_from_info( iface )->lpVtbl, iid, out );
++}
++static ULONG WINAPI info_AddRef( IAsyncInfo *iface ) { return aop_AddRef( &aop_from_info( iface )->lpVtbl ); }
++static ULONG WINAPI info_Release( IAsyncInfo *iface ) { return aop_Release( &aop_from_info( iface )->lpVtbl ); }
++static HRESULT WINAPI info_GetIids( IAsyncInfo *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI info_GetRuntimeClassName( IAsyncInfo *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI info_GetTrustLevel( IAsyncInfo *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++static HRESULT WINAPI info_get_Id( IAsyncInfo *iface, UINT32 *id ) { *id = 1; return S_OK; }
++static HRESULT WINAPI info_get_Status( IAsyncInfo *iface, AsyncStatus *status ) { *status = aop_from_info( iface )->status; return S_OK; }
++static HRESULT WINAPI info_get_ErrorCode( IAsyncInfo *iface, HRESULT *error ) { *error = aop_from_info( iface )->error; return S_OK; }
++static HRESULT WINAPI info_Cancel( IAsyncInfo *iface ) { return S_OK; }
++static HRESULT WINAPI info_Close( IAsyncInfo *iface ) { return S_OK; }
++
++static const IAsyncInfoVtbl info_vtbl =
++{
++    info_QueryInterface, info_AddRef, info_Release, info_GetIids, info_GetRuntimeClassName, info_GetTrustLevel,
++    info_get_Id, info_get_Status, info_get_ErrorCode, info_Cancel, info_Close,
++};
++
++static void CALLBACK aop_run( TP_CALLBACK_INSTANCE *instance, void *data )
++{
++    struct aop *op = data;
++    struct delegate *handler;
++    union async_result result = {0};
++    AsyncStatus status;
++    HRESULT hr = op->work( op->context, &result );
++
++    EnterCriticalSection( &op->cs );
++    op->status = FAILED(hr) ? Error : Completed;
++    op->error = hr;
++    op->result = result;
++    status = op->status;
++    if ((handler = op->completed)) handler->lpVtbl->AddRef( handler );
++    LeaveCriticalSection( &op->cs );
++
++    if (FAILED(hr)) TRACE( "operation %p failed, hr %#lx.\n", op, hr );
++    if (handler)
++    {
++        handler->lpVtbl->Invoke( handler, &op->lpVtbl, status );
++        handler->lpVtbl->Release( handler );
++    }
++    aop_Release( &op->lpVtbl );
++}
++
++HRESULT async_start( const IID *iid, enum async_kind kind, BOOL progress, async_work work, void *context,
++                     void (*free_context)( void * ), void **out )
++{
++    struct aop *op;
++
++    if (!(op = calloc( 1, sizeof(*op) )))
++    {
++        if (free_context) free_context( context );
++        return E_OUTOFMEMORY;
++    }
++    switch (kind)
++    {
++    case ASYNC_ACTION: op->lpVtbl = vtbl_action; break;
++    case ASYNC_BOOL: op->lpVtbl = vtbl_bool; break;
++    case ASYNC_OBJECT: op->lpVtbl = progress ? vtbl_object_p : vtbl_object; break;
++    case ASYNC_UINT32: op->lpVtbl = vtbl_uint32_p; break;
++    }
++    op->IAsyncInfo_iface.lpVtbl = &info_vtbl;
++    op->ref = 2;   /* the caller's and the work's */
++    op->iid = iid;
++    op->kind = kind;
++    op->status = Started;
++    op->work = work;
++    op->free_context = free_context;
++    op->context = context;
++    InitializeCriticalSectionEx( &op->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
++    op->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": aop.cs");
++    if (!TrySubmitThreadpoolCallback( aop_run, op, NULL ))
++    {
++        HRESULT hr = HRESULT_FROM_WIN32( GetLastError() );
++        op->ref = 1;
++        aop_Release( &op->lpVtbl );
++        return hr;
++    }
++    *out = &op->lpVtbl;
++    return S_OK;
++}
++
++/* ---- helpers ---- */
++
++HRESULT host_to_string( IHostName *host, WCHAR *buffer, UINT32 size )
++{
++    HSTRING raw;
++    HRESULT hr;
++
++    if (!host) { buffer[0] = 0; return S_OK; }
++    if (FAILED(hr = IHostName_get_RawName( host, &raw ))) return hr;
++    lstrcpynW( buffer, WindowsGetStringRawBuffer( raw, NULL ), size );
++    WindowsDeleteString( raw );
++    return S_OK;
++}
++
++HRESULT hostname_create( const WCHAR *name, IHostName **out )
++{
++    IHostNameFactory *factory = NULL;
++    HSTRING class_name, str;
++    HRESULT hr;
++
++    WindowsCreateString( L"Windows.Networking.HostName", 27, &class_name );
++    hr = RoGetActivationFactory( class_name, &IID_IHostNameFactory, (void **)&factory );
++    WindowsDeleteString( class_name );
++    if (FAILED(hr)) return hr;
++    WindowsCreateString( name, wcslen( name ), &str );
++    hr = IHostNameFactory_CreateHostName( factory, str, out );
++    WindowsDeleteString( str );
++    IHostNameFactory_Release( factory );
++    return hr;
++}
++
++HRESULT buffer_create( const void *data, UINT32 size, IBuffer **out )
++{
++    IBufferFactory *factory = NULL;
++    IBufferByteAccess *access = NULL;
++    IBuffer *buffer = NULL;
++    HSTRING class_name;
++    HRESULT hr;
++    BYTE *bytes;
++
++    WindowsCreateString( L"Windows.Storage.Streams.Buffer", 30, &class_name );
++    hr = RoGetActivationFactory( class_name, &IID_IBufferFactory, (void **)&factory );
++    WindowsDeleteString( class_name );
++    if (FAILED(hr)) return hr;
++    hr = IBufferFactory_Create( factory, size ? size : 1, &buffer );
++    IBufferFactory_Release( factory );
++    if (FAILED(hr)) return hr;
++    if (data && SUCCEEDED(IBuffer_QueryInterface( buffer, &IID_IBufferByteAccess, (void **)&access )))
++    {
++        if (SUCCEEDED(IBufferByteAccess_Buffer( access, &bytes ))) memcpy( bytes, data, size );
++        IBufferByteAccess_Release( access );
++        IBuffer_put_Length( buffer, size );
++    }
++    *out = buffer;
++    return S_OK;
++}
++
++void *buffer_data( IBuffer *buffer )
++{
++    IBufferByteAccess *access = NULL;
++    BYTE *bytes = NULL;
++
++    if (FAILED(IBuffer_QueryInterface( buffer, &IID_IBufferByteAccess, (void **)&access ))) return NULL;
++    if (FAILED(IBufferByteAccess_Buffer( access, &bytes ))) bytes = NULL;
++    IBufferByteAccess_Release( access );
++    return bytes;
++}
++
++/* ---- the streams of a socket: IInputStream and IOutputStream (and IClosable) on one object ---- */
++
++struct socket_streams
++{
++    IInputStream IInputStream_iface;
++    IOutputStream IOutputStream_iface;
++    IClosable IClosable_iface;
++    LONG ref;
++    SOCKET s;
++    BOOL datagram;                /* sending goes to the fixed address below, or the connected one */
++    struct sockaddr_storage to;
++    int to_len;
++};
++
++static inline struct socket_streams *streams_from_in( IInputStream *i ) { return CONTAINING_RECORD( i, struct socket_streams, IInputStream_iface ); }
++static inline struct socket_streams *streams_from_out( IOutputStream *i ) { return CONTAINING_RECORD( i, struct socket_streams, IOutputStream_iface ); }
++static inline struct socket_streams *streams_from_closable( IClosable *i ) { return CONTAINING_RECORD( i, struct socket_streams, IClosable_iface ); }
++
++static HRESULT streams_qi( struct socket_streams *impl, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IInputStream )) *out = &impl->IInputStream_iface;
++    else if (IsEqualGUID( iid, &IID_IOutputStream )) *out = &impl->IOutputStream_iface;
++    else if (IsEqualGUID( iid, &IID_IClosable )) *out = &impl->IClosable_iface;
++    else { *out = NULL; return E_NOINTERFACE; }
++    InterlockedIncrement( &impl->ref );
++    return S_OK;
++}
++
++static ULONG streams_release( struct socket_streams *impl )
++{
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref) free( impl );
++    return ref;
++}
++
++#define STREAMS_INSPECTABLE( pfx, type, from )                                                                    \
++    static HRESULT WINAPI pfx##_QueryInterface( type *iface, REFIID iid, void **out ) { return streams_qi( from( iface ), iid, out ); } \
++    static ULONG WINAPI pfx##_AddRef( type *iface ) { return InterlockedIncrement( &from( iface )->ref ); }         \
++    static ULONG WINAPI pfx##_Release( type *iface ) { return streams_release( from( iface ) ); }                    \
++    static HRESULT WINAPI pfx##_GetIids( type *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }               \
++    static HRESULT WINAPI pfx##_GetRuntimeClassName( type *iface, HSTRING *name ) { return E_NOTIMPL; }              \
++    static HRESULT WINAPI pfx##_GetTrustLevel( type *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++STREAMS_INSPECTABLE( in, IInputStream, streams_from_in )
++STREAMS_INSPECTABLE( out, IOutputStream, streams_from_out )
++STREAMS_INSPECTABLE( closable, IClosable, streams_from_closable )
++
++struct read_context
++{
++    struct socket_streams *streams;
++    IBuffer *buffer;
++    UINT32 count;
++    InputStreamOptions options;
++};
++
++static void read_free( void *data )
++{
++    struct read_context *ctx = data;
++    IBuffer_Release( ctx->buffer );
++    IInputStream_Release( &ctx->streams->IInputStream_iface );
++    free( ctx );
++}
++
++static HRESULT read_work( void *data, union async_result *result )
++{
++    struct read_context *ctx = data;
++    UINT32 capacity = 0, total = 0;
++    char *bytes = buffer_data( ctx->buffer );
++    int n;
++
++    IBuffer_get_Capacity( ctx->buffer, &capacity );
++    if (!bytes) return E_FAIL;
++    if (ctx->count > capacity) ctx->count = capacity;
++    while (total < ctx->count)
++    {
++        if (ctx->streams->datagram)
++            n = recv( ctx->streams->s, bytes + total, ctx->count - total, 0 );
++        else
++            n = recv( ctx->streams->s, bytes + total, ctx->count - total, 0 );
++        if (n < 0) { if (!total) return HRESULT_FROM_WIN32( WSAGetLastError() ); break; }
++        if (!n) break;   /* closed */
++        total += n;
++        /* Partial returns what has arrived; ReadAhead and None wait for the whole buffer (a datagram is one read) */
++        if ((ctx->options & InputStreamOptions_Partial) || ctx->streams->datagram) break;
++    }
++    IBuffer_put_Length( ctx->buffer, total );
++    IBuffer_AddRef( ctx->buffer );
++    result->object = (IUnknown *)ctx->buffer;
++    return S_OK;
++}
++
++static HRESULT WINAPI in_ReadAsync( IInputStream *iface, IBuffer *buffer, UINT32 count, InputStreamOptions options,
++                                    IAsyncOperationWithProgress_IBuffer_UINT32 **operation )
++{
++    struct read_context *ctx;
++
++    TRACE( "iface %p, buffer %p, count %u, options %#x.\n", iface, buffer, count, options );
++    if (!(ctx = calloc( 1, sizeof(*ctx) ))) return E_OUTOFMEMORY;
++    ctx->streams = streams_from_in( iface );
++    IInputStream_AddRef( iface );
++    ctx->buffer = buffer;
++    IBuffer_AddRef( buffer );
++    ctx->count = count;
++    ctx->options = options;
++    return async_start( &IID_IAsyncOperationWithProgress_IBuffer_UINT32, ASYNC_OBJECT, TRUE, read_work, ctx, read_free,
++                        (void **)operation );
++}
++
++static const IInputStreamVtbl in_vtbl =
++{
++    in_QueryInterface, in_AddRef, in_Release, in_GetIids, in_GetRuntimeClassName, in_GetTrustLevel, in_ReadAsync,
++};
++
++struct write_context
++{
++    struct socket_streams *streams;
++    IBuffer *buffer;
++};
++
++static void write_free( void *data )
++{
++    struct write_context *ctx = data;
++    IBuffer_Release( ctx->buffer );
++    IOutputStream_Release( &ctx->streams->IOutputStream_iface );
++    free( ctx );
++}
++
++static HRESULT write_work( void *data, union async_result *result )
++{
++    struct write_context *ctx = data;
++    struct socket_streams *streams = ctx->streams;
++    UINT32 length = 0, sent = 0;
++    char *bytes = buffer_data( ctx->buffer );
++    int n;
++
++    IBuffer_get_Length( ctx->buffer, &length );
++    if (!bytes && length) return E_FAIL;
++    if (streams->datagram)
++    {
++        if (streams->to_len) n = sendto( streams->s, bytes, length, 0, (struct sockaddr *)&streams->to, streams->to_len );
++        else n = send( streams->s, bytes, length, 0 );
++        if (n < 0) return HRESULT_FROM_WIN32( WSAGetLastError() );
++        result->number = n;
++        return S_OK;
++    }
++    while (sent < length)
++    {
++        if ((n = send( streams->s, bytes + sent, length - sent, 0 )) <= 0)
++            return HRESULT_FROM_WIN32( n ? WSAGetLastError() : WSAECONNRESET );
++        sent += n;
++    }
++    result->number = sent;
++    return S_OK;
++}
++
++static HRESULT WINAPI out_WriteAsync( IOutputStream *iface, IBuffer *buffer, IAsyncOperationWithProgress_UINT32_UINT32 **operation )
++{
++    struct write_context *ctx;
++
++    TRACE( "iface %p, buffer %p.\n", iface, buffer );
++    if (!(ctx = calloc( 1, sizeof(*ctx) ))) return E_OUTOFMEMORY;
++    ctx->streams = streams_from_out( iface );
++    IOutputStream_AddRef( iface );
++    ctx->buffer = buffer;
++    IBuffer_AddRef( buffer );
++    return async_start( &IID_IAsyncOperationWithProgress_UINT32_UINT32, ASYNC_UINT32, TRUE, write_work, ctx, write_free,
++                        (void **)operation );
++}
++
++static HRESULT flush_work( void *data, union async_result *result )
++{
++    result->value = TRUE;
++    return S_OK;
++}
++
++static HRESULT WINAPI out_FlushAsync( IOutputStream *iface, IAsyncOperation_boolean **operation )
++{
++    return async_start( &IID_IAsyncOperation_boolean, ASYNC_BOOL, FALSE, flush_work, NULL, NULL, (void **)operation );
++}
++
++static const IOutputStreamVtbl out_vtbl =
++{
++    out_QueryInterface, out_AddRef, out_Release, out_GetIids, out_GetRuntimeClassName, out_GetTrustLevel,
++    out_WriteAsync, out_FlushAsync,
++};
++
++static HRESULT WINAPI closable_Close( IClosable *iface )
++{
++    return S_OK;   /* the socket closes with its owner */
++}
++
++static const IClosableVtbl closable_vtbl =
++{
++    closable_QueryInterface, closable_AddRef, closable_Release, closable_GetIids, closable_GetRuntimeClassName,
++    closable_GetTrustLevel, closable_Close,
++};
++
++/* the streams of s (which they only use, its owner closes it); datagram streams send to "to", or to what s is connected to */
++HRESULT socket_streams_create( SOCKET s, BOOL datagram, const struct sockaddr *to, int to_len, IInspectable **out )
++{
++    struct socket_streams *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IInputStream_iface.lpVtbl = &in_vtbl;
++    impl->IOutputStream_iface.lpVtbl = &out_vtbl;
++    impl->IClosable_iface.lpVtbl = &closable_vtbl;
++    impl->ref = 1;
++    impl->s = s;
++    impl->datagram = datagram;
++    if (to && to_len > 0 && to_len <= (int)sizeof(impl->to)) { memcpy( &impl->to, to, to_len ); impl->to_len = to_len; }
++    *out = (IInspectable *)&impl->IInputStream_iface;
++    return S_OK;
++}
+diff --git a/dlls/windows.networking/streamsocket.c b/dlls/windows.networking/streamsocket.c
+index 8bdd9c4..fcfa540 100644
+--- a/dlls/windows.networking/streamsocket.c
++++ b/dlls/windows.networking/streamsocket.c
+@@ -18,23 +18,7 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
+-#include <stdarg.h>
+-
+-#define COBJMACROS
+-#include "initguid.h"
+-#include "windef.h"
+-#include "winbase.h"
+-#include "winerror.h"
+-#include "winsock2.h"
+-#include "winstring.h"
+-#include "activation.h"
+-#include "wine/debug.h"
+-
+-#define WIDL_using_Windows_Foundation
+-#define WIDL_using_Windows_Networking
+-#define WIDL_using_Windows_Networking_Sockets
+-#define WIDL_using_Windows_Storage_Streams
+-#include "windows.networking.sockets.h"
++#include "private.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(winsock);
+ 
+@@ -248,6 +232,9 @@ struct streamsocket
+     IStreamSocket IStreamSocket_iface;
+     IClosable IClosable_iface;
+     LONG ref;
++    SOCKET s;                 /* INVALID_SOCKET until connected */
++    IInspectable *streams;    /* IInputStream and IOutputStream */
++    CRITICAL_SECTION cs;
+ };
+ 
+ static inline struct streamsocket *impl_from_IStreamSocket( IStreamSocket *iface )
+@@ -286,11 +273,26 @@ static ULONG WINAPI socket_AddRef( IStreamSocket *iface )
+     return InterlockedIncrement( &impl_from_IStreamSocket( iface )->ref );
+ }
+ 
++static void socket_close( struct streamsocket *impl )
++{
++    EnterCriticalSection( &impl->cs );
++    if (impl->s != INVALID_SOCKET) { closesocket( impl->s ); impl->s = INVALID_SOCKET; }
++    LeaveCriticalSection( &impl->cs );
++}
++
+ static ULONG WINAPI socket_Release( IStreamSocket *iface )
+ {
+     struct streamsocket *impl = impl_from_IStreamSocket( iface );
+     ULONG ref = InterlockedDecrement( &impl->ref );
+-    if (!ref) free( impl );
++
++    if (!ref)
++    {
++        socket_close( impl );
++        if (impl->streams) IInspectable_Release( impl->streams );
++        impl->cs.DebugInfo->Spare[0] = 0;
++        DeleteCriticalSection( &impl->cs );
++        free( impl );
++    }
+     return ref;
+ }
+ 
+@@ -326,51 +328,131 @@ static HRESULT WINAPI socket_get_Information( IStreamSocket *iface, IInspectable
+     return E_NOTIMPL;
+ }
+ 
++static HRESULT socket_get_stream( struct streamsocket *impl, REFIID iid, void **value )
++{
++    HRESULT hr = HRESULT_FROM_WIN32( WSAENOTCONN );
++
++    EnterCriticalSection( &impl->cs );
++    if (impl->streams) hr = IInspectable_QueryInterface( impl->streams, iid, value );
++    else *value = NULL;
++    LeaveCriticalSection( &impl->cs );
++    return hr;
++}
++
+ static HRESULT WINAPI socket_get_InputStream( IStreamSocket *iface, IInputStream **value )
+ {
+-    FIXME( "iface %p, value %p: not connected.\n", iface, value );
+-    *value = NULL;
+-    return HRESULT_FROM_WIN32( WSAENOTCONN );
++    return socket_get_stream( impl_from_IStreamSocket( iface ), &IID_IInputStream, (void **)value );
+ }
+ 
+ static HRESULT WINAPI socket_get_OutputStream( IStreamSocket *iface, IOutputStream **value )
+ {
+-    FIXME( "iface %p, value %p: not connected.\n", iface, value );
+-    *value = NULL;
+-    return HRESULT_FROM_WIN32( WSAENOTCONN );
++    return socket_get_stream( impl_from_IStreamSocket( iface ), &IID_IOutputStream, (void **)value );
++}
++
++/* connecting runs on the thread pool: the name lookup and the connection can both take a while, and fail at once
++ * when the network is blocked (WINE_UWP_BLOCK_NET) */
++
++struct connect_context
++{
++    struct streamsocket *socket;
++    WCHAR host[256];
++    WCHAR service[64];
++};
++
++static void connect_free( void *data )
++{
++    struct connect_context *ctx = data;
++    IStreamSocket_Release( &ctx->socket->IStreamSocket_iface );
++    free( ctx );
++}
++
++static HRESULT connect_work( void *data, union async_result *result )
++{
++    struct connect_context *ctx = data;
++    struct streamsocket *impl = ctx->socket;
++    ADDRINFOW hints = { 0 }, *list = NULL, *ai;
++    SOCKET s = INVALID_SOCKET;
++    int error = 0;
++
++    hints.ai_family = AF_UNSPEC;
++    hints.ai_socktype = SOCK_STREAM;
++    hints.ai_protocol = IPPROTO_TCP;
++    if ((error = GetAddrInfoW( ctx->host, ctx->service, &hints, &list ))) return HRESULT_FROM_WIN32( error );
++    for (ai = list; ai; ai = ai->ai_next)
++    {
++        if ((s = socket( ai->ai_family, ai->ai_socktype, ai->ai_protocol )) == INVALID_SOCKET) { error = WSAGetLastError(); continue; }
++        if (!connect( s, ai->ai_addr, ai->ai_addrlen )) break;
++        error = WSAGetLastError();
++        closesocket( s );
++        s = INVALID_SOCKET;
++    }
++    FreeAddrInfoW( list );
++    if (s == INVALID_SOCKET) return HRESULT_FROM_WIN32( error ? error : WSAEHOSTUNREACH );
++
++    EnterCriticalSection( &impl->cs );
++    if (impl->s != INVALID_SOCKET) { closesocket( impl->s ); impl->s = INVALID_SOCKET; }
++    if (impl->streams) IInspectable_Release( impl->streams );
++    impl->streams = NULL;
++    impl->s = s;
++    socket_streams_create( s, FALSE, NULL, 0, &impl->streams );
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT connect_start( struct streamsocket *impl, IHostName *host, const WCHAR *service, IAsyncAction **value )
++{
++    struct connect_context *ctx;
++    HRESULT hr;
++
++    if (!(ctx = calloc( 1, sizeof(*ctx) ))) return E_OUTOFMEMORY;
++    if (FAILED(hr = host_to_string( host, ctx->host, ARRAY_SIZE(ctx->host) ))) { free( ctx ); return hr; }
++    lstrcpynW( ctx->service, service ? service : L"", ARRAY_SIZE(ctx->service) );
++    TRACE( "connecting to %s:%s.\n", debugstr_w( ctx->host ), debugstr_w( ctx->service ) );
++    ctx->socket = impl;
++    IStreamSocket_AddRef( &impl->IStreamSocket_iface );
++    return async_start( &IID_IAsyncAction, ASYNC_ACTION, FALSE, connect_work, ctx, connect_free, (void **)value );
+ }
+ 
+ static HRESULT WINAPI socket_ConnectWithEndpointPairAsync( IStreamSocket *iface, IEndpointPair *pair, IAsyncAction **value )
+ {
+-    FIXME( "iface %p, pair %p: the network is unreachable.\n", iface, pair );
+-    return async_action_create( OFFLINE_ERROR, value );
++    IHostName *host = NULL;
++    HSTRING service = NULL;
++    HRESULT hr;
++
++    TRACE( "iface %p, pair %p.\n", iface, pair );
++    if (FAILED(hr = IEndpointPair_get_RemoteHostName( pair, &host ))) return hr;
++    IEndpointPair_get_RemoteServiceName( pair, &service );
++    hr = connect_start( impl_from_IStreamSocket( iface ), host, WindowsGetStringRawBuffer( service, NULL ), value );
++    WindowsDeleteString( service );
++    IHostName_Release( host );
++    return hr;
+ }
+ 
+ static HRESULT WINAPI socket_ConnectAsync( IStreamSocket *iface, IHostName *host, HSTRING service, IAsyncAction **value )
+ {
+-    FIXME( "iface %p, host %p, service %s: the network is unreachable.\n", iface, host, debugstr_hstring( service ) );
+-    return async_action_create( OFFLINE_ERROR, value );
++    TRACE( "iface %p, host %p, service %s.\n", iface, host, debugstr_hstring( service ) );
++    return connect_start( impl_from_IStreamSocket( iface ), host, WindowsGetStringRawBuffer( service, NULL ), value );
+ }
+ 
+ static HRESULT WINAPI socket_ConnectWithEndpointPairAndProtectionLevelAsync( IStreamSocket *iface, IEndpointPair *pair,
+-        SocketProtectionLevel level, IAsyncAction **value )
++                                                                             SocketProtectionLevel level, IAsyncAction **value )
+ {
+-    FIXME( "iface %p, pair %p, level %d: the network is unreachable.\n", iface, pair, level );
+-    return async_action_create( OFFLINE_ERROR, value );
++    if (level != SocketProtectionLevel_PlainSocket) FIXME( "protection level %d: connecting without TLS.\n", level );
++    return socket_ConnectWithEndpointPairAsync( iface, pair, value );
+ }
+ 
+ static HRESULT WINAPI socket_ConnectWithProtectionLevelAsync( IStreamSocket *iface, IHostName *host, HSTRING service,
+-        SocketProtectionLevel level, IAsyncAction **value )
++                                                              SocketProtectionLevel level, IAsyncAction **value )
+ {
+-    FIXME( "iface %p, host %p, service %s, level %d: the network is unreachable.\n", iface, host, debugstr_hstring( service ), level );
+-    return async_action_create( OFFLINE_ERROR, value );
++    if (level != SocketProtectionLevel_PlainSocket) FIXME( "protection level %d: connecting without TLS.\n", level );
++    return socket_ConnectAsync( iface, host, service, value );
+ }
+ 
+ static HRESULT WINAPI socket_UpgradeToSslAsync( IStreamSocket *iface, SocketProtectionLevel level, IHostName *host,
+-        IAsyncAction **value )
++                                                IAsyncAction **value )
+ {
+-    FIXME( "iface %p, level %d, host %p: not connected.\n", iface, level, host );
+-    return async_action_create( HRESULT_FROM_WIN32( WSAENOTCONN ), value );
++    FIXME( "iface %p, level %d: no TLS here, failing.\n", iface, level );
++    return async_action_create( HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED ), value );
+ }
+ 
+ static const IStreamSocketVtbl socket_vtbl =
+@@ -407,25 +489,14 @@ static ULONG WINAPI closable_Release( IClosable *iface )
+     return socket_Release( &impl_from_IClosable( iface )->IStreamSocket_iface );
+ }
+ 
+-static HRESULT WINAPI closable_GetIids( IClosable *iface, ULONG *count, IID **iids )
+-{
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI closable_GetRuntimeClassName( IClosable *iface, HSTRING *name )
+-{
+-    return socket_GetRuntimeClassName( &impl_from_IClosable( iface )->IStreamSocket_iface, name );
+-}
+-
+-static HRESULT WINAPI closable_GetTrustLevel( IClosable *iface, TrustLevel *level )
+-{
+-    *level = BaseTrust;
+-    return S_OK;
+-}
++static HRESULT WINAPI closable_GetIids( IClosable *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI closable_GetRuntimeClassName( IClosable *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI closable_GetTrustLevel( IClosable *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
+ 
+ static HRESULT WINAPI closable_Close( IClosable *iface )
+ {
+     TRACE( "iface %p.\n", iface );
++    socket_close( impl_from_IClosable( iface ) );
+     return S_OK;
+ }
+ 
+@@ -489,6 +560,10 @@ static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInsp
+     impl->IStreamSocket_iface.lpVtbl = &socket_vtbl;
+     impl->IClosable_iface.lpVtbl = &closable_vtbl;
+     impl->ref = 1;
++    impl->s = INVALID_SOCKET;
++    InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
++    impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": streamsocket.cs");
++    sockets_init();
+     *instance = (IInspectable *)&impl->IStreamSocket_iface;
+     return S_OK;
+ }
+@@ -506,3 +581,18 @@ static const IActivationFactoryVtbl factory_vtbl =
+ 
+ static IActivationFactory streamsocket_activation_factory = { &factory_vtbl };
+ IActivationFactory *streamsocket_factory = &streamsocket_activation_factory;
++
++/* a connection the listener accepted */
++HRESULT streamsocket_from_socket( SOCKET s, IStreamSocket **out )
++{
++    IInspectable *instance;
++    struct streamsocket *impl;
++    HRESULT hr;
++
++    if (FAILED(hr = factory_ActivateInstance( streamsocket_factory, &instance ))) return hr;
++    impl = impl_from_IStreamSocket( (IStreamSocket *)instance );
++    impl->s = s;
++    socket_streams_create( s, FALSE, NULL, 0, &impl->streams );
++    *out = (IStreamSocket *)instance;
++    return S_OK;
++}
+diff --git a/dlls/windows.networking/streamsocketlistener.c b/dlls/windows.networking/streamsocketlistener.c
+index a2741d7..e329d54 100644
+--- a/dlls/windows.networking/streamsocketlistener.c
++++ b/dlls/windows.networking/streamsocketlistener.c
+@@ -18,24 +18,10 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
+-#include <stdarg.h>
+-
+-#define COBJMACROS
+-#include "windef.h"
+-#include "winbase.h"
+-#include "winerror.h"
+-#include "winstring.h"
+-#include "activation.h"
+-#include "wine/debug.h"
+-
+-#define WIDL_using_Windows_Foundation
+-#define WIDL_using_Windows_Networking
+-#define WIDL_using_Windows_Networking_Sockets
+-#include "windows.networking.sockets.h"
++#include "private.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(winsock);
+ 
+-HRESULT async_action_create( HRESULT error, IAsyncAction **out );
+ 
+ /* A listener that accepts being bound (a game's local multiplayer server) and then never gets a connection: nothing
+  * else on the network is looking for it. */
+@@ -50,6 +36,11 @@ struct listener
+     INT32 quality;
+     HSTRING port;
+     LONG next_token;
++    SOCKET s;                          /* listening, or INVALID_SOCKET */
++    HANDLE thread;
++    CRITICAL_SECTION cs;
++    IUnknown **handlers;               /* ConnectionReceived, token = index + 1 */
++    UINT32 handler_count;
+ };
+ 
+ static inline struct listener *impl_from_IStreamSocketListener( IStreamSocketListener *iface )
+@@ -72,6 +63,179 @@ static inline struct listener *impl_from_IStreamSocketListenerInformation( IStre
+     return CONTAINING_RECORD( iface, struct listener, IStreamSocketListenerInformation_iface );
+ }
+ 
++/* ConnectionReceived's arguments: the accepted StreamSocket */
++struct received_args
++{
++    IStreamSocketListenerConnectionReceivedEventArgs IStreamSocketListenerConnectionReceivedEventArgs_iface;
++    LONG ref;
++    IStreamSocket *socket;
++};
++
++static inline struct received_args *impl_from_args( IStreamSocketListenerConnectionReceivedEventArgs *iface )
++{
++    return CONTAINING_RECORD( iface, struct received_args, IStreamSocketListenerConnectionReceivedEventArgs_iface );
++}
++
++static HRESULT WINAPI args_QueryInterface( IStreamSocketListenerConnectionReceivedEventArgs *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IStreamSocketListenerConnectionReceivedEventArgs ))
++    {
++        *out = iface;
++        IUnknown_AddRef( iface );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI args_AddRef( IStreamSocketListenerConnectionReceivedEventArgs *iface )
++{
++    return InterlockedIncrement( &impl_from_args( iface )->ref );
++}
++
++static ULONG WINAPI args_Release( IStreamSocketListenerConnectionReceivedEventArgs *iface )
++{
++    struct received_args *impl = impl_from_args( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref) { IStreamSocket_Release( impl->socket ); free( impl ); }
++    return ref;
++}
++
++static HRESULT WINAPI args_GetIids( IStreamSocketListenerConnectionReceivedEventArgs *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI args_GetRuntimeClassName( IStreamSocketListenerConnectionReceivedEventArgs *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI args_GetTrustLevel( IStreamSocketListenerConnectionReceivedEventArgs *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI args_get_Socket( IStreamSocketListenerConnectionReceivedEventArgs *iface, IStreamSocket **value )
++{
++    struct received_args *impl = impl_from_args( iface );
++    IStreamSocket_AddRef( impl->socket );
++    *value = impl->socket;
++    return S_OK;
++}
++
++static const IStreamSocketListenerConnectionReceivedEventArgsVtbl args_vtbl =
++{
++    args_QueryInterface, args_AddRef, args_Release, args_GetIids, args_GetRuntimeClassName, args_GetTrustLevel,
++    args_get_Socket,
++};
++
++typedef HRESULT (WINAPI *handler_invoke)( IUnknown *handler, IInspectable *sender, IInspectable *args );
++
++/* the accepting thread: each connection becomes a StreamSocket handed to every ConnectionReceived handler */
++static DWORD CALLBACK accept_thread( void *param )
++{
++    struct listener *impl = param;
++
++    for (;;)
++    {
++        struct sockaddr_storage addr;
++        int len = sizeof(addr);
++        SOCKET c = accept( impl->s, (struct sockaddr *)&addr, &len );
++        IStreamSocket *socket;
++        struct received_args *args;
++        IUnknown **handlers;
++        UINT32 i, count;
++
++        if (c == INVALID_SOCKET)
++        {
++            if (impl->s == INVALID_SOCKET || WSAGetLastError() == WSAENOTSOCK || WSAGetLastError() == WSAEINTR ||
++                WSAGetLastError() == WSAEINVAL) break;
++            Sleep( 50 );
++            continue;
++        }
++        if (FAILED(streamsocket_from_socket( c, &socket ))) { closesocket( c ); continue; }
++        if (!(args = calloc( 1, sizeof(*args) ))) { IStreamSocket_Release( socket ); continue; }
++        args->IStreamSocketListenerConnectionReceivedEventArgs_iface.lpVtbl = &args_vtbl;
++        args->ref = 1;
++        args->socket = socket;
++
++        EnterCriticalSection( &impl->cs );
++        count = impl->handler_count;
++        handlers = calloc( count ? count : 1, sizeof(*handlers) );
++        for (i = 0; handlers && i < count; i++) if ((handlers[i] = impl->handlers[i])) IUnknown_AddRef( handlers[i] );
++        LeaveCriticalSection( &impl->cs );
++        TRACE( "connection %#Ix: %u handlers.\n", c, count );
++        for (i = 0; handlers && i < count; i++)
++        {
++            if (!handlers[i]) continue;
++            ((handler_invoke *)*(void ***)handlers[i])[3]( handlers[i], (IInspectable *)&impl->IStreamSocketListener_iface,
++                                                           (IInspectable *)&args->IStreamSocketListenerConnectionReceivedEventArgs_iface );
++            IUnknown_Release( handlers[i] );
++        }
++        free( handlers );
++        IStreamSocketListenerConnectionReceivedEventArgs_Release( &args->IStreamSocketListenerConnectionReceivedEventArgs_iface );
++    }
++    return 0;
++}
++
++static void listener_stop( struct listener *impl )
++{
++    SOCKET s;
++    HANDLE thread;
++
++    EnterCriticalSection( &impl->cs );
++    s = impl->s;
++    thread = impl->thread;
++    impl->s = INVALID_SOCKET;
++    impl->thread = NULL;
++    LeaveCriticalSection( &impl->cs );
++    if (s != INVALID_SOCKET) closesocket( s );
++    if (thread)
++    {
++        if (GetCurrentThreadId() != 0) WaitForSingleObject( thread, 1000 );
++        CloseHandle( thread );
++    }
++}
++
++static HRESULT listener_bind( struct listener *impl, const WCHAR *host, const WCHAR *service )
++{
++    ADDRINFOW hints = { 0 }, *list = NULL, *ai;
++    SOCKET s = INVALID_SOCKET;
++    struct sockaddr_storage name;
++    int error = 0, len = sizeof(name);
++    WCHAR port[16];
++
++    hints.ai_family = AF_INET6;
++    hints.ai_socktype = SOCK_STREAM;
++    hints.ai_flags = AI_PASSIVE;
++    if (host && !host[0]) host = NULL;
++    if ((error = GetAddrInfoW( host, service, &hints, &list )) && !host)
++    {
++        /* a name nobody resolves: listen anywhere */
++        error = GetAddrInfoW( NULL, service, &hints, &list );
++    }
++    if (error) return HRESULT_FROM_WIN32( error );
++    for (ai = list; ai; ai = ai->ai_next)
++    {
++        DWORD off = 0;
++        BOOL reuse = TRUE;
++
++        if ((s = socket( ai->ai_family, SOCK_STREAM, IPPROTO_TCP )) == INVALID_SOCKET) { error = WSAGetLastError(); continue; }
++        setsockopt( s, SOL_SOCKET, SO_REUSEADDR, (char *)&reuse, sizeof(reuse) );
++        if (ai->ai_family == AF_INET6) setsockopt( s, IPPROTO_IPV6, IPV6_V6ONLY, (char *)&off, sizeof(off) );
++        if (!bind( s, ai->ai_addr, ai->ai_addrlen ) && !listen( s, SOMAXCONN )) break;
++        error = WSAGetLastError();
++        closesocket( s );
++        s = INVALID_SOCKET;
++    }
++    FreeAddrInfoW( list );
++    if (s == INVALID_SOCKET) return HRESULT_FROM_WIN32( error ? error : WSAEADDRNOTAVAIL );
++
++    listener_stop( impl );
++    if (!getsockname( s, (struct sockaddr *)&name, &len ))
++    {
++        USHORT p = name.ss_family == AF_INET6 ? ((struct sockaddr_in6 *)&name)->sin6_port : ((struct sockaddr_in *)&name)->sin_port;
++        swprintf( port, ARRAY_SIZE(port), L"%u", ntohs( p ) );
++        WindowsDeleteString( impl->port );
++        WindowsCreateString( port, wcslen( port ), &impl->port );
++    }
++    impl->s = s;
++    impl->thread = CreateThread( NULL, 0, accept_thread, impl, 0, NULL );
++    TRACE( "listening on port %s.\n", debugstr_w( port ) );
++    return S_OK;
++}
++
+ static HRESULT WINAPI listener_QueryInterface( IStreamSocketListener *iface, REFIID iid, void **out )
+ {
+     struct listener *impl = impl_from_IStreamSocketListener( iface );
+@@ -109,7 +273,14 @@ static ULONG WINAPI listener_Release( IStreamSocketListener *iface )
+ 
+     if (!ref)
+     {
++        UINT32 i;
++
++        listener_stop( impl );
++        for (i = 0; i < impl->handler_count; i++) if (impl->handlers[i]) IUnknown_Release( impl->handlers[i] );
++        free( impl->handlers );
+         WindowsDeleteString( impl->port );
++        impl->cs.DebugInfo->Spare[0] = 0;
++        DeleteCriticalSection( &impl->cs );
+         free( impl );
+     }
+     return ref;
+@@ -151,37 +322,86 @@ static HRESULT WINAPI listener_get_Information( IStreamSocketListener *iface, II
+     return S_OK;
+ }
+ 
+-static HRESULT WINAPI listener_BindServiceNameAsync( IStreamSocketListener *iface, HSTRING service, IAsyncAction **value )
++struct bind_context
+ {
+-    struct listener *impl = impl_from_IStreamSocketListener( iface );
+-    HSTRING copy;
++    struct listener *listener;
++    WCHAR host[256];
++    WCHAR service[64];
++};
++
++static void bind_free( void *data )
++{
++    struct bind_context *ctx = data;
++    IStreamSocketListener_Release( &ctx->listener->IStreamSocketListener_iface );
++    free( ctx );
++}
++
++static HRESULT bind_work( void *data, union async_result *result )
++{
++    struct bind_context *ctx = data;
++    return listener_bind( ctx->listener, ctx->host, ctx->service );
++}
++
++static HRESULT bind_start( struct listener *impl, IHostName *host, HSTRING service, IAsyncAction **value )
++{
++    struct bind_context *ctx;
+     HRESULT hr;
+ 
+-    FIXME( "iface %p, service %s semi-stub: bound, but nothing will connect.\n", iface, debugstr_hstring( service ) );
+-    if (FAILED(hr = WindowsDuplicateString( service, &copy ))) return hr;
+-    WindowsDeleteString( impl->port );
+-    impl->port = copy;
+-    return async_action_create( S_OK, value );
++    if (!(ctx = calloc( 1, sizeof(*ctx) ))) return E_OUTOFMEMORY;
++    if (FAILED(hr = host_to_string( host, ctx->host, ARRAY_SIZE(ctx->host) ))) { free( ctx ); return hr; }
++    lstrcpynW( ctx->service, WindowsGetStringRawBuffer( service, NULL ), ARRAY_SIZE(ctx->service) );
++    ctx->listener = impl;
++    IStreamSocketListener_AddRef( &impl->IStreamSocketListener_iface );
++    return async_start( &IID_IAsyncAction, ASYNC_ACTION, FALSE, bind_work, ctx, bind_free, (void **)value );
++}
++
++static HRESULT WINAPI listener_BindServiceNameAsync( IStreamSocketListener *iface, HSTRING service, IAsyncAction **value )
++{
++    TRACE( "iface %p, service %s.\n", iface, debugstr_hstring( service ) );
++    return bind_start( impl_from_IStreamSocketListener( iface ), NULL, service, value );
+ }
+ 
+ static HRESULT WINAPI listener_BindEndpointAsync( IStreamSocketListener *iface, IHostName *host, HSTRING service, IAsyncAction **value )
+ {
+-    FIXME( "iface %p, host %p, service %s semi-stub.\n", iface, host, debugstr_hstring( service ) );
+-    return listener_BindServiceNameAsync( iface, service, value );
++    TRACE( "iface %p, host %p, service %s.\n", iface, host, debugstr_hstring( service ) );
++    return bind_start( impl_from_IStreamSocketListener( iface ), host, service, value );
+ }
+ 
+ static HRESULT WINAPI listener_add_ConnectionReceived( IStreamSocketListener *iface, IStreamSocketListenerConnectionReceivedHandler *handler, EventRegistrationToken *token )
+ {
+     struct listener *impl = impl_from_IStreamSocketListener( iface );
++    IUnknown **list;
+ 
+-    FIXME( "iface %p, handler %p semi-stub: the handler is not kept.\n", iface, handler );
+-    token->value = InterlockedIncrement( &impl->next_token );
++    TRACE( "iface %p, handler %p.\n", iface, handler );
++    if (!handler || !token) return E_POINTER;
++    EnterCriticalSection( &impl->cs );
++    if (!(list = realloc( impl->handlers, (impl->handler_count + 1) * sizeof(*list) )))
++    {
++        LeaveCriticalSection( &impl->cs );
++        return E_OUTOFMEMORY;
++    }
++    impl->handlers = list;
++    IUnknown_AddRef( (IUnknown *)handler );
++    list[impl->handler_count++] = (IUnknown *)handler;
++    token->value = impl->handler_count;
++    LeaveCriticalSection( &impl->cs );
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI listener_remove_ConnectionReceived( IStreamSocketListener *iface, EventRegistrationToken token )
+ {
++    struct listener *impl = impl_from_IStreamSocketListener( iface );
++    IUnknown *old = NULL;
++
+     TRACE( "iface %p, token %#I64x.\n", iface, token.value );
++    EnterCriticalSection( &impl->cs );
++    if (token.value >= 1 && token.value <= impl->handler_count)
++    {
++        old = impl->handlers[token.value - 1];
++        impl->handlers[token.value - 1] = NULL;
++    }
++    LeaveCriticalSection( &impl->cs );
++    if (old) IUnknown_Release( old );
+     return S_OK;
+ }
+ 
+@@ -235,6 +455,7 @@ FORWARD_INSPECTABLE( closable, IClosable, impl_from_IClosable )
+ static HRESULT WINAPI closable_Close( IClosable *iface )
+ {
+     TRACE( "iface %p.\n", iface );
++    listener_stop( impl_from_IClosable( iface ) );
+     return S_OK;
+ }
+ 
+@@ -344,6 +565,10 @@ static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInsp
+     impl->IStreamSocketListenerControl_iface.lpVtbl = &control_vtbl;
+     impl->IStreamSocketListenerInformation_iface.lpVtbl = &information_vtbl;
+     impl->ref = 1;
++    impl->s = INVALID_SOCKET;
++    InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
++    impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": listener.cs");
++    sockets_init();
+     *instance = (IInspectable *)&impl->IStreamSocketListener_iface;
+     return S_OK;
+ }
+diff --git a/include/windows.networking.sockets.idl b/include/windows.networking.sockets.idl
+index 7d34339..e5f1f94 100644
+--- a/include/windows.networking.sockets.idl
++++ b/include/windows.networking.sockets.idl
+@@ -26,6 +26,7 @@ import "eventtoken.idl";
+ import "windowscontracts.idl";
+ import "windows.foundation.idl";
+ import "windows.networking.idl";
++import "windows.networking.connectivity.idl";
+ import "windows.storage.streams.idl";
+ 
+ namespace Windows.Networking.Sockets {
+@@ -155,3 +156,333 @@ namespace Windows.Networking.Sockets {
+         interface Windows.Foundation.IClosable;
+     }
+ }
++
++namespace Windows.Networking.Sockets {
++    runtimeclass DatagramSocket;
++    runtimeclass DatagramSocketControl;
++    runtimeclass DatagramSocketInformation;
++    runtimeclass DatagramSocketMessageReceivedEventArgs;
++    interface IDatagramSocket;
++    interface IDatagramSocket2;
++    interface IDatagramSocket3;
++    interface IDatagramSocketControl;
++    interface IDatagramSocketInformation;
++    interface IDatagramSocketMessageReceivedEventArgs;
++    interface IDatagramSocketStatics;
++    interface ISocketActivityContext;
++    interface IStreamSocketListenerConnectionReceivedEventArgs;
++    typedef enum SocketActivityConnectedStandbyAction SocketActivityConnectedStandbyAction;
++    runtimeclass SocketActivityContext;
++    typedef enum SocketQualityOfService SocketQualityOfService;
++    runtimeclass StreamSocketListenerConnectionReceivedEventArgs;
++}
++
++namespace Windows.Storage.Streams {
++    runtimeclass DataReader;
++    runtimeclass DataReaderLoadOperation;
++    interface IDataReader;
++    interface IDataReaderFactory;
++    interface IDataReaderStatics;
++}
++
++namespace Windows.UI.Xaml {
++    declare {
++        interface Windows.Foundation.IAsyncOperation<Windows.Storage.Streams.IOutputStream *>;
++        interface Windows.Foundation.IAsyncOperation<UINT32>;
++        interface Windows.Foundation.TypedEventHandler<Windows.Networking.Sockets.DatagramSocket *, Windows.Networking.Sockets.DatagramSocketMessageReceivedEventArgs *>;
++        interface Windows.Foundation.Collections.IIterator<Windows.Networking.EndpointPair *>;
++        interface Windows.Foundation.Collections.IIterable<Windows.Networking.EndpointPair *>;
++        interface Windows.Foundation.Collections.IVectorView<Windows.Networking.EndpointPair *>;
++        interface Windows.Foundation.IAsyncOperation<Windows.Foundation.Collections.IVectorView<Windows.Networking.EndpointPair *> *>;
++    }
++}
++
++namespace Windows.Networking.Sockets {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum SocketActivityConnectedStandbyAction
++    {
++        DoNotWake = 0,
++        Wake = 1
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum SocketQualityOfService
++    {
++        Normal = 0,
++        LowLatency = 1
++    };
++
++}
++
++namespace Windows.Networking.Sockets {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Networking.Sockets.DatagramSocket),
++        uuid(7fe25bbb-c3bc-4677-8446-ca28a465a3af)
++    ]
++    interface IDatagramSocket : IInspectable
++        requires Windows.Foundation.IClosable
++    {
++        [propget] HRESULT Control([out, retval] Windows.Networking.Sockets.DatagramSocketControl * *value);
++        [propget] HRESULT Information([out, retval] Windows.Networking.Sockets.DatagramSocketInformation * *value);
++        [propget] HRESULT OutputStream([out, retval] Windows.Storage.Streams.IOutputStream * *value);
++        [overload("ConnectAsync")] HRESULT ConnectAsync([in] Windows.Networking.HostName * remoteHostName, [in] HSTRING remoteServiceName, [out, retval] Windows.Foundation.IAsyncAction * *value);
++        [overload("ConnectAsync")] HRESULT ConnectWithEndpointPairAsync([in] Windows.Networking.EndpointPair * endpointPair, [out, retval] Windows.Foundation.IAsyncAction * *value);
++        HRESULT BindServiceNameAsync([in] HSTRING localServiceName, [out, retval] Windows.Foundation.IAsyncAction * *value);
++        HRESULT BindEndpointAsync([in] Windows.Networking.HostName * localHostName, [in] HSTRING localServiceName, [out, retval] Windows.Foundation.IAsyncAction * *value);
++        HRESULT JoinMulticastGroup([in] Windows.Networking.HostName * host);
++        [overload("GetOutputStreamAsync")] HRESULT GetOutputStreamAsync([in] Windows.Networking.HostName * remoteHostName, [in] HSTRING remoteServiceName, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Storage.Streams.IOutputStream *> * *value);
++        [overload("GetOutputStreamAsync")] HRESULT GetOutputStreamWithEndpointPairAsync([in] Windows.Networking.EndpointPair * endpointPair, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Storage.Streams.IOutputStream *> * *value);
++        [eventadd] HRESULT MessageReceived([in] Windows.Foundation.TypedEventHandler<Windows.Networking.Sockets.DatagramSocket *, Windows.Networking.Sockets.DatagramSocketMessageReceivedEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT MessageReceived([in] Windows.Foundation.EventRegistrationToken token);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Networking.Sockets.DatagramSocket),
++        uuid(d83ba354-9a9d-4185-a20a-1424c9c2a7cd)
++    ]
++    interface IDatagramSocket2 : IInspectable
++        requires Windows.Foundation.IClosable
++    {
++        [overload("BindServiceNameAsync")] HRESULT BindServiceNameAndAdapterAsync([in] HSTRING localServiceName, [in] Windows.Networking.Connectivity.NetworkAdapter * adapter, [out, retval] Windows.Foundation.IAsyncAction * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Networking.Sockets.DatagramSocket),
++        uuid(37544f09-ab92-4306-9ac1-0c381283d9c6)
++    ]
++    interface IDatagramSocket3 : IInspectable
++    {
++        HRESULT CancelIOAsync([out, retval] Windows.Foundation.IAsyncAction * *value);
++        [overload("EnableTransferOwnership")] HRESULT EnableTransferOwnership([in] GUID taskId);
++        [overload("EnableTransferOwnership")] HRESULT EnableTransferOwnershipWithConnectedStandbyAction([in] GUID taskId, [in] Windows.Networking.Sockets.SocketActivityConnectedStandbyAction connectedStandbyAction);
++        [overload("TransferOwnership")] HRESULT TransferOwnership([in] HSTRING socketId);
++        [overload("TransferOwnership")] HRESULT TransferOwnershipWithContext([in] HSTRING socketId, [in] Windows.Networking.Sockets.SocketActivityContext * data);
++        [overload("TransferOwnership")] HRESULT TransferOwnershipWithContextAndKeepAliveTime([in] HSTRING socketId, [in] Windows.Networking.Sockets.SocketActivityContext * data, [in] Windows.Foundation.TimeSpan keepAliveTime);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Networking.Sockets.DatagramSocketControl),
++        uuid(52ac3f2e-349a-4135-bb58-b79b2647d390)
++    ]
++    interface IDatagramSocketControl : IInspectable
++    {
++        [propget] HRESULT QualityOfService([out, retval] Windows.Networking.Sockets.SocketQualityOfService *value);
++        [propput] HRESULT QualityOfService([in] Windows.Networking.Sockets.SocketQualityOfService value);
++        [propget] HRESULT OutboundUnicastHopLimit([out, retval] BYTE *value);
++        [propput] HRESULT OutboundUnicastHopLimit([in] BYTE value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Networking.Sockets.DatagramSocketInformation),
++        uuid(5f1a569a-55fb-48cd-9706-7a974f7b1585)
++    ]
++    interface IDatagramSocketInformation : IInspectable
++    {
++        [propget] HRESULT LocalAddress([out, retval] Windows.Networking.HostName * *value);
++        [propget] HRESULT LocalPort([out, retval] HSTRING *value);
++        [propget] HRESULT RemoteAddress([out, retval] Windows.Networking.HostName * *value);
++        [propget] HRESULT RemotePort([out, retval] HSTRING *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Networking.Sockets.DatagramSocketMessageReceivedEventArgs),
++        uuid(9e2ddca2-1712-4ce4-b179-8c652c6d107e)
++    ]
++    interface IDatagramSocketMessageReceivedEventArgs : IInspectable
++    {
++        [propget] HRESULT RemoteAddress([out, retval] Windows.Networking.HostName * *value);
++        [propget] HRESULT RemotePort([out, retval] HSTRING *value);
++        [propget] HRESULT LocalAddress([out, retval] Windows.Networking.HostName * *value);
++        HRESULT GetDataReader([out, retval] Windows.Storage.Streams.DataReader * *value);
++        HRESULT GetDataStream([out, retval] Windows.Storage.Streams.IInputStream * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Networking.Sockets.DatagramSocket),
++        uuid(e9c62aee-1494-4a21-bb7e-8589fc751d9d)
++    ]
++    interface IDatagramSocketStatics : IInspectable
++    {
++        [overload("GetEndpointPairsAsync")] HRESULT GetEndpointPairsAsync([in] Windows.Networking.HostName * remoteHostName, [in] HSTRING remoteServiceName, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Foundation.Collections.IVectorView<Windows.Networking.EndpointPair *> *> * *value);
++        [overload("GetEndpointPairsAsync")] HRESULT GetEndpointPairsWithSortOptionsAsync([in] Windows.Networking.HostName * remoteHostName, [in] HSTRING remoteServiceName, [in] Windows.Networking.HostNameSortOptions sortOptions, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Foundation.Collections.IVectorView<Windows.Networking.EndpointPair *> *> * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Networking.Sockets.SocketActivityContext),
++        uuid(43b04d64-4c85-4396-a637-1d973f6ebd49)
++    ]
++    interface ISocketActivityContext : IInspectable
++    {
++        [propget] HRESULT Data([out, retval] Windows.Storage.Streams.IBuffer * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Networking.Sockets.StreamSocketListenerConnectionReceivedEventArgs),
++        uuid(0c472ea9-373f-447b-85b1-ddd4548803ba)
++    ]
++    interface IStreamSocketListenerConnectionReceivedEventArgs : IInspectable
++    {
++        [propget] HRESULT Socket([out, retval] Windows.Networking.Sockets.StreamSocket * *value);
++    }
++
++}
++
++namespace Windows.Storage.Streams {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        uuid(e2b50029-b4c1-4314-a4b8-fb813a2f275e)
++    ]
++    interface IDataReader : IInspectable
++    {
++        [propget] HRESULT UnconsumedBufferLength([out, retval] UINT32 *value);
++        [propget] HRESULT UnicodeEncoding([out, retval] Windows.Storage.Streams.UnicodeEncoding *value);
++        [propput] HRESULT UnicodeEncoding([in] Windows.Storage.Streams.UnicodeEncoding value);
++        [propget] HRESULT ByteOrder([out, retval] Windows.Storage.Streams.ByteOrder *value);
++        [propput] HRESULT ByteOrder([in] Windows.Storage.Streams.ByteOrder value);
++        [propget] HRESULT InputStreamOptions([out, retval] Windows.Storage.Streams.InputStreamOptions *value);
++        [propput] HRESULT InputStreamOptions([in] Windows.Storage.Streams.InputStreamOptions value);
++        HRESULT ReadByte([out, retval] BYTE *value);
++        HRESULT ReadBytes([in] UINT32 __valueSize, [out, size_is(__valueSize)] BYTE *value);
++        HRESULT ReadBuffer([in] UINT32 length, [out, retval] Windows.Storage.Streams.IBuffer * *value);
++        HRESULT ReadBoolean([out, retval] boolean *value);
++        HRESULT ReadGuid([out, retval] GUID *value);
++        HRESULT ReadInt16([out, retval] INT16 *value);
++        HRESULT ReadInt32([out, retval] INT32 *value);
++        HRESULT ReadInt64([out, retval] INT64 *value);
++        HRESULT ReadUInt16([out, retval] UINT16 *value);
++        HRESULT ReadUInt32([out, retval] UINT32 *value);
++        HRESULT ReadUInt64([out, retval] UINT64 *value);
++        HRESULT ReadSingle([out, retval] FLOAT *value);
++        HRESULT ReadDouble([out, retval] DOUBLE *value);
++        HRESULT ReadString([in] UINT32 codeUnitCount, [out, retval] HSTRING *value);
++        HRESULT ReadDateTime([out, retval] Windows.Foundation.DateTime *value);
++        HRESULT ReadTimeSpan([out, retval] Windows.Foundation.TimeSpan *value);
++        HRESULT LoadAsync([in] UINT32 count, [out, retval] Windows.Storage.Streams.DataReaderLoadOperation * *value);
++        HRESULT DetachBuffer([out, retval] Windows.Storage.Streams.IBuffer * *value);
++        HRESULT DetachStream([out, retval] Windows.Storage.Streams.IInputStream * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Storage.Streams.DataReader),
++        uuid(d7527847-57da-4e15-914c-06806699a098)
++    ]
++    interface IDataReaderFactory : IInspectable
++    {
++        HRESULT CreateDataReader([in] Windows.Storage.Streams.IInputStream * inputStream, [out, retval] Windows.Storage.Streams.DataReader * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Storage.Streams.DataReader),
++        uuid(11fcbfc8-f93a-471b-b121-f379e349313c)
++    ]
++    interface IDataReaderStatics : IInspectable
++    {
++        HRESULT FromBuffer([in] Windows.Storage.Streams.IBuffer * buffer, [out, retval] Windows.Storage.Streams.DataReader * *value);
++    }
++
++}
++
++namespace Windows.Networking.Sockets {
++    [
++        activatable(Windows.Foundation.UniversalApiContract, 1.0),
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        static(Windows.Networking.Sockets.IDatagramSocketStatics, Windows.Foundation.UniversalApiContract, 1.0),
++        threading(both)
++    ]
++    runtimeclass DatagramSocket
++    {
++        [default] interface Windows.Networking.Sockets.IDatagramSocket;
++        interface Windows.Foundation.IClosable;
++        [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Networking.Sockets.IDatagramSocket2;
++        [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Networking.Sockets.IDatagramSocket3;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass StreamSocketListenerConnectionReceivedEventArgs
++    {
++        [default] interface Windows.Networking.Sockets.IStreamSocketListenerConnectionReceivedEventArgs;
++    }
++
++}
++
++namespace Windows.Storage.Streams {
++    [
++        activatable(Windows.Storage.Streams.IDataReaderFactory, Windows.Foundation.UniversalApiContract, 1.0),
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        static(Windows.Storage.Streams.IDataReaderStatics, Windows.Foundation.UniversalApiContract, 1.0),
++        threading(both)
++    ]
++    runtimeclass DataReader
++    {
++        [default] interface Windows.Storage.Streams.IDataReader;
++        interface Windows.Foundation.IClosable;
++    }
++
++}
++
++namespace Windows.Networking.Sockets {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass DatagramSocketControl
++    {
++        [default] interface Windows.Networking.Sockets.IDatagramSocketControl;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass DatagramSocketInformation
++    {
++        [default] interface Windows.Networking.Sockets.IDatagramSocketInformation;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass DatagramSocketMessageReceivedEventArgs
++    {
++        [default] interface Windows.Networking.Sockets.IDatagramSocketMessageReceivedEventArgs;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass SocketActivityContext
++    {
++        [default] interface Windows.Networking.Sockets.ISocketActivityContext;
++    }
++
++}
++
++namespace Windows.Storage.Streams {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass DataReaderLoadOperation
++    {
++        [default] [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Foundation.IAsyncOperation<UINT32>;
++    }
++
++}
++
