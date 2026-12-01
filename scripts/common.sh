@@ -101,3 +101,17 @@ wine_env() {
     export WINEPREFIX="$PREFIX" WINEARCH=win64
     export PATH="$WINE_ROOT/bin:$PATH"
 }
+
+# Registers an app's WinRT classes in the prefix (for an x86 app in its own registry view too) and writes the description of
+# its managed components that wpnapps.dll builds them from. Needs wine_env. Usage: register_app NAME PACKAGE-DIR
+register_app() {
+    local name="$1" pkg="$2" root="$PREFIX/drive_c"
+    python3 -I "$REPO/scripts/uwptool.py" registry "$pkg" "C:\\$APPS_DIR_NAME\\$name" "$FRAMEWORKS" > "$root/uwp-$name.reg"
+    WINEDEBUG=-all wine regedit /S "C:\\uwp-$name.reg"
+    python3 -I "$REPO/scripts/uwptool.py" components "$pkg" > "$root/uwp-$name.components"
+    [ -s "$root/uwp-$name.components" ] || rm -f "$root/uwp-$name.components"
+    # a 32-bit (x86) app reads its own registry view
+    [ -f "$root/windows/syswow64/regedit.exe" ] &&
+        WINEDEBUG=-all wine "C:\\windows\\syswow64\\regedit.exe" /S "C:\\uwp-$name.reg"
+    return 0
+}

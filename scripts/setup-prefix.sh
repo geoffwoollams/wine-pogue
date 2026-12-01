@@ -275,13 +275,7 @@ mkdir -p "$SOURCES"
 printf '%s\n%s\n%s\n%s\n' "$PKG_DIR" "" "$OWN_PREFIX" "$SLOT" > "$SOURCES/$PKG_NAME.source"
 
 info "Registering WinRT classes"
-python3 -I "$REPO/scripts/uwptool.py" registry "$PKG_DIR" "C:\\$APPS_DIR_NAME\\$PKG_NAME" "$FRAMEWORKS" > "$PREFIX/drive_c/uwp-$PKG_NAME.reg"
-wine regedit /S "C:\\uwp-$PKG_NAME.reg"
-# the package's managed WinRT components (what Windows hosts with its CLRHost.dll): wpnapps.dll builds them from this
-python3 -I "$REPO/scripts/uwptool.py" components "$PKG_DIR" > "$PREFIX/drive_c/uwp-$PKG_NAME.components"
-[ -s "$PREFIX/drive_c/uwp-$PKG_NAME.components" ] || rm -f "$PREFIX/drive_c/uwp-$PKG_NAME.components"
-# a 32-bit (x86) app reads its own registry view: register the classes there too
-[ -f "$SYS32/../syswow64/regedit.exe" ] && wine "C:\\windows\\syswow64\\regedit.exe" /S "C:\\uwp-$PKG_NAME.reg"
+register_app "$PKG_NAME" "$PKG_DIR"
 # time zones without their MUI names: IL2CPP apps' DateTime.Now fails on them (see uwptool.py timezone-mui)
 wine regedit /E "C:\\uwp-timezones.reg" "HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Time Zones"
 python3 -I "$REPO/scripts/uwptool.py" timezone-mui "$PREFIX/drive_c/uwp-timezones.reg" > "$PREFIX/drive_c/uwp-timezones-mui.reg"
