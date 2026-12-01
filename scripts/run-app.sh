@@ -76,6 +76,7 @@ if [ ! -f "$SYS32/uwp-wintypes.dll" ] && [ -f "$SYS32/wintypes.dll" ] && ! head 
     WINEDEBUG=-all wine reg add 'HKLM\Software\Microsoft\WindowsRuntime\ActivatableClassId\Windows.Storage.Streams.DataReader' \
         /v DllPath /d 'C:\windows\system32\uwp-wintypes.dll' /f >/dev/null 2>&1
 fi
+strip_timezone_mui   # a Wine update of the prefix puts the MUI time zone names back, which breaks IL2CPP apps
 export WINEDLLOVERRIDES="${UWP_DLLOVERRIDES:-mscoree,mshtml=d;dxgi=n;d3d11=n;d3d10core=n;d3d12=n;d3d12core=n;windows.storage=n}"
 export WINEDEBUG="${WINEDEBUG:-err+all,fixme+all,+twinapi}"
 export DXVK_LOG_LEVEL="${DXVK_LOG_LEVEL:-warn}" DXVK_LOG_PATH="$LOGS"
