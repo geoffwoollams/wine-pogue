@@ -102,6 +102,22 @@ wine_env() {
     export PATH="$WINE_ROOT/bin:$PATH"
 }
 
+# Time zones without their MUI names: .NET resolves "@tzres.dll,-n" through Environment.SystemDirectory, which IL2CPP
+# refuses in a UWP app ("Failed getting the path of a special folder"), so DateTime.Now threw in the start-up of Microsoft
+# Sudoku and Wordament and they stayed black (see uwptool.py timezone-mui). Wine puts the names back whenever it updates
+# the prefix (a new build), so this runs at set-up and before every start; it only does anything while they are there.
+# Needs wine_env.
+strip_timezone_mui() {
+    local root="$PREFIX/drive_c"
+    WINEDEBUG=-all wine reg query 'HKLM\Software\Microsoft\Windows NT\CurrentVersion\Time Zones\Pacific Standard Time' \
+        /v MUI_Std >/dev/null 2>&1 || return 0
+    WINEDEBUG=-all wine regedit /E "C:\\uwp-timezones.reg" "HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Time Zones" >/dev/null 2>&1
+    python3 -I "$REPO/scripts/uwptool.py" timezone-mui "$root/uwp-timezones.reg" > "$root/uwp-timezones-mui.reg"
+    WINEDEBUG=-all wine regedit /S "C:\\uwp-timezones-mui.reg" >/dev/null 2>&1
+    rm -f "$root/uwp-timezones.reg" "$root/uwp-timezones-mui.reg"
+    wineserver -w
+}
+
 # Registers an app's WinRT classes in the prefix (for an x86 app in its own registry view too) and writes the description of
 # its managed components that wpnapps.dll builds them from. Needs wine_env. Usage: register_app NAME PACKAGE-DIR
 register_app() {
