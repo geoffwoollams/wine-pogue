@@ -1,0 +1,548 @@
+#!/usr/bin/env python3
+"""Generate dlls/twinapi.appcore/objects_gen.c: WinRT classes that are plain property holders, from Windows metadata.
+
+Usage: winrt-objects-gen.py WINDOWS.WINMD WINE_SOURCE_DIR [PREFIX_SYSTEM_REG] > objects_gen.c
+       winrt-objects-gen.py WINDOWS.WINMD WINE_SOURCE_DIR [PREFIX_SYSTEM_REG] --classes
+
+A class qualifies when it can be created with no arguments (new Appointment(), new QueryOptions(), ...), nothing in the
+tree registers or implements it, and its interfaces only have properties and events: options, settings, records. Its
+objects keep what the app puts in each property and give it back; a property that can't be set starts out empty
+(zero, an empty string, null), except a read-only collection, which returns E_NOTIMPL. Event handlers are kept and not
+raised. --classes lists the classes for classes.idl. PREFIX_SYSTEM_REG (a prefix's system.reg) also leaves out the
+classes registered there by other DLLs.
+"""
+import importlib.util, os, re, sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+spec = importlib.util.spec_from_file_location('xgen', os.path.join(HERE, 'xaml-statics-gen.py'))
+xgen = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(xgen)
+attr_string = xgen.attr_string
+
+OWN = os.path.join('dlls', 'twinapi.appcore', 'objects_gen.c')
+MARKER = '/* plain property holders, objects_gen.c */'
+MAX_VALUE = 32   # bytes of the largest value type a property can hold
+
+
+class ObjGen(xgen.Gen):
+    def __init__(self, winmd, tree, reg=None):
+        own = os.path.join(tree, OWN)
+        if os.path.exists(own): os.rename(own, own + '.old2')
+        try: super().__init__(winmd, tree)
+        finally:
+            if os.path.exists(own + '.old2'): os.rename(own + '.old2', own)
+        if reg:
+            for m in re.finditer(r'^\[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\([^\]\\]+)\]',
+                                 open(reg, errors='replace').read(), re.M):
+                self.registered.add(m.group(1))
+        # the classes this script registered itself (its section of twinapi.appcore's classes.idl) are still its own
+        idl = open(os.path.join(tree, 'dlls', 'twinapi.appcore', 'classes.idl')).read()
+        if MARKER in idl:
+            ns = None
+            for m in re.finditer(r'namespace\s+([\w.]+)\s*\{|runtimeclass\s+(\w+)\s*[;\n]', idl[idl.index(MARKER):]):
+                if m.group(1): ns = m.group(1)
+                else: self.registered.discard(ns + '.' + m.group(2))
+
+    def default_constructible(self, idx):
+        for v in self.w.attr((0x02, idx + 1), 'ActivatableAttribute'):
+            try: s, _ = attr_string(v, 2)
+            except Exception: s = None
+            if s and s in self.w.types: continue   # a factory interface: constructors with arguments
+            return True
+        return False
+
+    def value_size(self, t):
+        sizes = {'boolean': 1, 'WCHAR': 2, 'INT8': 1, 'BYTE': 1, 'INT16': 2, 'UINT16': 2, 'INT32': 4, 'UINT32': 4,
+                 'INT64': 8, 'UINT64': 8, 'FLOAT': 4, 'DOUBLE': 8, 'GUID': 16}
+        if t.kind == 'prim': return sizes.get(t.name)
+        if t.kind == 'named' and self.kind_of(t.name) == 'enum': return 4
+        if t.kind == 'named' and self.kind_of(t.name) == 'struct':
+            total = 0
+            for flags, _, ft, _ in self.w.fields(self.w.types[t.name]):
+                if flags & 0x10: continue
+                s = self.value_size(ft)
+                if s is None: return None
+                total = (total + min(s, 8) - 1) // min(s, 8) * min(s, 8) + s   # aligned to the field (at most 8)
+            return (total + 7) // 8 * 8
+        return None
+
+    def prop_kind(self, t):
+        if t.kind == 'prim' and t.name == 'HSTRING': return 'STR'
+        if t.kind == 'prim' and t.name == 'IInspectable': return 'OBJ'
+        if t.kind == 'generic': return 'OBJ'
+        if t.kind == 'named' and self.kind_of(t.name) in ('runtimeclass', 'interface', 'delegate'): return 'OBJ'
+        s = self.value_size(t)
+        if s is not None and s <= MAX_VALUE: return 'VAL'
+        return None
+
+    def classes(self):
+        out = []
+        for full, idx in sorted(self.w.types.items()):
+            if not full.startswith('Windows.') or full.startswith('Windows.UI.Xaml') or self.w.kind(idx) != 'runtimeclass':
+                continue
+            if full in self.registered or not self.default_constructible(idx): continue
+            ifaces, ok = [], True
+            for iface, ii in self.w.ifaces[idx]:
+                t = self.w.typespec(iface)
+                if t.kind != 'named' or t.name not in self.w.types:
+                    ok = False
+                    break
+                if t.name in self.have_vtable:
+                    ok = False
+                    break
+                ms = self.w.methods(self.w.types[t.name])
+                if any(not (m['flags'] & 0x0800 and re.match(r'^(get|put|add|remove)_', m['name'])) for m in ms):
+                    ok = False
+                    break
+                ifaces.append((t.name, bool(self.w.attr(ii, 'DefaultAttribute')), ms))
+            if not ok or not ifaces: continue
+            ifaces.sort(key=lambda x: not x[1])   # the default interface first
+            out.append((full, ifaces))
+        return out
+
+    def run_objects(self):
+        bodies, tables, classes = [], [], []
+        for full, ifaces in self.classes():
+            cname = full.replace('.', '_')
+            props = {}   # name -> (index, kind, ctype)
+            entries, real, stubs, class_bodies, class_tables, class_guids = [], 0, 0, [], [], {}
+            for s, default, ms in ifaces:
+                short = s.rsplit('.', 1)[1]
+                self.short_used[short] += 1
+                iname = short if self.short_used[short] == 1 else '%s_%d' % (short, self.short_used[short])
+                setters = {m['name'][4:] for m in ms if m['name'].startswith('put_')}
+                for oms in ifaces:
+                    setters |= {m['name'][4:] for m in oms[2] if m['name'].startswith('put_')}
+                fns = []
+                for m in ms:
+                    op, prop = re.match(r'^(get|put|add|remove)_(\w+)$', m['name']).groups()
+                    fn = 'gen_%s_%s_%s' % (cname, iname, m['name'])
+                    fns.append(fn)
+                    sig = 'static HRESULT WINAPI %s( void *iface%s )' % (fn, ''.join(', ' + p for p in self.params(m)))
+                    stub = '%s\n{\n    FIXME( "iface %%p stub!\\n", iface );\n    return E_NOTIMPL;\n}\n' % sig
+                    if op in ('add', 'remove'):
+                        key = 'event:' + prop
+                        if key not in props: props[key] = (len(props), 'EVENT', None)
+                        class_bodies.append('GEN_%s( %s, %d )\n' % ('ADD' if op == 'add' else 'REMOVE', fn, props[key][0]))
+                        real += 1
+                        continue
+                    t = m['ret'] if op == 'get' else m['args'][0][1]
+                    kind = self.prop_kind(t)
+                    if op == 'get' and t.kind == 'generic' and prop not in setters: kind = None   # an empty collection
+                    if kind is None:
+                        class_bodies.append(stub)
+                        stubs += 1
+                        continue
+                    if prop not in props: props[prop] = (len(props), kind, self.ctype(t))
+                    i, pkind, ct = props[prop]
+                    if pkind != kind:
+                        class_bodies.append(stub)
+                        stubs += 1
+                        continue
+                    if kind == 'VAL':
+                        class_bodies.append('GEN_%s_VAL( %s, %d, %s )\n' % (op.upper(), fn, i, self.ctype(t)))
+                    else:
+                        class_bodies.append('GEN_%s_%s( %s, %d )\n' % (op.upper(), kind, fn, i))
+                    real += 1
+                class_guids['IID_' + iname] = self.w.guid(self.w.types[s])
+                class_tables.append('static void *gen_%s_%s_vtbl[] =\n{\n    GEN_IINSPECTABLE,\n%s\n};\n' % (
+                    cname, iname, ',\n'.join('    (void *)%s' % f for f in fns)))
+                entries.append((iname, cname))
+            if not real and stubs: continue
+            bodies.extend(class_bodies)
+            self.guids.update(class_guids)
+            tables.extend(class_tables)
+            kinds = [k for _, (i, k, _) in sorted(props.items(), key=lambda x: x[1][0])]
+            classes.append((full, cname, entries, kinds))
+        return bodies, tables, classes
+
+
+HEADER = r'''/* Generated by scripts/winrt-objects-gen.py from Windows metadata: do not edit, run the script again.
+ *
+ * WinRT classes that are plain property holders (options, settings, records): an object keeps what the app puts in
+ * each property and gives it back, and keeps the handlers of its events (not raised).
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+ */
+
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define COBJMACROS
+#include "windef.h"
+#include "winbase.h"
+#include "winstring.h"
+#include "objbase.h"
+#include "inspectable.h"
+#include "eventtoken.h"
+#include "activation.h"
+
+#include "wine/debug.h"
+
+WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
+
+typedef struct { INT64 Duration; } gen_TimeSpan;
+'''
+
+RUNTIME = r'''
+#define GEN_MAX_VALUE @MAX@
+
+enum gen_kind { GEN_VAL, GEN_STR, GEN_OBJ, GEN_EVENT };
+
+struct gen_events
+{
+    IUnknown **handlers;
+    UINT32 count;
+};
+
+union gen_value
+{
+    BYTE bytes[GEN_MAX_VALUE];
+    HSTRING string;
+    IInspectable *object;
+    struct gen_events events;
+};
+
+struct gen_class;
+
+struct gen_iface
+{
+    void **vtbl;
+    struct gen_object *object;
+};
+
+struct gen_object
+{
+    LONG ref;
+    const struct gen_class *cls;
+    struct gen_iface ifaces[GEN_MAX_IFACES];
+    union gen_value values[1];
+};
+
+struct gen_class_iface
+{
+    const GUID *iid;
+    void **vtbl;
+};
+
+struct gen_class
+{
+    const WCHAR *name;
+    UINT iface_count;
+    const struct gen_class_iface *ifaces;
+    UINT value_count;
+    const BYTE *kinds;
+};
+
+#define GEN_OBJECT( iface ) (((struct gen_iface *)(iface))->object)
+
+static HRESULT WINAPI gen_QueryInterface( void *iface, REFIID iid, void **out )
+{
+    struct gen_object *impl = GEN_OBJECT( iface );
+    UINT i;
+
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ))
+    {
+        *out = &impl->ifaces[0];
+        InterlockedIncrement( &impl->ref );
+        return S_OK;
+    }
+    for (i = 0; i < impl->cls->iface_count; i++)
+    {
+        if (!IsEqualGUID( iid, impl->cls->ifaces[i].iid )) continue;
+        *out = &impl->ifaces[i];
+        InterlockedIncrement( &impl->ref );
+        return S_OK;
+    }
+    TRACE( "%s: %s not implemented, returning E_NOINTERFACE.\n", debugstr_w(impl->cls->name), debugstr_guid(iid) );
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI gen_AddRef( void *iface )
+{
+    return InterlockedIncrement( &GEN_OBJECT( iface )->ref );
+}
+
+static ULONG WINAPI gen_Release( void *iface )
+{
+    struct gen_object *impl = GEN_OBJECT( iface );
+    ULONG ref = InterlockedDecrement( &impl->ref );
+    UINT i, j;
+
+    if (ref) return ref;
+    for (i = 0; i < impl->cls->value_count; i++)
+    {
+        union gen_value *v = &impl->values[i];
+        switch (impl->cls->kinds[i])
+        {
+        case GEN_STR: WindowsDeleteString( v->string ); break;
+        case GEN_OBJ: if (v->object) IInspectable_Release( v->object ); break;
+        case GEN_EVENT:
+            for (j = 0; j < v->events.count; j++) if (v->events.handlers[j]) IUnknown_Release( v->events.handlers[j] );
+            free( v->events.handlers );
+            break;
+        }
+    }
+    free( impl );
+    return 0;
+}
+
+static HRESULT WINAPI gen_GetIids( void *iface, ULONG *count, IID **iids )
+{
+    struct gen_object *impl = GEN_OBJECT( iface );
+    UINT i;
+
+    if (!(*iids = CoTaskMemAlloc( impl->cls->iface_count * sizeof(IID) ))) return E_OUTOFMEMORY;
+    for (i = 0; i < impl->cls->iface_count; i++) (*iids)[i] = *impl->cls->ifaces[i].iid;
+    *count = impl->cls->iface_count;
+    return S_OK;
+}
+
+static HRESULT WINAPI gen_GetRuntimeClassName( void *iface, HSTRING *name )
+{
+    struct gen_object *impl = GEN_OBJECT( iface );
+    return WindowsCreateString( impl->cls->name, wcslen( impl->cls->name ), name );
+}
+
+static HRESULT WINAPI gen_GetTrustLevel( void *iface, TrustLevel *level )
+{
+    *level = BaseTrust;
+    return S_OK;
+}
+
+#define GEN_IINSPECTABLE (void *)gen_QueryInterface, (void *)gen_AddRef, (void *)gen_Release, (void *)gen_GetIids, (void *)gen_GetRuntimeClassName, (void *)gen_GetTrustLevel
+
+#define GEN_GET_VAL( fn, index, type ) \
+    static HRESULT WINAPI fn( void *iface, type *value ) \
+    { \
+        if (!value) return E_POINTER; \
+        memcpy( value, GEN_OBJECT( iface )->values[index].bytes, sizeof(*value) ); \
+        return S_OK; \
+    }
+#define GEN_PUT_VAL( fn, index, type ) \
+    static HRESULT WINAPI fn( void *iface, type value ) \
+    { \
+        TRACE( "iface %p\n", iface ); \
+        memcpy( GEN_OBJECT( iface )->values[index].bytes, &value, sizeof(value) ); \
+        return S_OK; \
+    }
+#define GEN_GET_STR( fn, index ) \
+    static HRESULT WINAPI fn( void *iface, HSTRING *value ) \
+    { \
+        if (!value) return E_POINTER; \
+        return WindowsDuplicateString( GEN_OBJECT( iface )->values[index].string, value ); \
+    }
+#define GEN_PUT_STR( fn, index ) \
+    static HRESULT WINAPI fn( void *iface, HSTRING value ) \
+    { \
+        return gen_put_string( &GEN_OBJECT( iface )->values[index].string, value ); \
+    }
+#define GEN_GET_OBJ( fn, index ) \
+    static HRESULT WINAPI fn( void *iface, IInspectable **value ) \
+    { \
+        if (!value) return E_POINTER; \
+        if ((*value = GEN_OBJECT( iface )->values[index].object)) IInspectable_AddRef( *value ); \
+        return S_OK; \
+    }
+#define GEN_PUT_OBJ( fn, index ) \
+    static HRESULT WINAPI fn( void *iface, IInspectable *value ) \
+    { \
+        IInspectable **slot = &GEN_OBJECT( iface )->values[index].object; \
+        TRACE( "iface %p, value %p\n", iface, value ); \
+        if (value) IInspectable_AddRef( value ); \
+        if (*slot) IInspectable_Release( *slot ); \
+        *slot = value; \
+        return S_OK; \
+    }
+#define GEN_ADD( fn, index ) \
+    static HRESULT WINAPI fn( void *iface, IUnknown *handler, EventRegistrationToken *token ) \
+    { \
+        return gen_event_add( &GEN_OBJECT( iface )->values[index].events, handler, token ); \
+    }
+#define GEN_REMOVE( fn, index ) \
+    static HRESULT WINAPI fn( void *iface, EventRegistrationToken token ) \
+    { \
+        return gen_event_remove( &GEN_OBJECT( iface )->values[index].events, token ); \
+    }
+
+static HRESULT gen_put_string( HSTRING *slot, HSTRING value )
+{
+    HSTRING copy;
+    HRESULT hr;
+
+    if (FAILED(hr = WindowsDuplicateString( value, &copy ))) return hr;
+    WindowsDeleteString( *slot );
+    *slot = copy;
+    return S_OK;
+}
+
+/* kept, not raised: nothing changes these objects but the app */
+static HRESULT gen_event_add( struct gen_events *events, IUnknown *handler, EventRegistrationToken *token )
+{
+    IUnknown **handlers;
+    UINT32 i;
+
+    if (!handler || !token) return E_INVALIDARG;
+    for (i = 0; i < events->count; i++) if (!events->handlers[i]) break;
+    if (i == events->count)
+    {
+        if (!(handlers = realloc( events->handlers, (events->count + 1) * sizeof(*handlers) ))) return E_OUTOFMEMORY;
+        events->handlers = handlers;
+        events->count++;
+    }
+    events->handlers[i] = handler;
+    IUnknown_AddRef( handler );
+    token->value = i + 1;
+    return S_OK;
+}
+
+static HRESULT gen_event_remove( struct gen_events *events, EventRegistrationToken token )
+{
+    UINT64 i = token.value - 1;
+
+    if (token.value < 1 || i >= events->count || !events->handlers[i]) return S_OK;
+    IUnknown_Release( events->handlers[i] );
+    events->handlers[i] = NULL;
+    return S_OK;
+}
+'''
+
+TAIL = r'''
+/* ---- the classes' activation factories ---- */
+
+struct gen_factory
+{
+    IActivationFactory IActivationFactory_iface;
+    const struct gen_class *cls;
+};
+
+static HRESULT WINAPI gen_factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
+{
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
+        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
+    {
+        *out = iface;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI gen_factory_AddRef( IActivationFactory *iface ) { return 2; }
+static ULONG WINAPI gen_factory_Release( IActivationFactory *iface ) { return 1; }
+static HRESULT WINAPI gen_factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
+
+static HRESULT WINAPI gen_factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name )
+{
+    struct gen_factory *impl = CONTAINING_RECORD( iface, struct gen_factory, IActivationFactory_iface );
+    return WindowsCreateString( impl->cls->name, wcslen( impl->cls->name ), name );
+}
+
+static HRESULT WINAPI gen_factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level )
+{
+    *level = BaseTrust;
+    return S_OK;
+}
+
+static HRESULT WINAPI gen_factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
+{
+    struct gen_factory *factory = CONTAINING_RECORD( iface, struct gen_factory, IActivationFactory_iface );
+    const struct gen_class *cls = factory->cls;
+    struct gen_object *impl;
+    UINT i;
+
+    TRACE( "%s\n", debugstr_w(cls->name) );
+    if (!(impl = calloc( 1, offsetof( struct gen_object, values[cls->value_count + 1] ) ))) return E_OUTOFMEMORY;
+    impl->ref = 1;
+    impl->cls = cls;
+    for (i = 0; i < cls->iface_count; i++)
+    {
+        impl->ifaces[i].vtbl = cls->ifaces[i].vtbl;
+        impl->ifaces[i].object = impl;
+    }
+    *instance = (IInspectable *)&impl->ifaces[0];
+    return S_OK;
+}
+
+static const IActivationFactoryVtbl gen_factory_vtbl =
+{
+    gen_factory_QueryInterface, gen_factory_AddRef, gen_factory_Release, gen_factory_GetIids,
+    gen_factory_GetRuntimeClassName, gen_factory_GetTrustLevel, gen_factory_ActivateInstance,
+};
+
+static int __cdecl gen_class_cmp( const void *a, const void *b )
+{
+    return wcscmp( a, ((const struct gen_class *)b)->name );
+}
+
+/* the factory of a generated class, or NULL */
+IActivationFactory *generated_object_factory( const WCHAR *class_name )
+{
+    static struct gen_factory *factories[ARRAY_SIZE(gen_classes)];
+    const struct gen_class *cls;
+    struct gen_factory *impl;
+    UINT index;
+
+    if (!(cls = bsearch( class_name, gen_classes, ARRAY_SIZE(gen_classes), sizeof(*cls), gen_class_cmp ))) return NULL;
+    index = cls - gen_classes;
+    if ((impl = factories[index])) return &impl->IActivationFactory_iface;
+    if (!(impl = calloc( 1, sizeof(*impl) ))) return NULL;
+    impl->IActivationFactory_iface.lpVtbl = &gen_factory_vtbl;
+    impl->cls = cls;
+    if (InterlockedCompareExchangePointer( (void **)&factories[index], impl, NULL ))
+    {
+        free( impl );
+        impl = factories[index];
+    }
+    return &impl->IActivationFactory_iface;
+}
+'''
+
+
+def main():
+    args = [a for a in sys.argv[1:] if not a.startswith('--')]
+    if len(args) < 2: sys.exit(__doc__)
+    g = ObjGen(args[0], args[1], args[2] if len(args) > 2 else None)
+    bodies, tables, classes = g.run_objects()
+    if '--classes' in sys.argv:
+        for full, _, _, _ in classes: print(full)
+        return
+    if '--classes-idl' in sys.argv:
+        sys.stdout.write(MARKER + '\n' + xgen.classes_idl_section([c[0] for c in classes], os.path.join(args[1], 'include')))
+        return
+    maxif = max(len(e) for _, _, e, _ in classes)
+    out = [HEADER, g.struct_defs(), '']
+    for name, guid in g.guids.items(): out.append(xgen.guid_c(name, guid))
+    out.append('\n#define GEN_MAX_IFACES %d' % maxif)
+    out.append(RUNTIME.replace('@MAX@', str(MAX_VALUE)))
+    out.extend(bodies)
+    out.extend(tables)
+    kind_c = {'VAL': 'GEN_VAL', 'STR': 'GEN_STR', 'OBJ': 'GEN_OBJ', 'EVENT': 'GEN_EVENT'}
+    for full, cname, entries, kinds in classes:
+        out.append('static const struct gen_class_iface gen_%s_ifaces[] =\n{\n%s\n};' % (
+            cname, '\n'.join('    { &IID_%s, gen_%s_%s_vtbl },' % (i, c, i) for i, c in entries)))
+        out.append('static const BYTE gen_%s_kinds[] = { %s };\n' % (cname, ', '.join(kind_c[k] for k in kinds) or '0'))
+    out.append('static const struct gen_class gen_classes[] =\n{')
+    for full, cname, entries, kinds in sorted(classes, key=lambda c: [ord(ch) for ch in c[0]]):
+        out.append('    { L"%s", %d, gen_%s_ifaces, %d, gen_%s_kinds },' % (full, len(entries), cname, len(kinds), cname))
+    out.append('};')
+    out.append(TAIL)
+    sys.stdout.write('\n'.join(out))
+
+
+if __name__ == '__main__':
+    main()

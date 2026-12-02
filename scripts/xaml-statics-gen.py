@@ -23,6 +23,8 @@ spec = importlib.util.spec_from_file_location('cov', os.path.join(HERE, 'winrt-c
 cov = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cov)
 
+XAML_MARKER = '/* classes whose static interfaces (dependency properties) statics_gen.c provides */'
+
 C_PRIM = {'boolean': 'boolean', 'WCHAR': 'WCHAR', 'INT8': 'INT8', 'BYTE': 'BYTE', 'INT16': 'INT16', 'UINT16': 'UINT16',
           'INT32': 'INT32', 'UINT32': 'UINT32', 'INT64': 'INT64', 'UINT64': 'UINT64', 'FLOAT': 'FLOAT', 'DOUBLE': 'DOUBLE',
           'HSTRING': 'HSTRING', 'GUID': 'GUID', 'HRESULT': 'HRESULT', 'IInspectable': 'IInspectable *'}
@@ -51,6 +53,14 @@ class Gen:
                     if m.group(1): ns_stack.append(m.group(1))
                     elif m.group(2) and ns_stack: self.registered.add(ns_stack[-1] + '.' + m.group(2))
                     elif m.group(0) == '}' and ns_stack: ns_stack.pop()
+        # the classes this script registered itself (its section of windows.ui.xaml's classes.idl) are still its own
+        idl = os.path.join(tree, 'dlls', 'windows.ui.xaml', 'classes.idl')
+        text = open(idl).read() if os.path.exists(idl) else ''
+        if XAML_MARKER in text:
+            ns = None
+            for m in re.finditer(r'namespace\s+([\w.]+)\s*\{|runtimeclass\s+(\w+)\s*[;\n]', text[text.index(XAML_MARKER):]):
+                if m.group(1): ns = m.group(1)
+                else: self.registered.discard(ns + '.' + m.group(2))
         self.structs = collections.OrderedDict()   # full name -> C name
         self.guids = collections.OrderedDict()     # C name -> guid string
         self.short_used = collections.Counter()
@@ -324,6 +334,30 @@ class Gen:
             fields = [(fn, self.ctype(t)) for flags, fn, t, _ in self.w.fields(self.w.types[name]) if not flags & 0x10]
             out.append('typedef struct %s\n{\n%s} %s;\n' % (c, ''.join('    %s %s;\n' % (t, f) for f, t in fields), c))
         return '\n'.join(out)
+
+
+def classes_idl_section(names, include_dir):
+    """classes.idl lines registering the classes: widl registers a runtime class only when it is defined with an
+    activatable, static or composable attribute, so a class Wine's IDL doesn't define gets a minimal definition."""
+    import collections
+    from winmd2idl import idl_definitions
+    defined = idl_definitions(include_dir)
+    by = collections.OrderedDict()
+    for c in names:
+        ns, _, n = c.rpartition('.')
+        by.setdefault(ns, []).append((n, c in defined))
+    imports = sorted({defined[c] for c in names if c in defined})
+    out = ''.join('import "%s";\n' % f for f in imports)
+    for ns, classes in by.items():
+        out += '\nnamespace %s {\n' % ns
+        for n, ok in classes:
+            if ok: out += '    runtimeclass %s;\n' % n
+            else:
+                out += ('    [activatable(Windows.Foundation.UniversalApiContract, 1.0), '
+                        'contract(Windows.Foundation.UniversalApiContract, 1.0)]\n'
+                        '    runtimeclass %s\n    {\n        [default] interface IInspectable;\n    }\n' % n)
+        out += '}\n'
+    return out
 
 
 def guid_c(name, g):
@@ -978,6 +1012,10 @@ def main():
     if '--classes' in sys.argv:
         for full, _ in classes:
             if full not in g.registered: print(full)
+        return
+    if '--classes-idl' in sys.argv:
+        sys.stdout.write(XAML_MARKER + '\n' + classes_idl_section([full for full, _ in classes if full not in g.registered],
+                                             os.path.join(sys.argv[2], 'include')))
         return
     maxif = max(len(e) for _, e in classes)
     out = [HEADER]
