@@ -82,12 +82,12 @@ tar -C "$STAGE" -cf - . | xz -T0 -6 > "$OUT"
 info "Making the Lutris/Heroic runner"
 RUNNER_STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE" "$RUNNER_STAGE"' EXIT
-"$REPO/scripts/make-runner.sh" "$RUNNER_STAGE" "wine-uwp-$VERSION-x86_64"
-cp "$STAGE/SOURCE.txt" "$RUNNER_STAGE/wine-uwp-$VERSION-x86_64/"
+"$REPO/scripts/make-runner.sh" "$RUNNER_STAGE" "wine-$VERSION"
+cp "$STAGE/SOURCE.txt" "$RUNNER_STAGE/wine-$VERSION/"
 if find "$RUNNER_STAGE" -path '*-windows/*' -name '*.dll' -exec objdump -h {} + 2>/dev/null | grep -q '\.debug_'; then
     die "the runner's PE DLLs still have debug sections after stripping"
 fi
-tar -C "$RUNNER_STAGE" -cf - "wine-uwp-$VERSION-x86_64" | xz -T0 -6 > "$REPO/dist/$RUNNER_ASSET"
+tar -C "$RUNNER_STAGE" -cf - "wine-$VERSION" | xz -T0 -6 > "$REPO/dist/$RUNNER_ASSET"
 (cd "$REPO/dist" && sha256sum "$RUNNER_ASSET" > "$RUNNER_ASSET.sha256")
 info "Wrote $REPO/dist/$RUNNER_ASSET ($(du -h "$REPO/dist/$RUNNER_ASSET" | cut -f1))"
 
@@ -101,7 +101,7 @@ scripts/setup-prefix.sh /path/to/your/unpacked/uwp/app
 scripts/run-app.sh
 \`\`\`
 
-**Lutris, Heroic and other launchers:** \`wine-uwp-runner-x86_64.tar.xz\` is the same Wine as a runner. Unpack it into \`~/.local/share/lutris/runners/wine/\` (Lutris) or \`~/.config/heroic/tools/wine/\` (Heroic), choose \`wine-uwp-$VERSION-x86_64\` as the game's Wine version, and point the game at the executable in the unpacked app folder. No set-up scripts are needed.
+**Lutris, Heroic and other launchers:** \`wine-uwp-runner-x86_64.tar.xz\` is the same Wine as a runner. Unpack it into \`~/.local/share/lutris/runners/wine/\` (Lutris) or \`~/.config/heroic/tools/wine/\` (Heroic), choose \`wine-$VERSION\` as the game's Wine version, and point the game at the executable in the unpacked app folder. No set-up scripts are needed.
 
 Licences and source information are in \`SOURCE.txt\` and \`licenses/\` inside the archive. It contains no Microsoft software and no app files.
 EOT

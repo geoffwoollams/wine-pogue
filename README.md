@@ -60,7 +60,7 @@ The rest of this README covers the scripts themselves, which UWP Launcher runs f
 
 Each [release](https://github.com/geoffwoollams/wine-uwp/releases) also has **`wine-uwp-runner-x86_64.tar.xz`**: the same Wine packed as a runner, the way Lutris and Heroic expect their Wine versions (a folder with `bin/wine`, `lib/wine` and `share/wine`), with DXVK and vkd3d-proton built in. Point a game at it and start it: no set-up scripts are needed, because Wine reads the app's `AppxManifest.xml` itself as it starts.
 
-The archive holds one folder, `wine-uwp-<version>-x86_64`. Extract it into your launcher's Wine folder, then restart the launcher so it lists the new version.
+The archive holds one folder, `wine-<version>` (for example `wine-11.23-uwp12`), which is the name Lutris and Heroic list it under. Extract it into your launcher's Wine folder, then restart the launcher so it lists the new version.
 
 **Lutris**
 
@@ -73,7 +73,7 @@ The Flatpak version of Lutris keeps its runners in `~/.var/app/net.lutris.Lutris
 
 1. **+** → **Add locally installed game**, and pick **Wine** as the runner.
 2. **Game options**: the executable is the one in the app's unpacked package folder (the folder with `AppxManifest.xml`), the file its manifest names, for example `GearGame/Binaries/UWP64/GearGame.exe` for Gears of War 4. Set a **Wine prefix** folder of the game's own (otherwise Lutris shares `~/.wine`); the game's saves go there.
-3. **Runner options**: **Wine version** `wine-uwp-<version>-x86_64`. Leave DXVK, VKD3D and D3D Extras as they are: for UWP apps this Wine uses its own (a launcher's DXVK can't draw into a UWP window).
+3. **Runner options**: **Wine version** `wine-<version>`. Leave DXVK, VKD3D and D3D Extras as they are: for UWP apps this Wine uses its own (a launcher's DXVK can't draw into a UWP window).
 
 **Heroic**
 
@@ -82,12 +82,12 @@ mkdir -p ~/.config/heroic/tools/wine
 curl -L https://github.com/geoffwoollams/wine-uwp/releases/latest/download/wine-uwp-runner-x86_64.tar.xz | tar -xJ -C ~/.config/heroic/tools/wine
 ```
 
-The Flatpak version of Heroic uses `~/.var/app/com.heroicgameslauncher.hgl/config/heroic/tools/wine` instead. Then **Add Game** (the **+** in the library), choose **Windows** and the executable as above, and in the game's settings pick `wine-uwp-<version>-x86_64` as its **Wine version**.
+The Flatpak version of Heroic uses `~/.var/app/com.heroicgameslauncher.hgl/config/heroic/tools/wine` instead. Then **Add Game** (the **+** in the library), choose **Windows** and the executable as above, and in the game's settings pick `wine-<version>` as its **Wine version**.
 
 **Anything else** (Bottles' custom runners, a shell):
 
 ```bash
-WINEPREFIX=~/Games/prefixes/my-game ~/path/to/wine-uwp-<version>-x86_64/bin/wine /path/to/Game/Game.exe
+WINEPREFIX=~/Games/prefixes/my-game ~/path/to/wine-<version>/bin/wine /path/to/Game/Game.exe
 ```
 
 **Updating**: extract the new release beside the old one (each has its own version in its folder name), pick it in the game's settings, then delete the old folder.
@@ -335,7 +335,7 @@ gh release create 11.23-uwp11 --title wine-11.23-uwp11 dist/wine-uwp-x86_64.tar.
 
 **Version numbers** look like `11.23-uwp9`: the Wine release the patches are based on, then wine-uwp's own version, a whole number. Raise `UWP_VERSION` in `scripts/common.sh` by one for each GitHub release (`4`, `5`, ...; releases before 4 were `3.0`, `v2.1` and so on) and change `WINE_TAG` when moving to a newer Wine; `RELEASE_VERSION` is made from both. `build-wine.sh` tags its source checkout so that `wine --version` reports `wine-11.23-uwp9`, and `package-release.sh` refuses a build whose version doesn't match. The download keeps the same file name, `wine-uwp-x86_64.tar.xz`, in every release, which is what lets `fetch-release.sh` find the latest one.
 
-The archive contains the Wine install tree, DXVK's `dxgi.dll`, `d3d11.dll` and `d3d10core.dll` (D3D11 games and XAML's Direct2D drawing need them with that dxgi), the four component DLLs (`d3d12.dll`, `d3d12core.dll`, `wintypes.dll`, `windows.storage.dll`), the licence texts, `SOURCE.txt` (where to get every part's source) and a copy of `patches/`, `docker/` and `scripts/` (the recipe that built it). Both archives are stripped (the Linux libraries' unneeded symbols, the Windows DLLs' debug information). `wine-uwp-runner-x86_64.tar.xz` is the runner for other launchers (`scripts/make-runner.sh`): one folder, `wine-uwp-<version>-x86_64`, with DXVK and vkd3d-proton in Wine's own DLL folders and `share/wine/uwp` (the apps' defaults and the framework helper). The script refuses to run with uncommitted changes in those folders, and refuses a Wine build containing add-on unlocking code.
+The archive contains the Wine install tree, DXVK's `dxgi.dll`, `d3d11.dll` and `d3d10core.dll` (D3D11 games and XAML's Direct2D drawing need them with that dxgi), the four component DLLs (`d3d12.dll`, `d3d12core.dll`, `wintypes.dll`, `windows.storage.dll`), the licence texts, `SOURCE.txt` (where to get every part's source) and a copy of `patches/`, `docker/` and `scripts/` (the recipe that built it). Both archives are stripped (the Linux libraries' unneeded symbols, the Windows DLLs' debug information). `wine-uwp-runner-x86_64.tar.xz` is the runner for other launchers (`scripts/make-runner.sh`): one folder, `wine-<version>` (`RUNNER_NAME` in `scripts/common.sh`), with DXVK and vkd3d-proton in Wine's own DLL folders and `share/wine/uwp` (the apps' defaults and the framework helper). The script refuses to run with uncommitted changes in those folders, and refuses a Wine build containing add-on unlocking code.
 
 ## Licences
 
