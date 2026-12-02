@@ -89,12 +89,13 @@ prefix_user() { echo "${USER:-$(id -un)}"; }
 # Every app set up: those in the shared prefix, and those recorded with a prefix of their own.
 list_apps() {
     local a f p
-    for a in "$PREFIX/drive_c/$APPS_DIR_NAME"/*/; do [ -d "$a" ] && basename "$a"; done
+    for a in "$PREFIX/drive_c/$APPS_DIR_NAME"/*/; do if [ -d "$a" ]; then basename "$a"; fi; done
     for f in "$SOURCES"/*.source; do
         [ -f "$f" ] || continue
         p="$(sed -n 3p "$f")"
-        [ -n "$p" ] && [ -d "$p/drive_c/$APPS_DIR_NAME/$(basename "$f" .source)" ] && basename "$f" .source
+        if [ -n "$p" ] && [ -d "$p/drive_c/$APPS_DIR_NAME/$(basename "$f" .source)" ]; then basename "$f" .source; fi
     done
+    return 0   # a false test above is no failure (set -e callers, pipefail)
 }
 
 wine_env() {
