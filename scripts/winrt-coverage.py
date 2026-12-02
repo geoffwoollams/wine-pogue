@@ -157,7 +157,7 @@ def write_svg(path, done, total):
   <rect x=".5" y=".5" width="799" height="223" rx="21.5" fill="none" stroke="#ffffff" stroke-opacity=".10"/>
   <g font-family="'Segoe UI','Inter','Helvetica Neue',Helvetica,Arial,sans-serif">
     <text x="{x0}" y="50" font-size="14" font-weight="700" letter-spacing="3.2" fill="#93c5fd">WINDOWS RUNTIME METHODS IMPLEMENTED</text>
-    <text x="{x0 - 3}" y="128" font-size="78" font-weight="800" letter-spacing="-1.5" fill="url(#ink)">{done:,}</text>
+    <text x="{x0 - 3}" y="128" font-size="78" font-weight="800" letter-spacing="-1.5" fill="url(#ink)">{done:,}<tspan dx="14" font-size="34" font-weight="600" letter-spacing="0" fill="#94a3b8">/ {total:,}</tspan></text>
     <text x="{x1}" y="128" font-size="46" font-weight="800" text-anchor="end" fill="#f8fafc">{pct:.1f}<tspan font-size="28" fill="#c4b5fd">%</tspan></text>
     <rect x="{x0}" y="150" width="{x1 - x0}" height="14" rx="7" fill="#ffffff" fill-opacity=".08"/>
     <rect x="{x0}" y="150" width="{width:.1f}" height="14" rx="7" fill="url(#fill)" filter="url(#blur)" opacity=".85">
@@ -167,7 +167,7 @@ def write_svg(path, done, total):
       <animate attributeName="width" from="0" to="{width:.1f}" dur="1.4s" calcMode="spline" keySplines=".2 .8 .2 1" keyTimes="0;1" fill="freeze"/>
     </rect>
     {ticks}
-    <text x="{x0}" y="194" font-size="15" fill="#94a3b8">of <tspan fill="#e2e8f0" font-weight="700">{total:,}</tspan> known</text>
+    <text x="{x0}" y="194" font-size="15" fill="#94a3b8">known from Windows metadata</text>
     <text x="{x1}" y="194" font-size="15" text-anchor="end" fill="#94a3b8">written in Wine&#8217;s C <tspan fill="#64748b">&#183;</tspan> <tspan fill="#e2e8f0" font-weight="700">no Microsoft DLLs</tspan></text>
   </g>
 </svg>
