@@ -56,6 +56,50 @@ It offers to add itself to your applications menu under Games, then downloads wi
 
 The rest of this README covers the scripts themselves, which UWP Launcher runs for you.
 
+## Lutris, Heroic and other launchers: the runner release
+
+Each [release](https://github.com/geoffwoollams/wine-uwp/releases) also has **`wine-uwp-runner-x86_64.tar.xz`**: the same Wine packed as a runner, the way Lutris and Heroic expect their Wine versions (a folder with `bin/wine`, `lib/wine` and `share/wine`), with DXVK and vkd3d-proton built in. Point a game at it and start it: no set-up scripts are needed, because Wine reads the app's `AppxManifest.xml` itself as it starts.
+
+The archive holds one folder, `wine-uwp-<version>-x86_64`. Extract it into your launcher's Wine folder, then restart the launcher so it lists the new version.
+
+**Lutris**
+
+```bash
+mkdir -p ~/.local/share/lutris/runners/wine
+curl -L https://github.com/geoffwoollams/wine-uwp/releases/latest/download/wine-uwp-runner-x86_64.tar.xz | tar -xJ -C ~/.local/share/lutris/runners/wine
+```
+
+The Flatpak version of Lutris keeps its runners in `~/.var/app/net.lutris.Lutris/data/lutris/runners/wine` instead. Then add the game:
+
+1. **+** → **Add locally installed game**, and pick **Wine** as the runner.
+2. **Game options**: the executable is the one in the app's unpacked package folder (the folder with `AppxManifest.xml`), the file its manifest names, for example `GearGame/Binaries/UWP64/GearGame.exe` for Gears of War 4. Set a **Wine prefix** folder of the game's own (otherwise Lutris shares `~/.wine`); the game's saves go there.
+3. **Runner options**: **Wine version** `wine-uwp-<version>-x86_64`. Leave DXVK, VKD3D and D3D Extras as they are: for UWP apps this Wine uses its own (a launcher's DXVK can't draw into a UWP window).
+
+**Heroic**
+
+```bash
+mkdir -p ~/.config/heroic/tools/wine
+curl -L https://github.com/geoffwoollams/wine-uwp/releases/latest/download/wine-uwp-runner-x86_64.tar.xz | tar -xJ -C ~/.config/heroic/tools/wine
+```
+
+The Flatpak version of Heroic uses `~/.var/app/com.heroicgameslauncher.hgl/config/heroic/tools/wine` instead. Then **Add Game** (the **+** in the library), choose **Windows** and the executable as above, and in the game's settings pick `wine-uwp-<version>-x86_64` as its **Wine version**.
+
+**Anything else** (Bottles' custom runners, a shell):
+
+```bash
+WINEPREFIX=~/Games/prefixes/my-game ~/path/to/wine-uwp-<version>-x86_64/bin/wine /path/to/Game/Game.exe
+```
+
+**Updating**: extract the new release beside the old one (each has its own version in its folder name), pick it in the game's settings, then delete the old folder.
+
+Notes:
+
+- Apps must be unpacked folders. A packed `.appx`/`.msix` (or bundle) is a zip file: unpack it with UWP Launcher, `scripts/setup-prefix.sh`, or `unzip` (then use the folder with `AppxManifest.xml`).
+- The [requirements](#quick-start-prebuilt-release) are the same as for the release: Vulkan, GStreamer for music and video, and `python3`.
+- **Framework packages** an app depends on (`Microsoft.VCLibs`, .NET Native, WinUI) are not in the archive. Wine looks for them in `~/.local/share/wine-uwp/frameworks` (shared with UWP Launcher and the scripts, so apps set up there once are ready) and the prefix's `C:\Program Files\WindowsApps`. The first time one is missing, Wine takes it from the game's `redist` folder or downloads Microsoft's public copy into that folder (with `python3`); the launcher's log says so. `mrt100.dll`, which .NET Native apps need, has no public download: copy it from `C:\Windows\System32` on a Windows PC into `~/.local/share/wine-uwp/frameworks/system/`.
+- Wine also registers the app's WinRT classes from its manifest and applies its settings from [`apps/`](apps) (the runner carries a copy); variables you set in the launcher's options win.
+- Version slots, menu shortcuts and the per-user `apps/<package>.env` files belong to UWP Launcher and the scripts.
+
 ## Quick start: prebuilt release
 
 The [releases page](https://github.com/geoffwoollams/wine-uwp/releases) has the patched Wine, `dxgi.dll` and the D3D12/WinRT DLLs ready to use. No Docker, no compiling, no GE-Proton.
@@ -73,24 +117,6 @@ Then start an app straight from its package folder or `.appx`: the first time, i
 ```bash
 scripts/run-app.sh /path/to/MyGame.appx
 ```
-
-## Use with Lutris, Heroic or another launcher
-
-Each release also has **`wine-uwp-runner-x86_64.tar.xz`**: the same Wine as a runner, laid out the way launchers expect (`bin/wine`, `lib/wine`, `share/wine`), with DXVK and vkd3d-proton built in. No set-up scripts are needed: when a game's executable is inside an unpacked app package (the folder with `AppxManifest.xml`), Wine reads the manifest itself as the game starts.
-
-- **Lutris:** unpack it into `~/.local/share/lutris/runners/wine/`, then in the game's options choose `wine-uwp-<version>-x86_64` as its Wine version.
-- **Heroic:** unpack it into `~/.config/heroic/tools/wine/` (Flatpak: `~/.var/app/com.heroicgameslauncher.hgl/config/heroic/tools/wine/`), then add the game ("Add Game", Windows) with that Wine version.
-- **Anything else:** `WINEPREFIX=~/some-prefix /path/to/wine-uwp-<version>-x86_64/bin/wine /path/to/Game/Game.exe`.
-
-The game's executable is the one the manifest names (`Executable=` on its `Application`), for example `GearGame/Binaries/UWP64/GearGame.exe`. Packed `.appx`/`.msix` files must be unpacked first (UWP Launcher or `setup-prefix.sh` do it). The launcher's own DXVK and VKD3D settings don't matter for UWP apps: Wine uses its own, as theirs can't draw into a UWP window.
-
-What Wine does by itself for a game started this way:
-
-- **Framework packages** the manifest depends on (`Microsoft.VCLibs`, .NET Native, WinUI) are found in the shared store `~/.local/share/wine-uwp/frameworks` (the one UWP Launcher and the scripts fill, so an app set up there once is ready) or in the prefix's `C:\Program Files\WindowsApps`, and their folders are searched for DLLs right after the game's own, as on Windows. Frameworks that aren't there are taken from the game's `redist` folder or downloaded from Microsoft's public copies into the store, once, by a helper the runner carries (needs `python3`). It can't download `mrt100.dll` (.NET Native apps): copy it from `C:\Windows\System32` on a Windows PC into `~/.local/share/wine-uwp/frameworks/system/`. A framework that is still missing is named in the log.
-- **Classes**: the game's and its frameworks' WinRT classes and proxy/stub DLLs are registered from their manifests, and a Windows 8.1 game's managed components are described from its `.winmd` files.
-- **Per-app settings** from [`apps/`](apps) (the runner carries a copy) are applied; anything you set in the launcher's environment variables wins.
-
-Not done this way: version slots, the menu launchers and the per-user `apps/<package>.env` files are the scripts' and UWP Launcher's. Saves go to the launcher's prefix, under `AppData\Local\Packages\<package family>`.
 
 ## Build from source instead
 
@@ -403,7 +429,7 @@ patches/wine/   patches against the wine-11.23 tag (apply in order with git appl
                 the Windows 8.1 OnlineIdAuthenticator (an offline Xbox sign-in), and closing the window ending the process
                 as Windows does (the game aborted in its own shutdown), and CoreApplication.Suspending with
                 deferrals, raised when the window is closed (games save there), and the Accelerometer, Gyrometer,
-                Inclinometer and orientation sensors from a Switch Pro, DualSense or DualShock 4 motion sensor, DataTransferManager.GetForCurrentView (Jetpack Joyride quit without it), 0161 WebView (offline), 0162 kept XAML properties, 0163 real StreamSocket, StreamSocketListener and DatagramSocket, 0164 connection profile name and Package.InstalledLocation, 0165 ApplicationData clear and DataChanged, 0166 CurrentAppSimulator, 0167 the title bar drags the window anywhere, 0168 PreferredLaunchViewSize, 0169 AudioGraph (silent) and StorageFolder.GetFolderFromPathAsync, 0178 SocketError.GetStatus and StreamSocket.Information, 0179 DataReader and the rest of DataWriter (Asphalt 7's server exchange), 0180-0184 the borderless window moved and resized by the window manager, its title bar following it and staying away while it is dragged, 0185 the Concurrency Runtime pieces of msvcr110 that C++ `task<>` needs (Hydro Thunder Hurricane), 0186 LampArrayEffectPlaylist (Solitaire's end-of-game screen), 0187 AudioGraph EncodingProperties (Minecraft 1.21 crashed at start without them), 0188 the gamertag from the account's full name, 0189 WinHTTP WebSockets (refused upgrades, pings with a payload, locked sends), 0190 the AES-GCM encryption size query, 0191 smooth (linear, cubic, Fant) bitmap scaling, 0192 file and folder pickers, AccessCache and KnownFolders, 0193 MessageWebSocket, 0194 StorageFile.GetFileFromPathAsync and GetFileFromApplicationUriAsync (ms-appx: and ms-appdata: links), 0195 EndpointPair, 0196 BackgroundTaskRegistration and BackgroundExecutionManager (no background tasks, access denied), PowerManager and StandardDataFormats, 0197 NetworkInformation.GetConnectionProfiles, 0198 CeipIsOptedIn and CheckTokenMembershipEx, 0199 the IDL of MediaSource's statics, MediaPlaybackItem, MediaPlaybackList, MediaPlaybackSession, track lists and MediaPlayer's video interfaces, 0200 MediaPlayer playback: sources opened with Media Foundation source readers, audio through WASAPI with the audio clock as the position, video frames for frame server mode and XAML, playback rate, playback lists with shuffle, track lists, 0201 XAML MediaPlayerElement, MediaPlayerPresenter and MediaElement with transport controls, 0202 the IDL of IVisual2 and ICompositorDesktopInterop, 0203 Windows.UI.Composition: Compositor, visuals, colour and surface brushes, targets drawn over the window, 0204 CreateDirect3D11DeviceFromDXGIDevice and CreateDirect3D11SurfaceFromDXGISurface, 0205 XAML navigation transitions, WriteableBitmap, BitmapImage.SetSource from a stream, FrameworkElement statics and FlyoutBase as a base class, 0206 ScheduledToastNotification, 0207 CharacterGroupings, 0208 CoreWindow.GetForCurrentThread only on the window's thread (Media Player's tasks), 0209 UIViewSettings.UserInteractionMode, 0210 Language.IsWellFormed and input language, DecimalFormatter, CalendarIdentifiers and ClockIdentifiers, 0211 XAML Binding, PropertyPath, RelativeSource and BindingOperations in code, state triggers (AdaptiveTrigger, StateTrigger and StateTriggerBase-derived) and ButtonBase's statics, 0212 CoreWindow and AcceleratorKeyActivated input handlers removed by their token, with no limit on how many (keys to skip games' intro videos were never seen), 0213 UWP apps started straight from their package folder by a launcher (Lutris, Heroic): framework packages found in the shared store and searched after the app's folder, a helper fetching missing ones, the apps' defaults, the runner's own DXVK and vkd3d winning over a launcher's, classes and proxy/stubs registered from the manifests, Sony and Nintendo controllers through SDL by default
+                Inclinometer and orientation sensors from a Switch Pro, DualSense or DualShock 4 motion sensor, DataTransferManager.GetForCurrentView (Jetpack Joyride quit without it), 0161 WebView (offline), 0162 kept XAML properties, 0163 real StreamSocket, StreamSocketListener and DatagramSocket, 0164 connection profile name and Package.InstalledLocation, 0165 ApplicationData clear and DataChanged, 0166 CurrentAppSimulator, 0167 the title bar drags the window anywhere, 0168 PreferredLaunchViewSize, 0169 AudioGraph (silent) and StorageFolder.GetFolderFromPathAsync, 0178 SocketError.GetStatus and StreamSocket.Information, 0179 DataReader and the rest of DataWriter (Asphalt 7's server exchange), 0180-0184 the borderless window moved and resized by the window manager, its title bar following it and staying away while it is dragged, 0185 the Concurrency Runtime pieces of msvcr110 that C++ `task<>` needs (Hydro Thunder Hurricane), 0186 LampArrayEffectPlaylist (Solitaire's end-of-game screen), 0187 AudioGraph EncodingProperties (Minecraft 1.21 crashed at start without them), 0188 the gamertag from the account's full name, 0189 WinHTTP WebSockets (refused upgrades, pings with a payload, locked sends), 0190 the AES-GCM encryption size query, 0191 smooth (linear, cubic, Fant) bitmap scaling, 0192 file and folder pickers, AccessCache and KnownFolders, 0193 MessageWebSocket, 0194 StorageFile.GetFileFromPathAsync and GetFileFromApplicationUriAsync (ms-appx: and ms-appdata: links), 0195 EndpointPair, 0196 BackgroundTaskRegistration and BackgroundExecutionManager (no background tasks, access denied), PowerManager and StandardDataFormats, 0197 NetworkInformation.GetConnectionProfiles, 0198 CeipIsOptedIn and CheckTokenMembershipEx, 0199 the IDL of MediaSource's statics, MediaPlaybackItem, MediaPlaybackList, MediaPlaybackSession, track lists and MediaPlayer's video interfaces, 0200 MediaPlayer playback: sources opened with Media Foundation source readers, audio through WASAPI with the audio clock as the position, video frames for frame server mode and XAML, playback rate, playback lists with shuffle, track lists, 0201 XAML MediaPlayerElement, MediaPlayerPresenter and MediaElement with transport controls, 0202 the IDL of IVisual2 and ICompositorDesktopInterop, 0203 Windows.UI.Composition: Compositor, visuals, colour and surface brushes, targets drawn over the window, 0204 CreateDirect3D11DeviceFromDXGIDevice and CreateDirect3D11SurfaceFromDXGISurface, 0205 XAML navigation transitions, WriteableBitmap, BitmapImage.SetSource from a stream, FrameworkElement statics and FlyoutBase as a base class, 0206 ScheduledToastNotification, 0207 CharacterGroupings, 0208 CoreWindow.GetForCurrentThread only on the window's thread (Media Player's tasks), 0209 UIViewSettings.UserInteractionMode, 0210 Language.IsWellFormed and input language, DecimalFormatter, CalendarIdentifiers and ClockIdentifiers, 0211 XAML Binding, PropertyPath, RelativeSource and BindingOperations in code, state triggers (AdaptiveTrigger, StateTrigger and StateTriggerBase-derived) and ButtonBase's statics, 0212 CoreWindow and AcceleratorKeyActivated input handlers removed by their token, with no limit on how many (keys to skip games' intro videos were never seen), 0213 UWP apps started straight from their package folder by a launcher (Lutris, Heroic): framework packages found in the shared store and searched after the app's folder, a helper fetching missing ones, the apps' defaults, the runner's own DXVK and vkd3d winning over a launcher's, classes and proxy/stubs registered from the manifests, Sony and Nintendo controllers through SDL by default, 0214 the title bar comes down when the pointer is in the top 8 pixels of the app, not only on its edge
 patches/dxvk/   patches against DXVK v3.2: CoreWindow and composition swap chains (shown in
                 the core window for XAML apps, windowless otherwise)
 docker/         build containers
