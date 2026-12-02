@@ -166,7 +166,7 @@ diff --git a/dlls/ntdll/Makefile.in b/dlls/ntdll/Makefile.in
 diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
 --- a/dlls/ntdll/loader.c
 +++ b/dlls/ntdll/loader.c
-@@ -2554,6 +2554,41 @@
+@@ -2554,6 +2554,55 @@
  
  
  /******************************************************************
@@ -176,14 +176,13 @@ diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
 + * package dependency graph is on Windows. Found as the process starts (WINE_UWP_PACKAGE_PATH, set by ntdll's Unix
 + * side when the executable is in an app package).
 + */
-+static const WCHAR *get_package_path(void)
++static const WCHAR *read_path_var( const WCHAR *var, WCHAR **cache, BOOL *done )
 +{
-+    static WCHAR *package_path;
-+    static BOOL done;
-+    UNICODE_STRING name = RTL_CONSTANT_STRING( L"WINE_UWP_PACKAGE_PATH" ), value;
++    UNICODE_STRING name, value;
 +    WCHAR *buffer;
 +
-+    if (done) return package_path;
++    if (*done) return *cache;
++    RtlInitUnicodeString( &name, var );
 +    value.Length = value.MaximumLength = 0;
 +    value.Buffer = NULL;
 +    if (RtlQueryEnvironmentVariable_U( NULL, &name, &value ) == STATUS_BUFFER_TOO_SMALL &&
@@ -194,13 +193,28 @@ diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
 +        if (!RtlQueryEnvironmentVariable_U( NULL, &name, &value ))
 +        {
 +            buffer[value.Length / sizeof(WCHAR)] = 0;
-+            if (InterlockedCompareExchangePointer( (void **)&package_path, buffer, NULL ))
++            if (InterlockedCompareExchangePointer( (void **)cache, buffer, NULL ))
 +                RtlFreeHeap( GetProcessHeap(), 0, buffer );
 +        }
 +        else RtlFreeHeap( GetProcessHeap(), 0, buffer );
 +    }
-+    done = TRUE;
-+    return package_path;
++    *done = TRUE;
++    return *cache;
++}
++
++static const WCHAR *get_package_path(void)
++{
++    static WCHAR *cache;
++    static BOOL done;
++    return read_path_var( L"WINE_UWP_PACKAGE_PATH", &cache, &done );
++}
++
++/* the VC++ runtime's framework folder, searched before the application's own (WINE_UWP_RUNTIME_PATH) */
++static const WCHAR *get_runtime_path(void)
++{
++    static WCHAR *cache;
++    static BOOL done;
++    return read_path_var( L"WINE_UWP_RUNTIME_PATH", &cache, &done );
 +}
 +
 +
@@ -208,34 +222,38 @@ diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
   *           get_dll_load_path
   */
  static NTSTATUS get_dll_load_path( LPCWSTR module, LPCWSTR dll_dir, ULONG safe_mode, WCHAR **path )
-@@ -2577,10 +2612,12 @@
+@@ -2577,10 +2626,14 @@
  
      if (dll_dir) len += wcslen( dll_dir ) + 1;
      else len += 2;  /* current directory */
 +    if (get_package_path()) len += wcslen( get_package_path() ) + 1;
++    if (get_runtime_path()) len += wcslen( get_runtime_path() ) + 1;
      if (!(p = ret = RtlAllocateHeap( GetProcessHeap(), 0, path_len + len * sizeof(WCHAR) )))
          return STATUS_NO_MEMORY;
  
++    if (get_runtime_path()) p = append_path( p, get_runtime_path(), -1 );
      p = append_path( p, module, mod_end - module );
 +    if (get_package_path()) p = append_path( p, get_package_path(), -1 );
      if (dll_dir) p = append_path( p, dll_dir, -1 );
      else if (!safe_mode) p = append_path( p, L".", -1 );
      p = append_path( p, system_path, -1 );
-@@ -2640,6 +2677,7 @@
+@@ -2640,6 +2693,8 @@
          image = NtCurrentTeb()->Peb->ProcessParameters->ImagePathName.Buffer;
          image_end = get_module_path_end( image );
          len += (image_end - image) + 1;
 +        if (get_package_path()) len += wcslen( get_package_path() ) + 1;
++        if (get_runtime_path()) len += wcslen( get_runtime_path() ) + 1;
      }
  
      if (flags & LOAD_LIBRARY_SEARCH_USER_DIRS)
-@@ -2654,7 +2692,11 @@
+@@ -2654,7 +2709,12 @@
      if ((p = ret = RtlAllocateHeap( GetProcessHeap(), 0, len * sizeof(WCHAR) )))
      {
          if (module) p = append_path( p, module, mod_end - module );
 -        if (image) p = append_path( p, image, image_end - image );
 +        if (image)
 +        {
++            if (get_runtime_path()) p = append_path( p, get_runtime_path(), -1 );
 +            p = append_path( p, image, image_end - image );
 +            if (get_package_path()) p = append_path( p, get_package_path(), -1 );
 +        }
@@ -525,7 +543,7 @@ diff --git a/dlls/ntdll/unix/uwp.c b/dlls/ntdll/unix/uwp.c
 new file mode 100644
 --- /dev/null
 +++ b/dlls/ntdll/unix/uwp.c
-@@ -0,0 +1,473 @@
+@@ -0,0 +1,531 @@
 +/*
 + * Packaged (UWP) apps started directly: what Windows' deployment and the package dependency graph provide
 + *
@@ -884,16 +902,44 @@ new file mode 100644
 +    free( text );
 +}
 +
++/* a launcher pointed at another executable of the package than the one its manifest starts (Solitaire's folder has a
++ * small Microsoft.MicrosoftSolitaireCollection.exe that quits; the app is Solitaire.exe): say which */
++static void check_executable( const struct package *pkg, const char *exe )
++{
++    char wanted[512], *p;
++    const char *rel, *app;
++    BOOL found = FALSE;
++    size_t root_len = strlen( pkg->root );
++
++    if (strncmp( exe, pkg->root, root_len ) || exe[root_len] != '/') return;
++    rel = exe + root_len + 1;
++    for (app = pkg->manifest; (app = strstr( app, "<Application " )); app++)
++    {
++        if (!tag_attr( app, "Executable", wanted, sizeof(wanted) )) continue;
++        for (p = wanted; *p; p++) if (*p == '\\') *p = '/';
++        if (!strcasecmp( rel, wanted )) return;
++        found = TRUE;
++    }
++    if (found)
++    {
++        char *real = realpath( pkg->root, NULL );   /* the folder as the user knows it, not through dosdevices */
++        MESSAGE( "wine: %s is not the app's executable: its AppxManifest.xml starts %s (in %s). Point the launcher "
++                 "at that file instead.\n", rel, wanted, real ? real : pkg->root );
++        free( real );
++    }
++}
++
 +void init_package( const UNICODE_STRING *nt_name, WCHAR **env, SIZE_T *pos, SIZE_T *size )
 +{
 +    UNICODE_STRING true_nt_name, name = *nt_name;
-+    char *unix_name = NULL, *store, *windows_apps = NULL, *drive_c = NULL, *marker, *components = NULL, *system;
++    char *unix_name = NULL, *exe_path, *store, *windows_apps = NULL, *drive_c = NULL, *marker, *components = NULL, *system;
 +    OBJECT_ATTRIBUTES attr;
 +    struct package pkg;
-+    WCHAR *prepared, *path = NULL, *dos;
-+    SIZE_T path_len = 0;
++    WCHAR *prepared, *path = NULL, *runtime = NULL, *dos;
++    SIZE_T path_len = 0, runtime_len = 0;
 +    unsigned int i, missing;
-+    BOOL need_components = FALSE;
++    BOOL need_components = FALSE, need_prepare = FALSE, first;
++    char *prepared_marker;
 +    struct stat st, st_manifest;
 +
 +    if (getenv( "WINE_UWP_NO_PACKAGE" )) return;
@@ -911,7 +957,7 @@ new file mode 100644
 +        free_package( &pkg );
 +        return;
 +    }
-+    free( unix_name );
++    exe_path = unix_name;
 +    TRACE( "package %s in %s, %u dependencies\n", pkg.name, pkg.root, pkg.dep_count );
 +
 +    /* the runner's own graphics and storage DLLs win over a launcher's */
@@ -935,8 +981,17 @@ new file mode 100644
 +        snprintf( manifest, sizeof(manifest), "%s/AppxManifest.xml", pkg.root );
 +        need_components = stat( components, &st ) || (!stat( manifest, &st_manifest ) && st_manifest.st_mtime > st.st_mtime);
 +    }
++    /* once per package version: names decoded, its executables checked (uwptool.py runner-prepare writes it) */
++    if (drive_c && (prepared_marker = malloc( strlen(drive_c) + strlen(pkg.name) + 32 )))
++    {
++        char manifest[4096];
++        sprintf( prepared_marker, "%s/uwp-%s.prepared", drive_c, pkg.name );
++        snprintf( manifest, sizeof(manifest), "%s/AppxManifest.xml", pkg.root );
++        need_prepare = stat( prepared_marker, &st ) || (!stat( manifest, &st_manifest ) && st_manifest.st_mtime > st.st_mtime);
++        free( prepared_marker );
++    }
 +    /* once per start: processes the app starts inherit what the first one found */
-+    if ((missing || need_components) && store && drive_c)
++    if ((missing || need_components || need_prepare) && store && drive_c)
 +    {
 +        if ((prepared = package_get_env( *env, *pos, "WINE_UWP_PREPARED" ))) free( prepared );
 +        else
@@ -945,6 +1000,9 @@ new file mode 100644
 +            missing = find_frameworks( &pkg, store, windows_apps );
 +        }
 +    }
++    if ((prepared = package_get_env( *env, *pos, "WINE_UWP_PREPARED" ))) first = FALSE, free( prepared );
++    else first = TRUE;
++    if (first) check_executable( &pkg, exe_path );
 +    {
 +        static const WCHAR oneW[] = {'1',0};
 +        package_set_env( env, pos, size, "WINE_UWP_PREPARED", oneW );
@@ -961,6 +1019,18 @@ new file mode 100644
 +            continue;
 +        }
 +        if (!(dos = dos_path( pkg.deps[i].dir ))) continue;
++        /* the VC++ runtime comes from its framework before the app's folder: a copy an app carries is the same
++         * runtime, or not the runtime at all (a cracked game's replacement vcruntime140_1_app.dll) */
++        if (!strncmp( pkg.deps[i].name, "Microsoft.VCLibs.", 17 ))
++        {
++            runtime = realloc( runtime, (runtime_len + wcslen(dos) + 2) * sizeof(WCHAR) );
++            if (runtime)
++            {
++                if (runtime_len) runtime[runtime_len++] = ';';
++                wcscpy( runtime + runtime_len, dos );
++                runtime_len += wcslen( dos );
++            }
++        }
 +        path = realloc( path, (path_len + wcslen(dos) + 2) * sizeof(WCHAR) );
 +        if (path)
 +        {
@@ -987,6 +1057,11 @@ new file mode 100644
 +        }
 +        free( system );
 +    }
++    if (runtime)
++    {
++        package_set_env( env, pos, size, "WINE_UWP_RUNTIME_PATH", runtime );
++        free( runtime );
++    }
 +    if (path)
 +    {
 +        TRACE( "framework folders %s\n", debugstr_w(path) );
@@ -994,6 +1069,7 @@ new file mode 100644
 +        free( path );
 +    }
 +    free( components );
++    free( exe_path );
 +    free( store );
 +    free( windows_apps );
 +    free( drive_c );
