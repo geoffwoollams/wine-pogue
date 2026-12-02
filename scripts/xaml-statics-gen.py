@@ -75,6 +75,7 @@ class Gen:
         if t.kind == 'named':
             k = self.kind_of(t.name)
             if k == 'enum': return 'INT32' if not self.enum_unsigned(t.name) else 'UINT32'
+            if t.name == 'Windows.Foundation.EventRegistrationToken': return 'EventRegistrationToken'
             if k == 'struct': return self.struct_c(t.name)
             if t.name == 'Windows.UI.Xaml.Interop.TypeName': return 'gen_TypeName'
             return 'IInspectable *'
@@ -144,46 +145,14 @@ class Gen:
             return fn, True, 'GEN_DP( %s, %s, %s )\n' % (fn, cls_short, mm.group(1))
         mm = re.match(r'^Get(\w+)$', m['name'])
         if mm and len(args) == 1 and args[0][1].kind in ('named',) and self.kind_of(args[0][1].name) in ('runtimeclass', 'interface') \
-                and not (r.kind == 'prim' and r.name == 'void') and ('get_%sProperty' % mm.group(1)) in names:
-            ct = self.ctype(r)
-            tgt = 'p_' + args[0][0]
-            if ct == 'IInspectable *':
-                iid = self.iface_iid(r)
-                body = ('    IInspectable *value;\n    HRESULT hr;\n\n'
-                        '    TRACE( "iface %%p, target %%p, result %%p\\n", iface, %s, result );\n'
-                        '    if (!result) return E_POINTER;\n    *result = NULL;\n'
-                        '    if (FAILED(hr = gen_get( %s, L"%s", L"%s", &value )) || !value) return hr;\n'
-                        '    hr = %s;\n    IInspectable_Release( value );\n    return hr;\n') % (
-                    tgt, tgt, cls_short, mm.group(1),
-                    'IInspectable_QueryInterface( value, &%s, (void **)result )' % iid if iid else
-                    '(*result = value, IInspectable_AddRef( value ), S_OK)')
-                return fn, True, '%s\n{\n%s}\n' % (sig, body)
-            if ct in BOXABLE or ct in ('INT32', 'UINT32'):
-                kind = BOXABLE.get(ct, 'Int32' if ct == 'INT32' else 'UInt32')
-                body = ('    IInspectable *value;\n    HRESULT hr;\n\n'
-                        '    TRACE( "iface %%p, target %%p, result %%p\\n", iface, %s, result );\n'
-                        '    if (!result) return E_POINTER;\n    memset( result, 0, sizeof(*result) );\n'
-                        '    if (FAILED(hr = gen_get( %s, L"%s", L"%s", &value )) || !value) return hr;\n'
-                        '    hr = gen_unbox_%s( value, result );\n    IInspectable_Release( value );\n    return hr;\n') % (
-                    tgt, tgt, cls_short, mm.group(1), kind)
-                return fn, True, '%s\n{\n%s}\n' % (sig, body)
+                and not (r.kind == 'prim' and r.name == 'void') and r.kind != 'array' and ('get_%sProperty' % mm.group(1)) in names:
+            code = self.get_code('GEN_A', fn, r, cls_short, mm.group(1))
+            if code: return fn, True, code
         mm = re.match(r'^Set(\w+)$', m['name'])
         if mm and len(args) == 2 and args[0][1].kind == 'named' and self.kind_of(args[0][1].name) in ('runtimeclass', 'interface') \
-                and r.kind == 'prim' and r.name == 'void' and ('get_%sProperty' % mm.group(1)) in names:
-            ct = self.ctype(args[1][1])
-            tgt, val = 'p_' + args[0][0], 'p_' + args[1][0]
-            if ct == 'IInspectable *':
-                body = ('    TRACE( "iface %%p, target %%p, value %%p\\n", iface, %s, %s );\n'
-                        '    return gen_set( %s, L"%s", L"%s", (IInspectable *)%s );\n') % (tgt, val, tgt, cls_short, mm.group(1), val)
-                return fn, True, '%s\n{\n%s}\n' % (sig, body)
-            if ct in BOXABLE or ct in ('INT32', 'UINT32'):
-                kind = BOXABLE.get(ct, 'Int32' if ct == 'INT32' else 'UInt32')
-                body = ('    IInspectable *value;\n    HRESULT hr;\n\n'
-                        '    TRACE( "iface %%p, target %%p\\n", iface, %s );\n'
-                        '    if (FAILED(hr = gen_box_%s( %s, &value ))) return hr;\n'
-                        '    hr = gen_set( %s, L"%s", L"%s", value );\n    IInspectable_Release( value );\n    return hr;\n') % (
-                    tgt, kind, val, tgt, cls_short, mm.group(1))
-                return fn, True, '%s\n{\n%s}\n' % (sig, body)
+                and r.kind == 'prim' and r.name == 'void' and args[1][1].kind != 'array' and ('get_%sProperty' % mm.group(1)) in names:
+            code = self.set_code('GEN_A', fn, args[1][1], cls_short, mm.group(1))
+            if code: return fn, True, code
         return fn, False, '%s\n{\n    FIXME( "iface %%p stub!\\n", iface );\n    return E_NOTIMPL;\n}\n' % sig
 
     def run(self):
@@ -214,6 +183,138 @@ class Gen:
                 self.guids['IID_' + cname] = self.w.guid(self.w.types[s])
                 entries.append((s, cname, fns))
             if entries: classes.append((full, entries))
+        return classes, bodies
+
+    # ---- parameterized IIDs, as widl and Windows compute them
+    def signature(self, t):
+        P = {'boolean': 'b1', 'WCHAR': 'c2', 'INT8': 'i1', 'BYTE': 'u1', 'INT16': 'i2', 'UINT16': 'u2', 'INT32': 'i4',
+             'UINT32': 'u4', 'INT64': 'i8', 'UINT64': 'u8', 'FLOAT': 'f4', 'DOUBLE': 'f8', 'HSTRING': 'string',
+             'GUID': 'g16', 'IInspectable': 'cinterface(IInspectable)'}
+        if t.kind == 'prim':
+            if t.name not in P: raise KeyError(t.name)
+            return P[t.name]
+        if t.kind == 'generic':
+            idx = self.w.types[t.name]
+            return 'pinterface({%s};%s)' % (self.w.guid(idx), ';'.join(self.signature(a) for a in t.args))
+        if t.kind != 'named' or t.name not in self.w.types: raise KeyError(t.name)
+        idx = self.w.types[t.name]
+        k = self.w.kind(idx)
+        if k == 'enum': return 'enum(%s;%s)' % (t.name, 'u4' if self.enum_unsigned(t.name) else 'i4')
+        if k == 'struct':
+            return 'struct(%s;%s)' % (t.name, ';'.join(self.signature(ft) for flags, _, ft, _ in self.w.fields(idx)
+                                                       if not flags & 0x10))
+        if k == 'interface': return '{%s}' % self.w.guid(idx)
+        if k == 'delegate': return 'delegate({%s})' % self.w.guid(idx)
+        if k == 'runtimeclass':
+            for iface, ii in self.w.ifaces[idx]:
+                if self.w.attr(ii, 'DefaultAttribute'):
+                    return 'rc(%s;%s)' % (t.name, self.signature(self.w.typespec(iface)))
+        raise KeyError(t.name)
+
+    def piid(self, t):
+        import uuid
+        return str(uuid.uuid5(uuid.UUID('11f47ad5-7b73-42c0-abae-878b1e16adee'), self.signature(t)))
+
+    def value_iid(self, t):
+        """C name of the IID a reference value of type t is QueryInterface'd to (None: IInspectable itself)."""
+        if t.kind == 'generic':
+            try: g = self.piid(t)
+            except KeyError: return False
+            c = 'gen_PIID_%s' % g.replace('-', '_')
+            self.guids[c] = g
+            return c
+        return self.iface_iid(t)
+
+    def reference_iid(self, t):
+        """C name of the IID of IReference<t> for a struct t."""
+        import uuid
+        sig = 'pinterface({61c17706-2d65-11e0-9ae8-d48564015472};%s)' % self.signature(t)
+        g = str(uuid.uuid5(uuid.UUID('11f47ad5-7b73-42c0-abae-878b1e16adee'), sig))
+        c = 'gen_PIID_%s' % g.replace('-', '_')
+        self.guids[c] = g
+        return c
+
+    # ---- instance interfaces: tear-offs on the objects of a class and the classes deriving from it
+    def member(self, cls_short, iface_short, m):
+        name = m['name']
+        if 'OverloadAttribute' in m['attrs']: name = attr_string(m['attrs']['OverloadAttribute'], 2)[0]
+        fn = 'gen_%s_%s' % (iface_short, name)
+        sig = 'static HRESULT WINAPI %s( void *iface%s )' % (fn, ''.join(', ' + p for p in self.params(m)))
+        r, args, special = m['ret'], m['args'], bool(m['flags'] & 0x0800)
+        stub = (fn, False, '%s\n{\n    FIXME( "iface %%p stub!\\n", iface );\n    return E_NOTIMPL;\n}\n' % sig)
+        if not special: return stub
+        mm = re.match(r'^(get|put|add|remove)_(\w+)$', m['name'])
+        if not mm: return stub
+        op, prop = mm.groups()
+        if op == 'add' and len(args) == 1 and r.kind == 'named':
+            return fn, True, 'GEN_M_ADD( %s, %s )\n' % (fn, prop)
+        if op == 'remove' and len(args) == 1 and r.kind == 'prim' and r.name == 'void':
+            return fn, True, 'GEN_M_REMOVE( %s, %s )\n' % (fn, prop)
+        if op == 'get' and not args and not (r.kind == 'prim' and r.name == 'void') and r.kind != 'array':
+            code = self.get_code('GEN_M', fn, r, cls_short, prop)
+            return (fn, True, code) if code else stub
+        if op == 'put' and len(args) == 1 and r.kind == 'prim' and r.name == 'void' and args[0][1].kind != 'array':
+            code = self.set_code('GEN_M', fn, args[0][1], cls_short, prop)
+            return (fn, True, code) if code else stub
+        return stub
+
+    def get_code(self, pfx, fn, t, owner, prop):
+        ct = self.ctype(t)
+        if ct == 'IInspectable *':
+            iid = self.value_iid(t)
+            if iid is False: return None
+            return '%s_GET_OBJ( %s, %s, %s, %s )\n' % (pfx, fn, owner, prop, '&' + iid if iid else 'NULL')
+        kind = BOXABLE.get(ct) or {'INT32': 'Int32', 'UINT32': 'UInt32'}.get(ct)
+        if kind: return '%s_GET( %s, %s, %s, %s, %s )\n' % (pfx, fn, owner, prop, ct, kind)
+        if t.kind == 'named' and self.kind_of(t.name) == 'struct':
+            try: iid = self.reference_iid(t)
+            except KeyError: return None
+            return '%s_GET_STRUCT( %s, %s, %s, %s, %s )\n' % (pfx, fn, owner, prop, ct, iid)
+        return None
+
+    def set_code(self, pfx, fn, t, owner, prop):
+        ct = self.ctype(t)
+        if ct == 'IInspectable *': return '%s_PUT_OBJ( %s, %s, %s )\n' % (pfx, fn, owner, prop)
+        kind = BOXABLE.get(ct) or {'INT32': 'Int32', 'UINT32': 'UInt32'}.get(ct)
+        if kind: return '%s_PUT( %s, %s, %s, %s, %s )\n' % (pfx, fn, owner, prop, ct, kind)
+        if t.kind == 'named' and self.kind_of(t.name) == 'struct':
+            try: iid = self.reference_iid(t)
+            except KeyError: return None
+            return '%s_PUT_STRUCT( %s, %s, %s, %s, %s )\n' % (pfx, fn, owner, prop, ct, iid)
+        return None
+
+    def members(self):
+        """(class full name, parent full name or None, [(iface full, C name, [fn])]) for every Windows.UI.Xaml class."""
+        classes, bodies = [], []
+        for full, idx in sorted(self.w.types.items()):
+            if not full.startswith('Windows.UI.Xaml.') or self.w.kind(idx) != 'runtimeclass': continue
+            ext = self.w.md.tables[0x02][idx][3]
+            parent = self.w.typename_of(ext) if ext[1] else None
+            if parent and not parent.startswith('Windows.UI.Xaml.'): parent = None
+            entries = []
+            for iface, _ in self.w.ifaces[idx]:
+                t = self.w.typespec(iface)
+                if t.kind != 'named' or t.name in self.have_vtable or t.name not in self.w.types: continue
+                s = t.name
+                if s.endswith('Overrides') or '`' in s: continue
+                ex = self.w.attr((0x02, self.w.types[s] + 1), 'ExclusiveToAttribute')
+                if not ex or attr_string(ex[0], 2)[0] != full: continue
+                ms = self.w.methods(self.w.types[s])
+                if not ms: continue
+                short = s.rsplit('.', 1)[1]
+                self.short_used[short] += 1
+                cname = short if self.short_used[short] == 1 else '%s_%d' % (short, self.short_used[short])
+                fns, real, bs = [], 0, []
+                for m in ms:
+                    fn, ok, body = self.member(full.rsplit('.', 1)[1], cname, m)
+                    fns.append(fn)
+                    bs.append(body)
+                    real += ok
+                if not real: continue
+                bodies.extend(bs)
+                self.guids['IID_' + cname] = self.w.guid(self.w.types[s])
+                entries.append((s, cname, fns))
+            classes.append((full, parent, entries))
         return classes, bodies
 
     def struct_defs(self):
@@ -254,6 +355,7 @@ HEADER = r'''/* Generated by scripts/xaml-statics-gen.py from Windows metadata: 
  */
 
 #include "private.h"
+#include "wine/list.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(xaml);
 
@@ -336,13 +438,13 @@ static IPropertyValueStatics *gen_property_values(void)
 }
 
 #define GEN_BOX( kind, type ) \
-    static HRESULT gen_box_##kind( type value, IInspectable **out ) \
+    static inline HRESULT gen_box_##kind( type value, IInspectable **out ) \
     { \
         IPropertyValueStatics *statics = gen_property_values(); \
         if (!statics) return E_FAIL; \
         return IPropertyValueStatics_Create##kind( statics, value, out ); \
     } \
-    static HRESULT gen_unbox_##kind( IInspectable *object, type *value ) \
+    static inline HRESULT gen_unbox_##kind( IInspectable *object, type *value ) \
     { \
         IPropertyValue *property; \
         HRESULT hr; \
@@ -353,13 +455,13 @@ static IPropertyValueStatics *gen_property_values(void)
     }
 
 #define GEN_BOX_STRUCT( kind, type, real ) \
-    static HRESULT gen_box_##kind( type value, IInspectable **out ) \
+    static inline HRESULT gen_box_##kind( type value, IInspectable **out ) \
     { \
         IPropertyValueStatics *statics = gen_property_values(); \
         if (!statics) return E_FAIL; \
         return IPropertyValueStatics_Create##kind( statics, *(real *)&value, out ); \
     } \
-    static HRESULT gen_unbox_##kind( IInspectable *object, type *value ) \
+    static inline HRESULT gen_unbox_##kind( IInspectable *object, type *value ) \
     { \
         IPropertyValue *property; \
         HRESULT hr; \
@@ -368,6 +470,175 @@ static IPropertyValueStatics *gen_property_values(void)
         IPropertyValue_Release( property ); \
         return S_OK; \
     }
+
+/* a struct value other than the PropertyValue kinds: an IReference<T> */
+struct gen_reference
+{
+    IInspectable IInspectable_iface;   /* IReference<T>: get_Value copies the value */
+    LONG ref;
+    GUID iid;
+    SIZE_T size;
+    BYTE data[1];
+};
+
+static HRESULT WINAPI gen_reference_QueryInterface( IInspectable *iface, REFIID iid, void **out )
+{
+    struct gen_reference *impl = CONTAINING_RECORD( iface, struct gen_reference, IInspectable_iface );
+
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
+        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &impl->iid ))
+    {
+        IInspectable_AddRef( (*out = iface) );
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI gen_reference_AddRef( IInspectable *iface )
+{
+    return InterlockedIncrement( &CONTAINING_RECORD( iface, struct gen_reference, IInspectable_iface )->ref );
+}
+
+static ULONG WINAPI gen_reference_Release( IInspectable *iface )
+{
+    struct gen_reference *impl = CONTAINING_RECORD( iface, struct gen_reference, IInspectable_iface );
+    ULONG ref = InterlockedDecrement( &impl->ref );
+    if (!ref) free( impl );
+    return ref;
+}
+
+static HRESULT WINAPI gen_reference_GetIids( IInspectable *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
+
+static HRESULT WINAPI gen_reference_GetRuntimeClassName( IInspectable *iface, HSTRING *name )
+{
+    return WindowsCreateString( L"Windows.Foundation.IReference`1", 31, name );
+}
+
+static HRESULT WINAPI gen_reference_GetTrustLevel( IInspectable *iface, TrustLevel *level )
+{
+    *level = BaseTrust;
+    return S_OK;
+}
+
+static HRESULT WINAPI gen_reference_get_Value( IInspectable *iface, void *value )
+{
+    struct gen_reference *impl = CONTAINING_RECORD( iface, struct gen_reference, IInspectable_iface );
+    if (!value) return E_POINTER;
+    memcpy( value, impl->data, impl->size );
+    return S_OK;
+}
+
+static const void *gen_reference_vtbl[] =
+{
+    gen_reference_QueryInterface, gen_reference_AddRef, gen_reference_Release, gen_reference_GetIids,
+    gen_reference_GetRuntimeClassName, gen_reference_GetTrustLevel, gen_reference_get_Value,
+};
+
+static HRESULT gen_box_struct( const GUID *iid, const void *data, SIZE_T size, IInspectable **out )
+{
+    struct gen_reference *impl;
+
+    if (!(impl = calloc( 1, sizeof(*impl) + size ))) return E_OUTOFMEMORY;
+    impl->IInspectable_iface.lpVtbl = (void *)gen_reference_vtbl;
+    impl->ref = 1;
+    impl->iid = *iid;
+    impl->size = size;
+    memcpy( impl->data, data, size );
+    *out = &impl->IInspectable_iface;
+    return S_OK;
+}
+
+static HRESULT gen_unbox_struct( IInspectable *object, const GUID *iid, void *data, SIZE_T size )
+{
+    typedef HRESULT (WINAPI *get_value_fn)( IInspectable *iface, void *value );
+    IInspectable *reference;
+    HRESULT hr;
+
+    if (FAILED(IInspectable_QueryInterface( object, iid, (void **)&reference ))) return S_OK;
+    /* get_Value is IReference<T>'s first method, after IInspectable's six */
+    hr = ((get_value_fn *)*(void ***)reference)[6]( reference, data );
+    IInspectable_Release( reference );
+    if (FAILED(hr)) memset( data, 0, size );
+    return S_OK;
+}
+
+/* the handlers apps add to the events of a generated interface, by object and event: they are kept until the object
+ * goes away (dp_store_free), and raised by nothing yet */
+struct gen_event
+{
+    struct list entry;
+    IDependencyObject *key;
+    WCHAR name[64];
+    struct event_list handlers;
+};
+
+static struct list gen_events = LIST_INIT( gen_events );
+static CRITICAL_SECTION gen_events_cs;
+static CRITICAL_SECTION_DEBUG gen_events_cs_debug =
+{
+    0, 0, &gen_events_cs,
+    { &gen_events_cs_debug.ProcessLocksList, &gen_events_cs_debug.ProcessLocksList },
+      0, 0, { (DWORD_PTR)(__FILE__ ": gen_events_cs") }
+};
+static CRITICAL_SECTION gen_events_cs = { &gen_events_cs_debug, -1, 0, 0, 0, 0 };
+
+static struct gen_event *gen_event_find( IDependencyObject *key, const WCHAR *name, BOOL create )
+{
+    struct gen_event *event;
+
+    LIST_FOR_EACH_ENTRY( event, &gen_events, struct gen_event, entry )
+        if (event->key == key && !wcscmp( event->name, name )) return event;
+    if (!create || !(event = calloc( 1, sizeof(*event) ))) return NULL;
+    event->key = key;
+    lstrcpynW( event->name, name, ARRAY_SIZE(event->name) );
+    list_add_tail( &gen_events, &event->entry );
+    return event;
+}
+
+static HRESULT gen_event_add( IInspectable *target, const WCHAR *name, IUnknown *handler, EventRegistrationToken *token )
+{
+    IDependencyObject *key;
+    struct gen_event *event;
+    HRESULT hr = E_OUTOFMEMORY;
+
+    if (!handler || !token) return E_INVALIDARG;
+    if (!(key = gen_key( target ))) return E_INVALIDARG;
+    EnterCriticalSection( &gen_events_cs );
+    if ((event = gen_event_find( key, name, TRUE ))) hr = event_list_add( &event->handlers, handler, token );
+    LeaveCriticalSection( &gen_events_cs );
+    IDependencyObject_Release( key );
+    TRACE( "%p %s: handler %p kept, not raised.\n", target, debugstr_w(name), handler );
+    return hr;
+}
+
+static HRESULT gen_event_remove( IInspectable *target, const WCHAR *name, EventRegistrationToken token )
+{
+    IDependencyObject *key;
+    struct gen_event *event;
+
+    if (!(key = gen_key( target ))) return E_INVALIDARG;
+    EnterCriticalSection( &gen_events_cs );
+    if ((event = gen_event_find( key, name, FALSE ))) event_list_remove( &event->handlers, token );
+    LeaveCriticalSection( &gen_events_cs );
+    IDependencyObject_Release( key );
+    return S_OK;
+}
+
+void xaml_generated_free( IDependencyObject *key )
+{
+    struct gen_event *event, *next;
+
+    EnterCriticalSection( &gen_events_cs );
+    LIST_FOR_EACH_ENTRY_SAFE( event, next, &gen_events, struct gen_event, entry )
+    {
+        if (event->key != key) continue;
+        list_remove( &event->entry );
+        event_list_clear( &event->handlers );
+        free( event );
+    }
+    LeaveCriticalSection( &gen_events_cs );
+}
 
 '''
 
@@ -485,7 +756,180 @@ static HRESULT WINAPI gen_GetTrustLevel( void *iface, TrustLevel *level )
         return gen_dp( L ## #owner, L ## #name, result ); \
     }
 
+static HRESULT gen_get_object( IInspectable *target, const WCHAR *owner, const WCHAR *name, const GUID *iid, void **result )
+{
+    IInspectable *value;
+    HRESULT hr;
+
+    if (!result) return E_POINTER;
+    *result = NULL;
+    if (FAILED(hr = gen_get( target, owner, name, &value )) || !value) return hr;
+    if (!iid)
+    {
+        *result = value;
+        return S_OK;
+    }
+    hr = IInspectable_QueryInterface( value, iid, result );
+    IInspectable_Release( value );
+    return hr;
+}
+
+static HRESULT gen_set_boxed( IInspectable *target, const WCHAR *owner, const WCHAR *name, HRESULT hr, IInspectable *value )
+{
+    if (FAILED(hr)) return hr;
+    hr = gen_set( target, owner, name, value );
+    IInspectable_Release( value );
+    return hr;
+}
+
+/* the accessors: of an attached property on a target (GEN_A_*), or of the tear-off's object (GEN_M_*) */
+#define GEN_GET_BODY( target, owner, name, kind ) \
+    { \
+        IInspectable *value; \
+        HRESULT hr; \
+        if (!result) return E_POINTER; \
+        memset( result, 0, sizeof(*result) ); \
+        if (FAILED(hr = gen_get( target, L ## #owner, L ## #name, &value )) || !value) return hr; \
+        hr = kind; \
+        IInspectable_Release( value ); \
+        return hr; \
+    }
+
+#define GEN_A_GET_OBJ( fn, owner, name, iid ) \
+    static HRESULT WINAPI fn( void *iface, IInspectable *target, void **result ) \
+    { return gen_get_object( target, L ## #owner, L ## #name, iid, result ); }
+#define GEN_A_GET( fn, owner, name, type, kind ) \
+    static HRESULT WINAPI fn( void *iface, IInspectable *target, type *result ) \
+    GEN_GET_BODY( target, owner, name, gen_unbox_##kind( value, result ) )
+#define GEN_A_GET_STRUCT( fn, owner, name, type, iid ) \
+    static HRESULT WINAPI fn( void *iface, IInspectable *target, type *result ) \
+    GEN_GET_BODY( target, owner, name, gen_unbox_struct( value, &iid, result, sizeof(*result) ) )
+#define GEN_A_PUT_OBJ( fn, owner, name ) \
+    static HRESULT WINAPI fn( void *iface, IInspectable *target, IInspectable *value ) \
+    { return gen_set( target, L ## #owner, L ## #name, value ); }
+#define GEN_A_PUT( fn, owner, name, type, kind ) \
+    static HRESULT WINAPI fn( void *iface, IInspectable *target, type v ) \
+    { IInspectable *value = NULL; return gen_set_boxed( target, L ## #owner, L ## #name, gen_box_##kind( v, &value ), value ); }
+#define GEN_A_PUT_STRUCT( fn, owner, name, type, iid ) \
+    static HRESULT WINAPI fn( void *iface, IInspectable *target, type v ) \
+    { IInspectable *value = NULL; return gen_set_boxed( target, L ## #owner, L ## #name, gen_box_struct( &iid, &v, sizeof(v), &value ), value ); }
+
 #define GEN_IINSPECTABLE (void *)gen_QueryInterface, (void *)gen_AddRef, (void *)gen_Release, (void *)gen_GetIids, (void *)gen_GetRuntimeClassName, (void *)gen_GetTrustLevel
+'''
+
+MEMBERS = r'''
+/* ---- instance interfaces: a tear-off on the object, for its class and the classes it derives from ---- */
+
+struct gen_tearoff
+{
+    void **vtbl;
+    LONG ref;
+    IInspectable *outer;
+};
+
+static HRESULT WINAPI gen_tearoff_QueryInterface( void *iface, REFIID iid, void **out )
+{
+    struct gen_tearoff *impl = iface;
+    return IInspectable_QueryInterface( impl->outer, iid, out );
+}
+
+static ULONG WINAPI gen_tearoff_AddRef( void *iface )
+{
+    struct gen_tearoff *impl = iface;
+    return InterlockedIncrement( &impl->ref );
+}
+
+static ULONG WINAPI gen_tearoff_Release( void *iface )
+{
+    struct gen_tearoff *impl = iface;
+    ULONG ref = InterlockedDecrement( &impl->ref );
+
+    if (!ref)
+    {
+        IInspectable_Release( impl->outer );
+        free( impl );
+    }
+    return ref;
+}
+
+static HRESULT WINAPI gen_tearoff_GetIids( void *iface, ULONG *count, IID **iids )
+{
+    struct gen_tearoff *impl = iface;
+    return IInspectable_GetIids( impl->outer, count, iids );
+}
+
+static HRESULT WINAPI gen_tearoff_GetRuntimeClassName( void *iface, HSTRING *name )
+{
+    struct gen_tearoff *impl = iface;
+    return IInspectable_GetRuntimeClassName( impl->outer, name );
+}
+
+static HRESULT WINAPI gen_tearoff_GetTrustLevel( void *iface, TrustLevel *level )
+{
+    *level = BaseTrust;
+    return S_OK;
+}
+
+#define GEN_TARGET (((struct gen_tearoff *)iface)->outer)
+
+#define GEN_M_GET_OBJ( fn, owner, name, iid ) \
+    static HRESULT WINAPI fn( void *iface, void **result ) \
+    { return gen_get_object( GEN_TARGET, L ## #owner, L ## #name, iid, result ); }
+#define GEN_M_GET( fn, owner, name, type, kind ) \
+    static HRESULT WINAPI fn( void *iface, type *result ) \
+    GEN_GET_BODY( GEN_TARGET, owner, name, gen_unbox_##kind( value, result ) )
+#define GEN_M_GET_STRUCT( fn, owner, name, type, iid ) \
+    static HRESULT WINAPI fn( void *iface, type *result ) \
+    GEN_GET_BODY( GEN_TARGET, owner, name, gen_unbox_struct( value, &iid, result, sizeof(*result) ) )
+#define GEN_M_PUT_OBJ( fn, owner, name ) \
+    static HRESULT WINAPI fn( void *iface, IInspectable *value ) \
+    { return gen_set( GEN_TARGET, L ## #owner, L ## #name, value ); }
+#define GEN_M_PUT( fn, owner, name, type, kind ) \
+    static HRESULT WINAPI fn( void *iface, type v ) \
+    { IInspectable *value = NULL; return gen_set_boxed( GEN_TARGET, L ## #owner, L ## #name, gen_box_##kind( v, &value ), value ); }
+#define GEN_M_PUT_STRUCT( fn, owner, name, type, iid ) \
+    static HRESULT WINAPI fn( void *iface, type v ) \
+    { IInspectable *value = NULL; return gen_set_boxed( GEN_TARGET, L ## #owner, L ## #name, gen_box_struct( &iid, &v, sizeof(v), &value ), value ); }
+#define GEN_M_ADD( fn, name ) \
+    static HRESULT WINAPI fn( void *iface, IUnknown *handler, EventRegistrationToken *token ) \
+    { return gen_event_add( GEN_TARGET, L ## #name, handler, token ); }
+#define GEN_M_REMOVE( fn, name ) \
+    static HRESULT WINAPI fn( void *iface, EventRegistrationToken token ) \
+    { return gen_event_remove( GEN_TARGET, L ## #name, token ); }
+
+#define GEN_TEAROFF (void *)gen_tearoff_QueryInterface, (void *)gen_tearoff_AddRef, (void *)gen_tearoff_Release, (void *)gen_tearoff_GetIids, (void *)gen_tearoff_GetRuntimeClassName, (void *)gen_tearoff_GetTrustLevel
+'''
+
+MEMBERS_TAIL = r'''
+static int __cdecl gen_type_cmp( const void *a, const void *b )
+{
+    return wcscmp( a, ((const struct gen_type *)b)->name );
+}
+
+/* an interface of class_name (or a class it derives from) that only has generated members, as a tear-off on outer */
+BOOL xaml_generated_query( const WCHAR *class_name, IInspectable *outer, REFIID iid, void **out )
+{
+    const struct gen_type *type;
+    struct gen_tearoff *impl;
+    UINT i;
+
+    while (class_name && (type = bsearch( class_name, gen_types, ARRAY_SIZE(gen_types), sizeof(*type), gen_type_cmp )))
+    {
+        for (i = 0; i < type->count; i++)
+        {
+            if (!IsEqualGUID( iid, type->ifaces[i].iid )) continue;
+            if (!(impl = calloc( 1, sizeof(*impl) ))) return FALSE;
+            impl->vtbl = type->ifaces[i].vtbl;
+            impl->ref = 1;
+            IInspectable_AddRef( (impl->outer = outer) );
+            TRACE( "%s %s: generated tear-off %p.\n", debugstr_w(class_name), debugstr_guid(iid), impl );
+            *out = impl;
+            return TRUE;
+        }
+        class_name = type->parent;
+    }
+    return FALSE;
+}
 '''
 
 TAIL = r'''
@@ -530,6 +974,7 @@ def main():
     if len(sys.argv) < 3: sys.exit(__doc__)
     g = Gen(sys.argv[1], sys.argv[2])
     classes, bodies = g.run()
+    types, member_bodies = g.members()
     if '--classes' in sys.argv:
         for full, _ in classes:
             if full not in g.registered: print(full)
@@ -542,7 +987,8 @@ def main():
         if name.startswith('IID_'): out.append('#undef %s' % name)   # the header's short name for its own IID
         out.append(guid_c(name, guid))
     out.append(RUNTIME)
-    used_kinds = set(re.findall(r'gen_(?:un)?box_(\w+)\(', ''.join(bodies)))
+    used_kinds = set(re.findall(r'gen_(?:un)?box_(\w+)\(', ''.join(bodies + member_bodies)))
+    used_kinds |= set(re.findall(r'GEN_[AM]_(?:GET|PUT)\( \w+, \w+, \w+, \w+, (\w+) \)', ''.join(bodies + member_bodies)))
     for kind, ct in sorted({(BOXABLE.get(c), c) for c in BOXABLE}):
         if kind not in used_kinds: continue
         if ct in ('gen_Point', 'gen_Size', 'gen_Rect', 'gen_TimeSpan'):
@@ -568,6 +1014,26 @@ def main():
         out.append('    } },')
     out.append('};')
     out.append(TAIL)
+    out.append(MEMBERS)
+    out.extend(member_bodies)
+    for full, parent, entries in types:
+        for s, cname, fns in entries:
+            out.append('static void *gen_%s_vtbl[] =\n{\n    GEN_TEAROFF,\n%s\n};\n' % (
+                cname, ',\n'.join('    (void *)%s' % f for f in fns)))
+    out.append('struct gen_type_iface\n{\n    const GUID *iid;\n    void **vtbl;\n};\n\nstruct gen_type\n{\n    const WCHAR *name;\n'
+               '    const WCHAR *parent;\n    UINT count;\n    const struct gen_type_iface *ifaces;\n};\n')
+    for full, parent, entries in types:
+        if not entries: continue
+        out.append('static const struct gen_type_iface gen_%s_ifaces[] =\n{' % full.replace('.', '_'))
+        for s, cname, fns in entries:
+            out.append('    { &IID_%s, gen_%s_vtbl },' % (cname, cname))
+        out.append('};')
+    out.append('\nstatic const struct gen_type gen_types[] =\n{')
+    for full, parent, entries in sorted(types, key=lambda c: [ord(ch) for ch in c[0]]):
+        out.append('    { L"%s", %s, %d, %s },' % (full, 'L"%s"' % parent if parent else 'NULL', len(entries),
+                                                  'gen_%s_ifaces' % full.replace('.', '_') if entries else 'NULL'))
+    out.append('};')
+    out.append(MEMBERS_TAIL)
     text = '\n'.join(out)
     # bodies of functions no table uses (an interface left out) are dropped by the compiler only if static & unused:
     # remove them here instead
@@ -575,7 +1041,7 @@ def main():
     def keep(m):
         return m.group(0) if m.group(1) in used else ''
     text = re.sub(r'static HRESULT WINAPI (gen_(?!factory_)\w+)\( void \*iface.*?\n\}\n', keep, text, flags=re.S)
-    text = re.sub(r'GEN_DP\( (\w+), \w+, \w+ \)\n', keep, text)
+    text = re.sub(r'GEN_(?:DP|A_\w+)\( (\w+),[^\n]*\)\n', keep, text)
     sys.stdout.write(text)
 
 
