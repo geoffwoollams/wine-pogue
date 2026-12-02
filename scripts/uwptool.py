@@ -487,9 +487,11 @@ def link_frameworks(package_dir, store, app_dir):
 
 def runner_prepare(package_dir, store, drive_c):
     """What an app started straight from its folder (wine-uwp as a Lutris or Heroic runner) needs and Wine can't make
-    itself: run once by Wine as the app starts, when a framework it depends on isn't in the store or its managed
-    components aren't described yet. Imports the framework packages in the package's redist folder, downloads the
-    public ones still missing, and writes the components' description (C:\\uwp-<package>.components) into the prefix."""
+    itself: run by Wine as the app starts, once for each version of the package (C:\\uwp-<package>.prepared), and again
+    when a framework it depends on isn't in the store. Imports the framework packages in the package's redist folder,
+    downloads the public ones still missing, writes the managed components' description (C:\\uwp-<package>.components),
+    links percent-encoded file names under their real ones, and warns about executables and DLLs that aren't the
+    package's own."""
     name = (manifest_identity(read_manifest(os.path.join(package_dir, "AppxManifest.xml"))) or ("",))[0]
     if any(not folder for _, _, folder in matched_frameworks(package_dir, store)):
         redist = os.path.join(package_dir, "redist")
@@ -505,6 +507,92 @@ def runner_prepare(package_dir, store, drive_c):
         with open(os.path.join(drive_c, "uwp-%s.components" % name), "w") as f:
             f.write(text)
         print("described the managed components of %s" % name)
+    decoded = decode_names(package_dir)
+    if decoded:
+        print("linked %d files under their real names (the package was unpacked with their names percent-encoded)" % decoded)
+    odd = check_binaries(package_dir)
+    for state, rel in odd:
+        if state == "CHANGED":
+            print("warning: %s differs from the package's own (AppxBlockMap.xml): it was changed after the app was "
+                  "installed" % rel)
+        else:
+            print("warning: %s is not part of the package (AppxBlockMap.xml): it was added after the app was "
+                  "installed" % rel)
+        if os.path.basename(rel).lower().startswith(("vcruntime", "msvcp", "vccorlib", "concrt")):
+            print("         (the VC++ runtime comes from the Microsoft.VCLibs framework instead, so it isn't used)")
+    if name and os.path.isdir(drive_c):
+        with open(os.path.join(drive_c, "uwp-%s.prepared" % name), "w") as f:
+            f.write("".join("%s\t%s\n" % o for o in odd))
+
+
+def decode_names(package_dir):
+    """Package archives store some names percent-encoded ("edit%400.5x.png" for "edit@0.5x.png") and Windows decodes
+    them on install; a package unpacked with a plain unzip keeps the encoded names, and apps can't find those files.
+    Each file or folder whose decoded name is one AppxBlockMap.xml lists gets a link under that name, beside it (the
+    package's own files are left as they are). Returns how many were linked."""
+    names = blockmap_names(package_dir)
+    if not names:
+        return 0
+    prefixes = set()
+    for n in names:
+        parts = n.split("/")
+        for i in range(1, len(parts)):
+            prefixes.add("/".join(parts[:i]))
+    count = 0
+    for top, dirs, files in os.walk(package_dir):
+        for n in dirs + files:
+            if "%" not in n:
+                continue
+            real = urllib.parse.unquote(n)
+            if real == n:
+                continue
+            rel_dir = os.path.relpath(top, package_dir).replace(os.sep, "/")
+            rel_dir = "" if rel_dir == "." else urllib.parse.unquote(rel_dir)
+            rel = (rel_dir + "/" + real if rel_dir else real).lower()
+            if rel not in names and rel not in prefixes:
+                continue
+            target = os.path.join(top, real)
+            if os.path.lexists(target):
+                continue
+            try:
+                os.symlink(n, target)
+                count += 1
+            except OSError as e:
+                print("warning: can't link %s as %s: %s" % (n, real, e), file=sys.stderr)
+    return count
+
+
+def check_binaries(package_dir):
+    """The package's executables and DLLs that don't match AppxBlockMap.xml: [("CHANGED"|"EXTRA", relative path)].
+    Uninstallers an installer added (unins000.exe) aren't counted."""
+    path = os.path.join(package_dir, "AppxBlockMap.xml")
+    if not os.path.exists(path):
+        return []
+    files = {}
+    for ns in BLOCKMAP_NS:
+        for f in ET.parse(path).getroot().iter(ns + "File"):
+            files[f.get("Name").replace("\\", "/").lower()] = (f, ns)
+    odd = []
+    for top, _, names in os.walk(package_dir):
+        for n in names:
+            if not n.lower().endswith((".dll", ".exe")) or n.lower().startswith("unins") or os.path.islink(os.path.join(top, n)):
+                continue
+            full = os.path.join(top, n)
+            rel = os.path.relpath(full, package_dir).replace(os.sep, "/")
+            entry = files.get(rel.lower()) or files.get(urllib.parse.unquote(rel).lower())
+            if not entry:
+                odd.append(("EXTRA", rel))
+                continue
+            f, ns = entry
+            if os.path.getsize(full) != int(f.get("Size")):
+                odd.append(("CHANGED", rel))
+                continue
+            with open(full, "rb") as fh:
+                for b in f.iter(ns + "Block"):
+                    if hashlib.sha256(fh.read(65536)).digest() != base64.b64decode(b.get("Hash")):
+                        odd.append(("CHANGED", rel))
+                        break
+    return odd
 
 
 def reg_key(cls):
