@@ -1,0 +1,592 @@
+Subject: windows.networking: SocketError.GetStatus and StreamSocket.Information
+
+Asphalt 7 connects a StreamSocket (now a real connection since 0163), and when the exchange fails its catch block asks Windows.Networking.Sockets.SocketError for the status of the exception's HRESULT. The class was not registered, RoGetActivationFactory failed and the game failed fast (c0000409) about 20 seconds in. SocketError.GetStatus now maps socket, name lookup, timeout and certificate HRESULTs to SocketErrorStatus, and StreamSocket.Information returns a StreamSocketInformation with the local and remote addresses and ports, the host and service connected to, and the protection level.
+
+diff --git a/dlls/windows.networking/Makefile.in b/dlls/windows.networking/Makefile.in
+index 67a7738..39ba6c0 100644
+--- a/dlls/windows.networking/Makefile.in
++++ b/dlls/windows.networking/Makefile.in
+@@ -5,6 +5,7 @@ SOURCES = \
+ 	classes.idl \
+ 	main.c \
+ 	datagram.c \
++	socketerror.c \
+ 	sockets.c \
+ 	streamsocket.c \
+ 	streamsocketlistener.c
+diff --git a/dlls/windows.networking/classes.idl b/dlls/windows.networking/classes.idl
+index 45edcd9..f2f2799 100644
+--- a/dlls/windows.networking/classes.idl
++++ b/dlls/windows.networking/classes.idl
+@@ -25,4 +25,6 @@ namespace Windows.Networking.Sockets {
+     runtimeclass StreamSocket;
+     runtimeclass StreamSocketListener;
+     runtimeclass DatagramSocket;
++    runtimeclass SocketError;
++    runtimeclass StreamSocketInformation;
+ }
+diff --git a/dlls/windows.networking/main.c b/dlls/windows.networking/main.c
+index ae390c8..7a56371 100644
+--- a/dlls/windows.networking/main.c
++++ b/dlls/windows.networking/main.c
+@@ -31,6 +31,7 @@
+ extern IActivationFactory *streamsocket_factory;
+ extern IActivationFactory *streamsocketlistener_factory;
+ extern IActivationFactory *datagramsocket_factory;
++extern IActivationFactory *socketerror_factory;
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(winsock);
+ 
+@@ -57,6 +58,9 @@ HRESULT WINAPI DllGetActivationFactory(HSTRING classid, void **factory)
+     if (!wcscmp(name, RuntimeClass_Windows_Networking_Sockets_DatagramSocket))
+         return IActivationFactory_QueryInterface(datagramsocket_factory, &IID_IActivationFactory, factory);
+ 
++    if (!wcscmp(name, RuntimeClass_Windows_Networking_Sockets_SocketError))
++        return IActivationFactory_QueryInterface(socketerror_factory, &IID_IActivationFactory, factory);
++
+     FIXME("class %s not implemented.\n", debugstr_hstring(classid));
+     return CLASS_E_CLASSNOTAVAILABLE;
+ }
+diff --git a/dlls/windows.networking/private.h b/dlls/windows.networking/private.h
+index ddcfeac..d6b104c 100644
+--- a/dlls/windows.networking/private.h
++++ b/dlls/windows.networking/private.h
+@@ -56,6 +56,8 @@ HRESULT host_to_string( IHostName *host, WCHAR *buffer, UINT32 size );
+ HRESULT hostname_create( const WCHAR *name, IHostName **out );
+ HRESULT streamsocket_from_socket( SOCKET s, IStreamSocket **out );
+ HRESULT socket_streams_create( SOCKET s, BOOL datagram, const struct sockaddr *to, int to_len, IInspectable **out );
++HRESULT streamsocket_information_create( SOCKET s, const WCHAR *host, const WCHAR *service, SocketProtectionLevel level,
++                                         IInspectable **out );
+ HRESULT buffer_create( const void *data, UINT32 size, IBuffer **out );
+ void *buffer_data( IBuffer *buffer );
+ HRESULT async_action_create( HRESULT error, IAsyncAction **out );
+diff --git a/dlls/windows.networking/socketerror.c b/dlls/windows.networking/socketerror.c
+new file mode 100644
+index 0000000..c7d6598
+--- /dev/null
++++ b/dlls/windows.networking/socketerror.c
+@@ -0,0 +1,342 @@
++/*
++ * Windows.Networking.Sockets.SocketError and StreamSocketInformation
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(winsock);
++
++/* SocketError.GetStatus: what an app does with the HRESULT of a failed socket operation (a catch block of C++/CX
++ * code calls it on the exception it caught; without the class the app fails fast). */
++
++static SocketErrorStatus error_status( INT32 hr )
++{
++    switch ((UINT32)hr)
++    {
++    case 0x800b0101: return SocketErrorStatus_CertificateExpired;              /* CERT_E_EXPIRED */
++    case 0x800b0109: return SocketErrorStatus_CertificateUntrustedRoot;        /* CERT_E_UNTRUSTEDROOT */
++    case 0x800b010f: return SocketErrorStatus_CertificateCommonNameIsIncorrect; /* CERT_E_CN_NO_MATCH */
++    case 0x800b0110: return SocketErrorStatus_CertificateWrongUsage;           /* CERT_E_WRONG_USAGE */
++    case 0x80092010: return SocketErrorStatus_CertificateRevoked;              /* CRYPT_E_REVOKED */
++    case 0x80092012: return SocketErrorStatus_CertificateNoRevocationCheck;    /* CRYPT_E_NO_REVOCATION_CHECK */
++    case 0x80092013: return SocketErrorStatus_CertificateRevocationServerOffline; /* CRYPT_E_REVOCATION_OFFLINE */
++    case 0x800b010a:
++    case 0x800b0100: return SocketErrorStatus_CertificateIsInvalid;
++    }
++
++    if (HRESULT_FACILITY( hr ) != FACILITY_WIN32) return SocketErrorStatus_Unknown;
++    switch (HRESULT_CODE( hr ))
++    {
++    case ERROR_OPERATION_ABORTED:
++    case WSAEINTR:
++    case WSAECANCELLED:         return SocketErrorStatus_OperationAborted;
++    case 12152:                 return SocketErrorStatus_HttpInvalidServerResponse; /* ERROR_HTTP_INVALID_SERVER_RESPONSE */
++    case WSAETIMEDOUT:
++    case ERROR_TIMEOUT:         return SocketErrorStatus_ConnectionTimedOut;
++    case WSAEAFNOSUPPORT:       return SocketErrorStatus_AddressFamilyNotSupported;
++    case WSAESOCKTNOSUPPORT:    return SocketErrorStatus_SocketTypeNotSupported;
++    case WSAHOST_NOT_FOUND:     return SocketErrorStatus_HostNotFound;
++    case WSANO_DATA:            return SocketErrorStatus_NoDataRecordOfRequestedType;
++    case WSATRY_AGAIN:          return SocketErrorStatus_NonAuthoritativeHostNotFound;
++    case WSATYPE_NOT_FOUND:     return SocketErrorStatus_ClassTypeNotFound;
++    case WSAEADDRINUSE:         return SocketErrorStatus_AddressAlreadyInUse;
++    case WSAEADDRNOTAVAIL:      return SocketErrorStatus_CannotAssignRequestedAddress;
++    case WSAECONNREFUSED:       return SocketErrorStatus_ConnectionRefused;
++    case WSAENETUNREACH:        return SocketErrorStatus_NetworkIsUnreachable;
++    case WSAEHOSTUNREACH:       return SocketErrorStatus_UnreachableHost;
++    case WSAENETDOWN:           return SocketErrorStatus_NetworkIsDown;
++    case WSAENETRESET:          return SocketErrorStatus_NetworkDroppedConnectionOnReset;
++    case WSAECONNABORTED:       return SocketErrorStatus_SoftwareCausedConnectionAbort;
++    case WSAECONNRESET:         return SocketErrorStatus_ConnectionResetByPeer;
++    case WSAEHOSTDOWN:          return SocketErrorStatus_HostIsDown;
++    case WSAEDESTADDRREQ:       return SocketErrorStatus_NoAddressesFound;
++    case WSAEMFILE:             return SocketErrorStatus_TooManyOpenFiles;
++    case WSAEMSGSIZE:           return SocketErrorStatus_MessageTooLong;
++    }
++    return SocketErrorStatus_Unknown;
++}
++
++static HRESULT WINAPI statics_QueryInterface( ISocketErrorStatics *iface, REFIID iid, void **out )
++{
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_ISocketErrorStatics ))
++    {
++        *out = iface;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI statics_AddRef( ISocketErrorStatics *iface ) { return 2; }
++static ULONG WINAPI statics_Release( ISocketErrorStatics *iface ) { return 1; }
++static HRESULT WINAPI statics_GetIids( ISocketErrorStatics *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI statics_GetRuntimeClassName( ISocketErrorStatics *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI statics_GetTrustLevel( ISocketErrorStatics *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI statics_GetStatus( ISocketErrorStatics *iface, INT32 hr, SocketErrorStatus *value )
++{
++    *value = error_status( hr );
++    TRACE( "hr %#x -> %d.\n", hr, *value );
++    return S_OK;
++}
++
++static const ISocketErrorStaticsVtbl statics_vtbl =
++{
++    statics_QueryInterface,
++    statics_AddRef,
++    statics_Release,
++    statics_GetIids,
++    statics_GetRuntimeClassName,
++    statics_GetTrustLevel,
++    statics_GetStatus,
++};
++
++static ISocketErrorStatics socket_error_statics = { &statics_vtbl };
++
++static HRESULT WINAPI error_factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++    {
++        *out = iface;
++        return S_OK;
++    }
++    if (IsEqualGUID( iid, &IID_ISocketErrorStatics ))
++    {
++        *out = &socket_error_statics;
++        return S_OK;
++    }
++    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI error_factory_AddRef( IActivationFactory *iface ) { return 2; }
++static ULONG WINAPI error_factory_Release( IActivationFactory *iface ) { return 1; }
++static HRESULT WINAPI error_factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI error_factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI error_factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++static HRESULT WINAPI error_factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    *instance = NULL;
++    return E_NOTIMPL;    /* a static class */
++}
++
++static const IActivationFactoryVtbl error_factory_vtbl =
++{
++    error_factory_QueryInterface,
++    error_factory_AddRef,
++    error_factory_Release,
++    error_factory_GetIids,
++    error_factory_GetRuntimeClassName,
++    error_factory_GetTrustLevel,
++    error_factory_ActivateInstance,
++};
++
++static IActivationFactory socket_error_factory_iface = { &error_factory_vtbl };
++IActivationFactory *socketerror_factory = &socket_error_factory_iface;
++
++/* StreamSocketInformation: a snapshot of a socket's addresses when it was asked for (connected or not) */
++
++struct socketinfo
++{
++    IStreamSocketInformation IStreamSocketInformation_iface;
++    LONG ref;
++    WCHAR local_address[64], local_port[8], remote_address[64], remote_port[8];
++    IHostName *remote_host;
++    WCHAR remote_name[256], remote_service[64];
++    SocketProtectionLevel protection;
++};
++
++static inline struct socketinfo *impl_from_IStreamSocketInformation( IStreamSocketInformation *iface )
++{
++    return CONTAINING_RECORD( iface, struct socketinfo, IStreamSocketInformation_iface );
++}
++
++static HRESULT WINAPI info_QueryInterface( IStreamSocketInformation *iface, REFIID iid, void **out )
++{
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IStreamSocketInformation ))
++    {
++        *out = iface;
++        IStreamSocketInformation_AddRef( iface );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI info_AddRef( IStreamSocketInformation *iface )
++{
++    return InterlockedIncrement( &impl_from_IStreamSocketInformation( iface )->ref );
++}
++
++static ULONG WINAPI info_Release( IStreamSocketInformation *iface )
++{
++    struct socketinfo *impl = impl_from_IStreamSocketInformation( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        if (impl->remote_host) IHostName_Release( impl->remote_host );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI info_GetIids( IStreamSocketInformation *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI info_GetRuntimeClassName( IStreamSocketInformation *iface, HSTRING *name )
++{
++    return WindowsCreateString( L"Windows.Networking.Sockets.StreamSocketInformation", 51, name );
++}
++
++static HRESULT WINAPI info_GetTrustLevel( IStreamSocketInformation *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT info_host( const WCHAR *name, IHostName **value )
++{
++    *value = NULL;
++    return name[0] ? hostname_create( name, value ) : S_OK;
++}
++
++static HRESULT WINAPI info_get_LocalAddress( IStreamSocketInformation *iface, IHostName **value )
++{
++    return info_host( impl_from_IStreamSocketInformation( iface )->local_address, value );
++}
++
++static HRESULT WINAPI info_get_LocalPort( IStreamSocketInformation *iface, HSTRING *value )
++{
++    const WCHAR *s = impl_from_IStreamSocketInformation( iface )->local_port;
++    return WindowsCreateString( s, wcslen( s ), value );
++}
++
++static HRESULT WINAPI info_get_RemoteHostName( IStreamSocketInformation *iface, IHostName **value )
++{
++    struct socketinfo *impl = impl_from_IStreamSocketInformation( iface );
++
++    if (impl->remote_host) { *value = impl->remote_host; IHostName_AddRef( *value ); return S_OK; }
++    return info_host( impl->remote_address, value );
++}
++
++static HRESULT WINAPI info_get_RemoteAddress( IStreamSocketInformation *iface, IHostName **value )
++{
++    return info_host( impl_from_IStreamSocketInformation( iface )->remote_address, value );
++}
++
++static HRESULT WINAPI info_get_RemoteServiceName( IStreamSocketInformation *iface, HSTRING *value )
++{
++    const WCHAR *s = impl_from_IStreamSocketInformation( iface )->remote_service;
++    return WindowsCreateString( s, wcslen( s ), value );
++}
++
++static HRESULT WINAPI info_get_RemotePort( IStreamSocketInformation *iface, HSTRING *value )
++{
++    const WCHAR *s = impl_from_IStreamSocketInformation( iface )->remote_port;
++    return WindowsCreateString( s, wcslen( s ), value );
++}
++
++static HRESULT WINAPI info_get_RoundTripTimeStatistics( IStreamSocketInformation *iface, RoundTripTimeStatistics *value )
++{
++    memset( value, 0, sizeof(*value) );
++    return S_OK;
++}
++
++static HRESULT WINAPI info_get_BandwidthStatistics( IStreamSocketInformation *iface, BandwidthStatistics *value )
++{
++    memset( value, 0, sizeof(*value) );
++    return S_OK;
++}
++
++static HRESULT WINAPI info_get_ProtectionLevel( IStreamSocketInformation *iface, SocketProtectionLevel *value )
++{
++    *value = impl_from_IStreamSocketInformation( iface )->protection;
++    return S_OK;
++}
++
++static HRESULT WINAPI info_get_SessionKey( IStreamSocketInformation *iface, IBuffer **value )
++{
++    *value = NULL;
++    return HRESULT_FROM_WIN32( WSAENOTCONN );
++}
++
++static const IStreamSocketInformationVtbl info_vtbl =
++{
++    info_QueryInterface,
++    info_AddRef,
++    info_Release,
++    info_GetIids,
++    info_GetRuntimeClassName,
++    info_GetTrustLevel,
++    info_get_LocalAddress,
++    info_get_LocalPort,
++    info_get_RemoteHostName,
++    info_get_RemoteAddress,
++    info_get_RemoteServiceName,
++    info_get_RemotePort,
++    info_get_RoundTripTimeStatistics,
++    info_get_BandwidthStatistics,
++    info_get_ProtectionLevel,
++    info_get_SessionKey,
++};
++
++static void address_strings( SOCKET s, BOOL peer, WCHAR *address, DWORD address_len, WCHAR *port, DWORD port_len )
++{
++    struct sockaddr_storage addr;
++    int len = sizeof(addr);
++    DWORD n = address_len;
++
++    address[0] = port[0] = 0;
++    if (s == INVALID_SOCKET) return;
++    if ((peer ? getpeername( s, (struct sockaddr *)&addr, &len ) : getsockname( s, (struct sockaddr *)&addr, &len ))) return;
++    if (addr.ss_family == AF_INET) swprintf( port, port_len, L"%u", ntohs( ((struct sockaddr_in *)&addr)->sin_port ) );
++    else if (addr.ss_family == AF_INET6) swprintf( port, port_len, L"%u", ntohs( ((struct sockaddr_in6 *)&addr)->sin6_port ) );
++    if (WSAAddressToStringW( (struct sockaddr *)&addr, len, NULL, address, &n )) { address[0] = 0; return; }
++    /* "address:port" or "[address]:port" → the address alone */
++    if (addr.ss_family == AF_INET) { WCHAR *c = wcsrchr( address, ':' ); if (c) *c = 0; }
++    else if (address[0] == '[') { WCHAR *c = wcsrchr( address, ']' ); if (c) *c = 0; memmove( address, address + 1, (wcslen( address ) ) * sizeof(WCHAR) ); }
++}
++
++HRESULT streamsocket_information_create( SOCKET s, const WCHAR *host, const WCHAR *service, SocketProtectionLevel level,
++                                         IInspectable **out )
++{
++    struct socketinfo *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IStreamSocketInformation_iface.lpVtbl = &info_vtbl;
++    impl->ref = 1;
++    impl->protection = level;
++    address_strings( s, FALSE, impl->local_address, ARRAY_SIZE(impl->local_address), impl->local_port, ARRAY_SIZE(impl->local_port) );
++    address_strings( s, TRUE, impl->remote_address, ARRAY_SIZE(impl->remote_address), impl->remote_port, ARRAY_SIZE(impl->remote_port) );
++    if (host && host[0]) hostname_create( host, &impl->remote_host );
++    if (service) lstrcpynW( impl->remote_service, service, ARRAY_SIZE(impl->remote_service) );
++    else lstrcpynW( impl->remote_service, impl->remote_port, ARRAY_SIZE(impl->remote_service) );
++    *out = (IInspectable *)&impl->IStreamSocketInformation_iface;
++    return S_OK;
++}
+diff --git a/dlls/windows.networking/streamsocket.c b/dlls/windows.networking/streamsocket.c
+index fcfa540..d6a450b 100644
+--- a/dlls/windows.networking/streamsocket.c
++++ b/dlls/windows.networking/streamsocket.c
+@@ -234,6 +234,9 @@ struct streamsocket
+     LONG ref;
+     SOCKET s;                 /* INVALID_SOCKET until connected */
+     IInspectable *streams;    /* IInputStream and IOutputStream */
++    WCHAR host[256];          /* what ConnectAsync last connected to */
++    WCHAR service[64];
++    SocketProtectionLevel protection;
+     CRITICAL_SECTION cs;
+ };
+ 
+@@ -323,9 +326,15 @@ static HRESULT WINAPI socket_get_Control( IStreamSocket *iface, IInspectable **v
+ 
+ static HRESULT WINAPI socket_get_Information( IStreamSocket *iface, IInspectable **value )
+ {
+-    FIXME( "iface %p, value %p stub!\n", iface, value );
+-    *value = NULL;
+-    return E_NOTIMPL;
++    struct streamsocket *impl = impl_from_IStreamSocket( iface );
++    HRESULT hr;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    EnterCriticalSection( &impl->cs );
++    hr = streamsocket_information_create( impl->s, impl->host, impl->service, impl->protection, value );
++    LeaveCriticalSection( &impl->cs );
++    return hr;
+ }
+ 
+ static HRESULT socket_get_stream( struct streamsocket *impl, REFIID iid, void **value )
+@@ -394,6 +403,8 @@ static HRESULT connect_work( void *data, union async_result *result )
+     if (impl->streams) IInspectable_Release( impl->streams );
+     impl->streams = NULL;
+     impl->s = s;
++    lstrcpynW( impl->host, ctx->host, ARRAY_SIZE(impl->host) );
++    lstrcpynW( impl->service, ctx->service, ARRAY_SIZE(impl->service) );
+     socket_streams_create( s, FALSE, NULL, 0, &impl->streams );
+     LeaveCriticalSection( &impl->cs );
+     return S_OK;
+diff --git a/include/windows.networking.sockets.idl b/include/windows.networking.sockets.idl
+index e5f1f94..ec643f6 100644
+--- a/include/windows.networking.sockets.idl
++++ b/include/windows.networking.sockets.idl
+@@ -486,3 +486,135 @@ namespace Windows.Storage.Streams {
+ 
+ }
+ 
++/* Generated from Windows.winmd by scripts/winmd2idl.py (Windows.Networking.Sockets.SocketError and
++ * StreamSocketInformation), the latter without its IStreamSocketInformation2 */
++namespace Windows.Networking.Sockets {
++    typedef struct BandwidthStatistics BandwidthStatistics;
++    interface ISocketErrorStatics;
++    interface IStreamSocketInformation;
++    typedef struct RoundTripTimeStatistics RoundTripTimeStatistics;
++    runtimeclass SocketError;
++    typedef enum SocketErrorStatus SocketErrorStatus;
++    runtimeclass StreamSocketInformation;
++}
++
++namespace Windows.Networking.Sockets {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum SocketErrorStatus
++    {
++        Unknown = 0,
++        OperationAborted = 1,
++        HttpInvalidServerResponse = 2,
++        ConnectionTimedOut = 3,
++        AddressFamilyNotSupported = 4,
++        SocketTypeNotSupported = 5,
++        HostNotFound = 6,
++        NoDataRecordOfRequestedType = 7,
++        NonAuthoritativeHostNotFound = 8,
++        ClassTypeNotFound = 9,
++        AddressAlreadyInUse = 10,
++        CannotAssignRequestedAddress = 11,
++        ConnectionRefused = 12,
++        NetworkIsUnreachable = 13,
++        UnreachableHost = 14,
++        NetworkIsDown = 15,
++        NetworkDroppedConnectionOnReset = 16,
++        SoftwareCausedConnectionAbort = 17,
++        ConnectionResetByPeer = 18,
++        HostIsDown = 19,
++        NoAddressesFound = 20,
++        TooManyOpenFiles = 21,
++        MessageTooLong = 22,
++        CertificateExpired = 23,
++        CertificateUntrustedRoot = 24,
++        CertificateCommonNameIsIncorrect = 25,
++        CertificateWrongUsage = 26,
++        CertificateRevoked = 27,
++        CertificateNoRevocationCheck = 28,
++        CertificateRevocationServerOffline = 29,
++        CertificateIsInvalid = 30
++    };
++
++}
++
++namespace Windows.Networking.Sockets {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    struct BandwidthStatistics
++    {
++        UINT64 OutboundBitsPerSecond;
++        UINT64 InboundBitsPerSecond;
++        UINT64 OutboundBitsPerSecondInstability;
++        UINT64 InboundBitsPerSecondInstability;
++        boolean OutboundBandwidthPeaked;
++        boolean InboundBandwidthPeaked;
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    struct RoundTripTimeStatistics
++    {
++        UINT32 Variance;
++        UINT32 Max;
++        UINT32 Min;
++        UINT32 Sum;
++    };
++
++}
++
++namespace Windows.Networking.Sockets {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Networking.Sockets.SocketError),
++        uuid(828337f4-7d56-4d8e-b7b4-a07dd7c1bca9)
++    ]
++    interface ISocketErrorStatics : IInspectable
++    {
++        HRESULT GetStatus([in] INT32 hresult, [out, retval] Windows.Networking.Sockets.SocketErrorStatus *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Networking.Sockets.StreamSocketInformation),
++        uuid(3b80ae30-5e68-4205-88f0-dc85d2e25ded)
++    ]
++    interface IStreamSocketInformation : IInspectable
++    {
++        [propget] HRESULT LocalAddress([out, retval] Windows.Networking.HostName * *value);
++        [propget] HRESULT LocalPort([out, retval] HSTRING *value);
++        [propget] HRESULT RemoteHostName([out, retval] Windows.Networking.HostName * *value);
++        [propget] HRESULT RemoteAddress([out, retval] Windows.Networking.HostName * *value);
++        [propget] HRESULT RemoteServiceName([out, retval] HSTRING *value);
++        [propget] HRESULT RemotePort([out, retval] HSTRING *value);
++        [propget] HRESULT RoundTripTimeStatistics([out, retval] Windows.Networking.Sockets.RoundTripTimeStatistics *value);
++        [propget] HRESULT BandwidthStatistics([out, retval] Windows.Networking.Sockets.BandwidthStatistics *value);
++        [propget] HRESULT ProtectionLevel([out, retval] Windows.Networking.Sockets.SocketProtectionLevel *value);
++        [propget] HRESULT SessionKey([out, retval] Windows.Storage.Streams.IBuffer * *value);
++    }
++}
++
++namespace Windows.Networking.Sockets {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        static(Windows.Networking.Sockets.ISocketErrorStatics, Windows.Foundation.UniversalApiContract, 1.0),
++        threading(both)
++    ]
++    runtimeclass SocketError
++    {
++    }
++
++    /* without IStreamSocketInformation2 (certificates) */
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass StreamSocketInformation
++    {
++        [default] interface Windows.Networking.Sockets.IStreamSocketInformation;
++    }
++}
