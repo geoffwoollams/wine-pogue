@@ -1,0 +1,983 @@
+Subject: ntdll, combase: UWP apps started straight from their package folder (a Lutris or Heroic runner)
+
+A launcher runs "wine Game.exe" in a prefix of its own, without wine-uwp's set-up scripts. When the executable is in an
+unpacked app package, Wine now does what Windows' deployment and the package dependency graph do:
+- ntdll finds the framework packages the manifest depends on in the shared framework store
+  (~/.local/share/wine-uwp/frameworks, which the scripts and UWP Launcher fill) or the prefix's
+  C:\Program Files\WindowsApps, and searches their folders right after the application's for DLLs;
+- frameworks it can't find, and the description of a Windows 8.1 app's managed components, are made once by
+  uwptool.py runner-prepare (redist/ frameworks imported, public ones downloaded, .winmd files read), when Python is
+  there; otherwise a message says which framework is missing;
+- the app's defaults (<data dir>/uwp/apps/<package>.defaults) are applied, and in the runner build Wine's own dxgi,
+  d3d11, d3d10core, d3d12, d3d12core and windows.storage win over a launcher's DXVK or vkd3d;
+- combase registers the package's and its frameworks' classes and proxy/stub DLLs from their manifests (only what
+  isn't registered), the stand-in classes from GE-Proton's DLLs, and takes the time zones' MUI names out;
+- wine.inf sends Sony and Nintendo controllers through SDL.
+
+diff --git a/dlls/ntdll/unix/loadorder.c b/dlls/ntdll/unix/loadorder.c
+--- a/dlls/ntdll/unix/loadorder.c
++++ b/dlls/ntdll/unix/loadorder.c
+@@ -313,6 +313,53 @@
+ 
+ 
+ /***************************************************************************
++ *	add_package_load_orders
++ *
++ * Load orders of a packaged (UWP) app, set up as its process starts (uwp.c): "name,name=order;..." entries.
++ * With replace, they win over WINEDLLOVERRIDES (the runner's own dxgi and d3d12, which a launcher's DXVK must not
++ * replace: theirs has no CoreWindow swap chain); without, they are the app's defaults and WINEDLLOVERRIDES wins.
++ */
++void add_package_load_orders( const char *entries, BOOL replace )
++{
++    struct module_loadorder ldo;
++    WCHAR *list, *entry, *next, *end, *names;
++    int i;
++
++    if (!init_done) init_load_order();
++    if (!(list = malloc( (strlen(entries) + 1) * sizeof(WCHAR) ))) return;
++    ntdll_umbstowcs( entries, strlen(entries) + 1, list, strlen(entries) + 1 );
++    for (entry = list; *entry; entry = next)
++    {
++        while (*entry == ';') entry++;
++        if (!*entry) break;
++        if ((next = wcschr( entry, ';' ))) *next++ = 0;
++        else next = entry + wcslen( entry );
++        if (!(end = wcschr( entry, '=' ))) continue;
++        *end++ = 0;
++        ldo.loadorder = parse_load_order( end );
++        for (names = entry; *names; names = end)
++        {
++            names += wcsspn( names, separatorsW );
++            end = names + wcscspn( names, separatorsW );
++            if (*end) *end++ = 0;
++            if (!*names) continue;
++            remove_dll_ext( names );
++            ldo.modulename = names;
++            if (!replace)
++            {
++                for (i = 0; i < env_list.count; i++) if (!cmp_sort_func( &ldo, &env_list.order[i] )) break;
++                if (i < env_list.count) continue;   /* WINEDLLOVERRIDES has its own */
++            }
++            TRACE( "package load order %s for %s\n", debugstr_loadorder(ldo.loadorder), debugstr_w(names) );
++            add_load_order( &ldo );
++        }
++    }
++    /* the names point inside the list, which stays */
++    if (env_list.count) qsort( env_list.order, env_list.count, sizeof(env_list.order[0]), cmp_sort_func );
++}
++
++
++/***************************************************************************
+  *	get_env_load_order
+  *
+  * Get the load order for a given module from the WINEDLLOVERRIDES environment variable.
+diff --git a/dlls/ntdll/unix/env.c b/dlls/ntdll/unix/env.c
+--- a/dlls/ntdll/unix/env.c
++++ b/dlls/ntdll/unix/env.c
+@@ -971,6 +971,23 @@
+     set_env_var( env, pos, size, nameW, wcslen(nameW), value );
+ }
+ 
++/* for uwp.c: set (or with NULL remove) a variable of the environment being built, and read one (free it) */
++void package_set_env( WCHAR **env, SIZE_T *pos, SIZE_T *size, const char *name, const WCHAR *value )
++{
++    WCHAR nameW[64];
++
++    ascii_to_unicode( nameW, name, strlen(name) + 1 );
++    set_env_var( env, pos, size, nameW, wcslen(nameW), value );
++}
++
++WCHAR *package_get_env( WCHAR *env, SIZE_T pos, const char *name )
++{
++    WCHAR nameW[64];
++
++    ascii_to_unicode( nameW, name, strlen(name) + 1 );
++    return get_env_var( env, pos, nameW, wcslen(nameW) );
++}
++
+ static void append_envA( WCHAR **env, SIZE_T *pos, SIZE_T *size, const char *name, const char *value )
+ {
+     if (value)
+@@ -1977,9 +1994,10 @@
+     is_prefix_bootstrap = !!bootstrap;
+     free( bootstrap );
+     add_registry_environment( &env, &env_pos, &env_size );
++    get_full_path( main_argv[1], curdir, &nt_name );
++    init_package( &nt_name, &env, &env_pos, &env_size );   /* a UWP app started straight from a launcher */
+     env[env_pos++] = 0;
+ 
+-    get_full_path( main_argv[1], curdir, &nt_name );
+     open_option_keys( &nt_name, &session_key, &ifeo_key );
+     load_mitigation_options( session_key, ifeo_key );
+ 
+@@ -2112,10 +2130,12 @@
+     env_pos = env_size - 1;
+     add_dynamic_environment( &env, &env_pos, &env_size );
+     is_prefix_bootstrap = !!find_env_var( env, env_pos, bootstrapW, ARRAY_SIZE(bootstrapW) );
+-    env[env_pos++] = 0;
+ 
+     nt_name.Buffer = (WCHAR *)(info + 1);
+     nt_name.Length = info->imagepath_len;
++    nt_name.MaximumLength = nt_name.Length;
++    if (!is_prefix_bootstrap) init_package( &nt_name, &env, &env_pos, &env_size );
++    env[env_pos++] = 0;
+     open_option_keys( &nt_name, &session_key, &ifeo_key );
+     load_mitigation_options( session_key, ifeo_key );
+ 
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -602,6 +602,10 @@
+ };
+ 
+ extern void set_load_order_app_name( const WCHAR *app_name );
++extern void add_package_load_orders( const char *entries, BOOL replace );
++extern void init_package( const UNICODE_STRING *nt_name, WCHAR **env, SIZE_T *pos, SIZE_T *size );
++extern void package_set_env( WCHAR **env, SIZE_T *pos, SIZE_T *size, const char *name, const WCHAR *value );
++extern WCHAR *package_get_env( WCHAR *env, SIZE_T pos, const char *name );
+ extern enum loadorder get_load_order( const UNICODE_STRING *nt_name, BOOL is_system_dir,
+                                       const struct pe_mapping_info *pe_mapping );
+ 
+diff --git a/dlls/ntdll/Makefile.in b/dlls/ntdll/Makefile.in
+--- a/dlls/ntdll/Makefile.in
++++ b/dlls/ntdll/Makefile.in
+@@ -68,6 +68,7 @@
+ 	unix/system.c \
+ 	unix/tape.c \
+ 	unix/thread.c \
++	unix/uwp.c \
+ 	unix/virtual.c \
+ 	unwind.c \
+ 	version.c \
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -2554,6 +2554,41 @@
+ 
+ 
+ /******************************************************************
++ *           get_package_path
++ *
++ * The framework packages' folders of a packaged (UWP) app, searched right after the application's folder, as the
++ * package dependency graph is on Windows. Found as the process starts (WINE_UWP_PACKAGE_PATH, set by ntdll's Unix
++ * side when the executable is in an app package).
++ */
++static const WCHAR *get_package_path(void)
++{
++    static WCHAR *package_path;
++    static BOOL done;
++    UNICODE_STRING name = RTL_CONSTANT_STRING( L"WINE_UWP_PACKAGE_PATH" ), value;
++    WCHAR *buffer;
++
++    if (done) return package_path;
++    value.Length = value.MaximumLength = 0;
++    value.Buffer = NULL;
++    if (RtlQueryEnvironmentVariable_U( NULL, &name, &value ) == STATUS_BUFFER_TOO_SMALL &&
++        (buffer = RtlAllocateHeap( GetProcessHeap(), 0, value.Length + sizeof(WCHAR) )))
++    {
++        value.Buffer = buffer;
++        value.MaximumLength = value.Length + sizeof(WCHAR);
++        if (!RtlQueryEnvironmentVariable_U( NULL, &name, &value ))
++        {
++            buffer[value.Length / sizeof(WCHAR)] = 0;
++            if (InterlockedCompareExchangePointer( (void **)&package_path, buffer, NULL ))
++                RtlFreeHeap( GetProcessHeap(), 0, buffer );
++        }
++        else RtlFreeHeap( GetProcessHeap(), 0, buffer );
++    }
++    done = TRUE;
++    return package_path;
++}
++
++
++/******************************************************************
+  *           get_dll_load_path
+  */
+ static NTSTATUS get_dll_load_path( LPCWSTR module, LPCWSTR dll_dir, ULONG safe_mode, WCHAR **path )
+@@ -2577,10 +2612,12 @@
+ 
+     if (dll_dir) len += wcslen( dll_dir ) + 1;
+     else len += 2;  /* current directory */
++    if (get_package_path()) len += wcslen( get_package_path() ) + 1;
+     if (!(p = ret = RtlAllocateHeap( GetProcessHeap(), 0, path_len + len * sizeof(WCHAR) )))
+         return STATUS_NO_MEMORY;
+ 
+     p = append_path( p, module, mod_end - module );
++    if (get_package_path()) p = append_path( p, get_package_path(), -1 );
+     if (dll_dir) p = append_path( p, dll_dir, -1 );
+     else if (!safe_mode) p = append_path( p, L".", -1 );
+     p = append_path( p, system_path, -1 );
+@@ -2640,6 +2677,7 @@
+         image = NtCurrentTeb()->Peb->ProcessParameters->ImagePathName.Buffer;
+         image_end = get_module_path_end( image );
+         len += (image_end - image) + 1;
++        if (get_package_path()) len += wcslen( get_package_path() ) + 1;
+     }
+ 
+     if (flags & LOAD_LIBRARY_SEARCH_USER_DIRS)
+@@ -2654,7 +2692,11 @@
+     if ((p = ret = RtlAllocateHeap( GetProcessHeap(), 0, len * sizeof(WCHAR) )))
+     {
+         if (module) p = append_path( p, module, mod_end - module );
+-        if (image) p = append_path( p, image, image_end - image );
++        if (image)
++        {
++            p = append_path( p, image, image_end - image );
++            if (get_package_path()) p = append_path( p, get_package_path(), -1 );
++        }
+         if (flags & LOAD_LIBRARY_SEARCH_USER_DIRS)
+         {
+             LIST_FOR_EACH_ENTRY( dir, &dll_dir_list, struct dll_dir_entry, entry )
+diff --git a/dlls/combase/roapi.c b/dlls/combase/roapi.c
+--- a/dlls/combase/roapi.c
++++ b/dlls/combase/roapi.c
+@@ -43,6 +43,231 @@
+     DWORD threading_model;
+ };
+ 
++/* What deploying a package does on Windows, for an app started straight from its folder (by a launcher, not
++ * wine-uwp's scripts): its classes, and those of the framework packages it depends on (their folders are in
++ * WINE_UWP_PACKAGE_PATH), are registered from their AppxManifest.xml, and so are the proxy/stub DLLs that marshal
++ * its interfaces. Only what isn't registered yet is written, so the scripts' registrations stay as they are. */
++static const struct { const WCHAR *dll; const WCHAR *classes[8]; } package_wine_classes[] =
++{
++    /* DLLs from GE-Proton the runner and the scripts provide, and Wine's own classes older prefixes lack */
++    { L"uwp-wintypes.dll", { L"Windows.Storage.Streams.DataReader" } },
++    { L"windows.storage.dll", { L"Windows.Storage.Streams.InMemoryRandomAccessStream" } },
++    { L"iertutil.dll", { L"Windows.Foundation.WwwFormUrlDecoder" } },
++    { L"wpnapps.dll", { L"Windows.Security.Credentials.PasswordVault", L"Windows.Security.Credentials.PasswordCredential",
++                        L"Windows.Devices.Sensors.Accelerometer", L"Windows.Devices.Sensors.Gyrometer",
++                        L"Windows.Devices.Sensors.Inclinometer", L"Windows.Devices.Sensors.OrientationSensor",
++                        L"Windows.Devices.Sensors.SimpleOrientationSensor",
++                        L"Windows.UI.Notifications.ScheduledToastNotification" } },
++};
++
++static char *read_manifest(const WCHAR *dir)
++{
++    WCHAR path[MAX_PATH];
++    LARGE_INTEGER size;
++    HANDLE file;
++    DWORD read;
++    char *data;
++
++    if (swprintf(path, ARRAY_SIZE(path), L"%s\\AppxManifest.xml", dir) < 0) return NULL;
++    file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
++    if (file == INVALID_HANDLE_VALUE) return NULL;
++    if (!GetFileSizeEx(file, &size) || size.QuadPart > 4 << 20 || !(data = malloc(size.QuadPart + 1)))
++    {
++        CloseHandle(file);
++        return NULL;
++    }
++    if (!ReadFile(file, data, size.QuadPart, &read, NULL)) read = 0;
++    CloseHandle(file);
++    data[read] = 0;
++    return data;
++}
++
++/* the text between <tag> and </tag> after p (NUL-terminated in place), and where to go on from */
++static char *element_text(char *p, const char *tag, char **next)
++{
++    char open[64], close[64], *start, *end;
++
++    snprintf(open, sizeof(open), "<%s>", tag);
++    snprintf(close, sizeof(close), "</%s>", tag);
++    if (!(start = strstr(p, open)) || !(end = strstr(start, close))) return NULL;
++    *end = 0;
++    *next = end + strlen(close);
++    return start + strlen(open);
++}
++
++/* each attr="value" in text, in turn */
++static char *next_attr(char **p, const char *attr)
++{
++    char pattern[64], *start, *end;
++
++    snprintf(pattern, sizeof(pattern), "%s=\"", attr);
++    if (!(start = strstr(*p, pattern))) return NULL;
++    start += strlen(pattern);
++    if (!(end = strchr(start, '"'))) return NULL;
++    *end = 0;
++    *p = end + 1;
++    return start;
++}
++
++static void upper(WCHAR *s)
++{
++    for (; *s; s++) if (*s >= 'a' && *s <= 'z') *s -= 'a' - 'A';
++}
++
++static void set_key_if_new(const WCHAR *key, const WCHAR *name, const WCHAR *value)
++{
++    DWORD disposition, size = 0;
++    HKEY hkey;
++
++    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, key, 0, NULL, 0, KEY_READ | KEY_WRITE, NULL, &hkey, &disposition)) return;
++    if (disposition == REG_CREATED_NEW_KEY || RegQueryValueExW(hkey, name, NULL, NULL, NULL, &size))
++    {
++        RegSetValueExW(hkey, name, 0, REG_SZ, (const BYTE *)value, (wcslen(value) + 1) * sizeof(WCHAR));
++        TRACE("%s %s = %s\n", debugstr_w(key), debugstr_w(name), debugstr_w(value));
++    }
++    RegCloseKey(hkey);
++}
++
++static void register_manifest(const WCHAR *package, char *manifest, const WCHAR *framework_dir)
++{
++    WCHAR key[512], value[MAX_PATH * 2], pathW[MAX_PATH], nameW[256];
++    char *p, *block, *next, *path, *attr, *cursor;
++
++    for (p = manifest; (block = element_text(p, "InProcessServer", &next)); p = next)
++    {
++        char *path_end;
++        if (!(path = element_text(block, "Path", &path_end))) continue;
++        MultiByteToWideChar(CP_UTF8, 0, path, -1, pathW, ARRAY_SIZE(pathW));
++        if (!wcsicmp(pathW, L"CLRHost.dll"))   /* managed components: Wine's wpnapps.dll stands in */
++            wcscpy(value, L"C:\\windows\\system32\\wpnapps.dll");
++        else if (framework_dir) swprintf(value, ARRAY_SIZE(value), L"%s\\%s", framework_dir, pathW);
++        else wcscpy(value, pathW);
++        for (cursor = path_end; (attr = next_attr(&cursor, "ActivatableClassId"));)
++        {
++            MultiByteToWideChar(CP_UTF8, 0, attr, -1, nameW, ARRAY_SIZE(nameW));
++            swprintf(key, ARRAY_SIZE(key), L"Software\\Wine\\WindowsRuntime\\Packages\\%s\\ActivatableClassId\\%s",
++                     package, nameW);
++            set_key_if_new(key, L"DllPath", value);
++        }
++        /* the class names came before <Path> in some manifests */
++        for (cursor = block; (attr = next_attr(&cursor, "ActivatableClassId"));)
++        {
++            MultiByteToWideChar(CP_UTF8, 0, attr, -1, nameW, ARRAY_SIZE(nameW));
++            swprintf(key, ARRAY_SIZE(key), L"Software\\Wine\\WindowsRuntime\\Packages\\%s\\ActivatableClassId\\%s",
++                     package, nameW);
++            set_key_if_new(key, L"DllPath", value);
++        }
++    }
++    /* proxy/stub DLLs, registered by their path in the package: COM finds the DLL with the DLL search */
++    for (p = manifest; (p = strstr(p, "<ProxyStub ")); )
++    {
++        WCHAR clsid[64], iid[64];
++        char *end = strstr(p, "</ProxyStub>"), *path_end, *clsid_attr, *tag_end;
++
++        if (!end) break;
++        *end = 0;
++        next = end + 12;
++        tag_end = strchr(p, '>');
++        cursor = p;
++        if (!tag_end || !(clsid_attr = next_attr(&cursor, "ClassId")) || clsid_attr > tag_end ||
++            !(path = element_text(cursor, "Path", &path_end)))
++        {
++            p = next;
++            continue;
++        }
++        MultiByteToWideChar(CP_UTF8, 0, path, -1, pathW, ARRAY_SIZE(pathW));
++        swprintf(clsid, ARRAY_SIZE(clsid), L"{%S}", clsid_attr[0] == '{' ? clsid_attr + 1 : clsid_attr);
++        if (clsid[wcslen(clsid) - 2] == '}') clsid[wcslen(clsid) - 1] = 0;
++        upper(clsid);
++        swprintf(key, ARRAY_SIZE(key), L"Software\\Classes\\CLSID\\%s\\InprocServer32", clsid);
++        set_key_if_new(key, NULL, pathW);
++        set_key_if_new(key, L"ThreadingModel", L"Both");
++        for (cursor = path_end; (attr = next_attr(&cursor, "InterfaceId"));)
++        {
++            swprintf(iid, ARRAY_SIZE(iid), L"{%S}", attr[0] == '{' ? attr + 1 : attr);
++            if (iid[wcslen(iid) - 2] == '}') iid[wcslen(iid) - 1] = 0;
++            upper(iid);
++            swprintf(key, ARRAY_SIZE(key), L"Software\\Classes\\Interface\\%s\\ProxyStubClsid32", iid);
++            set_key_if_new(key, NULL, clsid);
++        }
++        p = next;
++    }
++}
++
++/* Wine gives each time zone MUI_* names ("@tzres.dll,-n"); .NET resolves those through Environment.SystemDirectory,
++ * which IL2CPP refuses in a UWP app, so DateTime.Now threw in Unity apps' start-up (Microsoft Sudoku, Wordament).
++ * Without them .NET uses the plain names. Wine puts them back when it updates the prefix, so this runs each start. */
++static void remove_timezone_mui_names(void)
++{
++    static const WCHAR *names[] = { L"MUI_Display", L"MUI_Std", L"MUI_Dlt" };
++    WCHAR sub[256];
++    DWORD i, j, len;
++    HKEY root, key;
++
++    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Time Zones", 0,
++                      KEY_READ, &root)) return;
++    for (i = 0; len = ARRAY_SIZE(sub), !RegEnumKeyExW(root, i, sub, &len, NULL, NULL, NULL, NULL); i++)
++    {
++        if (RegOpenKeyExW(root, sub, 0, KEY_READ | KEY_SET_VALUE, &key)) continue;
++        if (RegQueryValueExW(key, L"MUI_Std", NULL, NULL, NULL, NULL))
++        {
++            RegCloseKey(key);
++            if (!i) break;   /* stripped before */
++            continue;
++        }
++        for (j = 0; j < ARRAY_SIZE(names); j++) RegDeleteValueW(key, names[j]);
++        RegCloseKey(key);
++    }
++    RegCloseKey(root);
++}
++
++static BOOL WINAPI register_package(INIT_ONCE *once, void *param, void **context)
++{
++    WCHAR family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1], root[MAX_PATH], frameworks[4096], key[256], *p, *dir, *next;
++    UINT32 len = ARRAY_SIZE(family), root_len = ARRAY_SIZE(root);
++    char *manifest;
++    DWORD i, j;
++
++    if (GetCurrentPackageFamilyName(&len, family) || GetCurrentPackagePath(&root_len, root)) return TRUE;
++    if ((p = wcschr(family, '_'))) *p = 0;   /* the package name */
++    TRACE("registering the classes of %s.\n", debugstr_w(family));
++
++    if ((manifest = read_manifest(root)))
++    {
++        register_manifest(family, manifest, NULL);
++        free(manifest);
++    }
++    if (GetEnvironmentVariableW(L"WINE_UWP_PACKAGE_PATH", frameworks, ARRAY_SIZE(frameworks)) < ARRAY_SIZE(frameworks))
++    {
++        for (dir = frameworks; dir && *dir; dir = next)
++        {
++            if ((next = wcschr(dir, ';'))) *next++ = 0;
++            if (!(manifest = read_manifest(dir))) continue;
++            register_manifest(family, manifest, dir);
++            free(manifest);
++        }
++    }
++    for (i = 0; i < ARRAY_SIZE(package_wine_classes); i++)
++    {
++        WCHAR value[MAX_PATH];
++        swprintf(value, ARRAY_SIZE(value), L"C:\\windows\\system32\\%s", package_wine_classes[i].dll);
++        for (j = 0; j < ARRAY_SIZE(package_wine_classes[i].classes) && package_wine_classes[i].classes[j]; j++)
++        {
++            swprintf(key, ARRAY_SIZE(key), L"Software\\Microsoft\\WindowsRuntime\\ActivatableClassId\\%s",
++                     package_wine_classes[i].classes[j]);
++            set_key_if_new(key, L"DllPath", value);
++        }
++    }
++    remove_timezone_mui_names();
++    return TRUE;
++}
++
++void register_current_package(void)
++{
++    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
++    InitOnceExecuteOnce(&once, register_package, NULL, NULL);
++}
++
+ /* Classes an app brings in its own package are registered for that package only, in
+  * HKLM\Software\Wine\WindowsRuntime\Packages\<package name>\ActivatableClassId\<class>, with
+  * DllPath relative to the package folder: apps that ship the same classes (every Unity game
+@@ -56,6 +281,7 @@
+     LSTATUS ret;
+ 
+     if (GetCurrentPackageFamilyName(&len, family) || GetCurrentPackagePath(&root_len, root)) return NULL;
++    register_current_package();
+     if ((p = wcschr(family, '_'))) *p = 0;   /* the package name */
+     if (wcslen(classid) > MAX_PATH) return NULL;
+     swprintf(key, ARRAY_SIZE(key), L"Software\\Wine\\WindowsRuntime\\Packages\\%s\\ActivatableClassId\\%s", family, classid);
+diff --git a/loader/wine.inf.in b/loader/wine.inf.in
+--- a/loader/wine.inf.in
++++ b/loader/wine.inf.in
+@@ -565,6 +565,10 @@
+ HKLM,%MciExtStr%,"wvx",,"MPEGVideo"
+ 
+ [Misc]
++; Sony (054C: DualShock 4, DualSense) and Nintendo (057E: Switch Pro, Joy-Con) controllers through SDL, which
++; presents them as XInput gamepads games see, not raw hidraw (a prefix that sets Hidraw itself keeps its value)
++HKLM,System\CurrentControlSet\Services\WineBus\Devices\054C,"Hidraw",0x10003,0
++HKLM,System\CurrentControlSet\Services\WineBus\Devices\057E,"Hidraw",0x10003,0
+ HKLM,Software\Borland\Database Engine\Settings\SYSTEM\INIT,SHAREDMEMLOCATION,,9000
+ HKLM,Software\Clients,,16
+ HKLM,Software\Clients\Mail,,2,"Native Mail Client"
+diff --git a/dlls/combase/combase_private.h b/dlls/combase/combase_private.h
+--- a/dlls/combase/combase_private.h
++++ b/dlls/combase/combase_private.h
+@@ -96,6 +96,7 @@
+ };
+ 
+ extern HRESULT WINAPI InternalTlsAllocData(struct tlsdata **data);
++extern void register_current_package(void);
+ extern BOOL WINAPI InternalIsProcessInitialized(void);
+ 
+ static inline HRESULT com_get_tlsdata(struct tlsdata **data)
+diff --git a/dlls/combase/combase.c b/dlls/combase/combase.c
+--- a/dlls/combase/combase.c
++++ b/dlls/combase/combase.c
+@@ -2316,6 +2316,7 @@
+     HRESULT hr;
+ 
+     TRACE("%s, %p\n", debugstr_guid(riid), pclsid);
++    register_current_package();   /* a packaged app's proxy/stub DLLs, from its manifest */
+ 
+     if (!InternalIsProcessInitialized())
+     {
+diff --git a/dlls/ntdll/unix/uwp.c b/dlls/ntdll/unix/uwp.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/ntdll/unix/uwp.c
+@@ -0,0 +1,469 @@
++/*
++ * Packaged (UWP) apps started directly: what Windows' deployment and the package dependency graph provide
++ *
++ * When the executable a process starts is part of an unpacked app package (an AppxManifest.xml in its folder or a
++ * folder above it), as when a launcher such as Lutris or Heroic runs it with "wine Game.exe":
++ * - the framework packages its manifest depends on (Microsoft.VCLibs, .NET Native, WinUI) are found in the shared
++ *   framework store ($UWP_DATA_DIR or ~/.local/share/wine-uwp/frameworks, the one wine-uwp's scripts and UWP Launcher
++ *   fill) or the prefix's C:\Program Files\WindowsApps, and their folders are searched for DLLs right after the app's
++ *   own, as on Windows (WINE_UWP_PACKAGE_PATH, read by the loader and combase);
++ * - frameworks not found there, and the description of the managed components a Windows 8.1 app ships, are made once
++ *   by a helper (uwptool.py runner-prepare: it imports the package's redist/ frameworks, downloads the public ones
++ *   from Microsoft and reads the .winmd files), when Python is there;
++ * - the app's defaults (<data dir>/uwp/apps/<package name>.defaults: environment variables, and WINEDLLOVERRIDES
++ *   entries that the user's own WINEDLLOVERRIDES overrides) are applied;
++ * - in the runner build (<data dir>/uwp/runner), Wine's own dxgi, d3d11, d3d10core (DXVK with a CoreWindow swap
++ *   chain), d3d12, d3d12core and windows.storage are used even when a launcher installed its own DXVK or vkd3d.
++ *
++ * Copyright 2026 wine-uwp
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <strings.h>
++#include <errno.h>
++#include <dirent.h>
++#include <fcntl.h>
++#include <spawn.h>
++#include <sys/types.h>
++#include <sys/stat.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++#include "ntstatus.h"
++#include "windef.h"
++#include "winternl.h"
++#include "unix_private.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(module);
++
++extern char **environ;
++
++#define MAX_DEPS 16
++
++struct dependency
++{
++    char name[128];
++    char min_version[32];
++    char *dir;          /* the framework folder found for it, or NULL */
++};
++
++struct package
++{
++    char *root;         /* the package folder (unix) */
++    char *manifest;     /* AppxManifest.xml's text */
++    char name[128];
++    BOOL x86;
++    struct dependency deps[MAX_DEPS];
++    unsigned int dep_count;
++};
++
++static char *read_text_file( const char *path, size_t max )
++{
++    struct stat st;
++    char *data;
++    ssize_t len;
++    int fd;
++
++    if ((fd = open( path, O_RDONLY | O_CLOEXEC )) == -1) return NULL;
++    if (fstat( fd, &st ) == -1 || !S_ISREG( st.st_mode ) || (size_t)st.st_size > max || !(data = malloc( st.st_size + 1 )))
++    {
++        close( fd );
++        return NULL;
++    }
++    len = read( fd, data, st.st_size );
++    close( fd );
++    if (len < 0) len = 0;
++    data[len] = 0;
++    return data;
++}
++
++static BOOL file_exists( const char *path )
++{
++    struct stat st;
++    return !stat( path, &st );
++}
++
++static char *path_join( const char *dir, const char *name )
++{
++    char *ret = malloc( strlen(dir) + strlen(name) + 2 );
++    if (ret) sprintf( ret, "%s/%s", dir, name );
++    return ret;
++}
++
++/* the value of attr="..." in the tag that starts at tag (up to its '>') */
++static BOOL tag_attr( const char *tag, const char *attr, char *out, size_t out_len )
++{
++    const char *end = strchr( tag, '>' ), *p = tag, *q;
++    size_t len = strlen( attr );
++
++    if (!end) return FALSE;
++    while ((p = strstr( p, attr )) && p < end)
++    {
++        if ((p[-1] == ' ' || p[-1] == '\t' || p[-1] == '\n' || p[-1] == '\r') && p[len] == '=' && p[len + 1] == '"')
++        {
++            p += len + 2;
++            if (!(q = strchr( p, '"' )) || q > end || (size_t)(q - p) >= out_len) return FALSE;
++            memcpy( out, p, q - p );
++            out[q - p] = 0;
++            return TRUE;
++        }
++        p += len;
++    }
++    return FALSE;
++}
++
++/* the package the executable belongs to: the nearest folder above it with an AppxManifest.xml */
++static BOOL find_package( const char *exe, struct package *pkg )
++{
++    char *dir = strdup( exe ), *slash, *path, *p;
++    int i;
++
++    memset( pkg, 0, sizeof(*pkg) );
++    if (!dir) return FALSE;
++    for (i = 0; i < 8 && (slash = strrchr( dir, '/' )) && slash != dir; i++)
++    {
++        *slash = 0;
++        if (!(path = path_join( dir, "AppxManifest.xml" ))) break;
++        pkg->manifest = read_text_file( path, 4 << 20 );
++        free( path );
++        if (pkg->manifest) break;
++    }
++    if (!pkg->manifest)
++    {
++        free( dir );
++        return FALSE;
++    }
++    pkg->root = dir;
++
++    if (!(p = strstr( pkg->manifest, "<Identity" )) || !tag_attr( p, "Name", pkg->name, sizeof(pkg->name) ))
++        return FALSE;
++    {
++        char arch[16];
++        pkg->x86 = tag_attr( p, "ProcessorArchitecture", arch, sizeof(arch) ) && !strcasecmp( arch, "x86" );
++    }
++    for (p = pkg->manifest; (p = strstr( p, "<PackageDependency" )) && pkg->dep_count < MAX_DEPS; p++)
++    {
++        struct dependency *dep = &pkg->deps[pkg->dep_count];
++        if (!tag_attr( p, "Name", dep->name, sizeof(dep->name) )) continue;
++        if (!tag_attr( p, "MinVersion", dep->min_version, sizeof(dep->min_version) )) strcpy( dep->min_version, "0" );
++        pkg->dep_count++;
++    }
++    return TRUE;
++}
++
++static void free_package( struct package *pkg )
++{
++    unsigned int i;
++    for (i = 0; i < pkg->dep_count; i++) free( pkg->deps[i].dir );
++    free( pkg->manifest );
++    free( pkg->root );
++}
++
++/* compare dotted versions "a.b.c.d" */
++static int version_cmp( const char *a, const char *b )
++{
++    while (*a || *b)
++    {
++        unsigned long x = strtoul( a, (char **)&a, 10 ), y = strtoul( b, (char **)&b, 10 );
++        if (x != y) return x < y ? -1 : 1;
++        if (*a == '.') a++;
++        if (*b == '.') b++;
++        if (!*a && !*b) break;
++    }
++    return 0;
++}
++
++/* the framework store wine-uwp's scripts and UWP Launcher use */
++static char *framework_store(void)
++{
++    const char *dir;
++    char *ret;
++
++    if ((dir = getenv( "WINE_UWP_FRAMEWORKS" )) && *dir) return strdup( dir );
++    if ((dir = getenv( "UWP_DATA_DIR" )) && *dir) return path_join( dir, "frameworks" );
++    if ((dir = getenv( "XDG_DATA_HOME" )) && *dir) return path_join( dir, "wine-uwp/frameworks" );
++    if (!(dir = getenv( "HOME" ))) return NULL;
++    if ((ret = malloc( strlen(dir) + sizeof("/.local/share/wine-uwp/frameworks") )))
++        sprintf( ret, "%s/.local/share/wine-uwp/frameworks", dir );
++    return ret;
++}
++
++/* folders named <name>_<version>_<arch>[_...] in dir: the newest of at least the version needed */
++static void find_framework( const char *dir, const struct package *pkg, struct dependency *dep, char *best_version )
++{
++    size_t name_len = strlen( dep->name );
++    struct dirent *de;
++    DIR *d;
++
++    if (!dir || !(d = opendir( dir ))) return;
++    while ((de = readdir( d )))
++    {
++        char version[32], arch[16], *p, *q;
++        size_t len;
++
++        if (strncmp( de->d_name, dep->name, name_len ) || de->d_name[name_len] != '_') continue;
++        p = de->d_name + name_len + 1;
++        if (!(q = strchr( p, '_' )) || (len = q - p) >= sizeof(version)) continue;
++        memcpy( version, p, len );
++        version[len] = 0;
++        p = q + 1;
++        len = strcspn( p, "_" );
++        if (len >= sizeof(arch) || strstr( de->d_name, ".tmp" )) continue;
++        memcpy( arch, p, len );
++        arch[len] = 0;
++        if (strcasecmp( arch, pkg->x86 ? "x86" : "x64" ) && strcasecmp( arch, "neutral" )) continue;
++        if (version_cmp( version, dep->min_version ) < 0) continue;
++        if (dep->dir && version_cmp( version, best_version ) <= 0) continue;
++        free( dep->dir );
++        dep->dir = path_join( dir, de->d_name );
++        strcpy( best_version, version );
++    }
++    closedir( d );
++}
++
++static unsigned int find_frameworks( struct package *pkg, const char *store, const char *windows_apps )
++{
++    unsigned int i, missing = 0;
++
++    for (i = 0; i < pkg->dep_count; i++)
++    {
++        char version[32] = "";
++        free( pkg->deps[i].dir );
++        pkg->deps[i].dir = NULL;
++        find_framework( store, pkg, &pkg->deps[i], version );
++        find_framework( windows_apps, pkg, &pkg->deps[i], version );
++        if (!pkg->deps[i].dir) missing++;
++    }
++    return missing;
++}
++
++static BOOL has_text( const char *text, const char *what )
++{
++    size_t len = strlen( what );
++    for (; *text; text++) if (!strncasecmp( text, what, len )) return TRUE;
++    return FALSE;
++}
++
++/* runs uwptool.py runner-prepare: frameworks into the store, the managed components' description into the prefix */
++static void run_helper( const struct package *pkg, const char *store, const char *drive_c )
++{
++    const char *tool = getenv( "WINE_UWP_TOOL" );
++    char *default_tool = NULL, *argv[8];
++    posix_spawn_file_actions_t actions;
++    int status;
++    pid_t pid;
++
++    if (!tool || !*tool) tool = default_tool = path_join( data_dir, "uwp/uwptool.py" );
++    if (!tool || !file_exists( tool ))
++    {
++        free( default_tool );
++        return;
++    }
++    argv[0] = (char *)"python3";
++    argv[1] = (char *)"-I";
++    argv[2] = (char *)tool;
++    argv[3] = (char *)"runner-prepare";
++    argv[4] = pkg->root;
++    argv[5] = (char *)store;
++    argv[6] = (char *)drive_c;
++    argv[7] = NULL;
++    MESSAGE( "wine: preparing the app package %s (frameworks, components)\n", pkg->name );
++    posix_spawn_file_actions_init( &actions );
++    posix_spawn_file_actions_adddup2( &actions, 2, 1 );   /* its output goes to the log */
++    if (!posix_spawnp( &pid, "python3", &actions, NULL, argv, environ ))
++    {
++        while (waitpid( pid, &status, 0 ) == -1 && errno == EINTR);
++    }
++    else MESSAGE( "wine: python3 not found: can't fetch the frameworks %s needs\n", pkg->name );
++    posix_spawn_file_actions_destroy( &actions );
++    free( default_tool );
++}
++
++static WCHAR *dos_path( const char *unix_path )
++{
++    WCHAR *dos = NULL;
++    if (ntdll_get_dos_file_name( unix_path, &dos, FILE_OPEN ) && !dos) return NULL;
++    return dos;
++}
++
++/* <data dir>/uwp/apps/<name>.defaults: NAME=value lines; WINEDLLOVERRIDES=... adds overrides the user's don't name */
++static void apply_defaults( const struct package *pkg, WCHAR **env, SIZE_T *pos, SIZE_T *size )
++{
++    const char *dir = getenv( "WINE_UWP_APPS_DIR" );
++    char *default_dir = NULL, *file, *path, *text, *line, *next, *eq;
++    WCHAR *value, *old;
++    size_t len;
++
++    if (!dir || !*dir) dir = default_dir = path_join( data_dir, "uwp/apps" );
++    if (!dir) return;
++    if ((file = malloc( strlen(pkg->name) + sizeof(".defaults") ))) sprintf( file, "%s.defaults", pkg->name );
++    path = file ? path_join( dir, file ) : NULL;
++    text = path ? read_text_file( path, 1 << 16 ) : NULL;
++    free( file );
++    free( path );
++    free( default_dir );
++    if (!text) return;
++
++    for (line = text; line && *line; line = next)
++    {
++        if ((next = strchr( line, '\n' ))) *next++ = 0;
++        len = strlen( line );
++        if (len && line[len - 1] == '\r') line[--len] = 0;
++        if (*line == '#' || !(eq = strchr( line, '=' )) || eq == line || eq - line >= 64) continue;
++        *eq++ = 0;
++        if (!strcmp( line, "WINEDLLOVERRIDES" ))
++        {
++            add_package_load_orders( eq, FALSE );
++            continue;
++        }
++        if ((old = package_get_env( *env, *pos, line )))
++        {
++            free( old );   /* set by the user or the launcher */
++            continue;
++        }
++        len = strlen( eq ) + 1;
++        if (!(value = malloc( len * sizeof(WCHAR) ))) continue;
++        ntdll_umbstowcs( eq, len, value, len );
++        package_set_env( env, pos, size, line, value );
++        free( value );
++        TRACE( "%s default %s=%s\n", pkg->name, line, eq );
++    }
++    free( text );
++}
++
++void init_package( const UNICODE_STRING *nt_name, WCHAR **env, SIZE_T *pos, SIZE_T *size )
++{
++    UNICODE_STRING true_nt_name, name = *nt_name;
++    char *unix_name = NULL, *store, *windows_apps = NULL, *drive_c = NULL, *marker, *components = NULL, *system;
++    OBJECT_ATTRIBUTES attr;
++    struct package pkg;
++    WCHAR *prepared, *path = NULL, *dos;
++    SIZE_T path_len = 0;
++    unsigned int i, missing;
++    BOOL need_components = FALSE;
++    struct stat st, st_manifest;
++
++    if (getenv( "WINE_UWP_NO_PACKAGE" )) return;
++    InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE, 0, NULL );
++    if (get_nt_and_unix_names( &attr, &true_nt_name, &unix_name, FILE_OPEN, FALSE ))
++    {
++        free( true_nt_name.Buffer );
++        free( unix_name );
++        return;
++    }
++    free( true_nt_name.Buffer );
++    if (!find_package( unix_name, &pkg ))
++    {
++        free( unix_name );
++        free_package( &pkg );
++        return;
++    }
++    free( unix_name );
++    TRACE( "package %s in %s, %u dependencies\n", pkg.name, pkg.root, pkg.dep_count );
++
++    /* the runner's own graphics and storage DLLs win over a launcher's */
++    if ((marker = path_join( data_dir, "uwp/runner" )) && file_exists( marker ))
++        add_package_load_orders( "dxgi,d3d11,d3d10core,d3d12,d3d12core,windows.storage=b", TRUE );
++    free( marker );
++    apply_defaults( &pkg, env, pos, size );
++
++    store = framework_store();
++    if (config_dir && (drive_c = path_join( config_dir, "drive_c" )))
++        windows_apps = path_join( drive_c, "Program Files/WindowsApps" );
++    missing = find_frameworks( &pkg, store, windows_apps );
++
++    if (has_text( pkg.manifest, "clrhost.dll" ) && drive_c && (components = malloc( strlen(drive_c) + strlen(pkg.name) + 32 )))
++    {
++        char manifest[4096];
++        sprintf( components, "%s/uwp-%s.components", drive_c, pkg.name );
++        snprintf( manifest, sizeof(manifest), "%s/AppxManifest.xml", pkg.root );
++        need_components = stat( components, &st ) || (!stat( manifest, &st_manifest ) && st_manifest.st_mtime > st.st_mtime);
++    }
++    /* once per start: processes the app starts inherit what the first one found */
++    if ((missing || need_components) && store && drive_c)
++    {
++        if ((prepared = package_get_env( *env, *pos, "WINE_UWP_PREPARED" ))) free( prepared );
++        else
++        {
++            run_helper( &pkg, store, drive_c );
++            missing = find_frameworks( &pkg, store, windows_apps );
++        }
++    }
++    {
++        static const WCHAR oneW[] = {'1',0};
++        package_set_env( env, pos, size, "WINE_UWP_PREPARED", oneW );
++    }
++
++    for (i = 0; i < pkg.dep_count; i++)
++    {
++        if (!pkg.deps[i].dir)
++        {
++            MESSAGE( "wine: %s needs the framework package %s %s or newer, which isn't installed. Set the app up once "
++                     "with wine-uwp's UWP Launcher or scripts (they download the public ones), or copy the package from "
++                     "C:\\Program Files\\WindowsApps on Windows into %s or the prefix's C:\\Program Files\\WindowsApps.\n",
++                     pkg.name, pkg.deps[i].name, pkg.deps[i].min_version, store ? store : "the framework store" );
++            continue;
++        }
++        if (!(dos = dos_path( pkg.deps[i].dir ))) continue;
++        path = realloc( path, (path_len + wcslen(dos) + 2) * sizeof(WCHAR) );
++        if (path)
++        {
++            if (path_len) path[path_len++] = ';';
++            wcscpy( path + path_len, dos );
++            path_len += wcslen( dos );
++        }
++        free( dos );
++    }
++    /* mrt100.dll, which .NET Native apps need from System32, kept in the store's system folder */
++    for (i = 0; i < pkg.dep_count; i++) if (!strncmp( pkg.deps[i].name, "Microsoft.NET.Native.Runtime.", 29 )) break;
++    if (i < pkg.dep_count && store && (system = path_join( store, "system" )))
++    {
++        if (file_exists( system ) && (dos = dos_path( system )))
++        {
++            path = realloc( path, (path_len + wcslen(dos) + 2) * sizeof(WCHAR) );
++            if (path)
++            {
++                if (path_len) path[path_len++] = ';';
++                wcscpy( path + path_len, dos );
++                path_len += wcslen( dos );
++            }
++            free( dos );
++        }
++        free( system );
++    }
++    if (path)
++    {
++        TRACE( "framework folders %s\n", debugstr_w(path) );
++        package_set_env( env, pos, size, "WINE_UWP_PACKAGE_PATH", path );
++        free( path );
++    }
++    free( components );
++    free( store );
++    free( windows_apps );
++    free( drive_c );
++    free_package( &pkg );
++}
