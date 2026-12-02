@@ -23,6 +23,9 @@
                                            Microsoft publishes (FRAMEWORK_DOWNLOADS); print DOWNLOADED/FAILED<TAB>name
   uwptool.py arch PACKAGE_DIR              print x86 for a 32-bit app, otherwise x64
   uwptool.py components PACKAGE_DIR        describe the package's managed WinRT components (CLRHost.dll classes) for wpnapps.dll
+  uwptool.py runner-prepare PACKAGE_DIR STORE DRIVE_C
+                                           what Wine runs when an app is started straight from its folder (Lutris, Heroic):
+                                           import redist/ frameworks, download missing public ones, describe the components
   uwptool.py appinfo-json PACKAGE_DIR      print the app's manifest details (names, version, images, family) as JSON
   uwptool.py apps-json USER_DIR_NAME       turn list-apps.sh's lines on stdin into a JSON array (see list-apps.sh)
   uwptool.py family PACKAGE_DIR            print the package family name wine-uwp gives the app (its saves folder name)
@@ -480,6 +483,28 @@ def link_frameworks(package_dir, store, app_dir):
                     print("MISSING\t%s (C:\\Windows\\System32 on Windows, for %s)\t-" % (dll, name))
     for folder in linked:
         print("LINKED\t%s" % folder)
+
+
+def runner_prepare(package_dir, store, drive_c):
+    """What an app started straight from its folder (wine-uwp as a Lutris or Heroic runner) needs and Wine can't make
+    itself: run once by Wine as the app starts, when a framework it depends on isn't in the store or its managed
+    components aren't described yet. Imports the framework packages in the package's redist folder, downloads the
+    public ones still missing, and writes the components' description (C:\\uwp-<package>.components) into the prefix."""
+    name = (manifest_identity(read_manifest(os.path.join(package_dir, "AppxManifest.xml"))) or ("",))[0]
+    if any(not folder for _, _, folder in matched_frameworks(package_dir, store)):
+        redist = os.path.join(package_dir, "redist")
+        if os.path.isdir(redist):
+            import_frameworks(redist, store)
+        for name_, minimum, folder in matched_frameworks(package_dir, store):
+            if folder:
+                continue
+            print("downloading the framework package %s (%s or newer)" % (name_, minimum), flush=True)
+        download_frameworks(package_dir, store)
+    text = components(package_dir)
+    if text and name and os.path.isdir(drive_c):
+        with open(os.path.join(drive_c, "uwp-%s.components" % name), "w") as f:
+            f.write(text)
+        print("described the managed components of %s" % name)
 
 
 def reg_key(cls):
@@ -1468,6 +1493,8 @@ if __name__ == "__main__":
             sys.exit("%s: %s" % (sys.argv[2], e))
     elif len(sys.argv) == 4 and sys.argv[1] == "download-frameworks":
         download_frameworks(sys.argv[2], sys.argv[3])
+    elif len(sys.argv) == 5 and sys.argv[1] == "runner-prepare":
+        runner_prepare(sys.argv[2], sys.argv[3], sys.argv[4])
     elif len(sys.argv) == 5 and sys.argv[1] == "link-frameworks":
         link_frameworks(sys.argv[2], sys.argv[3], sys.argv[4])
     else:

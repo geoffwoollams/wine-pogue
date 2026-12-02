@@ -79,6 +79,9 @@ fi
 strip_timezone_mui   # a Wine update of the prefix puts the MUI time zone names back, which breaks IL2CPP apps
 export WINEDLLOVERRIDES="${UWP_DLLOVERRIDES:-mscoree,mshtml=d;dxgi=n;d3d11=n;d3d10core=n;d3d12=n;d3d12core=n;windows.storage=n}"
 export WINEDEBUG="${WINEDEBUG:-err+all,fixme+all,+twinapi}"
+# Wine reads the app's apps/<package>.defaults itself, and finds its frameworks in the store (they are linked into the
+# app's folder too); a Wine from a release has its own copies in share/wine/uwp, a build from source uses the repository's
+export WINE_UWP_APPS_DIR="$REPO/apps" WINE_UWP_TOOL="$REPO/scripts/uwptool.py" WINE_UWP_FRAMEWORKS="$FRAMEWORKS"
 export DXVK_LOG_LEVEL="${DXVK_LOG_LEVEL:-warn}" DXVK_LOG_PATH="$LOGS"
 [ -f "$REPO/apps/$NAME.conf" ] && source "$REPO/apps/$NAME.conf"
 SLOT="$(app_slot "$NAME")"

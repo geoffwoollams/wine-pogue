@@ -1,0 +1,96 @@
+#!/bin/bash
+# Stages wine-uwp as a Wine runner for other launchers (Lutris, Heroic, Bottles, or plain "wine"): one folder with
+# bin/wine, lib/wine/<arch>-windows (the patched Wine with DXVK's dxgi/d3d11/d3d10core and vkd3d-proton's d3d12/d3d12core
+# in place of Wine's own, for 64-bit and 32-bit apps) and share/wine (with share/wine/uwp: the apps' defaults and the
+# helper Wine runs to fetch frameworks). No set-up script is needed: Wine reads each app's AppxManifest.xml as it starts.
+# Usage: scripts/make-runner.sh OUTPUT_DIR [name]       (name: the folder made in OUTPUT_DIR, default wine-uwp-<version>-x86_64)
+# package-release.sh packs it as dist/wine-uwp-<version>-runner-x86_64.tar.xz.
+set -euo pipefail
+source "$(dirname "$0")/common.sh"
+[ $# -ge 1 ] || die "usage: $0 OUTPUT_DIR [name]"
+OUT="$(realpath -m "$1")/${2:-wine-uwp-$RELEASE_VERSION-x86_64}"
+[ -x "$WINE_ROOT/bin/wine" ] || die "no Wine build in $WINE_ROOT: run scripts/build-wine.sh"
+[ -f "$DXVK_DXGI" ] && [ -f "$DXVK_D3D11" ] && [ -f "$DXVK_D3D10CORE" ] || die "no DXVK in $BUILD/dxvk: run scripts/build-dxvk.sh"
+[ -f "$DXVK32/dxgi.dll" ] && [ -f "$DXVK32/d3d11.dll" ] && [ -f "$DXVK32/d3d10core.dll" ] || die "no 32-bit DXVK in $DXVK32: run scripts/build-dxvk.sh"
+read -r VKD3D_DIR WINEDLL_DIR < <(find_components) || die "component DLLs not found: install $GE_PROTON_VERSION or set GE_PROTON"
+read -r VKD3D32_DIR WINEDLL32_DIR < <(find_components32) || die "32-bit component DLLs not found: install $GE_PROTON_VERSION or set GE_PROTON"
+
+rm -rf "$OUT"
+mkdir -p "$OUT"
+info "Staging the runner in $OUT"
+cp -a "$WINE_ROOT/bin" "$WINE_ROOT/lib" "$WINE_ROOT/share" "$OUT/"
+# what only building programs needs
+rm -rf "$OUT/share/man" "$OUT/share/applications"
+rm -f "$OUT"/lib/*.a "$OUT"/lib/wine/*/*.a
+for tool in function_grep.pl widl winebuild winecpp winedump wineg++ winegcc winemaker wmc wrc; do rm -f "$OUT/bin/$tool"; done
+
+# the graphics DLLs in place of Wine's own: Wine loads them as its builtin ones, and uwp.c keeps a launcher's DXVK
+# or vkd3d (no CoreWindow swap chain) from replacing them for a UWP app
+place() {   # place SRC DEST_DIR NAME
+    cp "$1" "$2/$3"
+    chmod 644 "$2/$3"
+}
+W64="$OUT/lib/wine/x86_64-windows" W32="$OUT/lib/wine/i386-windows"
+for dll in dxgi d3d11 d3d10core; do place "$BUILD/dxvk/$dll.dll" "$W64" "$dll.dll"; place "$DXVK32/$dll.dll" "$W32" "$dll.dll"; done
+for dll in d3d12 d3d12core; do place "$VKD3D_DIR/$dll.dll" "$W64" "$dll.dll"; place "$VKD3D32_DIR/$dll.dll" "$W32" "$dll.dll"; done
+# GE-Proton's windows.storage serves in place of ours; its wintypes only for its DataReader, under another name
+place "$WINEDLL_DIR/windows.storage.dll" "$W64" windows.storage.dll
+place "$WINEDLL32_DIR/windows.storage.dll" "$W32" windows.storage.dll
+place "$WINEDLL_DIR/wintypes.dll" "$W64" uwp-wintypes.dll
+place "$WINEDLL32_DIR/wintypes.dll" "$W32" uwp-wintypes.dll
+# DLLs without Wine's builtin marker (DXVK, vkd3d-proton) are loaded from Wine's folder only with it: add it, as
+# winebuild does, in the DOS stub (64 bytes in, which nothing reads)
+python3 -I - "$W64" "$W32" <<'PY'
+import sys, os
+MARK = b"Wine builtin DLL\0"
+for d in sys.argv[1:]:
+    for n in ("dxgi.dll", "d3d11.dll", "d3d10core.dll", "d3d12.dll", "d3d12core.dll"):
+        p = os.path.join(d, n)
+        with open(p, "r+b") as f:
+            head = f.read(0x40 + len(MARK))
+            pe = int.from_bytes(head[0x3c:0x40], "little")
+            if head[0x40:0x40 + len(MARK)] == MARK:
+                continue
+            if pe < 0x40 + len(MARK):
+                sys.exit("%s: no room in the DOS stub for the builtin marker" % p)
+            f.seek(0x40)
+            f.write(MARK)
+PY
+
+info "Stripping (Linux libraries: unneeded symbols; Windows DLLs: debug information)"
+find "$OUT" -type f \( -name '*.so' -o -name '*.so.*' \) -exec strip --strip-unneeded {} + 2>/dev/null || true
+find "$OUT/bin" -type f -exec sh -c 'file -b "$1" | grep -q ELF && strip --strip-unneeded "$1"' _ {} \; 2>/dev/null || true
+find "$OUT/lib/wine" -path '*-windows/*' -type f \( -iname '*.dll' -o -iname '*.exe' -o -iname '*.sys' -o -iname '*.drv' \
+    -o -iname '*.acm' -o -iname '*.ocx' -o -iname '*.cpl' -o -iname '*.tlb' -o -iname '*.ax' -o -iname '*.ds' \) \
+    -exec strip --strip-debug {} + 2>/dev/null || true
+
+info "Adding the UWP helper, the apps' defaults and the licences"
+mkdir -p "$OUT/share/wine/uwp/apps" "$OUT/licenses"
+cp "$REPO/scripts/uwptool.py" "$REPO/scripts/winmd2idl.py" "$OUT/share/wine/uwp/"
+cp "$REPO"/apps/*.defaults "$OUT/share/wine/uwp/apps/"
+cat > "$OUT/share/wine/uwp/runner" <<EOT
+wine-uwp $RELEASE_VERSION runner: Wine uses its own dxgi, d3d11, d3d10core, d3d12, d3d12core and windows.storage for UWP apps
+EOT
+[ -f "$BUILD/src/wine/COPYING.LIB" ] && cp "$BUILD/src/wine/COPYING.LIB" "$OUT/licenses/LGPL-2.1.txt"
+[ -f "$BUILD/src/wine/LICENSE" ] && cp "$BUILD/src/wine/LICENSE" "$OUT/licenses/Wine-LICENSE.txt"
+[ -f "$BUILD/src/dxvk/LICENSE" ] && cp "$BUILD/src/dxvk/LICENSE" "$OUT/licenses/DXVK-zlib.txt"
+cat > "$OUT/README.txt" <<EOT
+wine-uwp $RELEASE_VERSION as a Wine runner for Lutris, Heroic and other launchers
+https://github.com/$RELEASE_REPO
+
+Lutris: unpack this folder into ~/.local/share/lutris/runners/wine/ and choose "$(basename "$OUT")" as the game's
+Wine version. Heroic: unpack it into ~/.config/heroic/tools/wine/ (Flatpak:
+~/.var/app/com.heroicgameslauncher.hgl/config/heroic/tools/wine/) and choose it as the game's Wine version.
+The game's executable is the one in the unpacked app package (the folder with AppxManifest.xml), for example
+GearGame/Binaries/UWP64/GearGame.exe. Leave the launcher's DXVK and VKD3D options as they are: this Wine uses its own
+for UWP apps (theirs can't draw into a UWP window).
+
+Frameworks (Microsoft.VCLibs, .NET Native, WinUI) are not included: Wine looks for them in
+~/.local/share/wine-uwp/frameworks (shared with wine-uwp's scripts and UWP Launcher) and the prefix's
+C:\\Program Files\\WindowsApps, and fetches the public ones there itself the first time (with python3).
+
+Everything here is free software: Wine $WINE_TAG with wine-uwp's patches (LGPL 2.1 or later), DXVK (zlib), vkd3d-proton
+and GE-Proton's windows.storage and wintypes (LGPL 2.1 or later). The source of each is listed in the release's
+SOURCE.txt. No Microsoft software and no game or app files are included.
+EOT
+info "Runner ready: $OUT ($(du -sh "$OUT" | cut -f1))"

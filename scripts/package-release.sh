@@ -2,8 +2,11 @@
 # Packs a built tree (build-wine.sh, build-dxvk.sh and GE-Proton, or an unpacked release) into dist/ for a GitHub release:
 #   dist/wine-uwp-x86_64.tar.xz         patched Wine, dxgi.dll and the other DLLs (for 64-bit and 32-bit apps), licences, source information
 #   dist/wine-uwp-x86_64.tar.xz.sha256
+#   dist/wine-uwp-runner-x86_64.tar.xz  the same Wine as a runner for Lutris, Heroic and other launchers (scripts/make-runner.sh)
+#   dist/wine-uwp-runner-x86_64.tar.xz.sha256
 # Usage: scripts/package-release.sh [version]     (default: RELEASE_VERSION from common.sh, e.g. 11.23-uwp9)
-# Then: gh release create <version> --title wine-<version> dist/wine-uwp-x86_64.tar.xz dist/wine-uwp-x86_64.tar.xz.sha256 --notes-file dist/NOTES.md
+# Then: gh release create <version> --title wine-<version> dist/wine-uwp-x86_64.tar.xz dist/wine-uwp-x86_64.tar.xz.sha256 \
+#         dist/wine-uwp-runner-x86_64.tar.xz dist/wine-uwp-runner-x86_64.tar.xz.sha256 --notes-file dist/NOTES.md
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
 VERSION="${1:-$RELEASE_VERSION}"
@@ -27,6 +30,13 @@ info "Collecting Wine (without headers, man pages and static libs)"
 cp -a "$BUILD/wine-root/usr" "$STAGE/wine-root/"
 rm -rf "$STAGE/wine-root/usr/local/include" "$STAGE/wine-root/usr/local/share/man" "$STAGE/wine-root/usr/local/lib/"*.a
 find "$STAGE/wine-root" -type f \( -name '*.so' -o -name '*.so.*' \) -exec strip --strip-unneeded {} + 2>/dev/null || true
+# the Windows DLLs and programs lose their debug information (half their size; exports and the builtin marker stay)
+find "$STAGE/wine-root" -path '*-windows/*' -type f \( -iname '*.dll' -o -iname '*.exe' -o -iname '*.sys' -o -iname '*.drv' \
+    -o -iname '*.acm' -o -iname '*.ocx' -o -iname '*.cpl' -o -iname '*.tlb' -o -iname '*.ax' -o -iname '*.ds' \) \
+    -exec strip --strip-debug {} + 2>/dev/null || true
+if find "$STAGE/wine-root" -path '*-windows/*' -name '*.dll' -exec objdump -h {} + 2>/dev/null | grep -q '\.debug_'; then
+    die "PE DLLs still have debug sections after stripping"
+fi
 cp "$DXVK_DXGI" "$STAGE/dxvk/dxgi.dll"
 cp "$DXVK_D3D11" "$STAGE/dxvk/d3d11.dll"
 cp "$DXVK_D3D10CORE" "$STAGE/dxvk/d3d10core.dll"
@@ -69,6 +79,18 @@ OUT="$REPO/dist/$RELEASE_ASSET"
 info "Compressing (xz -T0)"
 tar -C "$STAGE" -cf - . | xz -T0 -6 > "$OUT"
 (cd "$REPO/dist" && sha256sum "$RELEASE_ASSET" > "$RELEASE_ASSET.sha256")
+info "Making the Lutris/Heroic runner"
+RUNNER_STAGE="$(mktemp -d)"
+trap 'rm -rf "$STAGE" "$RUNNER_STAGE"' EXIT
+"$REPO/scripts/make-runner.sh" "$RUNNER_STAGE" "wine-uwp-$VERSION-x86_64"
+cp "$STAGE/SOURCE.txt" "$RUNNER_STAGE/wine-uwp-$VERSION-x86_64/"
+if find "$RUNNER_STAGE" -path '*-windows/*' -name '*.dll' -exec objdump -h {} + 2>/dev/null | grep -q '\.debug_'; then
+    die "the runner's PE DLLs still have debug sections after stripping"
+fi
+tar -C "$RUNNER_STAGE" -cf - "wine-uwp-$VERSION-x86_64" | xz -T0 -6 > "$REPO/dist/$RUNNER_ASSET"
+(cd "$REPO/dist" && sha256sum "$RUNNER_ASSET" > "$RUNNER_ASSET.sha256")
+info "Wrote $REPO/dist/$RUNNER_ASSET ($(du -h "$REPO/dist/$RUNNER_ASSET" | cut -f1))"
+
 cat > "$REPO/dist/NOTES.md" <<EOT
 Prebuilt Wine $WINE_TAG with UWP/WinRT support, a CoreWindow-capable DXVK (64-bit and 32-bit), and the D3D12/WinRT DLLs they need. Runs 64-bit (x64) apps and 32-bit (x86) Windows 8.1 apps.
 
@@ -78,6 +100,8 @@ scripts/fetch-release.sh $VERSION
 scripts/setup-prefix.sh /path/to/your/unpacked/uwp/app
 scripts/run-app.sh
 \`\`\`
+
+**Lutris, Heroic and other launchers:** \`wine-uwp-runner-x86_64.tar.xz\` is the same Wine as a runner. Unpack it into \`~/.local/share/lutris/runners/wine/\` (Lutris) or \`~/.config/heroic/tools/wine/\` (Heroic), choose \`wine-uwp-$VERSION-x86_64\` as the game's Wine version, and point the game at the executable in the unpacked app folder. No set-up scripts are needed.
 
 Licences and source information are in \`SOURCE.txt\` and \`licenses/\` inside the archive. It contains no Microsoft software and no app files.
 EOT
