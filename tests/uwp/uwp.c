@@ -3,6 +3,9 @@
  * texture, XAML's MediaPlayerElement and MediaElement, and through Windows.UI.Composition: MediaPlayer.GetSurface drawn
  * by a SpriteVisual). Built with build.sh, run with run.sh. */
 #define COBJMACROS
+#define WIDL_using_Windows_UI_Notifications
+#define WIDL_using_Windows_Data_Xml_Dom
+#define WIDL_using_Windows_Globalization_Collation
 #include <stdio.h>
 #include <windows.h>
 #include <initguid.h>
@@ -60,7 +63,14 @@ typedef __x_ABI_CWindows_CUI_CComposition_CICompositionTarget IVisualTarget;
 #define WIDL_using_Windows_UI_Xaml
 #define WIDL_using_Windows_UI_Xaml_Controls
 #define WIDL_using_Windows_UI_Xaml_Media
+#define WIDL_using_Windows_UI_Xaml_Media_Animation
+#define WIDL_using_Windows_UI_Xaml_Media_Imaging
+#define WIDL_using_Windows_UI_Xaml_Controls_Primitives
 #include <windows.ui.xaml.h>
+#define WIDL_using_Windows_Data_Xml_Dom
+#define WIDL_using_Windows_UI_Notifications
+#include <windows.ui.notifications.h>
+#include <windows.globalization.collation.h>
 #undef Duration
 #include <robuffer.h>
 
@@ -1498,6 +1508,235 @@ done:
     DestroyWindow( hwnd );
 }
 
+static void test_transitions(void)
+{
+    static const WCHAR *names[] =
+    {
+        L"Windows.UI.Xaml.Media.Animation.SuppressNavigationTransitionInfo",
+        L"Windows.UI.Xaml.Media.Animation.DrillInNavigationTransitionInfo",
+        L"Windows.UI.Xaml.Media.Animation.EntranceNavigationTransitionInfo",
+        L"Windows.UI.Xaml.Media.Animation.CommonNavigationTransitionInfo",
+        L"Windows.UI.Xaml.Media.Animation.ContinuumNavigationTransitionInfo",
+    };
+    ISlideNavigationTransitionInfo2 *slide;
+    INavigationTransitionInfo *info;
+    SlideNavigationTransitionEffect effect;
+    HSTRING name = NULL;
+    UINT i;
+
+    for (i = 0; i < ARRAY_SIZE(names); i++)
+    {
+        info = activate( names[i], &IID_INavigationTransitionInfo );
+        OK( INavigationTransitionInfo_GetRuntimeClassName( info, &name ) );
+        CHECK( !wcscmp( raw( name ), names[i] ) );
+        INavigationTransitionInfo_Release( info );
+    }
+    slide = activate( L"Windows.UI.Xaml.Media.Animation.SlideNavigationTransitionInfo", &IID_ISlideNavigationTransitionInfo2 );
+    OK( ISlideNavigationTransitionInfo2_put_Effect( slide, SlideNavigationTransitionEffect_FromRight ) );
+    OK( ISlideNavigationTransitionInfo2_get_Effect( slide, &effect ) );
+    CHECK( effect == SlideNavigationTransitionEffect_FromRight );
+    OK( ISlideNavigationTransitionInfo2_QueryInterface( slide, &IID_INavigationTransitionInfo, (void **)&info ) );
+    ISlideNavigationTransitionInfo2_Release( slide );
+}
+
+static void test_scheduled_toasts(void)
+{
+    IScheduledToastNotificationFactory *toasts = factory( L"Windows.UI.Notifications.ScheduledToastNotification",
+                                                          &IID_IScheduledToastNotificationFactory );
+    IToastNotificationManagerStatics *manager = factory( L"Windows.UI.Notifications.ToastNotificationManager",
+                                                         &IID_IToastNotificationManagerStatics );
+    IXmlDocument *xml = activate( L"Windows.Data.Xml.Dom.XmlDocument", &IID_IXmlDocument );
+    IVectorView_ScheduledToastNotification *list = NULL;
+    IScheduledToastNotification *toast = NULL, *recurring = NULL, *got = NULL;
+    IToastNotifier *notifier = NULL;
+    IReference_TimeSpan *snooze = NULL;
+    DateTime time = { 133000000000000000LL }, when;
+    TimeSpan interval = { 3000000000LL };   /* five minutes */
+    UINT32 size = 99;
+
+    OK( IScheduledToastNotificationFactory_CreateScheduledToastNotification( toasts, xml, time, &toast ) );
+    OK( IScheduledToastNotification_get_DeliveryTime( toast, &when ) );
+    CHECK( when.UniversalTime == time.UniversalTime );
+    OK( IScheduledToastNotification_put_Id( toast, hs( L"energy" ) ) );
+    CHECK( IScheduledToastNotification_put_Id( toast, hs( L"seventeen chars.." ) ) == E_INVALIDARG );
+    OK( IScheduledToastNotification_get_SnoozeInterval( toast, &snooze ) );
+    CHECK( !snooze );
+    OK( IScheduledToastNotificationFactory_CreateScheduledToastNotificationRecurring( toasts, xml, time, interval, 3, &recurring ) );
+    OK( IScheduledToastNotification_get_SnoozeInterval( recurring, &snooze ) );
+    CHECK( snooze != NULL );
+    interval.Duration = 10;
+    CHECK( IScheduledToastNotificationFactory_CreateScheduledToastNotificationRecurring( toasts, xml, time, interval, 3, &got ) == E_INVALIDARG );
+    CHECK( IScheduledToastNotificationFactory_CreateScheduledToastNotification( toasts, NULL, time, &got ) == E_INVALIDARG );
+
+    OK( IToastNotificationManagerStatics_CreateToastNotifier( manager, &notifier ) );
+    OK( IToastNotifier_AddToSchedule( notifier, toast ) );
+    OK( IToastNotifier_AddToSchedule( notifier, recurring ) );
+    OK( IToastNotifier_GetScheduledToastNotifications( notifier, &list ) );
+    OK( IVectorView_ScheduledToastNotification_get_Size( list, &size ) );
+    CHECK( size == 2 );
+    OK( IVectorView_ScheduledToastNotification_GetAt( list, 0, &got ) );
+    CHECK( got == toast );
+    OK( IToastNotifier_RemoveFromSchedule( notifier, toast ) );
+    OK( IToastNotifier_GetScheduledToastNotifications( notifier, &list ) );
+    OK( IVectorView_ScheduledToastNotification_get_Size( list, &size ) );
+    CHECK( size == 1 );
+    OK( IToastNotifier_RemoveFromSchedule( notifier, recurring ) );
+}
+
+/* a 2x2 PNG made with WIC: red, green / blue, transparent */
+static const WCHAR *write_png( const WCHAR *dir )
+{
+    static WCHAR path[MAX_PATH];
+    static const BYTE pixels[16] = { 0,0,255,255, 0,255,0,255, 255,0,0,255, 0,0,0,0 };
+    IWICImagingFactory *wic = NULL;
+    IWICStream *stream = NULL;
+    IWICBitmapEncoder *encoder = NULL;
+    IWICBitmapFrameEncode *frame = NULL;
+    WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
+
+    swprintf( path, MAX_PATH, L"%s\\tiny.png", dir );
+    CoCreateInstance( &CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER, &IID_IWICImagingFactory, (void **)&wic );
+    IWICImagingFactory_CreateStream( wic, &stream );
+    IWICStream_InitializeFromFilename( stream, path, GENERIC_WRITE );
+    IWICImagingFactory_CreateEncoder( wic, &GUID_ContainerFormatPng, NULL, &encoder );
+    IWICBitmapEncoder_Initialize( encoder, (IStream *)stream, WICBitmapEncoderNoCache );
+    IWICBitmapEncoder_CreateNewFrame( encoder, &frame, NULL );
+    IWICBitmapFrameEncode_Initialize( frame, NULL );
+    IWICBitmapFrameEncode_SetSize( frame, 2, 2 );
+    IWICBitmapFrameEncode_SetPixelFormat( frame, &format );
+    OK( IWICBitmapFrameEncode_WritePixels( frame, 2, 8, sizeof(pixels), (BYTE *)pixels ) );
+    IWICBitmapFrameEncode_Commit( frame );
+    OK( IWICBitmapEncoder_Commit( encoder ) );
+    IWICBitmapFrameEncode_Release( frame );
+    IWICBitmapEncoder_Release( encoder );
+    IWICStream_Release( stream );
+    IWICImagingFactory_Release( wic );
+    return path;
+}
+
+static IRandomAccessStream *open_file_stream( const WCHAR *path )
+{
+    IAsyncOperation_IRandomAccessStream *op = NULL;
+    IRandomAccessStream *stream = NULL;
+    IStorageFile *file = NULL;
+
+    OK( file_from_path( path, NULL ) );
+    OK( IAsyncOperation_StorageFile_GetResults( file_op, &file ) );
+    OK( IStorageFile_OpenAsync( file, FileAccessMode_Read, &op ) );
+    OK( wait_async( op ) );
+    OK( IAsyncOperation_IRandomAccessStream_GetResults( op, &stream ) );
+    return stream;
+}
+
+static void test_bitmaps( const WCHAR *dir )
+{
+    IWriteableBitmapFactory *bitmaps = factory( L"Windows.UI.Xaml.Media.Imaging.WriteableBitmap", &IID_IWriteableBitmapFactory );
+    IBitmapSource *bitmap_source = NULL, *image_source = NULL;
+    IAsyncAction *action = NULL;
+    IBitmapImage *image;
+    IWriteableBitmap *bitmap = NULL;
+    IBufferByteAccess *access = NULL;
+    IBuffer *buffer = NULL;
+    const WCHAR *png = write_png( dir );
+    UINT32 length = 0;
+    INT32 width = 0, height = 0;
+    BYTE *bytes = NULL;
+
+    CHECK( IWriteableBitmapFactory_CreateInstanceWithDimensions( bitmaps, 0, 4, &bitmap ) == E_INVALIDARG );
+    OK( IWriteableBitmapFactory_CreateInstanceWithDimensions( bitmaps, 4, 3, &bitmap ) );
+    OK( IWriteableBitmap_get_PixelBuffer( bitmap, &buffer ) );
+    OK( IBuffer_get_Length( buffer, &length ) );
+    CHECK( length == 4 * 3 * 4 );
+    OK( IWriteableBitmap_Invalidate( bitmap ) );
+    OK( IWriteableBitmap_QueryInterface( bitmap, &IID_IBitmapSource, (void **)&bitmap_source ) );
+    OK( IBitmapSource_get_PixelWidth( bitmap_source, &width ) );
+    CHECK( width == 4 );
+
+    /* SetSource replaces the pixels with the picture's */
+    OK( IBitmapSource_SetSource( bitmap_source, open_file_stream( png ) ) );
+    OK( IBitmapSource_get_PixelWidth( bitmap_source, &width ) );
+    OK( IBitmapSource_get_PixelHeight( bitmap_source, &height ) );
+    CHECK( width == 2 && height == 2 );
+    IBuffer_Release( buffer );
+    OK( IWriteableBitmap_get_PixelBuffer( bitmap, &buffer ) );
+    OK( IBuffer_QueryInterface( buffer, &IID_IBufferByteAccess, (void **)&access ) );
+    OK( IBufferByteAccess_Buffer( access, &bytes ) );
+    CHECK( bytes && bytes[2] == 255 && bytes[3] == 255 );    /* red, opaque */
+    CHECK( bytes && bytes[5] == 255 );                       /* green */
+    CHECK( bytes && bytes[15] == 0 );                        /* transparent */
+
+    image = activate( L"Windows.UI.Xaml.Media.Imaging.BitmapImage", &IID_IBitmapImage );
+    OK( IBitmapImage_QueryInterface( image, &IID_IBitmapSource, (void **)&image_source ) );
+    OK( IBitmapSource_SetSourceAsync( image_source, open_file_stream( png ), &action ) );
+    OK( wait_async( action ) );
+    OK( IBitmapSource_get_PixelWidth( image_source, &width ) );
+    CHECK( width == 2 );
+}
+
+static void test_character_groupings(void)
+{
+    static const struct { const WCHAR *text, *label; } tests[] =
+    {
+        { L"apple", L"A" }, { L"Zebra", L"Z" }, { L"\x00c9t\x00e9", L"E" }, { L"\x00f8re", L"O" }, { L"2Pac", L"#" },
+        { L"!!!", L"&" }, { L"", L"&" }, { L"\x0391\x03bb\x03c6\x03b1", L"\xd83c\xdf10" },
+    };
+    ICharacterGroupings *groupings = activate( L"Windows.Globalization.Collation.CharacterGroupings", &IID_ICharacterGroupings );
+    IVectorView_CharacterGrouping *view = NULL;
+    IIterable_CharacterGrouping *iterable = NULL;
+    IIterator_CharacterGrouping *iterator = NULL;
+    ICharacterGrouping *group = NULL;
+    HSTRING label = NULL;
+    UINT32 size = 0, i, count = 0;
+    boolean has = FALSE;
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        OK( ICharacterGroupings_Lookup( groupings, hs( tests[i].text ), &label ) );
+        CHECK( !wcscmp( raw( label ), tests[i].label ) );
+    }
+    OK( ICharacterGroupings_QueryInterface( groupings, &IID_IVectorView_CharacterGrouping, (void **)&view ) );
+    OK( IVectorView_CharacterGrouping_get_Size( view, &size ) );
+    CHECK( size == 29 );
+    OK( IVectorView_CharacterGrouping_GetAt( view, 2, &group ) );
+    OK( ICharacterGrouping_get_Label( group, &label ) );
+    CHECK( !wcscmp( raw( label ), L"A" ) );
+    OK( ICharacterGroupings_QueryInterface( groupings, &IID_IIterable_CharacterGrouping, (void **)&iterable ) );
+    OK( IIterable_CharacterGrouping_First( iterable, &iterator ) );
+    for (IIterator_CharacterGrouping_get_HasCurrent( iterator, &has ); has; IIterator_CharacterGrouping_MoveNext( iterator, &has ))
+        count++;
+    CHECK( count == size );
+}
+
+static void test_xaml_statics(void)
+{
+    IFrameworkElementStatics2 *element2 = factory( L"Windows.UI.Xaml.FrameworkElement", &IID_IFrameworkElementStatics2 );
+    IFrameworkElementStatics *element = factory( L"Windows.UI.Xaml.FrameworkElement", &IID_IFrameworkElementStatics );
+    IFlyoutBaseStatics *flyout_statics = factory( L"Windows.UI.Xaml.Controls.Primitives.FlyoutBase", &IID_IFlyoutBaseStatics );
+    IFlyoutBaseFactory *flyout_factory = factory( L"Windows.UI.Xaml.Controls.Primitives.FlyoutBase", &IID_IFlyoutBaseFactory );
+    IDependencyProperty *theme = NULL, *width = NULL, *again = NULL;
+    IFlyoutBase *flyout = NULL;
+    IInspectable *inner = NULL, *unused = NULL;
+    FlyoutPlacementMode placement;
+    HSTRING name = NULL;
+
+    OK( IFrameworkElementStatics2_get_RequestedThemeProperty( element2, &theme ) );
+    CHECK( theme != NULL );
+    OK( IFrameworkElementStatics_get_WidthProperty( element, &width ) );
+    OK( IFrameworkElementStatics_get_WidthProperty( element, &again ) );
+    CHECK( width && width == again && width != theme );
+    OK( IFlyoutBaseStatics_get_PlacementProperty( flyout_statics, &again ) );
+    CHECK( again != NULL );
+
+    OK( IFlyoutBaseFactory_CreateInstance( flyout_factory, NULL, &inner, &flyout ) );
+    OK( IFlyoutBase_GetRuntimeClassName( flyout, &name ) );
+    CHECK( !wcscmp( raw( name ), L"Windows.UI.Xaml.Controls.Primitives.FlyoutBase" ) );
+    CHECK( IFlyoutBase_QueryInterface( flyout, &IID_IFlyout, (void **)&unused ) == E_NOINTERFACE );
+    OK( IFlyoutBase_put_Placement( flyout, FlyoutPlacementMode_Bottom ) );
+    OK( IFlyoutBase_get_Placement( flyout, &placement ) );
+    CHECK( placement == FlyoutPlacementMode_Bottom );
+    IFlyoutBase_Release( flyout );
+}
+
 int main( int argc, char **argv )
 {
     int port = argc > 1 ? atoi( argv[1] ) : 0;
@@ -1536,6 +1775,11 @@ int main( int argc, char **argv )
         printf( "composition\n" );
         test_composition( GetFileAttributesW( webm ) != INVALID_FILE_ATTRIBUTES ? webm : NULL );
     }
+    printf( "transitions\n" ); test_transitions();
+    printf( "scheduled toasts\n" ); test_scheduled_toasts();
+    printf( "bitmaps\n" ); test_bitmaps( dir );
+    printf( "xaml statics\n" ); test_xaml_statics();
+    printf( "character groupings\n" ); test_character_groupings();
     printf( "pickers\n" ); test_pickers( dir );
     printf( "access lists and known folders\n" ); test_access_lists( dir );
     printf( "winhttp\n" ); test_winhttp( port );

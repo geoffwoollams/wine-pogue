@@ -19,11 +19,34 @@ if [ "$(git rev-parse -q --verify "$WINE_TAG^{commit}" 2>/dev/null)" != "$(git r
     git rev-parse -q --verify "$WINE_TAG^{commit}" >/dev/null || git fetch -q --depth 1 origin tag "$WINE_TAG"
     git reset -q --hard && git clean -fdq && git checkout -q --detach "$WINE_TAG"
 fi
-if [ -z "$(git status --porcelain)" ]; then
-    info "Applying Wine patches"
-    for p in "$REPO"/patches/wine/*.patch; do git apply --index "$p" || die "patch failed: $p"; done
+# The patches are applied to a copy of the tag (build/src/wine-patched), and only the files whose content differs are
+# copied into the source tree the build uses: files a change leaves alone keep their timestamps, so make rebuilds only
+# what the changed patches touch. The source tree is updated only when it is unchanged since the last update (or the
+# bare tag): edits made in it directly are built as they are, never overwritten.
+tree_hash() {   # the git tree of a directory's working files, without touching its index
+    local index; index="$(mktemp)"
+    cp "$(git -C "$1" rev-parse --git-path index)" "$index" 2>/dev/null || true
+    GIT_INDEX_FILE="$index" git -C "$1" add -A >/dev/null 2>&1 && GIT_INDEX_FILE="$index" git -C "$1" write-tree
+    rm -f "$index"
+}
+PATCHED="$BUILD/src/wine-patched"
+STAMP="$BUILD/src/wine-patched.tree"   # the tree the source was last updated to
+[ -e "$PATCHED/.git" ] || git worktree add -q --detach "$PATCHED" HEAD
+git -C "$PATCHED" checkout -q --detach "$(git rev-parse HEAD)"
+git -C "$PATCHED" reset -q --hard
+git -C "$PATCHED" clean -fdq
+for p in "$REPO"/patches/wine/*.patch; do git -C "$PATCHED" apply "$p" || die "patch failed: $p"; done
+wanted="$(tree_hash "$PATCHED")"
+current="$(tree_hash "$BUILD/src/wine")"
+if [ "$current" = "$wanted" ]; then
+    info "Wine source matches the patches"
+    echo "$wanted" > "$STAMP"
+elif [ "$current" = "$(git rev-parse 'HEAD^{tree}')" ] || [ "$current" = "$(cat "$STAMP" 2>/dev/null)" ]; then
+    info "Updating the Wine source to the patches (changed files only)"
+    rsync -rlc --delete --exclude=/.git "$PATCHED/" "$BUILD/src/wine/"
+    echo "$wanted" > "$STAMP"
 else
-    info "Wine source already patched (git status not clean), not re-applying"
+    info "Wine source has changes that are not in patches/wine: building it as it is"
 fi
 
 # Wine's version (wine --version, winecfg) comes from git describe in the source tree: an annotated tag on the same

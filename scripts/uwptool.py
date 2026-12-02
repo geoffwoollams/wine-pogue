@@ -62,7 +62,9 @@ WINE_CLASSES = {
                     # motion sensors from a game controller: older prefixes lack the classes added after Accelerometer
                     "Windows.Devices.Sensors.Accelerometer", "Windows.Devices.Sensors.Gyrometer",
                     "Windows.Devices.Sensors.Inclinometer", "Windows.Devices.Sensors.OrientationSensor",
-                    "Windows.Devices.Sensors.SimpleOrientationSensor"],
+                    "Windows.Devices.Sensors.SimpleOrientationSensor",
+                    # Windows 8.1 games schedule toasts as they close (Minion Rush)
+                    "Windows.UI.Notifications.ScheduledToastNotification"],
 }
 
 
