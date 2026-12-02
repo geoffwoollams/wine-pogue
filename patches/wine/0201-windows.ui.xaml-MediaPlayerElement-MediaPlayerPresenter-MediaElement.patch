@@ -1,0 +1,2158 @@
+Subject: windows.ui.xaml: MediaPlayerElement, MediaPlayerPresenter and MediaElement
+
+The three elements show a Windows.Media.Playback.MediaPlayer: each new frame (through the player's private IWineMediaPlayerVideo) makes the window draw again, and the frame is drawn by Stretch like an Image, with PosterSource before there is one. MediaPlayerElement and MediaElement make a player of their own when they need one (MediaPlayerElement.SetMediaPlayer and MediaPlayerPresenter.MediaPlayer take the app's); MediaElement's properties and methods go to its player, and its routed events (MediaOpened, MediaEnded, MediaFailed, CurrentStateChanged, VolumeChanged, SeekCompleted) are raised on the UI thread through a message window. With AreTransportControlsEnabled a bar along the bottom shows the position, and the element takes the mouse or touch (a click on the bar seeks, elsewhere plays or pauses), the keyboard (Space, Enter, K, J, L, the arrows, Home, M) and a controller through XInput (A, the d-pad, the shoulder buttons, Y). The IDL declares their media types as IInspectable so that windows.ui.xaml.idl needs none of the media IDL.
+
+diff --git a/dlls/windows.ui.xaml/Makefile.in b/dlls/windows.ui.xaml/Makefile.in
+index d8f179f..f0788e5 100644
+--- a/dlls/windows.ui.xaml/Makefile.in
++++ b/dlls/windows.ui.xaml/Makefile.in
+@@ -32,6 +32,7 @@ SOURCES = \
+ 	listview.c \
+ 	main.c \
+ 	media.c \
++	mediaplayer.c \
+ 	navigation.c \
+ 	panel.c \
+ 	presenter.c \
+diff --git a/dlls/windows.ui.xaml/classes.idl b/dlls/windows.ui.xaml/classes.idl
+index 0dd8849..323874e 100644
+--- a/dlls/windows.ui.xaml/classes.idl
++++ b/dlls/windows.ui.xaml/classes.idl
+@@ -72,6 +72,9 @@ namespace Windows.UI.Xaml.Controls {
+     runtimeclass GridView;
+     runtimeclass GridViewItem;
+     runtimeclass Image;
++    runtimeclass MediaElement;
++    runtimeclass MediaPlayerElement;
++    runtimeclass MediaPlayerPresenter;
+     runtimeclass ItemsControl;
+     runtimeclass ItemsStackPanel;
+     runtimeclass ItemsWrapGrid;
+diff --git a/dlls/windows.ui.xaml/image.c b/dlls/windows.ui.xaml/image.c
+index d0b1f96..c147c1b 100644
+--- a/dlls/windows.ui.xaml/image.c
++++ b/dlls/windows.ui.xaml/image.c
+@@ -332,6 +332,12 @@ static void raise_image_event( struct event_list *list, IInspectable *sender, BO
+     if (args) IRoutedEventArgs_Release( args );
+ }
+ 
++/* a RoutedEventHandler list, or an ExceptionRoutedEventHandler one with failed, for other elements (MediaElement) */
++void raise_routed_or_exception( struct event_list *list, IInspectable *sender, BOOL failed, HSTRING message )
++{
++    raise_image_event( list, sender, failed, message );
++}
++
+ /* the Images and ImageBrushes showing a bitmap hear of its load through these */
+ struct image_listener
+ {
+diff --git a/dlls/windows.ui.xaml/main.c b/dlls/windows.ui.xaml/main.c
+index c543a46..c861485 100644
+--- a/dlls/windows.ui.xaml/main.c
++++ b/dlls/windows.ui.xaml/main.c
+@@ -70,6 +70,12 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
+         IActivationFactory_QueryInterface( slider_factory, &IID_IActivationFactory, (void **)factory );
+     if (!wcscmp( buffer, RuntimeClass_Windows_UI_Xaml_Controls_ProgressBar ))
+         IActivationFactory_QueryInterface( progress_bar_factory, &IID_IActivationFactory, (void **)factory );
++    if (!wcscmp( buffer, RuntimeClass_Windows_UI_Xaml_Controls_MediaPlayerElement ))
++        IActivationFactory_QueryInterface( media_player_element_factory, &IID_IActivationFactory, (void **)factory );
++    if (!wcscmp( buffer, RuntimeClass_Windows_UI_Xaml_Controls_MediaPlayerPresenter ))
++        IActivationFactory_QueryInterface( media_player_presenter_factory, &IID_IActivationFactory, (void **)factory );
++    if (!wcscmp( buffer, RuntimeClass_Windows_UI_Xaml_Controls_MediaElement ))
++        IActivationFactory_QueryInterface( media_element_factory, &IID_IActivationFactory, (void **)factory );
+     if (!wcscmp( buffer, RuntimeClass_Windows_UI_Xaml_Controls_Image ))
+         IActivationFactory_QueryInterface( image_factory, &IID_IActivationFactory, (void **)factory );
+     if (!wcscmp( buffer, RuntimeClass_Windows_UI_Xaml_Media_ImageBrush ))
+diff --git a/dlls/windows.ui.xaml/mediaplayer.c b/dlls/windows.ui.xaml/mediaplayer.c
+new file mode 100644
+index 0000000..b0918a7
+--- /dev/null
++++ b/dlls/windows.ui.xaml/mediaplayer.c
+@@ -0,0 +1,1645 @@
++/* Windows.UI.Xaml MediaPlayerElement, MediaPlayerPresenter and MediaElement
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <math.h>
++
++#include <stdarg.h>
++#define COBJMACROS
++#include "windef.h"
++#include "winbase.h"
++#include "objbase.h"
++#include "xinput.h"
++
++#include "private.h"
++
++/* the media interfaces' GUIDs are defined here: no other file of the DLL includes them */
++#include "initguid.h"
++#define WIDL_using_Windows_Media_Core
++#define WIDL_using_Windows_Media_Playback
++#include "windows.media.playback.h"
++#include "wine/mediaplayer.h"
++
++/* Windows.UI.Xaml.Duration's short name would rename TimeSpan's Duration member */
++#undef Duration
++typedef __x_ABI_CWindows_CUI_CXaml_CDuration XamlDuration;
++typedef __x_ABI_CWindows_CStorage_CStreams_CIRandomAccessStream RandomAccessStream;
++
++WINE_DEFAULT_DEBUG_CHANNEL(xaml);
++
++/* All three show a Windows.Media.Playback.MediaPlayer: its frames come through the player's private
++ * IWineMediaPlayerVideo, and each new one makes the window draw again. A MediaPlayerElement or MediaElement makes
++ * its own player when it needs one; a presenter shows the one it is given. The player raises its events on its own
++ * thread, so they reach MediaElement's routed events through a message window on the UI thread.
++ *
++ * With AreTransportControlsEnabled, a bar along the bottom shows the position (while paused, and for three seconds
++ * after any input) and the element takes input: a click or tap on the bar seeks there, elsewhere it plays or
++ * pauses; Space, Enter or a controller's A plays or pauses, Left and Right (or the d-pad, or the shoulder buttons
++ * for 30 seconds) seek, Up and Down change the volume, M (or Y) mutes. */
++
++enum media_kind { MEDIA_PLAYER_ELEMENT, MEDIA_PRESENTER, MEDIA_ELEMENT };
++
++enum media_event
++{
++    ME_OPENED, ME_ENDED, ME_FAILED, ME_DOWNLOAD, ME_BUFFERING, ME_STATE, ME_MARKER, ME_RATE, ME_VOLUME, ME_SEEK,
++    ME_PARTIAL_FAILURE, ME_COUNT
++};
++
++#define WM_MEDIA_FRAME (WM_USER + 1)
++#define WM_MEDIA_EVENT (WM_USER + 2)
++#define TRANSPORT_HEIGHT 48.0f
++#define INPUT_TIMER 1
++
++struct media_view
++{
++    struct xaml_element element;
++    IMediaPlayerElement IMediaPlayerElement_iface;
++    IMediaPlayerPresenter IMediaPlayerPresenter_iface;
++    IMediaElement IMediaElement_iface;
++    IMediaElement2 IMediaElement2_iface;
++    IMediaElement3 IMediaElement3_iface;
++    enum media_kind kind;
++
++    IMediaPlayer *player;
++    IWineMediaPlayerVideo *video;
++    EventRegistrationToken frame_token, tokens[ME_COUNT];
++    BOOL own_player;
++    HWND hwnd;
++
++    IInspectable *source;          /* MediaPlayerElement.Source */
++    IUriRuntimeClass *uri;         /* MediaElement.Source */
++    IImageSource *poster;
++    IInspectable *transport_controls;
++    Stretch stretch;
++    boolean autoplay, transport, full_window, stopped, real_time;
++    DOUBLE default_rate;
++    INT32 audio_category, device_type, packing_mode, render_mode;
++    struct event_list events[ME_COUNT];
++
++    BYTE *bits;
++    UINT32 bits_width, bits_height;
++    UINT64 serial;
++    DWORD last_input;
++    WORD pad_buttons;
++};
++
++static inline struct media_view *impl_from_element( struct xaml_element *element )
++{
++    return CONTAINING_RECORD( element, struct media_view, element );
++}
++
++/* ---- the player's events, on its thread: posted to the UI thread ---- */
++
++struct relay
++{
++    IUnknown IUnknown_iface;   /* followed by Invoke( sender, args ) */
++    LONG ref;
++    HWND hwnd;
++    UINT msg;
++    WPARAM code;
++};
++
++static inline struct relay *impl_from_relay( IUnknown *iface ) { return CONTAINING_RECORD( iface, struct relay, IUnknown_iface ); }
++
++static HRESULT WINAPI relay_QueryInterface( IUnknown *iface, REFIID iid, void **out )
++{
++    /* any delegate interface: the player only calls Invoke */
++    *out = iface;
++    IUnknown_AddRef( iface );
++    return S_OK;
++}
++static ULONG WINAPI relay_AddRef( IUnknown *iface ) { return InterlockedIncrement( &impl_from_relay( iface )->ref ); }
++static ULONG WINAPI relay_Release( IUnknown *iface )
++{
++    struct relay *impl = impl_from_relay( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref) free( impl );
++    return ref;
++}
++static HRESULT WINAPI relay_Invoke( IUnknown *iface, IInspectable *sender, IInspectable *args )
++{
++    struct relay *impl = impl_from_relay( iface );
++    IMediaPlayerFailedEventArgs *failed;
++    HRESULT error = S_OK;
++
++    if (impl->code == ME_FAILED && args &&
++        SUCCEEDED(IInspectable_QueryInterface( args, &IID_IMediaPlayerFailedEventArgs, (void **)&failed )))
++    {
++        IMediaPlayerFailedEventArgs_get_ExtendedErrorCode( failed, &error );
++        IMediaPlayerFailedEventArgs_Release( failed );
++    }
++    PostMessageW( impl->hwnd, impl->msg, impl->code, error );
++    return S_OK;
++}
++
++static const void *const relay_vtbl[] = { relay_QueryInterface, relay_AddRef, relay_Release, relay_Invoke };
++
++static IUnknown *relay_create( HWND hwnd, UINT msg, WPARAM code )
++{
++    struct relay *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return NULL;
++    impl->IUnknown_iface.lpVtbl = (const IUnknownVtbl *)relay_vtbl;
++    impl->ref = 1;
++    impl->hwnd = hwnd;
++    impl->msg = msg;
++    impl->code = code;
++    return &impl->IUnknown_iface;
++}
++
++static void raise_media_event( struct media_view *impl, enum media_event event, HRESULT error )
++{
++    WCHAR message[64];
++    HSTRING str = NULL;
++
++    if (event == ME_FAILED)
++    {
++        swprintf( message, ARRAY_SIZE(message), L"MF_MEDIA_ENGINE_ERR_SRC_NOT_SUPPORTED : HRESULT - 0x%08lX", error );
++        WindowsCreateString( message, wcslen( message ), &str );
++    }
++    /* MarkerReached, RateChanged and PartialMediaFailureDetected take arguments of their own: never raised */
++    if (event == ME_MARKER || event == ME_RATE || event == ME_PARTIAL_FAILURE) return;
++    raise_routed_or_exception( &impl->events[event], impl->element.outer, event == ME_FAILED, str );
++    WindowsDeleteString( str );
++}
++
++static LRESULT CALLBACK media_wndproc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam );
++
++static HWND media_window( struct media_view *impl )
++{
++    static const WCHAR class_name[] = L"__wine_xaml_media";
++    static ATOM atom;
++
++    if (impl->hwnd) return impl->hwnd;
++    if (!atom)
++    {
++        WNDCLASSW wc = { 0 };
++        wc.lpfnWndProc = media_wndproc;
++        wc.hInstance = GetModuleHandleW( NULL );
++        wc.lpszClassName = class_name;
++        atom = RegisterClassW( &wc );
++    }
++    impl->hwnd = CreateWindowExW( 0, class_name, NULL, 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, GetModuleHandleW( NULL ), NULL );
++    if (impl->hwnd) SetWindowLongPtrW( impl->hwnd, GWLP_USERDATA, (LONG_PTR)impl );
++    return impl->hwnd;
++}
++
++static void update_input_timer( struct media_view *impl )
++{
++    if (!media_window( impl )) return;
++    if (impl->transport && impl->player) SetTimer( impl->hwnd, INPUT_TIMER, 50, NULL );
++    else KillTimer( impl->hwnd, INPUT_TIMER );
++}
++
++static void detach_player( struct media_view *impl )
++{
++    IMediaPlaybackSession *session = NULL;
++    IMediaPlayer3 *player3;
++    UINT i;
++
++    if (!impl->player) return;
++    if (impl->video)
++    {
++        IWineMediaPlayerVideo_RemoveFrameHandler( impl->video, impl->frame_token );
++        IWineMediaPlayerVideo_Release( impl->video );
++        impl->video = NULL;
++    }
++    if (SUCCEEDED(IMediaPlayer_QueryInterface( impl->player, &IID_IMediaPlayer3, (void **)&player3 )))
++    {
++        IMediaPlayer3_get_PlaybackSession( player3, &session );
++        IMediaPlayer3_Release( player3 );
++    }
++    for (i = 0; i < ME_COUNT; i++)
++    {
++        if (!impl->tokens[i].value) continue;
++        switch (i)
++        {
++        case ME_OPENED: IMediaPlayer_remove_MediaOpened( impl->player, impl->tokens[i] ); break;
++        case ME_ENDED: IMediaPlayer_remove_MediaEnded( impl->player, impl->tokens[i] ); break;
++        case ME_FAILED: IMediaPlayer_remove_MediaFailed( impl->player, impl->tokens[i] ); break;
++        case ME_STATE: IMediaPlayer_remove_CurrentStateChanged( impl->player, impl->tokens[i] ); break;
++        case ME_VOLUME: IMediaPlayer_remove_VolumeChanged( impl->player, impl->tokens[i] ); break;
++        case ME_SEEK: if (session) IMediaPlaybackSession_remove_SeekCompleted( session, impl->tokens[i] ); break;
++        }
++        impl->tokens[i].value = 0;
++    }
++    if (session) IMediaPlaybackSession_Release( session );
++    /* a player of our own stops with the element */
++    if (impl->own_player) IMediaPlayer_Pause( impl->player );
++    IMediaPlayer_Release( impl->player );
++    impl->player = NULL;
++    impl->own_player = FALSE;
++}
++
++static void attach_player( struct media_view *impl, IMediaPlayer *player, BOOL own )
++{
++    IMediaPlaybackSession *session = NULL;
++    IMediaPlayer3 *player3;
++    IUnknown *relay;
++    HWND hwnd;
++
++    if (player == impl->player) return;
++    detach_player( impl );
++    if (!player) { update_input_timer( impl ); window_invalidate(); return; }
++    IMediaPlayer_AddRef( (impl->player = player) );
++    impl->own_player = own;
++    if (!(hwnd = media_window( impl ))) return;
++
++    if (SUCCEEDED(IMediaPlayer_QueryInterface( player, &IID_IWineMediaPlayerVideo, (void **)&impl->video )) &&
++        (relay = relay_create( hwnd, WM_MEDIA_FRAME, 0 )))
++    {
++        IWineMediaPlayerVideo_AddFrameHandler( impl->video, relay, &impl->frame_token );
++        IUnknown_Release( relay );
++    }
++    else if (!impl->video) FIXME( "player %p is not wine-uwp's; its video can't be shown.\n", player );
++
++    /* MediaElement's routed events */
++    if (impl->kind == MEDIA_ELEMENT)
++    {
++#define RELAY( event, add ) \
++        if ((relay = relay_create( hwnd, WM_MEDIA_EVENT, event ))) { add; IUnknown_Release( relay ); }
++        RELAY( ME_OPENED, IMediaPlayer_add_MediaOpened( player, (void *)relay, &impl->tokens[ME_OPENED] ) )
++        RELAY( ME_ENDED, IMediaPlayer_add_MediaEnded( player, (void *)relay, &impl->tokens[ME_ENDED] ) )
++        RELAY( ME_FAILED, IMediaPlayer_add_MediaFailed( player, (void *)relay, &impl->tokens[ME_FAILED] ) )
++        RELAY( ME_STATE, IMediaPlayer_add_CurrentStateChanged( player, (void *)relay, &impl->tokens[ME_STATE] ) )
++        RELAY( ME_VOLUME, IMediaPlayer_add_VolumeChanged( player, (void *)relay, &impl->tokens[ME_VOLUME] ) )
++        if (SUCCEEDED(IMediaPlayer_QueryInterface( player, &IID_IMediaPlayer3, (void **)&player3 )))
++        {
++            IMediaPlayer3_get_PlaybackSession( player3, &session );
++            IMediaPlayer3_Release( player3 );
++        }
++        if (session)
++        {
++            RELAY( ME_SEEK, IMediaPlaybackSession_add_SeekCompleted( session, (void *)relay, &impl->tokens[ME_SEEK] ) )
++            IMediaPlaybackSession_Release( session );
++        }
++#undef RELAY
++    }
++    update_input_timer( impl );
++    window_invalidate();
++}
++
++/* the player, made first when the element needs one of its own */
++static IMediaPlayer *view_player( struct media_view *impl )
++{
++    static const WCHAR name[] = L"Windows.Media.Playback.MediaPlayer";
++    IInspectable *object;
++    IMediaPlayer *player;
++    HSTRING str;
++
++    if (impl->player || impl->kind == MEDIA_PRESENTER) return impl->player;
++    if (FAILED(WindowsCreateString( name, wcslen( name ), &str ))) return NULL;
++    if (SUCCEEDED(RoActivateInstance( str, &object )))
++    {
++        if (SUCCEEDED(IInspectable_QueryInterface( object, &IID_IMediaPlayer, (void **)&player )))
++        {
++            IMediaPlayer_put_AutoPlay( player, impl->autoplay );
++            attach_player( impl, player, TRUE );
++            IMediaPlayer_Release( player );
++        }
++        IInspectable_Release( object );
++    }
++    WindowsDeleteString( str );
++    return impl->player;
++}
++
++static IMediaPlaybackSession *view_session( struct media_view *impl )
++{
++    IMediaPlaybackSession *session = NULL;
++    IMediaPlayer3 *player3;
++
++    if (!view_player( impl )) return NULL;
++    if (SUCCEEDED(IMediaPlayer_QueryInterface( impl->player, &IID_IMediaPlayer3, (void **)&player3 )))
++    {
++        IMediaPlayer3_get_PlaybackSession( player3, &session );
++        IMediaPlayer3_Release( player3 );
++    }
++    return session;
++}
++
++/* ---- transport controls ---- */
++
++static void toggle_play( struct media_view *impl )
++{
++    MediaPlayerState state = MediaPlayerState_Closed;
++
++    if (!view_player( impl )) return;
++    IMediaPlayer_get_CurrentState( impl->player, &state );
++    if (state == MediaPlayerState_Playing) IMediaPlayer_Pause( impl->player );
++    else IMediaPlayer_Play( impl->player );
++    impl->stopped = FALSE;
++}
++
++static void seek_by( struct media_view *impl, INT64 delta )
++{
++    TimeSpan position, duration;
++
++    if (!view_player( impl )) return;
++    IMediaPlayer_get_Position( impl->player, &position );
++    IMediaPlayer_get_NaturalDuration( impl->player, &duration );
++    position.Duration = max( 0, position.Duration + delta );
++    if (duration.Duration > 0) position.Duration = min( position.Duration, duration.Duration );
++    IMediaPlayer_put_Position( impl->player, position );
++}
++
++static void volume_by( struct media_view *impl, DOUBLE delta )
++{
++    DOUBLE volume = 1.0;
++
++    if (!view_player( impl )) return;
++    IMediaPlayer_get_Volume( impl->player, &volume );
++    IMediaPlayer_put_Volume( impl->player, min( 1.0, max( 0.0, volume + delta ) ) );
++}
++
++static void toggle_mute( struct media_view *impl )
++{
++    boolean muted = FALSE;
++
++    if (!view_player( impl )) return;
++    IMediaPlayer_get_IsMuted( impl->player, &muted );
++    IMediaPlayer_put_IsMuted( impl->player, !muted );
++}
++
++static void transport_input( struct media_view *impl )
++{
++    impl->last_input = GetTickCount();
++    window_invalidate();
++}
++
++/* the controller: the first one connected, through xinput (loaded when first wanted) */
++static DWORD (WINAPI *pXInputGetState)( DWORD, XINPUT_STATE * );
++
++static void poll_pad( struct media_view *impl )
++{
++    static BOOL loaded;
++    XINPUT_STATE state;
++    WORD pressed;
++    DWORD i;
++
++    if (!loaded)
++    {
++        HMODULE module = LoadLibraryW( L"xinput1_4.dll" );
++        if (module) pXInputGetState = (void *)GetProcAddress( module, "XInputGetState" );
++        loaded = TRUE;
++    }
++    if (!pXInputGetState) return;
++    for (i = 0; i < XUSER_MAX_COUNT; i++) if (!pXInputGetState( i, &state )) break;
++    if (i == XUSER_MAX_COUNT) { impl->pad_buttons = 0; return; }
++    pressed = state.Gamepad.wButtons & ~impl->pad_buttons;
++    impl->pad_buttons = state.Gamepad.wButtons;
++    if (!pressed || !impl->element.parent) return;
++    /* only while the app's window is the active one */
++    if (!GetForegroundWindow() || GetWindowThreadProcessId( GetForegroundWindow(), NULL ) != GetCurrentThreadId()) return;
++
++    if (pressed & XINPUT_GAMEPAD_A) toggle_play( impl );
++    if (pressed & XINPUT_GAMEPAD_DPAD_LEFT) seek_by( impl, -100000000 );
++    if (pressed & XINPUT_GAMEPAD_DPAD_RIGHT) seek_by( impl, 100000000 );
++    if (pressed & XINPUT_GAMEPAD_LEFT_SHOULDER) seek_by( impl, -300000000 );
++    if (pressed & XINPUT_GAMEPAD_RIGHT_SHOULDER) seek_by( impl, 300000000 );
++    if (pressed & XINPUT_GAMEPAD_DPAD_UP) volume_by( impl, 0.1 );
++    if (pressed & XINPUT_GAMEPAD_DPAD_DOWN) volume_by( impl, -0.1 );
++    if (pressed & XINPUT_GAMEPAD_Y) toggle_mute( impl );
++    transport_input( impl );
++}
++
++static LRESULT CALLBACK media_wndproc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
++{
++    struct media_view *impl = (struct media_view *)GetWindowLongPtrW( hwnd, GWLP_USERDATA );
++
++    if (!impl) return DefWindowProcW( hwnd, msg, wparam, lparam );
++    switch (msg)
++    {
++    case WM_MEDIA_FRAME:
++        window_invalidate();
++        return 0;
++    case WM_MEDIA_EVENT:
++        if (wparam == ME_STATE) window_invalidate();
++        raise_media_event( impl, wparam, lparam );
++        return 0;
++    case WM_TIMER:
++        if (wparam == INPUT_TIMER) poll_pad( impl );
++        return 0;
++    }
++    return DefWindowProcW( hwnd, msg, wparam, lparam );
++}
++
++/* ---- the element ---- */
++
++static HRESULT media_query_interface( struct xaml_element *element, REFIID iid, void **out )
++{
++    struct media_view *impl = impl_from_element( element );
++
++    if (impl->kind == MEDIA_PLAYER_ELEMENT && IsEqualGUID( iid, &IID_IMediaPlayerElement )) *out = &impl->IMediaPlayerElement_iface;
++    else if (impl->kind == MEDIA_PRESENTER && IsEqualGUID( iid, &IID_IMediaPlayerPresenter )) *out = &impl->IMediaPlayerPresenter_iface;
++    else if (impl->kind == MEDIA_ELEMENT && IsEqualGUID( iid, &IID_IMediaElement )) *out = &impl->IMediaElement_iface;
++    else if (impl->kind == MEDIA_ELEMENT && IsEqualGUID( iid, &IID_IMediaElement2 )) *out = &impl->IMediaElement2_iface;
++    else if (impl->kind == MEDIA_ELEMENT && IsEqualGUID( iid, &IID_IMediaElement3 )) *out = &impl->IMediaElement3_iface;
++    else return E_NOINTERFACE;
++    IInspectable_AddRef( (IInspectable *)*out );
++    return S_OK;
++}
++
++/* the newest frame, kept for drawing */
++static BOOL view_frame( struct media_view *impl, struct image_pixels *pixels )
++{
++    UINT32 width, height;
++    UINT64 serial;
++    BYTE *bits;
++
++    if (!impl->video || FAILED(IWineMediaPlayerVideo_GetFrameInfo( impl->video, &width, &height, &serial )) || !width || !height)
++        return FALSE;
++    if (serial != impl->serial || width != impl->bits_width || height != impl->bits_height)
++    {
++        if (width * height != impl->bits_width * impl->bits_height)
++        {
++            if (!(bits = realloc( impl->bits, (size_t)width * height * 4 ))) return FALSE;
++            impl->bits = bits;
++        }
++        impl->bits_width = width;
++        impl->bits_height = height;
++        if (IWineMediaPlayerVideo_CopyFrame( impl->video, impl->bits, width * 4, width, height ) != S_OK) return FALSE;
++        impl->serial = serial;
++    }
++    pixels->width = width;
++    pixels->height = height;
++    pixels->stride = width * 4;
++    pixels->bits = impl->bits;
++    return TRUE;
++}
++
++static BOOL natural_size( struct media_view *impl, float *w, float *h )
++{
++    IMediaPlaybackSession *session;
++    struct image_pixels pixels;
++    UINT32 width = 0, height = 0;
++
++    if (impl->player && (session = view_session( impl )))
++    {
++        IMediaPlaybackSession_get_NaturalVideoWidth( session, &width );
++        IMediaPlaybackSession_get_NaturalVideoHeight( session, &height );
++        IMediaPlaybackSession_Release( session );
++    }
++    if (width && height) { *w = width; *h = height; return TRUE; }
++    if (impl->poster && image_source_pixels( (IInspectable *)impl->poster, &pixels ))
++    {
++        *w = pixels.width;
++        *h = pixels.height;
++        return TRUE;
++    }
++    return FALSE;
++}
++
++static void media_measure( struct xaml_element *element, struct layout_context *ctx, float avail_width, float avail_height,
++                           float *width, float *height )
++{
++    struct media_view *impl = impl_from_element( element );
++    struct layout_rect box = { 0, 0, avail_width, avail_height }, dest;
++    float iw, ih;
++
++    *width = *height = 0;
++    if (!natural_size( impl, &iw, &ih )) return;
++    if (isinf( avail_width ) && isinf( avail_height )) { *width = iw; *height = ih; return; }
++    if (isinf( box.width )) box.width = box.height * iw / ih;
++    if (isinf( box.height )) box.height = box.width * ih / iw;
++    if (impl->stretch == Stretch_Fill || impl->stretch == Stretch_UniformToFill)
++    {
++        *width = isinf( avail_width ) ? iw : box.width;
++        *height = isinf( avail_height ) ? ih : box.height;
++        return;
++    }
++    image_place( impl->stretch, 1, 1, iw, ih, &box, &dest );
++    *width = dest.width;
++    *height = dest.height;
++}
++
++static void media_arrange( struct xaml_element *element, struct layout_context *ctx )
++{
++}
++
++static void draw_transport( struct media_view *impl, struct layout_context *ctx )
++{
++    const struct layout_rect *b = &impl->element.bounds;
++    struct layout_rect bar, r;
++    MediaPlayerState state = MediaPlayerState_Closed;
++    TimeSpan position = {0}, duration = {0};
++    Color back = { 0x99, 0, 0, 0 }, track = { 0x66, 0xff, 0xff, 0xff }, fill = { 0xff, 0xff, 0xff, 0xff };
++    float x, y, h, fraction = 0;
++    int i;
++
++    if (!impl->transport || !impl->player || b->height < TRANSPORT_HEIGHT) return;
++    IMediaPlayer_get_CurrentState( impl->player, &state );
++    if (state == MediaPlayerState_Playing && GetTickCount() - impl->last_input > 3000) return;
++    IMediaPlayer_get_Position( impl->player, &position );
++    IMediaPlayer_get_NaturalDuration( impl->player, &duration );
++    if (duration.Duration > 0) fraction = min( 1.0f, (float)position.Duration / duration.Duration );
++
++    bar.x = b->x;
++    bar.y = b->y + b->height - TRANSPORT_HEIGHT;
++    bar.width = b->width;
++    bar.height = TRANSPORT_HEIGHT;
++    element_fill_argb( ctx, &bar, back );
++
++    /* play (a triangle of thin bars) or pause (two bars) */
++    x = bar.x + 16;
++    y = bar.y + 14;
++    h = 20;
++    if (state == MediaPlayerState_Playing)
++    {
++        r.x = x; r.y = y; r.width = 6; r.height = h; element_fill_argb( ctx, &r, fill );
++        r.x = x + 11; element_fill_argb( ctx, &r, fill );
++    }
++    else for (i = 0; i < 9; i++)
++    {
++        r.x = x + i * 2; r.width = 2;
++        r.y = y + i * h / 18; r.height = h - 2 * i * h / 18;
++        element_fill_argb( ctx, &r, fill );
++    }
++
++    /* the seek bar */
++    r.x = bar.x + 48;
++    r.width = max( 0.0f, bar.width - 64 );
++    r.y = bar.y + TRANSPORT_HEIGHT / 2 - 2;
++    r.height = 4;
++    element_fill_argb( ctx, &r, track );
++    r.width *= fraction;
++    element_fill_argb( ctx, &r, fill );
++    /* a dot when paused, so a controller user sees where they are */
++    if (r.width + r.x > r.x)
++    {
++        struct layout_rect dot = { r.x + r.width - 6, r.y - 4, 12, 12 };
++        element_fill_argb( ctx, &dot, fill );
++    }
++}
++
++static void media_render( struct xaml_element *element, struct layout_context *ctx )
++{
++    struct media_view *impl = impl_from_element( element );
++    struct image_pixels pixels;
++    struct layout_rect dest;
++    BOOL clip;
++
++    if (view_frame( impl, &pixels ) ||
++        (impl->poster && image_source_pixels( (IInspectable *)impl->poster, &pixels )))
++    {
++        image_place( impl->stretch, 1, 1, pixels.width, pixels.height, &element->bounds, &dest );
++        clip = dest.width > element->bounds.width + 0.5f || dest.height > element->bounds.height + 0.5f;
++        if (clip && ctx->rt) d2d_push_clip( ctx, &element->bounds );
++        draw_image( ctx, &pixels, &dest, 1.0f );
++        if (clip && ctx->rt) d2d_pop_clip( ctx );
++    }
++    draw_transport( impl, ctx );
++}
++
++static BOOL media_hit_self( struct xaml_element *element, float x, float y )
++{
++    return impl_from_element( element )->transport;
++}
++
++static void media_pointer( struct xaml_element *element, UINT msg, float x, float y )
++{
++    struct media_view *impl = impl_from_element( element );
++    const struct layout_rect *b = &element->bounds;
++    TimeSpan duration = {0}, position;
++    float left = b->x + 48, width = b->width - 64;
++
++    if (!impl->transport) return;
++    transport_input( impl );
++    if (msg != WM_LBUTTONUP || !view_player( impl )) return;
++    if (y >= b->y + b->height - TRANSPORT_HEIGHT && x >= left - 8 && width > 0)
++    {
++        IMediaPlayer_get_NaturalDuration( impl->player, &duration );
++        position.Duration = (INT64)(duration.Duration * min( 1.0f, max( 0.0f, (x - left) / width ) ));
++        if (duration.Duration > 0) IMediaPlayer_put_Position( impl->player, position );
++    }
++    else toggle_play( impl );
++}
++
++static BOOL media_focusable( struct xaml_element *element )
++{
++    return impl_from_element( element )->transport;
++}
++
++static BOOL media_key( struct xaml_element *element, BOOL down, WPARAM vk )
++{
++    struct media_view *impl = impl_from_element( element );
++
++    if (!impl->transport || !down) return FALSE;
++    switch (vk)
++    {
++    case VK_SPACE: case VK_RETURN: case 'K': toggle_play( impl ); break;
++    case VK_LEFT: case 'J': seek_by( impl, -100000000 ); break;
++    case VK_RIGHT: case 'L': seek_by( impl, 100000000 ); break;
++    case VK_UP: volume_by( impl, 0.1 ); break;
++    case VK_DOWN: volume_by( impl, -0.1 ); break;
++    case 'M': toggle_mute( impl ); break;
++    case VK_HOME: seek_by( impl, -(INT64)1 << 62 ); break;
++    default: return FALSE;
++    }
++    transport_input( impl );
++    return TRUE;
++}
++
++static void media_destroy( struct xaml_element *element )
++{
++    struct media_view *impl = impl_from_element( element );
++    UINT i;
++
++    detach_player( impl );
++    if (impl->hwnd) DestroyWindow( impl->hwnd );
++    if (impl->source) IInspectable_Release( impl->source );
++    if (impl->uri) IUriRuntimeClass_Release( impl->uri );
++    if (impl->poster) IImageSource_Release( impl->poster );
++    if (impl->transport_controls) IInspectable_Release( impl->transport_controls );
++    for (i = 0; i < ME_COUNT; i++) event_list_clear( &impl->events[i] );
++    free( impl->bits );
++    free( impl );
++}
++
++static const struct element_ops media_ops =
++{
++    .query_interface = media_query_interface,
++    .measure = media_measure,
++    .arrange = media_arrange,
++    .render = media_render,
++    .hit_self = media_hit_self,
++    .pointer = media_pointer,
++    .destroy = media_destroy,
++    .focusable = media_focusable,
++    .key = media_key,
++};
++
++/* properties shared by all three */
++
++static HRESULT set_transport( struct media_view *impl, boolean value )
++{
++    impl->transport = value;
++    if (value) view_player( impl );
++    update_input_timer( impl );
++    window_invalidate();
++    return S_OK;
++}
++
++static HRESULT set_poster( struct media_view *impl, IImageSource *value )
++{
++    if (value) IImageSource_AddRef( value );
++    if (impl->poster) IImageSource_Release( impl->poster );
++    impl->poster = value;
++    window_invalidate();
++    return S_OK;
++}
++
++static HRESULT set_autoplay( struct media_view *impl, boolean value )
++{
++    impl->autoplay = value;
++    if (impl->player && impl->own_player) IMediaPlayer_put_AutoPlay( impl->player, value );
++    return S_OK;
++}
++
++static HRESULT set_playback_source( struct media_view *impl, IInspectable *source )
++{
++    IMediaPlayerSource2 *player_source;
++    HRESULT hr;
++
++    if (!view_player( impl )) return E_FAIL;
++    if (FAILED(hr = IMediaPlayer_QueryInterface( impl->player, &IID_IMediaPlayerSource2, (void **)&player_source ))) return hr;
++    hr = IMediaPlayerSource2_put_Source( player_source, (IMediaPlaybackSource *)source );
++    IMediaPlayerSource2_Release( player_source );
++    impl->stopped = FALSE;
++    return hr;
++}
++
++/* ---- IMediaPlayerElement ---- */
++
++DEFINE_IINSPECTABLE_( mpe, IMediaPlayerElement, struct media_view, impl_from_IMediaPlayerElement, IMediaPlayerElement_iface,
++                      impl->element.outer )
++
++static HRESULT WINAPI mpe_get_Source( IMediaPlayerElement *iface, IInspectable **value )
++{
++    struct media_view *impl = impl_from_IMediaPlayerElement( iface );
++    if ((*value = impl->source)) IInspectable_AddRef( *value );
++    return S_OK;
++}
++
++static HRESULT WINAPI mpe_put_Source( IMediaPlayerElement *iface, IInspectable *value )
++{
++    struct media_view *impl = impl_from_IMediaPlayerElement( iface );
++    IInspectable *source = NULL;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (value && FAILED(IInspectable_QueryInterface( value, &IID_IMediaPlaybackSource, (void **)&source ))) return E_INVALIDARG;
++    if (impl->source) IInspectable_Release( impl->source );
++    impl->source = source;
++    element_mark_local( &impl->element, L"Source" );
++    return set_playback_source( impl, source );
++}
++
++static HRESULT WINAPI mpe_get_TransportControls( IMediaPlayerElement *iface, IInspectable **value )
++{
++    struct media_view *impl = impl_from_IMediaPlayerElement( iface );
++    if ((*value = impl->transport_controls)) IInspectable_AddRef( *value );
++    return S_OK;
++}
++
++static HRESULT WINAPI mpe_put_TransportControls( IMediaPlayerElement *iface, IInspectable *value )
++{
++    struct media_view *impl = impl_from_IMediaPlayerElement( iface );
++
++    FIXME( "iface %p, value %p: custom transport controls are kept but the built-in bar is drawn.\n", iface, value );
++    if (value) IInspectable_AddRef( value );
++    if (impl->transport_controls) IInspectable_Release( impl->transport_controls );
++    impl->transport_controls = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI mpe_get_AreTransportControlsEnabled( IMediaPlayerElement *iface, boolean *value )
++{
++    *value = impl_from_IMediaPlayerElement( iface )->transport;
++    return S_OK;
++}
++
++static HRESULT WINAPI mpe_put_AreTransportControlsEnabled( IMediaPlayerElement *iface, boolean value )
++{
++    return set_transport( impl_from_IMediaPlayerElement( iface ), value );
++}
++
++static HRESULT WINAPI mpe_get_PosterSource( IMediaPlayerElement *iface, IImageSource **value )
++{
++    struct media_view *impl = impl_from_IMediaPlayerElement( iface );
++    if ((*value = impl->poster)) IImageSource_AddRef( *value );
++    return S_OK;
++}
++
++static HRESULT WINAPI mpe_put_PosterSource( IMediaPlayerElement *iface, IImageSource *value )
++{
++    return set_poster( impl_from_IMediaPlayerElement( iface ), value );
++}
++
++static HRESULT WINAPI mpe_get_Stretch( IMediaPlayerElement *iface, Stretch *value )
++{
++    *value = impl_from_IMediaPlayerElement( iface )->stretch;
++    return S_OK;
++}
++
++static HRESULT WINAPI mpe_put_Stretch( IMediaPlayerElement *iface, Stretch value )
++{
++    impl_from_IMediaPlayerElement( iface )->stretch = value;
++    window_invalidate();
++    return S_OK;
++}
++
++static HRESULT WINAPI mpe_get_AutoPlay( IMediaPlayerElement *iface, boolean *value )
++{
++    *value = impl_from_IMediaPlayerElement( iface )->autoplay;
++    return S_OK;
++}
++
++static HRESULT WINAPI mpe_put_AutoPlay( IMediaPlayerElement *iface, boolean value )
++{
++    return set_autoplay( impl_from_IMediaPlayerElement( iface ), value );
++}
++
++static HRESULT WINAPI mpe_get_IsFullWindow( IMediaPlayerElement *iface, boolean *value )
++{
++    *value = impl_from_IMediaPlayerElement( iface )->full_window;
++    return S_OK;
++}
++
++static HRESULT WINAPI mpe_put_IsFullWindow( IMediaPlayerElement *iface, boolean value )
++{
++    if (value) FIXME( "iface %p: full window mode not supported.\n", iface );
++    impl_from_IMediaPlayerElement( iface )->full_window = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI mpe_get_MediaPlayer( IMediaPlayerElement *iface, IInspectable **value )
++{
++    struct media_view *impl = impl_from_IMediaPlayerElement( iface );
++    if ((*value = (IInspectable *)impl->player)) IInspectable_AddRef( *value );
++    return S_OK;
++}
++
++static HRESULT WINAPI mpe_SetMediaPlayer( IMediaPlayerElement *iface, IInspectable *value )
++{
++    struct media_view *impl = impl_from_IMediaPlayerElement( iface );
++    IMediaPlayer *player = NULL;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (value && FAILED(IInspectable_QueryInterface( value, &IID_IMediaPlayer, (void **)&player ))) return E_INVALIDARG;
++    attach_player( impl, player, FALSE );
++    if (player) IMediaPlayer_Release( player );
++    /* the element's Source goes to the player it is given */
++    if (impl->source && impl->player) set_playback_source( impl, impl->source );
++    return S_OK;
++}
++
++static const struct IMediaPlayerElementVtbl mpe_vtbl =
++{
++    mpe_QueryInterface, mpe_AddRef, mpe_Release, mpe_GetIids, mpe_GetRuntimeClassName, mpe_GetTrustLevel,
++    mpe_get_Source, mpe_put_Source, mpe_get_TransportControls, mpe_put_TransportControls,
++    mpe_get_AreTransportControlsEnabled, mpe_put_AreTransportControlsEnabled, mpe_get_PosterSource, mpe_put_PosterSource,
++    mpe_get_Stretch, mpe_put_Stretch, mpe_get_AutoPlay, mpe_put_AutoPlay, mpe_get_IsFullWindow, mpe_put_IsFullWindow,
++    mpe_get_MediaPlayer, mpe_SetMediaPlayer,
++};
++
++/* ---- IMediaPlayerPresenter ---- */
++
++DEFINE_IINSPECTABLE_( mpp, IMediaPlayerPresenter, struct media_view, impl_from_IMediaPlayerPresenter,
++                      IMediaPlayerPresenter_iface, impl->element.outer )
++
++static HRESULT WINAPI mpp_get_MediaPlayer( IMediaPlayerPresenter *iface, IInspectable **value )
++{
++    struct media_view *impl = impl_from_IMediaPlayerPresenter( iface );
++    if ((*value = (IInspectable *)impl->player)) IInspectable_AddRef( *value );
++    return S_OK;
++}
++
++static HRESULT WINAPI mpp_put_MediaPlayer( IMediaPlayerPresenter *iface, IInspectable *value )
++{
++    struct media_view *impl = impl_from_IMediaPlayerPresenter( iface );
++    IMediaPlayer *player = NULL;
++
++    if (value && FAILED(IInspectable_QueryInterface( value, &IID_IMediaPlayer, (void **)&player ))) return E_INVALIDARG;
++    attach_player( impl, player, FALSE );
++    if (player) IMediaPlayer_Release( player );
++    return S_OK;
++}
++
++static HRESULT WINAPI mpp_get_Stretch( IMediaPlayerPresenter *iface, Stretch *value )
++{
++    *value = impl_from_IMediaPlayerPresenter( iface )->stretch;
++    return S_OK;
++}
++
++static HRESULT WINAPI mpp_put_Stretch( IMediaPlayerPresenter *iface, Stretch value )
++{
++    impl_from_IMediaPlayerPresenter( iface )->stretch = value;
++    window_invalidate();
++    return S_OK;
++}
++
++static HRESULT WINAPI mpp_get_IsFullWindow( IMediaPlayerPresenter *iface, boolean *value )
++{
++    *value = impl_from_IMediaPlayerPresenter( iface )->full_window;
++    return S_OK;
++}
++
++static HRESULT WINAPI mpp_put_IsFullWindow( IMediaPlayerPresenter *iface, boolean value )
++{
++    impl_from_IMediaPlayerPresenter( iface )->full_window = value;
++    return S_OK;
++}
++
++static const struct IMediaPlayerPresenterVtbl mpp_vtbl =
++{
++    mpp_QueryInterface, mpp_AddRef, mpp_Release, mpp_GetIids, mpp_GetRuntimeClassName, mpp_GetTrustLevel,
++    mpp_get_MediaPlayer, mpp_put_MediaPlayer, mpp_get_Stretch, mpp_put_Stretch, mpp_get_IsFullWindow, mpp_put_IsFullWindow,
++};
++
++/* ---- IMediaElement ---- */
++
++DEFINE_IINSPECTABLE_( me, IMediaElement, struct media_view, impl_from_IMediaElement, IMediaElement_iface, impl->element.outer )
++
++#define ME_PLAYER( impl ) if (!view_player( impl )) return E_FAIL
++
++static HRESULT WINAPI me_get_PosterSource( IMediaElement *iface, IImageSource **value )
++{
++    struct media_view *impl = impl_from_IMediaElement( iface );
++    if ((*value = impl->poster)) IImageSource_AddRef( *value );
++    return S_OK;
++}
++
++static HRESULT WINAPI me_put_PosterSource( IMediaElement *iface, IImageSource *value )
++{
++    return set_poster( impl_from_IMediaElement( iface ), value );
++}
++
++static HRESULT WINAPI me_get_Source( IMediaElement *iface, IUriRuntimeClass **value )
++{
++    struct media_view *impl = impl_from_IMediaElement( iface );
++    if ((*value = impl->uri)) IUriRuntimeClass_AddRef( *value );
++    return S_OK;
++}
++
++static HRESULT WINAPI me_put_Source( IMediaElement *iface, IUriRuntimeClass *value )
++{
++    struct media_view *impl = impl_from_IMediaElement( iface );
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++    ME_PLAYER( impl );
++    if (value) IUriRuntimeClass_AddRef( value );
++    if (impl->uri) IUriRuntimeClass_Release( impl->uri );
++    impl->uri = value;
++    impl->stopped = FALSE;
++    element_mark_local( &impl->element, L"Source" );
++    return IMediaPlayer_SetUriSource( impl->player, value );
++}
++
++static HRESULT WINAPI me_get_IsMuted( IMediaElement *iface, boolean *value )
++{
++    struct media_view *impl = impl_from_IMediaElement( iface );
++    ME_PLAYER( impl );
++    return IMediaPlayer_get_IsMuted( impl->player, value );
++}
++
++static HRESULT WINAPI me_put_IsMuted( IMediaElement *iface, boolean value )
++{
++    struct media_view *impl = impl_from_IMediaElement( iface );
++    ME_PLAYER( impl );
++    return IMediaPlayer_put_IsMuted( impl->player, value );
++}
++
++static HRESULT WINAPI me_get_IsAudioOnly( IMediaElement *iface, boolean *value )
++{
++    struct media_view *impl = impl_from_IMediaElement( iface );
++    float w, h;
++    *value = !natural_size( impl, &w, &h );
++    return S_OK;
++}
++
++static HRESULT WINAPI me_get_AutoPlay( IMediaElement *iface, boolean *value )
++{
++    *value = impl_from_IMediaElement( iface )->autoplay;
++    return S_OK;
++}
++
++static HRESULT WINAPI me_put_AutoPlay( IMediaElement *iface, boolean value )
++{
++    return set_autoplay( impl_from_IMediaElement( iface ), value );
++}
++
++static HRESULT WINAPI me_get_Volume( IMediaElement *iface, DOUBLE *value )
++{
++    struct media_view *impl = impl_from_IMediaElement( iface );
++    ME_PLAYER( impl );
++    return IMediaPlayer_get_Volume( impl->player, value );
++}
++
++static HRESULT WINAPI me_put_Volume( IMediaElement *iface, DOUBLE value )
++{
++    struct media_view *impl = impl_from_IMediaElement( iface );
++    ME_PLAYER( impl );
++    return IMediaPlayer_put_Volume( impl->player, value );
++}
++
++static HRESULT WINAPI me_get_Balance( IMediaElement *iface, DOUBLE *value )
++{
++    struct media_view *impl = impl_from_IMediaElement( iface );
++    IMediaPlayer3 *player3;
++    HRESULT hr;
++
++    ME_PLAYER( impl );
++    if (FAILED(hr = IMediaPlayer_QueryInterface( impl->player, &IID_IMediaPlayer3, (void **)&player3 ))) return hr;
++    hr = IMediaPlayer3_get_AudioBalance( player3, value );
++    IMediaPlayer3_Release( player3 );
++    return hr;
++}
++
++static HRESULT WINAPI me_put_Balance( IMediaElement *iface, DOUBLE value )
++{
++    struct media_view *impl = impl_from_IMediaElement( iface );
++    IMediaPlayer3 *player3;
++    HRESULT hr;
++
++    ME_PLAYER( impl );
++    if (FAILED(hr = IMediaPlayer_QueryInterface( impl->player, &IID_IMediaPlayer3, (void **)&player3 ))) return hr;
++    hr = IMediaPlayer3_put_AudioBalance( player3, value );
++    IMediaPlayer3_Release( player3 );
++    return hr;
++}
++
++static HRESULT WINAPI me_get_NaturalVideoHeight( IMediaElement *iface, INT32 *value )
++{
++    struct media_view *impl = impl_from_IMediaElement( iface );
++    IMediaPlaybackSession *session = view_session( impl );
++    UINT32 height = 0;
++
++    if (session)
++    {
++        IMediaPlaybackSession_get_NaturalVideoHeight( session, &height );
++        IMediaPlaybackSession_Release( session );
++    }
++    *value = height;
++    return S_OK;
++}
++
++static HRESULT WINAPI me_get_NaturalVideoWidth( IMediaElement *iface, INT32 *value )
++{
++    struct media_view *impl = impl_from_IMediaElement( iface );
++    IMediaPlaybackSession *session = view_session( impl );
++    UINT32 width = 0;
++
++    if (session)
++    {
++        IMediaPlaybackSession_get_NaturalVideoWidth( session, &width );
++        IMediaPlaybackSession_Release( session );
++    }
++    *value = width;
++    return S_OK;
++}
++
++static HRESULT WINAPI me_get_NaturalDuration( IMediaElement *iface, XamlDuration *value )
++{
++    struct media_view *impl = impl_from_IMediaElement( iface );
++    TimeSpan duration = {0};
++
++    ME_PLAYER( impl );
++    IMediaPlayer_get_NaturalDuration( impl->player, &duration );
++    value->TimeSpan = duration;
++    value->Type = duration.Duration ? DurationType_TimeSpan : DurationType_Automatic;
++    return S_OK;
++}
++
++static HRESULT WINAPI me_get_Position( IMediaElement *iface, TimeSpan *value )
++{
++    struct media_view *impl = impl_from_IMediaElement( iface );
++    ME_PLAYER( impl );
++    return IMediaPlayer_get_Position( impl->player, value );
++}
++
++static HRESULT WINAPI me_put_Position( IMediaElement *iface, TimeSpan value )
++{
++    struct media_view *impl = impl_from_IMediaElement( iface );
++    ME_PLAYER( impl );
++    return IMediaPlayer_put_Position( impl->player, value );
++}
++
++static HRESULT WINAPI me_get_progress( IMediaElement *iface, DOUBLE *value )
++{
++    *value = 1.0;
++    return S_OK;
++}
++
++static HRESULT WINAPI me_get_DownloadProgressOffset( IMediaElement *iface, DOUBLE *value )
++{
++    *value = 0.0;
++    return S_OK;
++}
++
++static HRESULT WINAPI me_get_CurrentState( IMediaElement *iface, MediaElementState *value )
++{
++    struct media_view *impl = impl_from_IMediaElement( iface );
++    MediaPlayerState state = MediaPlayerState_Closed;
++
++    if (impl->player) IMediaPlayer_get_CurrentState( impl->player, &state );
++    /* the same values; Stop leaves the player paused at the start */
++    *value = impl->stopped && state == MediaPlayerState_Paused ? MediaElementState_Stopped : (MediaElementState)state;
++    return S_OK;
++}
++
++static HRESULT WINAPI me_get_Markers( IMediaElement *iface, IInspectable **value )
++{
++    FIXME( "iface %p: timeline markers not supported.\n", iface );
++    *value = NULL;
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI me_get_CanSeek( IMediaElement *iface, boolean *value )
++{
++    struct media_view *impl = impl_from_IMediaElement( iface );
++    ME_PLAYER( impl );
++    return IMediaPlayer_get_CanSeek( impl->player, value );
++}
++
++static HRESULT WINAPI me_get_CanPause( IMediaElement *iface, boolean *value )
++{
++    *value = TRUE;
++    return S_OK;
++}
++
++static HRESULT WINAPI me_get_AudioStreamCount( IMediaElement *iface, INT32 *value )
++{
++    boolean audio_only;
++    *value = 1;
++    return me_get_IsAudioOnly( iface, &audio_only );
++}
++
++static HRESULT WINAPI me_get_AudioStreamIndex( IMediaElement *iface, IReference_INT32 **value )
++{
++    *value = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI me_put_AudioStreamIndex( IMediaElement *iface, IReference_INT32 *value )
++{
++    FIXME( "iface %p, value %p: the first audio stream plays.\n", iface, value );
++    return S_OK;
++}
++
++static HRESULT WINAPI me_get_PlaybackRate( IMediaElement *iface, DOUBLE *value )
++{
++    struct media_view *impl = impl_from_IMediaElement( iface );
++    ME_PLAYER( impl );
++    return IMediaPlayer_get_PlaybackRate( impl->player, value );
++}
++
++static HRESULT WINAPI me_put_PlaybackRate( IMediaElement *iface, DOUBLE value )
++{
++    struct media_view *impl = impl_from_IMediaElement( iface );
++    ME_PLAYER( impl );
++    return IMediaPlayer_put_PlaybackRate( impl->player, value );
++}
++
++static HRESULT WINAPI me_get_IsLooping( IMediaElement *iface, boolean *value )
++{
++    struct media_view *impl = impl_from_IMediaElement( iface );
++    ME_PLAYER( impl );
++    return IMediaPlayer_get_IsLoopingEnabled( impl->player, value );
++}
++
++static HRESULT WINAPI me_put_IsLooping( IMediaElement *iface, boolean value )
++{
++    struct media_view *impl = impl_from_IMediaElement( iface );
++    ME_PLAYER( impl );
++    return IMediaPlayer_put_IsLoopingEnabled( impl->player, value );
++}
++
++static HRESULT WINAPI me_get_null( IMediaElement *iface, IInspectable **value )
++{
++    *value = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI me_put_ignored( IMediaElement *iface, IInspectable *value )
++{
++    return S_OK;
++}
++
++static HRESULT WINAPI me_get_DefaultPlaybackRate( IMediaElement *iface, DOUBLE *value )
++{
++    *value = impl_from_IMediaElement( iface )->default_rate;
++    return S_OK;
++}
++
++static HRESULT WINAPI me_put_DefaultPlaybackRate( IMediaElement *iface, DOUBLE value )
++{
++    impl_from_IMediaElement( iface )->default_rate = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI me_get_AspectRatioWidth( IMediaElement *iface, INT32 *value )
++{
++    return me_get_NaturalVideoWidth( iface, value );
++}
++
++static HRESULT WINAPI me_get_AspectRatioHeight( IMediaElement *iface, INT32 *value )
++{
++    return me_get_NaturalVideoHeight( iface, value );
++}
++
++static HRESULT WINAPI me_get_RealTimePlayback( IMediaElement *iface, boolean *value )
++{
++    *value = impl_from_IMediaElement( iface )->real_time;
++    return S_OK;
++}
++
++static HRESULT WINAPI me_put_RealTimePlayback( IMediaElement *iface, boolean value )
++{
++    impl_from_IMediaElement( iface )->real_time = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI me_get_AudioCategory( IMediaElement *iface, AudioCategory *value )
++{
++    *value = impl_from_IMediaElement( iface )->audio_category;
++    return S_OK;
++}
++
++static HRESULT WINAPI me_put_AudioCategory( IMediaElement *iface, AudioCategory value )
++{
++    impl_from_IMediaElement( iface )->audio_category = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI me_get_AudioDeviceType( IMediaElement *iface, AudioDeviceType *value )
++{
++    *value = impl_from_IMediaElement( iface )->device_type;
++    return S_OK;
++}
++
++static HRESULT WINAPI me_put_AudioDeviceType( IMediaElement *iface, AudioDeviceType value )
++{
++    impl_from_IMediaElement( iface )->device_type = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI me_get_Stereo3DVideoPackingMode( IMediaElement *iface, Stereo3DVideoPackingMode *value )
++{
++    *value = impl_from_IMediaElement( iface )->packing_mode;
++    return S_OK;
++}
++
++static HRESULT WINAPI me_put_Stereo3DVideoPackingMode( IMediaElement *iface, Stereo3DVideoPackingMode value )
++{
++    impl_from_IMediaElement( iface )->packing_mode = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI me_get_Stereo3DVideoRenderMode( IMediaElement *iface, Stereo3DVideoRenderMode *value )
++{
++    *value = impl_from_IMediaElement( iface )->render_mode;
++    return S_OK;
++}
++
++static HRESULT WINAPI me_put_Stereo3DVideoRenderMode( IMediaElement *iface, Stereo3DVideoRenderMode value )
++{
++    impl_from_IMediaElement( iface )->render_mode = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI me_get_IsStereo3DVideo( IMediaElement *iface, boolean *value )
++{
++    *value = FALSE;
++    return S_OK;
++}
++
++#define ME_EVENT( name, type, event ) \
++    static HRESULT WINAPI me_add_##name( IMediaElement *iface, type *handler, EventRegistrationToken *token ) \
++    { \
++        return event_list_add( &impl_from_IMediaElement( iface )->events[event], (IUnknown *)handler, token ); \
++    } \
++    static HRESULT WINAPI me_remove_##name( IMediaElement *iface, EventRegistrationToken token ) \
++    { \
++        return event_list_remove( &impl_from_IMediaElement( iface )->events[event], token ); \
++    }
++
++ME_EVENT( MediaOpened, IRoutedEventHandler, ME_OPENED )
++ME_EVENT( MediaEnded, IRoutedEventHandler, ME_ENDED )
++ME_EVENT( MediaFailed, IExceptionRoutedEventHandler, ME_FAILED )
++ME_EVENT( DownloadProgressChanged, IRoutedEventHandler, ME_DOWNLOAD )
++ME_EVENT( BufferingProgressChanged, IRoutedEventHandler, ME_BUFFERING )
++ME_EVENT( CurrentStateChanged, IRoutedEventHandler, ME_STATE )
++ME_EVENT( MarkerReached, IRoutedEventHandler, ME_MARKER )
++ME_EVENT( RateChanged, IRoutedEventHandler, ME_RATE )
++ME_EVENT( VolumeChanged, IRoutedEventHandler, ME_VOLUME )
++ME_EVENT( SeekCompleted, IRoutedEventHandler, ME_SEEK )
++
++#undef ME_EVENT
++
++static HRESULT WINAPI me_Stop( IMediaElement *iface )
++{
++    struct media_view *impl = impl_from_IMediaElement( iface );
++    TimeSpan zero = {0};
++
++    TRACE( "iface %p.\n", iface );
++    ME_PLAYER( impl );
++    IMediaPlayer_Pause( impl->player );
++    IMediaPlayer_put_Position( impl->player, zero );
++    impl->stopped = TRUE;
++    PostMessageW( media_window( impl ), WM_MEDIA_EVENT, ME_STATE, 0 );
++    return S_OK;
++}
++
++static HRESULT WINAPI me_Play( IMediaElement *iface )
++{
++    struct media_view *impl = impl_from_IMediaElement( iface );
++
++    TRACE( "iface %p.\n", iface );
++    ME_PLAYER( impl );
++    impl->stopped = FALSE;
++    return IMediaPlayer_Play( impl->player );
++}
++
++static HRESULT WINAPI me_Pause( IMediaElement *iface )
++{
++    struct media_view *impl = impl_from_IMediaElement( iface );
++
++    TRACE( "iface %p.\n", iface );
++    ME_PLAYER( impl );
++    return IMediaPlayer_Pause( impl->player );
++}
++
++static HRESULT WINAPI me_CanPlayType( IMediaElement *iface, HSTRING type, MediaCanPlayResponse *value )
++{
++    const WCHAR *str = WindowsGetStringRawBuffer( type, NULL );
++
++    /* whether GStreamer has a decoder for it isn't known until it opens */
++    *value = !wcsnicmp( str, L"audio/", 6 ) || !wcsnicmp( str, L"video/", 6 ) ? MediaCanPlayResponse_Maybe
++                                                                              : MediaCanPlayResponse_NotSupported;
++    return S_OK;
++}
++
++static HRESULT create_stream_source( RandomAccessStream *stream, HSTRING mime, IInspectable **out )
++{
++    static const WCHAR name[] = L"Windows.Media.Core.MediaSource";
++    IMediaSourceStatics *statics;
++    IMediaSource2 *source;
++    HSTRING str;
++    HRESULT hr;
++
++    if (FAILED(hr = WindowsCreateString( name, wcslen( name ), &str ))) return hr;
++    hr = RoGetActivationFactory( str, &IID_IMediaSourceStatics, (void **)&statics );
++    WindowsDeleteString( str );
++    if (FAILED(hr)) return hr;
++    if (SUCCEEDED(hr = IMediaSourceStatics_CreateFromStream( statics, stream, mime, &source )))
++    {
++        hr = IMediaSource2_QueryInterface( source, &IID_IMediaPlaybackSource, (void **)out );
++        IMediaSource2_Release( source );
++    }
++    IMediaSourceStatics_Release( statics );
++    return hr;
++}
++
++static HRESULT WINAPI me_SetSource( IMediaElement *iface, RandomAccessStream *stream, HSTRING mime )
++{
++    struct media_view *impl = impl_from_IMediaElement( iface );
++    IInspectable *source;
++    HRESULT hr;
++
++    TRACE( "iface %p, stream %p, mime %s.\n", iface, stream, debugstr_hstring( mime ) );
++    if (FAILED(hr = create_stream_source( stream, mime, &source ))) return hr;
++    hr = set_playback_source( impl, source );
++    IInspectable_Release( source );
++    return hr;
++}
++
++static HRESULT WINAPI me_GetAudioStreamLanguage( IMediaElement *iface, IReference_INT32 *index, HSTRING *value )
++{
++    *value = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI me_AddEffect( IMediaElement *iface, HSTRING id, boolean optional, IPropertySet *configuration )
++{
++    FIXME( "iface %p, id %s: effects not supported.\n", iface, debugstr_hstring( id ) );
++    return optional ? S_OK : E_NOTIMPL;
++}
++
++static HRESULT WINAPI me_RemoveAllEffects( IMediaElement *iface )
++{
++    return S_OK;
++}
++
++static HRESULT WINAPI me_get_ActualStereo3DVideoPackingMode( IMediaElement *iface, Stereo3DVideoPackingMode *value )
++{
++    *value = Stereo3DVideoPackingMode_None;
++    return S_OK;
++}
++
++static const struct IMediaElementVtbl me_vtbl =
++{
++    me_QueryInterface, me_AddRef, me_Release, me_GetIids, me_GetRuntimeClassName, me_GetTrustLevel,
++    me_get_PosterSource, me_put_PosterSource, me_get_Source, me_put_Source, me_get_IsMuted, me_put_IsMuted,
++    me_get_IsAudioOnly, me_get_AutoPlay, me_put_AutoPlay, me_get_Volume, me_put_Volume, me_get_Balance, me_put_Balance,
++    me_get_NaturalVideoHeight, me_get_NaturalVideoWidth, me_get_NaturalDuration, me_get_Position, me_put_Position,
++    me_get_progress /* DownloadProgress */, me_get_progress /* BufferingProgress */, me_get_DownloadProgressOffset,
++    me_get_CurrentState, me_get_Markers, me_get_CanSeek, me_get_CanPause, me_get_AudioStreamCount,
++    me_get_AudioStreamIndex, me_put_AudioStreamIndex, me_get_PlaybackRate, me_put_PlaybackRate, me_get_IsLooping,
++    me_put_IsLooping, me_get_null /* PlayToSource */, me_get_DefaultPlaybackRate, me_put_DefaultPlaybackRate,
++    me_get_AspectRatioWidth, me_get_AspectRatioHeight, me_get_RealTimePlayback, me_put_RealTimePlayback,
++    me_get_AudioCategory, me_put_AudioCategory, me_get_AudioDeviceType, me_put_AudioDeviceType,
++    me_get_null /* ProtectionManager */, me_put_ignored, me_get_Stereo3DVideoPackingMode, me_put_Stereo3DVideoPackingMode,
++    me_get_Stereo3DVideoRenderMode, me_put_Stereo3DVideoRenderMode, me_get_IsStereo3DVideo,
++    me_add_MediaOpened, me_remove_MediaOpened, me_add_MediaEnded, me_remove_MediaEnded, me_add_MediaFailed,
++    me_remove_MediaFailed, me_add_DownloadProgressChanged, me_remove_DownloadProgressChanged,
++    me_add_BufferingProgressChanged, me_remove_BufferingProgressChanged, me_add_CurrentStateChanged,
++    me_remove_CurrentStateChanged, me_add_MarkerReached, me_remove_MarkerReached, me_add_RateChanged, me_remove_RateChanged,
++    me_add_VolumeChanged, me_remove_VolumeChanged, me_add_SeekCompleted, me_remove_SeekCompleted,
++    me_Stop, me_Play, me_Pause, me_CanPlayType, me_SetSource, me_GetAudioStreamLanguage, me_AddEffect, me_AddEffect,
++    me_RemoveAllEffects, me_get_ActualStereo3DVideoPackingMode,
++};
++
++DEFINE_IINSPECTABLE_( me2, IMediaElement2, struct media_view, impl_from_IMediaElement2, IMediaElement2_iface, impl->element.outer )
++
++static HRESULT WINAPI me2_get_AreTransportControlsEnabled( IMediaElement2 *iface, boolean *value )
++{
++    *value = impl_from_IMediaElement2( iface )->transport;
++    return S_OK;
++}
++
++static HRESULT WINAPI me2_put_AreTransportControlsEnabled( IMediaElement2 *iface, boolean value )
++{
++    return set_transport( impl_from_IMediaElement2( iface ), value );
++}
++
++static HRESULT WINAPI me2_get_Stretch( IMediaElement2 *iface, Stretch *value )
++{
++    *value = impl_from_IMediaElement2( iface )->stretch;
++    return S_OK;
++}
++
++static HRESULT WINAPI me2_put_Stretch( IMediaElement2 *iface, Stretch value )
++{
++    impl_from_IMediaElement2( iface )->stretch = value;
++    window_invalidate();
++    return S_OK;
++}
++
++static HRESULT WINAPI me2_get_IsFullWindow( IMediaElement2 *iface, boolean *value )
++{
++    *value = impl_from_IMediaElement2( iface )->full_window;
++    return S_OK;
++}
++
++static HRESULT WINAPI me2_put_IsFullWindow( IMediaElement2 *iface, boolean value )
++{
++    if (value) FIXME( "iface %p: full window mode not supported.\n", iface );
++    impl_from_IMediaElement2( iface )->full_window = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI me2_SetMediaStreamSource( IMediaElement2 *iface, IInspectable *source )
++{
++    FIXME( "iface %p, source %p: custom media sources not supported.\n", iface, source );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI me2_get_PlayToPreferredSourceUri( IMediaElement2 *iface, IUriRuntimeClass **value )
++{
++    *value = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI me2_put_PlayToPreferredSourceUri( IMediaElement2 *iface, IUriRuntimeClass *value )
++{
++    return S_OK;
++}
++
++static const struct IMediaElement2Vtbl me2_vtbl =
++{
++    me2_QueryInterface, me2_AddRef, me2_Release, me2_GetIids, me2_GetRuntimeClassName, me2_GetTrustLevel,
++    me2_get_AreTransportControlsEnabled, me2_put_AreTransportControlsEnabled, me2_get_Stretch, me2_put_Stretch,
++    me2_get_IsFullWindow, me2_put_IsFullWindow, me2_SetMediaStreamSource, me2_get_PlayToPreferredSourceUri,
++    me2_put_PlayToPreferredSourceUri,
++};
++
++DEFINE_IINSPECTABLE_( me3, IMediaElement3, struct media_view, impl_from_IMediaElement3, IMediaElement3_iface, impl->element.outer )
++
++static HRESULT WINAPI me3_get_TransportControls( IMediaElement3 *iface, IInspectable **value )
++{
++    struct media_view *impl = impl_from_IMediaElement3( iface );
++    if ((*value = impl->transport_controls)) IInspectable_AddRef( *value );
++    return S_OK;
++}
++
++static HRESULT WINAPI me3_put_TransportControls( IMediaElement3 *iface, IInspectable *value )
++{
++    struct media_view *impl = impl_from_IMediaElement3( iface );
++
++    if (value) IInspectable_AddRef( value );
++    if (impl->transport_controls) IInspectable_Release( impl->transport_controls );
++    impl->transport_controls = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI me3_add_PartialMediaFailureDetected( IMediaElement3 *iface, ITypedEventHandler_IInspectable_IInspectable *handler,
++                                                           EventRegistrationToken *token )
++{
++    return event_list_add( &impl_from_IMediaElement3( iface )->events[ME_PARTIAL_FAILURE], (IUnknown *)handler, token );
++}
++
++static HRESULT WINAPI me3_remove_PartialMediaFailureDetected( IMediaElement3 *iface, EventRegistrationToken token )
++{
++    return event_list_remove( &impl_from_IMediaElement3( iface )->events[ME_PARTIAL_FAILURE], token );
++}
++
++static HRESULT WINAPI me3_SetPlaybackSource( IMediaElement3 *iface, IInspectable *source )
++{
++    TRACE( "iface %p, source %p.\n", iface, source );
++    return set_playback_source( impl_from_IMediaElement3( iface ), source );
++}
++
++static HRESULT WINAPI me3_GetAsCastingSource( IMediaElement3 *iface, IInspectable **value )
++{
++    *value = NULL;
++    return E_NOTIMPL;
++}
++
++static const struct IMediaElement3Vtbl me3_vtbl =
++{
++    me3_QueryInterface, me3_AddRef, me3_Release, me3_GetIids, me3_GetRuntimeClassName, me3_GetTrustLevel,
++    me3_get_TransportControls, me3_put_TransportControls, me3_add_PartialMediaFailureDetected,
++    me3_remove_PartialMediaFailureDetected, me3_SetPlaybackSource, me3_GetAsCastingSource,
++};
++
++/* ---- creation and factories ---- */
++
++static HRESULT media_view_create( enum media_kind kind, IInspectable *outer, IInspectable **inner, void **out )
++{
++    static const WCHAR *class_names[] =
++    {
++        RuntimeClass_Windows_UI_Xaml_Controls_MediaPlayerElement,
++        RuntimeClass_Windows_UI_Xaml_Controls_MediaPlayerPresenter,
++        RuntimeClass_Windows_UI_Xaml_Controls_MediaElement,
++    };
++    struct media_view *impl;
++    void *iface;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    element_init( &impl->element, &media_ops, class_names[kind], outer );
++    impl->IMediaPlayerElement_iface.lpVtbl = &mpe_vtbl;
++    impl->IMediaPlayerPresenter_iface.lpVtbl = &mpp_vtbl;
++    impl->IMediaElement_iface.lpVtbl = &me_vtbl;
++    impl->IMediaElement2_iface.lpVtbl = &me2_vtbl;
++    impl->IMediaElement3_iface.lpVtbl = &me3_vtbl;
++    impl->kind = kind;
++    impl->stretch = Stretch_Uniform;
++    /* MediaElement plays at once by default, MediaPlayerElement doesn't */
++    impl->autoplay = kind == MEDIA_ELEMENT;
++    impl->default_rate = 1.0;
++    impl->audio_category = AudioCategory_Other;
++    impl->device_type = AudioDeviceType_Multimedia;
++    iface = kind == MEDIA_PLAYER_ELEMENT ? (void *)&impl->IMediaPlayerElement_iface :
++            kind == MEDIA_PRESENTER ? (void *)&impl->IMediaPlayerPresenter_iface : (void *)&impl->IMediaElement_iface;
++    return element_compose( &impl->element, outer, inner, iface, out );
++}
++
++struct media_factory
++{
++    IActivationFactory IActivationFactory_iface;
++    IMediaPlayerElementFactory IMediaPlayerElementFactory_iface;
++    IMediaPlayerPresenterFactory IMediaPlayerPresenterFactory_iface;
++    enum media_kind kind;
++};
++
++static inline struct media_factory *impl_from_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct media_factory, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct media_factory *impl = impl_from_IActivationFactory( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IActivationFactory ))
++        *out = &impl->IActivationFactory_iface;
++    else if (impl->kind == MEDIA_PLAYER_ELEMENT && IsEqualGUID( iid, &IID_IMediaPlayerElementFactory ))
++        *out = &impl->IMediaPlayerElementFactory_iface;
++    else if (impl->kind == MEDIA_PRESENTER && IsEqualGUID( iid, &IID_IMediaPlayerPresenterFactory ))
++        *out = &impl->IMediaPlayerPresenterFactory_iface;
++    else
++    {
++        /* the statics (dependency property identifiers) aren't implemented */
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    return S_OK;
++}
++
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface ) { return 2; }
++static ULONG WINAPI factory_Release( IActivationFactory *iface ) { return 1; }
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    return media_view_create( impl_from_IActivationFactory( iface )->kind, NULL, NULL, (void **)instance );
++}
++
++static const IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface, factory_AddRef, factory_Release, factory_GetIids, factory_GetRuntimeClassName,
++    factory_GetTrustLevel, factory_ActivateInstance,
++};
++
++DEFINE_IINSPECTABLE( mpe_factory, IMediaPlayerElementFactory, struct media_factory, IActivationFactory_iface )
++
++static HRESULT WINAPI mpe_factory_CreateInstance( IMediaPlayerElementFactory *iface, IInspectable *outer, IInspectable **inner,
++                                                  IMediaPlayerElement **value )
++{
++    return media_view_create( MEDIA_PLAYER_ELEMENT, outer, inner, (void **)value );
++}
++
++static const struct IMediaPlayerElementFactoryVtbl mpe_factory_vtbl =
++{
++    mpe_factory_QueryInterface, mpe_factory_AddRef, mpe_factory_Release, mpe_factory_GetIids,
++    mpe_factory_GetRuntimeClassName, mpe_factory_GetTrustLevel, mpe_factory_CreateInstance,
++};
++
++DEFINE_IINSPECTABLE( mpp_factory, IMediaPlayerPresenterFactory, struct media_factory, IActivationFactory_iface )
++
++static HRESULT WINAPI mpp_factory_CreateInstance( IMediaPlayerPresenterFactory *iface, IInspectable *outer, IInspectable **inner,
++                                                  IMediaPlayerPresenter **value )
++{
++    return media_view_create( MEDIA_PRESENTER, outer, inner, (void **)value );
++}
++
++static const struct IMediaPlayerPresenterFactoryVtbl mpp_factory_vtbl =
++{
++    mpp_factory_QueryInterface, mpp_factory_AddRef, mpp_factory_Release, mpp_factory_GetIids,
++    mpp_factory_GetRuntimeClassName, mpp_factory_GetTrustLevel, mpp_factory_CreateInstance,
++};
++
++static struct media_factory media_player_element_statics = { {&factory_vtbl}, {&mpe_factory_vtbl}, {&mpp_factory_vtbl}, MEDIA_PLAYER_ELEMENT };
++static struct media_factory media_player_presenter_statics = { {&factory_vtbl}, {&mpe_factory_vtbl}, {&mpp_factory_vtbl}, MEDIA_PRESENTER };
++static struct media_factory media_element_statics = { {&factory_vtbl}, {&mpe_factory_vtbl}, {&mpp_factory_vtbl}, MEDIA_ELEMENT };
++
++IActivationFactory *media_player_element_factory = &media_player_element_statics.IActivationFactory_iface;
++IActivationFactory *media_player_presenter_factory = &media_player_presenter_statics.IActivationFactory_iface;
++IActivationFactory *media_element_factory = &media_element_statics.IActivationFactory_iface;
+diff --git a/dlls/windows.ui.xaml/private.h b/dlls/windows.ui.xaml/private.h
+index 263ff1f..54e3cbe 100644
+--- a/dlls/windows.ui.xaml/private.h
++++ b/dlls/windows.ui.xaml/private.h
+@@ -618,6 +618,10 @@ void element_frame_color( struct layout_context *ctx, const struct layout_rect *
+ BOOL definition_get( IInspectable *object, GridLength *length, double *min, double *max );
+ void definition_set_actual( IInspectable *object, double actual );
+ HRESULT routed_event_args_create( IInspectable *source, IRoutedEventArgs **out );
++void raise_routed_or_exception( struct event_list *list, IInspectable *sender, BOOL failed, HSTRING message );   /* image.c */
++extern IActivationFactory *media_player_element_factory;   /* mediaplayer.c */
++extern IActivationFactory *media_player_presenter_factory;
++extern IActivationFactory *media_element_factory;
+ extern const struct vector_iids uielement_collection_iids;
+ 
+ /* image.c: decoded images (32-bit premultiplied BGRA) */
+diff --git a/dlls/windows.ui.xaml/xbf.c b/dlls/windows.ui.xaml/xbf.c
+index 76feeb5..0b29aba 100644
+--- a/dlls/windows.ui.xaml/xbf.c
++++ b/dlls/windows.ui.xaml/xbf.c
+@@ -3357,6 +3357,9 @@ IInspectable *create_builtin( const WCHAR *name )
+         { L"PasswordBox", &password_box_factory },
+         { L"Image", &image_factory },
+         { L"ImageBrush", &image_brush_factory },
++        { L"MediaPlayerElement", &media_player_element_factory },
++        { L"MediaPlayerPresenter", &media_player_presenter_factory },
++        { L"MediaElement", &media_element_factory },
+         { L"BitmapImage", &bitmap_image_factory },
+         { L"ItemsControl", &items_control_factory },
+         { L"ListView", &list_view_factory },
+diff --git a/include/windows.ui.xaml.idl b/include/windows.ui.xaml.idl
+index 7e51bd5..229829f 100644
+--- a/include/windows.ui.xaml.idl
++++ b/include/windows.ui.xaml.idl
+@@ -16803,3 +16803,409 @@ namespace Windows.UI.Xaml.Markup {
+         /* overridable */ [contract(Windows.Foundation.UniversalApiContract, 5.0)] interface Windows.UI.Xaml.Markup.IMarkupExtensionOverrides;
+     }
+ }
++
++/* wine-uwp: MediaElement, MediaPlayerElement and MediaPlayerPresenter (IIDs and method order from Windows' metadata).
++ * Media types (MediaPlayer, IMediaPlaybackSource, MediaTransportControls, protection, casting, markers and the
++ * handlers of their events) are declared as IInspectable, or as RoutedEventHandler for MarkerReached and RateChanged,
++ * so this file needs none of the media IDL. */
++namespace Windows.UI.Xaml.Media {
++    typedef enum AudioCategory AudioCategory;
++    typedef enum AudioDeviceType AudioDeviceType;
++    typedef enum MediaCanPlayResponse MediaCanPlayResponse;
++    typedef enum MediaElementState MediaElementState;
++    typedef enum Stereo3DVideoPackingMode Stereo3DVideoPackingMode;
++    typedef enum Stereo3DVideoRenderMode Stereo3DVideoRenderMode;
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum AudioCategory
++    {
++        Other = 0,
++        ForegroundOnlyMedia = 1,
++        BackgroundCapableMedia = 2,
++        Communications = 3,
++        Alerts = 4,
++        SoundEffects = 5,
++        GameEffects = 6,
++        GameMedia = 7,
++        GameChat = 8,
++        Speech = 9,
++        Movie = 10,
++        Media = 11
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum AudioDeviceType
++    {
++        Console = 0,
++        Multimedia = 1,
++        Communications = 2
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum MediaCanPlayResponse
++    {
++        NotSupported = 0,
++        Maybe = 1,
++        Probably = 2
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum MediaElementState
++    {
++        Closed = 0,
++        Opening = 1,
++        Buffering = 2,
++        Playing = 3,
++        Paused = 4,
++        Stopped = 5
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum Stereo3DVideoPackingMode
++    {
++        None = 0,
++        SideBySide = 1,
++        TopBottom = 2
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum Stereo3DVideoRenderMode
++    {
++        Mono = 0,
++        Stereo = 1
++    };
++
++}
++
++namespace Windows.UI.Xaml.Controls {
++    interface IMediaElement;
++    interface IMediaElement2;
++    interface IMediaElement3;
++    interface IMediaElementStatics;
++    interface IMediaElementStatics2;
++    interface IMediaPlayerElement;
++    interface IMediaPlayerElementFactory;
++    interface IMediaPlayerElementStatics;
++    interface IMediaPlayerPresenter;
++    interface IMediaPlayerPresenterFactory;
++    interface IMediaPlayerPresenterStatics;
++    runtimeclass MediaElement;
++    runtimeclass MediaPlayerElement;
++    runtimeclass MediaPlayerPresenter;
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Xaml.Controls.MediaElement),
++        uuid(a38ed2cf-13de-4299-ade2-ae18f74ed353)
++    ]
++    interface IMediaElement : IInspectable
++    {
++        [propget] HRESULT PosterSource([out, retval] Windows.UI.Xaml.Media.ImageSource * *value);
++        [propput] HRESULT PosterSource([in] Windows.UI.Xaml.Media.ImageSource * value);
++        [propget] HRESULT Source([out, retval] Windows.Foundation.Uri * *value);
++        [propput] HRESULT Source([in] Windows.Foundation.Uri * value);
++        [propget] HRESULT IsMuted([out, retval] boolean *value);
++        [propput] HRESULT IsMuted([in] boolean value);
++        [propget] HRESULT IsAudioOnly([out, retval] boolean *value);
++        [propget] HRESULT AutoPlay([out, retval] boolean *value);
++        [propput] HRESULT AutoPlay([in] boolean value);
++        [propget] HRESULT Volume([out, retval] DOUBLE *value);
++        [propput] HRESULT Volume([in] DOUBLE value);
++        [propget] HRESULT Balance([out, retval] DOUBLE *value);
++        [propput] HRESULT Balance([in] DOUBLE value);
++        [propget] HRESULT NaturalVideoHeight([out, retval] INT32 *value);
++        [propget] HRESULT NaturalVideoWidth([out, retval] INT32 *value);
++        [propget] HRESULT NaturalDuration([out, retval] Windows.UI.Xaml.Duration *value);
++        [propget] HRESULT Position([out, retval] Windows.Foundation.TimeSpan *value);
++        [propput] HRESULT Position([in] Windows.Foundation.TimeSpan value);
++        [propget] HRESULT DownloadProgress([out, retval] DOUBLE *value);
++        [propget] HRESULT BufferingProgress([out, retval] DOUBLE *value);
++        [propget] HRESULT DownloadProgressOffset([out, retval] DOUBLE *value);
++        [propget] HRESULT CurrentState([out, retval] Windows.UI.Xaml.Media.MediaElementState *value);
++        [propget] HRESULT Markers([out, retval] IInspectable * *value);
++        [propget] HRESULT CanSeek([out, retval] boolean *value);
++        [propget] HRESULT CanPause([out, retval] boolean *value);
++        [propget] HRESULT AudioStreamCount([out, retval] INT32 *value);
++        [propget] HRESULT AudioStreamIndex([out, retval] Windows.Foundation.IReference<INT32> * *value);
++        [propput] HRESULT AudioStreamIndex([in] Windows.Foundation.IReference<INT32> * value);
++        [propget] HRESULT PlaybackRate([out, retval] DOUBLE *value);
++        [propput] HRESULT PlaybackRate([in] DOUBLE value);
++        [propget] HRESULT IsLooping([out, retval] boolean *value);
++        [propput] HRESULT IsLooping([in] boolean value);
++        [propget] HRESULT PlayToSource([out, retval] IInspectable * *value);
++        [propget] HRESULT DefaultPlaybackRate([out, retval] DOUBLE *value);
++        [propput] HRESULT DefaultPlaybackRate([in] DOUBLE value);
++        [propget] HRESULT AspectRatioWidth([out, retval] INT32 *value);
++        [propget] HRESULT AspectRatioHeight([out, retval] INT32 *value);
++        [propget] HRESULT RealTimePlayback([out, retval] boolean *value);
++        [propput] HRESULT RealTimePlayback([in] boolean value);
++        [propget] HRESULT AudioCategory([out, retval] Windows.UI.Xaml.Media.AudioCategory *value);
++        [propput] HRESULT AudioCategory([in] Windows.UI.Xaml.Media.AudioCategory value);
++        [propget] HRESULT AudioDeviceType([out, retval] Windows.UI.Xaml.Media.AudioDeviceType *value);
++        [propput] HRESULT AudioDeviceType([in] Windows.UI.Xaml.Media.AudioDeviceType value);
++        [propget] HRESULT ProtectionManager([out, retval] IInspectable * *value);
++        [propput] HRESULT ProtectionManager([in] IInspectable * value);
++        [propget] HRESULT Stereo3DVideoPackingMode([out, retval] Windows.UI.Xaml.Media.Stereo3DVideoPackingMode *value);
++        [propput] HRESULT Stereo3DVideoPackingMode([in] Windows.UI.Xaml.Media.Stereo3DVideoPackingMode value);
++        [propget] HRESULT Stereo3DVideoRenderMode([out, retval] Windows.UI.Xaml.Media.Stereo3DVideoRenderMode *value);
++        [propput] HRESULT Stereo3DVideoRenderMode([in] Windows.UI.Xaml.Media.Stereo3DVideoRenderMode value);
++        [propget] HRESULT IsStereo3DVideo([out, retval] boolean *value);
++        [eventadd] HRESULT MediaOpened([in] Windows.UI.Xaml.RoutedEventHandler * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT MediaOpened([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT MediaEnded([in] Windows.UI.Xaml.RoutedEventHandler * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT MediaEnded([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT MediaFailed([in] Windows.UI.Xaml.ExceptionRoutedEventHandler * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT MediaFailed([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT DownloadProgressChanged([in] Windows.UI.Xaml.RoutedEventHandler * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT DownloadProgressChanged([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT BufferingProgressChanged([in] Windows.UI.Xaml.RoutedEventHandler * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT BufferingProgressChanged([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT CurrentStateChanged([in] Windows.UI.Xaml.RoutedEventHandler * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT CurrentStateChanged([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT MarkerReached([in] Windows.UI.Xaml.RoutedEventHandler * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT MarkerReached([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT RateChanged([in] Windows.UI.Xaml.RoutedEventHandler * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT RateChanged([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT VolumeChanged([in] Windows.UI.Xaml.RoutedEventHandler * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT VolumeChanged([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT SeekCompleted([in] Windows.UI.Xaml.RoutedEventHandler * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT SeekCompleted([in] Windows.Foundation.EventRegistrationToken token);
++        HRESULT Stop();
++        HRESULT Play();
++        HRESULT Pause();
++        HRESULT CanPlayType([in] HSTRING type, [out, retval] Windows.UI.Xaml.Media.MediaCanPlayResponse *value);
++        HRESULT SetSource([in] Windows.Storage.Streams.IRandomAccessStream * stream, [in] HSTRING mimeType);
++        HRESULT GetAudioStreamLanguage([in] Windows.Foundation.IReference<INT32> * index, [out, retval] HSTRING *value);
++        HRESULT AddAudioEffect([in] HSTRING effectID, [in] boolean effectOptional, [in] Windows.Foundation.Collections.IPropertySet * effectConfiguration);
++        HRESULT AddVideoEffect([in] HSTRING effectID, [in] boolean effectOptional, [in] Windows.Foundation.Collections.IPropertySet * effectConfiguration);
++        HRESULT RemoveAllEffects();
++        [propget] HRESULT ActualStereo3DVideoPackingMode([out, retval] Windows.UI.Xaml.Media.Stereo3DVideoPackingMode *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Xaml.Controls.MediaElement),
++        uuid(fd53da65-b186-4654-bfdb-180ed26cad07)
++    ]
++    interface IMediaElement2 : IInspectable
++    {
++        [propget] HRESULT AreTransportControlsEnabled([out, retval] boolean *value);
++        [propput] HRESULT AreTransportControlsEnabled([in] boolean value);
++        [propget] HRESULT Stretch([out, retval] Windows.UI.Xaml.Media.Stretch *value);
++        [propput] HRESULT Stretch([in] Windows.UI.Xaml.Media.Stretch value);
++        [propget] HRESULT IsFullWindow([out, retval] boolean *value);
++        [propput] HRESULT IsFullWindow([in] boolean value);
++        HRESULT SetMediaStreamSource([in] IInspectable * source);
++        [propget] HRESULT PlayToPreferredSourceUri([out, retval] Windows.Foundation.Uri * *value);
++        [propput] HRESULT PlayToPreferredSourceUri([in] Windows.Foundation.Uri * value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Xaml.Controls.MediaElement),
++        uuid(479f6f13-0fdb-4ed8-928a-4d39169c3cd2)
++    ]
++    interface IMediaElement3 : IInspectable
++    {
++        [propget] HRESULT TransportControls([out, retval] IInspectable * *value);
++        [propput] HRESULT TransportControls([in] IInspectable * value);
++        [eventadd] HRESULT PartialMediaFailureDetected([in] Windows.Foundation.TypedEventHandler<IInspectable *, IInspectable *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT PartialMediaFailureDetected([in] Windows.Foundation.EventRegistrationToken token);
++        HRESULT SetPlaybackSource([in] IInspectable * source);
++        HRESULT GetAsCastingSource([out, retval] IInspectable * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Xaml.Controls.MediaElement),
++        uuid(dccd2cb9-7568-4682-a72a-8ddf2a2665ca)
++    ]
++    interface IMediaElementStatics : IInspectable
++    {
++        [propget] HRESULT PosterSourceProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT SourceProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT IsMutedProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT IsAudioOnlyProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT AutoPlayProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT VolumeProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT BalanceProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT NaturalVideoHeightProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT NaturalVideoWidthProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT NaturalDurationProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT PositionProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT DownloadProgressProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT BufferingProgressProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT DownloadProgressOffsetProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT CurrentStateProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT CanSeekProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT CanPauseProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT AudioStreamCountProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT AudioStreamIndexProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT PlaybackRateProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT IsLoopingProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT PlayToSourceProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT DefaultPlaybackRateProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT AspectRatioWidthProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT AspectRatioHeightProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT RealTimePlaybackProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT AudioCategoryProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT AudioDeviceTypeProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT ProtectionManagerProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT Stereo3DVideoPackingModeProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT Stereo3DVideoRenderModeProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT IsStereo3DVideoProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT ActualStereo3DVideoPackingModeProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Xaml.Controls.MediaElement),
++        uuid(9ee7f826-f154-4dc6-8014-a6eba987f847)
++    ]
++    interface IMediaElementStatics2 : IInspectable
++    {
++        [propget] HRESULT AreTransportControlsEnabledProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT StretchProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT IsFullWindowProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT PlayToPreferredSourceUriProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        exclusiveto(Windows.UI.Xaml.Controls.MediaPlayerElement),
++        uuid(3b4ca526-2e25-4598-bc71-d491f8e8de39)
++    ]
++    interface IMediaPlayerElement : IInspectable
++    {
++        [propget] HRESULT Source([out, retval] IInspectable * *value);
++        [propput] HRESULT Source([in] IInspectable * value);
++        [propget] HRESULT TransportControls([out, retval] IInspectable * *value);
++        [propput] HRESULT TransportControls([in] IInspectable * value);
++        [propget] HRESULT AreTransportControlsEnabled([out, retval] boolean *value);
++        [propput] HRESULT AreTransportControlsEnabled([in] boolean value);
++        [propget] HRESULT PosterSource([out, retval] Windows.UI.Xaml.Media.ImageSource * *value);
++        [propput] HRESULT PosterSource([in] Windows.UI.Xaml.Media.ImageSource * value);
++        [propget] HRESULT Stretch([out, retval] Windows.UI.Xaml.Media.Stretch *value);
++        [propput] HRESULT Stretch([in] Windows.UI.Xaml.Media.Stretch value);
++        [propget] HRESULT AutoPlay([out, retval] boolean *value);
++        [propput] HRESULT AutoPlay([in] boolean value);
++        [propget] HRESULT IsFullWindow([out, retval] boolean *value);
++        [propput] HRESULT IsFullWindow([in] boolean value);
++        [propget] HRESULT MediaPlayer([out, retval] IInspectable * *value);
++        HRESULT SetMediaPlayer([in] IInspectable * mediaPlayer);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        exclusiveto(Windows.UI.Xaml.Controls.MediaPlayerElement),
++        uuid(77e525c3-eb17-4b8d-889d-1ea8abdbd4ef)
++    ]
++    interface IMediaPlayerElementFactory : IInspectable
++    {
++        HRESULT CreateInstance([in] IInspectable * baseInterface, [out] IInspectable * *innerInterface, [out, retval] Windows.UI.Xaml.Controls.MediaPlayerElement * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        exclusiveto(Windows.UI.Xaml.Controls.MediaPlayerElement),
++        uuid(1e7c4020-ac57-42dd-ad1c-3ebc2d7f08ba)
++    ]
++    interface IMediaPlayerElementStatics : IInspectable
++    {
++        [propget] HRESULT SourceProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT AreTransportControlsEnabledProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT PosterSourceProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT StretchProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT AutoPlayProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT IsFullWindowProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT MediaPlayerProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        exclusiveto(Windows.UI.Xaml.Controls.MediaPlayerPresenter),
++        uuid(77a92326-0c5b-41fc-bf49-15f6c3524b6b)
++    ]
++    interface IMediaPlayerPresenter : IInspectable
++    {
++        [propget] HRESULT MediaPlayer([out, retval] IInspectable * *value);
++        [propput] HRESULT MediaPlayer([in] IInspectable * value);
++        [propget] HRESULT Stretch([out, retval] Windows.UI.Xaml.Media.Stretch *value);
++        [propput] HRESULT Stretch([in] Windows.UI.Xaml.Media.Stretch value);
++        [propget] HRESULT IsFullWindow([out, retval] boolean *value);
++        [propput] HRESULT IsFullWindow([in] boolean value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        exclusiveto(Windows.UI.Xaml.Controls.MediaPlayerPresenter),
++        uuid(e6766fb7-d96f-4b95-b33c-59e81cb1e9ba)
++    ]
++    interface IMediaPlayerPresenterFactory : IInspectable
++    {
++        HRESULT CreateInstance([in] IInspectable * baseInterface, [out] IInspectable * *innerInterface, [out, retval] Windows.UI.Xaml.Controls.MediaPlayerPresenter * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        exclusiveto(Windows.UI.Xaml.Controls.MediaPlayerPresenter),
++        uuid(84d774fe-ead4-4957-b42b-223158ca0de7)
++    ]
++    interface IMediaPlayerPresenterStatics : IInspectable
++    {
++        [propget] HRESULT MediaPlayerProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT StretchProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++        [propget] HRESULT IsFullWindowProperty([out, retval] Windows.UI.Xaml.DependencyProperty * *value);
++    }
++
++    [
++        activatable(Windows.Foundation.UniversalApiContract, 1.0),
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        static(Windows.UI.Xaml.Controls.IMediaElementStatics, Windows.Foundation.UniversalApiContract, 1.0),
++        static(Windows.UI.Xaml.Controls.IMediaElementStatics2, Windows.Foundation.UniversalApiContract, 1.0),
++        threading(both)
++    ]
++    runtimeclass MediaElement : Windows.UI.Xaml.FrameworkElement
++    {
++        [default] interface Windows.UI.Xaml.Controls.IMediaElement;
++        interface Windows.UI.Xaml.Controls.IMediaElement2;
++        interface Windows.UI.Xaml.Controls.IMediaElement3;
++    }
++
++    [
++        composable(Windows.UI.Xaml.Controls.IMediaPlayerElementFactory, public, Windows.Foundation.UniversalApiContract, 3.0),
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        marshaling_behavior(agile),
++        static(Windows.UI.Xaml.Controls.IMediaPlayerElementStatics, Windows.Foundation.UniversalApiContract, 3.0),
++        threading(both)
++    ]
++    runtimeclass MediaPlayerElement : Windows.UI.Xaml.Controls.Control
++    {
++        [default] interface Windows.UI.Xaml.Controls.IMediaPlayerElement;
++    }
++
++    [
++        composable(Windows.UI.Xaml.Controls.IMediaPlayerPresenterFactory, public, Windows.Foundation.UniversalApiContract, 3.0),
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        marshaling_behavior(agile),
++        static(Windows.UI.Xaml.Controls.IMediaPlayerPresenterStatics, Windows.Foundation.UniversalApiContract, 3.0),
++        threading(both)
++    ]
++    runtimeclass MediaPlayerPresenter : Windows.UI.Xaml.FrameworkElement
++    {
++        [default] interface Windows.UI.Xaml.Controls.IMediaPlayerPresenter;
++    }
++}

@@ -1,5 +1,6 @@
 /* The file pickers, access lists, known folders, MessageWebSocket (against server.py), filtered WIC scaling, an
- * AES-GCM size query and MediaPlayer playing an Ogg Vorbis file. Built with build.sh, run with run.sh. */
+ * AES-GCM size query, MediaPlayer playing an Ogg Vorbis file and a WebM video (frame server mode into a Direct3D 11
+ * texture, XAML's MediaPlayerElement and MediaElement). Built with build.sh, run with run.sh. */
 #define COBJMACROS
 #include <stdio.h>
 #include <windows.h>
@@ -26,6 +27,7 @@
 #define WIDL_using_Windows_System_Power
 #define WIDL_using_Windows_Media_Core
 #define WIDL_using_Windows_Media_Playback
+#define WIDL_using_Windows_Graphics_DirectX_Direct3D11
 #include <windows.storage.h>
 #include <windows.networking.connectivity.h>
 #include <windows.applicationmodel.background.h>
@@ -33,6 +35,15 @@
 #include <windows.system.power.h>
 #include <windows.networking.sockets.h>
 #include <windows.media.playback.h>
+#include <d3d11.h>
+#include <windows.graphics.directx.direct3d11.interop.h>
+#include <wine/mediaplayer.h>
+#undef Duration
+#define WIDL_using_Windows_UI_Xaml
+#define WIDL_using_Windows_UI_Xaml_Controls
+#define WIDL_using_Windows_UI_Xaml_Media
+#include <windows.ui.xaml.h>
+#undef Duration
 #include <robuffer.h>
 
 static int failures, checks;
@@ -920,6 +931,40 @@ static void test_media_player( const WCHAR *path )
     CHECK( playback_state == MediaPlaybackState_Paused );
     CHECK( !failed->count );
 
+    /* twice as fast: the position moves on twice as far */
+    {
+        IVectorView_AudioTrack *tracks = NULL;
+        ISingleSelectMediaTrackList *select = NULL;
+        INT32 selected = -2;
+        DOUBLE rate = 0;
+
+        position.Duration = 100000000;
+        OK( IMediaPlaybackSession_put_Position( session, position ) );
+        CHECK( wait_handler( seeked, 5000 ) );
+        OK( IMediaPlayer_put_PlaybackRate( player, 2.0 ) );
+        OK( IMediaPlaybackSession_get_PlaybackRate( session, &rate ) );
+        CHECK( rate == 2.0 );
+        OK( IMediaPlayer_Play( player ) );
+        Sleep( 300 );
+        before = player_position( session );
+        Sleep( 1000 );
+        after = player_position( session );
+        OK( IMediaPlayer_Pause( player ) );
+        printf( "at rate 2, 1 s moved the position %.2f s\n", (after - before) / 1e7 );
+        CHECK( after - before > 15000000 && after - before < 26000000 );
+        OK( IMediaPlayer_put_PlaybackRate( player, 1.0 ) );
+
+        /* the item's one audio track */
+        OK( IMediaPlaybackItem_get_AudioTracks( item, (IInspectable **)&tracks ) );
+        OK( IVectorView_AudioTrack_get_Size( tracks, &size ) );
+        CHECK( size == 1 );
+        OK( IVectorView_AudioTrack_QueryInterface( tracks, &IID_ISingleSelectMediaTrackList, (void **)&select ) );
+        OK( ISingleSelectMediaTrackList_get_SelectedIndex( select, &selected ) );
+        CHECK( selected == 0 );
+        ISingleSelectMediaTrackList_Release( select );
+        IVectorView_AudioTrack_Release( tracks );
+    }
+
     /* a list: the first item names a missing file, so it fails and the second one plays */
     OK( IMediaPlaybackList_add_ItemOpened( list, (void *)item_opened, &token ) );
     OK( IMediaPlaybackList_add_ItemFailed( list, (void *)item_failed, &token ) );
@@ -950,6 +995,21 @@ static void test_media_player( const WCHAR *path )
     OK( IMediaPlaybackSession_put_Position( session, position ) );
     OK( IMediaPlayer_Play( player ) );
     CHECK( wait_handler( ended, 8000 ) );
+    {
+        IMediaPlaybackList2 *list2 = NULL;
+        IVectorView_MediaPlaybackItem *shuffled = NULL;
+
+        OK( IMediaPlaybackList_put_ShuffleEnabled( list, TRUE ) );
+        OK( IMediaPlaybackList_QueryInterface( list, &IID_IMediaPlaybackList2, (void **)&list2 ) );
+        OK( IMediaPlaybackList2_get_ShuffledItems( list2, &shuffled ) );
+        OK( IVectorView_MediaPlaybackItem_get_Size( shuffled, &size ) );
+        CHECK( size == 2 );
+        OK( IVectorView_MediaPlaybackItem_GetAt( shuffled, 0, &found ) );
+        CHECK( found == item );   /* the current item comes first */
+        IVectorView_MediaPlaybackItem_Release( shuffled );
+        IMediaPlaybackList2_Release( list2 );
+        OK( IMediaPlaybackList_put_ShuffleEnabled( list, FALSE ) );
+    }
 
     /* a stream */
     if (SUCCEEDED(IStorageFileStatics_GetFileFromPathAsync( files, hs( path ), &file_op )) && SUCCEEDED(wait_async( file_op )))
@@ -975,6 +1035,210 @@ static void test_media_player( const WCHAR *path )
     CHECK( playback_state == MediaPlaybackState_None );
 
     IMediaPlaybackSession_Release( session );
+    IMediaPlayer3_Release( player3 );
+    IMediaPlayerSource2_Release( player_source );
+    IMediaPlayer_Release( player );
+}
+
+/* an IDirect3DSurface over a texture, as CreateDirect3D11SurfaceFromDXGISurface makes on Windows */
+struct d3d_surface
+{
+    IDirect3DSurface IDirect3DSurface_iface;
+    IDirect3DDxgiInterfaceAccess IDirect3DDxgiInterfaceAccess_iface;
+    LONG ref;
+    ID3D11Texture2D *texture;
+};
+
+static HRESULT WINAPI ds_qi( IDirect3DSurface *iface, REFIID iid, void **out )
+{
+    struct d3d_surface *s = CONTAINING_RECORD( iface, struct d3d_surface, IDirect3DSurface_iface );
+    if (IsEqualGUID( iid, &IID_IDirect3DDxgiInterfaceAccess )) *out = &s->IDirect3DDxgiInterfaceAccess_iface;
+    else *out = iface;
+    InterlockedIncrement( &s->ref );
+    return S_OK;
+}
+static ULONG WINAPI ds_addref( IDirect3DSurface *iface ) { return InterlockedIncrement( &CONTAINING_RECORD( iface, struct d3d_surface, IDirect3DSurface_iface )->ref ); }
+static ULONG WINAPI ds_release( IDirect3DSurface *iface ) { return InterlockedDecrement( &CONTAINING_RECORD( iface, struct d3d_surface, IDirect3DSurface_iface )->ref ); }
+static HRESULT WINAPI ds_notimpl( IDirect3DSurface *iface ) { return E_NOTIMPL; }
+static const void *ds_vtbl[] = { ds_qi, ds_addref, ds_release, ds_notimpl, ds_notimpl, ds_notimpl, ds_notimpl };
+
+static HRESULT WINAPI dxa_qi( IDirect3DDxgiInterfaceAccess *iface, REFIID iid, void **out )
+{
+    return ds_qi( &CONTAINING_RECORD( iface, struct d3d_surface, IDirect3DDxgiInterfaceAccess_iface )->IDirect3DSurface_iface, iid, out );
+}
+static ULONG WINAPI dxa_addref( IDirect3DDxgiInterfaceAccess *iface ) { return 2; }
+static ULONG WINAPI dxa_release( IDirect3DDxgiInterfaceAccess *iface ) { return 1; }
+static HRESULT WINAPI dxa_get( IDirect3DDxgiInterfaceAccess *iface, REFIID iid, void **out )
+{
+    struct d3d_surface *s = CONTAINING_RECORD( iface, struct d3d_surface, IDirect3DDxgiInterfaceAccess_iface );
+    return ID3D11Texture2D_QueryInterface( s->texture, iid, out );
+}
+static const void *dxa_vtbl[] = { dxa_qi, dxa_addref, dxa_release, dxa_get };
+
+/* how many of a BGRA texture's pixels aren't black */
+static UINT32 lit_pixels( ID3D11Device *device, ID3D11DeviceContext *context, ID3D11Texture2D *texture, UINT32 width, UINT32 height )
+{
+    D3D11_TEXTURE2D_DESC desc = { width, height, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1, 0}, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0 };
+    D3D11_MAPPED_SUBRESOURCE map;
+    ID3D11Texture2D *staging;
+    UINT32 x, y, lit = 0;
+
+    if (FAILED(ID3D11Device_CreateTexture2D( device, &desc, NULL, &staging ))) return 0;
+    ID3D11DeviceContext_CopyResource( context, (ID3D11Resource *)staging, (ID3D11Resource *)texture );
+    if (SUCCEEDED(ID3D11DeviceContext_Map( context, (ID3D11Resource *)staging, 0, D3D11_MAP_READ, 0, &map )))
+    {
+        for (y = 0; y < height; y++)
+            for (x = 0; x < width; x++)
+            {
+                const BYTE *p = (const BYTE *)map.pData + y * map.RowPitch + x * 4;
+                if (p[0] > 24 || p[1] > 24 || p[2] > 24) lit++;
+            }
+        ID3D11DeviceContext_Unmap( context, (ID3D11Resource *)staging, 0 );
+    }
+    ID3D11Texture2D_Release( staging );
+    return lit;
+}
+
+static void pump_messages( DWORD ms )
+{
+    DWORD end = GetTickCount() + ms;
+    MSG msg;
+
+    while ((LONG)(end - GetTickCount()) > 0)
+    {
+        while (PeekMessageW( &msg, NULL, 0, 0, PM_REMOVE )) DispatchMessageW( &msg );
+        Sleep( 10 );
+    }
+}
+
+/* a WebM (VP9) video without sound: its frames, in frame server mode and through the private interface XAML uses,
+ * and MediaPlayerElement and MediaElement showing it */
+static void test_media_video( const WCHAR *path )
+{
+    IMediaSourceStatics *sources = factory( L"Windows.Media.Core.MediaSource", &IID_IMediaSourceStatics );
+    struct media_handler *opened = media_handler(), *ended = media_handler(), *frames = media_handler();
+    struct media_handler *element_opened = media_handler();
+    IMediaPlayer *player = activate( L"Windows.Media.Playback.MediaPlayer", &IID_IMediaPlayer );
+    struct d3d_surface surface = { { (void *)ds_vtbl }, { (void *)dxa_vtbl }, 1 };
+    IMediaPlayerSource2 *player_source = NULL;
+    IMediaPlayer3 *player3 = NULL;
+    IMediaPlayer5 *player5 = NULL;
+    IMediaPlaybackSession *session = NULL;
+    IWineMediaPlayerVideo *video = NULL;
+    IMediaPlaybackSource *source = NULL;
+    IMediaSource2 *media = NULL;
+    IMediaPlayerElement *element = NULL;
+    IMediaElement *media_element = NULL;
+    IInspectable *got = NULL;
+    ID3D11Device *device = NULL;
+    ID3D11DeviceContext *context = NULL;
+    D3D11_TEXTURE2D_DESC desc = { 320, 60, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT,
+                                  D3D11_BIND_SHADER_RESOURCE, 0, 0 };
+    UINT32 width = 0, height = 0, lit;
+    UINT64 serial = 0, serial2 = 0;
+    TimeSpan duration = {0};
+    EventRegistrationToken token;
+    MediaElementState element_state = 0;
+    WCHAR url[MAX_PATH + 16], *p;
+    BYTE pixels[64 * 12 * 4];
+    BYTE *b;
+
+    swprintf( url, ARRAY_SIZE(url), L"file:///%s", path );
+    for (p = url; *p; p++) if (*p == '\\') *p = '/';
+    OK( IMediaSourceStatics_CreateFromUri( sources, make_uri( url ), &media ) );
+    OK( IMediaPlayer_QueryInterface( player, &IID_IMediaPlayerSource2, (void **)&player_source ) );
+    OK( IMediaPlayer_QueryInterface( player, &IID_IMediaPlayer3, (void **)&player3 ) );
+    OK( IMediaPlayer_QueryInterface( player, &IID_IMediaPlayer5, (void **)&player5 ) );
+    OK( IMediaPlayer3_get_PlaybackSession( player3, &session ) );
+    OK( IMediaPlayer_add_MediaOpened( player, (void *)opened, &token ) );
+    OK( IMediaPlayer_add_MediaEnded( player, (void *)ended, &token ) );
+    OK( IMediaPlayer5_add_VideoFrameAvailable( player5, (void *)frames, &token ) );
+    OK( IMediaPlayer5_put_IsVideoFrameServerEnabled( player5, TRUE ) );
+    OK( IMediaPlayer_put_AutoPlay( player, FALSE ) );
+    OK( IMediaSource2_QueryInterface( media, &IID_IMediaPlaybackSource, (void **)&source ) );
+    OK( IMediaPlayerSource2_put_Source( player_source, source ) );
+    CHECK( wait_handler( opened, 10000 ) );
+    OK( IMediaPlaybackSession_get_NaturalVideoWidth( session, &width ) );
+    OK( IMediaPlaybackSession_get_NaturalVideoHeight( session, &height ) );
+    OK( IMediaPlaybackSession_get_NaturalDuration( session, &duration ) );
+    printf( "video %ux%u, %.2f s\n", width, height, duration.Duration / 1e7 );
+    CHECK( width == 1920 && height == 358 );
+    CHECK( frames->count == 1 );   /* the first picture, shown while paused */
+
+    /* the private interface: the newest frame, scaled */
+    OK( IMediaPlayer_QueryInterface( player, &IID_IWineMediaPlayerVideo, (void **)&video ) );
+    OK( IWineMediaPlayerVideo_GetFrameInfo( video, &width, &height, &serial ) );
+    CHECK( width == 1920 && height == 358 );
+    OK( IMediaPlayer_Play( player ) );
+    Sleep( 1500 );
+    CHECK( frames->count > 20 );   /* 24 frames a second */
+    printf( "%ld frames in 1.5 s\n", frames->count );
+    OK( IWineMediaPlayerVideo_GetFrameInfo( video, &width, &height, &serial2 ) );
+    CHECK( serial2 > serial );
+    CHECK( IWineMediaPlayerVideo_CopyFrame( video, pixels, 64 * 4, 64, 12 ) == S_OK );
+    for (lit = 0, b = pixels; b < pixels + sizeof(pixels); b += 4) if (b[0] > 24 || b[1] > 24 || b[2] > 24) lit++;
+    CHECK( lit > 0 );
+    CHECK( pixels[3] == 0xff );
+    {
+        /* WINE_UWP_TEST_FRAME=file.bmp saves a frame, to look at */
+        WCHAR dump[MAX_PATH];
+        if (GetEnvironmentVariableW( L"WINE_UWP_TEST_FRAME", dump, MAX_PATH ))
+        {
+            static BYTE big[480 * 90 * 4];
+            BITMAPFILEHEADER fh = { 0x4d42, sizeof(fh) + sizeof(BITMAPINFOHEADER) + sizeof(big), 0, 0, sizeof(fh) + sizeof(BITMAPINFOHEADER) };
+            BITMAPINFOHEADER ih = { sizeof(ih), 480, -90, 1, 32 };
+            HANDLE file = CreateFileW( dump, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL );
+            DWORD written;
+            IWineMediaPlayerVideo_CopyFrame( video, big, 480 * 4, 480, 90 );
+            WriteFile( file, &fh, sizeof(fh), &written, NULL );
+            WriteFile( file, &ih, sizeof(ih), &written, NULL );
+            WriteFile( file, big, sizeof(big), &written, NULL );
+            CloseHandle( file );
+        }
+    }
+
+    /* frame server mode: into a Direct3D 11 texture */
+    if (SUCCEEDED(D3D11CreateDevice( NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0,
+                                     D3D11_SDK_VERSION, &device, NULL, &context )))
+    {
+        OK( ID3D11Device_CreateTexture2D( device, &desc, NULL, &surface.texture ) );
+        CHECK( lit_pixels( device, context, surface.texture, 320, 60 ) == 0 );
+        OK( IMediaPlayer5_CopyFrameToVideoSurface( player5, &surface.IDirect3DSurface_iface ) );
+        lit = lit_pixels( device, context, surface.texture, 320, 60 );
+        printf( "%u of 19200 pixels lit\n", lit );
+        CHECK( lit > 1000 );
+        ID3D11Texture2D_Release( surface.texture );
+        ID3D11DeviceContext_Release( context );
+        ID3D11Device_Release( device );
+    }
+    else printf( "no Direct3D 11 device; skipping CopyFrameToVideoSurface\n" );
+    CHECK( wait_handler( ended, 15000 ) );
+
+    /* MediaPlayerElement shows a player it is given */
+    element = activate( L"Windows.UI.Xaml.Controls.MediaPlayerElement", &IID_IMediaPlayerElement );
+    OK( IMediaPlayerElement_SetMediaPlayer( element, (IInspectable *)player ) );
+    OK( IMediaPlayerElement_get_MediaPlayer( element, &got ) );
+    CHECK( got == (IInspectable *)player );
+    OK( IMediaPlayerElement_put_AreTransportControlsEnabled( element, TRUE ) );
+    IMediaPlayerElement_Release( element );
+
+    /* MediaElement plays a link on its own, with routed events on this thread */
+    media_element = activate( L"Windows.UI.Xaml.Controls.MediaElement", &IID_IMediaElement );
+    OK( IMediaElement_add_MediaOpened( media_element, (void *)element_opened, &token ) );
+    OK( IMediaElement_put_Source( media_element, make_uri( url ) ) );
+    pump_messages( 3000 );
+    CHECK( element_opened->count == 1 );
+    OK( IMediaElement_get_CurrentState( media_element, &element_state ) );
+    CHECK( element_state == MediaElementState_Playing );   /* AutoPlay is on by default */
+    OK( IMediaElement_Stop( media_element ) );
+    pump_messages( 200 );
+    OK( IMediaElement_get_CurrentState( media_element, &element_state ) );
+    CHECK( element_state == MediaElementState_Stopped );
+    IMediaElement_Release( media_element );
+
+    IWineMediaPlayerVideo_Release( video );
+    IMediaPlaybackSession_Release( session );
+    IMediaPlayer5_Release( player5 );
     IMediaPlayer3_Release( player3 );
     IMediaPlayerSource2_Release( player_source );
     IMediaPlayer_Release( player );
@@ -1008,6 +1272,13 @@ int main( int argc, char **argv )
         GetEnvironmentVariableW( L"WINE_UWP_TEST_OGG", ogg, MAX_PATH );
         if (GetFileAttributesW( ogg ) != INVALID_FILE_ATTRIBUTES) { printf( "media player\n" ); test_media_player( ogg ); }
         else printf( "media player: skipped, no %ls\n", ogg );
+    }
+    {
+        /* one of the videos Minecraft's menus show, or WINE_UWP_TEST_VIDEO */
+        WCHAR webm[MAX_PATH] = L"C:\\UWP\\Microsoft.MinecraftUWP\\data\\gui\\dist\\hbui\\assets\\video_classic-fbc33acf7b3125a15262.webm";
+        GetEnvironmentVariableW( L"WINE_UWP_TEST_VIDEO", webm, MAX_PATH );
+        if (GetFileAttributesW( webm ) != INVALID_FILE_ATTRIBUTES) { printf( "media video\n" ); test_media_video( webm ); }
+        else printf( "media video: skipped, no %ls\n", webm );
     }
     printf( "pickers\n" ); test_pickers( dir );
     printf( "access lists and known folders\n" ); test_access_lists( dir );
