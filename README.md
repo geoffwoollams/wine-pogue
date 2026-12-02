@@ -19,7 +19,7 @@ UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplica
 
 | | App | Status |
 |---|---|---|
-| ✅ | Minecraft for Windows (`Microsoft.MinecraftUWP`) | Playable. ✅ 1.21.114, ✅ 1.19.83, ✅ 1.16.221.1, ⚠️ 1.0.0.16 (controller only), ✅ 0.14.0.1 |
+| ✅ | Minecraft for Windows (`Microsoft.MinecraftUWP`) | Playable including LAN play.<br><br>✅ 1.21.114<br>✅ 1.19.83<br>✅ 1.16.221.1<br>⚠️ 1.0.0.16 (controller only)<br>✅ 0.14.0.1 |
 | ✅ | Halo Wars 2 (`Microsoft.HoganThreshold`) | Playable. See [the example](#example-halo-wars-2). |
 | ✅ | Gears of War 4 (`Microsoft.SpartaUWP`) | Playable. See [the example](#example-gears-of-war-4). |
 | ✅ | Crackdown 3 (`Microsoft.48248D2C77101`) | Playable. |
@@ -32,7 +32,7 @@ UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplica
 | ✅ | Hydro Thunder Hurricane (`Microsoft.Studios.HydroThunderHurricane`) | Playable (32-bit). |
 | ✅ | Jetpack Joyride (`HalfbrickStudiosPtyLtd.JetpackJoyride`) | Playable (32-bit). |
 | ✅ | Forza Horizon 3 (`Microsoft.OpusPG`) | Playable. |
-| ✅ | Forza Motorsport 7 (`Microsoft.ApolloBaseGame`) | Reaches its menus. |
+| ✅ | Forza Motorsport 7 (`Microsoft.ApolloBaseGame`) | Playable. |
 | ✅ | Microsoft Solitaire Collection (`Microsoft.MicrosoftSolitaireCollection`) | Playable. |
 | ❌ | Windows Calculator (`Microsoft.WindowsCalculator`) | Not working yet. |
 
@@ -217,7 +217,7 @@ Local files and settings are written where Windows would put them, inside the pr
 - **Only free add-ons.** Wine has no Store client: the app's own licence and the free add-ons listed in its `apps/` file (`WINE_APP_STORE_PACKAGES`) are reported as owned; paid add-ons and DLC are unavailable.
 - **Xbox cloud saves stay on this PC.** Nothing is synchronised with Xbox Live, so saves from Windows or Xbox do not appear, and the reverse.
 - **The screen can still blank.** `DisplayRequest` asks Wine to keep the display on, but Wine 11.23 does not pass that on to the desktop, so a screensaver or display power-off may still happen.
-- **Fullscreen or windowed is chosen at launch.** The window is created borderless at your screen's resolution, or, when the app last asked to launch windowed, at the size it asked for with `PreferredLaunchViewSize` (kept in the registry as Windows keeps it) or else 1280x720 (its `PreferredLaunchWindowingMode`, which casual games such as Minesweeper set; it is kept per app in `HKCU\Software\Wine\WindowsRuntime\Packages\<package name>`), or with a real title bar with `WINE_CORE_WINDOWED=1`. In a borderless window, moving the pointer (or swiping) to the top edge slides down a title bar like the one Windows gives Store apps (app name, minimise, full screen/restore, close; drag the name to move a windowed app), which is how to close a game with no exit button. Its style is not changed while you play, because resizing a mapped window under its Vulkan swapchain can leave it without mouse input under XWayland. An app's own windowed-mode option may lose the mouse the same way; set `WINE_CORE_WINDOWED=1` instead.
+- **Fullscreen or windowed is chosen at launch.** The window is created borderless at your screen's resolution, or, when the app last asked to launch windowed, at the size it asked for with `PreferredLaunchViewSize` (kept in the registry as Windows keeps it) or else 1280x720 (its `PreferredLaunchWindowingMode`, which casual games such as Minesweeper set; it is kept per app in `HKCU\Software\Wine\WindowsRuntime\Packages\<package name>`), or with a real title bar with `WINE_CORE_WINDOWED=1`. In a borderless window, moving the pointer (or swiping) to the top edge slides down a title bar like the one Windows gives Store apps (app name, minimise, full screen/restore, close; drag the name to move a windowed app, partly off screen too, and the bar stays away until the drag ends). A windowed app can be resized by its left, right and bottom edges and corners, down to 320x240, which is how to close a game with no exit button. Its style is not changed while you play, because resizing a mapped window under its Vulkan swapchain can leave it without mouse input under XWayland. An app's own windowed-mode option may lose the mouse the same way; set `WINE_CORE_WINDOWED=1` instead.
 - **D3D12 and D3D11 only.** The graphics setup covers D3D12 (vkd3d-proton) and D3D11 (DXVK, tested with Minecraft and the Unity games); other renderers on a CoreWindow are untested.
 
 ## 32-bit (x86) apps
@@ -273,7 +273,7 @@ For maintainers. After building (see above) and committing, with GE-Proton 11-15
 ```bash
 scripts/build-wine.sh
 scripts/package-release.sh
-gh release create 11.23-uwp10 --title wine-11.23-uwp10 dist/wine-uwp-x86_64.tar.xz dist/wine-uwp-x86_64.tar.xz.sha256 --notes-file dist/NOTES.md
+gh release create 11.23-uwp11 --title wine-11.23-uwp11 dist/wine-uwp-x86_64.tar.xz dist/wine-uwp-x86_64.tar.xz.sha256 --notes-file dist/NOTES.md
 ```
 
 **Version numbers** look like `11.23-uwp9`: the Wine release the patches are based on, then wine-uwp's own version, a whole number. Raise `UWP_VERSION` in `scripts/common.sh` by one for each GitHub release (`4`, `5`, ...; releases before 4 were `3.0`, `v2.1` and so on) and change `WINE_TAG` when moving to a newer Wine; `RELEASE_VERSION` is made from both. `build-wine.sh` tags its source checkout so that `wine --version` reports `wine-11.23-uwp9`, and `package-release.sh` refuses a build whose version doesn't match. The download keeps the same file name, `wine-uwp-x86_64.tar.xz`, in every release, which is what lets `fetch-release.sh` find the latest one.
@@ -371,7 +371,7 @@ patches/wine/   patches against the wine-11.23 tag (apply in order with git appl
                 the Windows 8.1 OnlineIdAuthenticator (an offline Xbox sign-in), and closing the window ending the process
                 as Windows does (the game aborted in its own shutdown), and CoreApplication.Suspending with
                 deferrals, raised when the window is closed (games save there), and the Accelerometer, Gyrometer,
-                Inclinometer and orientation sensors from a Switch Pro, DualSense or DualShock 4 motion sensor, DataTransferManager.GetForCurrentView (Jetpack Joyride quit without it), 0161 WebView (offline), 0162 kept XAML properties, 0163 real StreamSocket, StreamSocketListener and DatagramSocket, 0164 connection profile name and Package.InstalledLocation, 0165 ApplicationData clear and DataChanged, 0166 CurrentAppSimulator, 0167 the title bar drags the window anywhere, 0168 PreferredLaunchViewSize, 0169 AudioGraph (silent) and StorageFolder.GetFolderFromPathAsync, 0185 the Concurrency Runtime pieces of msvcr110 that C++ `task<>` needs (Hydro Thunder Hurricane)
+                Inclinometer and orientation sensors from a Switch Pro, DualSense or DualShock 4 motion sensor, DataTransferManager.GetForCurrentView (Jetpack Joyride quit without it), 0161 WebView (offline), 0162 kept XAML properties, 0163 real StreamSocket, StreamSocketListener and DatagramSocket, 0164 connection profile name and Package.InstalledLocation, 0165 ApplicationData clear and DataChanged, 0166 CurrentAppSimulator, 0167 the title bar drags the window anywhere, 0168 PreferredLaunchViewSize, 0169 AudioGraph (silent) and StorageFolder.GetFolderFromPathAsync, 0178 SocketError.GetStatus and StreamSocket.Information, 0179 DataReader and the rest of DataWriter (Asphalt 7's server exchange), 0180-0184 the borderless window moved and resized by the window manager, its title bar following it and staying away while it is dragged, 0185 the Concurrency Runtime pieces of msvcr110 that C++ `task<>` needs (Hydro Thunder Hurricane), 0186 LampArrayEffectPlaylist (Solitaire's end-of-game screen)
 patches/dxvk/   patches against DXVK v3.2: CoreWindow and composition swap chains (shown in
                 the core window for XAML apps, windowless otherwise)
 docker/         build containers
