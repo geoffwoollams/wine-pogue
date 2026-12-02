@@ -42,7 +42,8 @@ U="$(id -un)"
 quiet() { "$@" > "$T/out.txt" 2>&1 || { cat "$T/out.txt"; return 1; }; }
 
 quiet "$S/setup-prefix.sh" "$T/v1" --no-shortcut --no-download
-SAVES="$DATA/prefix/drive_c/users/$U/AppData/Local/Packages/WineUwp.Test_0000000000000"
+# the family name Windows gives it (name and publisher id), as setup-prefix.sh links the saves under
+SAVES="$DATA/prefix/drive_c/users/$U/AppData/Local/Packages/$(python3 -I "$S/uwptool.py" family "$T/v1")"
 mkdir -p "$SAVES/LocalState" && echo v1 > "$SAVES/LocalState/save.txt"
 echo 'export TEST_SETTING=one' > "$DATA/apps/WineUwp.Test.env"
 check "set up without a slot: saves are a folder" '[ -d "$SAVES" ] && [ ! -L "$SAVES" ]'
