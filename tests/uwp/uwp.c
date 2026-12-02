@@ -1,5 +1,5 @@
-/* The file pickers, access lists, known folders, MessageWebSocket (against server.py), filtered WIC scaling and an
- * AES-GCM size query. Built with build.sh, run with run.sh. */
+/* The file pickers, access lists, known folders, MessageWebSocket (against server.py), filtered WIC scaling, an
+ * AES-GCM size query and MediaPlayer playing an Ogg Vorbis file. Built with build.sh, run with run.sh. */
 #define COBJMACROS
 #include <stdio.h>
 #include <windows.h>
@@ -24,12 +24,15 @@
 #define WIDL_using_Windows_ApplicationModel_Background
 #define WIDL_using_Windows_ApplicationModel_DataTransfer
 #define WIDL_using_Windows_System_Power
+#define WIDL_using_Windows_Media_Core
+#define WIDL_using_Windows_Media_Playback
 #include <windows.storage.h>
 #include <windows.networking.connectivity.h>
 #include <windows.applicationmodel.background.h>
 #include <windows.applicationmodel.datatransfer.h>
 #include <windows.system.power.h>
 #include <windows.networking.sockets.h>
+#include <windows.media.playback.h>
 #include <robuffer.h>
 
 static int failures, checks;
@@ -750,6 +753,233 @@ static void test_gcm(void)
     BCryptCloseAlgorithmProvider( alg, 0 );
 }
 
+/* MediaPlayer: events counted by handlers that set an event */
+struct media_handler { const void *const *vtbl; LONG ref; HANDLE event; LONG count; HRESULT error; };
+static HRESULT WINAPI mh_qi( struct media_handler *h, REFIID iid, void **out ) { *out = h; InterlockedIncrement( &h->ref ); return S_OK; }
+static ULONG WINAPI mh_addref( struct media_handler *h ) { return InterlockedIncrement( &h->ref ); }
+static ULONG WINAPI mh_release( struct media_handler *h ) { return InterlockedDecrement( &h->ref ); }
+static HRESULT WINAPI mh_invoke( struct media_handler *h, IInspectable *sender, IInspectable *args )
+{
+    IMediaPlayerFailedEventArgs *failed;
+    IMediaPlaybackItemFailedEventArgs *item_failed;
+    IMediaPlaybackItemError *error;
+
+    if (args && SUCCEEDED(IInspectable_QueryInterface( args, &IID_IMediaPlayerFailedEventArgs, (void **)&failed )))
+    {
+        IMediaPlayerFailedEventArgs_get_ExtendedErrorCode( failed, &h->error );
+        IMediaPlayerFailedEventArgs_Release( failed );
+    }
+    if (args && SUCCEEDED(IInspectable_QueryInterface( args, &IID_IMediaPlaybackItemFailedEventArgs, (void **)&item_failed )))
+    {
+        if (SUCCEEDED(IMediaPlaybackItemFailedEventArgs_get_Error( item_failed, &error )))
+        {
+            IMediaPlaybackItemError_get_ExtendedError( error, &h->error );
+            IMediaPlaybackItemError_Release( error );
+        }
+        IMediaPlaybackItemFailedEventArgs_Release( item_failed );
+    }
+    InterlockedIncrement( &h->count );
+    SetEvent( h->event );
+    return S_OK;
+}
+static const void *media_handler_vtbl[] = { mh_qi, mh_addref, mh_release, mh_invoke };
+
+static struct media_handler *media_handler(void)
+{
+    struct media_handler *h = calloc( 1, sizeof(*h) );
+    h->vtbl = media_handler_vtbl;
+    h->ref = 1;
+    h->event = CreateEventW( NULL, FALSE, FALSE, NULL );
+    return h;
+}
+
+static BOOL wait_handler( struct media_handler *h, DWORD timeout )
+{
+    return WaitForSingleObject( h->event, timeout ) == WAIT_OBJECT_0;
+}
+
+static INT64 player_position( IMediaPlaybackSession *session )
+{
+    TimeSpan position = {0};
+    IMediaPlaybackSession_get_Position( session, &position );
+    return position.Duration;
+}
+
+static IMediaPlaybackItem *media_item( IMediaSource2 *source )
+{
+    IMediaPlaybackItemFactory *f = factory( L"Windows.Media.Playback.MediaPlaybackItem", &IID_IMediaPlaybackItemFactory );
+    IMediaPlaybackItem *item = NULL;
+    OK( IMediaPlaybackItemFactory_Create( f, source, &item ) );
+    return item;
+}
+
+/* Plays an Ogg Vorbis file: MediaOpened, the position moving on while playing and standing still while paused,
+ * then a seek to near the end and MediaEnded. Then a playback list whose first item names a missing file, and a
+ * source made from a stream. */
+static void test_media_player( const WCHAR *path )
+{
+    IMediaSourceStatics *sources = factory( L"Windows.Media.Core.MediaSource", &IID_IMediaSourceStatics );
+    IMediaPlaybackItemStatics *items = factory( L"Windows.Media.Playback.MediaPlaybackItem", &IID_IMediaPlaybackItemStatics );
+    struct media_handler *opened = media_handler(), *ended = media_handler(), *failed = media_handler();
+    struct media_handler *state = media_handler(), *seeked = media_handler();
+    struct media_handler *item_opened = media_handler(), *item_failed = media_handler(), *current = media_handler();
+    IMediaPlayer *player = activate( L"Windows.Media.Playback.MediaPlayer", &IID_IMediaPlayer );
+    IMediaPlaybackList *list = activate( L"Windows.Media.Playback.MediaPlaybackList", &IID_IMediaPlaybackList );
+    IMediaPlayerSource2 *player_source = NULL;
+    IMediaPlayer3 *player3 = NULL;
+    IMediaPlaybackSession *session = NULL;
+    IMediaPlaybackSource *source = NULL;
+    IMediaSource2 *media = NULL, *missing = NULL, *streamed = NULL;
+    IMediaPlaybackItem *item = NULL, *found = NULL, *second = NULL;
+    IObservableVector_MediaPlaybackItem *list_items = NULL;
+    IVector_MediaPlaybackItem *vector = NULL;
+    IStorageFileStatics *files = factory( L"Windows.Storage.StorageFile", &IID_IStorageFileStatics );
+    IAsyncOperation_IRandomAccessStream *stream_op = NULL;
+    IRandomAccessStream *stream = NULL;
+    IStorageFile *file = NULL;
+    IReference_TimeSpan *duration_ref = NULL;
+    EventRegistrationToken token;
+    MediaPlaybackState playback_state = 0;
+    MediaPlayerState player_state = 0;
+    TimeSpan duration = {0}, position;
+    WCHAR url[MAX_PATH + 16], *p;
+    boolean open = FALSE;
+    UINT32 size = 0, index = 99;
+    INT64 before, after;
+
+    OK( IMediaPlayer_QueryInterface( player, &IID_IMediaPlayerSource2, (void **)&player_source ) );
+    OK( IMediaPlayer_QueryInterface( player, &IID_IMediaPlayer3, (void **)&player3 ) );
+    OK( IMediaPlayer3_get_PlaybackSession( player3, &session ) );
+    OK( IMediaPlayer_add_MediaOpened( player, (void *)opened, &token ) );
+    OK( IMediaPlayer_add_MediaEnded( player, (void *)ended, &token ) );
+    OK( IMediaPlayer_add_MediaFailed( player, (void *)failed, &token ) );
+    OK( IMediaPlaybackSession_add_PlaybackStateChanged( session, (void *)state, &token ) );
+    OK( IMediaPlaybackSession_add_SeekCompleted( session, (void *)seeked, &token ) );
+    OK( IMediaPlaybackSession_get_PlaybackState( session, &playback_state ) );
+    CHECK( playback_state == MediaPlaybackState_None );
+
+    /* a file: link to the file */
+    swprintf( url, ARRAY_SIZE(url), L"file:///%s", path );
+    for (p = url; *p; p++) if (*p == '\\') *p = '/';
+    OK( IMediaSourceStatics_CreateFromUri( sources, make_uri( url ), &media ) );
+    OK( IMediaSource2_get_IsOpen( media, &open ) );
+    CHECK( !open );
+    item = media_item( media );
+    OK( IMediaPlaybackItemStatics_FindFromMediaSource( items, media, &found ) );
+    CHECK( found == item );
+    OK( IMediaPlaybackItem_QueryInterface( item, &IID_IMediaPlaybackSource, (void **)&source ) );
+    OK( IMediaPlayer_put_AutoPlay( player, FALSE ) );
+    OK( IMediaPlayerSource2_put_Source( player_source, source ) );
+    IMediaPlaybackSource_Release( source );
+
+    CHECK( wait_handler( opened, 10000 ) );
+    CHECK( !failed->count );
+    if (failed->count) printf( "MediaFailed: %#lx\n", failed->error );
+    OK( IMediaPlaybackSession_get_NaturalDuration( session, &duration ) );
+    printf( "duration %.2f s\n", duration.Duration / 1e7 );
+    CHECK( duration.Duration > 20000000 );   /* the record is over a minute long */
+    OK( IMediaSource2_get_IsOpen( media, &open ) );
+    CHECK( open );
+    OK( IMediaSource2_get_Duration( media, &duration_ref ) );
+    CHECK( duration_ref != NULL );
+    OK( IMediaPlaybackSession_get_PlaybackState( session, &playback_state ) );
+    CHECK( playback_state == MediaPlaybackState_Paused );
+
+    OK( IMediaPlayer_Play( player ) );
+    Sleep( 1500 );
+    position.Duration = player_position( session );
+    printf( "position after 1.5 s: %.2f s\n", position.Duration / 1e7 );
+    CHECK( position.Duration > 5000000 && position.Duration < 30000000 );
+    OK( IMediaPlayer_get_CurrentState( player, &player_state ) );
+    CHECK( player_state == MediaPlayerState_Playing );
+
+    OK( IMediaPlayer_Pause( player ) );
+    Sleep( 200 );
+    before = player_position( session );
+    Sleep( 400 );
+    after = player_position( session );
+    CHECK( before == after );
+    OK( IMediaPlaybackSession_get_PlaybackState( session, &playback_state ) );
+    CHECK( playback_state == MediaPlaybackState_Paused );
+    CHECK( state->count >= 3 );   /* opening, paused, playing, paused */
+
+    OK( IMediaPlayer_put_Volume( player, 0.5 ) );
+    position.Duration = duration.Duration - 15000000;
+    OK( IMediaPlaybackSession_put_Position( session, position ) );
+    CHECK( wait_handler( seeked, 5000 ) );
+    after = player_position( session );
+    CHECK( after >= position.Duration && after < position.Duration + 5000000 );
+    OK( IMediaPlayer_Play( player ) );
+    CHECK( wait_handler( ended, 8000 ) );
+    CHECK( ended->count == 1 );
+    after = player_position( session );
+    printf( "ended at %.2f s\n", after / 1e7 );
+    CHECK( after > duration.Duration - 5000000 );
+    Sleep( 100 );
+    OK( IMediaPlaybackSession_get_PlaybackState( session, &playback_state ) );
+    CHECK( playback_state == MediaPlaybackState_Paused );
+    CHECK( !failed->count );
+
+    /* a list: the first item names a missing file, so it fails and the second one plays */
+    OK( IMediaPlaybackList_add_ItemOpened( list, (void *)item_opened, &token ) );
+    OK( IMediaPlaybackList_add_ItemFailed( list, (void *)item_failed, &token ) );
+    OK( IMediaPlaybackList_add_CurrentItemChanged( list, (void *)current, &token ) );
+    OK( IMediaPlaybackList_get_Items( list, &list_items ) );
+    OK( IObservableVector_MediaPlaybackItem_QueryInterface( list_items, &IID_IVector_MediaPlaybackItem, (void **)&vector ) );
+    swprintf( url, ARRAY_SIZE(url), L"file:///C:/windows/missing-%lu.ogg", GetTickCount() );
+    OK( IMediaSourceStatics_CreateFromUri( sources, make_uri( url ), &missing ) );
+    OK( IVector_MediaPlaybackItem_Append( vector, media_item( missing ) ) );
+    OK( IVector_MediaPlaybackItem_Append( vector, item ) );
+    OK( IVector_MediaPlaybackItem_get_Size( vector, &size ) );
+    CHECK( size == 2 );
+    OK( IMediaPlaybackList_QueryInterface( list, &IID_IMediaPlaybackSource, (void **)&source ) );
+    ResetEvent( opened->event );
+    opened->count = failed->count = ended->count = 0;
+    OK( IMediaPlayerSource2_put_Source( player_source, source ) );
+    IMediaPlaybackSource_Release( source );
+    CHECK( wait_handler( item_opened, 10000 ) );
+    CHECK( failed->count == 1 );
+    CHECK( item_failed->count == 1 );
+    CHECK( item_failed->error == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ) );
+    CHECK( current->count == 2 );   /* the first item, then the second */
+    OK( IMediaPlaybackList_get_CurrentItemIndex( list, &index ) );
+    CHECK( index == 1 );
+    OK( IMediaPlaybackList_get_CurrentItem( list, &second ) );
+    CHECK( second == item );
+    position.Duration = duration.Duration - 10000000;
+    OK( IMediaPlaybackSession_put_Position( session, position ) );
+    OK( IMediaPlayer_Play( player ) );
+    CHECK( wait_handler( ended, 8000 ) );
+
+    /* a stream */
+    if (SUCCEEDED(IStorageFileStatics_GetFileFromPathAsync( files, hs( path ), &file_op )) && SUCCEEDED(wait_async( file_op )))
+    {
+        OK( IAsyncOperation_StorageFile_GetResults( file_op, &file ) );
+        OK( IStorageFile_OpenAsync( file, FileAccessMode_Read, &stream_op ) );
+        OK( wait_async( stream_op ) );
+        OK( IAsyncOperation_IRandomAccessStream_GetResults( stream_op, &stream ) );
+        OK( IMediaSourceStatics_CreateFromStream( sources, stream, hs( L"audio/ogg" ), &streamed ) );
+        OK( IMediaSource2_QueryInterface( streamed, &IID_IMediaPlaybackSource, (void **)&source ) );
+        ResetEvent( opened->event );
+        OK( IMediaPlayerSource2_put_Source( player_source, source ) );
+        IMediaPlaybackSource_Release( source );
+        CHECK( wait_handler( opened, 10000 ) );
+        OK( IMediaPlaybackSession_get_NaturalDuration( session, &position ) );
+        CHECK( position.Duration == duration.Duration );
+    }
+    else printf( "no StorageFile for %ls; skipping the stream\n", path );
+
+    OK( IMediaPlayerSource2_put_Source( player_source, NULL ) );
+    Sleep( 100 );
+    OK( IMediaPlaybackSession_get_PlaybackState( session, &playback_state ) );
+    CHECK( playback_state == MediaPlaybackState_None );
+
+    IMediaPlaybackSession_Release( session );
+    IMediaPlayer3_Release( player3 );
+    IMediaPlayerSource2_Release( player_source );
+    IMediaPlayer_Release( player );
+}
+
 int main( int argc, char **argv )
 {
     int port = argc > 1 ? atoi( argv[1] ) : 0;
@@ -772,6 +1002,13 @@ int main( int argc, char **argv )
     printf( "system classes\n" ); test_system_classes();
     printf( "scaler\n" ); test_scaler();
     printf( "gcm\n" ); test_gcm();
+    {
+        /* one of the records Minecraft ships, or WINE_UWP_TEST_OGG */
+        WCHAR ogg[MAX_PATH] = L"C:\\UWP\\Microsoft.MinecraftUWP\\data\\resource_packs\\vanilla_music\\sounds\\music\\game\\records\\creator_music_box.ogg";
+        GetEnvironmentVariableW( L"WINE_UWP_TEST_OGG", ogg, MAX_PATH );
+        if (GetFileAttributesW( ogg ) != INVALID_FILE_ATTRIBUTES) { printf( "media player\n" ); test_media_player( ogg ); }
+        else printf( "media player: skipped, no %ls\n", ogg );
+    }
     printf( "pickers\n" ); test_pickers( dir );
     printf( "access lists and known folders\n" ); test_access_lists( dir );
     printf( "winhttp\n" ); test_winhttp( port );
