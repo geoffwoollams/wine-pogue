@@ -80,7 +80,14 @@ class ObjGen(xgen.Gen):
         for full, idx in sorted(self.w.types.items()):
             if not full.startswith('Windows.') or full.startswith('Windows.UI.Xaml') or self.w.kind(idx) != 'runtimeclass':
                 continue
-            if full in self.registered or not self.default_constructible(idx): continue
+            if full in self.registered: continue
+            factories = []
+            for v in self.w.attr((0x02, idx + 1), 'ActivatableAttribute'):
+                try: f, _ = attr_string(v, 2)
+                except Exception: f = None
+                if f and f in self.w.types and self.w.kind(self.w.types[f]) == 'interface' and f not in self.have_vtable:
+                    factories.append(f)
+            if not factories and not self.default_constructible(idx): continue
             ifaces, ok = [], True
             for iface, ii in self.w.ifaces[idx]:
                 t = self.w.typespec(iface)
@@ -97,12 +104,12 @@ class ObjGen(xgen.Gen):
                 ifaces.append((t.name, bool(self.w.attr(ii, 'DefaultAttribute')), ms))
             if not ok or not ifaces: continue
             ifaces.sort(key=lambda x: not x[1])   # the default interface first
-            out.append((full, ifaces))
+            out.append((full, ifaces, factories, self.default_constructible(idx)))
         return out
 
     def run_objects(self):
         bodies, tables, classes = [], [], []
-        for full, ifaces in self.classes():
+        for full, ifaces, factories, default_ctor in self.classes():
             cname = full.replace('.', '_')
             props = {}   # name -> (index, kind, ctype)
             entries, real, stubs, class_bodies, class_tables, class_guids = [], 0, 0, [], [], {}
@@ -148,12 +155,50 @@ class ObjGen(xgen.Gen):
                 class_tables.append('static void *gen_%s_%s_vtbl[] =\n{\n    GEN_IINSPECTABLE,\n%s\n};\n' % (
                     cname, iname, ',\n'.join('    (void *)%s' % f for f in fns)))
                 entries.append((iname, cname))
+            # constructors with arguments: each argument goes to the property of the same name
+            fentries = []
+            lower = {k.lower(): k for k in props if not k.startswith('event:')}
+            for f in factories:
+                short = f.rsplit('.', 1)[1]
+                self.short_used[short] += 1
+                iname = short if self.short_used[short] == 1 else '%s_%d' % (short, self.short_used[short])
+                fns = []
+                for m in self.w.methods(self.w.types[f]):
+                    name = m['name']
+                    if 'OverloadAttribute' in m['attrs']: name = attr_string(m['attrs']['OverloadAttribute'], 2)[0]
+                    fn = 'gen_%s_%s_%s' % (cname, iname, name)
+                    fns.append(fn)
+                    sig = 'static HRESULT WINAPI %s( void *iface%s )' % (fn, ''.join(', ' + p for p in self.params(m)))
+                    sets = []
+                    for an, at, af in m['args']:
+                        key = lower.get(an.lower())
+                        kind = self.prop_kind(at) if at.kind != 'array' else None
+                        if not key or kind is None or props[key][1] != kind or (kind == 'VAL' and self.ctype(at) != props[key][2]):
+                            sets = None
+                            break
+                        i = props[key][0]
+                        if kind == 'VAL': sets.append('    memcpy( impl->values[%d].bytes, &p_%s, sizeof(p_%s) );\n' % (i, an, an))
+                        elif kind == 'STR': sets.append('    WindowsDuplicateString( p_%s, &impl->values[%d].string );\n' % (an, i))
+                        else: sets.append('    if ((impl->values[%d].object = (IInspectable *)p_%s)) IInspectable_AddRef( impl->values[%d].object );\n' % (i, an, i))
+                    if sets is None or m['ret'].kind == 'array':
+                        class_bodies.append('%s\n{\n    FIXME( "iface %%p stub!\\n", iface );\n    return E_NOTIMPL;\n}\n' % sig)
+                        stubs += 1
+                        continue
+                    class_bodies.append('%s\n{\n    struct gen_object *impl;\n    HRESULT hr;\n\n    TRACE( "iface %%p\\n", iface );\n'
+                                        '    if (!result) return E_POINTER;\n    if (FAILED(hr = gen_create( &gen_%s_class, &impl ))) return hr;\n%s'
+                                        '    *result = (void *)&impl->ifaces[0];\n    return S_OK;\n}\n' % (sig, cname, ''.join(sets)))
+                    real += 1
+                class_guids['IID_' + iname] = self.w.guid(self.w.types[f])
+                class_tables.append('static void *gen_%s_%s_vtbl[] =\n{\n    GEN_FACTORY_IINSPECTABLE,\n%s\n};\n' % (
+                    cname, iname, ',\n'.join('    (void *)%s' % f for f in fns)))
+                fentries.append((iname, cname))
             if not real and stubs: continue
+            bodies.append('static const struct gen_class gen_%s_class;\n' % cname)
             bodies.extend(class_bodies)
             self.guids.update(class_guids)
             tables.extend(class_tables)
             kinds = [k for _, (i, k, _) in sorted(props.items(), key=lambda x: x[1][0])]
-            classes.append((full, cname, entries, kinds))
+            classes.append((full, cname, entries, kinds, fentries, default_ctor))
         return bodies, tables, classes
 
 
@@ -245,7 +290,42 @@ struct gen_class
     const struct gen_class_iface *ifaces;
     UINT value_count;
     const BYTE *kinds;
+    UINT factory_count;
+    const struct gen_class_iface *factories;
+    BOOL default_ctor;
 };
+
+static HRESULT gen_create( const struct gen_class *cls, struct gen_object **out )
+{
+    struct gen_object *impl;
+    UINT i;
+
+    TRACE( "%s\n", debugstr_w(cls->name) );
+    if (!(impl = calloc( 1, offsetof( struct gen_object, values[cls->value_count + 1] ) ))) return E_OUTOFMEMORY;
+    impl->ref = 1;
+    impl->cls = cls;
+    for (i = 0; i < cls->iface_count; i++)
+    {
+        impl->ifaces[i].vtbl = cls->ifaces[i].vtbl;
+        impl->ifaces[i].object = impl;
+    }
+    *out = impl;
+    return S_OK;
+}
+
+/* the factory interfaces: on the class's activation factory, which is never released */
+static HRESULT WINAPI gen_factory_iface_QueryInterface( void *iface, REFIID iid, void **out );
+static ULONG WINAPI gen_factory_iface_AddRef( void *iface ) { return 2; }
+static ULONG WINAPI gen_factory_iface_Release( void *iface ) { return 1; }
+static HRESULT WINAPI gen_factory_iface_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
+static HRESULT WINAPI gen_factory_iface_GetRuntimeClassName( void *iface, HSTRING *name ) { return E_NOTIMPL; }
+static HRESULT WINAPI gen_factory_iface_GetTrustLevel( void *iface, TrustLevel *level )
+{
+    *level = BaseTrust;
+    return S_OK;
+}
+
+#define GEN_FACTORY_IINSPECTABLE (void *)gen_factory_iface_QueryInterface, (void *)gen_factory_iface_AddRef, (void *)gen_factory_iface_Release, (void *)gen_factory_iface_GetIids, (void *)gen_factory_iface_GetRuntimeClassName, (void *)gen_factory_iface_GetTrustLevel
 
 #define GEN_OBJECT( iface ) (((struct gen_iface *)(iface))->object)
 
@@ -424,22 +504,44 @@ static HRESULT gen_event_remove( struct gen_events *events, EventRegistrationTok
 TAIL = r'''
 /* ---- the classes' activation factories ---- */
 
+struct gen_factory_iface
+{
+    void **vtbl;
+    struct gen_factory *factory;
+};
+
 struct gen_factory
 {
     IActivationFactory IActivationFactory_iface;
     const struct gen_class *cls;
+    struct gen_factory_iface ifaces[GEN_MAX_FACTORIES];
 };
 
 static HRESULT WINAPI gen_factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
 {
+    struct gen_factory *impl = CONTAINING_RECORD( iface, struct gen_factory, IActivationFactory_iface );
+    UINT i;
+
     if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
         IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
     {
         *out = iface;
         return S_OK;
     }
+    for (i = 0; i < impl->cls->factory_count; i++)
+    {
+        if (!IsEqualGUID( iid, impl->cls->factories[i].iid )) continue;
+        *out = &impl->ifaces[i];
+        return S_OK;
+    }
     *out = NULL;
     return E_NOINTERFACE;
+}
+
+static HRESULT WINAPI gen_factory_iface_QueryInterface( void *iface, REFIID iid, void **out )
+{
+    struct gen_factory_iface *impl = iface;
+    return gen_factory_QueryInterface( &impl->factory->IActivationFactory_iface, iid, out );
 }
 
 static ULONG WINAPI gen_factory_AddRef( IActivationFactory *iface ) { return 2; }
@@ -461,19 +563,12 @@ static HRESULT WINAPI gen_factory_GetTrustLevel( IActivationFactory *iface, Trus
 static HRESULT WINAPI gen_factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
 {
     struct gen_factory *factory = CONTAINING_RECORD( iface, struct gen_factory, IActivationFactory_iface );
-    const struct gen_class *cls = factory->cls;
     struct gen_object *impl;
-    UINT i;
+    HRESULT hr;
 
-    TRACE( "%s\n", debugstr_w(cls->name) );
-    if (!(impl = calloc( 1, offsetof( struct gen_object, values[cls->value_count + 1] ) ))) return E_OUTOFMEMORY;
-    impl->ref = 1;
-    impl->cls = cls;
-    for (i = 0; i < cls->iface_count; i++)
-    {
-        impl->ifaces[i].vtbl = cls->ifaces[i].vtbl;
-        impl->ifaces[i].object = impl;
-    }
+    *instance = NULL;
+    if (!factory->cls->default_ctor) return E_NOTIMPL;   /* only constructors with arguments */
+    if (FAILED(hr = gen_create( factory->cls, &impl ))) return hr;
     *instance = (IInspectable *)&impl->ifaces[0];
     return S_OK;
 }
@@ -486,23 +581,30 @@ static const IActivationFactoryVtbl gen_factory_vtbl =
 
 static int __cdecl gen_class_cmp( const void *a, const void *b )
 {
-    return wcscmp( a, ((const struct gen_class *)b)->name );
+    return wcscmp( a, (*(const struct gen_class *const *)b)->name );
 }
 
 /* the factory of a generated class, or NULL */
 IActivationFactory *generated_object_factory( const WCHAR *class_name )
 {
-    static struct gen_factory *factories[ARRAY_SIZE(gen_classes)];
-    const struct gen_class *cls;
+    static struct gen_factory *factories[ARRAY_SIZE(gen_class_list)];
+    const struct gen_class *const *entry, *cls;
     struct gen_factory *impl;
     UINT index;
 
-    if (!(cls = bsearch( class_name, gen_classes, ARRAY_SIZE(gen_classes), sizeof(*cls), gen_class_cmp ))) return NULL;
-    index = cls - gen_classes;
+    if (!(entry = bsearch( class_name, gen_class_list, ARRAY_SIZE(gen_class_list), sizeof(*entry), gen_class_cmp ))) return NULL;
+    cls = *entry;
+    index = entry - gen_class_list;
     if ((impl = factories[index])) return &impl->IActivationFactory_iface;
     if (!(impl = calloc( 1, sizeof(*impl) ))) return NULL;
     impl->IActivationFactory_iface.lpVtbl = &gen_factory_vtbl;
     impl->cls = cls;
+    for (index = 0; index < cls->factory_count; index++)
+    {
+        impl->ifaces[index].vtbl = cls->factories[index].vtbl;
+        impl->ifaces[index].factory = impl;
+    }
+    index = entry - gen_class_list;
     if (InterlockedCompareExchangePointer( (void **)&factories[index], impl, NULL ))
     {
         free( impl );
@@ -519,26 +621,33 @@ def main():
     g = ObjGen(args[0], args[1], args[2] if len(args) > 2 else None)
     bodies, tables, classes = g.run_objects()
     if '--classes' in sys.argv:
-        for full, _, _, _ in classes: print(full)
+        for c in classes: print(c[0])
         return
     if '--classes-idl' in sys.argv:
         sys.stdout.write(MARKER + '\n' + xgen.classes_idl_section([c[0] for c in classes], os.path.join(args[1], 'include')))
         return
-    maxif = max(len(e) for _, _, e, _ in classes)
+    maxif = max(len(c[2]) for c in classes)
+    maxfac = max(max(len(c[4]) for c in classes), 1)
     out = [HEADER, g.struct_defs(), '']
     for name, guid in g.guids.items(): out.append(xgen.guid_c(name, guid))
-    out.append('\n#define GEN_MAX_IFACES %d' % maxif)
+    out.append('\n#define GEN_MAX_IFACES %d\n#define GEN_MAX_FACTORIES %d' % (maxif, maxfac))
     out.append(RUNTIME.replace('@MAX@', str(MAX_VALUE)))
     out.extend(bodies)
     out.extend(tables)
     kind_c = {'VAL': 'GEN_VAL', 'STR': 'GEN_STR', 'OBJ': 'GEN_OBJ', 'EVENT': 'GEN_EVENT'}
-    for full, cname, entries, kinds in classes:
+    for full, cname, entries, kinds, fentries, default_ctor in classes:
         out.append('static const struct gen_class_iface gen_%s_ifaces[] =\n{\n%s\n};' % (
             cname, '\n'.join('    { &IID_%s, gen_%s_%s_vtbl },' % (i, c, i) for i, c in entries)))
-        out.append('static const BYTE gen_%s_kinds[] = { %s };\n' % (cname, ', '.join(kind_c[k] for k in kinds) or '0'))
-    out.append('static const struct gen_class gen_classes[] =\n{')
-    for full, cname, entries, kinds in sorted(classes, key=lambda c: [ord(ch) for ch in c[0]]):
-        out.append('    { L"%s", %d, gen_%s_ifaces, %d, gen_%s_kinds },' % (full, len(entries), cname, len(kinds), cname))
+        if fentries:
+            out.append('static const struct gen_class_iface gen_%s_factories[] =\n{\n%s\n};' % (
+                cname, '\n'.join('    { &IID_%s, gen_%s_%s_vtbl },' % (i, c, i) for i, c in fentries)))
+        out.append('static const BYTE gen_%s_kinds[] = { %s };' % (cname, ', '.join(kind_c[k] for k in kinds) or '0'))
+        out.append('static const struct gen_class gen_%s_class =\n    { L"%s", %d, gen_%s_ifaces, %d, gen_%s_kinds, %d, %s, %s };\n' % (
+            cname, full, len(entries), cname, len(kinds), cname, len(fentries),
+            'gen_%s_factories' % cname if fentries else 'NULL', 'TRUE' if default_ctor else 'FALSE'))
+    out.append('static const struct gen_class *const gen_class_list[] =\n{')
+    for c in sorted(classes, key=lambda c: [ord(ch) for ch in c[0]]):
+        out.append('    &gen_%s_class,' % c[1])
     out.append('};')
     out.append(TAIL)
     sys.stdout.write('\n'.join(out))
