@@ -1,0 +1,2476 @@
+Subject: windows.ui: Windows.UI.Composition Compositor, visuals, brushes and targets drawn over the window
+
+A small Windows.UI.Composition for apps that put a visual tree over their window, as games do to show MediaPlayer video (MediaPlayer.GetSurface, a CompositionSurfaceBrush on a SpriteVisual, the Root of CompositionTarget from CreateTargetForCurrentView). The Compositor makes ContainerVisuals and SpriteVisuals (Offset, Size, AnchorPoint, CenterPoint, Scale, Opacity, IsVisible, TransformMatrix's scale and translation, IVisual2's relative offset and size, Children with InsertAtTop, InsertAtBottom, InsertAbove, InsertBelow, Remove and RemoveAll), CompositionColorBrushes and CompositionSurfaceBrushes (Surface, Stretch, alignment ratios), and targets for the current view's core window or, through ICompositorDesktopInterop, any window. ICompositorInterop makes surfaces of swap chains. Animations, clips, effects, property sets and drawing surfaces are not there yet (animations are accepted and do nothing).
+
+Wine has no desktop compositor, and the window usually shows a game's swap chain presented through Vulkan, so a render thread draws each target's tree in software (premultiplied BGRA) into a layered, click-through, non-activating popup the window owns, over its client area, as the core window's title bar is shown over a game. The popup covers only what the tree draws and is hidden while it draws nothing, while the window is minimised or hidden, and while another program is in front. The tree is drawn again after each change, each new frame of a video surface (the player's private IWineMediaPlayerVideo, with a frame handler) and when the window moves. A swap chain's surface is left as a hole, as the swap chain shows under the popup. WM_PRINT gives what the popup shows.
+
+diff --git a/dlls/windows.ui/Makefile.in b/dlls/windows.ui/Makefile.in
+index 0b36563..872fc90 100644
+--- a/dlls/windows.ui/Makefile.in
++++ b/dlls/windows.ui/Makefile.in
+@@ -1,10 +1,11 @@
+ MODULE  = windows.ui.dll
+-IMPORTS = combase advapi32 user32
++IMPORTS = combase advapi32 user32 gdi32
+ 
+ SOURCES = \
+ 	accessibilitysettings.c \
+ 	classes.idl \
+ 	colors.c \
++	composition.c \
+ 	corewindow.c \
+ 	inputpane.c \
+ 	main.c \
+diff --git a/dlls/windows.ui/classes.idl b/dlls/windows.ui/classes.idl
+index be66170..28d71b1 100644
+--- a/dlls/windows.ui/classes.idl
++++ b/dlls/windows.ui/classes.idl
+@@ -35,6 +35,7 @@ import "windows.ui.input.idl";
+ import "windows.ui.windowmanagement.idl";
+ import "windows.ui.viewmanagement.idl";
+ import "windows.ui.applicationsettings.idl";
++import "windows.ui.composition.idl";
+ 
+ /* Windows.UI.Core.CoreWindow is registered by twinapi.appcore, which implements it (as on Windows) */
+ 
+@@ -52,3 +53,7 @@ namespace Windows.UI.ViewManagement {
+     runtimeclass UIViewSettings;
+     runtimeclass InputPane;
+ }
++
++namespace Windows.UI.Composition {
++    runtimeclass Compositor;
++}
+diff --git a/dlls/windows.ui/composition.c b/dlls/windows.ui/composition.c
+new file mode 100644
+index 0000000..1482457
+--- /dev/null
++++ b/dlls/windows.ui/composition.c
+@@ -0,0 +1,2379 @@
++/* WinRT Windows.UI.Composition: Compositor, visuals, brushes and composition targets
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* A small Windows.UI.Composition: enough for an app to put a tree of ContainerVisuals and SpriteVisuals, painted with
++ * colour brushes and surface brushes, over its window. Games show MediaPlayer video this way (MediaPlayer.GetSurface,
++ * a CompositionSurfaceBrush on a SpriteVisual, the visual as the Root of CompositionTarget.CreateTargetForCurrentView).
++ *
++ * Wine has no desktop compositor, and the window under the tree usually shows a game's swap chain, presented through
++ * Vulkan straight to the window. So each target draws its tree in software, as premultiplied BGRA, into a layered,
++ * click-through popup that the target's window owns and that follows the window's client area: the same way the
++ * core window's title bar is shown above a game. The popup only covers what the tree draws, and is hidden while the
++ * tree draws nothing or the app isn't in front.
++ *
++ * A render thread draws the trees again after every change, every frame of a video surface (the player's private
++ * IWineMediaPlayerVideo, include/wine/mediaplayer.h) and whenever the window moves. A surface made from a swap chain
++ * (ICompositorInterop) is shown by the swap chain itself under the popup, so it is drawn as a transparent hole.
++ * Visuals have Offset, Size, AnchorPoint, CenterPoint, Scale, Opacity, IsVisible, the translation and scale of
++ * TransformMatrix and the relative adjustments of IVisual2; not rotation, clips, effects or animations. */
++
++#include <math.h>
++
++#include "private.h"
++#include "wingdi.h"
++#include "winuser.h"
++#include "roapi.h"
++#include "wine/list.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(composition);
++
++/* ICoreWindowInterop {45D64A29-A63E-4CB6-B498-5781D298CB4F} (corewindow.h), not in Wine's IDL */
++static const GUID IID_ICoreWindowInterop_local = { 0x45d64a29, 0xa63e, 0x4cb6, { 0xb4, 0x98, 0x57, 0x81, 0xd2, 0x98, 0xcb, 0x4f } };
++typedef struct ICoreWindowInterop ICoreWindowInterop;
++struct ICoreWindowInteropVtbl
++{
++    HRESULT (WINAPI *QueryInterface)( ICoreWindowInterop *iface, REFIID iid, void **out );
++    ULONG (WINAPI *AddRef)( ICoreWindowInterop *iface );
++    ULONG (WINAPI *Release)( ICoreWindowInterop *iface );
++    HRESULT (WINAPI *get_WindowHandle)( ICoreWindowInterop *iface, HWND *hwnd );
++};
++struct ICoreWindowInterop { const struct ICoreWindowInteropVtbl *lpVtbl; };
++
++static CRITICAL_SECTION comp_cs;
++static CRITICAL_SECTION_DEBUG comp_cs_debug =
++{
++    0, 0, &comp_cs,
++    { &comp_cs_debug.ProcessLocksList, &comp_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": comp_cs") }
++};
++static CRITICAL_SECTION comp_cs = { &comp_cs_debug, -1, 0, 0, 0, 0 };
++
++static LONG generation;            /* changes with anything that changes what the trees draw */
++static HANDLE redraw_event;        /* wakes the render thread */
++static struct list overlays = LIST_INIT( overlays );   /* struct overlay, under comp_cs */
++
++static void tree_changed(void)
++{
++    InterlockedIncrement( &generation );
++    if (redraw_event) SetEvent( redraw_event );
++}
++
++struct compositor
++{
++    ICompositor ICompositor_iface;
++    IClosable IClosable_iface;
++    ICompositorInterop ICompositorInterop_iface;
++    ICompositorDesktopInterop ICompositorDesktopInterop_iface;
++    LONG ref;
++};
++
++/* ---- CompositionObject: ICompositionObject and IClosable, shared by every object ---- */
++
++struct comp_object
++{
++    ICompositionObject ICompositionObject_iface;
++    IClosable IClosable_iface;
++    IInspectable *outer;               /* the object's own interface, for QueryInterface, AddRef and Release */
++    struct compositor *compositor;
++    const WCHAR *class_name;
++    void (*close)( struct comp_object *obj );
++};
++
++static HRESULT comp_object_query( struct comp_object *obj, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_ICompositionObject )) *out = &obj->ICompositionObject_iface;
++    else if (IsEqualGUID( iid, &IID_IClosable )) *out = &obj->IClosable_iface;
++    else return E_NOINTERFACE;
++    IInspectable_AddRef( obj->outer );
++    return S_OK;
++}
++
++static HRESULT class_name_string( const WCHAR *name, HSTRING *value )
++{
++    return WindowsCreateString( name, wcslen( name ), value );
++}
++
++static inline struct comp_object *impl_from_ICompositionObject( ICompositionObject *iface )
++{
++    return CONTAINING_RECORD( iface, struct comp_object, ICompositionObject_iface );
++}
++
++static HRESULT WINAPI object_QueryInterface( ICompositionObject *iface, REFIID iid, void **out )
++{
++    return IInspectable_QueryInterface( impl_from_ICompositionObject( iface )->outer, iid, out );
++}
++
++static ULONG WINAPI object_AddRef( ICompositionObject *iface )
++{
++    return IInspectable_AddRef( impl_from_ICompositionObject( iface )->outer );
++}
++
++static ULONG WINAPI object_Release( ICompositionObject *iface )
++{
++    return IInspectable_Release( impl_from_ICompositionObject( iface )->outer );
++}
++
++static HRESULT WINAPI object_GetIids( ICompositionObject *iface, ULONG *count, IID **iids )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI object_GetRuntimeClassName( ICompositionObject *iface, HSTRING *name )
++{
++    return class_name_string( impl_from_ICompositionObject( iface )->class_name, name );
++}
++
++static HRESULT WINAPI object_GetTrustLevel( ICompositionObject *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI object_get_Compositor( ICompositionObject *iface, ICompositor **value )
++{
++    struct comp_object *obj = impl_from_ICompositionObject( iface );
++    TRACE( "iface %p, value %p.\n", iface, value );
++    *value = &obj->compositor->ICompositor_iface;
++    ICompositor_AddRef( *value );
++    return S_OK;
++}
++
++static HRESULT WINAPI object_get_Dispatcher( ICompositionObject *iface, ICoreDispatcher **value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    /* objects are agile: they have no dispatcher */
++    *value = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI object_get_Properties( ICompositionObject *iface, ICompositionPropertySet **value )
++{
++    FIXME( "iface %p, value %p: no property sets.\n", iface, value );
++    *value = NULL;
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI object_StartAnimation( ICompositionObject *iface, HSTRING name, ICompositionAnimation *animation )
++{
++    FIXME( "iface %p, name %s, animation %p: no animations.\n", iface, debugstr_hstring( name ), animation );
++    return S_OK;
++}
++
++static HRESULT WINAPI object_StopAnimation( ICompositionObject *iface, HSTRING name )
++{
++    TRACE( "iface %p, name %s.\n", iface, debugstr_hstring( name ) );
++    return S_OK;
++}
++
++static const struct ICompositionObjectVtbl object_vtbl =
++{
++    object_QueryInterface,
++    object_AddRef,
++    object_Release,
++    object_GetIids,
++    object_GetRuntimeClassName,
++    object_GetTrustLevel,
++    object_get_Compositor,
++    object_get_Dispatcher,
++    object_get_Properties,
++    object_StartAnimation,
++    object_StopAnimation,
++};
++
++static inline struct comp_object *impl_from_IClosable( IClosable *iface )
++{
++    return CONTAINING_RECORD( iface, struct comp_object, IClosable_iface );
++}
++
++static HRESULT WINAPI object_closable_QueryInterface( IClosable *iface, REFIID iid, void **out )
++{
++    return IInspectable_QueryInterface( impl_from_IClosable( iface )->outer, iid, out );
++}
++
++static ULONG WINAPI object_closable_AddRef( IClosable *iface )
++{
++    return IInspectable_AddRef( impl_from_IClosable( iface )->outer );
++}
++
++static ULONG WINAPI object_closable_Release( IClosable *iface )
++{
++    return IInspectable_Release( impl_from_IClosable( iface )->outer );
++}
++
++static HRESULT WINAPI object_closable_GetIids( IClosable *iface, ULONG *count, IID **iids )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI object_closable_GetRuntimeClassName( IClosable *iface, HSTRING *name )
++{
++    return class_name_string( impl_from_IClosable( iface )->class_name, name );
++}
++
++static HRESULT WINAPI object_closable_GetTrustLevel( IClosable *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI object_closable_Close( IClosable *iface )
++{
++    struct comp_object *obj = impl_from_IClosable( iface );
++    TRACE( "iface %p.\n", iface );
++    if (obj->close) obj->close( obj );
++    return S_OK;
++}
++
++static const struct IClosableVtbl object_closable_vtbl =
++{
++    object_closable_QueryInterface,
++    object_closable_AddRef,
++    object_closable_Release,
++    object_closable_GetIids,
++    object_closable_GetRuntimeClassName,
++    object_closable_GetTrustLevel,
++    object_closable_Close,
++};
++
++static void comp_object_init( struct comp_object *obj, IInspectable *outer, struct compositor *compositor,
++                              const WCHAR *class_name )
++{
++    obj->ICompositionObject_iface.lpVtbl = &object_vtbl;
++    obj->IClosable_iface.lpVtbl = &object_closable_vtbl;
++    obj->outer = outer;
++    obj->compositor = compositor;
++    obj->class_name = class_name;
++    obj->close = NULL;
++    ICompositor_AddRef( &compositor->ICompositor_iface );
++}
++
++static void comp_object_cleanup( struct comp_object *obj )
++{
++    ICompositor_Release( &obj->compositor->ICompositor_iface );
++}
++
++/* ---- surfaces made from swap chains (ICompositorInterop) ---- */
++
++struct swapchain_surface
++{
++    ICompositionSurface ICompositionSurface_iface;
++    LONG ref;
++    IUnknown *swapchain;
++};
++
++static const struct ICompositionSurfaceVtbl swapchain_surface_vtbl;
++
++static inline struct swapchain_surface *impl_from_ICompositionSurface( ICompositionSurface *iface )
++{
++    return CONTAINING_RECORD( iface, struct swapchain_surface, ICompositionSurface_iface );
++}
++
++static HRESULT WINAPI swapchain_surface_QueryInterface( ICompositionSurface *iface, REFIID iid, void **out )
++{
++    struct swapchain_surface *impl = impl_from_ICompositionSurface( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_ICompositionSurface ))
++    {
++        *out = &impl->ICompositionSurface_iface;
++        InterlockedIncrement( &impl->ref );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI swapchain_surface_AddRef( ICompositionSurface *iface )
++{
++    return InterlockedIncrement( &impl_from_ICompositionSurface( iface )->ref );
++}
++
++static ULONG WINAPI swapchain_surface_Release( ICompositionSurface *iface )
++{
++    struct swapchain_surface *impl = impl_from_ICompositionSurface( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref)
++    {
++        if (impl->swapchain) IUnknown_Release( impl->swapchain );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI swapchain_surface_GetIids( ICompositionSurface *iface, ULONG *count, IID **iids )
++{
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI swapchain_surface_GetRuntimeClassName( ICompositionSurface *iface, HSTRING *name )
++{
++    return class_name_string( L"Windows.UI.Composition.ICompositionSurface", name );
++}
++
++static HRESULT WINAPI swapchain_surface_GetTrustLevel( ICompositionSurface *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static const struct ICompositionSurfaceVtbl swapchain_surface_vtbl =
++{
++    swapchain_surface_QueryInterface,
++    swapchain_surface_AddRef,
++    swapchain_surface_Release,
++    swapchain_surface_GetIids,
++    swapchain_surface_GetRuntimeClassName,
++    swapchain_surface_GetTrustLevel,
++};
++
++static HRESULT swapchain_surface_create( IUnknown *swapchain, ICompositionSurface **out )
++{
++    struct swapchain_surface *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->ICompositionSurface_iface.lpVtbl = &swapchain_surface_vtbl;
++    impl->ref = 1;
++    if ((impl->swapchain = swapchain)) IUnknown_AddRef( swapchain );
++    *out = &impl->ICompositionSurface_iface;
++    return S_OK;
++}
++
++/* ---- the frame handler: redraws after each new frame of a video surface ---- */
++
++typedef struct frame_handler frame_handler;
++struct frame_handler_vtbl
++{
++    HRESULT (WINAPI *QueryInterface)( frame_handler *iface, REFIID iid, void **out );
++    ULONG (WINAPI *AddRef)( frame_handler *iface );
++    ULONG (WINAPI *Release)( frame_handler *iface );
++    HRESULT (WINAPI *Invoke)( frame_handler *iface, IInspectable *sender, IInspectable *args );
++};
++struct frame_handler { const struct frame_handler_vtbl *lpVtbl; };
++
++static HRESULT WINAPI frame_handler_QueryInterface( frame_handler *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IAgileObject ))
++    {
++        *out = iface;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI frame_handler_AddRef( frame_handler *iface ) { return 2; }
++static ULONG WINAPI frame_handler_Release( frame_handler *iface ) { return 1; }
++
++static HRESULT WINAPI frame_handler_Invoke( frame_handler *iface, IInspectable *sender, IInspectable *args )
++{
++    tree_changed();
++    return S_OK;
++}
++
++static const struct frame_handler_vtbl frame_handler_vtbl =
++{
++    frame_handler_QueryInterface,
++    frame_handler_AddRef,
++    frame_handler_Release,
++    frame_handler_Invoke,
++};
++static frame_handler frame_handler_obj = { &frame_handler_vtbl };
++
++/* ---- brushes: CompositionColorBrush and CompositionSurfaceBrush ---- */
++
++enum brush_kind { BRUSH_COLOR, BRUSH_SURFACE };
++
++struct brush
++{
++    ICompositionBrush ICompositionBrush_iface;
++    ICompositionColorBrush ICompositionColorBrush_iface;
++    ICompositionSurfaceBrush ICompositionSurfaceBrush_iface;
++    struct comp_object obj;
++    LONG ref;
++    enum brush_kind kind;
++    Color color;
++    ICompositionSurface *surface;
++    IWineMediaPlayerVideo *video;      /* the surface's video, when it has one */
++    EventRegistrationToken frame_token;
++    CompositionStretch stretch;
++    FLOAT horizontal_ratio, vertical_ratio;
++    CompositionBitmapInterpolationMode interpolation;
++};
++
++static const struct ICompositionBrushVtbl brush_vtbl;
++
++static inline struct brush *impl_from_ICompositionBrush( ICompositionBrush *iface )
++{
++    return CONTAINING_RECORD( iface, struct brush, ICompositionBrush_iface );
++}
++
++static struct brush *unsafe_brush( ICompositionBrush *iface )
++{
++    ICompositionBrush *brush = NULL;
++    struct brush *impl;
++
++    if (!iface) return NULL;
++    if (FAILED(ICompositionBrush_QueryInterface( iface, &IID_ICompositionBrush, (void **)&brush ))) return NULL;
++    impl = brush->lpVtbl == &brush_vtbl ? impl_from_ICompositionBrush( brush ) : NULL;
++    ICompositionBrush_Release( brush );
++    return impl;
++}
++
++static void brush_set_surface( struct brush *impl, ICompositionSurface *surface )
++{
++    IWineMediaPlayerVideo *video = NULL;
++
++    if (surface) ICompositionSurface_AddRef( surface );
++    if (surface && SUCCEEDED(ICompositionSurface_QueryInterface( surface, &IID_IWineMediaPlayerVideo, (void **)&video )))
++    {
++        if (FAILED(IWineMediaPlayerVideo_AddFrameHandler( video, (IUnknown *)&frame_handler_obj, &impl->frame_token )))
++            WARN( "no frame handler on %p\n", video );
++    }
++
++    EnterCriticalSection( &comp_cs );
++    if (impl->video)
++    {
++        IWineMediaPlayerVideo_RemoveFrameHandler( impl->video, impl->frame_token );
++        IWineMediaPlayerVideo_Release( impl->video );
++    }
++    if (impl->surface) ICompositionSurface_Release( impl->surface );
++    impl->surface = surface;
++    impl->video = video;
++    LeaveCriticalSection( &comp_cs );
++    tree_changed();
++}
++
++static HRESULT WINAPI brush_QueryInterface( ICompositionBrush *iface, REFIID iid, void **out )
++{
++    struct brush *impl = impl_from_ICompositionBrush( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_ICompositionBrush ))
++        *out = &impl->ICompositionBrush_iface;
++    else if (impl->kind == BRUSH_COLOR && IsEqualGUID( iid, &IID_ICompositionColorBrush ))
++        *out = &impl->ICompositionColorBrush_iface;
++    else if (impl->kind == BRUSH_SURFACE && IsEqualGUID( iid, &IID_ICompositionSurfaceBrush ))
++        *out = &impl->ICompositionSurfaceBrush_iface;
++    else if (SUCCEEDED(comp_object_query( &impl->obj, iid, out )))
++        return S_OK;
++    else
++    {
++        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IInspectable_AddRef( (IInspectable *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI brush_AddRef( ICompositionBrush *iface )
++{
++    return InterlockedIncrement( &impl_from_ICompositionBrush( iface )->ref );
++}
++
++static ULONG WINAPI brush_Release( ICompositionBrush *iface )
++{
++    struct brush *impl = impl_from_ICompositionBrush( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        brush_set_surface( impl, NULL );
++        comp_object_cleanup( &impl->obj );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI brush_GetIids( ICompositionBrush *iface, ULONG *count, IID **iids )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI brush_GetRuntimeClassName( ICompositionBrush *iface, HSTRING *name )
++{
++    return class_name_string( impl_from_ICompositionBrush( iface )->obj.class_name, name );
++}
++
++static HRESULT WINAPI brush_GetTrustLevel( ICompositionBrush *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static const struct ICompositionBrushVtbl brush_vtbl =
++{
++    brush_QueryInterface,
++    brush_AddRef,
++    brush_Release,
++    brush_GetIids,
++    brush_GetRuntimeClassName,
++    brush_GetTrustLevel,
++};
++
++DEFINE_IINSPECTABLE( color_brush, ICompositionColorBrush, struct brush, ICompositionBrush_iface )
++
++static HRESULT WINAPI color_brush_get_Color( ICompositionColorBrush *iface, Color *value )
++{
++    struct brush *impl = impl_from_ICompositionColorBrush( iface );
++    EnterCriticalSection( &comp_cs );
++    *value = impl->color;
++    LeaveCriticalSection( &comp_cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI color_brush_put_Color( ICompositionColorBrush *iface, Color value )
++{
++    struct brush *impl = impl_from_ICompositionColorBrush( iface );
++    TRACE( "iface %p, value %02x%02x%02x%02x.\n", iface, value.A, value.R, value.G, value.B );
++    EnterCriticalSection( &comp_cs );
++    impl->color = value;
++    LeaveCriticalSection( &comp_cs );
++    tree_changed();
++    return S_OK;
++}
++
++static const struct ICompositionColorBrushVtbl color_brush_vtbl =
++{
++    color_brush_QueryInterface,
++    color_brush_AddRef,
++    color_brush_Release,
++    color_brush_GetIids,
++    color_brush_GetRuntimeClassName,
++    color_brush_GetTrustLevel,
++    color_brush_get_Color,
++    color_brush_put_Color,
++};
++
++DEFINE_IINSPECTABLE( surface_brush, ICompositionSurfaceBrush, struct brush, ICompositionBrush_iface )
++
++#define BRUSH_PROPERTY( name, type, field )                                                        \
++    static HRESULT WINAPI surface_brush_get_##name( ICompositionSurfaceBrush *iface, type *value ) \
++    {                                                                                              \
++        struct brush *impl = impl_from_ICompositionSurfaceBrush( iface );                          \
++        EnterCriticalSection( &comp_cs );                                                          \
++        *value = impl->field;                                                                      \
++        LeaveCriticalSection( &comp_cs );                                                          \
++        return S_OK;                                                                               \
++    }                                                                                              \
++    static HRESULT WINAPI surface_brush_put_##name( ICompositionSurfaceBrush *iface, type value )  \
++    {                                                                                              \
++        struct brush *impl = impl_from_ICompositionSurfaceBrush( iface );                          \
++        TRACE( "iface %p.\n", iface );                                                             \
++        EnterCriticalSection( &comp_cs );                                                          \
++        impl->field = value;                                                                       \
++        LeaveCriticalSection( &comp_cs );                                                          \
++        tree_changed();                                                                            \
++        return S_OK;                                                                               \
++    }
++
++BRUSH_PROPERTY( BitmapInterpolationMode, CompositionBitmapInterpolationMode, interpolation )
++BRUSH_PROPERTY( HorizontalAlignmentRatio, FLOAT, horizontal_ratio )
++BRUSH_PROPERTY( Stretch, CompositionStretch, stretch )
++BRUSH_PROPERTY( VerticalAlignmentRatio, FLOAT, vertical_ratio )
++
++static HRESULT WINAPI surface_brush_get_Surface( ICompositionSurfaceBrush *iface, ICompositionSurface **value )
++{
++    struct brush *impl = impl_from_ICompositionSurfaceBrush( iface );
++    EnterCriticalSection( &comp_cs );
++    if ((*value = impl->surface)) ICompositionSurface_AddRef( *value );
++    LeaveCriticalSection( &comp_cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI surface_brush_put_Surface( ICompositionSurfaceBrush *iface, ICompositionSurface *value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    brush_set_surface( impl_from_ICompositionSurfaceBrush( iface ), value );
++    return S_OK;
++}
++
++static const struct ICompositionSurfaceBrushVtbl surface_brush_vtbl =
++{
++    surface_brush_QueryInterface,
++    surface_brush_AddRef,
++    surface_brush_Release,
++    surface_brush_GetIids,
++    surface_brush_GetRuntimeClassName,
++    surface_brush_GetTrustLevel,
++    surface_brush_get_BitmapInterpolationMode,
++    surface_brush_put_BitmapInterpolationMode,
++    surface_brush_get_HorizontalAlignmentRatio,
++    surface_brush_put_HorizontalAlignmentRatio,
++    surface_brush_get_Stretch,
++    surface_brush_put_Stretch,
++    surface_brush_get_Surface,
++    surface_brush_put_Surface,
++    surface_brush_get_VerticalAlignmentRatio,
++    surface_brush_put_VerticalAlignmentRatio,
++};
++
++static HRESULT brush_create( struct compositor *compositor, enum brush_kind kind, struct brush **out )
++{
++    struct brush *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->ICompositionBrush_iface.lpVtbl = &brush_vtbl;
++    impl->ICompositionColorBrush_iface.lpVtbl = &color_brush_vtbl;
++    impl->ICompositionSurfaceBrush_iface.lpVtbl = &surface_brush_vtbl;
++    impl->ref = 1;
++    impl->kind = kind;
++    impl->stretch = CompositionStretch_Fill;
++    impl->horizontal_ratio = impl->vertical_ratio = 0.5f;
++    impl->interpolation = CompositionBitmapInterpolationMode_Linear;
++    comp_object_init( &impl->obj, (IInspectable *)&impl->ICompositionBrush_iface, compositor,
++                      kind == BRUSH_COLOR ? RuntimeClass_Windows_UI_Composition_CompositionColorBrush
++                                          : RuntimeClass_Windows_UI_Composition_CompositionSurfaceBrush );
++    *out = impl;
++    return S_OK;
++}
++
++/* ---- visuals: ContainerVisual and SpriteVisual ---- */
++
++enum visual_kind { VISUAL_CONTAINER, VISUAL_SPRITE };
++
++struct visual
++{
++    IVisual IVisual_iface;
++    IVisual2 IVisual2_iface;
++    IContainerVisual IContainerVisual_iface;
++    ISpriteVisual ISpriteVisual_iface;
++    struct comp_object obj;
++    LONG ref;
++    enum visual_kind kind;
++    struct visual *parent;             /* holds a reference on its children, under comp_cs */
++    struct list entry;                 /* in the parent's children, bottom to top */
++    struct list children;
++    Vector2 anchor, size, relative_size;
++    Vector3 center, offset, scale, relative_offset, rotation_axis;
++    Quaternion orientation;
++    Matrix4x4 transform;
++    FLOAT opacity, rotation;
++    boolean visible;
++    CompositionBackfaceVisibility backface;
++    CompositionBorderMode border;
++    CompositionCompositeMode composite;
++    ICompositionClip *clip;
++    IVisual *parent_for_transform;
++    struct brush *brush;               /* a SpriteVisual's */
++    ICompositionBrush *brush_iface;
++};
++
++static const struct IVisualVtbl visual_vtbl;
++
++static inline struct visual *impl_from_IVisual( IVisual *iface )
++{
++    return CONTAINING_RECORD( iface, struct visual, IVisual_iface );
++}
++
++/* our own visual behind any of its interfaces, or NULL */
++static struct visual *unsafe_visual( IUnknown *iface )
++{
++    IVisual *visual = NULL;
++    struct visual *impl;
++
++    if (!iface) return NULL;
++    if (FAILED(IUnknown_QueryInterface( iface, &IID_IVisual, (void **)&visual ))) return NULL;
++    impl = visual->lpVtbl == &visual_vtbl ? impl_from_IVisual( visual ) : NULL;
++    IVisual_Release( visual );
++    return impl;
++}
++
++/* takes the child out of its parent's children (comp_cs held) */
++static void visual_detach( struct visual *child )
++{
++    if (!child->parent) return;
++    list_remove( &child->entry );
++    child->parent = NULL;
++    IVisual_Release( &child->IVisual_iface );
++}
++
++static void visual_remove_children( struct visual *impl )
++{
++    struct visual *child, *next;
++
++    EnterCriticalSection( &comp_cs );
++    LIST_FOR_EACH_ENTRY_SAFE( child, next, &impl->children, struct visual, entry )
++        visual_detach( child );
++    LeaveCriticalSection( &comp_cs );
++}
++
++static HRESULT WINAPI visual_QueryInterface( IVisual *iface, REFIID iid, void **out )
++{
++    struct visual *impl = impl_from_IVisual( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IVisual ))
++        *out = &impl->IVisual_iface;
++    else if (IsEqualGUID( iid, &IID_IVisual2 ))
++        *out = &impl->IVisual2_iface;
++    else if (IsEqualGUID( iid, &IID_IContainerVisual ))
++        *out = &impl->IContainerVisual_iface;
++    else if (impl->kind == VISUAL_SPRITE && IsEqualGUID( iid, &IID_ISpriteVisual ))
++        *out = &impl->ISpriteVisual_iface;
++    else if (SUCCEEDED(comp_object_query( &impl->obj, iid, out )))
++        return S_OK;
++    else
++    {
++        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IInspectable_AddRef( (IInspectable *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI visual_AddRef( IVisual *iface )
++{
++    return InterlockedIncrement( &impl_from_IVisual( iface )->ref );
++}
++
++static ULONG WINAPI visual_Release( IVisual *iface )
++{
++    struct visual *impl = impl_from_IVisual( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        /* a visual with a parent is held by it, so this one has none */
++        visual_remove_children( impl );
++        if (impl->brush_iface) ICompositionBrush_Release( impl->brush_iface );
++        if (impl->clip) ICompositionClip_Release( impl->clip );
++        if (impl->parent_for_transform) IVisual_Release( impl->parent_for_transform );
++        comp_object_cleanup( &impl->obj );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI visual_GetIids( IVisual *iface, ULONG *count, IID **iids )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI visual_GetRuntimeClassName( IVisual *iface, HSTRING *name )
++{
++    return class_name_string( impl_from_IVisual( iface )->obj.class_name, name );
++}
++
++static HRESULT WINAPI visual_GetTrustLevel( IVisual *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++#define VISUAL_PROPERTY( name, type, field, trace_fmt, ... )                         \
++    static HRESULT WINAPI visual_get_##name( IVisual *iface, type *value )           \
++    {                                                                                \
++        struct visual *impl = impl_from_IVisual( iface );                            \
++        EnterCriticalSection( &comp_cs );                                            \
++        *value = impl->field;                                                        \
++        LeaveCriticalSection( &comp_cs );                                            \
++        return S_OK;                                                                 \
++    }                                                                                \
++    static HRESULT WINAPI visual_put_##name( IVisual *iface, type value )            \
++    {                                                                                \
++        struct visual *impl = impl_from_IVisual( iface );                            \
++        TRACE( "iface %p, " #name " " trace_fmt ".\n", iface, __VA_ARGS__ );         \
++        EnterCriticalSection( &comp_cs );                                            \
++        impl->field = value;                                                         \
++        LeaveCriticalSection( &comp_cs );                                            \
++        tree_changed();                                                              \
++        return S_OK;                                                                 \
++    }
++
++VISUAL_PROPERTY( AnchorPoint, Vector2, anchor, "%f,%f", value.X, value.Y )
++VISUAL_PROPERTY( BackfaceVisibility, CompositionBackfaceVisibility, backface, "%d", value )
++VISUAL_PROPERTY( BorderMode, CompositionBorderMode, border, "%d", value )
++VISUAL_PROPERTY( CenterPoint, Vector3, center, "%f,%f,%f", value.X, value.Y, value.Z )
++VISUAL_PROPERTY( CompositeMode, CompositionCompositeMode, composite, "%d", value )
++VISUAL_PROPERTY( IsVisible, boolean, visible, "%d", value )
++VISUAL_PROPERTY( Offset, Vector3, offset, "%f,%f,%f", value.X, value.Y, value.Z )
++VISUAL_PROPERTY( Opacity, FLOAT, opacity, "%f", value )
++VISUAL_PROPERTY( Orientation, Quaternion, orientation, "%f,%f,%f,%f", value.X, value.Y, value.Z, value.W )
++VISUAL_PROPERTY( RotationAngle, FLOAT, rotation, "%f", value )
++VISUAL_PROPERTY( RotationAxis, Vector3, rotation_axis, "%f,%f,%f", value.X, value.Y, value.Z )
++VISUAL_PROPERTY( Scale, Vector3, scale, "%f,%f,%f", value.X, value.Y, value.Z )
++VISUAL_PROPERTY( Size, Vector2, size, "%f,%f", value.X, value.Y )
++VISUAL_PROPERTY( TransformMatrix, Matrix4x4, transform, "%f,%f,%f,%f", value.M11, value.M22, value.M41, value.M42 )
++
++static HRESULT WINAPI visual_get_Clip( IVisual *iface, ICompositionClip **value )
++{
++    struct visual *impl = impl_from_IVisual( iface );
++    EnterCriticalSection( &comp_cs );
++    if ((*value = impl->clip)) ICompositionClip_AddRef( *value );
++    LeaveCriticalSection( &comp_cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI visual_put_Clip( IVisual *iface, ICompositionClip *value )
++{
++    struct visual *impl = impl_from_IVisual( iface );
++    ICompositionClip *old;
++
++    FIXME( "iface %p, value %p: clips are not drawn.\n", iface, value );
++    if (value) ICompositionClip_AddRef( value );
++    EnterCriticalSection( &comp_cs );
++    old = impl->clip;
++    impl->clip = value;
++    LeaveCriticalSection( &comp_cs );
++    if (old) ICompositionClip_Release( old );
++    return S_OK;
++}
++
++static HRESULT WINAPI visual_get_Parent( IVisual *iface, IContainerVisual **value )
++{
++    struct visual *impl = impl_from_IVisual( iface );
++
++    EnterCriticalSection( &comp_cs );
++    if ((*value = impl->parent ? &impl->parent->IContainerVisual_iface : NULL)) IContainerVisual_AddRef( *value );
++    LeaveCriticalSection( &comp_cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI visual_get_RotationAngleInDegrees( IVisual *iface, FLOAT *value )
++{
++    FLOAT radians;
++    visual_get_RotationAngle( iface, &radians );
++    *value = radians * 180.0f / 3.14159265f;
++    return S_OK;
++}
++
++static HRESULT WINAPI visual_put_RotationAngleInDegrees( IVisual *iface, FLOAT value )
++{
++    return visual_put_RotationAngle( iface, value * 3.14159265f / 180.0f );
++}
++
++static const struct IVisualVtbl visual_vtbl =
++{
++    visual_QueryInterface,
++    visual_AddRef,
++    visual_Release,
++    visual_GetIids,
++    visual_GetRuntimeClassName,
++    visual_GetTrustLevel,
++    visual_get_AnchorPoint,
++    visual_put_AnchorPoint,
++    visual_get_BackfaceVisibility,
++    visual_put_BackfaceVisibility,
++    visual_get_BorderMode,
++    visual_put_BorderMode,
++    visual_get_CenterPoint,
++    visual_put_CenterPoint,
++    visual_get_Clip,
++    visual_put_Clip,
++    visual_get_CompositeMode,
++    visual_put_CompositeMode,
++    visual_get_IsVisible,
++    visual_put_IsVisible,
++    visual_get_Offset,
++    visual_put_Offset,
++    visual_get_Opacity,
++    visual_put_Opacity,
++    visual_get_Orientation,
++    visual_put_Orientation,
++    visual_get_Parent,
++    visual_get_RotationAngle,
++    visual_put_RotationAngle,
++    visual_get_RotationAngleInDegrees,
++    visual_put_RotationAngleInDegrees,
++    visual_get_RotationAxis,
++    visual_put_RotationAxis,
++    visual_get_Scale,
++    visual_put_Scale,
++    visual_get_Size,
++    visual_put_Size,
++    visual_get_TransformMatrix,
++    visual_put_TransformMatrix,
++};
++
++DEFINE_IINSPECTABLE( visual2, IVisual2, struct visual, IVisual_iface )
++
++static HRESULT WINAPI visual2_get_ParentForTransform( IVisual2 *iface, IVisual **value )
++{
++    struct visual *impl = impl_from_IVisual2( iface );
++    EnterCriticalSection( &comp_cs );
++    if ((*value = impl->parent_for_transform)) IVisual_AddRef( *value );
++    LeaveCriticalSection( &comp_cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI visual2_put_ParentForTransform( IVisual2 *iface, IVisual *value )
++{
++    struct visual *impl = impl_from_IVisual2( iface );
++    IVisual *old;
++
++    FIXME( "iface %p, value %p: the transform's parent is the visual's parent.\n", iface, value );
++    if (value) IVisual_AddRef( value );
++    EnterCriticalSection( &comp_cs );
++    old = impl->parent_for_transform;
++    impl->parent_for_transform = value;
++    LeaveCriticalSection( &comp_cs );
++    if (old) IVisual_Release( old );
++    return S_OK;
++}
++
++static HRESULT WINAPI visual2_get_RelativeOffsetAdjustment( IVisual2 *iface, Vector3 *value )
++{
++    struct visual *impl = impl_from_IVisual2( iface );
++    EnterCriticalSection( &comp_cs );
++    *value = impl->relative_offset;
++    LeaveCriticalSection( &comp_cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI visual2_put_RelativeOffsetAdjustment( IVisual2 *iface, Vector3 value )
++{
++    struct visual *impl = impl_from_IVisual2( iface );
++    TRACE( "iface %p, value %f,%f,%f.\n", iface, value.X, value.Y, value.Z );
++    EnterCriticalSection( &comp_cs );
++    impl->relative_offset = value;
++    LeaveCriticalSection( &comp_cs );
++    tree_changed();
++    return S_OK;
++}
++
++static HRESULT WINAPI visual2_get_RelativeSizeAdjustment( IVisual2 *iface, Vector2 *value )
++{
++    struct visual *impl = impl_from_IVisual2( iface );
++    EnterCriticalSection( &comp_cs );
++    *value = impl->relative_size;
++    LeaveCriticalSection( &comp_cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI visual2_put_RelativeSizeAdjustment( IVisual2 *iface, Vector2 value )
++{
++    struct visual *impl = impl_from_IVisual2( iface );
++    TRACE( "iface %p, value %f,%f.\n", iface, value.X, value.Y );
++    EnterCriticalSection( &comp_cs );
++    impl->relative_size = value;
++    LeaveCriticalSection( &comp_cs );
++    tree_changed();
++    return S_OK;
++}
++
++static const struct IVisual2Vtbl visual2_vtbl =
++{
++    visual2_QueryInterface,
++    visual2_AddRef,
++    visual2_Release,
++    visual2_GetIids,
++    visual2_GetRuntimeClassName,
++    visual2_GetTrustLevel,
++    visual2_get_ParentForTransform,
++    visual2_put_ParentForTransform,
++    visual2_get_RelativeOffsetAdjustment,
++    visual2_put_RelativeOffsetAdjustment,
++    visual2_get_RelativeSizeAdjustment,
++    visual2_put_RelativeSizeAdjustment,
++};
++
++static HRESULT collection_create( struct visual *owner, IVisualCollection **out );
++
++DEFINE_IINSPECTABLE( container, IContainerVisual, struct visual, IVisual_iface )
++
++static HRESULT WINAPI container_get_Children( IContainerVisual *iface, IVisualCollection **value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    return collection_create( impl_from_IContainerVisual( iface ), value );
++}
++
++static const struct IContainerVisualVtbl container_vtbl =
++{
++    container_QueryInterface,
++    container_AddRef,
++    container_Release,
++    container_GetIids,
++    container_GetRuntimeClassName,
++    container_GetTrustLevel,
++    container_get_Children,
++};
++
++DEFINE_IINSPECTABLE( sprite, ISpriteVisual, struct visual, IVisual_iface )
++
++static HRESULT WINAPI sprite_get_Brush( ISpriteVisual *iface, ICompositionBrush **value )
++{
++    struct visual *impl = impl_from_ISpriteVisual( iface );
++    EnterCriticalSection( &comp_cs );
++    if ((*value = impl->brush_iface)) ICompositionBrush_AddRef( *value );
++    LeaveCriticalSection( &comp_cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI sprite_put_Brush( ISpriteVisual *iface, ICompositionBrush *value )
++{
++    struct visual *impl = impl_from_ISpriteVisual( iface );
++    ICompositionBrush *old;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (value) ICompositionBrush_AddRef( value );
++    if (value && !unsafe_brush( value )) FIXME( "brush %p is not one of ours, it is not drawn.\n", value );
++    EnterCriticalSection( &comp_cs );
++    old = impl->brush_iface;
++    impl->brush_iface = value;
++    impl->brush = unsafe_brush( value );
++    LeaveCriticalSection( &comp_cs );
++    if (old) ICompositionBrush_Release( old );
++    tree_changed();
++    return S_OK;
++}
++
++static const struct ISpriteVisualVtbl sprite_vtbl =
++{
++    sprite_QueryInterface,
++    sprite_AddRef,
++    sprite_Release,
++    sprite_GetIids,
++    sprite_GetRuntimeClassName,
++    sprite_GetTrustLevel,
++    sprite_get_Brush,
++    sprite_put_Brush,
++};
++
++static void visual_close( struct comp_object *obj )
++{
++    struct visual *impl = CONTAINING_RECORD( obj, struct visual, obj );
++    visual_remove_children( impl );
++    tree_changed();
++}
++
++static HRESULT visual_create( struct compositor *compositor, enum visual_kind kind, struct visual **out )
++{
++    static const Matrix4x4 identity = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
++    struct visual *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IVisual_iface.lpVtbl = &visual_vtbl;
++    impl->IVisual2_iface.lpVtbl = &visual2_vtbl;
++    impl->IContainerVisual_iface.lpVtbl = &container_vtbl;
++    impl->ISpriteVisual_iface.lpVtbl = &sprite_vtbl;
++    impl->ref = 1;
++    impl->kind = kind;
++    list_init( &impl->children );
++    impl->scale.X = impl->scale.Y = impl->scale.Z = 1.0f;
++    impl->rotation_axis.Z = 1.0f;
++    impl->orientation.W = 1.0f;
++    impl->transform = identity;
++    impl->opacity = 1.0f;
++    impl->visible = TRUE;
++    comp_object_init( &impl->obj, (IInspectable *)&impl->IVisual_iface, compositor,
++                      kind == VISUAL_SPRITE ? RuntimeClass_Windows_UI_Composition_SpriteVisual
++                                            : RuntimeClass_Windows_UI_Composition_ContainerVisual );
++    impl->obj.close = visual_close;
++    *out = impl;
++    return S_OK;
++}
++
++/* ---- VisualCollection ---- */
++
++struct collection
++{
++    IVisualCollection IVisualCollection_iface;
++    struct comp_object obj;
++    LONG ref;
++    struct visual *owner;
++};
++
++static inline struct collection *impl_from_IVisualCollection( IVisualCollection *iface )
++{
++    return CONTAINING_RECORD( iface, struct collection, IVisualCollection_iface );
++}
++
++static HRESULT WINAPI collection_QueryInterface( IVisualCollection *iface, REFIID iid, void **out )
++{
++    struct collection *impl = impl_from_IVisualCollection( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IVisualCollection ))
++    {
++        *out = &impl->IVisualCollection_iface;
++        IVisualCollection_AddRef( iface );
++        return S_OK;
++    }
++    if (SUCCEEDED(comp_object_query( &impl->obj, iid, out ))) return S_OK;
++    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI collection_AddRef( IVisualCollection *iface )
++{
++    return InterlockedIncrement( &impl_from_IVisualCollection( iface )->ref );
++}
++
++static ULONG WINAPI collection_Release( IVisualCollection *iface )
++{
++    struct collection *impl = impl_from_IVisualCollection( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        IVisual_Release( &impl->owner->IVisual_iface );
++        comp_object_cleanup( &impl->obj );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI collection_GetIids( IVisualCollection *iface, ULONG *count, IID **iids )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI collection_GetRuntimeClassName( IVisualCollection *iface, HSTRING *name )
++{
++    return class_name_string( RuntimeClass_Windows_UI_Composition_VisualCollection, name );
++}
++
++static HRESULT WINAPI collection_GetTrustLevel( IVisualCollection *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI collection_get_Count( IVisualCollection *iface, INT32 *value )
++{
++    struct collection *impl = impl_from_IVisualCollection( iface );
++    EnterCriticalSection( &comp_cs );
++    *value = list_count( &impl->owner->children );
++    LeaveCriticalSection( &comp_cs );
++    return S_OK;
++}
++
++enum insert_where { INSERT_TOP, INSERT_BOTTOM, INSERT_ABOVE, INSERT_BELOW };
++
++static HRESULT collection_insert( struct collection *impl, IVisual *child_iface, IVisual *sibling_iface, enum insert_where where )
++{
++    struct visual *owner = impl->owner, *child = unsafe_visual( (IUnknown *)child_iface ), *sibling = NULL, *v;
++    HRESULT hr = S_OK;
++
++    if (!child) return E_INVALIDARG;
++    if (where == INSERT_ABOVE || where == INSERT_BELOW)
++    {
++        if (!(sibling = unsafe_visual( (IUnknown *)sibling_iface ))) return E_INVALIDARG;
++    }
++
++    EnterCriticalSection( &comp_cs );
++    for (v = owner; v; v = v->parent) if (v == child) hr = E_INVALIDARG;   /* a visual can't hold its parents */
++    if (sibling && (sibling->parent != owner || sibling == child)) hr = E_INVALIDARG;
++    if (SUCCEEDED(hr))
++    {
++        IVisual_AddRef( &child->IVisual_iface );
++        visual_detach( child );        /* moved, if it had a parent */
++        switch (where)
++        {
++        case INSERT_TOP: list_add_tail( &owner->children, &child->entry ); break;
++        case INSERT_BOTTOM: list_add_head( &owner->children, &child->entry ); break;
++        case INSERT_ABOVE: list_add_after( &sibling->entry, &child->entry ); break;
++        case INSERT_BELOW: list_add_before( &sibling->entry, &child->entry ); break;
++        }
++        child->parent = owner;
++    }
++    LeaveCriticalSection( &comp_cs );
++    if (SUCCEEDED(hr)) tree_changed();
++    return hr;
++}
++
++static HRESULT WINAPI collection_InsertAbove( IVisualCollection *iface, IVisual *child, IVisual *sibling )
++{
++    TRACE( "iface %p, child %p, sibling %p.\n", iface, child, sibling );
++    return collection_insert( impl_from_IVisualCollection( iface ), child, sibling, INSERT_ABOVE );
++}
++
++static HRESULT WINAPI collection_InsertAtBottom( IVisualCollection *iface, IVisual *child )
++{
++    TRACE( "iface %p, child %p.\n", iface, child );
++    return collection_insert( impl_from_IVisualCollection( iface ), child, NULL, INSERT_BOTTOM );
++}
++
++static HRESULT WINAPI collection_InsertAtTop( IVisualCollection *iface, IVisual *child )
++{
++    TRACE( "iface %p, child %p.\n", iface, child );
++    return collection_insert( impl_from_IVisualCollection( iface ), child, NULL, INSERT_TOP );
++}
++
++static HRESULT WINAPI collection_InsertBelow( IVisualCollection *iface, IVisual *child, IVisual *sibling )
++{
++    TRACE( "iface %p, child %p, sibling %p.\n", iface, child, sibling );
++    return collection_insert( impl_from_IVisualCollection( iface ), child, sibling, INSERT_BELOW );
++}
++
++static HRESULT WINAPI collection_Remove( IVisualCollection *iface, IVisual *child_iface )
++{
++    struct collection *impl = impl_from_IVisualCollection( iface );
++    struct visual *child = unsafe_visual( (IUnknown *)child_iface );
++    HRESULT hr = E_INVALIDARG;
++
++    TRACE( "iface %p, child %p.\n", iface, child_iface );
++
++    EnterCriticalSection( &comp_cs );
++    if (child && child->parent == impl->owner)
++    {
++        visual_detach( child );
++        hr = S_OK;
++    }
++    LeaveCriticalSection( &comp_cs );
++    if (SUCCEEDED(hr)) tree_changed();
++    return hr;
++}
++
++static HRESULT WINAPI collection_RemoveAll( IVisualCollection *iface )
++{
++    TRACE( "iface %p.\n", iface );
++    visual_remove_children( impl_from_IVisualCollection( iface )->owner );
++    tree_changed();
++    return S_OK;
++}
++
++static const struct IVisualCollectionVtbl collection_vtbl =
++{
++    collection_QueryInterface,
++    collection_AddRef,
++    collection_Release,
++    collection_GetIids,
++    collection_GetRuntimeClassName,
++    collection_GetTrustLevel,
++    collection_get_Count,
++    collection_InsertAbove,
++    collection_InsertAtBottom,
++    collection_InsertAtTop,
++    collection_InsertBelow,
++    collection_Remove,
++    collection_RemoveAll,
++};
++
++static HRESULT collection_create( struct visual *owner, IVisualCollection **out )
++{
++    struct collection *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IVisualCollection_iface.lpVtbl = &collection_vtbl;
++    impl->ref = 1;
++    impl->owner = owner;
++    IVisual_AddRef( &owner->IVisual_iface );
++    comp_object_init( &impl->obj, (IInspectable *)&impl->IVisualCollection_iface, owner->obj.compositor,
++                      RuntimeClass_Windows_UI_Composition_VisualCollection );
++    *out = &impl->IVisualCollection_iface;
++    return S_OK;
++}
++
++/* ---- CompositionTarget, and DesktopWindowTarget ---- */
++
++struct overlay;
++
++struct target
++{
++    ICompositionTarget ICompositionTarget_iface;
++    IDesktopWindowTarget IDesktopWindowTarget_iface;
++    struct comp_object obj;
++    LONG ref;
++    BOOL desktop, topmost;
++    HWND window;                       /* NULL: the current view's core window, once there is one */
++    struct visual *root;
++    IVisual *root_iface;
++    struct overlay *overlay;
++};
++
++/* What the render thread keeps for a target. The target and the render thread share it under comp_cs; the target
++ * drops it (target = NULL) and the render thread frees it, with the popup. */
++struct overlay
++{
++    struct list entry;
++    struct target *target;
++    HWND hwnd;
++    HDC dc;
++    HBITMAP bitmap;
++    BYTE *bits;
++    int width, height;
++    LONG drawn;                        /* the generation drawn */
++    RECT client;                       /* the window's client area on the screen when it was drawn */
++    RECT bounds;                       /* what was drawn, in the client area */
++    BOOL showing, update;
++};
++
++static HANDLE render_thread;
++static DWORD WINAPI render_proc( void *arg );
++
++static BOOL WINAPI start_render_thread( INIT_ONCE *once, void *param, void **context )
++{
++    if (!(redraw_event = CreateEventW( NULL, FALSE, FALSE, NULL ))) return FALSE;
++    if (!(render_thread = CreateThread( NULL, 0, render_proc, NULL, 0, NULL ))) return FALSE;
++    return TRUE;
++}
++
++static inline struct target *impl_from_ICompositionTarget( ICompositionTarget *iface )
++{
++    return CONTAINING_RECORD( iface, struct target, ICompositionTarget_iface );
++}
++
++static void target_set_root( struct target *impl, IVisual *root )
++{
++    IVisual *old;
++
++    if (root) IVisual_AddRef( root );
++    EnterCriticalSection( &comp_cs );
++    old = impl->root_iface;
++    impl->root_iface = root;
++    impl->root = unsafe_visual( (IUnknown *)root );
++    LeaveCriticalSection( &comp_cs );
++    if (old) IVisual_Release( old );
++    tree_changed();
++}
++
++static HRESULT WINAPI target_QueryInterface( ICompositionTarget *iface, REFIID iid, void **out )
++{
++    struct target *impl = impl_from_ICompositionTarget( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_ICompositionTarget ))
++        *out = &impl->ICompositionTarget_iface;
++    else if (impl->desktop && IsEqualGUID( iid, &IID_IDesktopWindowTarget ))
++        *out = &impl->IDesktopWindowTarget_iface;
++    else if (SUCCEEDED(comp_object_query( &impl->obj, iid, out )))
++        return S_OK;
++    else
++    {
++        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IInspectable_AddRef( (IInspectable *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI target_AddRef( ICompositionTarget *iface )
++{
++    return InterlockedIncrement( &impl_from_ICompositionTarget( iface )->ref );
++}
++
++static ULONG WINAPI target_Release( ICompositionTarget *iface )
++{
++    struct target *impl = impl_from_ICompositionTarget( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        target_set_root( impl, NULL );
++        EnterCriticalSection( &comp_cs );
++        impl->overlay->target = NULL;  /* the render thread takes the popup down */
++        LeaveCriticalSection( &comp_cs );
++        tree_changed();
++        comp_object_cleanup( &impl->obj );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI target_GetIids( ICompositionTarget *iface, ULONG *count, IID **iids )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI target_GetRuntimeClassName( ICompositionTarget *iface, HSTRING *name )
++{
++    return class_name_string( impl_from_ICompositionTarget( iface )->obj.class_name, name );
++}
++
++static HRESULT WINAPI target_GetTrustLevel( ICompositionTarget *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI target_get_Root( ICompositionTarget *iface, IVisual **value )
++{
++    struct target *impl = impl_from_ICompositionTarget( iface );
++    EnterCriticalSection( &comp_cs );
++    if ((*value = impl->root_iface)) IVisual_AddRef( *value );
++    LeaveCriticalSection( &comp_cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI target_put_Root( ICompositionTarget *iface, IVisual *value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (value && !unsafe_visual( (IUnknown *)value )) FIXME( "visual %p is not one of ours, it is not drawn.\n", value );
++    target_set_root( impl_from_ICompositionTarget( iface ), value );
++    return S_OK;
++}
++
++static const struct ICompositionTargetVtbl target_vtbl =
++{
++    target_QueryInterface,
++    target_AddRef,
++    target_Release,
++    target_GetIids,
++    target_GetRuntimeClassName,
++    target_GetTrustLevel,
++    target_get_Root,
++    target_put_Root,
++};
++
++DEFINE_IINSPECTABLE( desktop_target, IDesktopWindowTarget, struct target, ICompositionTarget_iface )
++
++static HRESULT WINAPI desktop_target_get_IsTopmost( IDesktopWindowTarget *iface, boolean *value )
++{
++    *value = impl_from_IDesktopWindowTarget( iface )->topmost;
++    return S_OK;
++}
++
++static const struct IDesktopWindowTargetVtbl desktop_target_vtbl =
++{
++    desktop_target_QueryInterface,
++    desktop_target_AddRef,
++    desktop_target_Release,
++    desktop_target_GetIids,
++    desktop_target_GetRuntimeClassName,
++    desktop_target_GetTrustLevel,
++    desktop_target_get_IsTopmost,
++};
++
++static void target_close( struct comp_object *obj )
++{
++    target_set_root( CONTAINING_RECORD( obj, struct target, obj ), NULL );
++}
++
++static INIT_ONCE render_once = INIT_ONCE_STATIC_INIT;
++
++static HRESULT target_create( struct compositor *compositor, HWND window, BOOL desktop, BOOL topmost, struct target **out )
++{
++    struct overlay *overlay;
++    struct target *impl;
++
++    if (!InitOnceExecuteOnce( &render_once, start_render_thread, NULL, NULL )) return E_FAIL;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    if (!(overlay = calloc( 1, sizeof(*overlay) )))
++    {
++        free( impl );
++        return E_OUTOFMEMORY;
++    }
++    impl->ICompositionTarget_iface.lpVtbl = &target_vtbl;
++    impl->IDesktopWindowTarget_iface.lpVtbl = &desktop_target_vtbl;
++    impl->ref = 1;
++    impl->desktop = desktop;
++    impl->topmost = topmost;
++    impl->window = window;
++    comp_object_init( &impl->obj, (IInspectable *)&impl->ICompositionTarget_iface, compositor,
++                      desktop ? L"Windows.UI.Composition.Desktop.DesktopWindowTarget"
++                              : RuntimeClass_Windows_UI_Composition_CompositionTarget );
++    impl->obj.close = target_close;
++    overlay->target = impl;
++    overlay->drawn = -1;
++    impl->overlay = overlay;
++    EnterCriticalSection( &comp_cs );
++    list_add_tail( &overlays, &overlay->entry );
++    LeaveCriticalSection( &comp_cs );
++    tree_changed();
++    *out = impl;
++    return S_OK;
++}
++
++/* ---- drawing ---- */
++
++struct canvas
++{
++    BYTE *bits;                        /* premultiplied BGRA, top-down */
++    int width, height;
++    RECT bounds;                       /* what has been drawn */
++};
++
++/* x' = sx * x + tx, y' = sy * y + ty */
++struct xform { float sx, sy, tx, ty; };
++
++static BYTE *frame_buffer;
++static size_t frame_buffer_size;
++
++static LONG round_coord( float f )
++{
++    if (f > 1e6f) return 1000000;
++    if (f < -1e6f) return -1000000;
++    return lroundf( f );
++}
++
++static void xform_rect( const struct xform *xf, float x0, float y0, float x1, float y1, RECT *rect )
++{
++    float l = xf->sx * x0 + xf->tx, r = xf->sx * x1 + xf->tx, t = xf->sy * y0 + xf->ty, b = xf->sy * y1 + xf->ty;
++    rect->left = round_coord( min( l, r ) );
++    rect->right = round_coord( max( l, r ) );
++    rect->top = round_coord( min( t, b ) );
++    rect->bottom = round_coord( max( t, b ) );
++}
++
++static BOOL canvas_clip( const struct canvas *c, const RECT *rect, RECT *out )
++{
++    RECT all = { 0, 0, c->width, c->height };
++    return IntersectRect( out, rect, &all );
++}
++
++static void canvas_fill( struct canvas *c, const RECT *rect, Color color, float opacity )
++{
++    UINT a = lroundf( color.A * opacity ), r, g, b, inv;
++    RECT area;
++    int x, y;
++
++    if (!a || !canvas_clip( c, rect, &area )) return;
++    if (a > 255) a = 255;
++    r = color.R * a / 255;
++    g = color.G * a / 255;
++    b = color.B * a / 255;
++    inv = 255 - a;
++    for (y = area.top; y < area.bottom; y++)
++    {
++        BYTE *p = c->bits + (y * c->width + area.left) * 4;
++        for (x = area.left; x < area.right; x++, p += 4)
++        {
++            p[0] = b + p[0] * inv / 255;
++            p[1] = g + p[1] * inv / 255;
++            p[2] = r + p[2] * inv / 255;
++            p[3] = a + p[3] * inv / 255;
++        }
++    }
++    UnionRect( &c->bounds, &c->bounds, &area );
++}
++
++/* a swap chain's surface: the swap chain shows under the popup, so nothing is drawn over it */
++static void canvas_clear( struct canvas *c, const RECT *rect )
++{
++    RECT area;
++    int y;
++
++    if (!canvas_clip( c, rect, &area )) return;
++    for (y = area.top; y < area.bottom; y++)
++        memset( c->bits + (y * c->width + area.left) * 4, 0, (area.right - area.left) * 4 );
++}
++
++/* the video's newest frame, scaled to dest, drawn where it meets clip */
++static void canvas_video( struct canvas *c, IWineMediaPlayerVideo *video, const RECT *dest, const RECT *clip, float opacity )
++{
++    UINT dw = dest->right - dest->left, dh = dest->bottom - dest->top, a = lroundf( opacity * 255 ), inv;
++    RECT area;
++    size_t size;
++    int x, y;
++
++    if (!IntersectRect( &area, dest, clip ) || !canvas_clip( c, &area, &area ) || !a) return;
++    if (dw > 16384 || dh > 16384) return;
++    size = (size_t)dw * dh * 4;
++    if (size > frame_buffer_size)
++    {
++        BYTE *buffer = realloc( frame_buffer, size );
++        if (!buffer) return;
++        frame_buffer = buffer;
++        frame_buffer_size = size;
++    }
++    if (FAILED(IWineMediaPlayerVideo_CopyFrame( video, frame_buffer, dw * 4, dw, dh ))) return;
++
++    if (a > 255) a = 255;
++    inv = 255 - a;
++    for (y = area.top; y < area.bottom; y++)
++    {
++        const BYTE *src = frame_buffer + ((y - dest->top) * dw + (area.left - dest->left)) * 4;
++        BYTE *dst = c->bits + (y * c->width + area.left) * 4;
++        if (a == 255)
++        {
++            for (x = area.left; x < area.right; x++, src += 4, dst += 4)
++            {
++                dst[0] = src[0];
++                dst[1] = src[1];
++                dst[2] = src[2];
++                dst[3] = 0xff;
++            }
++            continue;
++        }
++        for (x = area.left; x < area.right; x++, src += 4, dst += 4)
++        {
++            dst[0] = src[0] * a / 255 + dst[0] * inv / 255;
++            dst[1] = src[1] * a / 255 + dst[1] * inv / 255;
++            dst[2] = src[2] * a / 255 + dst[2] * inv / 255;
++            dst[3] = a + dst[3] * inv / 255;
++        }
++    }
++    UnionRect( &c->bounds, &c->bounds, &area );
++}
++
++static void draw_surface_brush( struct canvas *c, struct brush *brush, const struct xform *xf, float w, float h, float opacity )
++{
++    UINT32 fw, fh;
++    UINT64 serial;
++    float dw, dh, scale, x, y;
++    RECT visual_rect, dest;
++
++    xform_rect( xf, 0, 0, w, h, &visual_rect );
++    if (!brush->surface) return;
++    if (brush->surface->lpVtbl == &swapchain_surface_vtbl)
++    {
++        canvas_clear( c, &visual_rect );
++        return;
++    }
++    if (!brush->video) return;
++    if (FAILED(IWineMediaPlayerVideo_GetFrameInfo( brush->video, &fw, &fh, &serial )) || !fw || !fh) return;
++
++    switch (brush->stretch)
++    {
++    case CompositionStretch_None:
++        dw = fw;
++        dh = fh;
++        break;
++    case CompositionStretch_Uniform:
++        scale = min( w / fw, h / fh );
++        dw = fw * scale;
++        dh = fh * scale;
++        break;
++    case CompositionStretch_UniformToFill:
++        scale = max( w / fw, h / fh );
++        dw = fw * scale;
++        dh = fh * scale;
++        break;
++    case CompositionStretch_Fill:
++    default:
++        dw = w;
++        dh = h;
++        break;
++    }
++    x = (w - dw) * brush->horizontal_ratio;
++    y = (h - dh) * brush->vertical_ratio;
++    xform_rect( xf, x, y, x + dw, y + dh, &dest );
++    canvas_video( c, brush->video, &dest, &visual_rect, opacity );
++}
++
++static void draw_visual( struct canvas *c, struct visual *v, const struct xform *parent, float parent_w, float parent_h,
++                         float opacity, int depth )
++{
++    static BOOL warned_rotation;
++    struct xform local, xf;
++    struct visual *child;
++    float w, h, ox, oy;
++
++    if (!v->visible || depth > 64) return;
++    opacity *= v->opacity;
++    if (opacity <= 0.0f) return;
++
++    w = v->size.X + v->relative_size.X * parent_w;
++    h = v->size.Y + v->relative_size.Y * parent_h;
++    ox = v->offset.X + v->relative_offset.X * parent_w;
++    oy = v->offset.Y + v->relative_offset.Y * parent_h;
++    if ((v->rotation != 0.0f || v->orientation.X || v->orientation.Y || v->orientation.Z) && !warned_rotation++)
++        FIXME( "rotated visuals are drawn unrotated.\n" );
++
++    /* the visual's space into its parent's: x - anchor * size, scaled around the centre point, by the
++     * transform matrix's scale and translation, then offset */
++    local.sx = v->scale.X * v->transform.M11;
++    local.sy = v->scale.Y * v->transform.M22;
++    local.tx = v->transform.M11 * (v->center.X - v->scale.X * (v->anchor.X * w + v->center.X)) + v->transform.M41 + ox;
++    local.ty = v->transform.M22 * (v->center.Y - v->scale.Y * (v->anchor.Y * h + v->center.Y)) + v->transform.M42 + oy;
++    xf.sx = parent->sx * local.sx;
++    xf.sy = parent->sy * local.sy;
++    xf.tx = parent->sx * local.tx + parent->tx;
++    xf.ty = parent->sy * local.ty + parent->ty;
++
++    if (v->kind == VISUAL_SPRITE && v->brush)
++    {
++        RECT rect;
++        if (v->brush->kind == BRUSH_COLOR)
++        {
++            xform_rect( &xf, 0, 0, w, h, &rect );
++            canvas_fill( c, &rect, v->brush->color, opacity );
++        }
++        else draw_surface_brush( c, v->brush, &xf, w, h, opacity );
++    }
++    LIST_FOR_EACH_ENTRY( child, &v->children, struct visual, entry )
++        draw_visual( c, child, &xf, w, h, opacity, depth + 1 );
++}
++
++/* ---- the render thread: a popup for each target ---- */
++
++static const WCHAR overlay_class[] = L"WineCompositionTarget";
++
++static LRESULT CALLBACK overlay_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
++{
++    struct overlay *ov;
++
++    switch (msg)
++    {
++    case WM_NCHITTEST: return HTTRANSPARENT;
++    case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
++    case WM_PRINT:
++    case WM_PRINTCLIENT:
++        /* PrintWindow: what the popup shows (the render thread's own message, so the overlay is still there) */
++        if ((ov = (struct overlay *)GetWindowLongPtrW( hwnd, GWLP_USERDATA )) && ov->dc && ov->showing)
++            BitBlt( (HDC)wparam, 0, 0, ov->bounds.right - ov->bounds.left, ov->bounds.bottom - ov->bounds.top,
++                    ov->dc, ov->bounds.left, ov->bounds.top, SRCCOPY );
++        return 0;
++    }
++    return DefWindowProcW( hwnd, msg, wparam, lparam );
++}
++
++static BOOL CALLBACK find_core_window( HWND hwnd, LPARAM lparam )
++{
++    WCHAR name[32];
++    DWORD pid;
++
++    GetWindowThreadProcessId( hwnd, &pid );
++    if (pid != GetCurrentProcessId()) return TRUE;
++    if (!GetClassNameW( hwnd, name, ARRAY_SIZE(name) ) || wcscmp( name, L"WineCoreWindow" )) return TRUE;
++    *(HWND *)lparam = hwnd;
++    return FALSE;
++}
++
++/* the current thread's core window, or else the process's */
++static HWND current_view_window( BOOL this_thread )
++{
++    ICoreWindowStatic *statics = NULL;
++    ICoreWindowInterop *interop = NULL;
++    ICoreWindow *window = NULL;
++    HSTRING_HEADER header;
++    HSTRING name;
++    HWND hwnd = NULL;
++
++    if (this_thread && SUCCEEDED(WindowsCreateStringReference( RuntimeClass_Windows_UI_Core_CoreWindow,
++                                                wcslen( RuntimeClass_Windows_UI_Core_CoreWindow ), &header, &name )) &&
++        SUCCEEDED(RoGetActivationFactory( name, &IID_ICoreWindowStatic, (void **)&statics )))
++    {
++        if (SUCCEEDED(ICoreWindowStatic_GetForCurrentThread( statics, &window )) && window)
++        {
++            if (SUCCEEDED(ICoreWindow_QueryInterface( window, &IID_ICoreWindowInterop_local, (void **)&interop )))
++            {
++                interop->lpVtbl->get_WindowHandle( interop, &hwnd );
++                interop->lpVtbl->Release( interop );
++            }
++            ICoreWindow_Release( window );
++        }
++        ICoreWindowStatic_Release( statics );
++    }
++    if (!hwnd) EnumWindows( find_core_window, (LPARAM)&hwnd );
++    return hwnd;
++}
++
++/* the window's client area on the screen, if it is to be drawn over */
++static BOOL window_showing( HWND hwnd, RECT *client )
++{
++    HWND root = GetAncestor( hwnd, GA_ROOT ), foreground;
++    POINT origin = { 0, 0 };
++    DWORD pid = 0;
++
++    if (!IsWindowVisible( hwnd ) || IsIconic( root )) return FALSE;
++    /* the popup stays above other programs' windows, so it goes while this program isn't in front */
++    if (!(foreground = GetForegroundWindow())) return FALSE;
++    GetWindowThreadProcessId( foreground, &pid );
++    if (pid != GetCurrentProcessId()) return FALSE;
++    if (!GetClientRect( hwnd, client ) || !ClientToScreen( hwnd, &origin )) return FALSE;
++    OffsetRect( client, origin.x, origin.y );
++    return !IsRectEmpty( client );
++}
++
++static BOOL overlay_resize( struct overlay *ov, int width, int height )
++{
++    BITMAPINFO info = {{ sizeof(BITMAPINFOHEADER), width, -height, 1, 32, BI_RGB }};
++    void *bits;
++    HBITMAP bitmap;
++
++    if (ov->bitmap && ov->width == width && ov->height == height) return TRUE;
++    if (!ov->dc && !(ov->dc = CreateCompatibleDC( NULL ))) return FALSE;
++    if (!(bitmap = CreateDIBSection( ov->dc, &info, DIB_RGB_COLORS, &bits, NULL, 0 ))) return FALSE;
++    SelectObject( ov->dc, bitmap );
++    if (ov->bitmap) DeleteObject( ov->bitmap );
++    ov->bitmap = bitmap;
++    ov->bits = bits;
++    ov->width = width;
++    ov->height = height;
++    return TRUE;
++}
++
++static void overlay_free( struct overlay *ov )
++{
++    if (ov->hwnd) DestroyWindow( ov->hwnd );
++    if (ov->dc) DeleteDC( ov->dc );
++    if (ov->bitmap) DeleteObject( ov->bitmap );
++    free( ov );
++}
++
++/* draws the target's tree again if anything changed (comp_cs held); the popup is updated after */
++static void overlay_draw( struct overlay *ov, LONG gen )
++{
++    struct target *target = ov->target;
++    struct xform identity = { 1, 1, 0, 0 };
++    struct canvas canvas;
++    RECT client;
++    BOOL showing;
++
++    if (!target->window && !target->desktop) target->window = current_view_window( FALSE );
++    showing = target->window && IsWindow( target->window ) && target->root && window_showing( target->window, &client );
++    if (!showing)
++    {
++        ov->update = ov->showing;
++        ov->showing = FALSE;
++        ov->drawn = -1;
++        return;
++    }
++    if (ov->drawn == gen && EqualRect( &client, &ov->client )) return;
++    if (!overlay_resize( ov, client.right - client.left, client.bottom - client.top )) return;
++
++    canvas.bits = ov->bits;
++    canvas.width = ov->width;
++    canvas.height = ov->height;
++    SetRectEmpty( &canvas.bounds );
++    memset( ov->bits, 0, (size_t)ov->width * ov->height * 4 );
++    draw_visual( &canvas, target->root, &identity, ov->width, ov->height, 1.0f, 0 );
++
++    TRACE( "target %p: drew %s of %dx%d\n", target, wine_dbgstr_rect( &canvas.bounds ), ov->width, ov->height );
++    ov->drawn = gen;
++    ov->client = client;
++    ov->bounds = canvas.bounds;
++    ov->showing = !IsRectEmpty( &canvas.bounds );
++    ov->update = TRUE;
++}
++
++/* puts what was drawn on the screen (comp_cs not held: this may wait on the window's thread) */
++static void overlay_present( struct overlay *ov, HWND owner )
++{
++    BLENDFUNCTION blend = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
++    POINT dst, src;
++    SIZE size;
++
++    if (!ov->showing)
++    {
++        if (ov->hwnd) ShowWindow( ov->hwnd, SW_HIDE );
++        return;
++    }
++    if (ov->hwnd && (!IsWindow( ov->hwnd ) || GetWindow( ov->hwnd, GW_OWNER ) != owner))
++    {
++        DestroyWindow( ov->hwnd );
++        ov->hwnd = NULL;
++    }
++    if (!ov->hwnd)
++    {
++        ov->hwnd = CreateWindowExW( WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
++                                    overlay_class, L"", WS_POPUP, 0, 0, 1, 1, owner, NULL, NULL, NULL );
++        if (!ov->hwnd)
++        {
++            WARN( "no popup for %p, error %lu\n", owner, GetLastError() );
++            return;
++        }
++        SetWindowLongPtrW( ov->hwnd, GWLP_USERDATA, (LONG_PTR)ov );
++        TRACE( "popup %p over %p\n", ov->hwnd, owner );
++    }
++    src.x = ov->bounds.left;
++    src.y = ov->bounds.top;
++    dst.x = ov->client.left + src.x;
++    dst.y = ov->client.top + src.y;
++    size.cx = ov->bounds.right - ov->bounds.left;
++    size.cy = ov->bounds.bottom - ov->bounds.top;
++    if (!UpdateLayeredWindow( ov->hwnd, NULL, &dst, &size, ov->dc, &src, 0, &blend, ULW_ALPHA ))
++        WARN( "UpdateLayeredWindow failed, error %lu\n", GetLastError() );
++    if (!IsWindowVisible( ov->hwnd ))
++        SetWindowPos( ov->hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW );
++}
++
++static DWORD WINAPI render_proc( void *arg )
++{
++    WNDCLASSW wc = { 0 };
++    struct { struct overlay *ov; HWND owner; } *todo = NULL;
++    unsigned int i, count, capacity = 0;
++    struct overlay *ov, *next;
++    struct list dead;
++    MSG msg;
++
++    SetThreadDescription( GetCurrentThread(), L"wine_composition_render" );
++    wc.lpfnWndProc = overlay_proc;
++    wc.lpszClassName = overlay_class;
++    RegisterClassW( &wc );
++
++    for (;;)
++    {
++        DWORD timeout;
++        LONG gen;
++
++        EnterCriticalSection( &comp_cs );
++        /* while there are targets, look again now and then for the window moving or coming to the front */
++        timeout = list_empty( &overlays ) ? INFINITE : 50;
++        LeaveCriticalSection( &comp_cs );
++        MsgWaitForMultipleObjects( 1, &redraw_event, FALSE, timeout, QS_ALLINPUT );
++        while (PeekMessageW( &msg, NULL, 0, 0, PM_REMOVE ))
++        {
++            TranslateMessage( &msg );
++            DispatchMessageW( &msg );
++        }
++
++        list_init( &dead );
++        count = 0;
++        EnterCriticalSection( &comp_cs );
++        gen = generation;
++        LIST_FOR_EACH_ENTRY_SAFE( ov, next, &overlays, struct overlay, entry )
++        {
++            if (!ov->target)
++            {
++                list_remove( &ov->entry );
++                list_add_tail( &dead, &ov->entry );
++                continue;
++            }
++            overlay_draw( ov, gen );
++            if (!ov->update) continue;
++            ov->update = FALSE;
++            if (count == capacity)
++            {
++                void *grown = realloc( todo, (capacity = max( 4, capacity * 2 )) * sizeof(*todo) );
++                if (!grown) continue;
++                todo = grown;
++            }
++            todo[count].ov = ov;
++            todo[count].owner = ov->target->window ? GetAncestor( ov->target->window, GA_ROOT ) : NULL;
++            count++;
++        }
++        LeaveCriticalSection( &comp_cs );
++
++        LIST_FOR_EACH_ENTRY_SAFE( ov, next, &dead, struct overlay, entry )
++        {
++            list_remove( &ov->entry );
++            overlay_free( ov );
++        }
++        /* the popups are changed without comp_cs; overlays are only freed by this thread */
++        for (i = 0; i < count; i++)
++            if (todo[i].owner || !todo[i].ov->showing) overlay_present( todo[i].ov, todo[i].owner );
++    }
++    return 0;
++}
++
++/* ---- Compositor ---- */
++
++static inline struct compositor *impl_from_ICompositor( ICompositor *iface )
++{
++    return CONTAINING_RECORD( iface, struct compositor, ICompositor_iface );
++}
++
++static HRESULT WINAPI compositor_QueryInterface( ICompositor *iface, REFIID iid, void **out )
++{
++    struct compositor *impl = impl_from_ICompositor( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_ICompositor ))
++        *out = &impl->ICompositor_iface;
++    else if (IsEqualGUID( iid, &IID_IClosable ))
++        *out = &impl->IClosable_iface;
++    else if (IsEqualGUID( iid, &IID_ICompositorInterop ))
++        *out = &impl->ICompositorInterop_iface;
++    else if (IsEqualGUID( iid, &IID_ICompositorDesktopInterop ))
++        *out = &impl->ICompositorDesktopInterop_iface;
++    else
++    {
++        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI compositor_AddRef( ICompositor *iface )
++{
++    return InterlockedIncrement( &impl_from_ICompositor( iface )->ref );
++}
++
++static ULONG WINAPI compositor_Release( ICompositor *iface )
++{
++    struct compositor *impl = impl_from_ICompositor( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref) free( impl );
++    return ref;
++}
++
++static HRESULT WINAPI compositor_GetIids( ICompositor *iface, ULONG *count, IID **iids )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI compositor_GetRuntimeClassName( ICompositor *iface, HSTRING *name )
++{
++    return class_name_string( RuntimeClass_Windows_UI_Composition_Compositor, name );
++}
++
++static HRESULT WINAPI compositor_GetTrustLevel( ICompositor *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++#define COMPOSITOR_STUB( name, ... )                                               \
++    static HRESULT WINAPI compositor_##name( ICompositor *iface, __VA_ARGS__ )     \
++    {                                                                              \
++        FIXME( "iface %p: " #name " not implemented.\n", iface );                  \
++        return E_NOTIMPL;                                                          \
++    }
++
++COMPOSITOR_STUB( CreateColorKeyFrameAnimation, IColorKeyFrameAnimation **result )
++COMPOSITOR_STUB( CreateCubicBezierEasingFunction, Vector2 point1, Vector2 point2, ICubicBezierEasingFunction **result )
++COMPOSITOR_STUB( CreateEffectFactory, IGraphicsEffect *effect, ICompositionEffectFactory **result )
++COMPOSITOR_STUB( CreateEffectFactoryWithProperties, IGraphicsEffect *effect, IIterable_HSTRING *animatable,
++                 ICompositionEffectFactory **result )
++COMPOSITOR_STUB( CreateExpressionAnimation, IExpressionAnimation **result )
++COMPOSITOR_STUB( CreateExpressionAnimationWithExpression, HSTRING expression, IExpressionAnimation **result )
++COMPOSITOR_STUB( CreateInsetClip, IInsetClip **result )
++COMPOSITOR_STUB( CreateInsetClipWithInsets, FLOAT left, FLOAT top, FLOAT right, FLOAT bottom, IInsetClip **result )
++COMPOSITOR_STUB( CreateLinearEasingFunction, ILinearEasingFunction **result )
++COMPOSITOR_STUB( CreatePropertySet, ICompositionPropertySet **result )
++COMPOSITOR_STUB( CreateQuaternionKeyFrameAnimation, IQuaternionKeyFrameAnimation **result )
++COMPOSITOR_STUB( CreateScalarKeyFrameAnimation, IScalarKeyFrameAnimation **result )
++COMPOSITOR_STUB( CreateScopedBatch, CompositionBatchTypes type, ICompositionScopedBatch **result )
++COMPOSITOR_STUB( CreateVector2KeyFrameAnimation, IVector2KeyFrameAnimation **result )
++COMPOSITOR_STUB( CreateVector3KeyFrameAnimation, IVector3KeyFrameAnimation **result )
++COMPOSITOR_STUB( CreateVector4KeyFrameAnimation, IVector4KeyFrameAnimation **result )
++COMPOSITOR_STUB( GetCommitBatch, CompositionBatchTypes type, ICompositionCommitBatch **result )
++
++static HRESULT WINAPI compositor_CreateColorBrush( ICompositor *iface, ICompositionColorBrush **result )
++{
++    struct brush *brush;
++    HRESULT hr;
++
++    TRACE( "iface %p, result %p.\n", iface, result );
++    if (FAILED(hr = brush_create( impl_from_ICompositor( iface ), BRUSH_COLOR, &brush ))) return hr;
++    *result = &brush->ICompositionColorBrush_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI compositor_CreateColorBrushWithColor( ICompositor *iface, Color color, ICompositionColorBrush **result )
++{
++    struct brush *brush;
++    HRESULT hr;
++
++    TRACE( "iface %p, color %02x%02x%02x%02x, result %p.\n", iface, color.A, color.R, color.G, color.B, result );
++    if (FAILED(hr = brush_create( impl_from_ICompositor( iface ), BRUSH_COLOR, &brush ))) return hr;
++    brush->color = color;
++    *result = &brush->ICompositionColorBrush_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI compositor_CreateContainerVisual( ICompositor *iface, IContainerVisual **result )
++{
++    struct visual *visual;
++    HRESULT hr;
++
++    TRACE( "iface %p, result %p.\n", iface, result );
++    if (FAILED(hr = visual_create( impl_from_ICompositor( iface ), VISUAL_CONTAINER, &visual ))) return hr;
++    *result = &visual->IContainerVisual_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI compositor_CreateSpriteVisual( ICompositor *iface, ISpriteVisual **result )
++{
++    struct visual *visual;
++    HRESULT hr;
++
++    TRACE( "iface %p, result %p.\n", iface, result );
++    if (FAILED(hr = visual_create( impl_from_ICompositor( iface ), VISUAL_SPRITE, &visual ))) return hr;
++    *result = &visual->ISpriteVisual_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI compositor_CreateSurfaceBrush( ICompositor *iface, ICompositionSurfaceBrush **result )
++{
++    struct brush *brush;
++    HRESULT hr;
++
++    TRACE( "iface %p, result %p.\n", iface, result );
++    if (FAILED(hr = brush_create( impl_from_ICompositor( iface ), BRUSH_SURFACE, &brush ))) return hr;
++    *result = &brush->ICompositionSurfaceBrush_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI compositor_CreateSurfaceBrushWithSurface( ICompositor *iface, ICompositionSurface *surface,
++                                                                ICompositionSurfaceBrush **result )
++{
++    struct brush *brush;
++    HRESULT hr;
++
++    TRACE( "iface %p, surface %p, result %p.\n", iface, surface, result );
++    if (FAILED(hr = brush_create( impl_from_ICompositor( iface ), BRUSH_SURFACE, &brush ))) return hr;
++    brush_set_surface( brush, surface );
++    *result = &brush->ICompositionSurfaceBrush_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI compositor_CreateTargetForCurrentView( ICompositor *iface, ICompositionTarget **result )
++{
++    struct target *target;
++    HWND window = current_view_window( TRUE );
++    HRESULT hr;
++
++    TRACE( "iface %p, result %p: window %p.\n", iface, result, window );
++    /* without a core window yet, the target finds it when it is drawn */
++    if (FAILED(hr = target_create( impl_from_ICompositor( iface ), window, FALSE, FALSE, &target ))) return hr;
++    *result = &target->ICompositionTarget_iface;
++    return S_OK;
++}
++
++static const struct ICompositorVtbl compositor_vtbl =
++{
++    compositor_QueryInterface,
++    compositor_AddRef,
++    compositor_Release,
++    compositor_GetIids,
++    compositor_GetRuntimeClassName,
++    compositor_GetTrustLevel,
++    compositor_CreateColorKeyFrameAnimation,
++    compositor_CreateColorBrush,
++    compositor_CreateColorBrushWithColor,
++    compositor_CreateContainerVisual,
++    compositor_CreateCubicBezierEasingFunction,
++    compositor_CreateEffectFactory,
++    compositor_CreateEffectFactoryWithProperties,
++    compositor_CreateExpressionAnimation,
++    compositor_CreateExpressionAnimationWithExpression,
++    compositor_CreateInsetClip,
++    compositor_CreateInsetClipWithInsets,
++    compositor_CreateLinearEasingFunction,
++    compositor_CreatePropertySet,
++    compositor_CreateQuaternionKeyFrameAnimation,
++    compositor_CreateScalarKeyFrameAnimation,
++    compositor_CreateScopedBatch,
++    compositor_CreateSpriteVisual,
++    compositor_CreateSurfaceBrush,
++    compositor_CreateSurfaceBrushWithSurface,
++    compositor_CreateTargetForCurrentView,
++    compositor_CreateVector2KeyFrameAnimation,
++    compositor_CreateVector3KeyFrameAnimation,
++    compositor_CreateVector4KeyFrameAnimation,
++    compositor_GetCommitBatch,
++};
++
++DEFINE_IINSPECTABLE_( compositor_closable, IClosable, struct compositor, compositor_from_IClosable, IClosable_iface,
++                      &impl->ICompositor_iface )
++
++static HRESULT WINAPI compositor_closable_Close( IClosable *iface )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++
++static const struct IClosableVtbl compositor_closable_vtbl =
++{
++    compositor_closable_QueryInterface,
++    compositor_closable_AddRef,
++    compositor_closable_Release,
++    compositor_closable_GetIids,
++    compositor_closable_GetRuntimeClassName,
++    compositor_closable_GetTrustLevel,
++    compositor_closable_Close,
++};
++
++static inline struct compositor *impl_from_ICompositorInterop( ICompositorInterop *iface )
++{
++    return CONTAINING_RECORD( iface, struct compositor, ICompositorInterop_iface );
++}
++
++static HRESULT WINAPI interop_QueryInterface( ICompositorInterop *iface, REFIID iid, void **out )
++{
++    return ICompositor_QueryInterface( &impl_from_ICompositorInterop( iface )->ICompositor_iface, iid, out );
++}
++
++static ULONG WINAPI interop_AddRef( ICompositorInterop *iface )
++{
++    return ICompositor_AddRef( &impl_from_ICompositorInterop( iface )->ICompositor_iface );
++}
++
++static ULONG WINAPI interop_Release( ICompositorInterop *iface )
++{
++    return ICompositor_Release( &impl_from_ICompositorInterop( iface )->ICompositor_iface );
++}
++
++static HRESULT WINAPI interop_CreateCompositionSurfaceForHandle( ICompositorInterop *iface, HANDLE swapchain,
++                                                                 ICompositionSurface **result )
++{
++    TRACE( "iface %p, swapchain %p, result %p.\n", iface, swapchain, result );
++    return swapchain_surface_create( NULL, result );
++}
++
++static HRESULT WINAPI interop_CreateCompositionSurfaceForSwapChain( ICompositorInterop *iface, IUnknown *swapchain,
++                                                                    ICompositionSurface **result )
++{
++    TRACE( "iface %p, swapchain %p, result %p.\n", iface, swapchain, result );
++    if (!swapchain) return E_INVALIDARG;
++    return swapchain_surface_create( swapchain, result );
++}
++
++static HRESULT WINAPI interop_CreateGraphicsDevice( ICompositorInterop *iface, IUnknown *device,
++                                                    ICompositionGraphicsDevice **result )
++{
++    FIXME( "iface %p, device %p, result %p: no drawing surfaces.\n", iface, device, result );
++    return E_NOTIMPL;
++}
++
++static const struct ICompositorInteropVtbl interop_vtbl =
++{
++    interop_QueryInterface,
++    interop_AddRef,
++    interop_Release,
++    interop_CreateCompositionSurfaceForHandle,
++    interop_CreateCompositionSurfaceForSwapChain,
++    interop_CreateGraphicsDevice,
++};
++
++static inline struct compositor *impl_from_ICompositorDesktopInterop( ICompositorDesktopInterop *iface )
++{
++    return CONTAINING_RECORD( iface, struct compositor, ICompositorDesktopInterop_iface );
++}
++
++static HRESULT WINAPI desktop_interop_QueryInterface( ICompositorDesktopInterop *iface, REFIID iid, void **out )
++{
++    return ICompositor_QueryInterface( &impl_from_ICompositorDesktopInterop( iface )->ICompositor_iface, iid, out );
++}
++
++static ULONG WINAPI desktop_interop_AddRef( ICompositorDesktopInterop *iface )
++{
++    return ICompositor_AddRef( &impl_from_ICompositorDesktopInterop( iface )->ICompositor_iface );
++}
++
++static ULONG WINAPI desktop_interop_Release( ICompositorDesktopInterop *iface )
++{
++    return ICompositor_Release( &impl_from_ICompositorDesktopInterop( iface )->ICompositor_iface );
++}
++
++static HRESULT WINAPI desktop_interop_CreateDesktopWindowTarget( ICompositorDesktopInterop *iface, HWND window, BOOL topmost,
++                                                                 IDesktopWindowTarget **result )
++{
++    struct target *target;
++    HRESULT hr;
++
++    TRACE( "iface %p, window %p, topmost %d, result %p.\n", iface, window, topmost, result );
++    if (!IsWindow( window )) return E_INVALIDARG;
++    if (FAILED(hr = target_create( impl_from_ICompositorDesktopInterop( iface ), window, TRUE, topmost, &target ))) return hr;
++    *result = &target->IDesktopWindowTarget_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI desktop_interop_EnsureOnThread( ICompositorDesktopInterop *iface, DWORD thread )
++{
++    TRACE( "iface %p, thread %#lx.\n", iface, thread );
++    return S_OK;
++}
++
++static const struct ICompositorDesktopInteropVtbl desktop_interop_vtbl =
++{
++    desktop_interop_QueryInterface,
++    desktop_interop_AddRef,
++    desktop_interop_Release,
++    desktop_interop_CreateDesktopWindowTarget,
++    desktop_interop_EnsureOnThread,
++};
++
++/* ---- the Compositor's activation factory ---- */
++
++struct compositor_statics
++{
++    IActivationFactory IActivationFactory_iface;
++    LONG ref;
++};
++
++static inline struct compositor_statics *impl_from_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct compositor_statics, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct compositor_statics *impl = impl_from_IActivationFactory( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++    {
++        *out = &impl->IActivationFactory_iface;
++        IActivationFactory_AddRef( iface );
++        return S_OK;
++    }
++    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface )
++{
++    return InterlockedIncrement( &impl_from_IActivationFactory( iface )->ref );
++}
++
++static ULONG WINAPI factory_Release( IActivationFactory *iface )
++{
++    return InterlockedDecrement( &impl_from_IActivationFactory( iface )->ref );
++}
++
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    struct compositor *impl;
++
++    TRACE( "iface %p, instance %p.\n", iface, instance );
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->ICompositor_iface.lpVtbl = &compositor_vtbl;
++    impl->IClosable_iface.lpVtbl = &compositor_closable_vtbl;
++    impl->ICompositorInterop_iface.lpVtbl = &interop_vtbl;
++    impl->ICompositorDesktopInterop_iface.lpVtbl = &desktop_interop_vtbl;
++    impl->ref = 1;
++    *instance = (IInspectable *)&impl->ICompositor_iface;
++    return S_OK;
++}
++
++static const struct IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface,
++    factory_AddRef,
++    factory_Release,
++    factory_GetIids,
++    factory_GetRuntimeClassName,
++    factory_GetTrustLevel,
++    factory_ActivateInstance,
++};
++
++static struct compositor_statics compositor_statics = { {&factory_vtbl}, 1 };
++
++IActivationFactory *compositor_factory = &compositor_statics.IActivationFactory_iface;
+diff --git a/dlls/windows.ui/main.c b/dlls/windows.ui/main.c
+index df6b7d5..f70b7c4 100644
+--- a/dlls/windows.ui/main.c
++++ b/dlls/windows.ui/main.c
+@@ -59,6 +59,9 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
+     if (!wcscmp( buffer, RuntimeClass_Windows_UI_Core_CoreWindow ))
+         IActivationFactory_QueryInterface( corewindow_factory, &IID_IActivationFactory, (void **)factory );
+ 
++    if (!wcscmp( buffer, RuntimeClass_Windows_UI_Composition_Compositor ))
++        IActivationFactory_QueryInterface( compositor_factory, &IID_IActivationFactory, (void **)factory );
++
+     if (*factory) return S_OK;
+     return CLASS_E_CLASSNOTAVAILABLE;
+ }
+diff --git a/dlls/windows.ui/private.h b/dlls/windows.ui/private.h
+index c58085b..d3035a7 100644
+--- a/dlls/windows.ui/private.h
++++ b/dlls/windows.ui/private.h
+@@ -30,6 +30,11 @@
+ #include "activation.h"
+ 
+ #define WIDL_using_Windows_Foundation
++#define WIDL_using_Windows_Foundation_Collections
++#define WIDL_using_Windows_Foundation_Numerics
++#define WIDL_using_Windows_Graphics_Effects
++#define WIDL_using_Windows_UI_Composition
++#define WIDL_using_Windows_UI_Composition_Desktop
+ #include "windows.foundation.h"
+ #define WIDL_using_Windows_UI
+ #include "windows.ui.h"
+@@ -39,6 +44,9 @@
+ #include "windows.ui.viewmanagement.h"
+ #define WIDL_using_Windows_UI_ApplicationSettings
+ #include "windows.ui.applicationsettings.h"
++#include "windows.ui.composition.h"
++#include "windows.ui.composition.interop.h"
++#include "wine/mediaplayer.h"
+ 
+ extern IActivationFactory *accessibilitysettings_factory;
+ extern IActivationFactory *uisettings_factory;
+@@ -47,6 +55,7 @@ extern IActivationFactory *inputpane_factory;
+ extern IActivationFactory *corewindow_factory;
+ extern IActivationFactory *colors_factory;
+ extern IActivationFactory *settingspane_factory;
++extern IActivationFactory *compositor_factory;
+ 
+ #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
+     static inline impl_type *impl_from( iface_type *iface )                                        \

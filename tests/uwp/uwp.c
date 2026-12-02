@@ -1,6 +1,7 @@
 /* The file pickers, access lists, known folders, MessageWebSocket (against server.py), filtered WIC scaling, an
  * AES-GCM size query, MediaPlayer playing an Ogg Vorbis file and a WebM video (frame server mode into a Direct3D 11
- * texture, XAML's MediaPlayerElement and MediaElement). Built with build.sh, run with run.sh. */
+ * texture, XAML's MediaPlayerElement and MediaElement, and through Windows.UI.Composition: MediaPlayer.GetSurface drawn
+ * by a SpriteVisual). Built with build.sh, run with run.sh. */
 #define COBJMACROS
 #include <stdio.h>
 #include <windows.h>
@@ -28,6 +29,10 @@
 #define WIDL_using_Windows_Media_Core
 #define WIDL_using_Windows_Media_Playback
 #define WIDL_using_Windows_Graphics_DirectX_Direct3D11
+#define WIDL_using_Windows_Foundation_Numerics
+#define WIDL_using_Windows_UI
+#define WIDL_using_Windows_UI_Composition
+#define WIDL_using_Windows_UI_Composition_Desktop
 #include <windows.storage.h>
 #include <windows.networking.connectivity.h>
 #include <windows.applicationmodel.background.h>
@@ -38,6 +43,19 @@
 #include <d3d11.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
 #include <wine/mediaplayer.h>
+#include <windows.ui.composition.interop.h>
+/* Windows.UI.Xaml.Media has an ICompositionTarget too: Composition's is used by its full name */
+typedef __x_ABI_CWindows_CUI_CComposition_CICompositionTarget IVisualTarget;
+#define IID_IVisualTarget IID___x_ABI_CWindows_CUI_CComposition_CICompositionTarget
+#undef ICompositionTarget
+#undef ICompositionTargetVtbl
+#undef IID_ICompositionTarget
+#undef ICompositionTarget_QueryInterface
+#undef ICompositionTarget_AddRef
+#undef ICompositionTarget_Release
+#undef ICompositionTarget_GetIids
+#undef ICompositionTarget_GetRuntimeClassName
+#undef ICompositionTarget_GetTrustLevel
 #undef Duration
 #define WIDL_using_Windows_UI_Xaml
 #define WIDL_using_Windows_UI_Xaml_Controls
@@ -1244,6 +1262,228 @@ static void test_media_video( const WCHAR *path )
     IMediaPlayer_Release( player );
 }
 
+/* the popup Windows.UI.Composition draws a window's visual tree in */
+static HWND composition_popup( HWND owner )
+{
+    HWND hwnd = NULL;
+    while ((hwnd = FindWindowExW( NULL, hwnd, L"WineCompositionTarget", NULL )))
+        if (GetWindow( hwnd, GW_OWNER ) == owner) return hwnd;
+    return NULL;
+}
+
+/* a pixel of what the popup shows (WM_PRINT), at a point of the owner's client area */
+static COLORREF composition_pixel( HWND owner, HWND popup, int x, int y )
+{
+    BITMAPINFO info = {{ sizeof(BITMAPINFOHEADER), 0, 0, 1, 32, BI_RGB }};
+    POINT pt = { x, y };
+    COLORREF color;
+    HBITMAP bitmap;
+    RECT rect;
+    void *bits;
+    HDC dc;
+
+    ClientToScreen( owner, &pt );
+    GetWindowRect( popup, &rect );
+    info.bmiHeader.biWidth = rect.right - rect.left;
+    info.bmiHeader.biHeight = -(rect.bottom - rect.top);
+    dc = CreateCompatibleDC( NULL );
+    bitmap = CreateDIBSection( dc, &info, DIB_RGB_COLORS, &bits, NULL, 0 );
+    SelectObject( dc, bitmap );
+    SendMessageW( popup, WM_PRINT, (WPARAM)dc, PRF_CLIENT );
+    color = GetPixel( dc, pt.x - rect.left, pt.y - rect.top );
+    DeleteDC( dc );
+    DeleteObject( bitmap );
+    return color;
+}
+
+static BOOL is_red( COLORREF c ) { return GetRValue( c ) > 150 && GetGValue( c ) < 60 && GetBValue( c ) < 60; }
+
+static void test_composition( const WCHAR *video_path )
+{
+    ICompositor *compositor = activate( L"Windows.UI.Composition.Compositor", &IID_ICompositor );
+    WNDCLASSW wc = { 0, DefWindowProcW, 0, 0, NULL, NULL, NULL, NULL, NULL, L"uwp_test_composition" };
+    struct media_handler *opened = media_handler();
+    ICompositorDesktopInterop *interop = NULL;
+    IDesktopWindowTarget *desktop_target = NULL;
+    IVisualTarget *target = NULL, *view_target = NULL;
+    IContainerVisual *root = NULL, *parent = NULL;
+    IVisual *root_visual = NULL, *back_visual = NULL, *video_visual = NULL, *got = NULL;
+    IVisual2 *back_visual2 = NULL;
+    IVisualCollection *children = NULL;
+    ISpriteVisual *back = NULL, *video = NULL;
+    ICompositionColorBrush *red = NULL;
+    ICompositionSurfaceBrush *surface_brush = NULL;
+    ICompositionBrush *brush = NULL;
+    ICompositionObject *object = NULL;
+    ICompositor *got_compositor = NULL;
+    IMediaPlayer *player = NULL;
+    IMediaPlayer4 *player4 = NULL;
+    IMediaPlayerSource2 *player_source = NULL;
+    IMediaPlayerSurface *player_surface = NULL;
+    ICompositionSurface *surface = NULL;
+    IMediaSourceStatics *sources = NULL;
+    IMediaSource2 *media = NULL;
+    IMediaPlaybackSource *source = NULL;
+    Color color = { 255, 220, 0, 0 };   /* A, R, G, B */
+    Vector2 size = { 320, 240 }, full = { 1, 1 }, video_size = { 320, 120 };
+    Vector3 video_offset = { 0, 60, 0 };
+    RECT client, popup_rect;
+    POINT origin = { 0, 0 };
+    EventRegistrationToken token;
+    COLORREF pixels[2][8];
+    WCHAR url[MAX_PATH + 16], *p;
+    HWND hwnd, popup;
+    INT32 count = 0;
+    int i, x, changed;
+
+    RegisterClassW( &wc );
+    hwnd = CreateWindowExW( 0, wc.lpszClassName, L"composition", WS_POPUP | WS_VISIBLE, 100, 100, 320, 240,
+                            NULL, NULL, NULL, NULL );
+    SetForegroundWindow( hwnd );
+    pump_messages( 300 );
+
+    /* without a core window, the target waits for one */
+    OK( ICompositor_CreateTargetForCurrentView( compositor, (void *)&view_target ) );
+    if (view_target) view_target->lpVtbl->Release( view_target );
+
+    OK( ICompositor_QueryInterface( compositor, &IID_ICompositorDesktopInterop, (void **)&interop ) );
+    OK( ICompositorDesktopInterop_CreateDesktopWindowTarget( interop, hwnd, FALSE, &desktop_target ) );
+    OK( IDesktopWindowTarget_QueryInterface( desktop_target, &IID_IVisualTarget, (void **)&target ) );
+
+    /* a container with a red sprite filling it (IVisual2's relative size) */
+    OK( ICompositor_CreateContainerVisual( compositor, &root ) );
+    OK( IContainerVisual_QueryInterface( root, &IID_IVisual, (void **)&root_visual ) );
+    OK( IVisual_put_Size( root_visual, size ) );
+    OK( ICompositor_CreateSpriteVisual( compositor, &back ) );
+    OK( ISpriteVisual_QueryInterface( back, &IID_IVisual, (void **)&back_visual ) );
+    OK( ISpriteVisual_QueryInterface( back, &IID_IVisual2, (void **)&back_visual2 ) );
+    OK( IVisual2_put_RelativeSizeAdjustment( back_visual2, full ) );
+    OK( ICompositor_CreateColorBrushWithColor( compositor, color, &red ) );
+    OK( ICompositionColorBrush_QueryInterface( red, &IID_ICompositionBrush, (void **)&brush ) );
+    OK( ISpriteVisual_put_Brush( back, brush ) );
+    ICompositionBrush_Release( brush );
+    OK( IContainerVisual_get_Children( root, &children ) );
+    OK( IVisualCollection_InsertAtTop( children, back_visual ) );
+    OK( IVisualCollection_get_Count( children, &count ) );
+    CHECK( count == 1 );
+    OK( IVisual_get_Parent( back_visual, &parent ) );
+    CHECK( parent == root );
+    if (parent) IContainerVisual_Release( parent );
+    CHECK( IVisualCollection_InsertAtTop( children, root_visual ) == E_INVALIDARG );   /* not inside itself */
+    OK( ISpriteVisual_QueryInterface( back, &IID_ICompositionObject, (void **)&object ) );
+    OK( ICompositionObject_get_Compositor( object, &got_compositor ) );
+    CHECK( got_compositor == compositor );
+    ICompositor_Release( got_compositor );
+    ICompositionObject_Release( object );
+    OK( target->lpVtbl->put_Root( target, root_visual ) );
+    OK( target->lpVtbl->get_Root( target, &got ) );
+    CHECK( got == root_visual );
+    if (got) IVisual_Release( got );
+
+    pump_messages( 400 );
+    popup = composition_popup( hwnd );
+    CHECK( popup != NULL );
+    if (!popup)
+    {
+        printf( "no composition popup (is the test window in front?)\n" );
+        goto done;
+    }
+    CHECK( IsWindowVisible( popup ) );
+    GetClientRect( hwnd, &client );
+    ClientToScreen( hwnd, &origin );
+    OffsetRect( &client, origin.x, origin.y );
+    GetWindowRect( popup, &popup_rect );
+    CHECK( EqualRect( &client, &popup_rect ) );
+    CHECK( GetWindowLongW( popup, GWL_EXSTYLE ) & WS_EX_TRANSPARENT );
+    CHECK( is_red( composition_pixel( hwnd, popup, 160, 120 ) ) );
+
+    if (!video_path) goto done;
+
+    /* MediaPlayer.GetSurface through a CompositionSurfaceBrush, letterboxed into a sprite over the red one */
+    sources = factory( L"Windows.Media.Core.MediaSource", &IID_IMediaSourceStatics );
+    player = activate( L"Windows.Media.Playback.MediaPlayer", &IID_IMediaPlayer );
+    swprintf( url, ARRAY_SIZE(url), L"file:///%s", video_path );
+    for (p = url; *p; p++) if (*p == '\\') *p = '/';
+    OK( IMediaSourceStatics_CreateFromUri( sources, make_uri( url ), &media ) );
+    OK( IMediaPlayer_QueryInterface( player, &IID_IMediaPlayerSource2, (void **)&player_source ) );
+    OK( IMediaPlayer_QueryInterface( player, &IID_IMediaPlayer4, (void **)&player4 ) );
+    OK( IMediaPlayer_add_MediaOpened( player, (void *)opened, &token ) );
+    OK( IMediaPlayer_put_AutoPlay( player, FALSE ) );
+    OK( IMediaSource2_QueryInterface( media, &IID_IMediaPlaybackSource, (void **)&source ) );
+    OK( IMediaPlayerSource2_put_Source( player_source, source ) );
+    CHECK( wait_handler( opened, 10000 ) );
+    OK( IMediaPlayer4_GetSurface( player4, compositor, &player_surface ) );
+    OK( IMediaPlayerSurface_get_CompositionSurface( player_surface, &surface ) );
+    OK( ICompositor_CreateSurfaceBrushWithSurface( compositor, surface, &surface_brush ) );
+    OK( ICompositionSurfaceBrush_put_Stretch( surface_brush, CompositionStretch_Uniform ) );
+    OK( ICompositionSurfaceBrush_QueryInterface( surface_brush, &IID_ICompositionBrush, (void **)&brush ) );
+    OK( ICompositor_CreateSpriteVisual( compositor, &video ) );
+    OK( ISpriteVisual_QueryInterface( video, &IID_IVisual, (void **)&video_visual ) );
+    OK( IVisual_put_Size( video_visual, video_size ) );
+    OK( IVisual_put_Offset( video_visual, video_offset ) );
+    OK( ISpriteVisual_put_Brush( video, brush ) );
+    ICompositionBrush_Release( brush );
+    OK( IVisualCollection_InsertAtTop( children, video_visual ) );
+    OK( IMediaPlayer_Play( player ) );
+
+    /* 1920x358 in 320x120: 320x60, rows 90 to 150 of the window */
+    for (i = 0; i < 2; i++)
+    {
+        pump_messages( 700 );
+        for (x = 0; x < 8; x++) pixels[i][x] = composition_pixel( hwnd, popup, 20 + x * 40, 120 );
+    }
+    for (x = changed = 0; x < 8; x++)
+    {
+        CHECK( !is_red( pixels[1][x] ) );
+        if (pixels[0][x] != pixels[1][x]) changed++;
+    }
+    printf( "video row: %06lx %06lx %06lx %06lx, %d of 8 pixels changed\n", pixels[1][0], pixels[1][2], pixels[1][4],
+            pixels[1][6], changed );
+    CHECK( changed > 0 );   /* the frames move on */
+    CHECK( is_red( composition_pixel( hwnd, popup, 160, 75 ) ) );    /* the sprite's letterbox shows the red under it */
+    CHECK( is_red( composition_pixel( hwnd, popup, 160, 20 ) ) );
+
+    /* hiding the video sprite shows the red again */
+    OK( IVisual_put_IsVisible( video_visual, FALSE ) );
+    pump_messages( 300 );
+    CHECK( is_red( composition_pixel( hwnd, popup, 160, 120 ) ) );
+    OK( IMediaPlayer_Pause( player ) );
+
+done:
+    /* with nothing to draw, the popup goes */
+    if (children) OK( IVisualCollection_RemoveAll( children ) );
+    OK( IVisualCollection_get_Count( children, &count ) );
+    CHECK( count == 0 );
+    pump_messages( 300 );
+    if (popup) CHECK( !IsWindowVisible( popup ) );
+    OK( target->lpVtbl->put_Root( target, NULL ) );
+
+    if (video_visual) IVisual_Release( video_visual );
+    if (video) ISpriteVisual_Release( video );
+    if (surface_brush) ICompositionSurfaceBrush_Release( surface_brush );
+    if (surface) ICompositionSurface_Release( surface );
+    if (player_surface) IMediaPlayerSurface_Release( player_surface );
+    if (source) IMediaPlaybackSource_Release( source );
+    if (media) IMediaSource2_Release( media );
+    if (player_source) IMediaPlayerSource2_Release( player_source );
+    if (player4) IMediaPlayer4_Release( player4 );
+    if (player) IMediaPlayer_Release( player );
+    IVisualCollection_Release( children );
+    ICompositionColorBrush_Release( red );
+    IVisual2_Release( back_visual2 );
+    IVisual_Release( back_visual );
+    ISpriteVisual_Release( back );
+    IVisual_Release( root_visual );
+    IContainerVisual_Release( root );
+    target->lpVtbl->Release( target );
+    IDesktopWindowTarget_Release( desktop_target );
+    ICompositorDesktopInterop_Release( interop );
+    ICompositor_Release( compositor );
+    pump_messages( 200 );
+    if (popup) CHECK( !IsWindow( popup ) );   /* gone with its target */
+    DestroyWindow( hwnd );
+}
+
 int main( int argc, char **argv )
 {
     int port = argc > 1 ? atoi( argv[1] ) : 0;
@@ -1279,6 +1519,8 @@ int main( int argc, char **argv )
         GetEnvironmentVariableW( L"WINE_UWP_TEST_VIDEO", webm, MAX_PATH );
         if (GetFileAttributesW( webm ) != INVALID_FILE_ATTRIBUTES) { printf( "media video\n" ); test_media_video( webm ); }
         else printf( "media video: skipped, no %ls\n", webm );
+        printf( "composition\n" );
+        test_composition( GetFileAttributesW( webm ) != INVALID_FILE_ATTRIBUTES ? webm : NULL );
     }
     printf( "pickers\n" ); test_pickers( dir );
     printf( "access lists and known folders\n" ); test_access_lists( dir );
