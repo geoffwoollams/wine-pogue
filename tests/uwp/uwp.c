@@ -6,6 +6,9 @@
 #define WIDL_using_Windows_UI_Notifications
 #define WIDL_using_Windows_Data_Xml_Dom
 #define WIDL_using_Windows_Globalization_Collation
+#define WIDL_using_Windows_Globalization
+#define WIDL_using_Windows_Globalization_NumberFormatting
+#define WIDL_using_Windows_UI_ViewManagement
 #include <stdio.h>
 #include <windows.h>
 #include <initguid.h>
@@ -66,11 +69,15 @@ typedef __x_ABI_CWindows_CUI_CComposition_CICompositionTarget IVisualTarget;
 #define WIDL_using_Windows_UI_Xaml_Media_Animation
 #define WIDL_using_Windows_UI_Xaml_Media_Imaging
 #define WIDL_using_Windows_UI_Xaml_Controls_Primitives
+#define WIDL_using_Windows_UI_Xaml_Data
 #include <windows.ui.xaml.h>
 #define WIDL_using_Windows_Data_Xml_Dom
 #define WIDL_using_Windows_UI_Notifications
 #include <windows.ui.notifications.h>
 #include <windows.globalization.collation.h>
+#include <windows.globalization.h>
+#include <windows.globalization.numberformatting.h>
+#include <windows.ui.viewmanagement.h>
 #undef Duration
 #include <robuffer.h>
 
@@ -1707,6 +1714,115 @@ static void test_character_groupings(void)
     CHECK( count == size );
 }
 
+static IIterable_HSTRING *languages( const WCHAR *tag )
+{
+    IVector_HSTRING *vector = NULL;
+    IIterable_HSTRING *iterable = NULL;
+    IFileOpenPicker *picker = activate( L"Windows.Storage.Pickers.FileOpenPicker", &IID_IFileOpenPicker );   /* a string vector */
+
+    IFileOpenPicker_get_FileTypeFilter( picker, &vector );
+    IVector_HSTRING_Append( vector, hs( tag ) );
+    IVector_HSTRING_QueryInterface( vector, &IID_IIterable_HSTRING, (void **)&iterable );
+    return iterable;
+}
+
+static void check_format( INumberFormatter *formatter, double value, const WCHAR *expect, int line )
+{
+    HSTRING s = NULL;
+    checks++;
+    if (FAILED(INumberFormatter_FormatDouble( formatter, value, &s )) || wcscmp( raw( s ), expect ))
+    {
+        printf( "FAIL line %d: %g gave %ls, not %ls\n", line, value, s ? raw( s ) : L"(fail)", expect );
+        failures++;
+    }
+}
+
+static void test_decimal_formatter(void)
+{
+    IDecimalFormatterFactory *formatters = factory( L"Windows.Globalization.NumberFormatting.DecimalFormatter", &IID_IDecimalFormatterFactory );
+    INumberFormatter *us = NULL, *de = NULL, *plain = activate( L"Windows.Globalization.NumberFormatting.DecimalFormatter", &IID_INumberFormatter );
+    INumberFormatterOptions *options = NULL;
+    ISignificantDigitsOption *significant = NULL;
+    ISignedZeroOption *zero = NULL;
+    INumberParser *parser = NULL;
+    IReference_DOUBLE *number = NULL;
+    IReference_INT64 *integer = NULL;
+    HSTRING s = NULL;
+    DOUBLE d = 0;
+    INT64 i = 0;
+
+    CHECK( plain != NULL );
+    OK( IDecimalFormatterFactory_CreateDecimalFormatter( formatters, languages( L"en-US" ), hs( L"US" ), &us ) );
+    check_format( us, 1234567.25, L"1234567.25", __LINE__ );
+    check_format( us, 0.5, L"0.5", __LINE__ );
+    check_format( us, -3, L"-3", __LINE__ );
+    check_format( us, -0.0, L"0", __LINE__ );
+    OK( INumberFormatter_QueryInterface( us, &IID_INumberFormatterOptions, (void **)&options ) );
+    OK( INumberFormatterOptions_put_IsGrouped( options, TRUE ) );
+    OK( INumberFormatterOptions_put_FractionDigits( options, 2 ) );
+    check_format( us, 1234567.5, L"1,234,567.50", __LINE__ );
+    check_format( us, 999, L"999.00", __LINE__ );
+    OK( INumberFormatterOptions_put_IntegerDigits( options, 3 ) );
+    check_format( us, 7, L"007.00", __LINE__ );
+    OK( INumberFormatterOptions_put_IntegerDigits( options, 1 ) );
+    OK( INumberFormatterOptions_put_FractionDigits( options, 0 ) );
+    OK( INumberFormatterOptions_put_IsDecimalPointAlwaysDisplayed( options, TRUE ) );
+    check_format( us, 12, L"12.", __LINE__ );
+    OK( INumberFormatterOptions_put_IsDecimalPointAlwaysDisplayed( options, FALSE ) );
+    OK( INumberFormatter_QueryInterface( us, &IID_ISignedZeroOption, (void **)&zero ) );
+    OK( ISignedZeroOption_put_IsZeroSigned( zero, TRUE ) );
+    check_format( us, -0.0, L"-0", __LINE__ );
+    OK( INumberFormatter_QueryInterface( us, &IID_ISignificantDigitsOption, (void **)&significant ) );
+    OK( ISignificantDigitsOption_put_SignificantDigits( significant, 4 ) );
+    check_format( us, 1.5, L"1.500", __LINE__ );
+    check_format( us, 12345, L"12,345", __LINE__ );
+    OK( INumberFormatter_FormatInt( us, -1234, &s ) );
+    CHECK( !wcscmp( raw( s ), L"-1,234" ) );
+    OK( INumberFormatterOptions_get_ResolvedLanguage( options, &s ) );
+    CHECK( !wcscmp( raw( s ), L"en-US" ) );
+
+    OK( INumberFormatter_QueryInterface( us, &IID_INumberParser, (void **)&parser ) );
+    OK( INumberParser_ParseDouble( parser, hs( L"1,234.5" ), &number ) );
+    CHECK( number != NULL );
+    if (number) { OK( IReference_DOUBLE_get_Value( number, &d ) ); CHECK( d == 1234.5 ); }
+    OK( INumberParser_ParseInt( parser, hs( L"-42" ), &integer ) );
+    CHECK( integer != NULL );
+    if (integer) { OK( IReference_INT64_get_Value( integer, &i ) ); CHECK( i == -42 ); }
+    OK( INumberParser_ParseInt( parser, hs( L"4.2" ), &integer ) );
+    CHECK( !integer );
+    OK( INumberParser_ParseDouble( parser, hs( L"abc" ), &number ) );
+    CHECK( !number );
+
+    OK( IDecimalFormatterFactory_CreateDecimalFormatter( formatters, languages( L"de-DE" ), hs( L"" ), &de ) );
+    OK( INumberFormatter_QueryInterface( de, &IID_INumberFormatterOptions, (void **)&options ) );
+    OK( INumberFormatterOptions_put_IsGrouped( options, TRUE ) );
+    check_format( de, 1234567.25, L"1.234.567,25", __LINE__ );
+}
+
+static void test_language_and_view(void)
+{
+    ILanguageStatics *statics = factory( L"Windows.Globalization.Language", &IID_ILanguageStatics );
+    IUIViewSettingsStatics *view_statics = factory( L"Windows.UI.ViewManagement.UIViewSettings", &IID_IUIViewSettingsStatics );
+    BOOLEAN well_formed = FALSE;
+    HSTRING tag = NULL;
+
+    OK( ILanguageStatics_IsWellFormed( statics, hs( L"en-US" ), &well_formed ) );
+    CHECK( well_formed );
+    OK( ILanguageStatics_IsWellFormed( statics, hs( L"zh-Hant-TW" ), &well_formed ) );
+    CHECK( well_formed );
+    OK( ILanguageStatics_IsWellFormed( statics, hs( L"x-private" ), &well_formed ) );
+    CHECK( well_formed );
+    OK( ILanguageStatics_IsWellFormed( statics, hs( L"e" ), &well_formed ) );
+    CHECK( !well_formed );
+    OK( ILanguageStatics_IsWellFormed( statics, hs( L"en--US" ), &well_formed ) );
+    CHECK( !well_formed );
+    OK( ILanguageStatics_IsWellFormed( statics, hs( L"toolongsubtag" ), &well_formed ) );
+    CHECK( !well_formed );
+    OK( ILanguageStatics_get_CurrentInputMethodLanguageTag( statics, &tag ) );
+    CHECK( WindowsGetStringLen( tag ) >= 2 );
+    CHECK( view_statics != NULL );
+}
+
 static void test_xaml_statics(void)
 {
     IFrameworkElementStatics2 *element2 = factory( L"Windows.UI.Xaml.FrameworkElement", &IID_IFrameworkElementStatics2 );
@@ -1735,6 +1851,98 @@ static void test_xaml_statics(void)
     OK( IFlyoutBase_get_Placement( flyout, &placement ) );
     CHECK( placement == FlyoutPlacementMode_Bottom );
     IFlyoutBase_Release( flyout );
+}
+
+static void test_xaml_binding(void)
+{
+    IBindingFactory *bindings = factory( L"Windows.UI.Xaml.Data.Binding", &IID_IBindingFactory );
+    IPropertyPathFactory *paths = factory( L"Windows.UI.Xaml.PropertyPath", &IID_IPropertyPathFactory );
+    IRelativeSourceFactory *sources = factory( L"Windows.UI.Xaml.Data.RelativeSource", &IID_IRelativeSourceFactory );
+    IBindingOperationsStatics *operations = factory( L"Windows.UI.Xaml.Data.BindingOperations", &IID_IBindingOperationsStatics );
+    IFrameworkElementStatics *element_statics = factory( L"Windows.UI.Xaml.FrameworkElement", &IID_IFrameworkElementStatics );
+    IFrameworkElement *block = activate( L"Windows.UI.Xaml.Controls.TextBlock", &IID_IFrameworkElement );
+    IPropertyPath *path = NULL, *got_path = NULL;
+    IRelativeSource *source = NULL, *got_source = NULL;
+    IInspectable *inner = NULL, *object = NULL;
+    IDependencyProperty *width = NULL;
+    IBindingBase *base = NULL;
+    IBinding2 *binding2 = NULL;
+    IBinding *binding = NULL;
+    RelativeSourceMode source_mode;
+    BindingMode mode;
+    HSTRING s = NULL;
+
+    OK( IBindingFactory_CreateInstance( bindings, NULL, &inner, &binding ) );
+    CHECK( !inner );
+    OK( IBinding_GetRuntimeClassName( binding, &s ) );
+    CHECK( !wcscmp( raw( s ), L"Windows.UI.Xaml.Data.Binding" ) );
+    OK( IPropertyPathFactory_CreateInstance( paths, hs( L"Item.Name" ), &path ) );
+    OK( IBinding_put_Path( binding, path ) );
+    OK( IBinding_get_Path( binding, &got_path ) );
+    OK( IPropertyPath_get_Path( got_path, &s ) );
+    CHECK( !wcscmp( raw( s ), L"Item.Name" ) );
+    OK( IBinding_get_Mode( binding, &mode ) );
+    CHECK( mode == BindingMode_OneWay );
+    OK( IBinding_put_Mode( binding, BindingMode_TwoWay ) );
+    OK( IBinding_get_Mode( binding, &mode ) );
+    CHECK( mode == BindingMode_TwoWay );
+    OK( IBinding_put_ElementName( binding, hs( L"Header" ) ) );
+    OK( IBinding_get_ElementName( binding, &s ) );
+    CHECK( !wcscmp( raw( s ), L"Header" ) );
+    OK( IBinding_put_Source( binding, (IInspectable *)path ) );
+    OK( IBinding_get_Source( binding, &object ) );
+    CHECK( object == (IInspectable *)path );
+    OK( IBinding_put_Source( binding, NULL ) );
+    OK( IBinding_get_Source( binding, &object ) );
+    CHECK( !object );
+    OK( IBinding_QueryInterface( binding, &IID_IBinding2, (void **)&binding2 ) );
+    OK( IBinding2_put_FallbackValue( binding2, (IInspectable *)path ) );
+    OK( IBinding2_get_FallbackValue( binding2, &object ) );
+    CHECK( object == (IInspectable *)path );
+    OK( IBinding_QueryInterface( binding, &IID_IBindingBase, (void **)&base ) );
+
+    OK( IRelativeSourceFactory_CreateInstance( sources, NULL, &inner, &source ) );
+    OK( IRelativeSource_put_Mode( source, RelativeSourceMode_Self ) );
+    OK( IRelativeSource_get_Mode( source, &source_mode ) );
+    CHECK( source_mode == RelativeSourceMode_Self );
+    OK( IBinding_put_RelativeSource( binding, source ) );
+    OK( IBinding_get_RelativeSource( binding, &got_source ) );
+    CHECK( got_source == source );
+
+    OK( IFrameworkElementStatics_get_WidthProperty( element_statics, &width ) );
+    CHECK( block != NULL );
+    if (block)
+    {
+        OK( IFrameworkElement_SetBinding( block, width, base ) );
+        OK( IBindingOperationsStatics_SetBinding( operations, (IDependencyObject *)block, width, base ) );
+        CHECK( IFrameworkElement_SetBinding( block, width, (IBindingBase *)path ) == E_INVALIDARG );
+    }
+}
+
+static void test_state_trigger_and_identifiers(void)
+{
+    IStateTriggerBaseFactory *triggers = factory( L"Windows.UI.Xaml.StateTriggerBase", &IID_IStateTriggerBaseFactory );
+    ICalendarIdentifiersStatics *calendars = factory( L"Windows.Globalization.CalendarIdentifiers", &IID_ICalendarIdentifiersStatics );
+    ICalendarIdentifiersStatics3 *calendars3 = factory( L"Windows.Globalization.CalendarIdentifiers", &IID_ICalendarIdentifiersStatics3 );
+    IClockIdentifiersStatics *clocks = factory( L"Windows.Globalization.ClockIdentifiers", &IID_IClockIdentifiersStatics );
+    IStateTriggerBaseProtected *protected = NULL;
+    IStateTriggerBase *trigger = NULL;
+    IInspectable *inner = NULL;
+    HSTRING s = NULL;
+
+    OK( IStateTriggerBaseFactory_CreateInstance( triggers, NULL, &inner, &trigger ) );
+    OK( IStateTriggerBase_GetRuntimeClassName( trigger, &s ) );
+    CHECK( !wcscmp( raw( s ), L"Windows.UI.Xaml.StateTriggerBase" ) );
+    OK( IStateTriggerBase_QueryInterface( trigger, &IID_IStateTriggerBaseProtected, (void **)&protected ) );
+    OK( IStateTriggerBaseProtected_SetActive( protected, TRUE ) );
+    OK( IStateTriggerBaseProtected_SetActive( protected, FALSE ) );
+
+    OK( ICalendarIdentifiersStatics_get_Gregorian( calendars, &s ) );
+    CHECK( !wcscmp( raw( s ), L"GregorianCalendar" ) );
+    OK( ICalendarIdentifiersStatics3_get_ChineseLunar( calendars3, &s ) );
+    CHECK( !wcscmp( raw( s ), L"ChineseLunarCalendar" ) );
+    OK( IClockIdentifiersStatics_get_TwentyFourHour( clocks, &s ) );
+    CHECK( !wcscmp( raw( s ), L"24HourClock" ) );
 }
 
 int main( int argc, char **argv )
@@ -1780,6 +1988,10 @@ int main( int argc, char **argv )
     printf( "bitmaps\n" ); test_bitmaps( dir );
     printf( "xaml statics\n" ); test_xaml_statics();
     printf( "character groupings\n" ); test_character_groupings();
+    printf( "decimal formatter\n" ); test_decimal_formatter();
+    printf( "language and view settings\n" ); test_language_and_view();
+    printf( "xaml binding\n" ); test_xaml_binding();
+    printf( "state triggers and identifiers\n" ); test_state_trigger_and_identifiers();
     printf( "pickers\n" ); test_pickers( dir );
     printf( "access lists and known folders\n" ); test_access_lists( dir );
     printf( "winhttp\n" ); test_winhttp( port );
