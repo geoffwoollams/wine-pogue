@@ -577,6 +577,7 @@ static void test_storage_file( const WCHAR *dir )
     WCHAR path[MAX_PATH], got[MAX_PATH];
 
     swprintf( path, MAX_PATH, L"%s\\picked.txt", dir );
+    CloseHandle( CreateFileW( path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL ) );
     OK( file_from_path( path, got ) );
     CHECK( !wcsicmp( got, path ) );
     CHECK( file_from_path( dir, NULL ) == E_INVALIDARG );   /* a folder */
