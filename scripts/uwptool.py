@@ -689,7 +689,12 @@ def registry(game_dir, app_dir, store=None):
             out += ["[-" + reg_key(cls)[1:], "", package_reg_key(package, cls),
                     '"DllPath"="%s"' % dll.replace("\\", "\\\\"), ""]
     # marshaling of the app's own interfaces between apartments: a windows.activatableClass.proxyStub extension names
-    # a DLL whose DllGetClassObject makes the proxy and stub (Asphalt 7's Microsoft.Xbox.dll, for ICallbackInvoker)
+    # a DLL whose DllGetClassObject makes the proxy and stub (Asphalt 7's Microsoft.Xbox.dll, for ICallbackInvoker).
+    # The class is global, and apps built with the same library register the same one (Asphalt 7, Despicable Me and
+    # Jetpack Joyride all carry Microsoft.Xbox.dll as {10EE0CAA-...}), so it is registered by its path in the package,
+    # not in one app's folder: COM loads it with the DLL search, which finds each app's own copy next to its executable
+    # or in its folder (run-app.sh starts it there). A path naming one app's folder broke the others once that app was
+    # removed, or in a copy of the prefix without it.
     for proxy in re.findall(r"<ProxyStub\b(.*?)</ProxyStub>", manifest, re.S):
         clsid = re.search(r'ClassId="([^"]+)"', proxy)
         path = re.search(r"<Path>([^<]+)</Path>", proxy)
@@ -697,7 +702,7 @@ def registry(game_dir, app_dir, store=None):
             continue
         clsid = "{" + clsid.group(1).strip("{}").upper() + "}"
         out += ["[HKEY_LOCAL_MACHINE\\Software\\Classes\\CLSID\\%s\\InprocServer32]" % clsid,
-                '@="%s"' % (app_dir + "\\" + path.group(1)).replace("\\", "\\\\"),
+                '@="%s"' % path.group(1).replace("\\", "\\\\"),
                 '"ThreadingModel"="Both"', ""]
         for iid in re.findall(r'InterfaceId="([^"]+)"', proxy):
             iid = "{" + iid.strip("{}").upper() + "}"
@@ -716,7 +721,7 @@ def registry(game_dir, app_dir, store=None):
 def unregister(reg_file):
     """Undo the app's own part of a registry file written by registry(): its package's WinRT classes. The global keys
     it writes (Wine's stand-in classes, the crash handler) serve every app and stay; so do proxy/stub classes, which
-    other apps built with the same library can share and which do nothing once the app's files are gone."""
+    other apps built with the same library share (registered by the DLL's path in the package, they name no folder)."""
     text = open(reg_file, encoding="utf-8", errors="replace").read()
     packages = sorted(set(re.findall(r"^\[HKEY_LOCAL_MACHINE\\Software\\Wine\\WindowsRuntime\\Packages\\([^\\\]]+)\\",
                                      text, re.M)))
