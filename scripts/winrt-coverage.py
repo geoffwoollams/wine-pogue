@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Count how much of the Windows Runtime API a Wine source tree implements.
 
-Usage: winrt-coverage.py WINDOWS.WINMD WINE_SOURCE_DIR [--json] [--by-namespace]
+Usage: winrt-coverage.py WINDOWS.WINMD WINE_SOURCE_DIR [--json] [--by-namespace] [--svg FILE]
+
+--svg FILE writes the count as the card README.md shows (.github/winrt-methods.svg).
 
 Known: every method of every non-generic WinRT interface under Windows.* in the metadata (Windows.winmd from
 github.com/microsoft/windows-rs, crates/libs/default/Windows.winmd). The six IUnknown and IInspectable methods every
@@ -108,14 +110,77 @@ def scan(tree, known):
     return implemented
 
 
+def write_svg(path, done, total):
+    """The README's card: the count, a bar and the share, in its own colours (it reads the same in light and dark)."""
+    pct = 100 * done / total
+    x0, x1 = 48, 752
+    width = max(8, (x1 - x0) * done / total)
+    ticks = "".join('<rect x="%.1f" y="150" width="1.5" height="14" fill="#0b1020" opacity=".55"/>' % (x0 + (x1 - x0) * i / 20)
+                    for i in range(1, 20))
+    svg = f'''<svg xmlns="http://www.w3.org/2000/svg" width="800" height="224" viewBox="0 0 800 224" role="img"
+     aria-label="{done:,} of {total:,} Windows Runtime methods implemented ({pct:.1f}%)">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b1020"/><stop offset=".55" stop-color="#141634"/><stop offset="1" stop-color="#22123f"/>
+    </linearGradient>
+    <radialGradient id="glowA" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(120 20) scale(320 200)">
+      <stop offset="0" stop-color="#22d3ee" stop-opacity=".28"/><stop offset="1" stop-color="#22d3ee" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowB" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(720 220) scale(360 220)">
+      <stop offset="0" stop-color="#a855f7" stop-opacity=".32"/><stop offset="1" stop-color="#a855f7" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ink" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#67e8f9"/><stop offset=".5" stop-color="#a5b4fc"/><stop offset="1" stop-color="#f0abfc"/>
+    </linearGradient>
+    <linearGradient id="fill" x1="{x0}" y1="0" x2="{x0 + width:.1f}" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#22d3ee"/><stop offset=".6" stop-color="#818cf8"/><stop offset="1" stop-color="#e879f9"/>
+    </linearGradient>
+    <filter id="blur" x="-20%" y="-200%" width="140%" height="500%"><feGaussianBlur stdDeviation="7"/></filter>
+    <clipPath id="card"><rect width="800" height="224" rx="22"/></clipPath>
+  </defs>
+  <g clip-path="url(#card)">
+    <rect width="800" height="224" fill="url(#bg)"/>
+    <rect width="800" height="224" fill="url(#glowA)"/>
+    <rect width="800" height="224" fill="url(#glowB)"/>
+  </g>
+  <rect x=".5" y=".5" width="799" height="223" rx="21.5" fill="none" stroke="#ffffff" stroke-opacity=".10"/>
+  <g font-family="'Segoe UI','Inter','Helvetica Neue',Helvetica,Arial,sans-serif">
+    <text x="{x0}" y="50" font-size="14" font-weight="700" letter-spacing="3.2" fill="#93c5fd">WINDOWS RUNTIME METHODS IMPLEMENTED</text>
+    <text x="{x0 - 3}" y="128" font-size="78" font-weight="800" letter-spacing="-1.5" fill="url(#ink)">{done:,}</text>
+    <text x="{x1}" y="128" font-size="46" font-weight="800" text-anchor="end" fill="#f8fafc">{pct:.1f}<tspan font-size="28" fill="#c4b5fd">%</tspan></text>
+    <rect x="{x0}" y="150" width="{x1 - x0}" height="14" rx="7" fill="#ffffff" fill-opacity=".08"/>
+    <rect x="{x0}" y="150" width="{width:.1f}" height="14" rx="7" fill="url(#fill)" filter="url(#blur)" opacity=".85">
+      <animate attributeName="width" from="0" to="{width:.1f}" dur="1.4s" calcMode="spline" keySplines=".2 .8 .2 1" keyTimes="0;1" fill="freeze"/>
+    </rect>
+    <rect x="{x0}" y="150" width="{width:.1f}" height="14" rx="7" fill="url(#fill)">
+      <animate attributeName="width" from="0" to="{width:.1f}" dur="1.4s" calcMode="spline" keySplines=".2 .8 .2 1" keyTimes="0;1" fill="freeze"/>
+    </rect>
+    {ticks}
+    <text x="{x0}" y="194" font-size="15" fill="#94a3b8">of <tspan fill="#e2e8f0" font-weight="700">{total:,}</tspan> known</text>
+    <text x="{x1}" y="194" font-size="15" text-anchor="end" fill="#94a3b8">written in Wine&#8217;s C <tspan fill="#64748b">&#183;</tspan> <tspan fill="#e2e8f0" font-weight="700">no Microsoft DLLs</tspan></text>
+  </g>
+</svg>
+'''
+    with open(path, 'w') as f:
+        f.write(svg)
+
+
 def main():
-    args = [a for a in sys.argv[1:] if not a.startswith('--')]
+    argv = sys.argv[1:]
+    svg = None
+    if '--svg' in argv:
+        i = argv.index('--svg')
+        if i + 1 >= len(argv): sys.exit(__doc__)
+        svg = argv[i + 1]
+        del argv[i:i + 2]
+    args = [a for a in argv if not a.startswith('--')]
     if len(args) != 2: sys.exit(__doc__)
     known = known_interfaces(args[0])
     implemented = scan(args[1], known)
     total = sum(known.values())
     done = sum(len(s) for s in implemented.values())
     ifaces = sum(1 for s in implemented.values() if s)
+    if svg: write_svg(svg, done, total)
     if '--json' in sys.argv:
         print(json.dumps(dict(known_methods=total, implemented_methods=done, known_interfaces=len(known),
                               implemented_interfaces=ifaces)))
