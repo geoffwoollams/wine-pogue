@@ -77,6 +77,18 @@ if [ ! -f "$SYS32/uwp-wintypes.dll" ] && [ -f "$SYS32/wintypes.dll" ] && ! head 
         /v DllPath /d 'C:\windows\system32\uwp-wintypes.dll' /f >/dev/null 2>&1
 fi
 strip_timezone_mui   # a Wine update of the prefix puts the MUI time zone names back, which breaks IL2CPP apps
+# Our patched DXVK (the CoreWindow swap chains UWP apps use) must stay in the prefix: a launcher that manages DXVK
+# (Lutris, for instance) links its own release over it, and Unity games then crash at start. Put ours back.
+for pair in "$DXVK_DXGI:system32/dxgi.dll" "$DXVK_D3D11:system32/d3d11.dll" "$DXVK_D3D10CORE:system32/d3d10core.dll" \
+            "$DXVK32/dxgi.dll:syswow64/dxgi.dll" "$DXVK32/d3d11.dll:syswow64/d3d11.dll" "$DXVK32/d3d10core.dll:syswow64/d3d10core.dll"; do
+    ours="${pair%%:*}" installed="$PREFIX/drive_c/windows/${pair#*:}"
+    [ -f "$ours" ] && [ -e "$installed" ] || continue
+    [ "${pair#*:}" != "${pair#*:syswow64}" ] && [ ! -L "$installed" ] && head -c 96 "$installed" | grep -qa "Wine builtin DLL" && continue
+    if [ -L "$installed" ] || ! cmp -s "$ours" "$installed"; then
+        echo "warning: ${pair#*:} was replaced (by $(readlink "$installed" || echo "another DXVK")): putting wine-uwp's DXVK back" >&2
+        rm -f "$installed" && cp "$ours" "$installed"
+    fi
+done
 export WINEDLLOVERRIDES="${UWP_DLLOVERRIDES:-mscoree,mshtml=d;dxgi=n;d3d11=n;d3d10core=n;d3d12=n;d3d12core=n;windows.storage=n}"
 export WINEDEBUG="${WINEDEBUG:-err+all,fixme+all,+twinapi}"
 # Wine reads the app's apps/<package>.defaults itself, and finds its frameworks in the store (they are linked into the
