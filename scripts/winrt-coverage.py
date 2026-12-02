@@ -88,9 +88,15 @@ def scan(tree, known):
             tables = []   # (interface name, entries): typed vtables, then untyped tables of function pointers
             for m in VTBL.finditer(text):
                 tables.append((full_name(m.group(1)), m.group(3)))
-            for m in ARRAY.finditer(text):
-                # an untyped table is tied to an interface by the IID beside it where it is used
-                for use in re.finditer(r'[^\n]*\b%s\b[^\n]*' % m.group(1), text):
+            arrays = list(ARRAY.finditer(text))
+            if arrays:
+                # an untyped table is tied to an interface by the IID beside it where it is used: the lines naming an
+                # IID, by the identifiers on them
+                iid_lines = collections.defaultdict(list)
+                for line in re.finditer(r'[^\n]*&IID_\w+[^\n]*', text):
+                    for word in set(re.findall(r'\w+', line.group(0))): iid_lines[word].append(line)
+            for m in arrays:
+                for use in iid_lines.get(m.group(1), ()):
                     iid = re.search(r'&IID_(\w+)', use.group(0))
                     if iid and use.start() != m.start():
                         tables.append((full_name(iid.group(1)), m.group(2)))
