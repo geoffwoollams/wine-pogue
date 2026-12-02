@@ -8,7 +8,9 @@ Usage: winrt-coverage.py WINDOWS.WINMD WINE_SOURCE_DIR [--json] [--by-namespace]
 Known: every method of every non-generic WinRT interface under Windows.* in the metadata (Windows.winmd from
 github.com/microsoft/windows-rs, crates/libs/default/Windows.winmd). The six IUnknown and IInspectable methods every
 interface starts with are not counted.
-Implemented: methods of those interfaces that have a vtable in the tree's dlls/ (written in C, as Wine's own code is)
+Implemented: methods of those interfaces that have a vtable in the tree's dlls/ (written in C, as Wine's own code is;
+an untyped table of function pointers is tied to its interface by an IID used beside it, or by a comment
+"/* implements Namespace.IInterface */" on the line before it)
 whose function does something: a function that returns E_NOTIMPL, or is only a "stub!" FIXME, does not count.
 """
 import collections, json, os, re, sys
@@ -96,6 +98,9 @@ def scan(tree, known):
                 for line in re.finditer(r'[^\n]*&IID_\w+[^\n]*', text):
                     for word in set(re.findall(r'\w+', line.group(0))): iid_lines[word].append(line)
             for m in arrays:
+                # or by a comment on the line before it: /* implements Windows.Services.Store.IStoreProduct */
+                note = re.search(r'/\*\s*implements\s+([\w.]+)\s*\*/\s*$', text[max(0, m.start() - 200):m.start()])
+                if note: tables.append((note.group(1), m.group(2)))
                 for use in iid_lines.get(m.group(1), ()):
                     iid = re.search(r'&IID_(\w+)', use.group(0))
                     if iid and use.start() != m.start():
