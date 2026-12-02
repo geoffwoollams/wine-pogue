@@ -10,6 +10,8 @@
 #include <wincodec.h>
 #include <bcrypt.h>
 #include <winhttp.h>
+#include <appmodel.h>
+#include <shlobj.h>
 #define WIDL_using_Windows_Foundation
 #define WIDL_using_Windows_Foundation_Collections
 #define WIDL_using_Windows_Networking_Sockets
@@ -17,7 +19,16 @@
 #define WIDL_using_Windows_Storage_AccessCache
 #define WIDL_using_Windows_Storage_Pickers
 #define WIDL_using_Windows_Storage_Streams
+#define WIDL_using_Windows_Networking
+#define WIDL_using_Windows_Networking_Connectivity
+#define WIDL_using_Windows_ApplicationModel_Background
+#define WIDL_using_Windows_ApplicationModel_DataTransfer
+#define WIDL_using_Windows_System_Power
 #include <windows.storage.h>
+#include <windows.networking.connectivity.h>
+#include <windows.applicationmodel.background.h>
+#include <windows.applicationmodel.datatransfer.h>
+#include <windows.system.power.h>
 #include <windows.networking.sockets.h>
 #include <robuffer.h>
 
@@ -498,6 +509,196 @@ static void test_winhttp( int port )
     WinHttpCloseHandle( session );
 }
 
+static IAsyncOperation_StorageFile *file_op;
+
+static HRESULT file_from_path( const WCHAR *path, WCHAR *out )
+{
+    IStorageFileStatics *statics = factory( L"Windows.Storage.StorageFile", &IID_IStorageFileStatics );
+    IStorageFile *file = NULL;
+    HRESULT hr;
+
+    OK( IStorageFileStatics_GetFileFromPathAsync( statics, hs( path ), &file_op ) );
+    if (FAILED(hr = wait_async( file_op ))) return hr;
+    OK( IAsyncOperation_StorageFile_GetResults( file_op, &file ) );
+    if (out) wcscpy( out, item_path( file ) );
+    return S_OK;
+}
+
+static HRESULT file_from_uri( const WCHAR *uri, WCHAR *out )
+{
+    IStorageFileStatics *statics = factory( L"Windows.Storage.StorageFile", &IID_IStorageFileStatics );
+    IUriRuntimeClassFactory *f = factory( L"Windows.Foundation.Uri", &IID_IUriRuntimeClassFactory );
+    IUriRuntimeClass *u = NULL;
+    IStorageFile *file = NULL;
+    HRESULT hr;
+
+    OK( IUriRuntimeClassFactory_CreateUri( f, hs( uri ), &u ) );
+    OK( IStorageFileStatics_GetFileFromApplicationUriAsync( statics, u, &file_op ) );
+    if (FAILED(hr = wait_async( file_op ))) return hr;
+    OK( IAsyncOperation_StorageFile_GetResults( file_op, &file ) );
+    if (out) wcscpy( out, item_path( file ) );
+    return S_OK;
+}
+
+static void test_storage_file( const WCHAR *dir )
+{
+    WCHAR path[MAX_PATH], got[MAX_PATH];
+
+    swprintf( path, MAX_PATH, L"%s\\picked.txt", dir );
+    OK( file_from_path( path, got ) );
+    CHECK( !wcsicmp( got, path ) );
+    CHECK( file_from_path( dir, NULL ) == E_INVALIDARG );   /* a folder */
+    swprintf( path, MAX_PATH, L"%s\\missing.txt", dir );
+    CHECK( file_from_path( path, NULL ) == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ) );
+    CHECK( file_from_uri( L"ms-appx:///AppxManifest.xml", NULL ) == HRESULT_FROM_WIN32( APPMODEL_ERROR_NO_PACKAGE ) );
+    CHECK( file_from_uri( L"http://example.com/a.txt", NULL ) == E_INVALIDARG );
+}
+
+/* run from a package folder (run.sh makes one): ms-appx: and ms-appdata: links */
+static void test_package_links(void)
+{
+    WCHAR root[MAX_PATH], data[MAX_PATH], family[128], path[MAX_PATH], got[MAX_PATH];
+    UINT32 len = MAX_PATH, family_len = ARRAY_SIZE(family);
+    HANDLE file;
+
+    CHECK( !GetCurrentPackagePath( &len, root ) );
+    CHECK( !GetCurrentPackageFamilyName( &family_len, family ) );
+    OK( file_from_uri( L"ms-appx:///Assets/hello%20world.txt", got ) );
+    swprintf( path, MAX_PATH, L"%s\\Assets\\hello world.txt", root );
+    CHECK( !wcsicmp( got, path ) );
+    OK( file_from_uri( L"ms-appx:///Assets/hello world.txt", NULL ) );
+    OK( file_from_uri( L"ms-appx-web:///Assets/hello%20world.txt", NULL ) );
+    CHECK( file_from_uri( L"ms-appx:///Assets/../AppxManifest.xml", NULL ) == E_INVALIDARG ||
+           file_from_uri( L"ms-appx:///Assets/../AppxManifest.xml", NULL ) == S_OK );   /* Uri may normalise it */
+    CHECK( file_from_uri( L"ms-appx:///Assets/%2e%2e/AppxManifest.xml", NULL ) == E_INVALIDARG );
+    CHECK( file_from_uri( L"ms-appx:///Assets", NULL ) == E_INVALIDARG );                /* a folder */
+    CHECK( file_from_uri( L"ms-appx:///c:/windows/win.ini", NULL ) == E_INVALIDARG );
+
+    GetEnvironmentVariableW( L"LOCALAPPDATA", data, MAX_PATH );
+    swprintf( path, MAX_PATH, L"%s\\Packages\\%s\\LocalState", data, family );
+    SHCreateDirectoryExW( NULL, path, NULL );
+    wcscat( path, L"\\save.dat" );
+    file = CreateFileW( path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL );
+    CloseHandle( file );
+    OK( file_from_uri( L"ms-appdata:///local/save.dat", got ) );
+    CHECK( !wcsicmp( got, path ) );
+    CHECK( file_from_uri( L"ms-appdata:///roaming/save.dat", NULL ) == HRESULT_FROM_WIN32( ERROR_PATH_NOT_FOUND ) ||
+           file_from_uri( L"ms-appdata:///roaming/save.dat", NULL ) == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ) );
+    CHECK( file_from_uri( L"ms-appdata:///other/save.dat", NULL ) == E_INVALIDARG );
+}
+
+static void test_endpoint_pair(void)
+{
+    IEndpointPairFactory *f = factory( L"Windows.Networking.EndpointPair", &IID_IEndpointPairFactory );
+    IHostNameFactory *hf = factory( L"Windows.Networking.HostName", &IID_IHostNameFactory );
+    IHostName *local = NULL, *remote = NULL, *got = NULL;
+    IEndpointPair *pair = NULL;
+    HSTRING s = NULL;
+
+    OK( IHostNameFactory_CreateHostName( hf, hs( L"127.0.0.1" ), &remote ) );
+    OK( IEndpointPairFactory_CreateEndpointPair( f, NULL, hs( L"" ), remote, hs( L"3074" ), &pair ) );
+    OK( IEndpointPair_get_LocalHostName( pair, &got ) );
+    CHECK( !got );
+    OK( IEndpointPair_get_RemoteHostName( pair, &got ) );
+    CHECK( got == remote );
+    OK( IEndpointPair_get_RemoteServiceName( pair, &s ) );
+    CHECK( !wcscmp( raw( s ), L"3074" ) );
+    OK( IHostNameFactory_CreateHostName( hf, hs( L"localhost" ), &local ) );
+    OK( IEndpointPair_put_LocalHostName( pair, local ) );
+    OK( IEndpointPair_put_LocalServiceName( pair, hs( L"5000" ) ) );
+    OK( IEndpointPair_get_LocalServiceName( pair, &s ) );
+    CHECK( !wcscmp( raw( s ), L"5000" ) );
+    OK( IEndpointPair_put_RemoteHostName( pair, NULL ) );
+    OK( IEndpointPair_get_RemoteHostName( pair, &got ) );
+    CHECK( !got );
+    IEndpointPair_Release( pair );
+}
+
+static void test_system_classes(void)
+{
+    IBackgroundTaskRegistrationStatics *tasks = factory( L"Windows.ApplicationModel.Background.BackgroundTaskRegistration",
+                                                         &IID_IBackgroundTaskRegistrationStatics );
+    IBackgroundExecutionManagerStatics *access = factory( L"Windows.ApplicationModel.Background.BackgroundExecutionManager",
+                                                          &IID_IBackgroundExecutionManagerStatics );
+    IPowerManagerStatics *power = factory( L"Windows.System.Power.PowerManager", &IID_IPowerManagerStatics );
+    IStandardDataFormatsStatics *formats = factory( L"Windows.ApplicationModel.DataTransfer.StandardDataFormats",
+                                                    &IID_IStandardDataFormatsStatics );
+    INetworkInformationStatics *network = factory( L"Windows.Networking.Connectivity.NetworkInformation",
+                                                   &IID_INetworkInformationStatics );
+    IMapView_GUID_IBackgroundTaskRegistration *map = NULL;
+    IIterable_IKeyValuePair_GUID_IBackgroundTaskRegistration *iterable = NULL;
+    IIterator_IKeyValuePair_GUID_IBackgroundTaskRegistration *iterator = NULL;
+    IAsyncOperation_BackgroundAccessStatus *op = NULL;
+    IVectorView_ConnectionProfile *profiles = NULL;
+    IIterable_ConnectionProfile *profile_iterable = NULL;
+    IIterator_ConnectionProfile *profile_iterator = NULL;
+    BackgroundAccessStatus status = 0;
+    BatteryStatus battery;
+    PowerSupplyStatus supply;
+    EventRegistrationToken token;
+    INT32 percent = -1;
+    boolean flag = TRUE;
+    UINT32 size = 99;
+    HSTRING s = NULL;
+    BYTE sid[SECURITY_MAX_SID_SIZE];
+    DWORD sid_size = sizeof(sid);
+    BOOL member = FALSE;
+
+    OK( IBackgroundTaskRegistrationStatics_get_AllTasks( tasks, &map ) );
+    OK( IMapView_GUID_IBackgroundTaskRegistration_get_Size( map, &size ) );
+    CHECK( size == 0 );
+    OK( IMapView_GUID_IBackgroundTaskRegistration_QueryInterface( map, &IID_IIterable_IKeyValuePair_GUID_IBackgroundTaskRegistration, (void **)&iterable ) );
+    OK( IIterable_IKeyValuePair_GUID_IBackgroundTaskRegistration_First( iterable, &iterator ) );
+    OK( IIterator_IKeyValuePair_GUID_IBackgroundTaskRegistration_get_HasCurrent( iterator, &flag ) );
+    CHECK( !flag );
+    OK( IBackgroundExecutionManagerStatics_RequestAccessAsync( access, &op ) );
+    OK( wait_async( op ) );
+    OK( IAsyncOperation_BackgroundAccessStatus_GetResults( op, &status ) );
+    CHECK( status == BackgroundAccessStatus_Denied );
+
+    OK( IPowerManagerStatics_get_BatteryStatus( power, &battery ) );
+    OK( IPowerManagerStatics_get_PowerSupplyStatus( power, &supply ) );
+    OK( IPowerManagerStatics_get_RemainingChargePercent( power, &percent ) );
+    CHECK( percent >= 0 && percent <= 100 );
+    OK( IPowerManagerStatics_add_BatteryStatusChanged( power, (void *)&message_handler, &token ) );
+    OK( IPowerManagerStatics_remove_BatteryStatusChanged( power, token ) );
+    printf( "battery %d, supply %d, charge %d%%\n", battery, supply, percent );
+
+    OK( IStandardDataFormatsStatics_get_Text( formats, &s ) );
+    CHECK( !wcscmp( raw( s ), L"Text" ) );
+    OK( IStandardDataFormatsStatics_get_StorageItems( formats, &s ) );
+    CHECK( !wcscmp( raw( s ), L"Shell IDList Array" ) );
+
+    OK( INetworkInformationStatics_GetConnectionProfiles( network, &profiles ) );
+    OK( IVectorView_ConnectionProfile_get_Size( profiles, &size ) );
+    CHECK( size <= 1 );
+    OK( IVectorView_ConnectionProfile_QueryInterface( profiles, &IID_IIterable_ConnectionProfile, (void **)&profile_iterable ) );
+    OK( IIterable_ConnectionProfile_First( profile_iterable, &profile_iterator ) );
+    OK( IIterator_ConnectionProfile_get_HasCurrent( profile_iterator, &flag ) );
+    CHECK( flag == (size == 1) );
+    IIterator_ConnectionProfile_Release( profile_iterator );
+    IIterable_ConnectionProfile_Release( profile_iterable );
+    IVectorView_ConnectionProfile_Release( profiles );
+    SetEnvironmentVariableW( L"WINE_UWP_OFFLINE", L"1" );
+    OK( INetworkInformationStatics_GetConnectionProfiles( network, &profiles ) );
+    OK( IVectorView_ConnectionProfile_get_Size( profiles, &size ) );
+    CHECK( size == 0 );
+    SetEnvironmentVariableW( L"WINE_UWP_OFFLINE", NULL );
+
+    {
+        HMODULE kernel32 = GetModuleHandleW( L"kernel32.dll" );
+        BOOL (WINAPI *pCeipIsOptedIn)(void) = (void *)GetProcAddress( kernel32, "CeipIsOptedIn" );
+        BOOL (WINAPI *pCheckTokenMembershipEx)(HANDLE, PSID, DWORD, BOOL *) = (void *)GetProcAddress( kernel32, "CheckTokenMembershipEx" );
+
+        CHECK( pCeipIsOptedIn && !pCeipIsOptedIn() );
+        CHECK( CreateWellKnownSid( WinWorldSid, NULL, sid, &sid_size ) );
+        CHECK( pCheckTokenMembershipEx && pCheckTokenMembershipEx( NULL, sid, 0, &member ) );
+        CHECK( member );
+        CHECK( pCheckTokenMembershipEx && !pCheckTokenMembershipEx( NULL, sid, 0x80, &member ) &&
+               GetLastError() == ERROR_INVALID_PARAMETER );
+    }
+}
+
 static void test_scaler(void)
 {
     /* 4x2 BGRA: left half opaque black and white, right half a transparent red beside opaque blue */
@@ -560,6 +761,15 @@ int main( int argc, char **argv )
     wcscat( dir, L"uwp-test" );
     CreateDirectoryW( dir, NULL );
 
+    if (argc > 1 && !strcmp( argv[1], "package" ))
+    {
+        printf( "package links\n" ); test_package_links();
+        printf( "%d checks, %d failures\n", checks, failures );
+        return failures != 0;
+    }
+    printf( "storage file\n" ); test_storage_file( dir );
+    printf( "endpoint pair\n" ); test_endpoint_pair();
+    printf( "system classes\n" ); test_system_classes();
     printf( "scaler\n" ); test_scaler();
     printf( "gcm\n" ); test_gcm();
     printf( "pickers\n" ); test_pickers( dir );
