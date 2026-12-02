@@ -3,12 +3,12 @@
 # bin/wine, lib/wine/<arch>-windows (the patched Wine with DXVK's dxgi/d3d11/d3d10core and vkd3d-proton's d3d12/d3d12core
 # in place of Wine's own, for 64-bit and 32-bit apps) and share/wine (with share/wine/uwp: the apps' defaults and the
 # helper Wine runs to fetch frameworks). No set-up script is needed: Wine reads each app's AppxManifest.xml as it starts.
-# Usage: scripts/make-runner.sh OUTPUT_DIR [name]       (name: the folder made in OUTPUT_DIR, default wine-uwp-<version>-x86_64)
+# Usage: scripts/make-runner.sh OUTPUT_DIR [name]       (name: the folder made in OUTPUT_DIR, default RUNNER_NAME: wine-<version>)
 # package-release.sh packs it as dist/wine-uwp-<version>-runner-x86_64.tar.xz.
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
 [ $# -ge 1 ] || die "usage: $0 OUTPUT_DIR [name]"
-OUT="$(realpath -m "$1")/${2:-wine-uwp-$RELEASE_VERSION-x86_64}"
+OUT="$(realpath -m "$1")/${2:-$RUNNER_NAME}"
 [ -x "$WINE_ROOT/bin/wine" ] || die "no Wine build in $WINE_ROOT: run scripts/build-wine.sh"
 [ -f "$DXVK_DXGI" ] && [ -f "$DXVK_D3D11" ] && [ -f "$DXVK_D3D10CORE" ] || die "no DXVK in $BUILD/dxvk: run scripts/build-dxvk.sh"
 [ -f "$DXVK32/dxgi.dll" ] && [ -f "$DXVK32/d3d11.dll" ] && [ -f "$DXVK32/d3d10core.dll" ] || die "no 32-bit DXVK in $DXVK32: run scripts/build-dxvk.sh"

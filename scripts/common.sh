@@ -27,6 +27,7 @@ GE_PROTON_VERSION="GE-Proton11-15"
 RELEASE_REPO="${UWP_RELEASE_REPO:-geoffwoollams/wine-uwp}"   # GitHub repository whose releases fetch-release.sh downloads
 RELEASE_ASSET="wine-uwp-x86_64.tar.xz"
 RUNNER_ASSET="wine-uwp-runner-x86_64.tar.xz"               # the same Wine as a Lutris/Heroic runner (make-runner.sh)
+RUNNER_NAME="wine-$RELEASE_VERSION"                          # the runner's folder: the name Lutris and Heroic list it under (wine-11.23-uwp12)
 COMPONENT_DLLS="d3d12.dll d3d12core.dll wintypes.dll windows.storage.dll"
 
 die() { echo "error: $*" >&2; exit 1; }
