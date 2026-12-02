@@ -1,9 +1,10 @@
 #!/bin/bash
 # Runs uwp.exe against server.py on this computer. Needs build-wine.sh, and a prefix updated since (PREFIX=...).
 # "run.sh dialogs" also opens each picker dialog for a moment and cancels it.
+TEST_PREFIX="${PREFIX:-}"   # read before common.sh, which sets PREFIX to the shared prefix (or UWP_PREFIX)
 source "$(dirname "$0")/../../scripts/common.sh"
 HERE="$(cd "$(dirname "$0")" && pwd)"
-PREFIX="${PREFIX:-$HOME/.local/share/wine-uwp/prefix}"
+PREFIX="${TEST_PREFIX:-$PREFIX}"
 export WINEPREFIX="$PREFIX" PATH="$WINE_ROOT/bin:$PATH" WINEDEBUG="${WINEDEBUG:--all}"
 exec 3< <(exec python3 -I "$HERE/server.py")
 SERVER=$!

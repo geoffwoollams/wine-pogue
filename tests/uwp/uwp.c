@@ -1058,41 +1058,6 @@ static void test_media_player( const WCHAR *path )
     IMediaPlayer_Release( player );
 }
 
-/* an IDirect3DSurface over a texture, as CreateDirect3D11SurfaceFromDXGISurface makes on Windows */
-struct d3d_surface
-{
-    IDirect3DSurface IDirect3DSurface_iface;
-    IDirect3DDxgiInterfaceAccess IDirect3DDxgiInterfaceAccess_iface;
-    LONG ref;
-    ID3D11Texture2D *texture;
-};
-
-static HRESULT WINAPI ds_qi( IDirect3DSurface *iface, REFIID iid, void **out )
-{
-    struct d3d_surface *s = CONTAINING_RECORD( iface, struct d3d_surface, IDirect3DSurface_iface );
-    if (IsEqualGUID( iid, &IID_IDirect3DDxgiInterfaceAccess )) *out = &s->IDirect3DDxgiInterfaceAccess_iface;
-    else *out = iface;
-    InterlockedIncrement( &s->ref );
-    return S_OK;
-}
-static ULONG WINAPI ds_addref( IDirect3DSurface *iface ) { return InterlockedIncrement( &CONTAINING_RECORD( iface, struct d3d_surface, IDirect3DSurface_iface )->ref ); }
-static ULONG WINAPI ds_release( IDirect3DSurface *iface ) { return InterlockedDecrement( &CONTAINING_RECORD( iface, struct d3d_surface, IDirect3DSurface_iface )->ref ); }
-static HRESULT WINAPI ds_notimpl( IDirect3DSurface *iface ) { return E_NOTIMPL; }
-static const void *ds_vtbl[] = { ds_qi, ds_addref, ds_release, ds_notimpl, ds_notimpl, ds_notimpl, ds_notimpl };
-
-static HRESULT WINAPI dxa_qi( IDirect3DDxgiInterfaceAccess *iface, REFIID iid, void **out )
-{
-    return ds_qi( &CONTAINING_RECORD( iface, struct d3d_surface, IDirect3DDxgiInterfaceAccess_iface )->IDirect3DSurface_iface, iid, out );
-}
-static ULONG WINAPI dxa_addref( IDirect3DDxgiInterfaceAccess *iface ) { return 2; }
-static ULONG WINAPI dxa_release( IDirect3DDxgiInterfaceAccess *iface ) { return 1; }
-static HRESULT WINAPI dxa_get( IDirect3DDxgiInterfaceAccess *iface, REFIID iid, void **out )
-{
-    struct d3d_surface *s = CONTAINING_RECORD( iface, struct d3d_surface, IDirect3DDxgiInterfaceAccess_iface );
-    return ID3D11Texture2D_QueryInterface( s->texture, iid, out );
-}
-static const void *dxa_vtbl[] = { dxa_qi, dxa_addref, dxa_release, dxa_get };
-
 /* how many of a BGRA texture's pixels aren't black */
 static UINT32 lit_pixels( ID3D11Device *device, ID3D11DeviceContext *context, ID3D11Texture2D *texture, UINT32 width, UINT32 height )
 {
@@ -1137,7 +1102,6 @@ static void test_media_video( const WCHAR *path )
     struct media_handler *opened = media_handler(), *ended = media_handler(), *frames = media_handler();
     struct media_handler *element_opened = media_handler();
     IMediaPlayer *player = activate( L"Windows.Media.Playback.MediaPlayer", &IID_IMediaPlayer );
-    struct d3d_surface surface = { { (void *)ds_vtbl }, { (void *)dxa_vtbl }, 1 };
     IMediaPlayerSource2 *player_source = NULL;
     IMediaPlayer3 *player3 = NULL;
     IMediaPlayer5 *player5 = NULL;
@@ -1150,6 +1114,15 @@ static void test_media_video( const WCHAR *path )
     IInspectable *got = NULL;
     ID3D11Device *device = NULL;
     ID3D11DeviceContext *context = NULL;
+    ID3D11Texture2D *texture = NULL, *got_texture = NULL;
+    IDXGISurface *dxgi_surface = NULL;
+    IDXGIDevice *dxgi_device = NULL;
+    IInspectable *inspectable = NULL;
+    IDirect3DSurface *surface = NULL;
+    IDirect3DDevice *d3d_device = NULL;
+    IDirect3DDxgiInterfaceAccess *access = NULL;
+    IClosable *closable = NULL;
+    Direct3DSurfaceDescription surface_desc;
     D3D11_TEXTURE2D_DESC desc = { 320, 60, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT,
                                   D3D11_BIND_SHADER_RESOURCE, 0, 0 };
     UINT32 width = 0, height = 0, lit;
@@ -1219,13 +1192,53 @@ static void test_media_video( const WCHAR *path )
     if (SUCCEEDED(D3D11CreateDevice( NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0,
                                      D3D11_SDK_VERSION, &device, NULL, &context )))
     {
-        OK( ID3D11Device_CreateTexture2D( device, &desc, NULL, &surface.texture ) );
-        CHECK( lit_pixels( device, context, surface.texture, 320, 60 ) == 0 );
-        OK( IMediaPlayer5_CopyFrameToVideoSurface( player5, &surface.IDirect3DSurface_iface ) );
-        lit = lit_pixels( device, context, surface.texture, 320, 60 );
+        /* the app's IDirect3DDevice and IDirect3DSurface, from d3d11.dll's interop exports */
+        OK( ID3D11Device_QueryInterface( device, &IID_IDXGIDevice, (void **)&dxgi_device ) );
+        OK( CreateDirect3D11DeviceFromDXGIDevice( dxgi_device, &inspectable ) );
+        OK( IInspectable_QueryInterface( inspectable, &IID_IDirect3DDevice, (void **)&d3d_device ) );
+        IInspectable_Release( inspectable );
+        OK( IDirect3DDevice_Trim( d3d_device ) );
+        OK( IDirect3DDevice_QueryInterface( d3d_device, &IID_IDirect3DDxgiInterfaceAccess, (void **)&access ) );
+        OK( IDirect3DDxgiInterfaceAccess_GetInterface( access, &IID_ID3D11Device, (void **)&inspectable ) );
+        CHECK( (void *)inspectable == (void *)device );
+        IUnknown_Release( (IUnknown *)inspectable );
+        IDirect3DDxgiInterfaceAccess_Release( access );
+        OK( IDirect3DDevice_QueryInterface( d3d_device, &IID_IClosable, (void **)&closable ) );
+        OK( IClosable_Close( closable ) );
+        CHECK( IDirect3DDevice_Trim( d3d_device ) == RO_E_CLOSED );
+        IClosable_Release( closable );
+        IDirect3DDevice_Release( d3d_device );
+        IDXGIDevice_Release( dxgi_device );
+
+        OK( ID3D11Device_CreateTexture2D( device, &desc, NULL, &texture ) );
+        CHECK( lit_pixels( device, context, texture, 320, 60 ) == 0 );
+        OK( ID3D11Texture2D_QueryInterface( texture, &IID_IDXGISurface, (void **)&dxgi_surface ) );
+        OK( CreateDirect3D11SurfaceFromDXGISurface( dxgi_surface, &inspectable ) );
+        OK( IInspectable_QueryInterface( inspectable, &IID_IDirect3DSurface, (void **)&surface ) );
+        IInspectable_Release( inspectable );
+        OK( IDirect3DSurface_get_Description( surface, &surface_desc ) );
+        CHECK( surface_desc.Width == 320 && surface_desc.Height == 60 );
+        CHECK( surface_desc.Format == DirectXPixelFormat_B8G8R8A8UIntNormalized );
+        CHECK( surface_desc.MultisampleDescription.Count == 1 );
+        OK( IDirect3DSurface_QueryInterface( surface, &IID_IDirect3DDxgiInterfaceAccess, (void **)&access ) );
+        OK( IDirect3DDxgiInterfaceAccess_GetInterface( access, &IID_ID3D11Texture2D, (void **)&got_texture ) );
+        CHECK( got_texture == texture );
+        ID3D11Texture2D_Release( got_texture );
+        IDirect3DDxgiInterfaceAccess_Release( access );
+
+        OK( IMediaPlayer5_CopyFrameToVideoSurface( player5, surface ) );
+        lit = lit_pixels( device, context, texture, 320, 60 );
         printf( "%u of 19200 pixels lit\n", lit );
         CHECK( lit > 1000 );
-        ID3D11Texture2D_Release( surface.texture );
+
+        OK( IDirect3DSurface_QueryInterface( surface, &IID_IClosable, (void **)&closable ) );
+        OK( IClosable_Close( closable ) );
+        CHECK( IDirect3DSurface_get_Description( surface, &surface_desc ) == RO_E_CLOSED );
+        CHECK( FAILED(IMediaPlayer5_CopyFrameToVideoSurface( player5, surface )) );
+        IClosable_Release( closable );
+        IDirect3DSurface_Release( surface );
+        IDXGISurface_Release( dxgi_surface );
+        ID3D11Texture2D_Release( texture );
         ID3D11DeviceContext_Release( context );
         ID3D11Device_Release( device );
     }
