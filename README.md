@@ -2,6 +2,29 @@
 
 Run **UWP (Microsoft Store) apps and games** on Linux with a patched Wine 11.23 (development release).
 
+<details>
+<summary><b>3,834 of 33,757 Windows Runtime methods implemented (11.4%)</b>, in 670 of 8,108 interfaces. Wine 11.23 on its own has 435.</summary>
+
+<br>
+
+This is source code, not copied DLLs: 3,399 of those methods were written here in Wine's own C, from the published API (Microsoft's metadata and documentation), and are built from [`patches/wine`](patches/wine); the other 435 are Wine's. No Windows system DLL is copied or unpacked from a Windows install: the WinRT classes apps ask Windows for are all this code. The only Microsoft binaries that run are the ones an app brings with it, as on Windows (its own files and the framework packages it depends on, such as VCLibs and .NET Native), and the only DLLs not built from this repository are open-source ones (vkd3d-proton's `d3d12`, and Wine's own `wintypes` and `windows.storage` from GE-Proton).
+
+How it is counted: *known* is every method of every WinRT interface under `Windows.*` in the Windows SDK metadata (`Windows.winmd`), less the six `IUnknown`/`IInspectable` methods each starts with. *Implemented* is a method with a function in the patched source that does something; one that returns `E_NOTIMPL`, or is a bare "stub" FIXME, does not count. The denominator includes whole areas no game needs (holographic, Bluetooth, printing, payments), so the most-used namespaces are much further along, for example:
+
+| Namespace | Implemented |
+|---|---|
+| `Windows.UI.Xaml` (and below) | 1,520 of 8,726 |
+| `Windows.Gaming.Input` | 107 of 163 |
+| `Windows.Gaming.XboxLive` | 27 of 38 |
+| `Windows.ApplicationModel.Core` | 46 of 67 |
+| `Windows.UI.Core` | 110 of 240 |
+| `Windows.Media.Playback` | 180 of 370 |
+| `Windows.Storage.Streams` | 74 of 93 |
+| `Windows.Storage.AccessCache` | 22 of 25 |
+
+Counted with `scripts/winrt-coverage.py build/winmd/Windows.winmd build/src/wine --by-namespace` (`Windows.winmd` from [windows-rs](https://github.com/microsoft/windows-rs), `crates/libs/default/Windows.winmd`).
+</details>
+
 UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplication`, get a `CoreWindow`, and read their identity, storage, licence and sign-in from WinRT classes that Wine 11.23 mostly lacks. This project adds the missing pieces, without touching the app's files:
 
 - a `CoreApplication`/`CoreWindow` host (window with the app's own icon, fullscreen, lifecycle, keyboard, and mouse input including pointer events, raw mouse motion for mouse look and a hideable cursor)
@@ -389,7 +412,7 @@ docker/         build containers
 apps/           optional per-app settings
 scripts/        fetch-release.sh, build-wine.sh, build-dxvk.sh, setup-prefix.sh, run-app.sh, list-apps.sh,
                 remove-app.sh, package-release.sh, uwptool.py, winmd2idl.py (WinRT IDL from Windows metadata),
-                xbf.py (dump compiled XAML, or compile test XAML)
+                xbf.py (dump compiled XAML, or compile test XAML), winrt-coverage.py (how many WinRT methods are implemented)
 tests/xaml/     the XAML test clients (build.sh, run.sh): xamlhello (milestone 1), xamllayout (milestone 2),
                 xamlmarkup + markup/ (milestones 3 and 4)
 tests/sockets/  StreamSocket and DatagramSocket over loopback (build.sh, run.sh)
