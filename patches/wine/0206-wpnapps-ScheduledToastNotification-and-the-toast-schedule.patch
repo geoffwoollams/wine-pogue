@@ -1,0 +1,674 @@
+Subject: wpnapps: ScheduledToastNotification and the toast notifier's schedule
+
+Windows 8.1 games schedule toasts as they close (Minion Rush). Toasts are not shown, as before, but a scheduled one is accepted and kept for the life of the process, so GetScheduledToastNotifications and RemoveFromSchedule work.
+
+diff --git a/dlls/wpnapps/Makefile.in b/dlls/wpnapps/Makefile.in
+index 98f9635..87d759a 100644
+--- a/dlls/wpnapps/Makefile.in
++++ b/dlls/wpnapps/Makefile.in
+@@ -7,6 +7,7 @@ SOURCES = \
+ 	facebookruntime.idl \
+ 	imu.c \
+ 	main.c \
++	scheduled_toast.c \
+ 	sensors.c \
+ 	sensors_more.c \
+ 	sensors_more.idl \
+diff --git a/dlls/wpnapps/classes.idl b/dlls/wpnapps/classes.idl
+index 06b31da..7d23373 100644
+--- a/dlls/wpnapps/classes.idl
++++ b/dlls/wpnapps/classes.idl
+@@ -36,6 +36,7 @@ namespace Windows.UI.Notifications
+ {
+     runtimeclass ToastNotificationManager;
+     runtimeclass ToastNotification;
++    runtimeclass ScheduledToastNotification;
+     runtimeclass TileUpdateManager;
+     runtimeclass TileNotification;
+ }
+diff --git a/dlls/wpnapps/main.c b/dlls/wpnapps/main.c
+index 16d1056..a64b874 100644
+--- a/dlls/wpnapps/main.c
++++ b/dlls/wpnapps/main.c
+@@ -44,6 +44,8 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
+         return IActivationFactory_QueryInterface( toast_manager_factory, &IID_IActivationFactory, (void **)factory );
+     if (!wcscmp( nameW, RuntimeClass_Windows_UI_Notifications_ToastNotification ))
+         return IActivationFactory_QueryInterface( toast_notification_factory, &IID_IActivationFactory, (void **)factory );
++    if (!wcscmp( nameW, RuntimeClass_Windows_UI_Notifications_ScheduledToastNotification ))
++        return IActivationFactory_QueryInterface( scheduled_toast_factory, &IID_IActivationFactory, (void **)factory );
+ 
+     if (!wcscmp( nameW, RuntimeClass_Windows_UI_Notifications_TileUpdateManager ))
+         return IActivationFactory_QueryInterface( tile_manager_factory, &IID_IActivationFactory, (void **)factory );
+diff --git a/dlls/wpnapps/private.h b/dlls/wpnapps/private.h
+index 445ec5e..16f647c 100644
+--- a/dlls/wpnapps/private.h
++++ b/dlls/wpnapps/private.h
+@@ -29,6 +29,11 @@
+ 
+ extern IActivationFactory *toast_manager_factory;
+ extern IActivationFactory *toast_notification_factory;
++extern IActivationFactory *scheduled_toast_factory;
++/* full names: some files include the notification header before this one, without its short names */
++extern HRESULT scheduled_toast_add( __x_ABI_CWindows_CUI_CNotifications_CIScheduledToastNotification *toast );
++extern HRESULT scheduled_toast_remove( __x_ABI_CWindows_CUI_CNotifications_CIScheduledToastNotification *toast );
++extern HRESULT scheduled_toast_list( __FIVectorView_1_Windows__CUI__CNotifications__CScheduledToastNotification **value );
+ extern IActivationFactory *tile_manager_factory;
+ extern IActivationFactory *tile_notification_factory;
+ extern IActivationFactory *component_factory_for_class( const WCHAR *name );
+diff --git a/dlls/wpnapps/scheduled_toast.c b/dlls/wpnapps/scheduled_toast.c
+new file mode 100644
+index 0000000..5e8d9a3
+--- /dev/null
++++ b/dlls/wpnapps/scheduled_toast.c
+@@ -0,0 +1,580 @@
++/* WinRT Windows.UI.Notifications.ScheduledToastNotification, and the toast notifier's schedule
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++
++#define COBJMACROS
++#include "windef.h"
++#include "winbase.h"
++#include <winstring.h>
++#include "roapi.h"
++
++#define WIDL_using_Windows_Foundation
++#include "windows.foundation.h"
++#include "private.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(wpnapps);
++
++/*
++ * Games schedule toasts ("your energy is full") as they close. Toasts are reported as turned off and are never shown,
++ * but a schedule is kept for the life of the process, so the app reads back what it added and can remove it.
++ */
++
++#define MAX_SCHEDULED 256
++
++struct scheduled_toast
++{
++    IScheduledToastNotification IScheduledToastNotification_iface;
++    LONG ref;
++    IXmlDocument *content;
++    DateTime delivery_time;
++    TimeSpan snooze_interval;
++    BOOL recurring;
++    UINT32 maximum_snooze_count;
++    HSTRING id;
++};
++
++static CRITICAL_SECTION schedule_cs;
++static CRITICAL_SECTION_DEBUG schedule_cs_debug =
++{
++    0, 0, &schedule_cs,
++    { &schedule_cs_debug.ProcessLocksList, &schedule_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": schedule_cs") }
++};
++static CRITICAL_SECTION schedule_cs = { &schedule_cs_debug, -1, 0, 0, 0, 0 };
++static IScheduledToastNotification *schedule[MAX_SCHEDULED];
++static UINT32 schedule_count;
++
++static inline struct scheduled_toast *impl_from_IScheduledToastNotification( IScheduledToastNotification *iface )
++{
++    return CONTAINING_RECORD( iface, struct scheduled_toast, IScheduledToastNotification_iface );
++}
++
++static HRESULT WINAPI toast_QueryInterface( IScheduledToastNotification *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IScheduledToastNotification ))
++    {
++        IScheduledToastNotification_AddRef( iface );
++        *out = iface;
++        return S_OK;
++    }
++    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI toast_AddRef( IScheduledToastNotification *iface )
++{
++    return InterlockedIncrement( &impl_from_IScheduledToastNotification( iface )->ref );
++}
++
++static ULONG WINAPI toast_Release( IScheduledToastNotification *iface )
++{
++    struct scheduled_toast *impl = impl_from_IScheduledToastNotification( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        if (impl->content) IXmlDocument_Release( impl->content );
++        WindowsDeleteString( impl->id );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI toast_GetIids( IScheduledToastNotification *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI toast_GetRuntimeClassName( IScheduledToastNotification *iface, HSTRING *name )
++{
++    return WindowsCreateString( RuntimeClass_Windows_UI_Notifications_ScheduledToastNotification,
++                                wcslen( RuntimeClass_Windows_UI_Notifications_ScheduledToastNotification ), name );
++}
++
++static HRESULT WINAPI toast_GetTrustLevel( IScheduledToastNotification *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI toast_get_Content( IScheduledToastNotification *iface, IXmlDocument **value )
++{
++    struct scheduled_toast *impl = impl_from_IScheduledToastNotification( iface );
++
++    if ((*value = impl->content)) IXmlDocument_AddRef( *value );
++    return S_OK;
++}
++
++static HRESULT WINAPI toast_get_DeliveryTime( IScheduledToastNotification *iface, DateTime *value )
++{
++    *value = impl_from_IScheduledToastNotification( iface )->delivery_time;
++    return S_OK;
++}
++
++static HRESULT WINAPI toast_get_SnoozeInterval( IScheduledToastNotification *iface, IReference_TimeSpan **value )
++{
++    struct scheduled_toast *impl = impl_from_IScheduledToastNotification( iface );
++    IPropertyValueStatics *statics;
++    IInspectable *boxed;
++    HSTRING name;
++    HRESULT hr;
++
++    *value = NULL;
++    if (!impl->recurring) return S_OK;
++    if (FAILED(hr = WindowsCreateString( RuntimeClass_Windows_Foundation_PropertyValue,
++                                         wcslen( RuntimeClass_Windows_Foundation_PropertyValue ), &name ))) return hr;
++    hr = RoGetActivationFactory( name, &IID_IPropertyValueStatics, (void **)&statics );
++    WindowsDeleteString( name );
++    if (FAILED(hr)) return hr;
++    if (SUCCEEDED(hr = IPropertyValueStatics_CreateTimeSpan( statics, impl->snooze_interval, &boxed )))
++    {
++        hr = IInspectable_QueryInterface( boxed, &IID_IReference_TimeSpan, (void **)value );
++        IInspectable_Release( boxed );
++    }
++    IPropertyValueStatics_Release( statics );
++    return hr;
++}
++
++static HRESULT WINAPI toast_get_MaximumSnoozeCount( IScheduledToastNotification *iface, UINT32 *value )
++{
++    *value = impl_from_IScheduledToastNotification( iface )->maximum_snooze_count;
++    return S_OK;
++}
++
++static HRESULT WINAPI toast_put_Id( IScheduledToastNotification *iface, HSTRING value )
++{
++    struct scheduled_toast *impl = impl_from_IScheduledToastNotification( iface );
++    HSTRING copy;
++    HRESULT hr;
++
++    if (WindowsGetStringLen( value ) > 16) return E_INVALIDARG;   /* Windows limits the id to 16 characters */
++    if (FAILED(hr = WindowsDuplicateString( value, &copy ))) return hr;
++    WindowsDeleteString( impl->id );
++    impl->id = copy;
++    return S_OK;
++}
++
++static HRESULT WINAPI toast_get_Id( IScheduledToastNotification *iface, HSTRING *value )
++{
++    return WindowsDuplicateString( impl_from_IScheduledToastNotification( iface )->id, value );
++}
++
++static const IScheduledToastNotificationVtbl toast_vtbl =
++{
++    toast_QueryInterface, toast_AddRef, toast_Release, toast_GetIids, toast_GetRuntimeClassName, toast_GetTrustLevel,
++    toast_get_Content, toast_get_DeliveryTime, toast_get_SnoozeInterval, toast_get_MaximumSnoozeCount, toast_put_Id,
++    toast_get_Id,
++};
++
++static HRESULT toast_create( IXmlDocument *content, DateTime time, const TimeSpan *snooze, UINT32 count,
++                             IScheduledToastNotification **value )
++{
++    struct scheduled_toast *impl;
++
++    if (!value) return E_POINTER;
++    *value = NULL;
++    if (!content) return E_INVALIDARG;
++    /* a recurring toast snoozes for 60 s to 60 min, up to 5 times */
++    if (snooze && (snooze->Duration < 600000000LL || snooze->Duration > 36000000000LL || count > 5)) return E_INVALIDARG;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IScheduledToastNotification_iface.lpVtbl = &toast_vtbl;
++    impl->ref = 1;
++    IXmlDocument_AddRef( (impl->content = content) );
++    impl->delivery_time = time;
++    if (snooze)
++    {
++        impl->recurring = TRUE;
++        impl->snooze_interval = *snooze;
++        impl->maximum_snooze_count = count;
++    }
++    *value = &impl->IScheduledToastNotification_iface;
++    return S_OK;
++}
++
++/* the notifier's schedule */
++
++static BOOL is_ours( IScheduledToastNotification *toast )
++{
++    return toast && toast->lpVtbl == &toast_vtbl;
++}
++
++HRESULT scheduled_toast_add( IScheduledToastNotification *toast )
++{
++    HRESULT hr = S_OK;
++
++    if (!is_ours( toast )) return E_INVALIDARG;
++    TRACE( "scheduling toast %p for %I64d\n", toast, impl_from_IScheduledToastNotification( toast )->delivery_time.UniversalTime );
++    EnterCriticalSection( &schedule_cs );
++    if (schedule_count == MAX_SCHEDULED) hr = E_OUTOFMEMORY;
++    else IScheduledToastNotification_AddRef( (schedule[schedule_count++] = toast) );
++    LeaveCriticalSection( &schedule_cs );
++    return hr;
++}
++
++HRESULT scheduled_toast_remove( IScheduledToastNotification *toast )
++{
++    IScheduledToastNotification *removed = NULL;
++    UINT32 i;
++
++    EnterCriticalSection( &schedule_cs );
++    for (i = 0; i < schedule_count; i++)
++    {
++        if (schedule[i] != toast) continue;
++        removed = schedule[i];
++        memmove( schedule + i, schedule + i + 1, (schedule_count - i - 1) * sizeof(*schedule) );
++        schedule_count--;
++        break;
++    }
++    LeaveCriticalSection( &schedule_cs );
++    if (removed) IScheduledToastNotification_Release( removed );
++    return S_OK;
++}
++
++/* IVectorView<ScheduledToastNotification> and its iterator: a snapshot of the schedule */
++
++struct toast_list
++{
++    IVectorView_ScheduledToastNotification IVectorView_iface;
++    IIterable_ScheduledToastNotification IIterable_iface;
++    LONG ref;
++    UINT32 count;
++    IScheduledToastNotification *items[MAX_SCHEDULED];
++};
++
++struct toast_iterator
++{
++    IIterator_ScheduledToastNotification IIterator_iface;
++    LONG ref;
++    struct toast_list *list;
++    UINT32 index;
++};
++
++static inline struct toast_list *impl_from_IVectorView( IVectorView_ScheduledToastNotification *iface )
++{
++    return CONTAINING_RECORD( iface, struct toast_list, IVectorView_iface );
++}
++
++static HRESULT WINAPI list_QueryInterface( IVectorView_ScheduledToastNotification *iface, REFIID iid, void **out )
++{
++    struct toast_list *impl = impl_from_IVectorView( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IVectorView_ScheduledToastNotification ))
++        *out = &impl->IVectorView_iface;
++    else if (IsEqualGUID( iid, &IID_IIterable_ScheduledToastNotification ))
++        *out = &impl->IIterable_iface;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    InterlockedIncrement( &impl->ref );
++    return S_OK;
++}
++
++static ULONG WINAPI list_AddRef( IVectorView_ScheduledToastNotification *iface )
++{
++    return InterlockedIncrement( &impl_from_IVectorView( iface )->ref );
++}
++
++static ULONG WINAPI list_Release( IVectorView_ScheduledToastNotification *iface )
++{
++    struct toast_list *impl = impl_from_IVectorView( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    UINT32 i;
++
++    if (!ref)
++    {
++        for (i = 0; i < impl->count; i++) IScheduledToastNotification_Release( impl->items[i] );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI list_GetIids( IVectorView_ScheduledToastNotification *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI list_GetRuntimeClassName( IVectorView_ScheduledToastNotification *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI list_GetTrustLevel( IVectorView_ScheduledToastNotification *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI list_GetAt( IVectorView_ScheduledToastNotification *iface, UINT32 index, IScheduledToastNotification **value )
++{
++    struct toast_list *impl = impl_from_IVectorView( iface );
++
++    *value = NULL;
++    if (index >= impl->count) return E_BOUNDS;
++    IScheduledToastNotification_AddRef( (*value = impl->items[index]) );
++    return S_OK;
++}
++
++static HRESULT WINAPI list_get_Size( IVectorView_ScheduledToastNotification *iface, UINT32 *value )
++{
++    *value = impl_from_IVectorView( iface )->count;
++    return S_OK;
++}
++
++static HRESULT WINAPI list_IndexOf( IVectorView_ScheduledToastNotification *iface, IScheduledToastNotification *element,
++                                    UINT32 *index, boolean *found )
++{
++    struct toast_list *impl = impl_from_IVectorView( iface );
++
++    for (*index = 0; *index < impl->count; (*index)++)
++        if (impl->items[*index] == element) return (*found = TRUE), S_OK;
++    *index = 0;
++    *found = FALSE;
++    return S_OK;
++}
++
++static HRESULT WINAPI list_GetMany( IVectorView_ScheduledToastNotification *iface, UINT32 start, UINT32 size,
++                                    IScheduledToastNotification **items, UINT32 *count )
++{
++    struct toast_list *impl = impl_from_IVectorView( iface );
++    UINT32 i;
++
++    for (i = 0; i < size && start < impl->count && i < impl->count - start; i++)
++        IScheduledToastNotification_AddRef( (items[i] = impl->items[start + i]) );
++    *count = i;
++    return S_OK;
++}
++
++static const IVectorView_ScheduledToastNotificationVtbl list_vtbl =
++{
++    list_QueryInterface, list_AddRef, list_Release, list_GetIids, list_GetRuntimeClassName, list_GetTrustLevel,
++    list_GetAt, list_get_Size, list_IndexOf, list_GetMany,
++};
++
++static inline struct toast_list *impl_from_IIterable( IIterable_ScheduledToastNotification *iface )
++{
++    return CONTAINING_RECORD( iface, struct toast_list, IIterable_iface );
++}
++
++static HRESULT WINAPI iterable_QueryInterface( IIterable_ScheduledToastNotification *iface, REFIID iid, void **out )
++{
++    return list_QueryInterface( &impl_from_IIterable( iface )->IVectorView_iface, iid, out );
++}
++static ULONG WINAPI iterable_AddRef( IIterable_ScheduledToastNotification *iface )
++{
++    return list_AddRef( &impl_from_IIterable( iface )->IVectorView_iface );
++}
++static ULONG WINAPI iterable_Release( IIterable_ScheduledToastNotification *iface )
++{
++    return list_Release( &impl_from_IIterable( iface )->IVectorView_iface );
++}
++static HRESULT WINAPI iterable_GetIids( IIterable_ScheduledToastNotification *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI iterable_GetRuntimeClassName( IIterable_ScheduledToastNotification *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI iterable_GetTrustLevel( IIterable_ScheduledToastNotification *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static const IIterator_ScheduledToastNotificationVtbl iterator_vtbl;
++
++static HRESULT WINAPI iterable_First( IIterable_ScheduledToastNotification *iface, IIterator_ScheduledToastNotification **value )
++{
++    struct toast_list *list = impl_from_IIterable( iface );
++    struct toast_iterator *impl;
++
++    *value = NULL;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IIterator_iface.lpVtbl = &iterator_vtbl;
++    impl->ref = 1;
++    impl->list = list;
++    list_AddRef( &list->IVectorView_iface );
++    *value = &impl->IIterator_iface;
++    return S_OK;
++}
++
++static const IIterable_ScheduledToastNotificationVtbl iterable_vtbl =
++{
++    iterable_QueryInterface, iterable_AddRef, iterable_Release, iterable_GetIids, iterable_GetRuntimeClassName,
++    iterable_GetTrustLevel, iterable_First,
++};
++
++static inline struct toast_iterator *impl_from_IIterator( IIterator_ScheduledToastNotification *iface )
++{
++    return CONTAINING_RECORD( iface, struct toast_iterator, IIterator_iface );
++}
++
++static HRESULT WINAPI iterator_QueryInterface( IIterator_ScheduledToastNotification *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IIterator_ScheduledToastNotification ))
++    {
++        IIterator_ScheduledToastNotification_AddRef( iface );
++        *out = iface;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI iterator_AddRef( IIterator_ScheduledToastNotification *iface )
++{
++    return InterlockedIncrement( &impl_from_IIterator( iface )->ref );
++}
++
++static ULONG WINAPI iterator_Release( IIterator_ScheduledToastNotification *iface )
++{
++    struct toast_iterator *impl = impl_from_IIterator( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        list_Release( &impl->list->IVectorView_iface );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI iterator_GetIids( IIterator_ScheduledToastNotification *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI iterator_GetRuntimeClassName( IIterator_ScheduledToastNotification *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI iterator_GetTrustLevel( IIterator_ScheduledToastNotification *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI iterator_get_Current( IIterator_ScheduledToastNotification *iface, IScheduledToastNotification **value )
++{
++    struct toast_iterator *impl = impl_from_IIterator( iface );
++    return list_GetAt( &impl->list->IVectorView_iface, impl->index, value );
++}
++
++static HRESULT WINAPI iterator_get_HasCurrent( IIterator_ScheduledToastNotification *iface, boolean *value )
++{
++    struct toast_iterator *impl = impl_from_IIterator( iface );
++
++    *value = impl->index < impl->list->count;
++    return S_OK;
++}
++
++static HRESULT WINAPI iterator_MoveNext( IIterator_ScheduledToastNotification *iface, boolean *value )
++{
++    struct toast_iterator *impl = impl_from_IIterator( iface );
++
++    if (impl->index < impl->list->count) impl->index++;
++    return iterator_get_HasCurrent( iface, value );
++}
++
++static HRESULT WINAPI iterator_GetMany( IIterator_ScheduledToastNotification *iface, UINT32 size,
++                                        IScheduledToastNotification **items, UINT32 *count )
++{
++    struct toast_iterator *impl = impl_from_IIterator( iface );
++
++    list_GetMany( &impl->list->IVectorView_iface, impl->index, size, items, count );
++    impl->index += *count;
++    return S_OK;
++}
++
++static const IIterator_ScheduledToastNotificationVtbl iterator_vtbl =
++{
++    iterator_QueryInterface, iterator_AddRef, iterator_Release, iterator_GetIids, iterator_GetRuntimeClassName,
++    iterator_GetTrustLevel, iterator_get_Current, iterator_get_HasCurrent, iterator_MoveNext, iterator_GetMany,
++};
++
++HRESULT scheduled_toast_list( IVectorView_ScheduledToastNotification **value )
++{
++    struct toast_list *impl;
++    UINT32 i;
++
++    if (!value) return E_POINTER;
++    *value = NULL;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IVectorView_iface.lpVtbl = &list_vtbl;
++    impl->IIterable_iface.lpVtbl = &iterable_vtbl;
++    impl->ref = 1;
++    EnterCriticalSection( &schedule_cs );
++    for (i = 0; i < schedule_count; i++) IScheduledToastNotification_AddRef( (impl->items[i] = schedule[i]) );
++    impl->count = schedule_count;
++    LeaveCriticalSection( &schedule_cs );
++    *value = &impl->IVectorView_iface;
++    return S_OK;
++}
++
++/* the factory */
++
++struct scheduled_factory
++{
++    IActivationFactory IActivationFactory_iface;
++    IScheduledToastNotificationFactory IScheduledToastNotificationFactory_iface;
++};
++
++static struct scheduled_factory scheduled_factory;
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++        *out = &scheduled_factory.IActivationFactory_iface;
++    else if (IsEqualGUID( iid, &IID_IScheduledToastNotificationFactory ))
++        *out = &scheduled_factory.IScheduledToastNotificationFactory_iface;
++    else
++    {
++        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    return S_OK;
++}
++
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface ) { return 2; }
++static ULONG WINAPI factory_Release( IActivationFactory *iface ) { return 1; }
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance ) { return E_NOTIMPL; }
++
++static const IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface, factory_AddRef, factory_Release, factory_GetIids, factory_GetRuntimeClassName,
++    factory_GetTrustLevel, factory_ActivateInstance,
++};
++
++static inline struct scheduled_factory *impl_from_IScheduledToastNotificationFactory( IScheduledToastNotificationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct scheduled_factory, IScheduledToastNotificationFactory_iface );
++}
++
++static HRESULT WINAPI scheduled_QueryInterface( IScheduledToastNotificationFactory *iface, REFIID iid, void **out )
++{
++    return factory_QueryInterface( &scheduled_factory.IActivationFactory_iface, iid, out );
++}
++static ULONG WINAPI scheduled_AddRef( IScheduledToastNotificationFactory *iface ) { return 2; }
++static ULONG WINAPI scheduled_Release( IScheduledToastNotificationFactory *iface ) { return 1; }
++static HRESULT WINAPI scheduled_GetIids( IScheduledToastNotificationFactory *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI scheduled_GetRuntimeClassName( IScheduledToastNotificationFactory *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI scheduled_GetTrustLevel( IScheduledToastNotificationFactory *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI scheduled_CreateScheduledToastNotification( IScheduledToastNotificationFactory *iface,
++                                                                  IXmlDocument *content, DateTime time,
++                                                                  IScheduledToastNotification **value )
++{
++    TRACE( "content %p, time %I64d\n", content, time.UniversalTime );
++    return toast_create( content, time, NULL, 0, value );
++}
++
++static HRESULT WINAPI scheduled_CreateScheduledToastNotificationRecurring( IScheduledToastNotificationFactory *iface,
++                                                                           IXmlDocument *content, DateTime time,
++                                                                           TimeSpan snooze, UINT32 count,
++                                                                           IScheduledToastNotification **value )
++{
++    TRACE( "content %p, time %I64d, snooze %I64d, count %u\n", content, time.UniversalTime, snooze.Duration, count );
++    return toast_create( content, time, &snooze, count, value );
++}
++
++static const IScheduledToastNotificationFactoryVtbl scheduled_vtbl =
++{
++    scheduled_QueryInterface, scheduled_AddRef, scheduled_Release, scheduled_GetIids, scheduled_GetRuntimeClassName,
++    scheduled_GetTrustLevel, scheduled_CreateScheduledToastNotification, scheduled_CreateScheduledToastNotificationRecurring,
++};
++
++static struct scheduled_factory scheduled_factory = { { &factory_vtbl }, { &scheduled_vtbl } };
++IActivationFactory *scheduled_toast_factory = &scheduled_factory.IActivationFactory_iface;
+diff --git a/dlls/wpnapps/toast_notification.c b/dlls/wpnapps/toast_notification.c
+index dfedba0..898c9cd 100644
+--- a/dlls/wpnapps/toast_notification.c
++++ b/dlls/wpnapps/toast_notification.c
+@@ -547,20 +547,20 @@ static HRESULT WINAPI toast_notifier_get_Setting( IToastNotifier *iface, Notific
+ 
+ static HRESULT WINAPI toast_notifier_AddToSchedule( IToastNotifier *iface, IScheduledToastNotification *scheduled )
+ {
+-    FIXME( "(%p, %p): stub!\n", iface, scheduled );
+-    return E_NOTIMPL;
++    TRACE( "(%p, %p)\n", iface, scheduled );
++    return scheduled_toast_add( scheduled );
+ }
+ 
+ static HRESULT WINAPI toast_notifier_RemoveFromSchedule( IToastNotifier *iface, IScheduledToastNotification *scheduled )
+ {
+-    FIXME( "(%p, %p): stub!\n", iface, scheduled );
+-    return E_NOTIMPL;
++    TRACE( "(%p, %p)\n", iface, scheduled );
++    return scheduled_toast_remove( scheduled );
+ }
+ 
+ static HRESULT WINAPI toast_notifier_GetScheduledToastNotifications( IToastNotifier *iface, IVectorView_ScheduledToastNotification **notifications )
+ {
+-    FIXME( "(%p, %p): stub!\n", iface, notifications );
+-    return E_NOTIMPL;
++    TRACE( "(%p, %p)\n", iface, notifications );
++    return scheduled_toast_list( notifications );
+ }
+ 
+ static const IToastNotifierVtbl toast_notifier_vtbl =
