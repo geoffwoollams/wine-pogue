@@ -1,0 +1,125 @@
+Subject: winhttp: WebSocket upgrades only on a 101 answer, pings with a payload, locked synchronous sends
+
+WinHttpWebSocketCompleteUpgrade handed out a WebSocket whatever the server answered, a refusal included. A ping's payload was left unread and taken for the next frame's header, which dropped the connection; it is now read and echoed in the pong. In synchronous mode the pongs sent by a receiving thread shared the frame buffer with the app's sends without a lock.
+
+diff --git a/dlls/winhttp/socket.c b/dlls/winhttp/socket.c
+index 03be9cd..af03667 100644
+--- a/dlls/winhttp/socket.c
++++ b/dlls/winhttp/socket.c
+@@ -120,6 +120,7 @@ HINTERNET WINAPI WinHttpWebSocketCompleteUpgrade( HINTERNET hrequest, DWORD_PTR
+     struct socket *socket;
+     struct request *request;
+     HINTERNET hsocket = NULL;
++    DWORD status = 0, size = sizeof(status);
+ 
+     TRACE( "%p, %Ix\n", hrequest, context );
+ 
+@@ -134,6 +135,15 @@ HINTERNET WINAPI WinHttpWebSocketCompleteUpgrade( HINTERNET hrequest, DWORD_PTR
+         SetLastError( ERROR_WINHTTP_INCORRECT_HANDLE_TYPE );
+         return NULL;
+     }
++    /* A server which refused the upgrade (401, 404 ...) sent an ordinary HTTP response: there is no WebSocket */
++    if (WinHttpQueryHeaders( hrequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, NULL, &status,
++                             &size, NULL ) && status != HTTP_STATUS_SWITCH_PROTOCOLS)
++    {
++        WARN( "not upgrading, the server answered %lu\n", status );
++        release_object( &request->hdr );
++        SetLastError( ERROR_WINHTTP_INVALID_SERVER_RESPONSE );
++        return NULL;
++    }
+     if (!(socket = calloc( 1, sizeof(*socket) )))
+     {
+         release_object( &request->hdr );
+@@ -546,7 +556,10 @@ DWORD WINAPI WinHttpWebSocketSend( HINTERNET hsocket, WINHTTP_WEB_SOCKET_BUFFER_
+     {
+         if (validate_buffer_type( type, socket->sending_fragment_type ))
+         {
++            /* the receive thread sends pongs through the same frame buffer */
++            AcquireSRWLockExclusive( &socket->send_lock );
+             ret = socket_send( socket, type, buf, len, NULL );
++            ReleaseSRWLockExclusive( &socket->send_lock );
+         }
+         else
+         {
+@@ -648,7 +661,7 @@ static void task_socket_send_pong( void *ctx, BOOL abort )
+     TRACE("running %p\n", ctx);
+ 
+     if (s->complete_async) complete_send_frame( socket, &s->ovr, NULL );
+-    else send_frame( socket, SOCKET_OPCODE_PONG, 0, NULL, 0, TRUE, NULL );
++    else send_frame( socket, SOCKET_OPCODE_PONG, 0, socket->ping_data, socket->ping_len, TRUE, NULL );
+ 
+     send_io_complete( socket );
+ }
+@@ -660,7 +673,12 @@ static DWORD socket_send_pong( struct socket *socket )
+     DWORD ret = 0;
+ 
+     if (!(socket->hdr.flags & WINHTTP_FLAG_ASYNC))
+-        return send_frame( socket, SOCKET_OPCODE_PONG, 0, NULL, 0, TRUE, NULL );
++    {
++        AcquireSRWLockExclusive( &socket->send_lock );
++        ret = send_frame( socket, SOCKET_OPCODE_PONG, 0, socket->ping_data, socket->ping_len, TRUE, NULL );
++        ReleaseSRWLockExclusive( &socket->send_lock );
++        return ret;
++    }
+ 
+     if (!(s = malloc( sizeof(*s) ))) return ERROR_OUTOFMEMORY;
+ 
+@@ -669,7 +687,7 @@ static DWORD socket_send_pong( struct socket *socket )
+     if (!async_send)
+     {
+         memset( &s->ovr, 0, sizeof(s->ovr) );
+-        if ((ret = send_frame( socket, SOCKET_OPCODE_PONG, 0, NULL, 0, TRUE, &s->ovr )) == WSA_IO_PENDING)
++        if ((ret = send_frame( socket, SOCKET_OPCODE_PONG, 0, socket->ping_data, socket->ping_len, TRUE, &s->ovr )) == WSA_IO_PENDING)
+         {
+             async_send = TRUE;
+             complete_async = TRUE;
+@@ -735,7 +753,22 @@ static DWORD handle_control_frame( struct socket *socket )
+     switch (socket->opcode)
+     {
+     case SOCKET_OPCODE_PING:
++    {
++        char data[sizeof(socket->ping_data)];
++        DWORD count = 0;
++
++        /* the payload has to be read here, or it is taken for the next frame's header */
++        if (socket->read_size > sizeof(data)) return ERROR_WINHTTP_INVALID_SERVER_RESPONSE;
++        if (socket->read_size && (ret = receive_bytes( socket, data, socket->read_size, &count, TRUE ))) return ret;
++        if (count != socket->read_size) return ERROR_WINHTTP_INVALID_SERVER_RESPONSE;
++
++        AcquireSRWLockExclusive( &socket->send_lock );
++        memcpy( socket->ping_data, data, count );
++        socket->ping_len = count;
++        ReleaseSRWLockExclusive( &socket->send_lock );
++        socket->read_size = 0;
+         return socket_send_pong( socket );
++    }
+ 
+     case SOCKET_OPCODE_PONG:
+         return socket_drain( socket );
+@@ -988,7 +1021,12 @@ static DWORD send_socket_shutdown( struct socket *socket, USHORT status, const v
+     if (socket->state < SOCKET_STATE_SHUTDOWN) socket->state = SOCKET_STATE_SHUTDOWN;
+ 
+     if (!(socket->hdr.flags & WINHTTP_FLAG_ASYNC))
+-        return send_frame( socket, SOCKET_OPCODE_CLOSE, status, reason, len, TRUE, NULL );
++    {
++        AcquireSRWLockExclusive( &socket->send_lock );
++        ret = send_frame( socket, SOCKET_OPCODE_CLOSE, status, reason, len, TRUE, NULL );
++        ReleaseSRWLockExclusive( &socket->send_lock );
++        return ret;
++    }
+ 
+     if (!(s = malloc( sizeof(*s) ))) return ERROR_OUTOFMEMORY;
+ 
+diff --git a/dlls/winhttp/winhttp_private.h b/dlls/winhttp/winhttp_private.h
+index 61601c7..bb901a4 100644
+--- a/dlls/winhttp/winhttp_private.h
++++ b/dlls/winhttp/winhttp_private.h
+@@ -326,6 +326,8 @@ struct socket
+     enum fragment_type sending_fragment_type;
+     enum fragment_type receiving_fragment_type;
+     BOOL last_receive_final;
++    char ping_data[125];     /* the last ping's payload, which its pong carries back */
++    unsigned int ping_len;
+ };
+ 
+ typedef void (*TASK_CALLBACK)( void *ctx, BOOL abort );

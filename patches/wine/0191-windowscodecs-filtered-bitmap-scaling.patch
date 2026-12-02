@@ -1,0 +1,162 @@
+Subject: windowscodecs: linear, cubic and Fant scaling for 8-bit formats
+
+Every mode scaled by nearest neighbour, so shrunken pictures and icons were jagged. Shrinking now averages the area each pixel covers and enlarging interpolates, weighting colours by alpha for straight-alpha formats.
+
+diff --git a/dlls/windowscodecs/scaler.c b/dlls/windowscodecs/scaler.c
+index 3710944..a127bb2 100644
+--- a/dlls/windowscodecs/scaler.c
++++ b/dlls/windowscodecs/scaler.c
+@@ -40,6 +40,7 @@ typedef struct BitmapScaler {
+     UINT src_width, src_height;
+     WICBitmapInterpolationMode mode;
+     UINT bpp;
++    BOOL straight_alpha;
+     void (*fn_get_required_source_rect)(struct BitmapScaler*,UINT,UINT,WICRect*);
+     void (*fn_copy_scanline)(struct BitmapScaler*,UINT,UINT,UINT,BYTE**,UINT,UINT,BYTE*);
+     CRITICAL_SECTION lock; /* must be held when initialized */
+@@ -203,6 +204,119 @@ static void NearestNeighbor_CopyScanline(BitmapScaler *This,
+     }
+ }
+ 
++/* The filtered modes, for formats made of 8-bit channels. Shrinking averages the source area each destination pixel
++ * covers; enlarging interpolates between the two nearest source pixels. All weights are whole numbers. */
++
++/* The source pixels behind destination index d along one axis: [*first, *last] */
++static void filter_span(UINT d, UINT dst_len, UINT src_len, UINT *first, UINT *last)
++{
++    if (src_len > dst_len)
++    {
++        *first = (UINT64)d * src_len / dst_len;
++        *last = ((UINT64)(d + 1) * src_len - 1) / dst_len;
++    }
++    else
++    {
++        INT64 centre = (INT64)(2 * (UINT64)d + 1) * src_len - dst_len;  /* in units of 1 / (2 * dst_len) */
++
++        *first = centre < 0 ? 0 : centre / (2 * (INT64)dst_len);
++        *last = centre < 0 ? 0 : min(*first + 1, src_len - 1);
++    }
++}
++
++/* The weight of source index i for destination index d; i is within filter_span() */
++static UINT64 filter_weight(UINT d, UINT i, UINT first, UINT last, UINT dst_len, UINT src_len)
++{
++    if (src_len > dst_len)
++    {
++        UINT64 start = max((UINT64)d * src_len, (UINT64)i * dst_len);
++        UINT64 end = min((UINT64)(d + 1) * src_len, (UINT64)(i + 1) * dst_len);
++
++        return end - start;
++    }
++    else
++    {
++        INT64 centre = (INT64)(2 * (UINT64)d + 1) * src_len - dst_len;
++        UINT64 fraction;
++
++        if (first == last) return 1;
++        fraction = centre - (INT64)first * 2 * dst_len;
++        return i == first ? 2 * (UINT64)dst_len - fraction : fraction;
++    }
++}
++
++static void Filtered_GetRequiredSourceRect(BitmapScaler *This,
++    UINT x, UINT y, WICRect *src_rect)
++{
++    UINT first_x, last_x, first_y, last_y;
++
++    filter_span(x, This->width, This->src_width, &first_x, &last_x);
++    filter_span(y, This->height, This->src_height, &first_y, &last_y);
++    src_rect->X = first_x;
++    src_rect->Y = first_y;
++    src_rect->Width = last_x - first_x + 1;
++    src_rect->Height = last_y - first_y + 1;
++}
++
++static void Filtered_CopyScanline(BitmapScaler *This,
++    UINT dst_x, UINT dst_y, UINT dst_width,
++    BYTE **src_data, UINT src_data_x, UINT src_data_y, BYTE *pbBuffer)
++{
++    UINT channels = This->bpp / 8;
++    UINT i, c, x, y, first_x, last_x, first_y, last_y;
++
++    filter_span(dst_y, This->height, This->src_height, &first_y, &last_y);
++
++    for (i = 0; i < dst_width; i++)
++    {
++        UINT64 sum[4] = {0}, total = 0, alpha = 0;
++        BYTE *dst = pbBuffer + channels * i;
++
++        filter_span(dst_x + i, This->width, This->src_width, &first_x, &last_x);
++
++        for (y = first_y; y <= last_y; y++)
++        {
++            UINT64 wy = filter_weight(dst_y, y, first_y, last_y, This->height, This->src_height);
++
++            for (x = first_x; x <= last_x; x++)
++            {
++                const BYTE *src = src_data[y - src_data_y] + channels * (x - src_data_x);
++                UINT64 w = wy * filter_weight(dst_x + i, x, first_x, last_x, This->width, This->src_width);
++
++                total += w;
++                if (This->straight_alpha)
++                {
++                    /* a transparent pixel's colour must not show through in the average */
++                    alpha += w * src[3];
++                    for (c = 0; c < 3; c++) sum[c] += w * src[3] * src[c];
++                }
++                else for (c = 0; c < channels; c++) sum[c] += w * src[c];
++            }
++        }
++
++        if (This->straight_alpha)
++        {
++            for (c = 0; c < 3; c++) dst[c] = alpha ? (sum[c] + alpha / 2) / alpha : 0;
++            dst[3] = (alpha + total / 2) / total;
++        }
++        else for (c = 0; c < channels; c++) dst[c] = (sum[c] + total / 2) / total;
++    }
++}
++
++static BOOL is_8bit_channel_format(const GUID *format, BOOL *straight_alpha)
++{
++    *straight_alpha = IsEqualGUID(format, &GUID_WICPixelFormat32bppBGRA) ||
++                      IsEqualGUID(format, &GUID_WICPixelFormat32bppRGBA);
++
++    return *straight_alpha ||
++           IsEqualGUID(format, &GUID_WICPixelFormat8bppGray) ||
++           IsEqualGUID(format, &GUID_WICPixelFormat24bppBGR) ||
++           IsEqualGUID(format, &GUID_WICPixelFormat24bppRGB) ||
++           IsEqualGUID(format, &GUID_WICPixelFormat32bppBGR) ||
++           IsEqualGUID(format, &GUID_WICPixelFormat32bppPBGRA) ||
++           IsEqualGUID(format, &GUID_WICPixelFormat32bppPRGBA);
++}
++
+ static HRESULT WINAPI BitmapScaler_CopyPixels(IWICBitmapScaler *iface,
+     const WICRect *prc, UINT cbStride, UINT cbBufferSize, BYTE *pbBuffer)
+ {
+@@ -347,7 +461,16 @@ static HRESULT WINAPI BitmapScaler_Initialize(IWICBitmapScaler *iface,
+         hr = get_pixelformat_bpp(&src_pixelformat, &This->bpp);
+     }
+ 
+-    if (SUCCEEDED(hr))
++    if (SUCCEEDED(hr) && (mode == WICBitmapInterpolationModeLinear || mode == WICBitmapInterpolationModeCubic ||
++        mode == WICBitmapInterpolationModeFant || mode == 4 /* HighQualityCubic */) &&
++        is_8bit_channel_format(&src_pixelformat, &This->straight_alpha))
++    {
++        IWICBitmapSource_AddRef(pISource);
++        This->source = pISource;
++        This->fn_get_required_source_rect = Filtered_GetRequiredSourceRect;
++        This->fn_copy_scanline = Filtered_CopyScanline;
++    }
++    else if (SUCCEEDED(hr))
+     {
+         switch (mode)
+         {
+@@ -527,6 +650,7 @@ HRESULT BitmapScaler_Create(IWICBitmapScaler **scaler)
+     This->src_height = 0;
+     This->mode = 0;
+     This->bpp = 0;
++    This->straight_alpha = FALSE;
+     InitializeCriticalSectionEx(&This->lock, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO);
+     This->lock.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": BitmapScaler.lock");
+ 

@@ -1,0 +1,573 @@
+/* The file pickers, access lists, known folders, MessageWebSocket (against server.py), filtered WIC scaling and an
+ * AES-GCM size query. Built with build.sh, run with run.sh. */
+#define COBJMACROS
+#include <stdio.h>
+#include <windows.h>
+#include <initguid.h>
+#include <winstring.h>
+#include <roapi.h>
+#include <activation.h>
+#include <wincodec.h>
+#include <bcrypt.h>
+#include <winhttp.h>
+#define WIDL_using_Windows_Foundation
+#define WIDL_using_Windows_Foundation_Collections
+#define WIDL_using_Windows_Networking_Sockets
+#define WIDL_using_Windows_Storage
+#define WIDL_using_Windows_Storage_AccessCache
+#define WIDL_using_Windows_Storage_Pickers
+#define WIDL_using_Windows_Storage_Streams
+#include <windows.storage.h>
+#include <windows.networking.sockets.h>
+#include <robuffer.h>
+
+static int failures, checks;
+#define CHECK( cond ) do { checks++; if (!(cond)) { printf( "FAIL line %d: %s\n", __LINE__, #cond ); failures++; } } while (0)
+#define OK( expr ) do { HRESULT hr_ = (expr); checks++; if (FAILED(hr_)) { printf( "FAIL line %d: %s gave %#lx\n", __LINE__, #expr, hr_ ); failures++; } } while (0)
+
+static HSTRING hs( const WCHAR *s ) { HSTRING h; WindowsCreateString( s, wcslen( s ), &h ); return h; }
+static const WCHAR *raw( HSTRING s ) { return WindowsGetStringRawBuffer( s, NULL ); }
+
+static void *activate( const WCHAR *name, const GUID *iid )
+{
+    IInspectable *obj = NULL;
+    void *ret = NULL;
+    HRESULT hr = RoActivateInstance( hs( name ), &obj );
+    if (SUCCEEDED(hr)) { hr = IInspectable_QueryInterface( obj, iid, &ret ); IInspectable_Release( obj ); }
+    if (FAILED(hr)) { printf( "FAIL activate %ls: %#lx\n", name, hr ); failures++; ExitProcess( 1 ); }
+    return ret;
+}
+
+static void *factory( const WCHAR *name, const GUID *iid )
+{
+    void *ret = NULL;
+    HRESULT hr = RoGetActivationFactory( hs( name ), iid, &ret );
+    if (FAILED(hr)) { printf( "FAIL factory %ls: %#lx\n", name, hr ); failures++; ExitProcess( 1 ); }
+    return ret;
+}
+
+static AsyncStatus wait_status( void *op, HRESULT *error )
+{
+    IAsyncInfo *info = NULL;
+    AsyncStatus status = Started;
+    int i;
+    *error = E_FAIL;
+    if (FAILED(IUnknown_QueryInterface( (IUnknown *)op, &IID_IAsyncInfo, (void **)&info ))) return Error;
+    for (i = 0; i < 1000 && status == Started; i++) { Sleep( 10 ); IAsyncInfo_get_Status( info, &status ); }
+    IAsyncInfo_get_ErrorCode( info, error );
+    IAsyncInfo_Release( info );
+    return status;
+}
+
+static HRESULT wait_async( void *op )
+{
+    HRESULT error;
+    AsyncStatus status = wait_status( op, &error );
+    return status == Completed ? S_OK : (FAILED(error) ? error : E_FAIL);
+}
+
+static const WCHAR *item_path( void *object )
+{
+    static WCHAR path[MAX_PATH];
+    IStorageItem *item = NULL;
+    HSTRING s = NULL;
+    path[0] = 0;
+    if (!object || FAILED(IUnknown_QueryInterface( (IUnknown *)object, &IID_IStorageItem, (void **)&item ))) return path;
+    IStorageItem_get_Path( item, &s );
+    lstrcpynW( path, raw( s ), MAX_PATH );
+    IStorageItem_Release( item );
+    return path;
+}
+
+static void test_pickers( const WCHAR *dir )
+{
+    IFileOpenPicker *open = activate( L"Windows.Storage.Pickers.FileOpenPicker", &IID_IFileOpenPicker );
+    IFileSavePicker *save = activate( L"Windows.Storage.Pickers.FileSavePicker", &IID_IFileSavePicker );
+    IFolderPicker *folder_picker = activate( L"Windows.Storage.Pickers.FolderPicker", &IID_IFolderPicker );
+    IVector_HSTRING *types = NULL;
+    IIterable_HSTRING *iterable = NULL;
+    IIterator_HSTRING *iterator = NULL;
+    IMap_HSTRING_IVector_HSTRING *choices = NULL;
+    IAsyncOperation_StorageFile *file_op = NULL;
+    IAsyncOperation_StorageFolder *folder_op = NULL;
+    IAsyncOperation_IVectorView_StorageFile *files_op = NULL;
+    IVectorView_StorageFile *files = NULL;
+    IStorageFile *file = NULL;
+    IStorageFolder *folder = NULL;
+    WCHAR path[MAX_PATH], saved[MAX_PATH];
+    HSTRING s = NULL;
+    boolean flag;
+    UINT32 size = 0;
+
+    OK( IFileOpenPicker_get_FileTypeFilter( open, &types ) );
+    OK( IVector_HSTRING_Append( types, hs( L".png" ) ) );
+    OK( IVector_HSTRING_Append( types, hs( L".txt" ) ) );
+    OK( IVector_HSTRING_get_Size( types, &size ) );
+    CHECK( size == 2 );
+    OK( IVector_HSTRING_QueryInterface( types, &IID_IIterable_HSTRING, (void **)&iterable ) );
+    OK( IIterable_HSTRING_First( iterable, &iterator ) );
+    OK( IIterator_HSTRING_get_Current( iterator, &s ) );
+    CHECK( !wcscmp( raw( s ), L".png" ) );
+    OK( IIterator_HSTRING_MoveNext( iterator, &flag ) );
+    CHECK( flag );
+    OK( IIterator_HSTRING_MoveNext( iterator, &flag ) );
+    CHECK( !flag );
+    CHECK( IVector_HSTRING_GetAt( types, 2, &s ) == E_BOUNDS );
+
+    swprintf( path, MAX_PATH, L"%s\\picked.txt", dir );
+    CloseHandle( CreateFileW( path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL ) );
+
+    SetEnvironmentVariableW( L"WINE_UWP_PICKER_AUTO", path );
+    OK( IFileOpenPicker_PickSingleFileAsync( open, &file_op ) );
+    OK( wait_async( file_op ) );
+    OK( IAsyncOperation_StorageFile_GetResults( file_op, &file ) );
+    CHECK( !wcsicmp( item_path( file ), path ) );
+    OK( IFileOpenPicker_PickMultipleFilesAsync( open, &files_op ) );
+    OK( wait_async( files_op ) );
+    OK( IAsyncOperation_IVectorView_StorageFile_GetResults( files_op, &files ) );
+    OK( IVectorView_StorageFile_get_Size( files, &size ) );
+    CHECK( size == 1 );
+
+    SetEnvironmentVariableW( L"WINE_UWP_PICKER_AUTO", L"cancel" );
+    file = (void *)1;
+    OK( IFileOpenPicker_PickSingleFileAsync( open, &file_op ) );
+    OK( wait_async( file_op ) );
+    OK( IAsyncOperation_StorageFile_GetResults( file_op, &file ) );
+    CHECK( !file );
+    OK( IFileOpenPicker_PickMultipleFilesAsync( open, &files_op ) );
+    OK( wait_async( files_op ) );
+    OK( IAsyncOperation_IVectorView_StorageFile_GetResults( files_op, &files ) );
+    OK( IVectorView_StorageFile_get_Size( files, &size ) );
+    CHECK( size == 0 );
+
+    OK( IFileSavePicker_get_FileTypeChoices( save, &choices ) );
+    OK( IMap_HSTRING_IVector_HSTRING_Insert( choices, hs( L"Text" ), types, &flag ) );
+    CHECK( !flag );
+    OK( IMap_HSTRING_IVector_HSTRING_get_Size( choices, &size ) );
+    CHECK( size == 1 );
+    OK( IFileSavePicker_put_SuggestedFileName( save, hs( L"world" ) ) );
+    swprintf( saved, MAX_PATH, L"%s\\saved.txt", dir );
+    DeleteFileW( saved );
+    SetEnvironmentVariableW( L"WINE_UWP_PICKER_AUTO", saved );
+    OK( IFileSavePicker_PickSaveFileAsync( save, &file_op ) );
+    OK( wait_async( file_op ) );
+    OK( IAsyncOperation_StorageFile_GetResults( file_op, &file ) );
+    CHECK( GetFileAttributesW( saved ) != INVALID_FILE_ATTRIBUTES );
+    CHECK( !wcsicmp( item_path( file ), saved ) );
+
+    SetEnvironmentVariableW( L"WINE_UWP_PICKER_AUTO", dir );
+    OK( IFolderPicker_PickSingleFolderAsync( folder_picker, &folder_op ) );
+    OK( wait_async( folder_op ) );
+    OK( IAsyncOperation_StorageFolder_GetResults( folder_op, &folder ) );
+    CHECK( !wcsicmp( item_path( folder ), dir ) );
+    SetEnvironmentVariableW( L"WINE_UWP_PICKER_AUTO", NULL );
+}
+
+/* each dialog is opened for a moment and cancelled through IAsyncInfo */
+static void test_dialogs(void)
+{
+    IFileOpenPicker *open = activate( L"Windows.Storage.Pickers.FileOpenPicker", &IID_IFileOpenPicker );
+    IFileSavePicker *save = activate( L"Windows.Storage.Pickers.FileSavePicker", &IID_IFileSavePicker );
+    IFolderPicker *folder = activate( L"Windows.Storage.Pickers.FolderPicker", &IID_IFolderPicker );
+    IVector_HSTRING *types = NULL;
+    IMap_HSTRING_IVector_HSTRING *choices = NULL;
+    void *ops[4] = {0};
+    boolean flag;
+    HRESULT error;
+    int i;
+
+    IFileOpenPicker_get_FileTypeFilter( open, &types );
+    IVector_HSTRING_Append( types, hs( L".png" ) );
+    IFileOpenPicker_put_SuggestedStartLocation( open, PickerLocationId_PicturesLibrary );
+    IFileOpenPicker_put_CommitButtonText( open, hs( L"Import" ) );
+    IFileSavePicker_get_FileTypeChoices( save, &choices );
+    IMap_HSTRING_IVector_HSTRING_Insert( choices, hs( L"Image" ), types, &flag );
+    IFileSavePicker_put_DefaultFileExtension( save, hs( L".png" ) );
+
+    for (i = 0; i < 4; i++)
+    {
+        IAsyncInfo *info = NULL;
+        AsyncStatus status;
+
+        if (i == 0) OK( IFileOpenPicker_PickSingleFileAsync( open, (void *)&ops[i] ) );
+        if (i == 1) OK( IFileOpenPicker_PickMultipleFilesAsync( open, (void *)&ops[i] ) );
+        if (i == 2) OK( IFileSavePicker_PickSaveFileAsync( save, (void *)&ops[i] ) );
+        if (i == 3) OK( IFolderPicker_PickSingleFolderAsync( folder, (void *)&ops[i] ) );
+        Sleep( 1500 );
+        IUnknown_QueryInterface( (IUnknown *)ops[i], &IID_IAsyncInfo, (void **)&info );
+        IAsyncInfo_get_Status( info, &status );
+        CHECK( status == Started );   /* the dialog is up */
+        IAsyncInfo_Cancel( info );
+        status = wait_status( ops[i], &error );
+        CHECK( status == Canceled );
+        printf( "dialog %d: status %d\n", i, status );
+        IAsyncInfo_Release( info );
+    }
+}
+
+static void test_access_lists( const WCHAR *dir )
+{
+    IStorageApplicationPermissionsStatics *statics = factory( L"Windows.Storage.AccessCache.StorageApplicationPermissions",
+                                                              &IID_IStorageApplicationPermissionsStatics );
+    IFileOpenPicker *open = activate( L"Windows.Storage.Pickers.FileOpenPicker", &IID_IFileOpenPicker );
+    IStorageItemAccessList *future = NULL, *recent_list = NULL;
+    IStorageItemMostRecentlyUsedList *recent = NULL;
+    IAsyncOperation_StorageFile *pick = NULL, *get = NULL;
+    IAsyncOperation_StorageFolder *get_folder = NULL;
+    IVectorView_AccessListEntry *entries = NULL;
+    struct AccessListEntry entry;
+    IStorageFile *file = NULL, *again = NULL;
+    IStorageFolder *folder = NULL;
+    IStorageItem *item = NULL;
+    HSTRING token = NULL;
+    WCHAR path[MAX_PATH];
+    UINT32 size = 0, i;
+    boolean flag = FALSE;
+
+    swprintf( path, MAX_PATH, L"%s\\picked.txt", dir );
+    SetEnvironmentVariableW( L"WINE_UWP_PICKER_AUTO", path );
+    IFileOpenPicker_PickSingleFileAsync( open, &pick );
+    wait_async( pick );
+    IAsyncOperation_StorageFile_GetResults( pick, &file );
+    IStorageFile_QueryInterface( file, &IID_IStorageItem, (void **)&item );
+    SetEnvironmentVariableW( L"WINE_UWP_PICKER_AUTO", NULL );
+
+    OK( IStorageApplicationPermissionsStatics_get_FutureAccessList( statics, &future ) );
+    OK( IStorageItemAccessList_Clear( future ) );
+    OK( IStorageItemAccessList_Add( future, item, hs( L"my world" ), &token ) );
+    OK( IStorageItemAccessList_ContainsItem( future, token, &flag ) );
+    CHECK( flag );
+    OK( IStorageItemAccessList_GetFileAsync( future, token, &get ) );
+    OK( wait_async( get ) );
+    OK( IAsyncOperation_StorageFile_GetResults( get, &again ) );
+    CHECK( !wcsicmp( item_path( again ), path ) );
+    OK( IStorageItemAccessList_GetFolderAsync( future, token, &get_folder ) );
+    CHECK( wait_async( get_folder ) == E_INVALIDARG );   /* it is a file */
+    OK( IStorageItemAccessList_get_Entries( future, &entries ) );
+    OK( IVectorView_AccessListEntry_get_Size( entries, &size ) );
+    CHECK( size == 1 );
+    OK( IVectorView_AccessListEntry_GetAt( entries, 0, &entry ) );
+    CHECK( !wcscmp( raw( entry.Metadata ), L"my world" ) );
+    OK( IStorageItemAccessList_AddOrReplaceOverloadDefaultMetadata( future, hs( L"mine\\token" ), item ) );
+    OK( IStorageItemAccessList_ContainsItem( future, hs( L"mine\\token" ), &flag ) );
+    CHECK( flag );
+    OK( IStorageItemAccessList_Remove( future, token ) );
+    OK( IStorageItemAccessList_ContainsItem( future, token, &flag ) );
+    CHECK( !flag );
+    OK( IStorageItemAccessList_GetFileAsync( future, token, &get ) );
+    CHECK( wait_async( get ) == E_INVALIDARG );
+    OK( IStorageItemAccessList_Clear( future ) );
+
+    OK( IStorageApplicationPermissionsStatics_get_MostRecentlyUsedList( statics, &recent ) );
+    OK( IStorageItemMostRecentlyUsedList_QueryInterface( recent, &IID_IStorageItemAccessList, (void **)&recent_list ) );
+    OK( IStorageItemAccessList_Clear( recent_list ) );
+    for (i = 0; i < 30; i++) OK( IStorageItemAccessList_AddOverloadDefaultMetadata( recent_list, item, &token ) );
+    OK( IStorageItemAccessList_get_Entries( recent_list, &entries ) );
+    OK( IVectorView_AccessListEntry_get_Size( entries, &size ) );
+    CHECK( size == 25 );   /* the oldest drop off */
+    OK( IStorageItemAccessList_Clear( recent_list ) );
+
+    {
+        IKnownFoldersStatics *known = factory( L"Windows.Storage.KnownFolders", &IID_IKnownFoldersStatics );
+        OK( IKnownFoldersStatics_get_PicturesLibrary( known, &folder ) );
+        printf( "pictures library: %ls\n", item_path( folder ) );
+        CHECK( GetFileAttributesW( item_path( folder ) ) & FILE_ATTRIBUTE_DIRECTORY );
+        CHECK( IKnownFoldersStatics_get_RemovableDevices( known, &folder ) == E_ACCESSDENIED );
+    }
+}
+
+/* delegates: Invoke( sender, args ) is slot 3 */
+struct handler { const void *const *vtbl; LONG ref; };
+static HRESULT WINAPI h_qi( struct handler *h, REFIID iid, void **out ) { *out = h; InterlockedIncrement( &h->ref ); return S_OK; }
+static ULONG WINAPI h_addref( struct handler *h ) { return InterlockedIncrement( &h->ref ); }
+static ULONG WINAPI h_release( struct handler *h ) { return InterlockedDecrement( &h->ref ); }
+
+static HANDLE message_event, closed_event;
+static char received[70000];
+static UINT32 received_len;
+static BOOL read_with_stream;
+static SocketMessageType received_type;
+static UINT16 closed_code;
+static WCHAR closed_reason[128];
+
+static void *buffer_bytes( IBuffer *buffer )
+{
+    IBufferByteAccess *access = NULL;
+    BYTE *bytes = NULL;
+    IBuffer_QueryInterface( buffer, &IID_IBufferByteAccess, (void **)&access );
+    IBufferByteAccess_Buffer( access, &bytes );
+    IBufferByteAccess_Release( access );
+    return bytes;
+}
+
+static IBuffer *make_buffer( const void *data, UINT32 size )
+{
+    IBufferFactory *f = factory( L"Windows.Storage.Streams.Buffer", &IID_IBufferFactory );
+    IBuffer *buffer = NULL;
+    IBufferFactory_Create( f, size ? size : 1, &buffer );
+    if (data) { memcpy( buffer_bytes( buffer ), data, size ); IBuffer_put_Length( buffer, size ); }
+    return buffer;
+}
+
+static HRESULT WINAPI on_message( struct handler *h, void *sender, IMessageWebSocketMessageReceivedEventArgs *args )
+{
+    IMessageWebSocketMessageReceivedEventArgs_get_MessageType( args, &received_type );
+    received_len = 0;
+    if (read_with_stream)
+    {
+        IInputStream *stream = NULL;
+        IAsyncOperationWithProgress_IBuffer_UINT32 *op = NULL;
+        IBuffer *buffer = make_buffer( NULL, sizeof(received) ), *result = NULL;
+        OK( IMessageWebSocketMessageReceivedEventArgs_GetDataStream( args, &stream ) );
+        OK( IInputStream_ReadAsync( stream, buffer, sizeof(received), InputStreamOptions_None, &op ) );
+        OK( wait_async( op ) );
+        OK( IAsyncOperationWithProgress_IBuffer_UINT32_GetResults( op, &result ) );
+        IBuffer_get_Length( result, &received_len );
+        memcpy( received, buffer_bytes( result ), received_len );
+    }
+    else
+    {
+        IDataReader *reader = NULL;
+        OK( IMessageWebSocketMessageReceivedEventArgs_GetDataReader( args, &reader ) );
+        if (reader)
+        {
+            IDataReader_get_UnconsumedBufferLength( reader, &received_len );
+            if (received_len <= sizeof(received)) IDataReader_ReadBytes( reader, received_len, (BYTE *)received );
+            IDataReader_Release( reader );
+        }
+    }
+    SetEvent( message_event );
+    return S_OK;
+}
+
+static HRESULT WINAPI on_closed( struct handler *h, void *sender, IWebSocketClosedEventArgs *args )
+{
+    HSTRING reason = NULL;
+    IWebSocketClosedEventArgs_get_Code( args, &closed_code );
+    IWebSocketClosedEventArgs_get_Reason( args, &reason );
+    lstrcpynW( closed_reason, raw( reason ), 128 );
+    SetEvent( closed_event );
+    return S_OK;
+}
+
+static const void *const message_vtbl[] = { h_qi, h_addref, h_release, on_message };
+static const void *const closed_vtbl[] = { h_qi, h_addref, h_release, on_closed };
+static struct handler message_handler = { message_vtbl, 1 }, closed_handler = { closed_vtbl, 1 };
+
+static IUriRuntimeClass *make_uri( const WCHAR *string )
+{
+    IUriRuntimeClassFactory *f = factory( L"Windows.Foundation.Uri", &IID_IUriRuntimeClassFactory );
+    IUriRuntimeClass *uri = NULL;
+    OK( IUriRuntimeClassFactory_CreateUri( f, hs( string ), &uri ) );
+    return uri;
+}
+
+static IMessageWebSocket *new_socket( IWebSocket **web )
+{
+    IMessageWebSocket *socket = activate( L"Windows.Networking.Sockets.MessageWebSocket", &IID_IMessageWebSocket );
+    OK( IMessageWebSocket_QueryInterface( socket, &IID_IWebSocket, (void **)web ) );
+    return socket;
+}
+
+static HRESULT try_connect( const WCHAR *url )
+{
+    IWebSocket *web = NULL;
+    IAsyncAction *action = NULL;
+    HRESULT hr;
+    new_socket( &web );
+    if (FAILED(hr = IWebSocket_ConnectAsync( web, make_uri( url ), &action ))) return hr;
+    return wait_async( action );
+}
+
+static void send_bytes_and_wait( IOutputStream *out, const void *data, UINT32 size )
+{
+    IAsyncOperationWithProgress_UINT32_UINT32 *op = NULL;
+    UINT32 sent = 0;
+    OK( IOutputStream_WriteAsync( out, make_buffer( data, size ), &op ) );
+    OK( wait_async( op ) );
+    OK( IAsyncOperationWithProgress_UINT32_UINT32_GetResults( op, &sent ) );
+    CHECK( sent == size );
+    CHECK( WaitForSingleObject( message_event, 5000 ) == WAIT_OBJECT_0 );
+}
+
+static void test_websocket( int port )
+{
+    static char large[60000];
+    IMessageWebSocket *socket;
+    IMessageWebSocketControl *control = NULL;
+    IWebSocketControl *base_control = NULL;
+    IWebSocketInformation *information = NULL;
+    IVector_HSTRING *protocols = NULL;
+    IWebSocket *web = NULL;
+    IOutputStream *out = NULL;
+    IAsyncAction *action = NULL;
+    EventRegistrationToken token;
+    WCHAR url[128];
+    HSTRING protocol = NULL;
+    UINT32 i;
+
+    message_event = CreateEventW( NULL, FALSE, FALSE, NULL );
+    closed_event = CreateEventW( NULL, FALSE, FALSE, NULL );
+
+    socket = new_socket( &web );
+    OK( IMessageWebSocket_get_Control( socket, &control ) );
+    OK( IMessageWebSocketControl_put_MessageType( control, SocketMessageType_Utf8 ) );
+    OK( IMessageWebSocketControl_QueryInterface( control, &IID_IWebSocketControl, (void **)&base_control ) );
+    OK( IWebSocketControl_get_SupportedProtocols( base_control, &protocols ) );
+    OK( IVector_HSTRING_Append( protocols, hs( L"chat" ) ) );
+    OK( IWebSocket_SetRequestHeader( web, hs( L"X-Test" ), hs( L"hello" ) ) );
+    CHECK( IWebSocket_SetRequestHeader( web, hs( L"X-Test" ), hs( L"a\r\nb" ) ) == E_INVALIDARG );
+    OK( IMessageWebSocket_add_MessageReceived( socket, (void *)&message_handler, &token ) );
+    OK( IWebSocket_add_Closed( web, (void *)&closed_handler, &token ) );
+    swprintf( url, 128, L"ws://127.0.0.1:%d/echo?a=1", port );
+    OK( IWebSocket_ConnectAsync( web, make_uri( url ), &action ) );
+    OK( wait_async( action ) );
+    CHECK( IWebSocket_ConnectAsync( web, make_uri( url ), &action ) == E_ILLEGAL_METHOD_CALL );
+    OK( IMessageWebSocket_get_Information( socket, &information ) );
+    OK( IWebSocketInformation_get_Protocol( information, &protocol ) );
+    CHECK( !wcscmp( raw( protocol ), L"chat" ) );
+    OK( IWebSocket_get_OutputStream( web, &out ) );
+
+    send_bytes_and_wait( out, "hello", 5 );
+    CHECK( received_len == 5 && !memcmp( received, "hello", 5 ) );
+    CHECK( received_type == SocketMessageType_Utf8 );
+    send_bytes_and_wait( out, "header", 6 );
+    CHECK( received_len == 5 && !memcmp( received, "hello", 5 ) );
+    send_bytes_and_wait( out, "fragments", 9 );
+    CHECK( received_len == 7 && !memcmp( received, "one two", 7 ) );
+
+    read_with_stream = TRUE;
+    OK( IMessageWebSocketControl_put_MessageType( control, SocketMessageType_Binary ) );
+    for (i = 0; i < sizeof(large); i++) large[i] = i * 7;
+    send_bytes_and_wait( out, large, sizeof(large) );
+    CHECK( received_len == sizeof(large) && !memcmp( received, large, sizeof(large) ) );
+    CHECK( received_type == SocketMessageType_Binary );
+    read_with_stream = FALSE;
+    for (i = 0; i < 200; i++)
+    {
+        send_bytes_and_wait( out, large, 100 + i );
+        if (received_len != 100 + i) break;
+    }
+    CHECK( i == 200 );
+
+    /* the server closes */
+    OK( IMessageWebSocketControl_put_MessageType( control, SocketMessageType_Utf8 ) );
+    {
+        IAsyncOperationWithProgress_UINT32_UINT32 *op = NULL;
+        OK( IOutputStream_WriteAsync( out, make_buffer( "close", 5 ), &op ) );
+    }
+    CHECK( WaitForSingleObject( closed_event, 5000 ) == WAIT_OBJECT_0 );
+    CHECK( closed_code == 1000 && !wcscmp( closed_reason, L"bye" ) );
+
+    /* the app closes; no events come after that */
+    socket = new_socket( &web );
+    OK( IWebSocket_add_Closed( web, (void *)&closed_handler, &token ) );
+    OK( IWebSocket_ConnectAsync( web, make_uri( url ), &action ) );
+    OK( wait_async( action ) );
+    OK( IWebSocket_CloseWithStatus( web, 1000, hs( L"done" ) ) );
+    CHECK( WaitForSingleObject( closed_event, 1000 ) == WAIT_TIMEOUT );
+    IWebSocket_Release( web );
+    IMessageWebSocket_Release( socket );
+
+    swprintf( url, 128, L"ws://127.0.0.1:%d/refuse", port );
+    CHECK( try_connect( url ) == (HRESULT)0x80190191 );   /* HTTP_E_STATUS_DENIED */
+    swprintf( url, 128, L"ws://127.0.0.1:%d/redirect", port );
+    CHECK( try_connect( url ) == (HRESULT)0x8019012e );   /* not followed */
+    CHECK( try_connect( L"wss://rta.xboxlive.com/connect" ) == (HRESULT)0x80072ee7 );
+    CHECK( try_connect( L"wss://RTA.XboxLive.com./connect" ) == (HRESULT)0x80072ee7 );
+    CHECK( try_connect( L"wss://login.live.com/" ) == (HRESULT)0x80072ee7 );
+    CHECK( try_connect( L"http://127.0.0.1/" ) == E_INVALIDARG );
+    SetEnvironmentVariableW( L"WINE_UWP_OFFLINE", L"1" );
+    CHECK( try_connect( L"ws://example.invalid/" ) == (HRESULT)0x80072ee7 );
+    SetEnvironmentVariableW( L"WINE_UWP_OFFLINE", NULL );
+}
+
+/* WinHTTP: no WebSocket out of a refused upgrade */
+static void test_winhttp( int port )
+{
+    HINTERNET session = WinHttpOpen( NULL, WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0 );
+    HINTERNET connection = WinHttpConnect( session, L"127.0.0.1", port, 0 );
+    HINTERNET request = WinHttpOpenRequest( connection, L"GET", L"/refuse", NULL, NULL, NULL, 0 );
+
+    CHECK( WinHttpSetOption( request, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, NULL, 0 ) );
+    CHECK( WinHttpSendRequest( request, NULL, 0, NULL, 0, 0, 0 ) );
+    CHECK( WinHttpReceiveResponse( request, NULL ) );
+    CHECK( !WinHttpWebSocketCompleteUpgrade( request, 0 ) );
+    WinHttpCloseHandle( request );
+    WinHttpCloseHandle( connection );
+    WinHttpCloseHandle( session );
+}
+
+static void test_scaler(void)
+{
+    /* 4x2 BGRA: left half opaque black and white, right half a transparent red beside opaque blue */
+    static BYTE pixels[2][4][4] =
+    {
+        { {0,0,0,255}, {255,255,255,255}, {0,0,255,0}, {255,0,0,255} },
+        { {0,0,0,255}, {255,255,255,255}, {0,0,255,0}, {255,0,0,255} },
+    };
+    IWICImagingFactory *wic = NULL;
+    IWICBitmap *bitmap = NULL;
+    IWICBitmapScaler *scaler = NULL;
+    BYTE out[32 * 4];
+
+    OK( CoCreateInstance( &CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER, &IID_IWICImagingFactory, (void **)&wic ) );
+    OK( IWICImagingFactory_CreateBitmapFromMemory( wic, 4, 2, &GUID_WICPixelFormat32bppBGRA, 16, sizeof(pixels),
+                                                   (BYTE *)pixels, &bitmap ) );
+    OK( IWICImagingFactory_CreateBitmapScaler( wic, &scaler ) );
+    OK( IWICBitmapScaler_Initialize( scaler, (IWICBitmapSource *)bitmap, 2, 1, WICBitmapInterpolationModeFant ) );
+    OK( IWICBitmapScaler_CopyPixels( scaler, NULL, 8, 8, out ) );
+    CHECK( out[0] == 128 && out[1] == 128 && out[2] == 128 && out[3] == 255 );   /* grey */
+    CHECK( out[4] == 255 && out[5] == 0 && out[6] == 0 && out[7] == 128 );       /* blue: the clear red stays out */
+    IWICBitmapScaler_Release( scaler );
+
+    OK( IWICImagingFactory_CreateBitmapScaler( wic, &scaler ) );
+    OK( IWICBitmapScaler_Initialize( scaler, (IWICBitmapSource *)bitmap, 8, 4, WICBitmapInterpolationModeLinear ) );
+    OK( IWICBitmapScaler_CopyPixels( scaler, NULL, 32, sizeof(out), out ) );
+    CHECK( out[0] == 0 && out[3] == 255 );
+    CHECK( out[4] > 0 && out[4] < 255 );   /* interpolated */
+}
+
+static void test_gcm(void)
+{
+    BCRYPT_ALG_HANDLE alg;
+    BCRYPT_KEY_HANDLE key;
+    BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO info;
+    UCHAR secret[16] = {0}, nonce[12] = {0}, tag[16], plain[20] = "twenty bytes of text", cipher[20];
+    ULONG size = 0;
+
+    CHECK( !BCryptOpenAlgorithmProvider( &alg, BCRYPT_AES_ALGORITHM, NULL, 0 ) );
+    CHECK( !BCryptSetProperty( alg, BCRYPT_CHAINING_MODE, (UCHAR *)BCRYPT_CHAIN_MODE_GCM, sizeof(BCRYPT_CHAIN_MODE_GCM), 0 ) );
+    CHECK( !BCryptGenerateSymmetricKey( alg, &key, NULL, 0, secret, sizeof(secret), 0 ) );
+    memset( &info, 0, sizeof(info) );
+    info.cbSize = sizeof(info); info.dwInfoVersion = BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION;
+    info.pbNonce = nonce; info.cbNonce = sizeof(nonce); info.pbTag = tag; info.cbTag = sizeof(tag);
+    CHECK( !BCryptEncrypt( key, plain, sizeof(plain), &info, NULL, 0, NULL, 0, &size, 0 ) );
+    CHECK( size == sizeof(plain) );
+    CHECK( !BCryptEncrypt( key, plain, sizeof(plain), &info, NULL, 0, cipher, sizeof(cipher), &size, 0 ) );
+    BCryptDestroyKey( key );
+    BCryptCloseAlgorithmProvider( alg, 0 );
+}
+
+int main( int argc, char **argv )
+{
+    int port = argc > 1 ? atoi( argv[1] ) : 0;
+    WCHAR dir[MAX_PATH];
+
+    setvbuf( stdout, NULL, _IONBF, 0 );
+    RoInitialize( RO_INIT_MULTITHREADED );
+    GetTempPathW( MAX_PATH, dir );
+    wcscat( dir, L"uwp-test" );
+    CreateDirectoryW( dir, NULL );
+
+    printf( "scaler\n" ); test_scaler();
+    printf( "gcm\n" ); test_gcm();
+    printf( "pickers\n" ); test_pickers( dir );
+    printf( "access lists and known folders\n" ); test_access_lists( dir );
+    printf( "winhttp\n" ); test_winhttp( port );
+    printf( "websocket\n" ); test_websocket( port );
+    if (argc > 2) { printf( "dialogs\n" ); test_dialogs(); }
+
+    printf( "%d checks, %d failures\n", checks, failures );
+    return failures != 0;
+}
