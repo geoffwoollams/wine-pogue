@@ -24,8 +24,12 @@
 # --update-all) keeps it. --switch PACKAGE-NAME SLOT sets the app up again from the folder that slot was set up from.
 # --update-all sets up every app already in the prefix again, from the folders they were set up from (without the file
 # check or the launcher question): what an upgraded Wine build needs, and what fetch-release.sh runs.
-set -euo pipefail
+set -Eeuo pipefail
 source "$(dirname "$0")/common.sh"
+# A step that fails without a message of its own would otherwise leave whatever was printed last as the only clue (often
+# a graphics driver's start-up notice, "MESA-INTEL: warning: Ivy Bridge Vulkan support is incomplete"): name it instead
+# (a function's "return 1" has said why already)
+trap 'rc=$?; case "$BASH_COMMAND" in return*) ;; *) echo "error: setup-prefix.sh stopped at line $LINENO: \"$BASH_COMMAND\" failed (exit status $rc)" >&2 ;; esac' ERR
 
 PKG_DIR="" VCLIBS="" FRAMEWORK_SRC=() VERIFY=0 SHORTCUT=ask UPDATE_ALL=0 OWN_PREFIX="" DOWNLOAD=1 SLOT="" SWITCH=""
 while [ $# -gt 0 ]; do
@@ -133,7 +137,7 @@ export WINEDEBUG=-all WINEDLLOVERRIDES="mscoree,mshtml=d"
 if [ ! -f "$PREFIX/system.reg" ]; then
     info "Creating Wine prefix in $PREFIX"
     mkdir -p "$PREFIX"
-    wineboot -i >/dev/null 2>&1
+    wineboot -i >/dev/null 2>&1 || die "Wine could not create the prefix in $PREFIX (run WINEPREFIX=\"$PREFIX\" $WINE_ROOT/bin/wineboot -i to see why)"
     wineserver -w
     touch "$PREFIX/.wine-uwp"   # made by wine-uwp
 fi
@@ -276,7 +280,7 @@ printf '%s\n%s\n%s\n%s\n' "$PKG_DIR" "" "$OWN_PREFIX" "$SLOT" > "$SOURCES/$PKG_N
 
 info "Registering WinRT classes"
 register_app "$PKG_NAME" "$PKG_DIR"
-strip_timezone_mui
+strip_timezone_mui || echo "warning: could not take the MUI names out of the time zones: some Unity (IL2CPP) apps may stay black" >&2
 
 # A launcher: ~/.local/share/applications/wine-uwp-<package>.desktop (the menu) and a copy on the desktop, with the app's
 # own icon. StartupWMClass is the name Wine gives the window (the lowercased executable, the X11 class and the Wayland
@@ -320,12 +324,12 @@ Categories=Game;
 StartupWMClass=${exe_name,,}
 EOT
     chmod +x "$APPLICATIONS/$ID.desktop"
-    command -v update-desktop-database >/dev/null && update-desktop-database "$APPLICATIONS" >/dev/null 2>&1
+    command -v update-desktop-database >/dev/null && update-desktop-database "$APPLICATIONS" >/dev/null 2>&1 || true
     if [ -d "$DESKTOP_DIR" ]; then
         cp "$APPLICATIONS/$ID.desktop" "$DESKTOP_DIR/$ID.desktop"
         chmod +x "$DESKTOP_DIR/$ID.desktop"
         # GNOME only starts desktop launchers marked as trusted
-        command -v gio >/dev/null && gio set "$DESKTOP_DIR/$ID.desktop" metadata::trusted true 2>/dev/null
+        command -v gio >/dev/null && gio set "$DESKTOP_DIR/$ID.desktop" metadata::trusted true 2>/dev/null || true   # not every desktop keeps metadata
     fi
     info "Added a launcher for $APP_TITLE: $APPLICATIONS/$ID.desktop$([ -d "$DESKTOP_DIR" ] && echo " and $DESKTOP_DIR/$ID.desktop")"
 fi

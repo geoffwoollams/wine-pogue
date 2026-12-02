@@ -123,11 +123,15 @@ strip_timezone_mui() {
 register_app() {
     local name="$1" pkg="$2" root="$PREFIX/drive_c"
     python3 -I "$REPO/scripts/uwptool.py" registry "$pkg" "C:\\$APPS_DIR_NAME\\$name" "$FRAMEWORKS" > "$root/uwp-$name.reg"
-    WINEDEBUG=-all wine regedit /S "C:\\uwp-$name.reg"
+    # regedit itself always exits with 0, so a failure here is Wine not running at all: the app can't start either
+    WINEDEBUG=-all wine regedit /S "C:\\uwp-$name.reg" ||
+        { echo "error: Wine failed to run regedit (exit status $?), so the WinRT classes of $name are not registered" >&2; return 1; }
     python3 -I "$REPO/scripts/uwptool.py" components "$pkg" > "$root/uwp-$name.components"
     [ -s "$root/uwp-$name.components" ] || rm -f "$root/uwp-$name.components"
     # a 32-bit (x86) app reads its own registry view
-    [ -f "$root/windows/syswow64/regedit.exe" ] &&
-        WINEDEBUG=-all wine "C:\\windows\\syswow64\\regedit.exe" /S "C:\\uwp-$name.reg"
+    if [ -f "$root/windows/syswow64/regedit.exe" ]; then
+        WINEDEBUG=-all wine "C:\\windows\\syswow64\\regedit.exe" /S "C:\\uwp-$name.reg" ||
+            echo "warning: Wine failed to run the 32-bit regedit (exit status $?): a 32-bit (x86) app may not find its WinRT classes" >&2
+    fi
     return 0
 }
