@@ -1,0 +1,326 @@
+Subject: windows.storage.applicationdata: StorageFile.GetFileFromPathAsync and GetFileFromApplicationUriAsync
+
+The StorageFile class had no statics, so opening a file by path or by an ms-appx: / ms-appdata: link failed (Minecraft 0.14 and 1.0 asked thousands of times). ms-appx: and ms-appx-web: name the package's files, ms-appdata:///local, roaming and temp/ its data folders; percent escapes are decoded, and paths leaving their folder are refused. The streamed-file methods stay unimplemented. IStorageFileStatics gets its definition in windows.storage.idl.
+
+diff --git a/dlls/windows.storage.applicationdata/Makefile.in b/dlls/windows.storage.applicationdata/Makefile.in
+index 0ee94b1..677f958 100644
+--- a/dlls/windows.storage.applicationdata/Makefile.in
++++ b/dlls/windows.storage.applicationdata/Makefile.in
+@@ -5,6 +5,7 @@ SOURCES = \
+ 	accesscache.c \
+ 	applicationdata.c \
+ 	classes.idl \
++	filestatics.c \
+ 	main.c \
+ 	storagefile.c \
+ 	storagefolder_gen.c \
+diff --git a/dlls/windows.storage.applicationdata/filestatics.c b/dlls/windows.storage.applicationdata/filestatics.c
+new file mode 100644
+index 0000000..4114f2c
+--- /dev/null
++++ b/dlls/windows.storage.applicationdata/filestatics.c
+@@ -0,0 +1,237 @@
++/* WinRT Windows.Storage.StorageFile statics: a file by path, or by ms-appx: / ms-appdata: link
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++#include "appmodel.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(data);
++
++/* an existing file at an absolute path; a folder or a missing file fails as on Windows */
++static HRESULT file_from_path( const WCHAR *path, IStorageFile **file )
++{
++    WCHAR full[MAX_PATH];
++    DWORD attributes, len;
++
++    *file = NULL;
++    if (!path || !*path) return E_INVALIDARG;
++    len = GetFullPathNameW( path, ARRAY_SIZE(full), full, NULL );
++    if (!len) return HRESULT_FROM_WIN32( GetLastError() );
++    if (len >= ARRAY_SIZE(full)) return HRESULT_FROM_WIN32( ERROR_FILENAME_EXCED_RANGE );
++    if ((attributes = GetFileAttributesW( full )) == INVALID_FILE_ATTRIBUTES) return HRESULT_FROM_WIN32( GetLastError() );
++    if (attributes & FILE_ATTRIBUTE_DIRECTORY) return E_INVALIDARG;
++    return storage_file_create( full, file );
++}
++
++static int hex_digit( WCHAR c )
++{
++    if (c >= '0' && c <= '9') return c - '0';
++    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
++    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
++    return -1;
++}
++
++/* the uri's path, decoded and with backslashes: "/Assets/a%20b.png" -> "Assets\a b.png" (UTF-8 escapes included);
++ * a path leaving its root ("..") or naming a stream (":") is refused */
++static HRESULT decode_path( const WCHAR *path, WCHAR *out, UINT32 size )
++{
++    WCHAR *c, *segment;
++    char *bytes, *b;
++    const WCHAR *p;
++    int len;
++
++    while (*path == '/') path++;
++    if (!(b = bytes = malloc( wcslen( path ) * 3 + 1 ))) return E_OUTOFMEMORY;
++    for (p = path; *p; p++)
++    {
++        if (*p == '%' && hex_digit( p[1] ) >= 0 && hex_digit( p[2] ) >= 0)
++        {
++            *b++ = hex_digit( p[1] ) * 16 + hex_digit( p[2] );
++            p += 2;
++        }
++        else b += WideCharToMultiByte( CP_UTF8, 0, p, 1, b, 3, NULL, NULL );
++    }
++    *b = 0;
++    len = MultiByteToWideChar( CP_UTF8, 0, bytes, -1, out, size );
++    free( bytes );
++    if (!len) return HRESULT_FROM_WIN32( ERROR_FILENAME_EXCED_RANGE );
++
++    for (c = out; *c; c++) if (*c == '/') *c = '\\';
++    if (!*out || wcschr( out, ':' )) return E_INVALIDARG;
++    for (segment = out; segment; segment = (c = wcschr( segment, '\\' )) ? c + 1 : NULL)
++        if (!wcsncmp( segment, L"..", 2 ) && (!segment[2] || segment[2] == '\\')) return E_INVALIDARG;
++    return S_OK;
++}
++
++static HRESULT data_folder( const WCHAR *env, const WCHAR *leaf, WCHAR *out, UINT32 size )
++{
++    WCHAR base[MAX_PATH], family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
++    UINT32 family_len = ARRAY_SIZE(family);
++    DWORD len;
++
++    if (GetCurrentPackageFamilyName( &family_len, family )) return HRESULT_FROM_WIN32( APPMODEL_ERROR_NO_PACKAGE );
++    len = GetEnvironmentVariableW( env, base, ARRAY_SIZE(base) );
++    if (!len || len >= ARRAY_SIZE(base)) return E_FAIL;
++    if (swprintf( out, size, L"%s\\Packages\\%s\\%s", base, family, leaf ) < 0) return E_FAIL;
++    return S_OK;
++}
++
++/* the file an ms-appx:/// or ms-appdata:///local|roaming|temp/ link names */
++static HRESULT file_from_uri( IUriRuntimeClass *uri, IStorageFile **file )
++{
++    WCHAR root[MAX_PATH], relative[MAX_PATH], full[MAX_PATH * 2];
++    HSTRING scheme = NULL, host = NULL, path = NULL;
++    const WCHAR *rest = NULL;
++    UINT32 len = ARRAY_SIZE(root);
++    HRESULT hr;
++
++    *file = NULL;
++    if (!uri) return E_INVALIDARG;
++    if (FAILED(hr = IUriRuntimeClass_get_SchemeName( uri, &scheme ))) return hr;
++    IUriRuntimeClass_get_Host( uri, &host );
++    if (SUCCEEDED(hr = IUriRuntimeClass_get_Path( uri, &path )))
++    {
++        const WCHAR *s = WindowsGetStringRawBuffer( scheme, NULL ), *p = WindowsGetStringRawBuffer( path, NULL );
++
++        /* the host may name this package or be empty; another package's files are not the app's to read */
++        if (!wcsicmp( s, L"ms-appx" ) || !wcsicmp( s, L"ms-appx-web" ))
++        {
++            hr = GetCurrentPackagePath( &len, root ) ? HRESULT_FROM_WIN32( APPMODEL_ERROR_NO_PACKAGE ) : S_OK;
++            rest = p;
++        }
++        else if (!wcsicmp( s, L"ms-appdata" ))
++        {
++            if (!wcsnicmp( p, L"/local/", 7 )) hr = data_folder( L"LOCALAPPDATA", L"LocalState", root, len ), rest = p + 7;
++            else if (!wcsnicmp( p, L"/roaming/", 9 )) hr = data_folder( L"APPDATA", L"RoamingState", root, len ), rest = p + 9;
++            else if (!wcsnicmp( p, L"/temp/", 6 )) hr = data_folder( L"LOCALAPPDATA", L"TempState", root, len ), rest = p + 6;
++            else hr = E_INVALIDARG;
++        }
++        else hr = E_INVALIDARG;
++    }
++    if (SUCCEEDED(hr)) hr = decode_path( rest, relative, ARRAY_SIZE(relative) );
++    if (SUCCEEDED(hr) && swprintf( full, ARRAY_SIZE(full), L"%s\\%s", root, relative ) < 0) hr = E_INVALIDARG;
++    if (SUCCEEDED(hr)) hr = file_from_path( full, file );
++
++    TRACE( "%s %s -> %#lx\n", debugstr_hstring(scheme), debugstr_hstring(path), hr );
++    WindowsDeleteString( scheme );
++    WindowsDeleteString( host );
++    WindowsDeleteString( path );
++    return hr;
++}
++
++struct file_statics
++{
++    IActivationFactory IActivationFactory_iface;
++    IStorageFileStatics IStorageFileStatics_iface;
++};
++
++static struct file_statics file_statics;
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++        *out = &file_statics.IActivationFactory_iface;
++    else if (IsEqualGUID( iid, &IID_IStorageFileStatics ))
++        *out = &file_statics.IStorageFileStatics_iface;
++    else
++    {
++        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    return S_OK;
++}
++
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface ) { return 2; }
++static ULONG WINAPI factory_Release( IActivationFactory *iface ) { return 1; }
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance ) { return E_NOTIMPL; }
++
++static const IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface, factory_AddRef, factory_Release, factory_GetIids, factory_GetRuntimeClassName,
++    factory_GetTrustLevel, factory_ActivateInstance,
++};
++
++DEFINE_IINSPECTABLE( statics, IStorageFileStatics, struct file_statics, IActivationFactory_iface )
++
++static HRESULT WINAPI statics_GetFileFromPathAsync( IStorageFileStatics *iface, HSTRING path,
++                                                    IAsyncOperation_StorageFile **operation )
++{
++    IStorageFile *file;
++    HRESULT hr;
++
++    TRACE( "path %s\n", debugstr_hstring(path) );
++    if (!operation) return E_POINTER;
++    hr = file_from_path( WindowsGetStringRawBuffer( path, NULL ), &file );
++    return storage_file_operation( hr, file, operation );
++}
++
++static HRESULT WINAPI statics_GetFileFromApplicationUriAsync( IStorageFileStatics *iface, IUriRuntimeClass *uri,
++                                                              IAsyncOperation_StorageFile **operation )
++{
++    IStorageFile *file;
++    HRESULT hr;
++
++    if (!operation) return E_POINTER;
++    hr = file_from_uri( uri, &file );
++    return storage_file_operation( hr, file, operation );
++}
++
++static HRESULT WINAPI statics_CreateStreamedFileAsync( IStorageFileStatics *iface, HSTRING name, IInspectable *handler,
++                                                       IInspectable *thumbnail, IAsyncOperation_StorageFile **operation )
++{
++    FIXME( "name %s stub!\n", debugstr_hstring(name) );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI statics_ReplaceWithStreamedFileAsync( IStorageFileStatics *iface, IStorageFile *file, IInspectable *handler,
++                                                            IInspectable *thumbnail, IAsyncOperation_StorageFile **operation )
++{
++    FIXME( "stub!\n" );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI statics_CreateStreamedFileFromUriAsync( IStorageFileStatics *iface, HSTRING name, IUriRuntimeClass *uri,
++                                                              IInspectable *thumbnail, IAsyncOperation_StorageFile **operation )
++{
++    FIXME( "name %s stub!\n", debugstr_hstring(name) );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI statics_ReplaceWithStreamedFileFromUriAsync( IStorageFileStatics *iface, IStorageFile *file, IUriRuntimeClass *uri,
++                                                                   IInspectable *thumbnail, IAsyncOperation_StorageFile **operation )
++{
++    FIXME( "stub!\n" );
++    return E_NOTIMPL;
++}
++
++static const IStorageFileStaticsVtbl statics_vtbl =
++{
++    statics_QueryInterface, statics_AddRef, statics_Release, statics_GetIids, statics_GetRuntimeClassName,
++    statics_GetTrustLevel, statics_GetFileFromPathAsync, statics_GetFileFromApplicationUriAsync,
++    statics_CreateStreamedFileAsync, statics_ReplaceWithStreamedFileAsync, statics_CreateStreamedFileFromUriAsync,
++    statics_ReplaceWithStreamedFileFromUriAsync,
++};
++
++static struct file_statics file_statics = { { &factory_vtbl }, { &statics_vtbl } };
++IActivationFactory *storage_file_factory = &file_statics.IActivationFactory_iface;
+diff --git a/dlls/windows.storage.applicationdata/main.c b/dlls/windows.storage.applicationdata/main.c
+index 071074f..0c5424c 100644
+--- a/dlls/windows.storage.applicationdata/main.c
++++ b/dlls/windows.storage.applicationdata/main.c
+@@ -60,6 +60,8 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
+         IActivationFactory_QueryInterface( folder_picker_factory, &IID_IActivationFactory, (void **)factory );
+     if (!wcscmp( buffer, L"Windows.Storage.AccessCache.StorageApplicationPermissions" ))
+         IActivationFactory_QueryInterface( access_permissions_factory, &IID_IActivationFactory, (void **)factory );
++    if (!wcscmp( buffer, L"Windows.Storage.StorageFile" ))
++        IActivationFactory_QueryInterface( storage_file_factory, &IID_IActivationFactory, (void **)factory );
+     if (!wcscmp( buffer, L"Windows.Storage.KnownFolders" ))
+         IActivationFactory_QueryInterface( known_folders_factory, &IID_IActivationFactory, (void **)factory );
+ 
+diff --git a/dlls/windows.storage.applicationdata/private.h b/dlls/windows.storage.applicationdata/private.h
+index 7f977d3..8f6c9b6 100644
+--- a/dlls/windows.storage.applicationdata/private.h
++++ b/dlls/windows.storage.applicationdata/private.h
+@@ -64,6 +64,7 @@ extern IActivationFactory *file_save_picker_factory;
+ extern IActivationFactory *folder_picker_factory;
+ extern IActivationFactory *access_permissions_factory;
+ extern IActivationFactory *known_folders_factory;
++extern IActivationFactory *storage_file_factory;
+ extern HRESULT property_set_create( BOOL missing_is_null, IPropertySet **out );
+ extern HRESULT property_set_create_persistent( BOOL missing_is_null, const WCHAR *path, IPropertySet **out );
+ 
+diff --git a/dlls/windows.storage.applicationdata/windows.storage.applicationdata.rgs b/dlls/windows.storage.applicationdata/windows.storage.applicationdata.rgs
+index 3c25fb0..3d95d6b 100644
+--- a/dlls/windows.storage.applicationdata/windows.storage.applicationdata.rgs
++++ b/dlls/windows.storage.applicationdata/windows.storage.applicationdata.rgs
+@@ -28,6 +28,10 @@ HKLM
+                     {
+                         val 'DllPath' = s '%MODULE%'
+                     }
++                    ForceRemove Windows.Storage.StorageFile
++                    {
++                        val 'DllPath' = s '%MODULE%'
++                    }
+                     ForceRemove Windows.Storage.StorageFolder
+                     {
+                         val 'DllPath' = s '%MODULE%'
+diff --git a/include/windows.storage.idl b/include/windows.storage.idl
+index 236ff3f..c614b81 100644
+--- a/include/windows.storage.idl
++++ b/include/windows.storage.idl
+@@ -1065,3 +1065,22 @@ namespace Windows.Storage.AccessCache {
+     }
+ 
+ }
++
++/* IStorageFileStatics, generated from Windows.winmd; the streamed-file handler and thumbnail are IInspectable here
++ * (the same pointers), as their types are not declared */
++namespace Windows.Storage {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Storage.StorageFile),
++        uuid(5984c710-daf2-43c8-8bb4-a4d3eacfd03f)
++    ]
++    interface IStorageFileStatics : IInspectable
++    {
++        HRESULT GetFileFromPathAsync([in] HSTRING path, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Storage.StorageFile *> **value);
++        HRESULT GetFileFromApplicationUriAsync([in] Windows.Foundation.Uri *uri, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Storage.StorageFile *> **value);
++        HRESULT CreateStreamedFileAsync([in] HSTRING name, [in] IInspectable *data_requested, [in] IInspectable *thumbnail, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Storage.StorageFile *> **value);
++        HRESULT ReplaceWithStreamedFileAsync([in] Windows.Storage.IStorageFile *file, [in] IInspectable *data_requested, [in] IInspectable *thumbnail, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Storage.StorageFile *> **value);
++        HRESULT CreateStreamedFileFromUriAsync([in] HSTRING name, [in] Windows.Foundation.Uri *uri, [in] IInspectable *thumbnail, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Storage.StorageFile *> **value);
++        HRESULT ReplaceWithStreamedFileFromUriAsync([in] Windows.Storage.IStorageFile *file, [in] Windows.Foundation.Uri *uri, [in] IInspectable *thumbnail, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Storage.StorageFile *> **value);
++    }
++}

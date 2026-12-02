@@ -40,9 +40,12 @@ docker run --rm -u "$(id -u):$(id -g)" -v "$BUILD:/build" -w /build/obj/wine win
     set -e
     # 64-bit Wine with WoW64 (i386 PE DLLs in syswow64): 32-bit programs, such as most game installers, run too,
     # without any 32-bit libraries on the host. A build tree configured before (64-bit only) is configured again.
-    # Configured again too when configure is newer (a new Wine version).
-    if [ ! -f Makefile ] || ! grep -q -- '--enable-archs=i386,x86_64' config.status || [ /build/src/wine/configure -nt config.status ]; then
-        /build/src/wine/configure --enable-archs=i386,x86_64 --without-oss --without-gstreamer > configure.log
+    # Configured again too when configure is newer (a new Wine version), or the tree was configured another way.
+    # GStreamer is required (--with fails the configure instead of leaving the decoders out); FFmpeg's winedmo is not
+    # built, as it would only load where FFmpeg's library versions match the build container's.
+    if [ ! -f Makefile ] || ! grep -q -- '--enable-archs=i386,x86_64' config.status || [ /build/src/wine/configure -nt config.status ] ||
+       ! grep -q -- '--with-gstreamer --without-ffmpeg' config.status; then
+        /build/src/wine/configure --enable-archs=i386,x86_64 --without-oss --with-gstreamer --without-ffmpeg > configure.log
     fi
     make -j$JOBS > make.log 2>&1 || { tail -30 make.log; exit 1; }
     make install DESTDIR=/build/wine-root > install.log 2>&1"
