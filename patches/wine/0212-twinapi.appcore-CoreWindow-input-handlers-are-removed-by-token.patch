@@ -1,0 +1,441 @@
+Subject: twinapi.appcore: CoreWindow input handlers are removed by their token
+
+CoreWindow's KeyDown, KeyUp, CharacterReceived, pointer, Activated, SizeChanged and VisibilityChanged events and
+CoreDispatcher.AcceleratorKeyActivated never removed a handler, and held at most eight per event. Games add and
+remove handlers as they change screens, so the table filled: handlers added later, such as the one an intro video
+listens on for a key to skip it, were refused, and removed ones went on being called. The handlers are now a list
+that grows, removed by token, and each event is raised from a referenced copy of it, so a handler may remove itself.
+
+diff --git a/dlls/twinapi.appcore/core_input_gen.c b/dlls/twinapi.appcore/core_input_gen.c
+--- a/dlls/twinapi.appcore/core_input_gen.c
++++ b/dlls/twinapi.appcore/core_input_gen.c
+@@ -10,19 +10,92 @@
+ enum input_event { EV_KEYDOWN, EV_KEYUP, EV_CHAR, EV_PMOVED, EV_PPRESSED, EV_PRELEASED, EV_PWHEEL,
+                    EV_ACTIVATED, EV_VISIBILITY, EV_SIZE, EV_ACCELERATOR, EV_PENTERED, EV_PEXITED, EV_COUNT };
+ 
+-static struct { IUnknown *h[8]; UINT32 n; } handlers[EV_COUNT];
+-static LONG input_token_counter;
++/* Handlers are kept until the app removes them by their token: games add and remove their key and pointer handlers
++ * as they move between screens (an intro video that a key skips, menus, play), so a fixed table that never shrank
++ * filled up and the handlers added last, such as a video's skip key, were refused while removed ones were still
++ * called. Events are raised from a copy of the list, so a handler may add or remove handlers while it runs. */
++struct input_handler { IUnknown *handler; INT64 token; };
++static struct { struct input_handler *e; UINT32 n, size; } handlers[EV_COUNT];
++static LONG64 input_token_counter;
++static CRITICAL_SECTION input_handlers_cs;
++static CRITICAL_SECTION_DEBUG input_handlers_cs_debug =
++{
++    0, 0, &input_handlers_cs,
++    { &input_handlers_cs_debug.ProcessLocksList, &input_handlers_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": input_handlers_cs") }
++};
++static CRITICAL_SECTION input_handlers_cs = { &input_handlers_cs_debug, -1, 0, 0, 0, 0 };
+ 
+ HRESULT core_input_add_handler(int ev, IUnknown *handler, EventRegistrationToken *token)
+ {
+-    if (!handler || handlers[ev].n >= ARRAY_SIZE(handlers[ev].h)) return E_FAIL;
+-    handlers[ev].h[handlers[ev].n++] = handler;
++    if (!handler || !token) return E_INVALIDARG;
++    EnterCriticalSection(&input_handlers_cs);
++    if (handlers[ev].n == handlers[ev].size)
++    {
++        UINT32 size = max(8, handlers[ev].size * 2);
++        struct input_handler *e = realloc(handlers[ev].e, size * sizeof(*e));
++        if (!e)
++        {
++            LeaveCriticalSection(&input_handlers_cs);
++            return E_OUTOFMEMORY;
++        }
++        handlers[ev].e = e;
++        handlers[ev].size = size;
++    }
+     IUnknown_AddRef(handler);
+-    token->value = InterlockedIncrement(&input_token_counter);
+-    TRACE("event %d: handler %p registered.\n", ev, handler);
++    handlers[ev].e[handlers[ev].n].handler = handler;
++    handlers[ev].e[handlers[ev].n].token = token->value = InterlockedIncrement64(&input_token_counter);
++    handlers[ev].n++;
++    LeaveCriticalSection(&input_handlers_cs);
++    TRACE("event %d: handler %p registered, token %I64d.\n", ev, handler, token->value);
+     return S_OK;
+ }
+ 
++HRESULT core_input_remove_handler(int ev, EventRegistrationToken token)
++{
++    IUnknown *handler = NULL;
++    UINT32 i;
++
++    EnterCriticalSection(&input_handlers_cs);
++    for (i = 0; i < handlers[ev].n; i++)
++    {
++        if (handlers[ev].e[i].token != token.value) continue;
++        handler = handlers[ev].e[i].handler;
++        memmove(&handlers[ev].e[i], &handlers[ev].e[i + 1], (handlers[ev].n - i - 1) * sizeof(*handlers[ev].e));
++        handlers[ev].n--;
++        break;
++    }
++    LeaveCriticalSection(&input_handlers_cs);
++    TRACE("event %d: token %I64d, handler %p removed.\n", ev, token.value, handler);
++    if (handler) IUnknown_Release(handler);
++    return S_OK;
++}
++
++/* A referenced copy of an event's handlers, to call without holding the lock; free it with handler_list_free. */
++static UINT32 handler_list(int ev, IUnknown ***list)
++{
++    UINT32 i, n;
++
++    EnterCriticalSection(&input_handlers_cs);
++    n = handlers[ev].n;
++    if (!n || !(*list = malloc(n * sizeof(**list)))) n = 0, *list = NULL;
++    for (i = 0; i < n; i++)
++    {
++        (*list)[i] = handlers[ev].e[i].handler;
++        IUnknown_AddRef((*list)[i]);
++    }
++    LeaveCriticalSection(&input_handlers_cs);
++    return n;
++}
++
++static void handler_list_free(IUnknown **list, UINT32 n)
++{
++    UINT32 i;
++
++    for (i = 0; i < n; i++) IUnknown_Release(list[i]);
++    free(list);
++}
++
+ /* ---- data shared by pointer objects ---- */
+ struct pointer_data
+ {
+@@ -1219,57 +1292,66 @@
+ 
+ void core_input_raise_activated(ICoreWindow *sender, CoreWindowActivationState state)
+ {
+-    UINT32 i;
++    IUnknown **list;
++    UINT32 i, count;
+     TRACE("sender %p, state %d, %u handlers.\n", sender, state, handlers[EV_ACTIVATED].n);
+-    for (i = 0; i < handlers[EV_ACTIVATED].n; i++)
++    count = handler_list(EV_ACTIVATED, &list);
++    for (i = 0; i < count; i++)
+     {
+         struct act_args *a = calloc(1, sizeof(*a));
+-        if (!a) return;
++        if (!a) break;
+         a->IWindowActivatedEventArgs_iface.lpVtbl = &aargs_vtbl;
+         a->ICoreWindowEventArgs_iface.lpVtbl = &aargs_cw_vtbl;
+         a->ref = 1;
+         a->state = state;
+         ITypedEventHandler_CoreWindow_WindowActivatedEventArgs_Invoke(
+-                (ITypedEventHandler_CoreWindow_WindowActivatedEventArgs *)handlers[EV_ACTIVATED].h[i], sender, &a->IWindowActivatedEventArgs_iface);
++                (ITypedEventHandler_CoreWindow_WindowActivatedEventArgs *)list[i], sender, &a->IWindowActivatedEventArgs_iface);
+         IWindowActivatedEventArgs_Release(&a->IWindowActivatedEventArgs_iface);
+     }
++    handler_list_free(list, count);
+ }
+ 
+ void core_input_raise_visibility(ICoreWindow *sender, BOOL visible)
+ {
+-    UINT32 i;
++    IUnknown **list;
++    UINT32 i, count;
+     TRACE("sender %p, visible %d, %u handlers.\n", sender, visible, handlers[EV_VISIBILITY].n);
+-    for (i = 0; i < handlers[EV_VISIBILITY].n; i++)
++    count = handler_list(EV_VISIBILITY, &list);
++    for (i = 0; i < count; i++)
+     {
+         struct vis_args *a = calloc(1, sizeof(*a));
+-        if (!a) return;
++        if (!a) break;
+         a->IVisibilityChangedEventArgs_iface.lpVtbl = &vargs_vtbl;
+         a->ICoreWindowEventArgs_iface.lpVtbl = &vargs_cw_vtbl;
+         a->ref = 1;
+         a->visible = visible;
+         ITypedEventHandler_CoreWindow_VisibilityChangedEventArgs_Invoke(
+-                (ITypedEventHandler_CoreWindow_VisibilityChangedEventArgs *)handlers[EV_VISIBILITY].h[i], sender, &a->IVisibilityChangedEventArgs_iface);
++                (ITypedEventHandler_CoreWindow_VisibilityChangedEventArgs *)list[i], sender, &a->IVisibilityChangedEventArgs_iface);
+         IVisibilityChangedEventArgs_Release(&a->IVisibilityChangedEventArgs_iface);
+     }
++    handler_list_free(list, count);
+ }
+ 
+ void core_input_raise_size(ICoreWindow *sender, float w, float h)
+ {
+-    UINT32 i;
++    IUnknown **list;
++    UINT32 i, count;
+     w /= core_view_scale(); h /= core_view_scale();
+     TRACE("sender %p, size %fx%f, %u handlers.\n", sender, w, h, handlers[EV_SIZE].n);
+-    for (i = 0; i < handlers[EV_SIZE].n; i++)
++    count = handler_list(EV_SIZE, &list);
++    for (i = 0; i < count; i++)
+     {
+         struct size_args *a = calloc(1, sizeof(*a));
+-        if (!a) return;
++        if (!a) break;
+         a->IWindowSizeChangedEventArgs_iface.lpVtbl = &sargs_vtbl;
+         a->ICoreWindowEventArgs_iface.lpVtbl = &sargs_cw_vtbl;
+         a->ref = 1;
+         a->w = w; a->h = h;
+         ITypedEventHandler_CoreWindow_WindowSizeChangedEventArgs_Invoke(
+-                (ITypedEventHandler_CoreWindow_WindowSizeChangedEventArgs *)handlers[EV_SIZE].h[i], sender, &a->IWindowSizeChangedEventArgs_iface);
++                (ITypedEventHandler_CoreWindow_WindowSizeChangedEventArgs *)list[i], sender, &a->IWindowSizeChangedEventArgs_iface);
+         IWindowSizeChangedEventArgs_Release(&a->IWindowSizeChangedEventArgs_iface);
+     }
++    handler_list_free(list, count);
+ }
+ 
+ 
+@@ -1356,10 +1438,12 @@
+ {
+     ICoreDispatcher *dispatcher;
+     BOOL handled = FALSE;
+-    UINT32 i;
++    IUnknown **list;
++    UINT32 i, count;
+ 
+     if (!handlers[EV_ACCELERATOR].n || FAILED(ICoreWindow_get_Dispatcher(sender, &dispatcher))) return FALSE;
+-    for (i = 0; i < handlers[EV_ACCELERATOR].n && !handled; i++)
++    count = handler_list(EV_ACCELERATOR, &list);
++    for (i = 0; i < count && !handled; i++)
+     {
+         struct accel_args *args = calloc(1, sizeof(*args));
+         if (!args) break;
+@@ -1370,11 +1454,12 @@
+         args->vkey = wparam;
+         args->status = key_status(lparam);
+         ITypedEventHandler_CoreDispatcher_AcceleratorKeyEventArgs_Invoke(
+-                (ITypedEventHandler_CoreDispatcher_AcceleratorKeyEventArgs *)handlers[EV_ACCELERATOR].h[i], dispatcher,
++                (ITypedEventHandler_CoreDispatcher_AcceleratorKeyEventArgs *)list[i], dispatcher,
+                 &args->IAcceleratorKeyEventArgs_iface);
+         handled = args->handled;
+         IAcceleratorKeyEventArgs_Release(&args->IAcceleratorKeyEventArgs_iface);
+     }
++    handler_list_free(list, count);
+     ICoreDispatcher_Release(dispatcher);
+     TRACE("type %d, vkey %#Ix, handled %d.\n", type, wparam, handled);
+     return handled;
+@@ -1409,7 +1494,8 @@
+ {
+     static int warned;
+     HRESULT hr;
+-    UINT32 i;
++    IUnknown **list;
++    UINT32 i, count;
+ 
+     if (ev == EV_PENTERED || ev == EV_PEXITED)
+         TRACE("pointer %s, %u handlers.\n", ev == EV_PENTERED ? "entered" : "exited", handlers[ev].n);
+@@ -1418,25 +1504,28 @@
+     else if (ev == EV_PMOVED)
+         TRACE("pointer moved to %.0f,%.0f, %u handlers.\n", d->x, d->y, handlers[ev].n);
+ 
+-    for (i = 0; i < handlers[ev].n; i++)
++    count = handler_list(ev, &list);
++    for (i = 0; i < count; i++)
+     {
+         struct pointer_args *args = calloc(1, sizeof(*args));
+-        if (!args) return;
++        if (!args) break;
+         args->IPointerEventArgs_iface.lpVtbl = &pargs_vtbl;
+         args->ICoreWindowEventArgs_iface.lpVtbl = &pargs_cw_vtbl;
+         args->ref = 1;
+         args->d = *d;
+         hr = ITypedEventHandler_CoreWindow_PointerEventArgs_Invoke(
+-                (ITypedEventHandler_CoreWindow_PointerEventArgs *)handlers[ev].h[i], sender, &args->IPointerEventArgs_iface);
++                (ITypedEventHandler_CoreWindow_PointerEventArgs *)list[i], sender, &args->IPointerEventArgs_iface);
+         if (FAILED(hr) && !warned++) WARN("pointer event %d: handler failed, hr %#lx.\n", ev, hr);
+         IPointerEventArgs_Release(&args->IPointerEventArgs_iface);
+     }
++    handler_list_free(list, count);
+ }
+ 
+ /* Called from the window procedure on the UI thread. Returns TRUE when the message was turned into an event. */
+ BOOL core_input_message(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, ICoreWindow *sender)
+ {
+-    UINT32 i;
++    IUnknown **list;
++    UINT32 i, count;
+ 
+     switch (msg)
+     {
+@@ -1459,10 +1548,11 @@
+                                            CoreAcceleratorKeyEventType_SystemKeyUp;
+ 
+         if (raise_accelerator(sender, type, wparam, lparam)) return TRUE;
+-        for (i = 0; i < handlers[ev].n; i++)
++        count = handler_list(ev, &list);
++        for (i = 0; i < count; i++)
+         {
+             struct key_args *args = calloc(1, sizeof(*args));
+-            if (!args) return FALSE;
++            if (!args) break;
+             args->IKeyEventArgs_iface.lpVtbl = &kargs_vtbl;
+             args->ICoreWindowEventArgs_iface.lpVtbl = &kargs_cw_vtbl;
+             args->ref = 1;
+@@ -1470,9 +1560,10 @@
+             args->status = key_status(lparam);
+             TRACE("key event %d vkey %#Ix\n", ev, wparam);
+             ITypedEventHandler_CoreWindow_KeyEventArgs_Invoke(
+-                    (ITypedEventHandler_CoreWindow_KeyEventArgs *)handlers[ev].h[i], sender, &args->IKeyEventArgs_iface);
++                    (ITypedEventHandler_CoreWindow_KeyEventArgs *)list[i], sender, &args->IKeyEventArgs_iface);
+             IKeyEventArgs_Release(&args->IKeyEventArgs_iface);
+         }
++        handler_list_free(list, count);
+         return TRUE;
+     }
+     case WM_SYSCHAR:
+@@ -1480,20 +1571,22 @@
+         return FALSE;
+     case WM_CHAR:
+         if (raise_accelerator(sender, CoreAcceleratorKeyEventType_Character, wparam, lparam)) return TRUE;
+-        for (i = 0; i < handlers[EV_CHAR].n; i++)
++        count = handler_list(EV_CHAR, &list);
++        for (i = 0; i < count; i++)
+         {
+             struct char_args *args = calloc(1, sizeof(*args));
+-            if (!args) return FALSE;
++            if (!args) break;
+             args->ICharacterReceivedEventArgs_iface.lpVtbl = &cargs_vtbl;
+             args->ICoreWindowEventArgs_iface.lpVtbl = &cargs_cw_vtbl;
+             args->ref = 1;
+             args->code = wparam;
+             args->status = key_status(lparam);
+             ITypedEventHandler_CoreWindow_CharacterReceivedEventArgs_Invoke(
+-                    (ITypedEventHandler_CoreWindow_CharacterReceivedEventArgs *)handlers[EV_CHAR].h[i], sender,
++                    (ITypedEventHandler_CoreWindow_CharacterReceivedEventArgs *)list[i], sender,
+                     &args->ICharacterReceivedEventArgs_iface);
+             ICharacterReceivedEventArgs_Release(&args->ICharacterReceivedEventArgs_iface);
+         }
++        handler_list_free(list, count);
+         return TRUE;
+     case WM_MOUSEMOVE: case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_RBUTTONDOWN: case WM_RBUTTONUP:
+     case WM_MBUTTONDOWN: case WM_MBUTTONUP: case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL:
+diff --git a/dlls/twinapi.appcore/core_gen.c b/dlls/twinapi.appcore/core_gen.c
+--- a/dlls/twinapi.appcore/core_gen.c
++++ b/dlls/twinapi.appcore/core_gen.c
+@@ -14,6 +14,7 @@
+ 
+ static LONG event_token_counter;
+ extern HRESULT core_input_add_handler(int ev, IUnknown *handler, EventRegistrationToken *token);
++extern HRESULT core_input_remove_handler(int ev, EventRegistrationToken token);
+ extern void core_input_raise_activated(ICoreWindow *sender, CoreWindowActivationState state);
+ extern void core_input_raise_visibility(ICoreWindow *sender, BOOL visible);
+ extern void core_input_raise_size(ICoreWindow *sender, float w, float h);
+@@ -796,7 +797,7 @@
+ }
+ 
+ static HRESULT WINAPI core_accel_remove_AcceleratorKeyActivated(ICoreAcceleratorKeys *iface, EventRegistrationToken cookie)
+-{ return S_OK; }
++{ return core_input_remove_handler(10 /* EV_ACCELERATOR */, cookie); }
+ 
+ static const ICoreAcceleratorKeysVtbl core_accel_vtbl =
+ {
+@@ -1023,7 +1024,7 @@
+ }
+ 
+ static HRESULT WINAPI core_window_remove_Activated(ICoreWindow *iface, EventRegistrationToken cookie)
+-{ return S_OK; }
++{ return core_input_remove_handler(7, cookie); }
+ 
+ static HRESULT WINAPI core_window_add_AutomationProviderRequested(ICoreWindow *iface, __FITypedEventHandler_2_Windows__CUI__CCore__CCoreWindow_Windows__CUI__CCore__CAutomationProviderRequestedEventArgs *handler, EventRegistrationToken *cookie)
+ {
+@@ -1042,7 +1043,7 @@
+ }
+ 
+ static HRESULT WINAPI core_window_remove_CharacterReceived(ICoreWindow *iface, EventRegistrationToken cookie)
+-{ return S_OK; }
++{ return core_input_remove_handler(2, cookie); }
+ 
+ static HRESULT WINAPI core_window_add_Closed(ICoreWindow *iface, __FITypedEventHandler_2_Windows__CUI__CCore__CCoreWindow_Windows__CUI__CCore__CCoreWindowEventArgs *handler, EventRegistrationToken *cookie)
+ {
+@@ -1071,7 +1072,7 @@
+ }
+ 
+ static HRESULT WINAPI core_window_remove_KeyDown(ICoreWindow *iface, EventRegistrationToken cookie)
+-{ return S_OK; }
++{ return core_input_remove_handler(0, cookie); }
+ 
+ static HRESULT WINAPI core_window_add_KeyUp(ICoreWindow *iface, __FITypedEventHandler_2_Windows__CUI__CCore__CCoreWindow_Windows__CUI__CCore__CKeyEventArgs *handler, EventRegistrationToken *cookie)
+ {
+@@ -1080,7 +1081,7 @@
+ }
+ 
+ static HRESULT WINAPI core_window_remove_KeyUp(ICoreWindow *iface, EventRegistrationToken cookie)
+-{ return S_OK; }
++{ return core_input_remove_handler(1, cookie); }
+ 
+ static HRESULT WINAPI core_window_add_PointerCaptureLost(ICoreWindow *iface, __FITypedEventHandler_2_Windows__CUI__CCore__CCoreWindow_Windows__CUI__CCore__CPointerEventArgs *handler, EventRegistrationToken *cookie)
+ {
+@@ -1099,7 +1100,7 @@
+ }
+ 
+ static HRESULT WINAPI core_window_remove_PointerEntered(ICoreWindow *iface, EventRegistrationToken cookie)
+-{ return S_OK; }
++{ return core_input_remove_handler(11, cookie); }
+ 
+ static HRESULT WINAPI core_window_add_PointerExited(ICoreWindow *iface, __FITypedEventHandler_2_Windows__CUI__CCore__CCoreWindow_Windows__CUI__CCore__CPointerEventArgs *handler, EventRegistrationToken *cookie)
+ {
+@@ -1108,7 +1109,7 @@
+ }
+ 
+ static HRESULT WINAPI core_window_remove_PointerExited(ICoreWindow *iface, EventRegistrationToken cookie)
+-{ return S_OK; }
++{ return core_input_remove_handler(12, cookie); }
+ 
+ static HRESULT WINAPI core_window_add_PointerMoved(ICoreWindow *iface, __FITypedEventHandler_2_Windows__CUI__CCore__CCoreWindow_Windows__CUI__CCore__CPointerEventArgs *handler, EventRegistrationToken *cookie)
+ {
+@@ -1117,7 +1118,7 @@
+ }
+ 
+ static HRESULT WINAPI core_window_remove_PointerMoved(ICoreWindow *iface, EventRegistrationToken cookie)
+-{ return S_OK; }
++{ return core_input_remove_handler(3, cookie); }
+ 
+ static HRESULT WINAPI core_window_add_PointerPressed(ICoreWindow *iface, __FITypedEventHandler_2_Windows__CUI__CCore__CCoreWindow_Windows__CUI__CCore__CPointerEventArgs *handler, EventRegistrationToken *cookie)
+ {
+@@ -1126,7 +1127,7 @@
+ }
+ 
+ static HRESULT WINAPI core_window_remove_PointerPressed(ICoreWindow *iface, EventRegistrationToken cookie)
+-{ return S_OK; }
++{ return core_input_remove_handler(4, cookie); }
+ 
+ static HRESULT WINAPI core_window_add_PointerReleased(ICoreWindow *iface, __FITypedEventHandler_2_Windows__CUI__CCore__CCoreWindow_Windows__CUI__CCore__CPointerEventArgs *handler, EventRegistrationToken *cookie)
+ {
+@@ -1135,7 +1136,7 @@
+ }
+ 
+ static HRESULT WINAPI core_window_remove_PointerReleased(ICoreWindow *iface, EventRegistrationToken cookie)
+-{ return S_OK; }
++{ return core_input_remove_handler(5, cookie); }
+ 
+ static HRESULT WINAPI core_window_add_TouchHitTesting(ICoreWindow *iface, __FITypedEventHandler_2_Windows__CUI__CCore__CCoreWindow_Windows__CUI__CCore__CTouchHitTestingEventArgs *handler, EventRegistrationToken *cookie)
+ {
+@@ -1154,7 +1155,7 @@
+ }
+ 
+ static HRESULT WINAPI core_window_remove_PointerWheelChanged(ICoreWindow *iface, EventRegistrationToken cookie)
+-{ return S_OK; }
++{ return core_input_remove_handler(6, cookie); }
+ 
+ static HRESULT WINAPI core_window_add_SizeChanged(ICoreWindow *iface, __FITypedEventHandler_2_Windows__CUI__CCore__CCoreWindow_Windows__CUI__CCore__CWindowSizeChangedEventArgs *handler, EventRegistrationToken *cookie)
+ {
+@@ -1163,7 +1164,7 @@
+ }
+ 
+ static HRESULT WINAPI core_window_remove_SizeChanged(ICoreWindow *iface, EventRegistrationToken cookie)
+-{ return S_OK; }
++{ return core_input_remove_handler(9, cookie); }
+ 
+ static HRESULT WINAPI core_window_add_VisibilityChanged(ICoreWindow *iface, __FITypedEventHandler_2_Windows__CUI__CCore__CCoreWindow_Windows__CUI__CCore__CVisibilityChangedEventArgs *handler, EventRegistrationToken *cookie)
+ {
+@@ -1172,7 +1173,7 @@
+ }
+ 
+ static HRESULT WINAPI core_window_remove_VisibilityChanged(ICoreWindow *iface, EventRegistrationToken cookie)
+-{ return S_OK; }
++{ return core_input_remove_handler(8, cookie); }
+ 
+ static const ICoreWindowVtbl core_window_vtbl =
+ {
