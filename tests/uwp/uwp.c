@@ -2492,6 +2492,116 @@ static void test_combo_box(void)
     IPropertyValueStatics_Release( values );
 }
 
+/* an observable list of objects: an ItemsControl's Items */
+static IInspectable *new_list(void)
+{
+    IItemsControl *control = activate( L"Windows.UI.Xaml.Controls.ItemsControl", &IID_IItemsControl );
+    IObservableVector_IInspectable *items = NULL;
+    IItemsControl_get_Items( control, &items );
+    IItemsControl_Release( control );
+    return (IInspectable *)items;
+}
+
+/* CollectionViewSource: its View, flat and grouped */
+static void test_collection_view_source(void)
+{
+    static const GUID IID_ICollectionViewSource_ = {0xa66a1146,0xd2fb,0x4ead,{0xbe,0x9f,0x35,0x78,0xa4,0x66,0xdc,0xfe}};
+    static const GUID IID_ICollectionView_ = {0x8be8bfe4,0xdbef,0x44df,{0x81,0x26,0xa3,0x1a,0x89,0x12,0x1d,0xdc}};
+    typedef HRESULT (WINAPI *put_obj_fn)( void *iface, IInspectable *value );
+    typedef HRESULT (WINAPI *get_obj_fn)( void *iface, void **value );
+    typedef HRESULT (WINAPI *put_bool_fn)( void *iface, boolean value );
+    typedef HRESULT (WINAPI *get_int_fn)( void *iface, INT32 *value );
+    typedef HRESULT (WINAPI *move_fn)( void *iface, boolean *value );
+    IInspectable *cvs, *list, *inner, *item, *view = NULL, *groups = NULL;
+    IVector_IInspectable *vector, *view_vec;
+    IPropertyValueStatics *values;
+    UINT32 size = 0;
+    INT32 pos = -2;
+    boolean moved = FALSE;
+    int i, j;
+
+    values = factory( L"Windows.Foundation.PropertyValue", &IID_IPropertyValueStatics );
+    cvs = activate( L"Windows.UI.Xaml.Data.CollectionViewSource", &IID_ICollectionViewSource_ );
+    list = new_list();   /* an observable list */
+    OK( IInspectable_QueryInterface( list, &IID_IVector_IInspectable, (void **)&vector ) );
+    for (i = 0; i < 3; i++)
+    {
+        inner = activate( L"Windows.UI.Xaml.Controls.Border", &IID_IInspectable );
+        OK( IVector_IInspectable_Append( vector, inner ) );
+        IInspectable_Release( inner );
+    }
+    OK( ((put_obj_fn)(*(void ***)cvs)[7])( cvs, list ) );                 /* Source */
+    OK( ((get_obj_fn)(*(void ***)cvs)[8])( cvs, (void **)&view ) );       /* View */
+    CHECK( view != NULL );
+    if (view)
+    {
+        OK( IInspectable_QueryInterface( view, &IID_IVector_IInspectable, (void **)&view_vec ) );
+        OK( IVector_IInspectable_get_Size( view_vec, &size ) );
+        CHECK( size == 3 );
+        OK( ((get_int_fn)(*(void ***)view)[7])( view, &pos ) );          /* CurrentPosition */
+        CHECK( pos == 0 );
+        OK( ((move_fn)(*(void ***)view)[20])( view, &moved ) );          /* MoveCurrentToNext */
+        CHECK( moved );
+        /* the observable source grows: so does the View */
+        inner = activate( L"Windows.UI.Xaml.Controls.Border", &IID_IInspectable );
+        OK( IVector_IInspectable_Append( vector, inner ) );
+        IInspectable_Release( inner );
+        OK( IVector_IInspectable_get_Size( view_vec, &size ) );
+        CHECK( size == 4 );
+        IVector_IInspectable_Release( view_vec );
+        IInspectable_Release( view );
+    }
+
+    /* grouped: a list of lists */
+    OK( IVector_IInspectable_Clear( vector ) );
+    for (i = 0; i < 2; i++)
+    {
+        IVector_IInspectable *group_vec;
+        IInspectable *group = new_list();
+        OK( IInspectable_QueryInterface( group, &IID_IVector_IInspectable, (void **)&group_vec ) );
+        for (j = 0; j < 2 + i; j++)
+        {
+            item = activate( L"Windows.UI.Xaml.Controls.Border", &IID_IInspectable );
+            OK( IVector_IInspectable_Append( group_vec, item ) );
+            IInspectable_Release( item );
+        }
+        OK( IVector_IInspectable_Append( vector, group ) );
+        IVector_IInspectable_Release( group_vec );
+        IInspectable_Release( group );
+    }
+    OK( ((put_bool_fn)(*(void ***)cvs)[10])( cvs, TRUE ) );               /* IsSourceGrouped */
+    view = NULL;
+    OK( ((get_obj_fn)(*(void ***)cvs)[8])( cvs, (void **)&view ) );
+    if (view)
+    {
+        OK( IInspectable_QueryInterface( view, &IID_IVector_IInspectable, (void **)&view_vec ) );
+        OK( IVector_IInspectable_get_Size( view_vec, &size ) );
+        CHECK( size == 5 );
+        OK( ((get_obj_fn)(*(void ***)view)[10])( view, (void **)&groups ) );   /* CollectionGroups */
+        if (groups)
+        {
+            IVector_IInspectable *groups_vec;
+            OK( IInspectable_QueryInterface( groups, &IID_IVector_IInspectable, (void **)&groups_vec ) );
+            OK( IVector_IInspectable_get_Size( groups_vec, &size ) );
+            CHECK( size == 2 );
+            IVector_IInspectable_Release( groups_vec );
+            IInspectable_Release( groups );
+        }
+        IVector_IInspectable_Release( view_vec );
+        IInspectable_Release( view );
+    }
+    {
+        IInspectable *cv;
+        CHECK( SUCCEEDED(IInspectable_QueryInterface( list, &IID_IInspectable, (void **)&cv )) );
+        IInspectable_Release( cv );
+        (void)IID_ICollectionView_;
+    }
+    IVector_IInspectable_Release( vector );
+    IInspectable_Release( list );
+    IInspectable_Release( cvs );
+    IPropertyValueStatics_Release( values );
+}
+
 int main( int argc, char **argv )
 {
     int port = argc > 1 ? atoi( argv[1] ) : 0;
@@ -2513,6 +2623,7 @@ int main( int argc, char **argv )
         printf( "generic control\n" ); test_generic_control();
         printf( "code animations\n" ); test_code_animations();
         printf( "combo box\n" ); test_combo_box();
+        printf( "collection view source\n" ); test_collection_view_source();
         printf( "%d checks, %d failures\n", checks, failures );
         return failures != 0;
     }
