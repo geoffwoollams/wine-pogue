@@ -1,0 +1,3000 @@
+Subject: twinapi.appcore: DataPackage; windows.ui.xaml: drag and drop.
+
+DataPackage, DataPackageView and DataPackagePropertySet: formats by id, data providers, the resource map, OperationCompleted; Clipboard.SetContent puts a package's text, HTML, RTF and files on the clipboard. XAML drag and drop: from an element with CanDrag (DragStarting, DropCompleted) and from the desktop (the window is an OLE drop target; files arrive as StorageFile and StorageFolder items, text as text) to elements with AllowDrop (DragEnter, DragOver, DragLeave, Drop). ManipulationMode, AllowDrop and CanDrag are element properties markup and DependencyProperty set too. ole32's RegisterDragDrop takes an application STA (a UWP UI thread) without OleInitialize.
+
+diff --git a/dlls/ole32/ole2.c b/dlls/ole32/ole2.c
+--- a/dlls/ole32/ole2.c
++++ b/dlls/ole32/ole2.c
+@@ -549,8 +549,16 @@ HRESULT WINAPI RegisterDragDrop(HWND hwnd, LPDROPTARGET pDropTarget)
+ 
+   if (!COM_CurrentInfo()->ole_inits)
+   {
+-    ERR("OleInitialize not called\n");
+-    return E_OUTOFMEMORY;
++    APTTYPEQUALIFIER qualifier;
++    APTTYPE type;
++
++    /* a UWP app's UI thread (CoreApplication.Run) is an application STA without OleInitialize */
++    if (FAILED(CoGetApartmentType(&type, &qualifier)) || type != APTTYPE_STA ||
++        qualifier != APTTYPEQUALIFIER_APPLICATION_STA)
++    {
++      ERR("OleInitialize not called\n");
++      return E_OUTOFMEMORY;
++    }
+   }
+ 
+   if (!pDropTarget)
+diff --git a/dlls/twinapi.appcore/Makefile.in b/dlls/twinapi.appcore/Makefile.in
+--- a/dlls/twinapi.appcore/Makefile.in
++++ b/dlls/twinapi.appcore/Makefile.in
+@@ -18,6 +18,7 @@ SOURCES = \
+ 	core_input_gen.c \
+ 	suspending.c \
+ 	current_app.c \
++	data_package.c \
+ 	data_transfer.c \
+ 	diagnostics_settings.c \
+ 	display_information.c \
+diff --git a/dlls/twinapi.appcore/classes.idl b/dlls/twinapi.appcore/classes.idl
+--- a/dlls/twinapi.appcore/classes.idl
++++ b/dlls/twinapi.appcore/classes.idl
+@@ -57,6 +57,7 @@ namespace Windows.ApplicationModel.Core {
+ }
+ namespace Windows.ApplicationModel.DataTransfer {
+     runtimeclass Clipboard;
++    runtimeclass DataPackage;
+     runtimeclass DataTransferManager;
+ }
+ namespace Windows.UI.Core {
+diff --git a/dlls/twinapi.appcore/clipboard.c b/dlls/twinapi.appcore/clipboard.c
+--- a/dlls/twinapi.appcore/clipboard.c
++++ b/dlls/twinapi.appcore/clipboard.c
+@@ -428,8 +428,8 @@ static HRESULT WINAPI statics_GetContent(IClipboardStatics *iface, IDataPackageV
+ }
+ static HRESULT WINAPI statics_SetContent(IClipboardStatics *iface, IDataPackage *content)
+ {
+-    FIXME("iface %p, content %p stub!\n", iface, content);
+-    return E_NOTIMPL;
++    TRACE("iface %p, content %p.\n", iface, content);
++    return data_package_to_clipboard(content);
+ }
+ static HRESULT WINAPI statics_Flush(IClipboardStatics *iface) { return S_OK; }
+ static HRESULT WINAPI statics_Clear(IClipboardStatics *iface)
+diff --git a/dlls/twinapi.appcore/data_package.c b/dlls/twinapi.appcore/data_package.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/twinapi.appcore/data_package.c
+@@ -0,0 +1,1955 @@
++/* WinRT Windows.ApplicationModel.DataTransfer.DataPackage, DataPackageView and DataPackagePropertySet
++ *
++ * A DataPackage keeps its formats by id ("Text", "HTML Format", "Shell IDList Array", custom ids): values the app set,
++ * or a DataProviderHandler asked for the value when a view first wants it. Its view reads them back as completed
++ * asynchronous operations. Packages go to the clipboard (Clipboard.SetContent: text, HTML and files) and through XAML
++ * drag and drop (windows.ui.xaml), whose targets report the operation they did with ReportOperationCompleted.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++#include "roapi.h"
++#include "shlobj.h"
++#include "windows.storage.h"
++#include "windows.storage.streams.h"
++#include "windows.ui.h"
++
++typedef __x_ABI_CWindows_CStorage_CStreams_CIRandomAccessStreamReference IRandomAccessStreamReference;
++#define IRandomAccessStreamReference_Release __x_ABI_CWindows_CStorage_CStreams_CIRandomAccessStreamReference_Release
++typedef __x_ABI_CWindows_CUI_CColor Color;
++typedef __x_ABI_CWindows_CStorage_CIStorageItem IStorageItem;
++#define IStorageItem_get_Path __x_ABI_CWindows_CStorage_CIStorageItem_get_Path
++#define IStorageItem_Release __x_ABI_CWindows_CStorage_CIStorageItem_Release
++typedef __x_ABI_CWindows_CSecurity_CEnterpriseData_CProtectionPolicyEvaluationResult ProtectionPolicyEvaluationResult;
++#include "wine/iid_once.h"
++#include "wine/winrt_stringvector.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
++
++static const WCHAR text_id[] = L"Text";
++static const WCHAR uri_id[] = L"UniformResourceLocatorW";
++static const WCHAR html_id[] = L"HTML Format";
++static const WCHAR rtf_id[] = L"Rich Text Format";
++static const WCHAR bitmap_id[] = L"Bitmap";
++static const WCHAR storage_id[] = L"Shell IDList Array";
++static const WCHAR app_link_id[] = L"ApplicationLink";
++
++/* pinterface IIDs the headers don't have */
++static const GUID IID_IAsyncOperation_RandomAccessStreamReference_ = {0xd90442ca,0x543c,0x504b,{0x9e,0xb9,0x29,0x4b,0xca,0xd8,0xa2,0x83}};
++static const GUID IID_IAsyncOperation_ProtectionPolicyEvaluationResult_ = {0xe8d81715,0xc56c,0x5a6b,{0xb7,0x38,0x5d,0xf6,0xc2,0x77,0x5b,0x7b}};
++static const GUID IID_IAsyncOperation_IMapView_HSTRING_RandomAccessStreamReference_ = {0xfc012d44,0x2dcf,0x5162,{0xbe,0x9a,0x76,0x68,0x67,0x5a,0xa5,0x90}};
++static const GUID IID_IMap_HSTRING_RandomAccessStreamReference_ = {0xe5d2ccfc,0x825a,0x5a8e,{0x82,0xaa,0x09,0x5e,0xd5,0xdb,0xd5,0xd1}};
++static const GUID IID_IMapView_HSTRING_RandomAccessStreamReference_ = {0x0a4ce7a5,0xdfe0,0x5796,{0xa4,0x38,0xef,0xfd,0xfa,0xa3,0x1f,0x1b}};
++
++/* ===== helpers ===== */
++
++static HRESULT box_string( HSTRING value, IInspectable **out )
++{
++    static const WCHAR class_name[] = L"Windows.Foundation.PropertyValue";
++    IPropertyValueStatics *statics;
++    HSTRING_HEADER header;
++    HSTRING str;
++    HRESULT hr;
++
++    WindowsCreateStringReference( class_name, wcslen( class_name ), &header, &str );
++    if (FAILED(hr = RoGetActivationFactory( str, &IID_IPropertyValueStatics, (void **)&statics ))) return hr;
++    hr = IPropertyValueStatics_CreateString( statics, value, out );
++    IPropertyValueStatics_Release( statics );
++    return hr;
++}
++
++/* OperationCompletedEventArgs: the operation the target did, and the format it took */
++struct completed_args
++{
++    IOperationCompletedEventArgs IOperationCompletedEventArgs_iface;
++    IOperationCompletedEventArgs2 IOperationCompletedEventArgs2_iface;
++    LONG ref;
++    DataPackageOperation operation;
++    HSTRING accepted_format;
++};
++
++static inline struct completed_args *impl_from_IOperationCompletedEventArgs( IOperationCompletedEventArgs *iface )
++{
++    return CONTAINING_RECORD( iface, struct completed_args, IOperationCompletedEventArgs_iface );
++}
++
++static HRESULT WINAPI completed_args_QueryInterface( IOperationCompletedEventArgs *iface, REFIID iid, void **out )
++{
++    struct completed_args *impl = impl_from_IOperationCompletedEventArgs( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IOperationCompletedEventArgs ))
++        *out = &impl->IOperationCompletedEventArgs_iface;
++    else if (IsEqualGUID( iid, &IID_IOperationCompletedEventArgs2 ))
++        *out = &impl->IOperationCompletedEventArgs2_iface;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    InterlockedIncrement( &impl->ref );
++    return S_OK;
++}
++
++static ULONG WINAPI completed_args_AddRef( IOperationCompletedEventArgs *iface )
++{
++    return InterlockedIncrement( &impl_from_IOperationCompletedEventArgs( iface )->ref );
++}
++
++static ULONG WINAPI completed_args_Release( IOperationCompletedEventArgs *iface )
++{
++    struct completed_args *impl = impl_from_IOperationCompletedEventArgs( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref)
++    {
++        WindowsDeleteString( impl->accepted_format );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI completed_args_GetIids( IOperationCompletedEventArgs *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI completed_args_GetRuntimeClassName( IOperationCompletedEventArgs *iface, HSTRING *name )
++{
++    static const WCHAR class_name[] = L"Windows.ApplicationModel.DataTransfer.OperationCompletedEventArgs";
++    return WindowsCreateString( class_name, wcslen( class_name ), name );
++}
++static HRESULT WINAPI completed_args_GetTrustLevel( IOperationCompletedEventArgs *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI completed_args_get_Operation( IOperationCompletedEventArgs *iface, DataPackageOperation *value )
++{
++    *value = impl_from_IOperationCompletedEventArgs( iface )->operation;
++    return S_OK;
++}
++
++static const IOperationCompletedEventArgsVtbl completed_args_vtbl =
++{
++    completed_args_QueryInterface, completed_args_AddRef, completed_args_Release, completed_args_GetIids,
++    completed_args_GetRuntimeClassName, completed_args_GetTrustLevel, completed_args_get_Operation,
++};
++
++DEFINE_IINSPECTABLE_( completed_args2, IOperationCompletedEventArgs2, struct completed_args, impl_from_IOperationCompletedEventArgs2,
++                      IOperationCompletedEventArgs2_iface, &impl->IOperationCompletedEventArgs_iface )
++
++static HRESULT WINAPI completed_args2_get_AcceptedFormatId( IOperationCompletedEventArgs2 *iface, HSTRING *value )
++{
++    return WindowsDuplicateString( impl_from_IOperationCompletedEventArgs2( iface )->accepted_format, value );
++}
++
++static const IOperationCompletedEventArgs2Vtbl completed_args2_vtbl =
++{
++    completed_args2_QueryInterface, completed_args2_AddRef, completed_args2_Release, completed_args2_GetIids,
++    completed_args2_GetRuntimeClassName, completed_args2_GetTrustLevel, completed_args2_get_AcceptedFormatId,
++};
++
++static HRESULT operation_completed_args_create( DataPackageOperation operation, HSTRING accepted_format, IInspectable **out )
++{
++    struct completed_args *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IOperationCompletedEventArgs_iface.lpVtbl = &completed_args_vtbl;
++    impl->IOperationCompletedEventArgs2_iface.lpVtbl = &completed_args2_vtbl;
++    impl->ref = 1;
++    impl->operation = operation;
++    WindowsDuplicateString( accepted_format, &impl->accepted_format );
++    *out = (IInspectable *)&impl->IOperationCompletedEventArgs_iface;
++    return S_OK;
++}
++
++/* ===== an asynchronous operation complete when returned: an object, a string or an enum ===== */
++
++enum op_kind { OP_OBJECT, OP_STRING, OP_INT };
++
++struct value_op
++{
++    const void *const *vtbl;
++    IAsyncInfo IAsyncInfo_iface;
++    LONG ref;
++    const GUID *iid;
++    enum op_kind kind;
++    IInspectable *object;
++    HSTRING string;
++    INT32 value;
++    HRESULT error;
++    IUnknown *handler;
++};
++
++typedef HRESULT (WINAPI *completed_invoke_fn)( IUnknown *handler, void *op, AsyncStatus status );
++
++static struct value_op *value_op_from( void *iface ) { return (struct value_op *)iface; }
++
++static HRESULT WINAPI value_op_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    struct value_op *impl = value_op_from( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, impl->iid ))
++        *out = impl;
++    else if (IsEqualGUID( iid, &IID_IAsyncInfo ))
++        *out = &impl->IAsyncInfo_iface;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    InterlockedIncrement( &impl->ref );
++    return S_OK;
++}
++
++static ULONG WINAPI value_op_AddRef( void *iface ) { return InterlockedIncrement( &value_op_from( iface )->ref ); }
++
++static ULONG WINAPI value_op_Release( void *iface )
++{
++    struct value_op *impl = value_op_from( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        if (impl->object) IInspectable_Release( impl->object );
++        WindowsDeleteString( impl->string );
++        if (impl->handler) IUnknown_Release( impl->handler );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI value_op_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI value_op_GetRuntimeClassName( void *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI value_op_GetTrustLevel( void *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI value_op_put_Completed( void *iface, IUnknown *handler )
++{
++    struct value_op *impl = value_op_from( iface );
++
++    if (!handler) return E_POINTER;
++    if (impl->handler) return E_ILLEGAL_DELEGATE_ASSIGNMENT;
++    impl->handler = handler;
++    IUnknown_AddRef( handler );
++    ((completed_invoke_fn)(*(void ***)handler)[3])( handler, impl, impl->error ? Error : Completed );
++    return S_OK;
++}
++
++static HRESULT WINAPI value_op_get_Completed( void *iface, IUnknown **handler )
++{
++    struct value_op *impl = value_op_from( iface );
++    if ((*handler = impl->handler)) IUnknown_AddRef( *handler );
++    return S_OK;
++}
++
++static HRESULT WINAPI value_op_GetResults( void *iface, void *result )
++{
++    struct value_op *impl = value_op_from( iface );
++
++    if (impl->error) return impl->error;
++    switch (impl->kind)
++    {
++    case OP_OBJECT:
++        if ((*(IInspectable **)result = impl->object)) IInspectable_AddRef( impl->object );
++        return S_OK;
++    case OP_STRING:
++        return WindowsDuplicateString( impl->string, (HSTRING *)result );
++    case OP_INT:
++        *(INT32 *)result = impl->value;
++        return S_OK;
++    }
++    return S_OK;
++}
++
++static const void *const value_op_vtbl[] =
++{
++    value_op_QueryInterface, value_op_AddRef, value_op_Release,
++    value_op_GetIids, value_op_GetRuntimeClassName, value_op_GetTrustLevel,
++    value_op_put_Completed, value_op_get_Completed, value_op_GetResults,
++};
++
++DEFINE_IINSPECTABLE_( value_info, IAsyncInfo, struct value_op, impl_from_IAsyncInfo_value, IAsyncInfo_iface, impl )
++
++static HRESULT WINAPI value_info_get_Id( IAsyncInfo *iface, UINT32 *id ) { *id = 1; return S_OK; }
++static HRESULT WINAPI value_info_get_Status( IAsyncInfo *iface, AsyncStatus *status )
++{
++    *status = impl_from_IAsyncInfo_value( iface )->error ? Error : Completed;
++    return S_OK;
++}
++static HRESULT WINAPI value_info_get_ErrorCode( IAsyncInfo *iface, HRESULT *error )
++{
++    *error = impl_from_IAsyncInfo_value( iface )->error;
++    return S_OK;
++}
++static HRESULT WINAPI value_info_Cancel( IAsyncInfo *iface ) { return S_OK; }
++static HRESULT WINAPI value_info_Close( IAsyncInfo *iface ) { return S_OK; }
++
++static const IAsyncInfoVtbl value_info_vtbl =
++{
++    value_info_QueryInterface, value_info_AddRef, value_info_Release,
++    value_info_GetIids, value_info_GetRuntimeClassName, value_info_GetTrustLevel,
++    value_info_get_Id, value_info_get_Status, value_info_get_ErrorCode, value_info_Cancel, value_info_Close,
++};
++
++/* takes the reference to object; error: the operation fails with it */
++static HRESULT value_op_create( const GUID *iid, enum op_kind kind, IInspectable *object, HSTRING string, INT32 value,
++                                HRESULT error, void **out )
++{
++    struct value_op *impl;
++
++    *out = NULL;
++    if (!(impl = calloc( 1, sizeof(*impl) )))
++    {
++        if (object) IInspectable_Release( object );
++        return E_OUTOFMEMORY;
++    }
++    impl->vtbl = value_op_vtbl;
++    impl->IAsyncInfo_iface.lpVtbl = &value_info_vtbl;
++    impl->ref = 1;
++    impl->iid = iid;
++    impl->kind = kind;
++    impl->object = object;
++    impl->value = value;
++    impl->error = error;
++    if (string) WindowsDuplicateString( string, &impl->string );
++    *out = impl;
++    return S_OK;
++}
++
++/* ===== a list of objects: IVectorView<T> and IIterable<T> (storage items) ===== */
++
++struct object_list
++{
++    const void *const *view_vtbl;
++    const void *const *iterable_vtbl;
++    LONG ref;
++    const GUID *view_iid, *iterable_iid, *iterator_iid;
++    IInspectable **items;
++    UINT32 count;
++};
++
++struct object_iterator
++{
++    const void *const *vtbl;
++    LONG ref;
++    struct object_list *list;
++    UINT32 index;
++};
++
++static struct object_list *list_from_view( void *iface ) { return CONTAINING_RECORD( iface, struct object_list, view_vtbl ); }
++static struct object_list *list_from_iterable( void *iface ) { return CONTAINING_RECORD( iface, struct object_list, iterable_vtbl ); }
++
++static HRESULT list_query( struct object_list *impl, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, impl->view_iid ))
++        *out = &impl->view_vtbl;
++    else if (IsEqualGUID( iid, impl->iterable_iid ))
++        *out = &impl->iterable_vtbl;
++    else
++    {
++        if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    InterlockedIncrement( &impl->ref );
++    return S_OK;
++}
++
++static ULONG list_release( struct object_list *impl )
++{
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref)
++    {
++        while (impl->count) IInspectable_Release( impl->items[--impl->count] );
++        free( impl->items );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI list_view_QueryInterface( void *iface, REFIID iid, void **out ) { return list_query( list_from_view( iface ), iid, out ); }
++static ULONG WINAPI list_view_AddRef( void *iface ) { return InterlockedIncrement( &list_from_view( iface )->ref ); }
++static ULONG WINAPI list_view_Release( void *iface ) { return list_release( list_from_view( iface ) ); }
++static HRESULT WINAPI list_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI list_GetRuntimeClassName( void *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI list_GetTrustLevel( void *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT list_get_at( struct object_list *impl, UINT32 index, IInspectable **value )
++{
++    *value = NULL;
++    if (index >= impl->count) return E_BOUNDS;
++    IInspectable_AddRef( (*value = impl->items[index]) );
++    return S_OK;
++}
++
++static HRESULT list_get_many( struct object_list *impl, UINT32 start, UINT32 size, IInspectable **items, UINT32 *count )
++{
++    UINT32 i;
++    *count = 0;
++    if (start > impl->count) return E_BOUNDS;
++    for (i = start; i < impl->count && i - start < size; i++) IInspectable_AddRef( (items[i - start] = impl->items[i]) );
++    *count = i - start;
++    return S_OK;
++}
++
++static HRESULT WINAPI list_view_GetAt( void *iface, UINT32 index, IInspectable **value ) { return list_get_at( list_from_view( iface ), index, value ); }
++static HRESULT WINAPI list_view_get_Size( void *iface, UINT32 *value ) { *value = list_from_view( iface )->count; return S_OK; }
++static HRESULT WINAPI list_view_IndexOf( void *iface, IInspectable *element, UINT32 *index, boolean *found )
++{
++    struct object_list *impl = list_from_view( iface );
++    UINT32 i;
++    for (i = 0; i < impl->count; i++) if (impl->items[i] == element) break;
++    *index = (*found = i < impl->count) ? i : 0;
++    return S_OK;
++}
++static HRESULT WINAPI list_view_GetMany( void *iface, UINT32 start, UINT32 size, IInspectable **items, UINT32 *count )
++{
++    return list_get_many( list_from_view( iface ), start, size, items, count );
++}
++
++static const void *const list_view_vtbl[] =
++{
++    list_view_QueryInterface, list_view_AddRef, list_view_Release, list_GetIids, list_GetRuntimeClassName, list_GetTrustLevel,
++    list_view_GetAt, list_view_get_Size, list_view_IndexOf, list_view_GetMany,
++};
++
++static struct object_iterator *obj_iterator_from( void *iface ) { return (struct object_iterator *)iface; }
++
++static HRESULT WINAPI obj_iterator_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    struct object_iterator *impl = obj_iterator_from( iface );
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, impl->list->iterator_iid ))
++    {
++        InterlockedIncrement( &impl->ref );
++        *out = impl;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++static ULONG WINAPI obj_iterator_AddRef( void *iface ) { return InterlockedIncrement( &obj_iterator_from( iface )->ref ); }
++static ULONG WINAPI obj_iterator_Release( void *iface )
++{
++    struct object_iterator *impl = obj_iterator_from( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref)
++    {
++        list_release( impl->list );
++        free( impl );
++    }
++    return ref;
++}
++static HRESULT WINAPI obj_iterator_get_Current( void *iface, IInspectable **value )
++{
++    struct object_iterator *impl = obj_iterator_from( iface );
++    return list_get_at( impl->list, impl->index, value );
++}
++static HRESULT WINAPI obj_iterator_get_HasCurrent( void *iface, boolean *value )
++{
++    struct object_iterator *impl = obj_iterator_from( iface );
++    *value = impl->index < impl->list->count;
++    return S_OK;
++}
++static HRESULT WINAPI obj_iterator_MoveNext( void *iface, boolean *value )
++{
++    struct object_iterator *impl = obj_iterator_from( iface );
++    if (impl->index < impl->list->count) impl->index++;
++    return obj_iterator_get_HasCurrent( iface, value );
++}
++static HRESULT WINAPI obj_iterator_GetMany( void *iface, UINT32 size, IInspectable **items, UINT32 *count )
++{
++    struct object_iterator *impl = obj_iterator_from( iface );
++    HRESULT hr = list_get_many( impl->list, impl->index, size, items, count );
++    if (SUCCEEDED(hr)) impl->index += *count;
++    return hr;
++}
++
++static const void *const obj_iterator_vtbl[] =
++{
++    obj_iterator_QueryInterface, obj_iterator_AddRef, obj_iterator_Release, list_GetIids, list_GetRuntimeClassName, list_GetTrustLevel,
++    obj_iterator_get_Current, obj_iterator_get_HasCurrent, obj_iterator_MoveNext, obj_iterator_GetMany,
++};
++
++static HRESULT WINAPI list_iterable_QueryInterface( void *iface, REFIID iid, void **out ) { return list_query( list_from_iterable( iface ), iid, out ); }
++static ULONG WINAPI list_iterable_AddRef( void *iface ) { return InterlockedIncrement( &list_from_iterable( iface )->ref ); }
++static ULONG WINAPI list_iterable_Release( void *iface ) { return list_release( list_from_iterable( iface ) ); }
++static HRESULT WINAPI list_iterable_First( void *iface, void **value )
++{
++    struct object_list *list = list_from_iterable( iface );
++    struct object_iterator *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->vtbl = obj_iterator_vtbl;
++    impl->ref = 1;
++    impl->list = list;
++    InterlockedIncrement( &list->ref );
++    *value = impl;
++    return S_OK;
++}
++
++static const void *const list_iterable_vtbl[] =
++{
++    list_iterable_QueryInterface, list_iterable_AddRef, list_iterable_Release, list_GetIids, list_GetRuntimeClassName,
++    list_GetTrustLevel, list_iterable_First,
++};
++
++/* the storage items an IIterable<IStorageItem> gives, as an IVectorView<IStorageItem> */
++static HRESULT storage_list_create( IIterable_IStorageItem *items, IInspectable **out )
++{
++    struct object_list *impl;
++    IIterator_IStorageItem *iterator;
++    IStorageItem *item;
++    boolean more = FALSE;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->view_vtbl = list_view_vtbl;
++    impl->iterable_vtbl = list_iterable_vtbl;
++    impl->ref = 1;
++    impl->view_iid = &IID_IVectorView_IStorageItem;
++    impl->iterable_iid = &IID_IIterable_IStorageItem;
++    impl->iterator_iid = &IID_IIterator_IStorageItem;
++    if (items && SUCCEEDED(IIterable_IStorageItem_First( items, &iterator )))
++    {
++        IIterator_IStorageItem_get_HasCurrent( iterator, &more );
++        while (more && SUCCEEDED(IIterator_IStorageItem_get_Current( iterator, &item )))
++        {
++            IInspectable **list = realloc( impl->items, (impl->count + 1) * sizeof(*list) );
++            if (!list) { IStorageItem_Release( item ); break; }
++            impl->items = list;
++            impl->items[impl->count++] = (IInspectable *)item;
++            if (FAILED(IIterator_IStorageItem_MoveNext( iterator, &more ))) break;
++        }
++        IIterator_IStorageItem_Release( iterator );
++    }
++    *out = (IInspectable *)&impl->view_vtbl;
++    return S_OK;
++}
++
++/* ===== the resource map: IMap<String, RandomAccessStreamReference> and its view ===== */
++
++struct resource_map
++{
++    const void *const *map_vtbl;
++    const void *const *view_vtbl;
++    LONG ref;
++    HSTRING *keys;
++    IInspectable **values;
++    UINT32 count;
++};
++
++static struct resource_map *map_from( void *iface ) { return CONTAINING_RECORD( iface, struct resource_map, map_vtbl ); }
++static struct resource_map *map_from_view( void *iface ) { return CONTAINING_RECORD( iface, struct resource_map, view_vtbl ); }
++
++static HRESULT map_query( struct resource_map *impl, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IMap_HSTRING_RandomAccessStreamReference_ ))
++        *out = &impl->map_vtbl;
++    else if (IsEqualGUID( iid, &IID_IMapView_HSTRING_RandomAccessStreamReference_ ))
++        *out = &impl->view_vtbl;
++    else
++    {
++        if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    InterlockedIncrement( &impl->ref );
++    return S_OK;
++}
++
++static ULONG map_release( struct resource_map *impl )
++{
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref)
++    {
++        while (impl->count--)
++        {
++            WindowsDeleteString( impl->keys[impl->count] );
++            if (impl->values[impl->count]) IInspectable_Release( impl->values[impl->count] );
++        }
++        free( impl->keys );
++        free( impl->values );
++        free( impl );
++    }
++    return ref;
++}
++
++static int map_find( struct resource_map *impl, HSTRING key )
++{
++    INT32 order;
++    UINT32 i;
++    for (i = 0; i < impl->count; i++)
++        if (SUCCEEDED(WindowsCompareStringOrdinal( impl->keys[i], key, &order )) && !order) return i;
++    return -1;
++}
++
++static HRESULT map_lookup( struct resource_map *impl, HSTRING key, IInspectable **value )
++{
++    int i = map_find( impl, key );
++    *value = NULL;
++    if (i < 0) return E_BOUNDS;
++    if ((*value = impl->values[i])) IInspectable_AddRef( *value );
++    return S_OK;
++}
++
++static HRESULT WINAPI map_QueryInterface( void *iface, REFIID iid, void **out ) { return map_query( map_from( iface ), iid, out ); }
++static ULONG WINAPI map_AddRef( void *iface ) { return InterlockedIncrement( &map_from( iface )->ref ); }
++static ULONG WINAPI map_Release( void *iface ) { return map_release( map_from( iface ) ); }
++static HRESULT WINAPI map_Lookup( void *iface, HSTRING key, IInspectable **value ) { return map_lookup( map_from( iface ), key, value ); }
++static HRESULT WINAPI map_get_Size( void *iface, UINT32 *size ) { *size = map_from( iface )->count; return S_OK; }
++static HRESULT WINAPI map_HasKey( void *iface, HSTRING key, boolean *found ) { *found = map_find( map_from( iface ), key ) >= 0; return S_OK; }
++static HRESULT WINAPI map_GetView( void *iface, void **view )
++{
++    struct resource_map *impl = map_from( iface );
++    InterlockedIncrement( &impl->ref );
++    *view = &impl->view_vtbl;
++    return S_OK;
++}
++static HRESULT WINAPI map_Insert( void *iface, HSTRING key, IInspectable *value, boolean *replaced )
++{
++    struct resource_map *impl = map_from( iface );
++    int i = map_find( impl, key );
++
++    if (value) IInspectable_AddRef( value );
++    if ((*replaced = i >= 0))
++    {
++        if (impl->values[i]) IInspectable_Release( impl->values[i] );
++        impl->values[i] = value;
++        return S_OK;
++    }
++    {
++        HSTRING *keys = realloc( impl->keys, (impl->count + 1) * sizeof(*keys) );
++        IInspectable **values;
++        if (keys) impl->keys = keys;
++        if (!keys || !(values = realloc( impl->values, (impl->count + 1) * sizeof(*values) )))
++        {
++            if (value) IInspectable_Release( value );
++            return E_OUTOFMEMORY;
++        }
++        impl->values = values;
++    }
++    WindowsDuplicateString( key, &impl->keys[impl->count] );
++    impl->values[impl->count++] = value;
++    return S_OK;
++}
++static HRESULT WINAPI map_Remove( void *iface, HSTRING key )
++{
++    struct resource_map *impl = map_from( iface );
++    int i = map_find( impl, key );
++
++    if (i < 0) return E_BOUNDS;
++    WindowsDeleteString( impl->keys[i] );
++    if (impl->values[i]) IInspectable_Release( impl->values[i] );
++    impl->count--;
++    memmove( impl->keys + i, impl->keys + i + 1, (impl->count - i) * sizeof(*impl->keys) );
++    memmove( impl->values + i, impl->values + i + 1, (impl->count - i) * sizeof(*impl->values) );
++    return S_OK;
++}
++static HRESULT WINAPI map_Clear( void *iface )
++{
++    struct resource_map *impl = map_from( iface );
++    while (impl->count) map_Remove( iface, impl->keys[impl->count - 1] );
++    return S_OK;
++}
++
++/* implements IMap<String, RandomAccessStreamReference> */
++static const void *const map_vtbl[] =
++{
++    map_QueryInterface, map_AddRef, map_Release, list_GetIids, list_GetRuntimeClassName, list_GetTrustLevel,
++    map_Lookup, map_get_Size, map_HasKey, map_GetView, map_Insert, map_Remove, map_Clear,
++};
++
++static HRESULT WINAPI map_view_QueryInterface( void *iface, REFIID iid, void **out ) { return map_query( map_from_view( iface ), iid, out ); }
++static ULONG WINAPI map_view_AddRef( void *iface ) { return InterlockedIncrement( &map_from_view( iface )->ref ); }
++static ULONG WINAPI map_view_Release( void *iface ) { return map_release( map_from_view( iface ) ); }
++static HRESULT WINAPI map_view_Lookup( void *iface, HSTRING key, IInspectable **value ) { return map_lookup( map_from_view( iface ), key, value ); }
++static HRESULT WINAPI map_view_get_Size( void *iface, UINT32 *size ) { *size = map_from_view( iface )->count; return S_OK; }
++static HRESULT WINAPI map_view_HasKey( void *iface, HSTRING key, boolean *found ) { *found = map_find( map_from_view( iface ), key ) >= 0; return S_OK; }
++static HRESULT WINAPI map_view_Split( void *iface, void **first, void **second )
++{
++    *first = *second = NULL;
++    return S_OK;
++}
++
++/* implements IMapView<String, RandomAccessStreamReference> */
++static const void *const map_view_vtbl[] =
++{
++    map_view_QueryInterface, map_view_AddRef, map_view_Release, list_GetIids, list_GetRuntimeClassName, list_GetTrustLevel,
++    map_view_Lookup, map_view_get_Size, map_view_HasKey, map_view_Split,
++};
++
++static struct resource_map *resource_map_create(void)
++{
++    struct resource_map *impl;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return NULL;
++    impl->map_vtbl = map_vtbl;
++    impl->view_vtbl = map_view_vtbl;
++    impl->ref = 1;
++    return impl;
++}
++
++/* ===== DataPackage ===== */
++
++struct format
++{
++    HSTRING id;
++    IInspectable *value;                /* the data, or NULL while a provider has it */
++    IDataProviderHandler *provider;
++};
++
++struct handlers { IUnknown **items; UINT32 count; };
++
++struct package
++{
++    IDataPackage IDataPackage_iface;
++    IDataPackage2 IDataPackage2_iface;
++    IDataPackage3 IDataPackage3_iface;
++    IDataPackage4 IDataPackage4_iface;
++    /* the property set, part of the package */
++    IDataPackagePropertySet IDataPackagePropertySet_iface;
++    IDataPackagePropertySet2 IDataPackagePropertySet2_iface;
++    IDataPackagePropertySet3 IDataPackagePropertySet3_iface;
++    IDataPackagePropertySet4 IDataPackagePropertySet4_iface;
++    IDataPackagePropertySetView IDataPackagePropertySetView_iface;
++    IDataPackagePropertySetView2 IDataPackagePropertySetView2_iface;
++    IDataPackagePropertySetView3 IDataPackagePropertySetView3_iface;
++    IDataPackagePropertySetView4 IDataPackagePropertySetView4_iface;
++    IDataPackagePropertySetView5 IDataPackagePropertySetView5_iface;
++    LONG ref;
++    CRITICAL_SECTION cs;
++    struct format *formats;
++    UINT32 format_count;
++    DataPackageOperation requested_operation;
++    struct resource_map *resource_map;
++    struct handlers operation_completed, destroyed, share_completed, share_canceled;
++    /* properties */
++    HSTRING title, description, application_name, package_family_name, enterprise_id, user_activity_json;
++    IRandomAccessStreamReference *thumbnail, *square_logo;
++    IUriRuntimeClass *listing_uri, *web_link, *app_link;
++    struct string_vector *file_types;
++    Color logo_background;
++};
++
++static HRESULT handlers_add( struct handlers *list, IUnknown *handler, EventRegistrationToken *token )
++{
++    IUnknown **items;
++    if (!handler || !token) return E_INVALIDARG;
++    if (!(items = realloc( list->items, (list->count + 1) * sizeof(*items) ))) return E_OUTOFMEMORY;
++    list->items = items;
++    list->items[list->count++] = handler;
++    IUnknown_AddRef( handler );
++    token->value = list->count;
++    return S_OK;
++}
++
++static HRESULT handlers_remove( struct handlers *list, EventRegistrationToken token )
++{
++    if (token.value < 1 || token.value > list->count || !list->items[token.value - 1]) return S_OK;
++    IUnknown_Release( list->items[token.value - 1] );
++    list->items[token.value - 1] = NULL;
++    return S_OK;
++}
++
++static void handlers_clear( struct handlers *list )
++{
++    while (list->count)
++    {
++        list->count--;
++        if (list->items[list->count]) IUnknown_Release( list->items[list->count] );
++    }
++    free( list->items );
++    list->items = NULL;
++}
++
++typedef HRESULT (WINAPI *typed_invoke_fn)( IUnknown *handler, IInspectable *sender, IInspectable *args );
++
++static void handlers_raise( struct handlers *list, IInspectable *sender, IInspectable *args )
++{
++    UINT32 i;
++    for (i = 0; i < list->count; i++)
++        if (list->items[i]) ((typed_invoke_fn)(*(void ***)list->items[i])[3])( list->items[i], sender, args );
++}
++
++static inline struct package *impl_from_IDataPackage( IDataPackage *iface )
++{
++    return CONTAINING_RECORD( iface, struct package, IDataPackage_iface );
++}
++
++static const IDataPackageVtbl package_vtbl;
++
++/* our own package behind an IDataPackage, or NULL */
++static struct package *package_from( IDataPackage *iface )
++{
++    return iface && iface->lpVtbl == &package_vtbl ? impl_from_IDataPackage( iface ) : NULL;
++}
++
++static HRESULT package_query( struct package *impl, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IDataPackage ))
++        *out = &impl->IDataPackage_iface;
++    else if (IsEqualGUID( iid, &IID_IDataPackage2 )) *out = &impl->IDataPackage2_iface;
++    else if (IsEqualGUID( iid, &IID_IDataPackage3 )) *out = &impl->IDataPackage3_iface;
++    else if (IsEqualGUID( iid, &IID_IDataPackage4 )) *out = &impl->IDataPackage4_iface;
++    else
++    {
++        if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IDataPackage_AddRef( &impl->IDataPackage_iface );
++    return S_OK;
++}
++
++static HRESULT WINAPI package_QueryInterface( IDataPackage *iface, REFIID iid, void **out )
++{
++    return package_query( impl_from_IDataPackage( iface ), iid, out );
++}
++
++static ULONG WINAPI package_AddRef( IDataPackage *iface )
++{
++    return InterlockedIncrement( &impl_from_IDataPackage( iface )->ref );
++}
++
++static ULONG WINAPI package_Release( IDataPackage *iface )
++{
++    struct package *impl = impl_from_IDataPackage( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    UINT32 i;
++
++    if (!ref)
++    {
++        /* Destroyed: the handlers get the package, which is still whole */
++        impl->ref = 1;
++        handlers_raise( &impl->destroyed, (IInspectable *)&impl->IDataPackage_iface, NULL );
++        handlers_clear( &impl->destroyed );
++        handlers_clear( &impl->operation_completed );
++        handlers_clear( &impl->share_completed );
++        handlers_clear( &impl->share_canceled );
++        for (i = 0; i < impl->format_count; i++)
++        {
++            WindowsDeleteString( impl->formats[i].id );
++            if (impl->formats[i].value) IInspectable_Release( impl->formats[i].value );
++            if (impl->formats[i].provider) IDataProviderHandler_Release( impl->formats[i].provider );
++        }
++        free( impl->formats );
++        if (impl->resource_map) map_release( impl->resource_map );
++        WindowsDeleteString( impl->title );
++        WindowsDeleteString( impl->description );
++        WindowsDeleteString( impl->application_name );
++        WindowsDeleteString( impl->package_family_name );
++        WindowsDeleteString( impl->enterprise_id );
++        WindowsDeleteString( impl->user_activity_json );
++        if (impl->thumbnail) IRandomAccessStreamReference_Release( impl->thumbnail );
++        if (impl->square_logo) IRandomAccessStreamReference_Release( impl->square_logo );
++        if (impl->listing_uri) IUriRuntimeClass_Release( impl->listing_uri );
++        if (impl->web_link) IUriRuntimeClass_Release( impl->web_link );
++        if (impl->app_link) IUriRuntimeClass_Release( impl->app_link );
++        if (impl->file_types) IVector_HSTRING_Release( &impl->file_types->IVector_HSTRING_iface );
++        impl->cs.DebugInfo->Spare[0] = 0;
++        DeleteCriticalSection( &impl->cs );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI package_GetIids( IDataPackage *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI package_GetRuntimeClassName( IDataPackage *iface, HSTRING *name )
++{
++    static const WCHAR class_name[] = L"Windows.ApplicationModel.DataTransfer.DataPackage";
++    return WindowsCreateString( class_name, wcslen( class_name ), name );
++}
++static HRESULT WINAPI package_GetTrustLevel( IDataPackage *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT data_view_create( struct package *package, IDataPackageView **out );
++
++static HRESULT WINAPI package_GetView( IDataPackage *iface, IDataPackageView **result )
++{
++    TRACE( "iface %p, result %p.\n", iface, result );
++    return data_view_create( impl_from_IDataPackage( iface ), result );
++}
++
++static HRESULT WINAPI package_get_Properties( IDataPackage *iface, IDataPackagePropertySet **value )
++{
++    struct package *impl = impl_from_IDataPackage( iface );
++    IDataPackage_AddRef( iface );
++    *value = &impl->IDataPackagePropertySet_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI package_get_RequestedOperation( IDataPackage *iface, DataPackageOperation *value )
++{
++    *value = impl_from_IDataPackage( iface )->requested_operation;
++    return S_OK;
++}
++
++static HRESULT WINAPI package_put_RequestedOperation( IDataPackage *iface, DataPackageOperation value )
++{
++    impl_from_IDataPackage( iface )->requested_operation = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI package_add_OperationCompleted( IDataPackage *iface,
++        ITypedEventHandler_DataPackage_OperationCompletedEventArgs *handler, EventRegistrationToken *token )
++{
++    return handlers_add( &impl_from_IDataPackage( iface )->operation_completed, (IUnknown *)handler, token );
++}
++
++static HRESULT WINAPI package_remove_OperationCompleted( IDataPackage *iface, EventRegistrationToken token )
++{
++    return handlers_remove( &impl_from_IDataPackage( iface )->operation_completed, token );
++}
++
++static HRESULT WINAPI package_add_Destroyed( IDataPackage *iface, ITypedEventHandler_DataPackage_IInspectable *handler,
++                                             EventRegistrationToken *token )
++{
++    return handlers_add( &impl_from_IDataPackage( iface )->destroyed, (IUnknown *)handler, token );
++}
++
++static HRESULT WINAPI package_remove_Destroyed( IDataPackage *iface, EventRegistrationToken token )
++{
++    return handlers_remove( &impl_from_IDataPackage( iface )->destroyed, token );
++}
++
++static struct format *find_format( struct package *impl, const WCHAR *id )
++{
++    UINT32 i;
++    for (i = 0; i < impl->format_count; i++)
++        if (!wcscmp( WindowsGetStringRawBuffer( impl->formats[i].id, NULL ), id )) return &impl->formats[i];
++    return NULL;
++}
++
++/* takes no reference: value and provider are referenced here */
++static HRESULT set_format( struct package *impl, const WCHAR *id, IInspectable *value, IDataProviderHandler *provider )
++{
++    struct format *format;
++    HRESULT hr = S_OK;
++
++    TRACE( "package %p, format %s, value %p, provider %p.\n", impl, debugstr_w(id), value, provider );
++    EnterCriticalSection( &impl->cs );
++    if (!(format = find_format( impl, id )))
++    {
++        struct format *formats = realloc( impl->formats, (impl->format_count + 1) * sizeof(*formats) );
++        if (!formats) hr = E_OUTOFMEMORY;
++        else
++        {
++            impl->formats = formats;
++            format = &formats[impl->format_count];
++            memset( format, 0, sizeof(*format) );
++            if (FAILED(hr = WindowsCreateString( id, wcslen( id ), &format->id ))) format = NULL;
++            else impl->format_count++;
++        }
++    }
++    if (format)
++    {
++        if (value) IInspectable_AddRef( value );
++        if (provider) IDataProviderHandler_AddRef( provider );
++        if (format->value) IInspectable_Release( format->value );
++        if (format->provider) IDataProviderHandler_Release( format->provider );
++        format->value = value;
++        format->provider = provider;
++    }
++    LeaveCriticalSection( &impl->cs );
++    return hr;
++}
++
++static HRESULT set_string_format( struct package *impl, const WCHAR *id, HSTRING value )
++{
++    IInspectable *boxed;
++    HRESULT hr;
++
++    if (FAILED(hr = box_string( value, &boxed ))) return hr;
++    hr = set_format( impl, id, boxed, NULL );
++    IInspectable_Release( boxed );
++    return hr;
++}
++
++static HRESULT WINAPI package_SetData( IDataPackage *iface, HSTRING format_id, IInspectable *value )
++{
++    return set_format( impl_from_IDataPackage( iface ), WindowsGetStringRawBuffer( format_id, NULL ), value, NULL );
++}
++
++static HRESULT WINAPI package_SetDataProvider( IDataPackage *iface, HSTRING format_id, IDataProviderHandler *delay_renderer )
++{
++    if (!delay_renderer) return E_INVALIDARG;
++    return set_format( impl_from_IDataPackage( iface ), WindowsGetStringRawBuffer( format_id, NULL ), NULL, delay_renderer );
++}
++
++static HRESULT WINAPI package_SetText( IDataPackage *iface, HSTRING value )
++{
++    return set_string_format( impl_from_IDataPackage( iface ), text_id, value );
++}
++
++static HRESULT WINAPI package_SetUri( IDataPackage *iface, IUriRuntimeClass *value )
++{
++    return set_format( impl_from_IDataPackage( iface ), uri_id, (IInspectable *)value, NULL );
++}
++
++static HRESULT WINAPI package_SetHtmlFormat( IDataPackage *iface, HSTRING value )
++{
++    return set_string_format( impl_from_IDataPackage( iface ), html_id, value );
++}
++
++static HRESULT WINAPI package_get_ResourceMap( IDataPackage *iface, IMap_HSTRING_RandomAccessStreamReference **value )
++{
++    struct package *impl = impl_from_IDataPackage( iface );
++
++    EnterCriticalSection( &impl->cs );
++    if (!impl->resource_map) impl->resource_map = resource_map_create();
++    if (impl->resource_map) InterlockedIncrement( &impl->resource_map->ref );
++    LeaveCriticalSection( &impl->cs );
++    if (!impl->resource_map) return E_OUTOFMEMORY;
++    *value = (IMap_HSTRING_RandomAccessStreamReference *)&impl->resource_map->map_vtbl;
++    return S_OK;
++}
++
++static HRESULT WINAPI package_SetRtf( IDataPackage *iface, HSTRING value )
++{
++    return set_string_format( impl_from_IDataPackage( iface ), rtf_id, value );
++}
++
++static HRESULT WINAPI package_SetBitmap( IDataPackage *iface, IRandomAccessStreamReference *value )
++{
++    return set_format( impl_from_IDataPackage( iface ), bitmap_id, (IInspectable *)value, NULL );
++}
++
++static HRESULT WINAPI package_SetStorageItems( IDataPackage *iface, IIterable_IStorageItem *value, boolean read_only )
++{
++    IInspectable *list;
++    HRESULT hr;
++
++    TRACE( "iface %p, value %p, read_only %d.\n", iface, value, read_only );
++    if (FAILED(hr = storage_list_create( value, &list ))) return hr;
++    hr = set_format( impl_from_IDataPackage( iface ), storage_id, list, NULL );
++    IInspectable_Release( list );
++    return hr;
++}
++
++static HRESULT WINAPI package_SetStorageItemsReadOnly( IDataPackage *iface, IIterable_IStorageItem *value )
++{
++    return package_SetStorageItems( iface, value, TRUE );
++}
++
++static const IDataPackageVtbl package_vtbl =
++{
++    package_QueryInterface, package_AddRef, package_Release,
++    package_GetIids, package_GetRuntimeClassName, package_GetTrustLevel,
++    package_GetView, package_get_Properties, package_get_RequestedOperation, package_put_RequestedOperation,
++    package_add_OperationCompleted, package_remove_OperationCompleted, package_add_Destroyed, package_remove_Destroyed,
++    package_SetData, package_SetDataProvider, package_SetText, package_SetUri, package_SetHtmlFormat,
++    package_get_ResourceMap, package_SetRtf, package_SetBitmap, package_SetStorageItemsReadOnly, package_SetStorageItems,
++};
++
++#define PACKAGE_IFACE( pfx, type ) \
++    static inline struct package *pfx##_impl( type *iface ) { return CONTAINING_RECORD( iface, struct package, type##_iface ); } \
++    static HRESULT WINAPI pfx##_QueryInterface( type *iface, REFIID iid, void **out ) { return pfx##_query( pfx##_impl( iface ), iid, out ); } \
++    static ULONG WINAPI pfx##_AddRef( type *iface ) { return IDataPackage_AddRef( &pfx##_impl( iface )->IDataPackage_iface ); } \
++    static ULONG WINAPI pfx##_Release( type *iface ) { return IDataPackage_Release( &pfx##_impl( iface )->IDataPackage_iface ); } \
++    static HRESULT WINAPI pfx##_GetIids( type *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; } \
++    static HRESULT WINAPI pfx##_GetRuntimeClassName( type *iface, HSTRING *name ) { return pfx##_class_name( name ); } \
++    static HRESULT WINAPI pfx##_GetTrustLevel( type *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT package_class_name( HSTRING *name ) { return package_GetRuntimeClassName( NULL, name ); }
++#define package2_query package_query
++#define package3_query package_query
++#define package4_query package_query
++#define package2_class_name package_class_name
++#define package3_class_name package_class_name
++#define package4_class_name package_class_name
++
++PACKAGE_IFACE( package2, IDataPackage2 )
++PACKAGE_IFACE( package3, IDataPackage3 )
++PACKAGE_IFACE( package4, IDataPackage4 )
++
++static HRESULT WINAPI package2_SetApplicationLink( IDataPackage2 *iface, IUriRuntimeClass *value )
++{
++    return set_format( package2_impl( iface ), app_link_id, (IInspectable *)value, NULL );
++}
++
++static HRESULT WINAPI package2_SetWebLink( IDataPackage2 *iface, IUriRuntimeClass *value )
++{
++    return set_format( package2_impl( iface ), uri_id, (IInspectable *)value, NULL );
++}
++
++static const IDataPackage2Vtbl package2_vtbl =
++{
++    package2_QueryInterface, package2_AddRef, package2_Release, package2_GetIids, package2_GetRuntimeClassName,
++    package2_GetTrustLevel, package2_SetApplicationLink, package2_SetWebLink,
++};
++
++/* sharing (DataTransferManager) never completes or cancels here: the handlers are kept */
++static HRESULT WINAPI package3_add_ShareCompleted( IDataPackage3 *iface,
++        ITypedEventHandler_DataPackage_ShareCompletedEventArgs *handler, EventRegistrationToken *token )
++{
++    return handlers_add( &package3_impl( iface )->share_completed, (IUnknown *)handler, token );
++}
++
++static HRESULT WINAPI package3_remove_ShareCompleted( IDataPackage3 *iface, EventRegistrationToken token )
++{
++    return handlers_remove( &package3_impl( iface )->share_completed, token );
++}
++
++static const IDataPackage3Vtbl package3_vtbl =
++{
++    package3_QueryInterface, package3_AddRef, package3_Release, package3_GetIids, package3_GetRuntimeClassName,
++    package3_GetTrustLevel, package3_add_ShareCompleted, package3_remove_ShareCompleted,
++};
++
++static HRESULT WINAPI package4_add_ShareCanceled( IDataPackage4 *iface, ITypedEventHandler_DataPackage_IInspectable *handler,
++                                                  EventRegistrationToken *token )
++{
++    return handlers_add( &package4_impl( iface )->share_canceled, (IUnknown *)handler, token );
++}
++
++static HRESULT WINAPI package4_remove_ShareCanceled( IDataPackage4 *iface, EventRegistrationToken token )
++{
++    return handlers_remove( &package4_impl( iface )->share_canceled, token );
++}
++
++static const IDataPackage4Vtbl package4_vtbl =
++{
++    package4_QueryInterface, package4_AddRef, package4_Release, package4_GetIids, package4_GetRuntimeClassName,
++    package4_GetTrustLevel, package4_add_ShareCanceled, package4_remove_ShareCanceled,
++};
++
++/* ===== DataPackagePropertySet and DataPackagePropertySetView: the package's properties ===== */
++
++static HRESULT props_query( struct package *impl, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IDataPackagePropertySet ))
++        *out = &impl->IDataPackagePropertySet_iface;
++    else if (IsEqualGUID( iid, &IID_IDataPackagePropertySet2 )) *out = &impl->IDataPackagePropertySet2_iface;
++    else if (IsEqualGUID( iid, &IID_IDataPackagePropertySet3 )) *out = &impl->IDataPackagePropertySet3_iface;
++    else if (IsEqualGUID( iid, &IID_IDataPackagePropertySet4 )) *out = &impl->IDataPackagePropertySet4_iface;
++    else if (IsEqualGUID( iid, &IID_IDataPackagePropertySetView )) *out = &impl->IDataPackagePropertySetView_iface;
++    else if (IsEqualGUID( iid, &IID_IDataPackagePropertySetView2 )) *out = &impl->IDataPackagePropertySetView2_iface;
++    else if (IsEqualGUID( iid, &IID_IDataPackagePropertySetView3 )) *out = &impl->IDataPackagePropertySetView3_iface;
++    else if (IsEqualGUID( iid, &IID_IDataPackagePropertySetView4 )) *out = &impl->IDataPackagePropertySetView4_iface;
++    else if (IsEqualGUID( iid, &IID_IDataPackagePropertySetView5 )) *out = &impl->IDataPackagePropertySetView5_iface;
++    else
++    {
++        if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IDataPackage_AddRef( &impl->IDataPackage_iface );
++    return S_OK;
++}
++
++static HRESULT props_class_name( HSTRING *name )
++{
++    static const WCHAR class_name[] = L"Windows.ApplicationModel.DataTransfer.DataPackagePropertySet";
++    return WindowsCreateString( class_name, wcslen( class_name ), name );
++}
++
++static HRESULT view_props_class_name( HSTRING *name )
++{
++    static const WCHAR class_name[] = L"Windows.ApplicationModel.DataTransfer.DataPackagePropertySetView";
++    return WindowsCreateString( class_name, wcslen( class_name ), name );
++}
++
++#define props1_query props_query
++#define props2_query props_query
++#define props3_query props_query
++#define props4_query props_query
++#define pview1_query props_query
++#define pview2_query props_query
++#define pview3_query props_query
++#define pview4_query props_query
++#define pview5_query props_query
++#define props1_class_name props_class_name
++#define props2_class_name props_class_name
++#define props3_class_name props_class_name
++#define props4_class_name props_class_name
++#define pview1_class_name view_props_class_name
++#define pview2_class_name view_props_class_name
++#define pview3_class_name view_props_class_name
++#define pview4_class_name view_props_class_name
++#define pview5_class_name view_props_class_name
++
++PACKAGE_IFACE( props1, IDataPackagePropertySet )
++PACKAGE_IFACE( props2, IDataPackagePropertySet2 )
++PACKAGE_IFACE( props3, IDataPackagePropertySet3 )
++PACKAGE_IFACE( props4, IDataPackagePropertySet4 )
++PACKAGE_IFACE( pview1, IDataPackagePropertySetView )
++PACKAGE_IFACE( pview2, IDataPackagePropertySetView2 )
++PACKAGE_IFACE( pview3, IDataPackagePropertySetView3 )
++PACKAGE_IFACE( pview4, IDataPackagePropertySetView4 )
++PACKAGE_IFACE( pview5, IDataPackagePropertySetView5 )
++
++static HRESULT get_object( IUnknown *object, void **value )
++{
++    if ((*value = object)) IUnknown_AddRef( object );
++    return S_OK;
++}
++
++static void put_object( IUnknown **slot, IUnknown *object )
++{
++    if (object) IUnknown_AddRef( object );
++    if (*slot) IUnknown_Release( *slot );
++    *slot = object;
++}
++
++#define STRING_PROP( pfx, type, Name, field ) \
++    static HRESULT WINAPI pfx##_get_##Name( type *iface, HSTRING *value ) { return WindowsDuplicateString( pfx##_impl( iface )->field, value ); } \
++    static HRESULT WINAPI pfx##_put_##Name( type *iface, HSTRING value ) { return replace_hstring( &pfx##_impl( iface )->field, value ); }
++#define OBJECT_PROP( pfx, type, Name, field, otype ) \
++    static HRESULT WINAPI pfx##_get_##Name( type *iface, otype **value ) { return get_object( (IUnknown *)pfx##_impl( iface )->field, (void **)value ); } \
++    static HRESULT WINAPI pfx##_put_##Name( type *iface, otype *value ) { put_object( (IUnknown **)&pfx##_impl( iface )->field, (IUnknown *)value ); return S_OK; }
++#define VIEW_STRING( pfx, type, Name, field ) \
++    static HRESULT WINAPI pfx##_get_##Name( type *iface, HSTRING *value ) { return WindowsDuplicateString( pfx##_impl( iface )->field, value ); }
++#define VIEW_OBJECT( pfx, type, Name, field, otype ) \
++    static HRESULT WINAPI pfx##_get_##Name( type *iface, otype **value ) { return get_object( (IUnknown *)pfx##_impl( iface )->field, (void **)value ); }
++
++STRING_PROP( props1, IDataPackagePropertySet, Title, title )
++STRING_PROP( props1, IDataPackagePropertySet, Description, description )
++OBJECT_PROP( props1, IDataPackagePropertySet, Thumbnail, thumbnail, IRandomAccessStreamReference )
++STRING_PROP( props1, IDataPackagePropertySet, ApplicationName, application_name )
++OBJECT_PROP( props1, IDataPackagePropertySet, ApplicationListingUri, listing_uri, IUriRuntimeClass )
++
++static HRESULT WINAPI props1_get_FileTypes( IDataPackagePropertySet *iface, IVector_HSTRING **value )
++{
++    struct package *impl = props1_impl( iface );
++    IVector_HSTRING_AddRef( (*value = &impl->file_types->IVector_HSTRING_iface) );
++    return S_OK;
++}
++
++static const IDataPackagePropertySetVtbl props1_vtbl =
++{
++    props1_QueryInterface, props1_AddRef, props1_Release, props1_GetIids, props1_GetRuntimeClassName, props1_GetTrustLevel,
++    props1_get_Title, props1_put_Title, props1_get_Description, props1_put_Description,
++    props1_get_Thumbnail, props1_put_Thumbnail, props1_get_FileTypes,
++    props1_get_ApplicationName, props1_put_ApplicationName, props1_get_ApplicationListingUri, props1_put_ApplicationListingUri,
++};
++
++OBJECT_PROP( props2, IDataPackagePropertySet2, ContentSourceWebLink, web_link, IUriRuntimeClass )
++OBJECT_PROP( props2, IDataPackagePropertySet2, ContentSourceApplicationLink, app_link, IUriRuntimeClass )
++STRING_PROP( props2, IDataPackagePropertySet2, PackageFamilyName, package_family_name )
++OBJECT_PROP( props2, IDataPackagePropertySet2, Square30x30Logo, square_logo, IRandomAccessStreamReference )
++
++static HRESULT WINAPI props2_get_LogoBackgroundColor( IDataPackagePropertySet2 *iface, Color *value )
++{
++    *value = props2_impl( iface )->logo_background;
++    return S_OK;
++}
++
++static HRESULT WINAPI props2_put_LogoBackgroundColor( IDataPackagePropertySet2 *iface, Color value )
++{
++    props2_impl( iface )->logo_background = value;
++    return S_OK;
++}
++
++static const IDataPackagePropertySet2Vtbl props2_vtbl =
++{
++    props2_QueryInterface, props2_AddRef, props2_Release, props2_GetIids, props2_GetRuntimeClassName, props2_GetTrustLevel,
++    props2_get_ContentSourceWebLink, props2_put_ContentSourceWebLink,
++    props2_get_ContentSourceApplicationLink, props2_put_ContentSourceApplicationLink,
++    props2_get_PackageFamilyName, props2_put_PackageFamilyName, props2_get_Square30x30Logo, props2_put_Square30x30Logo,
++    props2_get_LogoBackgroundColor, props2_put_LogoBackgroundColor,
++};
++
++STRING_PROP( props3, IDataPackagePropertySet3, EnterpriseId, enterprise_id )
++
++static const IDataPackagePropertySet3Vtbl props3_vtbl =
++{
++    props3_QueryInterface, props3_AddRef, props3_Release, props3_GetIids, props3_GetRuntimeClassName, props3_GetTrustLevel,
++    props3_get_EnterpriseId, props3_put_EnterpriseId,
++};
++
++STRING_PROP( props4, IDataPackagePropertySet4, ContentSourceUserActivityJson, user_activity_json )
++
++static const IDataPackagePropertySet4Vtbl props4_vtbl =
++{
++    props4_QueryInterface, props4_AddRef, props4_Release, props4_GetIids, props4_GetRuntimeClassName, props4_GetTrustLevel,
++    props4_get_ContentSourceUserActivityJson, props4_put_ContentSourceUserActivityJson,
++};
++
++VIEW_STRING( pview1, IDataPackagePropertySetView, Title, title )
++VIEW_STRING( pview1, IDataPackagePropertySetView, Description, description )
++VIEW_OBJECT( pview1, IDataPackagePropertySetView, Thumbnail, thumbnail, IRandomAccessStreamReference )
++VIEW_STRING( pview1, IDataPackagePropertySetView, ApplicationName, application_name )
++VIEW_OBJECT( pview1, IDataPackagePropertySetView, ApplicationListingUri, listing_uri, IUriRuntimeClass )
++
++static HRESULT WINAPI pview1_get_FileTypes( IDataPackagePropertySetView *iface, IVectorView_HSTRING **value )
++{
++    return IVector_HSTRING_GetView( &pview1_impl( iface )->file_types->IVector_HSTRING_iface, value );
++}
++
++static const IDataPackagePropertySetViewVtbl pview1_vtbl =
++{
++    pview1_QueryInterface, pview1_AddRef, pview1_Release, pview1_GetIids, pview1_GetRuntimeClassName, pview1_GetTrustLevel,
++    pview1_get_Title, pview1_get_Description, pview1_get_Thumbnail, pview1_get_FileTypes,
++    pview1_get_ApplicationName, pview1_get_ApplicationListingUri,
++};
++
++VIEW_STRING( pview2, IDataPackagePropertySetView2, PackageFamilyName, package_family_name )
++VIEW_OBJECT( pview2, IDataPackagePropertySetView2, ContentSourceWebLink, web_link, IUriRuntimeClass )
++VIEW_OBJECT( pview2, IDataPackagePropertySetView2, ContentSourceApplicationLink, app_link, IUriRuntimeClass )
++VIEW_OBJECT( pview2, IDataPackagePropertySetView2, Square30x30Logo, square_logo, IRandomAccessStreamReference )
++
++static HRESULT WINAPI pview2_get_LogoBackgroundColor( IDataPackagePropertySetView2 *iface, Color *value )
++{
++    *value = pview2_impl( iface )->logo_background;
++    return S_OK;
++}
++
++static const IDataPackagePropertySetView2Vtbl pview2_vtbl =
++{
++    pview2_QueryInterface, pview2_AddRef, pview2_Release, pview2_GetIids, pview2_GetRuntimeClassName, pview2_GetTrustLevel,
++    pview2_get_PackageFamilyName, pview2_get_ContentSourceWebLink, pview2_get_ContentSourceApplicationLink,
++    pview2_get_Square30x30Logo, pview2_get_LogoBackgroundColor,
++};
++
++VIEW_STRING( pview3, IDataPackagePropertySetView3, EnterpriseId, enterprise_id )
++
++static const IDataPackagePropertySetView3Vtbl pview3_vtbl =
++{
++    pview3_QueryInterface, pview3_AddRef, pview3_Release, pview3_GetIids, pview3_GetRuntimeClassName, pview3_GetTrustLevel,
++    pview3_get_EnterpriseId,
++};
++
++VIEW_STRING( pview4, IDataPackagePropertySetView4, ContentSourceUserActivityJson, user_activity_json )
++
++static const IDataPackagePropertySetView4Vtbl pview4_vtbl =
++{
++    pview4_QueryInterface, pview4_AddRef, pview4_Release, pview4_GetIids, pview4_GetRuntimeClassName, pview4_GetTrustLevel,
++    pview4_get_ContentSourceUserActivityJson,
++};
++
++/* nothing here comes from another device's clipboard */
++static HRESULT WINAPI pview5_get_IsFromRoamingClipboard( IDataPackagePropertySetView5 *iface, boolean *value )
++{
++    *value = FALSE;
++    return S_OK;
++}
++
++static const IDataPackagePropertySetView5Vtbl pview5_vtbl =
++{
++    pview5_QueryInterface, pview5_AddRef, pview5_Release, pview5_GetIids, pview5_GetRuntimeClassName, pview5_GetTrustLevel,
++    pview5_get_IsFromRoamingClipboard,
++};
++
++/* ===== DataProviderRequest: what a DataProviderHandler fills in ===== */
++
++struct provider_request
++{
++    IDataProviderRequest IDataProviderRequest_iface;
++    IDataProviderDeferral IDataProviderDeferral_iface;
++    LONG ref;
++    HSTRING format_id;
++    IInspectable *data;
++};
++
++static inline struct provider_request *impl_from_IDataProviderRequest( IDataProviderRequest *iface )
++{
++    return CONTAINING_RECORD( iface, struct provider_request, IDataProviderRequest_iface );
++}
++
++static HRESULT WINAPI request_QueryInterface( IDataProviderRequest *iface, REFIID iid, void **out )
++{
++    struct provider_request *impl = impl_from_IDataProviderRequest( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IDataProviderRequest ))
++        *out = &impl->IDataProviderRequest_iface;
++    else if (IsEqualGUID( iid, &IID_IDataProviderDeferral ))
++        *out = &impl->IDataProviderDeferral_iface;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    InterlockedIncrement( &impl->ref );
++    return S_OK;
++}
++
++static ULONG WINAPI request_AddRef( IDataProviderRequest *iface )
++{
++    return InterlockedIncrement( &impl_from_IDataProviderRequest( iface )->ref );
++}
++
++static ULONG WINAPI request_Release( IDataProviderRequest *iface )
++{
++    struct provider_request *impl = impl_from_IDataProviderRequest( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref)
++    {
++        WindowsDeleteString( impl->format_id );
++        if (impl->data) IInspectable_Release( impl->data );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI request_GetIids( IDataProviderRequest *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI request_GetRuntimeClassName( IDataProviderRequest *iface, HSTRING *name )
++{
++    static const WCHAR class_name[] = L"Windows.ApplicationModel.DataTransfer.DataProviderRequest";
++    return WindowsCreateString( class_name, wcslen( class_name ), name );
++}
++static HRESULT WINAPI request_GetTrustLevel( IDataProviderRequest *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI request_get_FormatId( IDataProviderRequest *iface, HSTRING *value )
++{
++    return WindowsDuplicateString( impl_from_IDataProviderRequest( iface )->format_id, value );
++}
++
++/* the handler has 30 seconds, as on Windows */
++static HRESULT WINAPI request_get_Deadline( IDataProviderRequest *iface, DateTime *value )
++{
++    FILETIME ft;
++    GetSystemTimeAsFileTime( &ft );
++    value->UniversalTime = (((INT64)ft.dwHighDateTime << 32) | ft.dwLowDateTime) + 30 * 10000000ll;
++    return S_OK;
++}
++
++static HRESULT WINAPI request_GetDeferral( IDataProviderRequest *iface, IDataProviderDeferral **value )
++{
++    struct provider_request *impl = impl_from_IDataProviderRequest( iface );
++    InterlockedIncrement( &impl->ref );
++    *value = &impl->IDataProviderDeferral_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI request_SetData( IDataProviderRequest *iface, IInspectable *value )
++{
++    struct provider_request *impl = impl_from_IDataProviderRequest( iface );
++    put_object( (IUnknown **)&impl->data, (IUnknown *)value );
++    return S_OK;
++}
++
++static const IDataProviderRequestVtbl request_vtbl =
++{
++    request_QueryInterface, request_AddRef, request_Release, request_GetIids, request_GetRuntimeClassName,
++    request_GetTrustLevel, request_get_FormatId, request_get_Deadline, request_GetDeferral, request_SetData,
++};
++
++DEFINE_IINSPECTABLE_( deferral, IDataProviderDeferral, struct provider_request, impl_from_IDataProviderDeferral,
++                      IDataProviderDeferral_iface, &impl->IDataProviderRequest_iface )
++
++/* the data is taken when the handler returns: a deferred SetData before then is all there is to wait for */
++static HRESULT WINAPI deferral_Complete( IDataProviderDeferral *iface )
++{
++    return S_OK;
++}
++
++static const IDataProviderDeferralVtbl deferral_vtbl =
++{
++    deferral_QueryInterface, deferral_AddRef, deferral_Release, deferral_GetIids, deferral_GetRuntimeClassName,
++    deferral_GetTrustLevel, deferral_Complete,
++};
++
++/* a format's data, asking its provider for it the first time; referenced */
++static IInspectable *format_data( struct package *impl, const WCHAR *id )
++{
++    struct provider_request *request;
++    IDataProviderHandler *provider = NULL;
++    struct format *format;
++    IInspectable *data = NULL;
++
++    EnterCriticalSection( &impl->cs );
++    if ((format = find_format( impl, id )))
++    {
++        if ((data = format->value)) IInspectable_AddRef( data );
++        else if ((provider = format->provider)) IDataProviderHandler_AddRef( provider );
++    }
++    LeaveCriticalSection( &impl->cs );
++    if (data || !provider) return data;
++
++    if ((request = calloc( 1, sizeof(*request) )))
++    {
++        request->IDataProviderRequest_iface.lpVtbl = &request_vtbl;
++        request->IDataProviderDeferral_iface.lpVtbl = &deferral_vtbl;
++        request->ref = 1;
++        WindowsCreateString( id, wcslen( id ), &request->format_id );
++        TRACE( "asking provider %p for %s.\n", provider, debugstr_w(id) );
++        IDataProviderHandler_Invoke( provider, &request->IDataProviderRequest_iface );
++        if ((data = request->data))
++        {
++            IInspectable_AddRef( data );
++            set_format( impl, id, data, NULL );
++        }
++        IDataProviderRequest_Release( &request->IDataProviderRequest_iface );
++    }
++    IDataProviderHandler_Release( provider );
++    return data;
++}
++
++/* a format's data as a string (Text, HTML, RTF and custom text formats) */
++static HRESULT format_string( struct package *impl, const WCHAR *id, HSTRING *value )
++{
++    IInspectable *data = format_data( impl, id );
++    IPropertyValue *pv;
++    HRESULT hr = DV_E_FORMATETC;
++
++    *value = NULL;
++    if (!data) return hr;
++    if (SUCCEEDED(IInspectable_QueryInterface( data, &IID_IPropertyValue, (void **)&pv )))
++    {
++        hr = IPropertyValue_GetString( pv, value );
++        IPropertyValue_Release( pv );
++    }
++    IInspectable_Release( data );
++    return hr;
++}
++
++/* ===== DataPackageView ===== */
++
++struct data_view
++{
++    IDataPackageView IDataPackageView_iface;
++    IDataPackageView2 IDataPackageView2_iface;
++    IDataPackageView3 IDataPackageView3_iface;
++    IDataPackageView4 IDataPackageView4_iface;
++    LONG ref;
++    struct package *package;
++    HSTRING accepted_format;
++};
++
++static inline struct data_view *impl_from_IDataPackageView( IDataPackageView *iface )
++{
++    return CONTAINING_RECORD( iface, struct data_view, IDataPackageView_iface );
++}
++
++static HRESULT data_view_query( struct data_view *impl, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IDataPackageView ))
++        *out = &impl->IDataPackageView_iface;
++    else if (IsEqualGUID( iid, &IID_IDataPackageView2 )) *out = &impl->IDataPackageView2_iface;
++    else if (IsEqualGUID( iid, &IID_IDataPackageView3 )) *out = &impl->IDataPackageView3_iface;
++    else if (IsEqualGUID( iid, &IID_IDataPackageView4 )) *out = &impl->IDataPackageView4_iface;
++    else
++    {
++        if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    InterlockedIncrement( &impl->ref );
++    return S_OK;
++}
++
++static HRESULT WINAPI data_view_QueryInterface( IDataPackageView *iface, REFIID iid, void **out )
++{
++    return data_view_query( impl_from_IDataPackageView( iface ), iid, out );
++}
++
++static ULONG WINAPI data_view_AddRef( IDataPackageView *iface )
++{
++    return InterlockedIncrement( &impl_from_IDataPackageView( iface )->ref );
++}
++
++static ULONG WINAPI data_view_Release( IDataPackageView *iface )
++{
++    struct data_view *impl = impl_from_IDataPackageView( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref)
++    {
++        IDataPackage_Release( &impl->package->IDataPackage_iface );
++        WindowsDeleteString( impl->accepted_format );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI data_view_GetIids( IDataPackageView *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT data_view_class_name( HSTRING *name )
++{
++    static const WCHAR class_name[] = L"Windows.ApplicationModel.DataTransfer.DataPackageView";
++    return WindowsCreateString( class_name, wcslen( class_name ), name );
++}
++static HRESULT WINAPI data_view_GetRuntimeClassName( IDataPackageView *iface, HSTRING *name ) { return data_view_class_name( name ); }
++static HRESULT WINAPI data_view_GetTrustLevel( IDataPackageView *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI data_view_get_Properties( IDataPackageView *iface, IDataPackagePropertySetView **value )
++{
++    struct package *package = impl_from_IDataPackageView( iface )->package;
++    IDataPackage_AddRef( &package->IDataPackage_iface );
++    *value = &package->IDataPackagePropertySetView_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI data_view_get_RequestedOperation( IDataPackageView *iface, DataPackageOperation *value )
++{
++    *value = impl_from_IDataPackageView( iface )->package->requested_operation;
++    return S_OK;
++}
++
++/* OperationCompleted on the package, with what the target did */
++static HRESULT WINAPI data_view_ReportOperationCompleted( IDataPackageView *iface, DataPackageOperation value )
++{
++    struct data_view *impl = impl_from_IDataPackageView( iface );
++    IInspectable *args;
++
++    TRACE( "iface %p, operation %#x.\n", iface, value );
++    if (SUCCEEDED(operation_completed_args_create( value, impl->accepted_format, &args )))
++    {
++        handlers_raise( &impl->package->operation_completed, (IInspectable *)&impl->package->IDataPackage_iface, args );
++        IInspectable_Release( args );
++    }
++    return S_OK;
++}
++
++static HRESULT WINAPI data_view_get_AvailableFormats( IDataPackageView *iface, IVectorView_HSTRING **value )
++{
++    struct package *package = impl_from_IDataPackageView( iface )->package;
++    struct string_vector *vector;
++    HRESULT hr;
++    UINT32 i;
++
++    if (FAILED(hr = string_vector_create( &vector ))) return hr;
++    EnterCriticalSection( &package->cs );
++    for (i = 0; i < package->format_count && SUCCEEDED(hr); i++)
++        hr = IVector_HSTRING_Append( &vector->IVector_HSTRING_iface, package->formats[i].id );
++    LeaveCriticalSection( &package->cs );
++    if (SUCCEEDED(hr)) hr = IVector_HSTRING_GetView( &vector->IVector_HSTRING_iface, value );
++    IVector_HSTRING_Release( &vector->IVector_HSTRING_iface );
++    return hr;
++}
++
++static HRESULT WINAPI data_view_Contains( IDataPackageView *iface, HSTRING format_id, boolean *value )
++{
++    struct package *package = impl_from_IDataPackageView( iface )->package;
++    EnterCriticalSection( &package->cs );
++    *value = !!find_format( package, WindowsGetStringRawBuffer( format_id, NULL ) );
++    LeaveCriticalSection( &package->cs );
++    return S_OK;
++}
++
++static HRESULT object_op( struct data_view *impl, const WCHAR *id, const GUID *iid, void **operation )
++{
++    IInspectable *data = format_data( impl->package, id );
++    return value_op_create( iid, OP_OBJECT, data, NULL, 0, data ? S_OK : DV_E_FORMATETC, operation );
++}
++
++static HRESULT string_op( struct data_view *impl, const WCHAR *id, void **operation )
++{
++    HSTRING str;
++    HRESULT hr = format_string( impl->package, id, &str );
++    hr = value_op_create( &IID_IAsyncOperation_HSTRING, OP_STRING, NULL, SUCCEEDED(hr) ? str : NULL, 0,
++                          FAILED(hr) ? hr : S_OK, operation );
++    WindowsDeleteString( str );
++    return hr;
++}
++
++static HRESULT WINAPI data_view_GetDataAsync( IDataPackageView *iface, HSTRING format_id, IAsyncOperation_IInspectable **operation )
++{
++    TRACE( "iface %p, format %s.\n", iface, debugstr_hstring(format_id) );
++    return object_op( impl_from_IDataPackageView( iface ), WindowsGetStringRawBuffer( format_id, NULL ),
++                      &IID_IAsyncOperation_IInspectable, (void **)operation );
++}
++
++static HRESULT WINAPI data_view_GetTextAsync( IDataPackageView *iface, IAsyncOperation_HSTRING **operation )
++{
++    return string_op( impl_from_IDataPackageView( iface ), text_id, (void **)operation );
++}
++
++static HRESULT WINAPI data_view_GetCustomTextAsync( IDataPackageView *iface, HSTRING format_id, IAsyncOperation_HSTRING **operation )
++{
++    return string_op( impl_from_IDataPackageView( iface ), WindowsGetStringRawBuffer( format_id, NULL ), (void **)operation );
++}
++
++static HRESULT WINAPI data_view_GetUriAsync( IDataPackageView *iface, IAsyncOperation_Uri **operation )
++{
++    return object_op( impl_from_IDataPackageView( iface ), uri_id, &IID_IAsyncOperation_Uri, (void **)operation );
++}
++
++static HRESULT WINAPI data_view_GetHtmlFormatAsync( IDataPackageView *iface, IAsyncOperation_HSTRING **operation )
++{
++    return string_op( impl_from_IDataPackageView( iface ), html_id, (void **)operation );
++}
++
++static HRESULT WINAPI data_view_GetResourceMapAsync( IDataPackageView *iface,
++        IAsyncOperation_IMapView_HSTRING_RandomAccessStreamReference **operation )
++{
++    struct package *package = impl_from_IDataPackageView( iface )->package;
++    IInspectable *view = NULL;
++
++    EnterCriticalSection( &package->cs );
++    if (!package->resource_map) package->resource_map = resource_map_create();
++    if (package->resource_map)
++    {
++        InterlockedIncrement( &package->resource_map->ref );
++        view = (IInspectable *)&package->resource_map->view_vtbl;
++    }
++    LeaveCriticalSection( &package->cs );
++    if (!view) return E_OUTOFMEMORY;
++    return value_op_create( &IID_IAsyncOperation_IMapView_HSTRING_RandomAccessStreamReference_, OP_OBJECT, view, NULL, 0,
++                            S_OK, (void **)operation );
++}
++
++static HRESULT WINAPI data_view_GetRtfAsync( IDataPackageView *iface, IAsyncOperation_HSTRING **operation )
++{
++    return string_op( impl_from_IDataPackageView( iface ), rtf_id, (void **)operation );
++}
++
++static HRESULT WINAPI data_view_GetBitmapAsync( IDataPackageView *iface, IAsyncOperation_RandomAccessStreamReference **operation )
++{
++    return object_op( impl_from_IDataPackageView( iface ), bitmap_id, &IID_IAsyncOperation_RandomAccessStreamReference_,
++                      (void **)operation );
++}
++
++static HRESULT WINAPI data_view_GetStorageItemsAsync( IDataPackageView *iface, IAsyncOperation_IVectorView_IStorageItem **operation )
++{
++    return object_op( impl_from_IDataPackageView( iface ), storage_id, &IID_IAsyncOperation_IVectorView_IStorageItem,
++                      (void **)operation );
++}
++
++static const IDataPackageViewVtbl data_view_vtbl =
++{
++    data_view_QueryInterface, data_view_AddRef, data_view_Release,
++    data_view_GetIids, data_view_GetRuntimeClassName, data_view_GetTrustLevel,
++    data_view_get_Properties, data_view_get_RequestedOperation, data_view_ReportOperationCompleted,
++    data_view_get_AvailableFormats, data_view_Contains, data_view_GetDataAsync, data_view_GetTextAsync,
++    data_view_GetCustomTextAsync, data_view_GetUriAsync, data_view_GetHtmlFormatAsync, data_view_GetResourceMapAsync,
++    data_view_GetRtfAsync, data_view_GetBitmapAsync, data_view_GetStorageItemsAsync,
++};
++
++#define VIEW_IFACE( pfx, type ) \
++    static inline struct data_view *pfx##_impl( type *iface ) { return CONTAINING_RECORD( iface, struct data_view, type##_iface ); } \
++    static HRESULT WINAPI pfx##_QueryInterface( type *iface, REFIID iid, void **out ) { return data_view_query( pfx##_impl( iface ), iid, out ); } \
++    static ULONG WINAPI pfx##_AddRef( type *iface ) { return data_view_AddRef( &pfx##_impl( iface )->IDataPackageView_iface ); } \
++    static ULONG WINAPI pfx##_Release( type *iface ) { return data_view_Release( &pfx##_impl( iface )->IDataPackageView_iface ); } \
++    static HRESULT WINAPI pfx##_GetIids( type *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; } \
++    static HRESULT WINAPI pfx##_GetRuntimeClassName( type *iface, HSTRING *name ) { return data_view_class_name( name ); } \
++    static HRESULT WINAPI pfx##_GetTrustLevel( type *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++VIEW_IFACE( data_view2, IDataPackageView2 )
++VIEW_IFACE( data_view3, IDataPackageView3 )
++VIEW_IFACE( data_view4, IDataPackageView4 )
++
++static HRESULT WINAPI data_view2_GetApplicationLinkAsync( IDataPackageView2 *iface, IAsyncOperation_Uri **operation )
++{
++    return object_op( data_view2_impl( iface ), app_link_id, &IID_IAsyncOperation_Uri, (void **)operation );
++}
++
++static HRESULT WINAPI data_view2_GetWebLinkAsync( IDataPackageView2 *iface, IAsyncOperation_Uri **operation )
++{
++    return object_op( data_view2_impl( iface ), uri_id, &IID_IAsyncOperation_Uri, (void **)operation );
++}
++
++static const IDataPackageView2Vtbl data_view2_vtbl =
++{
++    data_view2_QueryInterface, data_view2_AddRef, data_view2_Release, data_view2_GetIids, data_view2_GetRuntimeClassName,
++    data_view2_GetTrustLevel, data_view2_GetApplicationLinkAsync, data_view2_GetWebLinkAsync,
++};
++
++/* no enterprise data protection: access is always allowed (ProtectionPolicyEvaluationResult.Allowed) */
++static HRESULT WINAPI data_view3_RequestAccessAsync( IDataPackageView3 *iface, IAsyncOperation_ProtectionPolicyEvaluationResult **operation )
++{
++    return value_op_create( &IID_IAsyncOperation_ProtectionPolicyEvaluationResult_, OP_INT, NULL, NULL, 0, S_OK, (void **)operation );
++}
++
++static HRESULT WINAPI data_view3_RequestAccessWithEnterpriseIdAsync( IDataPackageView3 *iface, HSTRING enterprise_id,
++        IAsyncOperation_ProtectionPolicyEvaluationResult **operation )
++{
++    return data_view3_RequestAccessAsync( iface, operation );
++}
++
++static HRESULT WINAPI data_view3_UnlockAndAssumeEnterpriseIdentity( IDataPackageView3 *iface, ProtectionPolicyEvaluationResult *result )
++{
++    *result = 0;   /* Allowed */
++    return S_OK;
++}
++
++static const IDataPackageView3Vtbl data_view3_vtbl =
++{
++    data_view3_QueryInterface, data_view3_AddRef, data_view3_Release, data_view3_GetIids, data_view3_GetRuntimeClassName,
++    data_view3_GetTrustLevel, data_view3_RequestAccessAsync, data_view3_RequestAccessWithEnterpriseIdAsync,
++    data_view3_UnlockAndAssumeEnterpriseIdentity,
++};
++
++static HRESULT WINAPI data_view4_SetAcceptedFormatId( IDataPackageView4 *iface, HSTRING format_id )
++{
++    return replace_hstring( &data_view4_impl( iface )->accepted_format, format_id );
++}
++
++static const IDataPackageView4Vtbl data_view4_vtbl =
++{
++    data_view4_QueryInterface, data_view4_AddRef, data_view4_Release, data_view4_GetIids, data_view4_GetRuntimeClassName,
++    data_view4_GetTrustLevel, data_view4_SetAcceptedFormatId,
++};
++
++static HRESULT data_view_create( struct package *package, IDataPackageView **out )
++{
++    struct data_view *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IDataPackageView_iface.lpVtbl = &data_view_vtbl;
++    impl->IDataPackageView2_iface.lpVtbl = &data_view2_vtbl;
++    impl->IDataPackageView3_iface.lpVtbl = &data_view3_vtbl;
++    impl->IDataPackageView4_iface.lpVtbl = &data_view4_vtbl;
++    impl->ref = 1;
++    impl->package = package;
++    IDataPackage_AddRef( &package->IDataPackage_iface );
++    *out = &impl->IDataPackageView_iface;
++    return S_OK;
++}
++
++/* ===== the clipboard: Clipboard.SetContent ===== */
++
++static void clipboard_put_text( UINT format, const WCHAR *text, BOOL utf8 )
++{
++    HGLOBAL mem;
++    SIZE_T size = utf8 ? WideCharToMultiByte( CP_UTF8, 0, text, -1, NULL, 0, NULL, NULL ) : (wcslen( text ) + 1) * sizeof(WCHAR);
++    void *ptr;
++
++    if (!(mem = GlobalAlloc( GMEM_MOVEABLE, size ))) return;
++    ptr = GlobalLock( mem );
++    if (utf8) WideCharToMultiByte( CP_UTF8, 0, text, -1, ptr, size, NULL, NULL );
++    else memcpy( ptr, text, size );
++    GlobalUnlock( mem );
++    if (!SetClipboardData( format, mem )) GlobalFree( mem );
++}
++
++/* the files of the package's storage items as CF_HDROP */
++static void clipboard_put_files( IInspectable *items )
++{
++    IVectorView_IStorageItem *view;
++    IStorageItem *item;
++    UINT32 i, count = 0;
++    SIZE_T size = sizeof(DROPFILES) + sizeof(WCHAR);
++    HSTRING paths[256];
++    UINT32 path_count = 0;
++    DROPFILES *drop;
++    HGLOBAL mem;
++    WCHAR *p;
++
++    if (FAILED(IInspectable_QueryInterface( items, &IID_IVectorView_IStorageItem, (void **)&view ))) return;
++    IVectorView_IStorageItem_get_Size( view, &count );
++    for (i = 0; i < count && path_count < ARRAY_SIZE(paths); i++)
++    {
++        if (FAILED(IVectorView_IStorageItem_GetAt( view, i, &item ))) continue;
++        if (SUCCEEDED(IStorageItem_get_Path( item, &paths[path_count] )) && WindowsGetStringLen( paths[path_count] ))
++            size += (WindowsGetStringLen( paths[path_count++] ) + 1) * sizeof(WCHAR);
++        IStorageItem_Release( item );
++    }
++    IVectorView_IStorageItem_Release( view );
++    if (path_count && (mem = GlobalAlloc( GMEM_MOVEABLE | GMEM_ZEROINIT, size )))
++    {
++        drop = GlobalLock( mem );
++        drop->pFiles = sizeof(DROPFILES);
++        drop->fWide = TRUE;
++        p = (WCHAR *)(drop + 1);
++        for (i = 0; i < path_count; i++)
++        {
++            wcscpy( p, WindowsGetStringRawBuffer( paths[i], NULL ) );
++            p += wcslen( p ) + 1;
++        }
++        GlobalUnlock( mem );
++        if (!SetClipboardData( CF_HDROP, mem )) GlobalFree( mem );
++    }
++    for (i = 0; i < path_count; i++) WindowsDeleteString( paths[i] );
++}
++
++HRESULT data_package_to_clipboard( IDataPackage *content )
++{
++    struct package *impl = package_from( content );
++    IInspectable *items;
++    HSTRING str;
++
++    TRACE( "content %p.\n", content );
++    if (!impl)
++    {
++        FIXME( "not one of our packages.\n" );
++        return E_INVALIDARG;
++    }
++    if (!OpenClipboard( NULL )) return HRESULT_FROM_WIN32( GetLastError() );
++    EmptyClipboard();
++    if (SUCCEEDED(format_string( impl, text_id, &str )))
++    {
++        clipboard_put_text( CF_UNICODETEXT, WindowsGetStringRawBuffer( str, NULL ), FALSE );
++        WindowsDeleteString( str );
++    }
++    if (SUCCEEDED(format_string( impl, html_id, &str )))
++    {
++        clipboard_put_text( RegisterClipboardFormatW( L"HTML Format" ), WindowsGetStringRawBuffer( str, NULL ), TRUE );
++        WindowsDeleteString( str );
++    }
++    if (SUCCEEDED(format_string( impl, rtf_id, &str )))
++    {
++        clipboard_put_text( RegisterClipboardFormatW( L"Rich Text Format" ), WindowsGetStringRawBuffer( str, NULL ), TRUE );
++        WindowsDeleteString( str );
++    }
++    if ((items = format_data( impl, storage_id )))
++    {
++        clipboard_put_files( items );
++        IInspectable_Release( items );
++    }
++    CloseClipboard();
++    return S_OK;
++}
++
++/* ===== factory ===== */
++
++static HRESULT WINAPI package_factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++    {
++        *out = iface;
++        return S_OK;
++    }
++    if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI package_factory_AddRef( IActivationFactory *iface ) { return 2; }
++static ULONG WINAPI package_factory_Release( IActivationFactory *iface ) { return 1; }
++static HRESULT WINAPI package_factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI package_factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI package_factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI package_factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    struct package *impl;
++    HRESULT hr;
++
++    TRACE( "iface %p, instance %p.\n", iface, instance );
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IDataPackage_iface.lpVtbl = &package_vtbl;
++    impl->IDataPackage2_iface.lpVtbl = &package2_vtbl;
++    impl->IDataPackage3_iface.lpVtbl = &package3_vtbl;
++    impl->IDataPackage4_iface.lpVtbl = &package4_vtbl;
++    impl->IDataPackagePropertySet_iface.lpVtbl = &props1_vtbl;
++    impl->IDataPackagePropertySet2_iface.lpVtbl = &props2_vtbl;
++    impl->IDataPackagePropertySet3_iface.lpVtbl = &props3_vtbl;
++    impl->IDataPackagePropertySet4_iface.lpVtbl = &props4_vtbl;
++    impl->IDataPackagePropertySetView_iface.lpVtbl = &pview1_vtbl;
++    impl->IDataPackagePropertySetView2_iface.lpVtbl = &pview2_vtbl;
++    impl->IDataPackagePropertySetView3_iface.lpVtbl = &pview3_vtbl;
++    impl->IDataPackagePropertySetView4_iface.lpVtbl = &pview4_vtbl;
++    impl->IDataPackagePropertySetView5_iface.lpVtbl = &pview5_vtbl;
++    impl->ref = 1;
++    impl->requested_operation = DataPackageOperation_Copy;
++    if (FAILED(hr = string_vector_create( &impl->file_types )))
++    {
++        free( impl );
++        return hr;
++    }
++    InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
++    impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": package.cs");
++    *instance = (IInspectable *)&impl->IDataPackage_iface;
++    return S_OK;
++}
++
++static const IActivationFactoryVtbl package_factory_vtbl =
++{
++    package_factory_QueryInterface, package_factory_AddRef, package_factory_Release,
++    package_factory_GetIids, package_factory_GetRuntimeClassName, package_factory_GetTrustLevel,
++    package_factory_ActivateInstance,
++};
++
++static IActivationFactory package_factory_obj = { &package_factory_vtbl };
++IActivationFactory *data_package_factory = &package_factory_obj;
+diff --git a/dlls/twinapi.appcore/main.c b/dlls/twinapi.appcore/main.c
+--- a/dlls/twinapi.appcore/main.c
++++ b/dlls/twinapi.appcore/main.c
+@@ -88,6 +88,8 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
+         IActivationFactory_QueryInterface( application_view_factory, &IID_IActivationFactory, (void **)factory );
+     else if (!wcscmp( buffer, RuntimeClass_Windows_ApplicationModel_DataTransfer_Clipboard ))
+         IActivationFactory_QueryInterface( clipboard_factory, &IID_IActivationFactory, (void **)factory );
++    else if (!wcscmp( buffer, RuntimeClass_Windows_ApplicationModel_DataTransfer_DataPackage ))
++        IActivationFactory_QueryInterface( data_package_factory, &IID_IActivationFactory, (void **)factory );
+     else if (!wcscmp( buffer, RuntimeClass_Windows_ApplicationModel_DataTransfer_DataTransferManager ))
+         IActivationFactory_QueryInterface( data_transfer_manager_statics_factory, &IID_IActivationFactory, (void **)factory );
+ 
+diff --git a/dlls/twinapi.appcore/private.h b/dlls/twinapi.appcore/private.h
+--- a/dlls/twinapi.appcore/private.h
++++ b/dlls/twinapi.appcore/private.h
+@@ -113,6 +113,8 @@ extern IActivationFactory *client_device_information_factory;
+ extern IActivationFactory *analytics_info_factory;
+ extern IActivationFactory *advertising_manager_factory;
+ extern IActivationFactory *data_transfer_manager_statics_factory;
++extern IActivationFactory *data_package_factory;   /* data_package.c */
++extern HRESULT data_package_to_clipboard( IDataPackage *content );
+ 
+ #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
+     static inline impl_type *impl_from( iface_type *iface )                                        \
+diff --git a/dlls/windows.ui.xaml/Makefile.in b/dlls/windows.ui.xaml/Makefile.in
+--- a/dlls/windows.ui.xaml/Makefile.in
++++ b/dlls/windows.ui.xaml/Makefile.in
+@@ -1,5 +1,5 @@
+ MODULE  = windows.ui.xaml.dll
+-IMPORTS = combase user32 gdi32 advapi32 d2d1 dwrite ole32 uuid
++IMPORTS = combase user32 gdi32 advapi32 d2d1 dwrite ole32 uuid shell32
+ 
+ SOURCES = \
+ 	animation.c \
+@@ -24,6 +24,7 @@ SOURCES = \
+ 	definitions.c \
+ 	dependency.c \
+ 	do_collection.c \
++	dragdrop.c \
+ 	dialog.c \
+ 	element.c \
+ 	element_ext.c \
+diff --git a/dlls/windows.ui.xaml/dragdrop.c b/dlls/windows.ui.xaml/dragdrop.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.ui.xaml/dragdrop.c
+@@ -0,0 +1,569 @@
++/* Drag and drop on UIElements
++ *
++ * A drag carries a DataPackage. It starts inside the app, from an element with CanDrag (gestures.c: DragStarting once
++ * the pointer moves with the button down, then DropCompleted on it), or comes from the desktop: the XAML window is an
++ * OLE drop target, so files (as StorageFile and StorageFolder items) and text dragged from a file manager or a browser
++ * arrive as a package too. Over the window, the elements with AllowDrop get DragEnter, DragOver and DragLeave (routed
++ * from the deepest one under the pointer), and Drop if the last handler accepted an operation; what they accepted is the
++ * drag's result.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++#include "ole2.h"
++#include "shellapi.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(xaml);
++
++enum { OP_NONE = 0, OP_COPY = 1, OP_MOVE = 2, OP_LINK = 4, OP_ALL = 7 };   /* DataPackageOperation */
++enum { DD_SHIFT = 1, DD_CONTROL = 2, DD_ALT = 4, DD_LEFT = 8, DD_MIDDLE = 16, DD_RIGHT = 32 };   /* DragDropModifiers */
++
++static const GUID IID_IDataPackage_local = {0x61ebf5c7,0xefea,0x4346,{0x95,0x54,0x98,0x1d,0x7e,0x19,0x8f,0xfe}};
++
++typedef HRESULT (WINAPI *get_view_fn)( IInspectable *package, IInspectable **view );
++typedef HRESULT (WINAPI *set_text_fn)( IInspectable *package, HSTRING text );
++typedef HRESULT (WINAPI *set_items_fn)( IInspectable *package, IInspectable *items, boolean read_only );
++
++static struct
++{
++    BOOL active;
++    IInspectable *package;          /* IDataPackage */
++    IInspectable *view;             /* IDataPackageView */
++    struct xaml_element *source;    /* an in-app drag's, referenced */
++    struct xaml_element *over;      /* the AllowDrop element the pointer is over, referenced */
++    INT32 allowed, accepted;
++} drag;
++
++static void set_ref( struct xaml_element **slot, struct xaml_element *element )
++{
++    if (element) IUIElement_AddRef( &element->IUIElement_iface );
++    if (*slot) IUIElement_Release( &(*slot)->IUIElement_iface );
++    *slot = element;
++}
++
++/* a new, empty DataPackage (twinapi.appcore) */
++IInspectable *data_package_new(void)
++{
++    static const WCHAR class_name[] = L"Windows.ApplicationModel.DataTransfer.DataPackage";
++    IInspectable *object = NULL, *package = NULL;
++    HSTRING_HEADER header;
++    HSTRING str;
++
++    WindowsCreateStringReference( class_name, wcslen( class_name ), &header, &str );
++    if (FAILED(RoActivateInstance( str, &object ))) return NULL;
++    IInspectable_QueryInterface( object, &IID_IDataPackage_local, (void **)&package );
++    IInspectable_Release( object );
++    return package;
++}
++
++static struct xaml_element *drop_target( struct xaml_element *element )
++{
++    for (; element; element = element->parent)
++        if (element->allow_drop) return element;
++    return NULL;
++}
++
++static INT32 drag_modifiers( DWORD keys )
++{
++    INT32 m = 0;
++    if (keys & MK_SHIFT) m |= DD_SHIFT;
++    if (keys & MK_CONTROL) m |= DD_CONTROL;
++    if (GetKeyState( VK_MENU ) < 0) m |= DD_ALT;
++    if (keys & MK_LBUTTON) m |= DD_LEFT;
++    if (keys & MK_MBUTTON) m |= DD_MIDDLE;
++    if (keys & MK_RBUTTON) m |= DD_RIGHT;
++    return m;
++}
++
++/* DragEnter, DragOver, DragLeave or Drop on an element and up; the operation the handlers accepted */
++static INT32 raise_drag( struct xaml_element *element, const WCHAR *name, float x, float y, INT32 modifiers, INT32 accepted )
++{
++    IInspectable *args;
++
++    if (!(args = args_new( L"Windows.UI.Xaml.DragEventArgs", element ))) return OP_NONE;
++    args_set_object( args, L"Data", drag.package );
++    args_set_object( args, L"DataView", drag.view );
++    args_set_int( args, L"AllowedOperations", drag.allowed );
++    args_set_int( args, L"Modifiers", modifiers );
++    args_set_int( args, L"AcceptedOperation", accepted );
++    args_set_position( args, x, y );
++    element_event_raise( element, name, args, TRUE );
++    args_get( args, L"AcceptedOperation", &accepted, sizeof(accepted) );
++    IInspectable_Release( args );
++    TRACE( "%s on %s: accepted %#x.\n", debugstr_w(name), debugstr_w(element->class_name), accepted );
++    return accepted & drag.allowed;
++}
++
++static BOOL drag_start( IInspectable *package, struct xaml_element *source, INT32 allowed )
++{
++    if (drag.active) return FALSE;
++    memset( &drag, 0, sizeof(drag) );
++    if (!package) return FALSE;
++    if (FAILED(((get_view_fn)(*(void ***)package)[6])( package, &drag.view ))) return FALSE;
++    IInspectable_AddRef( (drag.package = package) );
++    set_ref( &drag.source, source );
++    drag.allowed = allowed ? allowed : OP_ALL;
++    drag.active = TRUE;
++    return TRUE;
++}
++
++/* the pointer over the window during a drag: the operation the element under it accepts */
++static INT32 drag_over( struct xaml_element *hit, float x, float y, INT32 modifiers )
++{
++    struct xaml_element *target = drop_target( hit );
++
++    if (!drag.active) return OP_NONE;
++    if (target != drag.over)
++    {
++        if (drag.over) raise_drag( drag.over, L"DragLeave", x, y, modifiers, OP_NONE );
++        set_ref( &drag.over, target );
++        drag.accepted = target ? raise_drag( target, L"DragEnter", x, y, modifiers, OP_NONE ) : OP_NONE;
++    }
++    if (target) drag.accepted = raise_drag( target, L"DragOver", x, y, modifiers, drag.accepted );
++    return drag.accepted;
++}
++
++static void drag_finish( INT32 result )
++{
++    IInspectable *args;
++
++    if (drag.source && (args = args_new( L"Windows.UI.Xaml.DropCompletedEventArgs", drag.source )))
++    {
++        args_set_int( args, L"DropResult", result );
++        element_event_raise( drag.source, L"DropCompleted", args, TRUE );
++        IInspectable_Release( args );
++    }
++    set_ref( &drag.over, NULL );
++    set_ref( &drag.source, NULL );
++    if (drag.view) IInspectable_Release( drag.view );
++    if (drag.package) IInspectable_Release( drag.package );
++    memset( &drag, 0, sizeof(drag) );
++}
++
++/* the button goes up (or the OLE drop): Drop if the element accepted something; the operation done */
++static INT32 drag_drop( float x, float y, INT32 modifiers )
++{
++    INT32 result = OP_NONE;
++
++    if (!drag.active) return OP_NONE;
++    if (drag.over && drag.accepted) result = raise_drag( drag.over, L"Drop", x, y, modifiers, drag.accepted );
++    else if (drag.over) raise_drag( drag.over, L"DragLeave", x, y, modifiers, OP_NONE );
++    drag_finish( result );
++    return result;
++}
++
++static void drag_cancel(void)
++{
++    if (!drag.active) return;
++    if (drag.over) raise_drag( drag.over, L"DragLeave", 0, 0, 0, OP_NONE );
++    drag_finish( OP_NONE );
++}
++
++/* ---- a drag inside the app (gestures.c) ---- */
++
++struct xaml_element *dragdrop_source( struct xaml_element *element )
++{
++    for (; element; element = element->parent)
++        if (element->can_drag) return element;
++    return NULL;
++}
++
++/* DragStarting on the source; TRUE if the drag goes ahead */
++BOOL dragdrop_begin( struct xaml_element *source, float x, float y )
++{
++    IInspectable *args, *package;
++    INT32 allowed = OP_ALL;
++    BOOL ok;
++
++    if (!(package = data_package_new())) return FALSE;
++    if ((args = args_new( L"Windows.UI.Xaml.DragStartingEventArgs", source )))
++    {
++        args_set_object( args, L"Data", package );
++        args_set_int( args, L"AllowedOperations", OP_ALL );
++        args_set_position( args, x, y );
++        element_event_raise( source, L"DragStarting", args, TRUE );
++        if (args_get_bool( args, L"Cancel" ))
++        {
++            TRACE( "DragStarting cancelled the drag.\n" );
++            IInspectable_Release( args );
++            IInspectable_Release( package );
++            return FALSE;
++        }
++        args_get( args, L"AllowedOperations", &allowed, sizeof(allowed) );
++        IInspectable_Release( args );
++    }
++    ok = drag_start( package, source, allowed );
++    IInspectable_Release( package );
++    if (ok) TRACE( "drag from %s.\n", debugstr_w(source->class_name) );
++    return ok;
++}
++
++void dragdrop_move( struct xaml_element *hit, float x, float y )
++{
++    INT32 accepted = drag_over( hit, x, y, drag_modifiers( MK_LBUTTON ) );
++    SetCursor( LoadCursorW( NULL, (const WCHAR *)(accepted ? IDC_ARROW : IDC_NO) ) );
++}
++
++void dragdrop_release( float x, float y )
++{
++    drag_drop( x, y, drag_modifiers( 0 ) );
++    SetCursor( LoadCursorW( NULL, (const WCHAR *)IDC_ARROW ) );
++}
++
++BOOL dragdrop_active(void)
++{
++    return drag.active;
++}
++
++void dragdrop_cancel(void)
++{
++    drag_cancel();
++}
++
++/* ---- from the desktop: the window as an OLE drop target ---- */
++
++/* a StorageFile or StorageFolder for a path, from windows.storage's statics (they complete at once) */
++static IInspectable *storage_item( const WCHAR *path )
++{
++    static const WCHAR file_class[] = L"Windows.Storage.StorageFile", folder_class[] = L"Windows.Storage.StorageFolder";
++    /* IStorageFileStatics and IStorageFolderStatics: GetFileFromPathAsync / GetFolderFromPathAsync is their first method */
++    static const GUID iid_file_statics = {0x5984c710,0xdaf2,0x43c8,{0x8b,0xb4,0xa4,0xd3,0xea,0xcf,0xd0,0x3f}};
++    static const GUID iid_folder_statics = {0x08f327ff,0x85d5,0x48b9,{0xae,0xe9,0x28,0x51,0x1e,0x33,0x9f,0x9f}};
++    DWORD attributes = GetFileAttributesW( path );
++    BOOL folder = attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY);
++    IInspectable *statics, *op = NULL, *item = NULL;
++    HSTRING_HEADER header;
++    HSTRING str, path_str;
++
++    WindowsCreateStringReference( folder ? folder_class : file_class, wcslen( folder ? folder_class : file_class ), &header, &str );
++    if (FAILED(RoGetActivationFactory( str, folder ? &iid_folder_statics : &iid_file_statics, (void **)&statics ))) return NULL;
++    if (SUCCEEDED(WindowsCreateString( path, wcslen( path ), &path_str )))
++    {
++        typedef HRESULT (WINAPI *from_path_fn)( IInspectable *statics, HSTRING path, IInspectable **op );
++        typedef HRESULT (WINAPI *get_results_fn)( IInspectable *op, IInspectable **result );
++        if (SUCCEEDED(((from_path_fn)(*(void ***)statics)[6])( statics, path_str, &op )) && op)
++        {
++            /* IAsyncOperation<T>::GetResults is slot 8 */
++            if (FAILED(((get_results_fn)(*(void ***)op)[8])( op, &item ))) item = NULL;
++            IInspectable_Release( op );
++        }
++        WindowsDeleteString( path_str );
++    }
++    IInspectable_Release( statics );
++    return item;
++}
++
++/* IVector<IStorageItem> is what SetStorageItems takes as IIterable: a small list of our own */
++struct item_list
++{
++    IInspectable IInspectable_iface;    /* IIterable<IStorageItem> */
++    LONG ref;
++    IInspectable **items;
++    UINT32 count;
++};
++
++struct item_iterator
++{
++    IInspectable IInspectable_iface;
++    LONG ref;
++    struct item_list *list;
++    UINT32 index;
++};
++
++static const GUID IID_IIterable_IStorageItem_local = {0xbb8b8418,0x65d1,0x544b,{0xb0,0x83,0x6d,0x17,0x2f,0x56,0x8c,0x73}};
++static const GUID IID_IIterator_IStorageItem_local = {0x05b487c2,0x3830,0x5d3c,{0x98,0xda,0x25,0xfa,0x11,0x54,0x2d,0xbd}};
++
++static HRESULT WINAPI item_iterator_QueryInterface( IInspectable *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IIterator_IStorageItem_local ))
++    {
++        IInspectable_AddRef( iface );
++        *out = iface;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++static ULONG WINAPI item_iterator_AddRef( IInspectable *iface )
++{
++    return InterlockedIncrement( &CONTAINING_RECORD( iface, struct item_iterator, IInspectable_iface )->ref );
++}
++static ULONG WINAPI item_list_Release( IInspectable *iface );
++static ULONG WINAPI item_iterator_Release( IInspectable *iface )
++{
++    struct item_iterator *impl = CONTAINING_RECORD( iface, struct item_iterator, IInspectable_iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref)
++    {
++        item_list_Release( &impl->list->IInspectable_iface );
++        free( impl );
++    }
++    return ref;
++}
++static HRESULT WINAPI items_GetIids( IInspectable *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI items_GetRuntimeClassName( IInspectable *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI items_GetTrustLevel( IInspectable *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++static HRESULT WINAPI item_iterator_get_Current( IInspectable *iface, IInspectable **value )
++{
++    struct item_iterator *impl = CONTAINING_RECORD( iface, struct item_iterator, IInspectable_iface );
++    *value = NULL;
++    if (impl->index >= impl->list->count) return E_BOUNDS;
++    IInspectable_AddRef( (*value = impl->list->items[impl->index]) );
++    return S_OK;
++}
++static HRESULT WINAPI item_iterator_get_HasCurrent( IInspectable *iface, boolean *value )
++{
++    struct item_iterator *impl = CONTAINING_RECORD( iface, struct item_iterator, IInspectable_iface );
++    *value = impl->index < impl->list->count;
++    return S_OK;
++}
++static HRESULT WINAPI item_iterator_MoveNext( IInspectable *iface, boolean *value )
++{
++    struct item_iterator *impl = CONTAINING_RECORD( iface, struct item_iterator, IInspectable_iface );
++    if (impl->index < impl->list->count) impl->index++;
++    return item_iterator_get_HasCurrent( iface, value );
++}
++static HRESULT WINAPI item_iterator_GetMany( IInspectable *iface, UINT32 size, IInspectable **items, UINT32 *count )
++{
++    struct item_iterator *impl = CONTAINING_RECORD( iface, struct item_iterator, IInspectable_iface );
++    for (*count = 0; *count < size && impl->index < impl->list->count; (*count)++, impl->index++)
++        IInspectable_AddRef( (items[*count] = impl->list->items[impl->index]) );
++    return S_OK;
++}
++
++/* implements IIterator<IStorageItem> */
++static const void *const item_iterator_vtbl[] =
++{
++    item_iterator_QueryInterface, item_iterator_AddRef, item_iterator_Release, items_GetIids, items_GetRuntimeClassName,
++    items_GetTrustLevel, item_iterator_get_Current, item_iterator_get_HasCurrent, item_iterator_MoveNext,
++    item_iterator_GetMany,
++};
++
++static HRESULT WINAPI item_list_QueryInterface( IInspectable *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IIterable_IStorageItem_local ))
++    {
++        IInspectable_AddRef( iface );
++        *out = iface;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++static ULONG WINAPI item_list_AddRef( IInspectable *iface )
++{
++    return InterlockedIncrement( &CONTAINING_RECORD( iface, struct item_list, IInspectable_iface )->ref );
++}
++static ULONG WINAPI item_list_Release( IInspectable *iface )
++{
++    struct item_list *impl = CONTAINING_RECORD( iface, struct item_list, IInspectable_iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref)
++    {
++        while (impl->count) IInspectable_Release( impl->items[--impl->count] );
++        free( impl->items );
++        free( impl );
++    }
++    return ref;
++}
++static HRESULT WINAPI item_list_First( IInspectable *iface, IInspectable **value )
++{
++    struct item_list *list = CONTAINING_RECORD( iface, struct item_list, IInspectable_iface );
++    struct item_iterator *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IInspectable_iface.lpVtbl = (void *)item_iterator_vtbl;
++    impl->ref = 1;
++    impl->list = list;
++    item_list_AddRef( iface );
++    *value = &impl->IInspectable_iface;
++    return S_OK;
++}
++
++/* implements IIterable<IStorageItem> */
++static const void *const item_list_vtbl[] =
++{
++    item_list_QueryInterface, item_list_AddRef, item_list_Release, items_GetIids, items_GetRuntimeClassName,
++    items_GetTrustLevel, item_list_First,
++};
++
++/* a package with what an OLE data object has: files and text */
++static IInspectable *package_from_data_object( IDataObject *data )
++{
++    FORMATETC fmt = { CF_HDROP, NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
++    IInspectable *package = data_package_new();
++    STGMEDIUM medium;
++
++    if (!package) return NULL;
++    if (SUCCEEDED(IDataObject_GetData( data, &fmt, &medium )))
++    {
++        HDROP drop = medium.hGlobal;
++        UINT i, count = DragQueryFileW( drop, ~0u, NULL, 0 );
++        struct item_list *list = calloc( 1, sizeof(*list) );
++        WCHAR path[MAX_PATH];
++
++        if (list && (list->items = calloc( count, sizeof(*list->items) )))
++        {
++            list->IInspectable_iface.lpVtbl = (void *)item_list_vtbl;
++            list->ref = 1;
++            for (i = 0; i < count; i++)
++                if (DragQueryFileW( drop, i, path, ARRAY_SIZE(path) ) && (list->items[list->count] = storage_item( path )))
++                    list->count++;
++            TRACE( "%u files.\n", list->count );
++            /* IDataPackage::SetStorageItems( items, readOnly ) is slot 23 */
++            ((set_items_fn)(*(void ***)package)[23])( package, &list->IInspectable_iface, TRUE );
++            item_list_Release( &list->IInspectable_iface );
++        }
++        else free( list );
++        ReleaseStgMedium( &medium );
++    }
++    fmt.cfFormat = CF_UNICODETEXT;
++    if (SUCCEEDED(IDataObject_GetData( data, &fmt, &medium )))
++    {
++        const WCHAR *text = GlobalLock( medium.hGlobal );
++        HSTRING str;
++        if (text && SUCCEEDED(WindowsCreateString( text, wcslen( text ), &str )))
++        {
++            /* IDataPackage::SetText is slot 16 */
++            ((set_text_fn)(*(void ***)package)[16])( package, str );
++            WindowsDeleteString( str );
++        }
++        GlobalUnlock( medium.hGlobal );
++        ReleaseStgMedium( &medium );
++    }
++    return package;
++}
++
++static DWORD effect_of( INT32 op, DWORD allowed )
++{
++    DWORD effect = 0;
++    if (op & OP_COPY) effect |= DROPEFFECT_COPY;
++    if (op & OP_MOVE) effect |= DROPEFFECT_MOVE;
++    if (op & OP_LINK) effect |= DROPEFFECT_LINK;
++    effect &= allowed;
++    /* one effect: what the source should do */
++    if (effect & DROPEFFECT_MOVE) return DROPEFFECT_MOVE;
++    if (effect & DROPEFFECT_COPY) return DROPEFFECT_COPY;
++    return effect & DROPEFFECT_LINK;
++}
++
++static INT32 ops_of( DWORD effects )
++{
++    INT32 op = 0;
++    if (effects & DROPEFFECT_COPY) op |= OP_COPY;
++    if (effects & DROPEFFECT_MOVE) op |= OP_MOVE;
++    if (effects & DROPEFFECT_LINK) op |= OP_LINK;
++    return op;
++}
++
++static struct drop_target
++{
++    IDropTarget IDropTarget_iface;
++    HWND hwnd;
++} drop_target_obj;
++
++static void window_point( POINTL pt, float *x, float *y )
++{
++    POINT p = { pt.x, pt.y };
++    float scale = view_scale();
++    ScreenToClient( drop_target_obj.hwnd, &p );
++    *x = p.x / scale;
++    *y = p.y / scale;
++}
++
++static HRESULT WINAPI drop_QueryInterface( IDropTarget *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IDropTarget ))
++    {
++        *out = iface;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++static ULONG WINAPI drop_AddRef( IDropTarget *iface ) { return 2; }
++static ULONG WINAPI drop_Release( IDropTarget *iface ) { return 1; }
++
++static HRESULT WINAPI drop_DragOver( IDropTarget *iface, DWORD keys, POINTL pt, DWORD *effect );
++
++static HRESULT WINAPI drop_DragEnter( IDropTarget *iface, IDataObject *data, DWORD keys, POINTL pt, DWORD *effect )
++{
++    IInspectable *package;
++
++    TRACE( "data %p, keys %#lx, effect %#lx.\n", data, keys, *effect );
++    if (drag.active) drag_cancel();   /* an in-app drag left the window and came back from outside */
++    package = package_from_data_object( data );
++    if (!drag_start( package, NULL, ops_of( *effect ) )) *effect = DROPEFFECT_NONE;
++    if (package) IInspectable_Release( package );
++    return drag.active ? drop_DragOver( iface, keys, pt, effect ) : S_OK;
++}
++
++static HRESULT WINAPI drop_DragOver( IDropTarget *iface, DWORD keys, POINTL pt, DWORD *effect )
++{
++    float x, y;
++
++    window_point( pt, &x, &y );
++    *effect = effect_of( drag_over( window_hit( x, y ), x, y, drag_modifiers( keys ) ), *effect );
++    return S_OK;
++}
++
++static HRESULT WINAPI drop_DragLeave( IDropTarget *iface )
++{
++    TRACE( "\n" );
++    drag_cancel();
++    return S_OK;
++}
++
++static HRESULT WINAPI drop_Drop( IDropTarget *iface, IDataObject *data, DWORD keys, POINTL pt, DWORD *effect )
++{
++    float x, y;
++
++    window_point( pt, &x, &y );
++    drag_over( window_hit( x, y ), x, y, drag_modifiers( keys ) );
++    *effect = effect_of( drag_drop( x, y, drag_modifiers( keys ) ), *effect );
++    TRACE( "effect %#lx.\n", *effect );
++    return S_OK;
++}
++
++static const IDropTargetVtbl drop_vtbl =
++{
++    drop_QueryInterface, drop_AddRef, drop_Release, drop_DragEnter, drop_DragOver, drop_DragLeave, drop_Drop,
++};
++
++/* the XAML window takes drops from the desktop */
++void dragdrop_register( HWND hwnd )
++{
++    HRESULT hr;
++
++    APTTYPEQUALIFIER qualifier;
++    APTTYPE type;
++
++    drop_target_obj.IDropTarget_iface.lpVtbl = &drop_vtbl;
++    drop_target_obj.hwnd = hwnd;
++    /* the UI thread of a CoreApplication is an application STA, which takes drops as it is; a plain thread needs OLE */
++    if (FAILED(CoGetApartmentType( &type, &qualifier )) || qualifier != APTTYPEQUALIFIER_APPLICATION_STA)
++    {
++        if (FAILED(hr = OleInitialize( NULL )))
++        {
++            WARN( "no drops from the desktop: OleInitialize failed, hr %#lx.\n", hr );
++            return;
++        }
++    }
++    if (FAILED(hr = RegisterDragDrop( hwnd, &drop_target_obj.IDropTarget_iface )))
++        WARN( "RegisterDragDrop failed, hr %#lx.\n", hr );
++}
+diff --git a/dlls/windows.ui.xaml/element.c b/dlls/windows.ui.xaml/element.c
+--- a/dlls/windows.ui.xaml/element.c
++++ b/dlls/windows.ui.xaml/element.c
+@@ -299,14 +299,15 @@ static HRESULT WINAPI uielement_get_AllowDrop(IUIElement *iface, boolean *value)
+ {
+     TRACE( "iface %p.\n", iface );
+     if (!value) return E_POINTER;
+-    *value = !!element_dp_int( impl_from_IUIElement( iface ), L"UIElement", L"AllowDrop", FALSE );
++    *value = impl_from_IUIElement( iface )->allow_drop;
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI uielement_put_AllowDrop(IUIElement *iface, boolean value)
+ {
+     TRACE( "iface %p, value %d.\n", iface, value );
+-    return element_dp_set_int( impl_from_IUIElement( iface ), L"UIElement", L"AllowDrop", value, TRUE );
++    impl_from_IUIElement( iface )->allow_drop = value;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI uielement_get_Clip(IUIElement *iface, __x_ABI_CWindows_CUI_CXaml_CMedia_CIRectangleGeometry **value)
+@@ -479,7 +480,7 @@ static HRESULT WINAPI uielement_get_ManipulationMode(IUIElement *iface, __x_ABI_
+ {
+     TRACE( "iface %p.\n", iface );
+     if (!value) return E_POINTER;
+-    *value = element_dp_int( impl_from_IUIElement( iface ), L"UIElement", L"ManipulationMode", 0x10000 /* System */ );
++    *value = impl_from_IUIElement( iface )->manipulation_mode;
+     return S_OK;
+ }
+ 
+@@ -487,7 +488,8 @@ static HRESULT WINAPI uielement_get_ManipulationMode(IUIElement *iface, __x_ABI_
+ static HRESULT WINAPI uielement_put_ManipulationMode(IUIElement *iface, __x_ABI_CWindows_CUI_CXaml_CInput_CManipulationModes value)
+ {
+     TRACE( "iface %p, value %#x.\n", iface, value );
+-    return element_dp_set_int( impl_from_IUIElement( iface ), L"UIElement", L"ManipulationMode", value, FALSE );
++    impl_from_IUIElement( iface )->manipulation_mode = value;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI uielement_get_PointerCaptures(IUIElement *iface, __FIVectorView_1_Windows__CUI__CXaml__CInput__CPointer **value)
+@@ -1773,6 +1775,7 @@ void element_init( struct xaml_element *element, const struct element_ops *ops,
+     element->row_span = element->column_span = 1;
+     element->is_tab_stop = TRUE;
+     element->tab_index = 0x7fffffff;   /* Int32.MaxValue: after every element with a TabIndex */
++    element->manipulation_mode = 0x10000;   /* ManipulationModes.System */
+     element->reported_width = element->reported_height = -1;
+ }
+ 
+diff --git a/dlls/windows.ui.xaml/gestures.c b/dlls/windows.ui.xaml/gestures.c
+--- a/dlls/windows.ui.xaml/gestures.c
++++ b/dlls/windows.ui.xaml/gestures.c
+@@ -59,61 +59,10 @@ static struct
+     manipulation_velocities velocity;
+     UINT_PTR inertia_timer;
+     float deceleration;
++    struct xaml_element *drag_source;   /* the CanDrag element pressed, referenced */
++    BOOL dragging;
+ } g;
+ 
+-/* ---- dependency property helpers ---- */
+-
+-static IPropertyValue *element_dp_value( struct xaml_element *element, const WCHAR *owner, const WCHAR *name )
+-{
+-    IDependencyProperty *dp = dp_builtin( owner, name );
+-    IInspectable *value = NULL;
+-    IPropertyValue *pv = NULL;
+-
+-    if (!dp || FAILED(dp_get_value( &element->IDependencyObject_iface, dp, &value )) || !value) return NULL;
+-    if (FAILED(IInspectable_QueryInterface( value, &IID_IPropertyValue, (void **)&pv ))) pv = NULL;
+-    IInspectable_Release( value );
+-    return pv;
+-}
+-
+-INT32 element_dp_int( struct xaml_element *element, const WCHAR *owner, const WCHAR *name, INT32 def )
+-{
+-    IPropertyValue *pv = element_dp_value( element, owner, name );
+-    PropertyType type;
+-    INT32 value = def;
+-    UINT32 u;
+-    boolean b;
+-
+-    if (!pv) return def;
+-    IPropertyValue_get_Type( pv, &type );
+-    if (type == PropertyType_Boolean && SUCCEEDED(IPropertyValue_GetBoolean( pv, &b ))) value = b;
+-    else if (type == PropertyType_UInt32 && SUCCEEDED(IPropertyValue_GetUInt32( pv, &u ))) value = u;
+-    else if (FAILED(IPropertyValue_GetInt32( pv, &value ))) value = def;
+-    IPropertyValue_Release( pv );
+-    return value;
+-}
+-
+-HRESULT element_dp_set_int( struct xaml_element *element, const WCHAR *owner, const WCHAR *name, INT32 value, BOOL boolean_value )
+-{
+-    static const WCHAR class_name[] = L"Windows.Foundation.PropertyValue";
+-    IDependencyProperty *dp = dp_builtin( owner, name );
+-    IPropertyValueStatics *statics;
+-    IInspectable *boxed = NULL;
+-    HSTRING_HEADER header;
+-    HSTRING str;
+-    HRESULT hr;
+-
+-    if (!dp) return E_OUTOFMEMORY;
+-    WindowsCreateStringReference( class_name, wcslen( class_name ), &header, &str );
+-    if (FAILED(hr = RoGetActivationFactory( str, &IID_IPropertyValueStatics, (void **)&statics ))) return hr;
+-    if (boolean_value) hr = IPropertyValueStatics_CreateBoolean( statics, !!value, &boxed );
+-    else hr = IPropertyValueStatics_CreateInt32( statics, value, &boxed );
+-    IPropertyValueStatics_Release( statics );
+-    if (FAILED(hr)) return hr;
+-    hr = dp_set_value( &element->IDependencyObject_iface, dp, boxed );
+-    IInspectable_Release( boxed );
+-    return hr;
+-}
+-
+ static void set_ref( struct xaml_element **slot, struct xaml_element *element )
+ {
+     if (element) IUIElement_AddRef( &element->IUIElement_iface );
+@@ -209,7 +158,7 @@ static struct xaml_element *find_container( struct xaml_element *element, INT32
+ {
+     for (; element; element = element->parent)
+     {
+-        *mode = element_dp_int( element, L"UIElement", L"ManipulationMode", MODE_SYSTEM );
++        *mode = element->manipulation_mode;
+         if (*mode != MODE_SYSTEM && *mode != 0) return element;
+     }
+     return NULL;
+@@ -308,6 +257,9 @@ void gestures_press( struct xaml_element *target, float x, float y )
+     if (g.container && g.started && !g.completed) raise_completed( FALSE, g.last_x, g.last_y );
+     manipulation_end( NULL );
+     set_ref( &g.pressed, target );
++    set_ref( &g.drag_source, target ? dragdrop_source( target ) : NULL );
++    if (g.dragging) dragdrop_cancel();
++    g.dragging = FALSE;
+     g.x = g.last_x = x;
+     g.y = g.last_y = y;
+     g.last_time = GetTickCount();
+@@ -333,11 +285,16 @@ void gestures_press( struct xaml_element *target, float x, float y )
+ }
+ 
+ /* a move with the button down: TRUE if it is now a manipulation */
+-BOOL gestures_move( float x, float y )
++BOOL gestures_move( struct xaml_element *hit, float x, float y )
+ {
+     DWORD now = GetTickCount(), dt;
+     IInspectable *args;
+ 
++    if (g.dragging)
++    {
++        dragdrop_move( hit, x, y );
++        return TRUE;
++    }
+     if (!g.pressed && !g.container) return FALSE;
+     if (!g.moved && hypotf( x - g.x, y - g.y ) >= MOVE_THRESHOLD)
+     {
+@@ -350,6 +307,21 @@ BOOL gestures_move( float x, float y )
+             g.holding = FALSE;
+         }
+     }
++    /* a CanDrag element dragged (and no manipulation of its own): drag and drop */
++    if (g.moved && g.drag_source && !g.started)
++    {
++        struct xaml_element *source = g.drag_source;
++        g.drag_source = NULL;
++        stop_hold_timer();
++        if (dragdrop_begin( source, g.x, g.y ))
++        {
++            g.dragging = TRUE;
++            manipulation_end( NULL );
++            dragdrop_move( hit, x, y );
++        }
++        IUIElement_Release( &source->IUIElement_iface );
++        if (g.dragging) return TRUE;
++    }
+     if (!g.container || g.completed || !g.moved) return g.started;
+     if (!g.started)
+     {
+@@ -387,6 +359,15 @@ BOOL gestures_release( float x, float y )
+     BOOL was_gesture = g.holding || g.started;
+     IInspectable *args, *behavior;
+ 
++    set_ref( &g.drag_source, NULL );
++    if (g.dragging)
++    {
++        g.dragging = FALSE;
++        dragdrop_release( x, y );
++        set_ref( &g.pressed, NULL );
++        return TRUE;
++    }
++
+     stop_hold_timer();
+     if (g.holding) raise_holding( HOLDING_COMPLETED, x, y );
+     g.holding = FALSE;
+@@ -433,4 +414,5 @@ void gestures_element_removed( struct xaml_element *element )
+ 
+     for (e = g.pressed; e; e = e->parent) if (e == element) { stop_hold_timer(); set_ref( &g.pressed, NULL ); break; }
+     for (e = g.container; e; e = e->parent) if (e == element) { manipulation_end( NULL ); break; }
++    for (e = g.drag_source; e; e = e->parent) if (e == element) { set_ref( &g.drag_source, NULL ); break; }
+ }
+diff --git a/dlls/windows.ui.xaml/pointer.c b/dlls/windows.ui.xaml/pointer.c
+--- a/dlls/windows.ui.xaml/pointer.c
++++ b/dlls/windows.ui.xaml/pointer.c
+@@ -737,7 +737,7 @@ BOOL pointer_input( struct xaml_element *target, UINT msg, WPARAM wparam, float
+     {
+     case WM_MOUSEMOVE:
+         raise_routed( route, EV_MOVED, &state );
+-        if (state.buttons & MK_LBUTTON) gestures_move( x, y );
++        if (state.buttons & MK_LBUTTON) gestures_move( target, x, y );
+         break;
+     case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: case WM_XBUTTONDOWN:
+         if (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN)
+diff --git a/dlls/windows.ui.xaml/private.h b/dlls/windows.ui.xaml/private.h
+--- a/dlls/windows.ui.xaml/private.h
++++ b/dlls/windows.ui.xaml/private.h
+@@ -314,13 +314,23 @@ void args_set_position( IInspectable *args, float x, float y );
+ INT32 key_modifiers_now(void);   /* focus.c: VirtualKeyModifiers */
+ 
+ /* gestures.c: Holding, manipulations, ContextRequested */
+-INT32 element_dp_int( struct xaml_element *element, const WCHAR *owner, const WCHAR *name, INT32 def );
+-HRESULT element_dp_set_int( struct xaml_element *element, const WCHAR *owner, const WCHAR *name, INT32 value, BOOL boolean_value );
+ BOOL gestures_context_requested( struct xaml_element *start, BOOL has_position, float x, float y );
+ void gestures_press( struct xaml_element *target, float x, float y );
+-BOOL gestures_move( float x, float y );
++BOOL gestures_move( struct xaml_element *hit, float x, float y );
+ BOOL gestures_release( float x, float y );
+ void gestures_element_removed( struct xaml_element *element );
++
++/* dragdrop.c */
++IInspectable *data_package_new(void);
++struct xaml_element *dragdrop_source( struct xaml_element *element );
++BOOL dragdrop_begin( struct xaml_element *source, float x, float y );
++void dragdrop_move( struct xaml_element *hit, float x, float y );
++void dragdrop_release( float x, float y );
++BOOL dragdrop_active(void);
++void dragdrop_cancel(void);
++void dragdrop_register( HWND hwnd );
++struct xaml_element *window_hit( float x, float y );   /* window.c */
++float view_scale(void);   /* window.c */
+ void element_bring_into_view( struct xaml_element *element, __x_ABI_CWindows_CUI_CXaml_CIBringIntoViewOptions *options );   /* element_ext.c */
+ void scroll_bring_into_view( struct xaml_element *element, float x, float y, float width, float height );   /* scroll.c */
+ IDependencyProperty *dp_attached( const WCHAR *owner, const WCHAR *name, const WCHAR *type );   /* not referenced */
+@@ -552,6 +562,8 @@ struct xaml_element
+     BOOL bindings_dirty;                      /* evaluate the element's {Binding}s on the next layout */
+     IInspectable *visual_state_groups;         /* VisualStateManager.VisualStateGroups (a template's root) */
+     struct ui_event *ui_events;               /* handlers of the events kept by name (uievents.c) */
++    INT32 manipulation_mode;                  /* UIElement.ManipulationMode (gestures.c) */
++    boolean allow_drop, can_drag;             /* UIElement.AllowDrop and CanDrag (dragdrop.c) */
+     UINT32 ui_event_count;
+     IInspectable *template;                    /* Control.Template */
+     struct template_instance *template_instance;
+diff --git a/dlls/windows.ui.xaml/window.c b/dlls/windows.ui.xaml/window.c
+--- a/dlls/windows.ui.xaml/window.c
++++ b/dlls/windows.ui.xaml/window.c
+@@ -69,7 +69,7 @@ static inline struct xaml_window *impl_from_IWindow( IWindow *iface )
+ }
+ 
+ /* View pixels to physical pixels, like twinapi.appcore's WINE_CORE_SCALE. */
+-static float view_scale(void)
++float view_scale(void)
+ {
+     WCHAR buf[32];
+     double scale;
+@@ -288,6 +288,12 @@ static struct xaml_element *pointer_hit( struct xaml_window *window, float x, fl
+     return (content = window_content_element()) ? element_hit_test( content, x, y ) : NULL;
+ }
+ 
++/* the deepest element at x,y in the current window, for drag and drop */
++struct xaml_element *window_hit( float x, float y )
++{
++    return current_window ? pointer_hit( current_window, x, y ) : NULL;
++}
++
+ static void window_pointer( struct xaml_window *window, UINT msg, WPARAM wparam, LPARAM lparam )
+ {
+     float scale = view_scale(), x = (short)LOWORD( lparam ) / scale, y = (short)HIWORD( lparam ) / scale;
+@@ -1190,6 +1196,7 @@ HRESULT window_create_for_core_window( ICoreWindow *core_window )
+     if (impl->hwnd)
+     {
+         impl->old_proc = (WNDPROC)SetWindowLongPtrW( impl->hwnd, GWLP_WNDPROC, (LONG_PTR)window_proc );
++        dragdrop_register( impl->hwnd );
+         if (frame_timer_wanted) SetTimer( impl->hwnd, FRAME_TIMER_ID, 16, NULL );
+     }
+     else
+diff --git a/dlls/windows.ui.xaml/xbf.c b/dlls/windows.ui.xaml/xbf.c
+--- a/dlls/windows.ui.xaml/xbf.c
++++ b/dlls/windows.ui.xaml/xbf.c
+@@ -2278,6 +2278,52 @@ static BOOL prop_is( const struct xprop *prop, const WCHAR *name )
+     return !wcscmp( prop->name, name );
+ }
+ 
++/* ManipulationModes from markup: "TranslateX,TranslateY", "All", "None", or a number */
++static INT32 parse_manipulation_modes( const WCHAR *str )
++{
++    static const struct { const WCHAR *name; INT32 value; } modes[] =
++    {
++        { L"None", 0 }, { L"TranslateX", 1 }, { L"TranslateY", 2 }, { L"TranslateRailsX", 4 }, { L"TranslateRailsY", 8 },
++        { L"Rotate", 16 }, { L"Scale", 32 }, { L"TranslateInertia", 64 }, { L"RotateInertia", 128 },
++        { L"ScaleInertia", 256 }, { L"All", 0xffff }, { L"System", 0x10000 },
++    };
++    WCHAR word[32];
++    INT32 mode = 0;
++    UINT32 i, len;
++
++    while (*str)
++    {
++        while (*str == ' ' || *str == ',') str++;
++        for (len = 0; str[len] && str[len] != ',' && str[len] != ' ' && len < ARRAY_SIZE(word) - 1; len++) word[len] = str[len];
++        word[len] = 0;
++        str += len;
++        if (!len) break;
++        if (iswdigit( word[0] )) mode |= wcstol( word, NULL, 0 );
++        for (i = 0; i < ARRAY_SIZE(modes); i++) if (!wcsicmp( word, modes[i].name )) mode |= modes[i].value;
++    }
++    return mode;
++}
++
++static BOOL set_input_property( struct xaml_element *element, const WCHAR *name, const struct xvalue *v )
++{
++    boolean b;
++    INT32 i;
++
++    if (!wcscmp( name, L"ManipulationMode" ))
++    {
++        if (v->kind == XV_STRING) i = parse_manipulation_modes( v->s );
++        else if (v->kind == XV_ENUM) i = v->e.value;
++        else if (!to_int( v, &i )) return FALSE;
++        element->manipulation_mode = i;
++        return TRUE;
++    }
++    if (v->kind == XV_SIGNED) b = !!v->i;
++    else if (!to_bool( v, &b )) return FALSE;
++    if (!wcscmp( name, L"AllowDrop" )) element->allow_drop = b;
++    else element->can_drag = b;
++    return TRUE;
++}
++
+ /* local values beat style values, which beat the default style's; TRUE if this mode must leave the value alone */
+ static BOOL precedence_skip( struct xaml_element *element, const WCHAR *name, enum set_mode mode )
+ {
+@@ -2403,6 +2449,11 @@ static HRESULT set_property( struct writer *w, IInspectable *target, const struc
+     unbox_value( value );
+     TRACE( "%p.%s.%s, value kind %d.\n", target, debugstr_w(prop->owner), debugstr_w(prop->name), value->kind );
+ 
++    /* the input properties gestures.c and dragdrop.c read */
++    if ((prop_is( prop, L"ManipulationMode" ) || prop_is( prop, L"AllowDrop" ) || prop_is( prop, L"CanDrag" )) &&
++        element_from_object( target ) && set_input_property( element_from_object( target ), prop->name, value ))
++        return S_OK;
++
+     if (prop_is( prop, L"Style" ))
+     {
+         if (value->kind == XV_OBJECT && style_from_object( value->object ) && QI( target, IFrameworkElement, &fe ))
+@@ -5263,6 +5314,13 @@ static BOOL get_value( IInspectable *target, const WCHAR *name, struct xvalue *o
+ 
+     memset( out, 0, sizeof(*out) );
+     if (!target) return FALSE;
++    if (element_from_object( target ))
++    {
++        struct xaml_element *element = element_from_object( target );
++        if (!wcscmp( name, L"ManipulationMode" )) { out->kind = XV_SIGNED; out->i = element->manipulation_mode; return TRUE; }
++        if (!wcscmp( name, L"AllowDrop" )) { out->kind = XV_BOOL; out->b = element->allow_drop; return TRUE; }
++        if (!wcscmp( name, L"CanDrag" )) { out->kind = XV_BOOL; out->b = element->can_drag; return TRUE; }
++    }
+     {
+         Color c;
+         switch (media_get_property( target, name, &d, &c ))

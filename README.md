@@ -227,9 +227,9 @@ Wine has no `Windows.UI.Xaml`, the UI framework most non-game UWP apps are built
 
 **Drawing.** Direct2D and DirectWrite through DXVK, with GDI as a fallback: shapes, paths and geometries, solid, gradient and image brushes (`AcrylicBrush` as its fallback colour), corner radii, opacity, render transforms and clips. Fonts include the ones an app ships in its package, and icon glyphs fall back to Segoe Fluent Icons or Segoe MDL2 Assets. Light and dark themes, including changes while the app runs.
 
-**Input.** Mouse, keyboard focus with Tab navigation and a focus visual, routed key and focus events, `FocusManager`, `VisualTreeHelper` and `AutomationProperties`.
+**Input.** Mouse (and touch through it), keyboard focus with Tab navigation and a focus visual, routed key and focus events (with `PreviewKeyDown`, `CharacterReceived`, keyboard accelerators, access keys on Alt, and `GettingFocus`/`LosingFocus` that can cancel or redirect), `Holding`, manipulations (`ManipulationMode`, with inertia), `ContextRequested` and context flyouts (right click, hold, Shift+F10, the menu key, the gamepad's Menu button), `BringIntoViewRequested`, drag and drop inside the app (`CanDrag`, `AllowDrop`) and of files and text from the desktop, `FocusManager`, `VisualTreeHelper` and `AutomationProperties`. `DataPackage` holds clipboard and drag data (`Clipboard.SetContent` puts its text, HTML and files on the desktop's clipboard).
 
-**Not yet:** most WinUI 2 controls (the `Microsoft.UI.Xaml` library Calculator uses: its theme resources and default styles load, the controls are work in progress), menus (`MenuFlyout`), list virtualization, grouping and drag and drop, IME input and undo in text boxes, transitions, automation peers (Narrator), SVG images, and composition brushes beyond `XamlCompositionBrushBase` as a base class (WinUI's reveal brushes draw their fallback colour).
+**Not yet:** most WinUI 2 controls (the `Microsoft.UI.Xaml` library Calculator uses: its theme resources and default styles load, the controls are work in progress), menus (`MenuFlyout`), list virtualization, grouping, list item reordering by drag, IME input and undo in text boxes, transitions, automation peers (Narrator), SVG images, and composition brushes beyond `XamlCompositionBrushBase` as a base class (WinUI's reveal brushes draw their fallback colour).
 
 To try it, build the test clients and run them in a throwaway prefix (each opens a window for a few seconds and checks what was drawn):
 
@@ -455,7 +455,8 @@ tests/uwp/      pickers, access lists, known folders, StorageFile by path and li
                 tasks, PowerManager, data formats, connection profiles, MessageWebSocket (against a local server),
                 scaling, AES-GCM, MediaPlayer playing one of Minecraft's Ogg records (or WINE_UWP_TEST_OGG) and
                 one of its WebM menu videos (or WINE_UWP_TEST_VIDEO) into a Direct3D 11 texture, XAML elements and
-                a composition SpriteVisual over a window
+                a composition SpriteVisual over a window, DataPackage and the clipboard, UIElement event plumbing
+                ("run.sh events" runs only the last two)
                 (build.sh, run.sh; "run.sh dialogs" also opens each picker for a moment)
 tests/coreinput/ CoreWindow key, character and accelerator handlers added and removed as games do (build.sh, run.sh)
 tests/scripts/  run.sh: version slots, list-apps.sh and remove-app.sh in a throwaway prefix
