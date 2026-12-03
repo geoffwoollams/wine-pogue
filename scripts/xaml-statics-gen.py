@@ -107,7 +107,7 @@ DEFAULTS = {('SemanticZoom', 'IsZoomedInViewActive'): True, ('SemanticZoom', 'Ca
             ('ColorPicker', 'IsColorSliderVisible'): True, ('ColorPicker', 'IsColorChannelTextInputVisible'): True,
             ('ColorPicker', 'IsHexInputVisible'): True, ('ColorPicker', 'IsColorPreviewVisible'): True,
             ('ColorPicker', 'MaxHue'): 359, ('ColorPicker', 'MaxSaturation'): 100, ('ColorPicker', 'MaxValue'): 100,
-            ('ColorPicker', 'MinSaturation'): 0, ('ColorPicker', 'IsMoreButtonVisible'): False}
+            ('ColorPicker', 'MinSaturation'): 0, ('KeyboardAccelerator', 'IsEnabled'): True, ('ColorPicker', 'IsMoreButtonVisible'): False}
 
 HAND.update({('ISelectorStatics', 'GetIsSelectionActive'): 'selector_is_selection_active',
              ('ITimelineStatics', 'get_AllowDependentAnimations'): 'timeline_get_allow_dependent',
@@ -827,6 +827,33 @@ static HRESULT gen_event_add( IInspectable *target, const WCHAR *name, IUnknown 
     IDependencyObject_Release( key );
     TRACE( "%p %s: handler %p kept, not raised.\n", target, debugstr_w(name), handler );
     return hr;
+}
+
+/* the handlers of a non-element's event (Invoked of a KeyboardAccelerator...): (sender, args); TRUE if it had any */
+BOOL xaml_generated_raise( IInspectable *target, const WCHAR *name, IInspectable *sender, IInspectable *args )
+{
+    typedef HRESULT (WINAPI *invoke_fn)( IUnknown *handler, IInspectable *sender, IInspectable *args );
+    IUnknown **handlers = NULL;
+    IDependencyObject *key;
+    struct gen_event *event;
+    UINT32 i, count = 0;
+
+    if (!(key = gen_key( target ))) return FALSE;
+    EnterCriticalSection( &gen_events_cs );
+    if ((event = gen_event_find( key, name, FALSE )) && (count = event->handlers.count) &&
+        (handlers = calloc( count, sizeof(*handlers) )))
+        for (i = 0; i < count; i++) if ((handlers[i] = event->handlers.handlers[i])) IUnknown_AddRef( handlers[i] );
+    LeaveCriticalSection( &gen_events_cs );
+    IDependencyObject_Release( key );
+    if (!handlers) return FALSE;
+    for (i = 0; i < count; i++)
+    {
+        if (!handlers[i]) continue;
+        ((invoke_fn)(*(void ***)handlers[i])[3])( handlers[i], sender, args );
+        IUnknown_Release( handlers[i] );
+    }
+    free( handlers );
+    return TRUE;
 }
 
 static HRESULT gen_event_remove( IInspectable *target, const WCHAR *name, EventRegistrationToken token )
