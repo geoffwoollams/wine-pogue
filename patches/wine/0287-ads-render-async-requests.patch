@@ -1,0 +1,376 @@
+Subject: Ads render: script load events after src is set, downloads off the browser thread, no waiting on a closing app.
+
+- uwpweb's own requests (the app's pages, strings, virtual hosts, converted scripts) are told from the browser thread's message loop when the binding is asynchronous, as a download's are: told inside Start, a script added to a page loaded, and fired its load event, while its src was being set, before the page listened for it (the ad SDK's script loader then waited forever). Synchronous bindings (scripts the parser waits for) are still told at once; Abort doesn't report into the binding it ends.
+- Script files from the web are fetched on a worker thread for asynchronous bindings, and served as they are when they need no conversion.
+- Moving a web view is posted to the browser thread instead of waited for: an app moves it every frame, and the browser thread may be busy; events sent to the app's thread give up when it has stopped taking messages (the app closing froze).
+With these, Mahjong's ad page renders the exchange's ad and reports AD_LOAD_SUCCESS.
+
+diff --git a/dlls/uwpweb/host.c b/dlls/uwpweb/host.c
+index 003ed5c..53372f0 100644
+--- a/dlls/uwpweb/host.c
++++ b/dlls/uwpweb/host.c
+@@ -116,6 +116,21 @@ static HINSTANCE instance;
+ #define WM_UWPWEB_EVENT    (WM_USER + 0x101)
+ #define WM_UWPWEB_RESOURCE (WM_USER + 0x102)
+ #define WM_UWPWEB_DESTROY  (WM_USER + 0x103)
++#define WM_UWPWEB_BOUNDS   (WM_USER + 0x104)
++#define WM_UWPWEB_RUN      (WM_USER + 0x105)
++
++struct bounds_message
++{
++    struct uwpweb *web;
++    RECT rect;
++    BOOL visible;
++};
++
++struct run_message
++{
++    void (*func)( void *arg );
++    void *arg;
++};
+ 
+ static DWORD browser_tid;
+ static HWND browser_hwnd;
+@@ -172,6 +187,20 @@ static LRESULT CALLBACK browser_wndproc( HWND hwnd, UINT msg, WPARAM wparam, LPA
+         destroy_here( (struct uwpweb *)lparam );
+         return 0;
+     }
++    if (msg == WM_UWPWEB_BOUNDS)
++    {
++        struct bounds_message *m = (struct bounds_message *)lparam;
++        uwpweb_set_bounds( m->web, &m->rect, m->visible );
++        free( m );
++        return 0;
++    }
++    if (msg == WM_UWPWEB_RUN)
++    {
++        struct run_message *m = (struct run_message *)lparam;
++        m->func( m->arg );
++        free( m );
++        return 0;
++    }
+     return DefWindowProcW( hwnd, msg, wparam, lparam );
+ }
+ 
+@@ -197,6 +226,24 @@ static DWORD WINAPI browser_thread( void *ready )
+     return 0;
+ }
+ 
++/* func( arg ) on the browser thread, later */
++BOOL web_run_on_browser( void (*func)( void *arg ), void *arg )
++{
++    struct run_message *m;
++
++    if (!browser_hwnd || !(m = malloc( sizeof(*m) ))) return FALSE;
++    m->func = func;
++    m->arg = arg;
++    if (PostMessageW( browser_hwnd, WM_UWPWEB_RUN, 0, (LPARAM)m )) return TRUE;
++    free( m );
++    return FALSE;
++}
++
++BOOL web_is_browser_thread(void)
++{
++    return browser_tid && GetCurrentThreadId() == browser_tid;
++}
++
+ static BOOL CALLBACK start_browser_thread( INIT_ONCE *once, void *param, void **context )
+ {
+     HANDLE ready = CreateEventW( NULL, TRUE, FALSE, NULL ), thread;
+@@ -339,7 +386,9 @@ static void raise( struct uwpweb *web, enum uwpweb_event event, struct uwpweb_ev
+     struct event_message m = { web, event, args };
+ 
+     if (!web->notify_hwnd || GetCurrentThreadId() == web->app_thread) raise_here( web, event, args );
+-    else if (web->callback) SendMessageW( web->notify_hwnd, WM_UWPWEB_EVENT, 0, (LPARAM)&m );
++    /* the app's thread may have stopped taking messages (closing): not waited for then */
++    else if (web->callback)
++        SendMessageTimeoutW( web->notify_hwnd, WM_UWPWEB_EVENT, 0, (LPARAM)&m, SMTO_NORMAL | SMTO_ABORTIFHUNG, 10000, NULL );
+ }
+ 
+ /* ---- scripts ---- */
+@@ -1771,6 +1820,17 @@ static void WINAPI web_set_bounds_here( struct uwpweb *web, const RECT *rect, BO
+ 
+ void WINAPI uwpweb_set_bounds( struct uwpweb *web, const RECT *rect, BOOL visible )
+ {
++    struct bounds_message *m;
++
++    /* posted, not sent: the app calls it every frame, and the browser thread may be busy (a script, a download) */
++    if (REMOTE(web) && (m = malloc( sizeof(*m) )))
++    {
++        m->web = web;
++        m->rect = *rect;
++        m->visible = visible;
++        if (PostMessageW( browser_hwnd, WM_UWPWEB_BOUNDS, 0, (LPARAM)m )) return;
++        free( m );
++    }
+     if (REMOTE(web)) { call_browser( 3, web_set_bounds_here, U(web), U(rect), visible, 0, 0, 0 ); return; }
+     web_set_bounds_here( web, rect, visible );
+ }
+@@ -2052,7 +2112,8 @@ HRESULT web_resource( struct uwpweb *web, const WCHAR *url, const WCHAR *method,
+ 
+     if (!web->resource) return S_FALSE;
+     if (!web->notify_hwnd || GetCurrentThreadId() == web->app_thread) return resource_here( web, url, method, body, type, status );
+-    SendMessageW( web->notify_hwnd, WM_UWPWEB_RESOURCE, 0, (LPARAM)&m );
++    if (!SendMessageTimeoutW( web->notify_hwnd, WM_UWPWEB_RESOURCE, 0, (LPARAM)&m, SMTO_NORMAL | SMTO_ABORTIFHUNG, 20000, NULL ))
++        return S_FALSE;
+     return m.hr;
+ }
+ 
+diff --git a/dlls/uwpweb/private.h b/dlls/uwpweb/private.h
+index 827ff5d..76045ef 100644
+--- a/dlls/uwpweb/private.h
++++ b/dlls/uwpweb/private.h
+@@ -42,3 +42,5 @@ char *script_convert( const char *src, size_t size, size_t *out_size );
+ /* host.c: what protocol.c asks a web view */
+ HRESULT web_resource( struct uwpweb *web, const WCHAR *url, const WCHAR *method, IStream **body, WCHAR **type, int *status );
+ BOOL web_host_folder( struct uwpweb *web, const WCHAR *host, WCHAR *folder, DWORD size );
++BOOL web_is_browser_thread(void);
++BOOL web_run_on_browser( void (*func)( void *arg ), void *arg );
+diff --git a/dlls/uwpweb/protocol.c b/dlls/uwpweb/protocol.c
+index c435ad4..66c50a9 100644
+--- a/dlls/uwpweb/protocol.c
++++ b/dlls/uwpweb/protocol.c
+@@ -123,6 +123,9 @@ struct protocol
+     LONG ref;
+     BYTE *data;
+     DWORD size, pos;
++    IInternetProtocolSink *sink;   /* until the data is told (Continue) */
++    WCHAR *mime;
++    PROTOCOLDATA switch_data;
+ };
+ 
+ static inline struct protocol *impl_from_IInternetProtocol( IInternetProtocol *iface )
+@@ -154,6 +157,8 @@ static ULONG WINAPI protocol_Release( IInternetProtocol *iface )
+     ULONG ref = InterlockedDecrement( &impl->ref );
+     if (!ref)
+     {
++        if (impl->sink) IInternetProtocolSink_Release( impl->sink );
++        CoTaskMemFree( impl->mime );
+         free( impl->data );
+         free( impl );
+     }
+@@ -361,17 +366,137 @@ static HRESULT fetch_script( struct protocol *impl, const WCHAR *url )
+     }
+     InternetCloseHandle( request );
+     TRACE( "%s: status %lu, %Iu bytes.\n", debugstr_w(url), status, len );
+-    if (status != 200 || !data || !(converted = script_convert( data, len, &converted_size )))
++    if (status != 200 || !data)
+     {
+         free( data );
+         return S_FALSE;
+     }
+-    free( data );
+-    impl->data = (BYTE *)converted;
+-    impl->size = converted_size;
++    if ((converted = script_convert( data, len, &converted_size )))
++    {
++        free( data );
++        impl->data = (BYTE *)converted;
++        impl->size = converted_size;
++    }
++    else   /* ES5 already */
++    {
++        impl->data = (BYTE *)data;
++        impl->size = len;
++    }
+     return S_OK;
+ }
+ 
++/* the same on a worker thread, for an asynchronous binding: the browser thread goes on meanwhile */
++struct async_fetch
++{
++    struct protocol *impl;
++    WCHAR *url;
++    HRESULT hr;
++};
++
++static void fetch_done( void *arg )
++{
++    struct async_fetch *f = arg;
++    struct protocol *impl = f->impl;
++    IInternetProtocolSink *sink = impl->sink;
++
++    if (f->hr == S_OK) IInternetProtocol_Continue( &impl->IInternetProtocol_iface, &impl->switch_data );
++    else if (sink)
++    {
++        impl->sink = NULL;
++        IInternetProtocolSink_ReportResult( sink, INET_E_RESOURCE_NOT_FOUND, 0, NULL );
++        IInternetProtocolSink_Release( sink );
++    }
++    IInternetProtocol_Release( &impl->IInternetProtocol_iface );
++    free( f->url );
++    free( f );
++}
++
++static void CALLBACK fetch_work( TP_CALLBACK_INSTANCE *instance, void *arg )
++{
++    struct async_fetch *f = arg;
++
++    f->hr = fetch_script( f->impl, f->url );
++    if (!web_run_on_browser( fetch_done, f )) fetch_done( f );   /* the browser thread is gone */
++}
++
++static BOOL fetch_script_async( struct protocol *impl, const WCHAR *url, IInternetProtocolSink *sink,
++                                IInternetBindInfo *bind_info )
++{
++    BINDINFO info = { sizeof(info) };
++    struct async_fetch *f;
++    DWORD bindf = 0;
++
++    if (!web_is_browser_thread() || FAILED(IInternetBindInfo_GetBindInfo( bind_info, &bindf, &info ))) return FALSE;
++    ReleaseBindInfo( &info );
++    if (!(bindf & BINDF_ASYNCHRONOUS) || !(f = calloc( 1, sizeof(*f) ))) return FALSE;
++    f->impl = impl;
++    f->url = wcsdup( url );
++    impl->sink = sink;
++    IInternetProtocolSink_AddRef( sink );
++    impl->mime = CoTaskMemAlloc( sizeof(L"application/javascript") );
++    if (impl->mime) wcscpy( impl->mime, L"application/javascript" );
++    IInternetProtocol_AddRef( &impl->IInternetProtocol_iface );
++    if (TrySubmitThreadpoolCallback( fetch_work, f, NULL )) return TRUE;
++    IInternetProtocol_Release( &impl->IInternetProtocol_iface );
++    IInternetProtocolSink_Release( sink );
++    impl->sink = NULL;
++    free( f->url );
++    free( f );
++    return FALSE;
++}
++
++/* Continue from this thread's message loop, after what started the request has returned (urlmon runs a Switch
++ * right after Start, still inside it) */
++struct pending_report
++{
++    struct list entry;
++    UINT_PTR timer;
++    struct protocol *impl;
++};
++
++static struct list pending_reports = LIST_INIT( pending_reports );
++
++static void CALLBACK report_proc( HWND hwnd, UINT msg, UINT_PTR id, DWORD time )
++{
++    struct pending_report *p, *found = NULL;
++
++    KillTimer( NULL, id );
++    EnterCriticalSection( &cs );
++    LIST_FOR_EACH_ENTRY( p, &pending_reports, struct pending_report, entry )
++    {
++        if (p->timer != id) continue;
++        list_remove( &p->entry );
++        found = p;
++        break;
++    }
++    LeaveCriticalSection( &cs );
++    if (!found) return;
++    IInternetProtocol_Continue( &found->impl->IInternetProtocol_iface, &found->impl->switch_data );
++    IInternetProtocol_Release( &found->impl->IInternetProtocol_iface );
++    free( found );
++}
++
++static BOOL later( struct protocol *impl )
++{
++    struct pending_report *p;
++
++    if (!web_is_browser_thread()) return FALSE;   /* no message loop of ours here: told at once */
++    if (!(p = calloc( 1, sizeof(*p) ))) return FALSE;
++    p->impl = impl;
++    IInternetProtocol_AddRef( &impl->IInternetProtocol_iface );
++    EnterCriticalSection( &cs );
++    if (!(p->timer = SetTimer( NULL, 0, 0, report_proc )))
++    {
++        LeaveCriticalSection( &cs );
++        IInternetProtocol_Release( &impl->IInternetProtocol_iface );
++        free( p );
++        return FALSE;
++    }
++    list_add_tail( &pending_reports, &p->entry );
++    LeaveCriticalSection( &cs );
++    return TRUE;
++}
++
+ static HRESULT WINAPI protocol_Start( IInternetProtocol *iface, const WCHAR *url, IInternetProtocolSink *sink,
+                                       IInternetBindInfo *bind_info, DWORD flags, HANDLE_PTR reserved )
+ {
+@@ -403,6 +528,7 @@ static HRESULT WINAPI protocol_Start( IInternetProtocol *iface, const WCHAR *url
+             {
+                 /* a script file: fetched here and made into ES5 (mshtml runs the download's own copy, which the
+                  * filter doesn't see) */
++                if (fetch_script_async( impl, url, sink, bind_info )) return S_OK;
+                 hr = fetch_script( impl, url );
+                 if (hr == S_FALSE) return INET_E_USE_DEFAULT_PROTOCOLHANDLER;
+                 mime = L"application/javascript";
+@@ -468,27 +594,63 @@ static HRESULT WINAPI protocol_Start( IInternetProtocol *iface, const WCHAR *url
+         return hr;
+     }
+ 
+-    if (type) mime = type;
+-    if (mime) IInternetProtocolSink_ReportProgress( sink, BINDSTATUS_MIMETYPEAVAILABLE, mime );
+-    else
++    if (type) impl->mime = type;
++    else if (mime)
+     {
+-        WCHAR *found = NULL;
+-        if (SUCCEEDED(FindMimeFromData( NULL, url, impl->data, impl->size, NULL, 0, &found, 0 )))
++        if ((impl->mime = CoTaskMemAlloc( (wcslen( mime ) + 1) * sizeof(WCHAR) ))) wcscpy( impl->mime, mime );
++    }
++    else FindMimeFromData( NULL, url, impl->data, impl->size, NULL, 0, &impl->mime, 0 );
++
++    /* The data is told later, from Continue, as a download's is: told inside Start, a script added to a page is
++     * loaded (and its load event fired) while its src is set, before the page listens for the event. */
++    impl->sink = sink;
++    IInternetProtocolSink_AddRef( sink );
++    /* only an asynchronous binding: a synchronous one (a script the parser waits for) wants it now */
++    {
++        BINDINFO info = { sizeof(info) };
++        DWORD bindf = 0;
++        if (SUCCEEDED(IInternetBindInfo_GetBindInfo( bind_info, &bindf, &info )))
+         {
+-            IInternetProtocolSink_ReportProgress( sink, BINDSTATUS_MIMETYPEAVAILABLE, found );
+-            CoTaskMemFree( found );
++            ReleaseBindInfo( &info );
++            if ((bindf & BINDF_ASYNCHRONOUS) && later( impl )) return S_OK;
+         }
+     }
+-    CoTaskMemFree( type );
++    return IInternetProtocol_Continue( iface, &impl->switch_data );
++}
++
++static HRESULT WINAPI protocol_Continue( IInternetProtocol *iface, PROTOCOLDATA *data )
++{
++    struct protocol *impl = impl_from_IInternetProtocol( iface );
++    IInternetProtocolSink *sink = impl->sink;
++
++    if (!sink) return S_OK;
++    impl->sink = NULL;
++    if (impl->mime) IInternetProtocolSink_ReportProgress( sink, BINDSTATUS_MIMETYPEAVAILABLE, impl->mime );
+     IInternetProtocolSink_ReportData( sink, BSCF_FIRSTDATANOTIFICATION | BSCF_LASTDATANOTIFICATION | BSCF_DATAFULLYAVAILABLE,
+                                       impl->size, impl->size );
+     IInternetProtocolSink_ReportResult( sink, S_OK, 0, NULL );
++    IInternetProtocolSink_Release( sink );
++    return S_OK;
++}
++static HRESULT WINAPI protocol_Abort( IInternetProtocol *iface, HRESULT reason, DWORD options )
++{
++    struct protocol *impl = impl_from_IInternetProtocol( iface );
++    IInternetProtocolSink *sink = impl->sink;
++
++    /* the binding is ending: nothing more is told */
++    if (!sink) return S_OK;
++    impl->sink = NULL;
++    IInternetProtocolSink_Release( sink );
+     return S_OK;
+ }
+ 
+-static HRESULT WINAPI protocol_Continue( IInternetProtocol *iface, PROTOCOLDATA *data ) { return E_NOTIMPL; }
+-static HRESULT WINAPI protocol_Abort( IInternetProtocol *iface, HRESULT reason, DWORD options ) { return S_OK; }
+-static HRESULT WINAPI protocol_Terminate( IInternetProtocol *iface, DWORD options ) { return S_OK; }
++static HRESULT WINAPI protocol_Terminate( IInternetProtocol *iface, DWORD options )
++{
++    struct protocol *impl = impl_from_IInternetProtocol( iface );
++    if (impl->sink) IInternetProtocolSink_Release( impl->sink );
++    impl->sink = NULL;
++    return S_OK;
++}
+ static HRESULT WINAPI protocol_Suspend( IInternetProtocol *iface ) { return E_NOTIMPL; }
+ static HRESULT WINAPI protocol_Resume( IInternetProtocol *iface ) { return E_NOTIMPL; }
+ 
