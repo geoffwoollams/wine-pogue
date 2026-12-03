@@ -19,11 +19,31 @@ spec.loader.exec_module(bag_gen)
 attr_string, cid = bag_gen.attr_string, bag_gen.cid
 
 
+# DependencyObject classes nothing else in the DLL makes (markup builds others as bags under their short names, and
+# peer_gen.c makes the automation peers): made as a DependencyObject with their generated interfaces
+DOBJECTS = {
+    'Input.KeyboardAccelerator', 'Input.XamlUICommand', 'Input.StandardUICommand', 'Input.InputScope',
+    'Input.InputScopeName', 'Controls.SwipeItem', 'Controls.SwipeItems', 'Controls.IconSource',
+    'Controls.SymbolIconSource', 'Controls.FontIconSource', 'Controls.BitmapIconSource', 'Controls.PathIconSource',
+    'Controls.RatingItemInfo', 'Controls.RatingItemFontInfo', 'Controls.RatingItemImageInfo', 'Controls.TreeViewNode',
+    'Controls.NavigationViewTemplateSettings', 'Controls.TreeViewItemTemplateSettings',
+    'Media.Imaging.RenderTargetBitmap', 'Media.Imaging.SoftwareBitmapSource', 'Media.Imaging.SvgImageSource',
+    'Media.ThemeShadow', 'Media.PlaneProjection', 'Media.Matrix3DProjection', 'Media.Media3D.PerspectiveTransform3D',
+    'Media.Media3D.CompositeTransform3D', 'Media.RevealBackgroundBrush', 'Media.RevealBorderBrush',
+    'Media.XamlLight', 'Media.BitmapCache',
+}
+
+
 def main():
     winmd, src = sys.argv[1], sys.argv[2]
     g = bag_gen.Gen(winmd, 'generic', [])
     w = g.w
     main_c = open(os.path.join(src, 'dlls', 'windows.ui.xaml', 'main.c')).read()
+    # what the DLL's other sources implement (bags, arguments, animations...): a DependencyObject class is made here
+    # only if none of them names it
+    dll = os.path.join(src, 'dlls', 'windows.ui.xaml')
+    others = ''.join(open(os.path.join(dll, f), errors='replace').read() for f in sorted(os.listdir(dll))
+                     if f.endswith(('.c', '.h')) and f not in ('statics_gen.c', 'generic_gen.c', 'peer_gen.c'))
 
     def base(n):
         if n not in w.types: return None
@@ -41,10 +61,18 @@ def main():
     for n, i in sorted(w.types.items()):
         if not n.startswith('Windows.UI.Xaml.') or w.kind(i) != 'runtimeclass': continue
         c = chain(n)
-        if 'Windows.UI.Xaml.FrameworkElement' not in c and 'Windows.UI.Xaml.Controls.Primitives.FlyoutBase' not in c:
+        plain = ('Windows.UI.Xaml.DependencyObject' in c and 'Windows.UI.Xaml.UIElement' not in c and
+                 'Windows.UI.Xaml.Controls.Primitives.FlyoutBase' not in c and n != 'Windows.UI.Xaml.UIElement')
+        if 'Windows.UI.Xaml.FrameworkElement' not in c and 'Windows.UI.Xaml.Controls.Primitives.FlyoutBase' not in c \
+                and not plain:
             continue
         if ('RuntimeClass_' + n.replace('.', '_')) in main_c or ('L"%s"' % n) in main_c: continue
-        if 'Windows.UI.Xaml.Controls.Primitives.FlyoutBase' in c: kind = 'GENERIC_FLYOUT'
+        if plain and n[len('Windows.UI.Xaml.'):] not in DOBJECTS: continue
+        if plain and (('RuntimeClass_' + n.replace('.', '_')) in others or ('L"%s"' % n) in others): continue
+        if plain and not (w.attr((0x02, i + 1), 'ActivatableAttribute') or w.attr((0x02, i + 1), 'ComposableAttribute')):
+            continue
+        if plain: kind = 'GENERIC_DOBJECT'
+        elif 'Windows.UI.Xaml.Controls.Primitives.FlyoutBase' in c: kind = 'GENERIC_FLYOUT'
         elif 'Windows.UI.Xaml.Controls.Primitives.Selector' in c: kind = 'GENERIC_SELECTOR'
         elif 'Windows.UI.Xaml.Controls.ItemsControl' in c: kind = 'GENERIC_ITEMS'
         elif 'Windows.UI.Xaml.Controls.ContentControl' in c: kind = 'GENERIC_CONTENT'

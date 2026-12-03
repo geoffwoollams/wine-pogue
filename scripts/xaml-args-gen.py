@@ -24,7 +24,7 @@ Input.InertiaExpansionBehavior Input.ContextRequestedEventArgs Input.AccessKeyDi
 Input.AccessKeyDisplayDismissedEventArgs Input.AccessKeyInvokedEventArgs Input.GettingFocusEventArgs
 Input.LosingFocusEventArgs Input.NoFocusCandidateFoundEventArgs Input.CharacterReceivedRoutedEventArgs
 Input.ProcessKeyboardAcceleratorEventArgs BringIntoViewRequestedEventArgs DragEventArgs DragStartingEventArgs
-DropCompletedEventArgs DragUI DragUIOverride RoutedEventArgs
+DropCompletedEventArgs DragUI DragUIOverride RoutedEventArgs Input.KeyboardAcceleratorInvokedEventArgs
 '''.split()
 NS = 'Windows.UI.Xaml.'
 

@@ -3031,6 +3031,63 @@ static void test_menu_flyout(void)
     IInspectable_Release( object );
 }
 
+static void test_keyboard_accelerators(void)
+{
+    static const GUID IID_IKeyboardAccelerator_ = {0x92e6181e,0x19ae,0x465a,{0x9b,0x3c,0xa7,0x1e,0xe9,0xea,0x74,0x20}};
+    static const WCHAR *classes[] =
+    {
+        L"Windows.UI.Xaml.Controls.SwipeItem", L"Windows.UI.Xaml.Controls.FontIconSource",
+        L"Windows.UI.Xaml.Input.XamlUICommand", L"Windows.UI.Xaml.Media.ThemeShadow",
+        L"Windows.UI.Xaml.Input.KeyboardAccelerator",
+    };
+    typedef HRESULT (WINAPI *get_int_fn)( void *iface, INT32 *value );
+    typedef HRESULT (WINAPI *get_bool_fn)( void *iface, boolean *value );
+    IVector_IInspectable *accelerators = NULL;
+    IInspectable *object = NULL, *accelerator = NULL, *created;
+    IXamlReaderStatics *reader;
+    INT32 key = 0, modifiers = 0;
+    boolean enabled = FALSE;
+    UINT32 size = 0, i;
+    IUIElement7 *element;
+    void *iface;
+
+    for (i = 0; i < ARRAY_SIZE(classes); i++)
+    {
+        HRESULT hr = RoActivateInstance( hs( classes[i] ), &created );
+        if (FAILED(hr)) printf( "FAIL activate %ls: %#lx\n", classes[i], hr );
+        CHECK( SUCCEEDED(hr) );
+        if (SUCCEEDED(hr)) IInspectable_Release( created );
+    }
+
+    OK( RoGetActivationFactory( hs( L"Windows.UI.Xaml.Markup.XamlReader" ), &IID_IXamlReaderStatics, (void **)&reader ) );
+    OK( IXamlReaderStatics_Load( reader, hs(
+        L"<Button xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'><Button.KeyboardAccelerators>"
+        L"<KeyboardAccelerator Key='S' Modifiers='Control, Shift'/></Button.KeyboardAccelerators></Button>" ), &object ) );
+    IXamlReaderStatics_Release( reader );
+    CHECK( object != NULL );
+    if (!object) return;
+    OK( IInspectable_QueryInterface( object, &IID_IUIElement7, (void **)&element ) );
+    OK( IUIElement7_get_KeyboardAccelerators( element, (__FIVector_1_Windows__CUI__CXaml__CInput__CKeyboardAccelerator **)&accelerators ) );
+    if (accelerators) IVector_IInspectable_get_Size( accelerators, &size );
+    CHECK( size == 1 );
+    if (size)
+    {
+        OK( IVector_IInspectable_GetAt( accelerators, 0, &accelerator ) );
+        OK( IInspectable_QueryInterface( accelerator, &IID_IKeyboardAccelerator_, &iface ) );
+        OK( ((get_int_fn)(*(void ***)iface)[6])( iface, &key ) );
+        OK( ((get_int_fn)(*(void ***)iface)[8])( iface, &modifiers ) );
+        OK( ((get_bool_fn)(*(void ***)iface)[10])( iface, &enabled ) );
+        CHECK( key == 'S' );
+        CHECK( modifiers == 5 );   /* Control | Shift */
+        CHECK( enabled );
+        IUnknown_Release( (IUnknown *)iface );
+        IInspectable_Release( accelerator );
+    }
+    if (accelerators) IVector_IInspectable_Release( accelerators );
+    IUIElement7_Release( element );
+    IInspectable_Release( object );
+}
+
 int main( int argc, char **argv )
 {
     int port = argc > 1 ? atoi( argv[1] ) : 0;
@@ -3062,6 +3119,7 @@ int main( int argc, char **argv )
         printf( "generated members\n" ); test_generated_members();
         printf( "picker flyouts\n" ); test_picker_flyouts();
         printf( "menu flyout\n" ); test_menu_flyout();
+        printf( "keyboard accelerators\n" ); test_keyboard_accelerators();
         printf( "%d checks, %d failures\n", checks, failures );
         return failures != 0;
     }
