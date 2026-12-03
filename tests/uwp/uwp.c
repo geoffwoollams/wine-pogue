@@ -10,6 +10,7 @@
 #define WIDL_using_Windows_Globalization_NumberFormatting
 #define WIDL_using_Windows_UI_ViewManagement
 #include <stdio.h>
+#include <math.h>
 #include <windows.h>
 #include <initguid.h>
 #include <winstring.h>
@@ -2308,6 +2309,104 @@ static void test_state_trigger_and_identifiers(void)
     CHECK( !wcscmp( raw( s ), L"24HourClock" ) );
 }
 
+/* a control without its own IControl (ListView) gets the generated one: its properties keep their values */
+static void test_generic_control(void)
+{
+    IControl *control;
+    boolean b = TRUE;
+    INT32 index = 0;
+
+    control = activate( L"Windows.UI.Xaml.Controls.ListView", &IID_IControl );
+    OK( IControl_put_IsTabStop( control, FALSE ) );
+    OK( IControl_get_IsTabStop( control, &b ) );
+    CHECK( !b );
+    OK( IControl_put_TabIndex( control, 7 ) );
+    OK( IControl_get_TabIndex( control, &index ) );
+    CHECK( index == 7 );
+    OK( IControl_ApplyTemplate( control, &b ) );
+    IControl_Release( control );
+}
+
+/* storyboards, animations and easing functions made in code */
+static void test_code_animations(void)
+{
+    static const GUID IID_IDoubleAnimation_ = {0x7e9f3d59,0x0f07,0x4bc9,{0x97,0x7d,0x03,0x76,0x3f,0xf8,0x15,0x4f}};
+    static const GUID IID_IEasingFunctionBase_ = {0xc108383f,0x2c02,0x4151,{0x8e,0xcd,0x68,0xdd,0xaa,0x3f,0x0d,0x9b}};
+    static const GUID IID_IStoryboardStatics_ = {0xd82f07d8,0x73d5,0x4379,{0xbd,0x48,0x7e,0x05,0x18,0x4a,0x8b,0xad}};
+    typedef HRESULT (WINAPI *put_obj_fn)( void *iface, IInspectable *value );
+    typedef HRESULT (WINAPI *get_obj_fn)( void *iface, IInspectable **value );
+    typedef HRESULT (WINAPI *ease_fn)( void *iface, DOUBLE t, DOUBLE *value );
+    typedef HRESULT (WINAPI *put_int_fn)( void *iface, INT32 value );
+    typedef HRESULT (WINAPI *set_target_fn)( void *iface, IInspectable *timeline, IInspectable *target );
+    typedef HRESULT (WINAPI *set_string_fn)( void *iface, IInspectable *timeline, HSTRING value );
+    struct { INT64 time; INT32 type; } duration = { 0, 1 };   /* a zero TimeSpan: the end value at once */
+    IPropertyValueStatics *values;
+    IInspectable *anim, *ease, *timeline, *value = NULL, *statics;
+    IVector_IInspectable *children;
+    IStoryboard *storyboard;
+    ITimeline *anim_timeline;
+    IUIElement *border;
+    UINT32 size = 0;
+    DOUBLE d = 0;
+
+    values = factory( L"Windows.Foundation.PropertyValue", &IID_IPropertyValueStatics );
+    storyboard = activate( L"Windows.UI.Xaml.Media.Animation.Storyboard", &IID_IStoryboard );
+    anim = activate( L"Windows.UI.Xaml.Media.Animation.DoubleAnimation", &IID_IDoubleAnimation_ );
+    ease = activate( L"Windows.UI.Xaml.Media.Animation.CubicEase", &IID_IEasingFunctionBase_ );
+    border = activate( L"Windows.UI.Xaml.Controls.Border", &IID_IUIElement );
+
+    /* CubicEase, EaseOut by default: 1 - (1 - t)^3 */
+    OK( ((ease_fn)(*(void ***)ease)[8])( ease, 0.5, &d ) );
+    CHECK( fabs( d - 0.875 ) < 1e-9 );
+    OK( ((put_int_fn)(*(void ***)ease)[7])( ease, 1 ) );   /* EaseIn: t^3 */
+    OK( ((ease_fn)(*(void ***)ease)[8])( ease, 0.5, &d ) );
+    CHECK( fabs( d - 0.125 ) < 1e-9 );
+
+    /* To = 0.25, read back */
+    OK( IPropertyValueStatics_CreateDouble( values, 0.25, &value ) );
+    OK( ((put_obj_fn)(*(void ***)anim)[9])( anim, value ) );
+    IInspectable_Release( value );
+    value = NULL;
+    OK( ((get_obj_fn)(*(void ***)anim)[8])( anim, &value ) );
+    CHECK( value != NULL );
+    if (value)
+    {
+        IPropertyValue *pv;
+        OK( IInspectable_QueryInterface( value, &IID_IPropertyValue, (void **)&pv ) );
+        OK( IPropertyValue_GetDouble( pv, &d ) );
+        CHECK( d == 0.25 );
+        IPropertyValue_Release( pv );
+        IInspectable_Release( value );
+    }
+    OK( ((put_obj_fn)(*(void ***)anim)[13])( anim, ease ) );   /* EasingFunction */
+    OK( IInspectable_QueryInterface( anim, &IID_ITimeline, (void **)&anim_timeline ) );
+    OK( ((HRESULT (WINAPI *)( void *, typeof(duration) ))(*(void ***)anim_timeline)[11])( anim_timeline, duration ) );
+
+    /* in the storyboard's Children, on the border's Opacity */
+    OK( IStoryboard_get_Children( storyboard, (void *)&children ) );
+    OK( IVector_IInspectable_Append( children, (IInspectable *)anim_timeline ) );
+    OK( IVector_IInspectable_get_Size( children, &size ) );
+    CHECK( size == 1 );
+    OK( RoGetActivationFactory( hs( L"Windows.UI.Xaml.Media.Animation.Storyboard" ), &IID_IStoryboardStatics_, (void **)&statics ) );
+    OK( ((set_target_fn)(*(void ***)statics)[12])( statics, (IInspectable *)anim_timeline, (IInspectable *)border ) );
+    OK( ((set_string_fn)(*(void ***)statics)[8])( statics, (IInspectable *)anim_timeline, hs( L"Opacity" ) ) );
+    OK( IStoryboard_Begin( storyboard ) );
+    OK( IStoryboard_SkipToFill( storyboard ) );
+    OK( IUIElement_get_Opacity( border, &d ) );
+    CHECK( fabs( d - 0.25 ) < 1e-6 );
+
+    OK( IStoryboard_QueryInterface( storyboard, &IID_ITimeline, (void **)&timeline ) );
+    IInspectable_Release( timeline );
+    IInspectable_Release( statics );
+    IVector_IInspectable_Release( children );
+    ITimeline_Release( anim_timeline );
+    IUIElement_Release( border );
+    IInspectable_Release( ease );
+    IInspectable_Release( anim );
+    IStoryboard_Release( storyboard );
+    IPropertyValueStatics_Release( values );
+}
+
 int main( int argc, char **argv )
 {
     int port = argc > 1 ? atoi( argv[1] ) : 0;
@@ -2323,12 +2422,11 @@ int main( int argc, char **argv )
     {
         printf( "data package\n" ); test_data_package();
         printf( "element events\n" ); test_element_events();
-    printf( "theme transitions\n" ); test_theme_transitions();
-    printf( "progress ring\n" ); test_progress_ring();
-    printf( "transform group\n" ); test_transform_group();
         printf( "theme transitions\n" ); test_theme_transitions();
         printf( "progress ring\n" ); test_progress_ring();
         printf( "transform group\n" ); test_transform_group();
+        printf( "generic control\n" ); test_generic_control();
+        printf( "code animations\n" ); test_code_animations();
         printf( "%d checks, %d failures\n", checks, failures );
         return failures != 0;
     }
