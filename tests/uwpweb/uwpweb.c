@@ -100,17 +100,62 @@ static int run_page( const char *file, int seconds )
     RECT rect = { 0, 0, 800, 600 };
     HWND hwnd;
 
+    WCHAR *name;
+
     MultiByteToWideChar( CP_ACP, 0, file, -1, path, MAX_PATH );
     GetFullPathNameW( path, MAX_PATH, path, NULL );
-    swprintf( url, MAX_PATH + 16, L"file:///%s", path );
+    /* served from https://uwpweb.test/, as a web site would be */
+    if (!(name = wcsrchr( path, '\\' ))) return 1;
+    *name++ = 0;
+    swprintf( url, MAX_PATH + 16, L"https://uwpweb.test/%s", name );
     hwnd = CreateWindowExW( 0, L"STATIC", L"uwpweb page", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 820, 640,
                             NULL, NULL, NULL, NULL );
     if (!(web = uwpweb_create( hwnd, page_callback, NULL ))) return 1;
     uwpweb_set_bounds( web, &rect, TRUE );
+    uwpweb_map_host_to_folder( web, L"uwpweb.test", path );
     /* script errors go to window.external.notify */
     uwpweb_add_document_script( web, L"window.onerror=function(m,u,l,c,e){window.external.notify('error: '+m+' at '+u+':'+l+':'+c);};", NULL );
     uwpweb_navigate( web, url, NULL, NULL, NULL, 0 );
-    pump( seconds * 1000 );
+    pump( seconds * 500 );
+    {
+        /* UWPWEB_MESSAGE=file.json: the message to post, as an app would (default {"message":"INIT"}) */
+        static WCHAR msg[65536] = L"{\"message\":\"INIT\"}";
+        static char file[MAX_PATH], data[65536];
+        FILE *f;
+        size_t n;
+        if (GetEnvironmentVariableA( "UWPWEB_MESSAGE", file, sizeof(file) ) && (f = fopen( file, "rb" )))
+        {
+            n = fread( data, 1, sizeof(data) - 1, f );
+            fclose( f );
+            data[n] = 0;
+            MultiByteToWideChar( CP_UTF8, 0, data, -1, msg, ARRAYSIZE(msg) );
+        }
+        uwpweb_post_message( web, msg, FALSE );
+        /* UWPWEB_MESSAGE2=file.json: a second message a little later (AD_LOAD after INIT) */
+        if (GetEnvironmentVariableA( "UWPWEB_MESSAGE2", file, sizeof(file) ) && (f = fopen( file, "rb" )))
+        {
+            n = fread( data, 1, sizeof(data) - 1, f );
+            fclose( f );
+            data[n] = 0;
+            MultiByteToWideChar( CP_UTF8, 0, data, -1, msg, ARRAYSIZE(msg) );
+            pump( 3000 );
+            uwpweb_post_message( web, msg, FALSE );
+        }
+    }
+    pump( seconds * 500 );
+    {
+        /* UWPWEB_EVAL=expression: its value in the page at the end */
+        static char expr[4096];
+        static WCHAR wexpr[4096];
+        BSTR result = NULL;
+        if (GetEnvironmentVariableA( "UWPWEB_EVAL", expr, sizeof(expr) ))
+        {
+            MultiByteToWideChar( CP_UTF8, 0, expr, -1, wexpr, ARRAYSIZE(wexpr) );
+            uwpweb_eval( web, wexpr, FALSE, &result );
+            printf( "eval: %ls\n", result ? result : L"(failed)" );
+            SysFreeString( result );
+        }
+    }
     uwpweb_destroy( web );
     DestroyWindow( hwnd );
     return 0;
