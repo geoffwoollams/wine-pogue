@@ -74,6 +74,9 @@ EOT
 [ -f "$BUILD/src/wine/COPYING.LIB" ] && cp "$BUILD/src/wine/COPYING.LIB" "$OUT/licenses/LGPL-2.1.txt"
 [ -f "$BUILD/src/wine/LICENSE" ] && cp "$BUILD/src/wine/LICENSE" "$OUT/licenses/Wine-LICENSE.txt"
 [ -f "$BUILD/src/dxvk/LICENSE" ] && cp "$BUILD/src/dxvk/LICENSE" "$OUT/licenses/DXVK-zlib.txt"
+cp "$REPO/NOTICE" "$OUT/licenses/wine-uwp-NOTICE.txt"
+cp "$REPO/LICENCE" "$OUT/licenses/LGPL-3.0.txt"
+cp "$REPO/COPYING" "$OUT/licenses/GPL-3.0.txt"
 cat > "$OUT/README.txt" <<EOT
 wine-uwp $RELEASE_VERSION as a Wine runner for Lutris, Heroic and other launchers
 https://github.com/$RELEASE_REPO
@@ -89,8 +92,11 @@ Frameworks (Microsoft.VCLibs, .NET Native, WinUI) are not included: Wine looks f
 ~/.local/share/wine-uwp/frameworks (shared with wine-uwp's scripts and UWP Launcher) and the prefix's
 C:\\Program Files\\WindowsApps, and fetches the public ones there itself the first time (with python3).
 
-Everything here is free software: Wine $WINE_TAG with wine-uwp's patches (LGPL 2.1 or later), DXVK (zlib), vkd3d-proton
-and GE-Proton's windows.storage and wintypes (LGPL 2.1 or later). The source of each is listed in the release's
-SOURCE.txt. No Microsoft software and no game or app files are included.
+Everything here is free software: Wine $WINE_TAG (LGPL 2.1 or later) with wine-uwp's patches (LGPL 3 or later, so the
+build is under the LGPL 3 or later), DXVK (zlib), vkd3d-proton and GE-Proton's windows.storage and wintypes (LGPL 2.1 or
+later). The source of each is listed in the release's SOURCE.txt. Licence texts are in licenses/.
+
+Based on wine-uwp by Geoff Woollams, https://github.com/geoffwoollams/wine-uwp
+(an attribution that must be kept: see licenses/wine-uwp-NOTICE.txt). No Microsoft software and no game or app files are included.
 EOT
 info "Runner ready: $OUT ($(du -sh "$OUT" | cut -f1))"
