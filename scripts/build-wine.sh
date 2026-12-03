@@ -73,4 +73,6 @@ docker run --rm -u "$(id -u):$(id -g)" -v "$BUILD:/build" -w /build/obj/wine win
     make -j$JOBS > make.log 2>&1 || { tail -30 make.log; exit 1; }
     make install DESTDIR=/build/wine-root > install.log 2>&1"
 [ -x "$WINE_ROOT/bin/wine" ] || die "build finished but $WINE_ROOT/bin/wine is missing"
+info "Adding Wine Gecko $GECKO_VERSION (HTML engine for WebView and WebView2)"
+install_gecko "$WINE_ROOT/share/wine"
 info "Wine installed in $WINE_ROOT"
