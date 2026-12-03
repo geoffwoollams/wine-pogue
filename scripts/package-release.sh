@@ -40,14 +40,18 @@ info "Adding licences and source information"
 cp "$BUILD/src/wine/COPYING.LIB" "$STAGE/licenses/LGPL-2.1.txt"
 cp "$BUILD/src/wine/LICENSE" "$STAGE/licenses/Wine-LICENSE.txt"
 cp "$BUILD/src/dxvk/LICENSE" "$STAGE/licenses/DXVK-zlib.txt"
+cp "$REPO/NOTICE" "$STAGE/licenses/wine-uwp-NOTICE.txt"
+cp "$REPO/LICENCE" "$STAGE/licenses/LGPL-3.0.txt"
+cp "$REPO/COPYING" "$STAGE/licenses/GPL-3.0.txt"
 cp -r "$REPO/patches" "$REPO/docker" "$REPO/scripts" "$STAGE/source/"
 cat > "$STAGE/SOURCE.txt" <<EOT
 wine-uwp release $VERSION
 
 Everything in this archive is free software. The source for each part:
 
-* Wine ($WINE_TAG, LGPL 2.1 or later): the unmodified tag from $WINE_GIT plus patches/wine/ in source/ (apply in order with
-  git apply). source/scripts/build-wine.sh and source/docker/ are the exact build recipe.
+* Wine ($WINE_TAG, LGPL 2.1 or later): the unmodified tag from $WINE_GIT plus patches/wine/ in source/ (LGPL 3 or later,
+  with the attribution term in licenses/wine-uwp-NOTICE.txt; apply in order with git apply). The patched build is under the
+  LGPL 3 or later. source/scripts/build-wine.sh and source/docker/ are the exact build recipe.
 * dxvk/ and dxvk32/ dxgi.dll, d3d11.dll and d3d10core.dll, for 64-bit and 32-bit apps (DXVK, zlib licence): commit $DXVK_COMMIT of $DXVK_GIT plus patches/dxvk/ in source/.
   Build recipe: source/scripts/build-dxvk.sh.
 * components/ and components/i386/ d3d12.dll, d3d12core.dll (vkd3d-proton, LGPL 2.1 or later) and wintypes.dll, windows.storage.dll
