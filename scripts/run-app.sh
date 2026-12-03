@@ -96,7 +96,10 @@ for pair in "$DXVK_DXGI:system32/dxgi.dll" "$DXVK_D3D11:system32/d3d11.dll" "$DX
     fi
 done
 export WINEDLLOVERRIDES="${UWP_DLLOVERRIDES:-mscoree,mshtml=d;dxgi=n;d3d11=n;d3d10core=n;d3d12=n;d3d12core=n;windows.storage=n}"
-export WINEDEBUG="${WINEDEBUG:-err+all,fixme+all,+twinapi}"
+# A build from source logs for development (fixmes and the CoreWindow's traces, which grow by megabytes a minute); a
+# release logs only errors. WINEDEBUG set by the user wins either way.
+if [ -f "$BUILD/obj/wine/Makefile" ]; then export WINEDEBUG="${WINEDEBUG:-err+all,fixme+all,+twinapi}"
+else export WINEDEBUG="${WINEDEBUG:-err+all,fixme-all}"; fi
 # Wine reads the app's apps/<package>.defaults itself, and finds its frameworks in the store (they are linked into the
 # app's folder too); a Wine from a release has its own copies in share/wine/uwp, a build from source uses the repository's
 export WINE_UWP_APPS_DIR="$REPO/apps" WINE_UWP_TOOL="$REPO/scripts/uwptool.py" WINE_UWP_FRAMEWORKS="$FRAMEWORKS"
