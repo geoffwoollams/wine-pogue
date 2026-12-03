@@ -45,6 +45,9 @@ MEMBER_HAND = {('IControl', 'Focus'): 'control_focus', ('IControl', 'ApplyTempla
                ('ISemanticZoom', 'ToggleActiveView'): 'semantic_zoom_toggle',
                ('ITextBlock7', 'CopySelectionToClipboard'): 'text_block_copy',
                ('IHub', 'ScrollToSection'): 'hub_scroll_to_section',
+               ('IConnectedAnimationService', 'PrepareToAnimate'): 'connected_prepare',
+               ('IConnectedAnimationService', 'GetAnimation'): 'connected_get',
+               ('IConnectedAnimation', 'TryStart'): 'connected_try_start', ('IConnectedAnimation', 'Cancel'): 'connected_cancel',
                ('IMenuFlyout', 'get_Items'): 'menu_get_items', ('IMenuFlyoutSubItem', 'get_Items'): 'menu_get_items',
                ('IRichTextBlock', 'Focus'): 'element_focus_member', ('IRichTextBlockOverflow', 'Focus'): 'element_focus_member'}
 # methods whose whole work is a line or two (often accepting what Wine has nothing to do for): the body, with {result}
@@ -74,6 +77,30 @@ CODE = {('IAutoSuggestBoxTextChangedEventArgs', 'CheckCurrent'): '*{result} = TR
         ('IListPickerFlyout', 'ShowAtAsync'): 'return picker_show_at( GEN_TARGET, &{result_iid}, 1, {result} );',
         ('IPickerFlyout', 'ShowAtAsync'): 'return picker_show_at( GEN_TARGET, &{result_iid}, 2, {result} );',
         ('IMenuFlyout2', 'ShowAt'): 'return menu_flyout_show_at( GEN_TARGET, {0}, {1}.X, {1}.Y );',
+        ('IConnectedAnimation2', 'TryStartWithCoordinatedElements'): 'return connected_try_start( GEN_TARGET, {0}, {result} );',
+        ('IConnectedAnimation2', 'SetAnimationComponent'): _OK,
+        ('ICalendarViewDayItemChangingEventArgs', 'RegisterUpdateCallback'): _OK,
+        ('ICalendarViewDayItemChangingEventArgs', 'RegisterUpdateCallbackWithPhase'): _OK,
+        ('ISearchBox', 'SetLocalContentSuggestionSettings'): _OK,
+        ('ISettingsFlyout', 'Show'): _OK, ('ISettingsFlyout', 'ShowIndependent'): _OK, ('ISettingsFlyout', 'Hide'): _OK,
+        ('IWebViewBrush', 'Redraw'): _OK, ('IWebViewBrush', 'SetSource'): _OK,
+        ('IWebViewPermissionRequest', 'Allow'): _OK, ('IWebViewPermissionRequest', 'Deny'): _OK,
+        ('IWebViewPermissionRequest', 'Defer'): _OK,
+        ('IWebViewDeferredPermissionRequest', 'Allow'): _OK, ('IWebViewDeferredPermissionRequest', 'Deny'): _OK,
+        ('IPrintDocument', 'AddPage'): _OK, ('IPrintDocument', 'AddPagesComplete'): _OK,
+        ('IPrintDocument', 'SetPreviewPageCount'): _OK, ('IPrintDocument', 'SetPreviewPage'): _OK,
+        ('IPrintDocument', 'InvalidatePreview'): _OK,
+        ('IRichTextBlock', 'Select'): _OK,
+        ('IRichTextBlock', 'GetPositionFromPoint'): '*{result} = NULL;\n    return S_OK;',
+        ('IRichTextBlockOverflow', 'GetPositionFromPoint'): '*{result} = NULL;\n    return S_OK;',
+        ('ITreeView2', 'NodeFromContainer'): '*{result} = NULL;\n    return S_OK;',
+        ('ITreeView2', 'ContainerFromNode'): '*{result} = NULL;\n    return S_OK;',
+        ('ITreeView2', 'ItemFromContainer'): '*{result} = NULL;\n    return S_OK;',
+        ('ITreeView2', 'ContainerFromItem'): '*{result} = NULL;\n    return S_OK;',
+        ('IFocusManagerGotFocusEventArgs', 'get_CorrelationId'): 'memset( {result}, 0, sizeof(*{result}) );\n    return S_OK;',
+        ('IFocusManagerLostFocusEventArgs', 'get_CorrelationId'): 'memset( {result}, 0, sizeof(*{result}) );\n    return S_OK;',
+        ('IXamlSourceFocusNavigationRequest', 'get_CorrelationId'): 'memset( {result}, 0, sizeof(*{result}) );\n    return S_OK;',
+        ('IUnhandledExceptionEventArgs', 'get_Exception'): '*{result} = E_UNEXPECTED;\n    return S_OK;',
         ('IGeometryStatics', 'get_StandardFlatteningTolerance'): '*{result} = 0.25;\n    return S_OK;',
         ('IFrame5', 'NavigateToType'):
             '__x_ABI_CWindows_CUI_CXaml_CInterop_CTypeName name = {{ {0}.Name, {0}.Kind }};\n    IFrame *frame;\n    HRESULT hr;\n'
@@ -109,7 +136,8 @@ DEFAULTS = {('SemanticZoom', 'IsZoomedInViewActive'): True, ('SemanticZoom', 'Ca
             ('ColorPicker', 'MaxHue'): 359, ('ColorPicker', 'MaxSaturation'): 100, ('ColorPicker', 'MaxValue'): 100,
             ('ColorPicker', 'MinSaturation'): 0, ('KeyboardAccelerator', 'IsEnabled'): True, ('ColorPicker', 'IsMoreButtonVisible'): False}
 
-HAND.update({('ISelectorStatics', 'GetIsSelectionActive'): 'selector_is_selection_active',
+HAND.update({('IConnectedAnimationServiceStatics', 'GetForCurrentView'): 'connected_service_get',
+             ('ISelectorStatics', 'GetIsSelectionActive'): 'selector_is_selection_active',
              ('ITimelineStatics', 'get_AllowDependentAnimations'): 'timeline_get_allow_dependent',
              ('ITimelineStatics', 'put_AllowDependentAnimations'): 'timeline_put_allow_dependent'})
 # interfaces generated for every class that has them even though some classes implement them by hand: the generated
