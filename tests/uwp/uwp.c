@@ -70,6 +70,7 @@ typedef __x_ABI_CWindows_CUI_CComposition_CICompositionTarget IVisualTarget;
 #define WIDL_using_Windows_UI_Xaml_Media_Imaging
 #define WIDL_using_Windows_UI_Xaml_Controls_Primitives
 #define WIDL_using_Windows_UI_Xaml_Data
+#define WIDL_using_Windows_UI_Xaml_Markup
 #include <windows.ui.xaml.h>
 #define WIDL_using_Windows_Data_Xml_Dom
 #define WIDL_using_Windows_UI_Notifications
@@ -1725,6 +1726,158 @@ static void test_element_events(void)
     IUIElement_Release( element );
 }
 
+/* theme transitions: TransitionCollection, EntranceThemeTransition's defaults, an element's collections, and markup */
+static void test_theme_transitions(void)
+{
+    static const GUID IID_IEntranceThemeTransition_ = {0x07698c09,0xa8e3,0x419a,{0xa0,0x1d,0x74,0x10,0xa0,0xae,0x8e,0xc8}};
+    static const GUID IID_ITransition_ = {0x3c677c7c,0x01d0,0x4dce,{0xb3,0x33,0x97,0x6f,0x93,0x31,0x2b,0x08}};
+    typedef HRESULT (WINAPI *get_double_fn)( void *iface, DOUBLE *value );
+    typedef HRESULT (WINAPI *put_double_fn)( void *iface, DOUBLE value );
+    typedef HRESULT (WINAPI *get_bool_fn)( void *iface, boolean *value );
+    __FIVector_1_Windows__CUI__CXaml__CMedia__CAnimation__CTransition *collection, *got;
+    IXamlReaderStatics *reader;
+    IInspectable *entrance, *transition, *loaded;
+    IPanel *panel;
+    UINT32 size = 0;
+    DOUBLE d = 0;
+    boolean b = FALSE;
+    HSTRING name;
+
+    collection = activate( L"Windows.UI.Xaml.Media.Animation.TransitionCollection",
+                           &IID___FIVector_1_Windows__CUI__CXaml__CMedia__CAnimation__CTransition );
+    OK( IInspectable_GetRuntimeClassName( (IInspectable *)collection, &name ) );
+    CHECK( !wcscmp( raw( name ), L"Windows.UI.Xaml.Media.Animation.TransitionCollection" ) );
+    entrance = activate( L"Windows.UI.Xaml.Media.Animation.EntranceThemeTransition", &IID_IEntranceThemeTransition_ );
+    OK( ((get_double_fn)(*(void ***)entrance)[6])( entrance, &d ) );
+    CHECK( d == 40.0 );
+    OK( ((get_bool_fn)(*(void ***)entrance)[10])( entrance, &b ) );
+    CHECK( b );
+    OK( ((put_double_fn)(*(void ***)entrance)[9])( entrance, 25.0 ) );
+    OK( ((get_double_fn)(*(void ***)entrance)[8])( entrance, &d ) );
+    CHECK( d == 25.0 );
+    OK( IInspectable_QueryInterface( entrance, &IID_ITransition_, (void **)&transition ) );
+    OK( __FIVector_1_Windows__CUI__CXaml__CMedia__CAnimation__CTransition_Append( collection, (void *)transition ) );
+    OK( __FIVector_1_Windows__CUI__CXaml__CMedia__CAnimation__CTransition_get_Size( collection, &size ) );
+    CHECK( size == 1 );
+    IInspectable_Release( transition );
+    IInspectable_Release( entrance );
+
+    panel = activate( L"Windows.UI.Xaml.Controls.Grid", &IID_IPanel );
+    OK( IPanel_get_ChildrenTransitions( panel, &got ) );
+    CHECK( got == NULL );
+    OK( IPanel_put_ChildrenTransitions( panel, collection ) );
+    OK( IPanel_get_ChildrenTransitions( panel, &got ) );
+    CHECK( got == collection );
+    if (got) __FIVector_1_Windows__CUI__CXaml__CMedia__CAnimation__CTransition_Release( got );
+    IPanel_Release( panel );
+    __FIVector_1_Windows__CUI__CXaml__CMedia__CAnimation__CTransition_Release( collection );
+
+    /* in markup */
+    OK( RoGetActivationFactory( hs( L"Windows.UI.Xaml.Markup.XamlReader" ), &IID_IXamlReaderStatics, (void **)&reader ) );
+    OK( IXamlReaderStatics_Load( reader, hs(
+        L"<StackPanel xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\">"
+        L"<StackPanel.ChildrenTransitions><TransitionCollection>"
+        L"<EntranceThemeTransition FromVerticalOffset=\"60\" IsStaggeringEnabled=\"False\"/>"
+        L"<ContentThemeTransition/></TransitionCollection></StackPanel.ChildrenTransitions>"
+        L"<TextBlock Text=\"hello\"/></StackPanel>" ), &loaded ) );
+    if (loaded)
+    {
+        OK( IInspectable_QueryInterface( loaded, &IID_IPanel, (void **)&panel ) );
+        OK( IPanel_get_ChildrenTransitions( panel, &got ) );
+        CHECK( got != NULL );
+        if (got)
+        {
+            OK( __FIVector_1_Windows__CUI__CXaml__CMedia__CAnimation__CTransition_get_Size( got, &size ) );
+            CHECK( size == 2 );
+            OK( __FIVector_1_Windows__CUI__CXaml__CMedia__CAnimation__CTransition_GetAt( got, 0, (void *)&transition ) );
+            if (transition)
+            {
+                OK( IInspectable_QueryInterface( transition, &IID_IEntranceThemeTransition_, (void **)&entrance ) );
+                OK( ((get_double_fn)(*(void ***)entrance)[8])( entrance, &d ) );
+                CHECK( d == 60.0 );
+                OK( ((get_bool_fn)(*(void ***)entrance)[10])( entrance, &b ) );
+                CHECK( !b );
+                IInspectable_Release( entrance );
+                IInspectable_Release( transition );
+            }
+            __FIVector_1_Windows__CUI__CXaml__CMedia__CAnimation__CTransition_Release( got );
+        }
+        IPanel_Release( panel );
+        IInspectable_Release( loaded );
+    }
+    IXamlReaderStatics_Release( reader );
+}
+
+/* ProgressRing: IsActive in code and in markup */
+static void test_progress_ring(void)
+{
+    static const GUID IID_IProgressRing_ = {0x6da5e49e,0x6e9d,0x425c,{0xbd,0x7c,0x02,0x17,0x3e,0x39,0x76,0x3f}};
+    typedef HRESULT (WINAPI *get_bool_fn)( void *iface, boolean *value );
+    typedef HRESULT (WINAPI *put_bool_fn)( void *iface, boolean value );
+    IXamlReaderStatics *reader;
+    IInspectable *ring, *loaded;
+    boolean b = TRUE;
+
+    ring = activate( L"Windows.UI.Xaml.Controls.ProgressRing", &IID_IProgressRing_ );
+    OK( ((get_bool_fn)(*(void ***)ring)[6])( ring, &b ) );
+    CHECK( !b );
+    OK( ((put_bool_fn)(*(void ***)ring)[7])( ring, TRUE ) );
+    OK( ((get_bool_fn)(*(void ***)ring)[6])( ring, &b ) );
+    CHECK( b );
+    IInspectable_Release( ring );
+
+    OK( RoGetActivationFactory( hs( L"Windows.UI.Xaml.Markup.XamlReader" ), &IID_IXamlReaderStatics, (void **)&reader ) );
+    OK( IXamlReaderStatics_Load( reader, hs( L"<ProgressRing xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" "
+                                             L"IsActive=\"True\"/>" ), &loaded ) );
+    if (loaded)
+    {
+        b = FALSE;
+        OK( IInspectable_QueryInterface( loaded, &IID_IProgressRing_, (void **)&ring ) );
+        OK( ((get_bool_fn)(*(void ***)ring)[6])( ring, &b ) );
+        CHECK( b );
+        IInspectable_Release( ring );
+        IInspectable_Release( loaded );
+    }
+    IXamlReaderStatics_Release( reader );
+}
+
+/* TransformGroup (its children composed in order) and SkewTransform, from markup */
+static void test_transform_group(void)
+{
+    static const GUID IID_ITransformGroup_ = {0x63418ccc,0x8d2d,0x4737,{0xb9,0x51,0x2a,0xfc,0xe1,0xdd,0xc4,0xc4}};
+    static const GUID IID_ISkewTransform_ = {0x4e8a3b15,0x7a0f,0x4617,{0x9e,0x98,0x1e,0x65,0xbd,0xc9,0x21,0x15}};
+    typedef HRESULT (WINAPI *get_matrix_fn)( void *iface, Matrix *value );
+    typedef HRESULT (WINAPI *get_double_fn)( void *iface, DOUBLE *value );
+    IXamlReaderStatics *reader;
+    IInspectable *loaded, *group, *skew;
+    Matrix m = {0};
+    DOUBLE d = 0;
+
+    OK( RoGetActivationFactory( hs( L"Windows.UI.Xaml.Markup.XamlReader" ), &IID_IXamlReaderStatics, (void **)&reader ) );
+    OK( IXamlReaderStatics_Load( reader, hs( L"<TransformGroup xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\">"
+                                             L"<ScaleTransform ScaleX=\"2\" ScaleY=\"3\"/><TranslateTransform X=\"10\" Y=\"20\"/>"
+                                             L"</TransformGroup>" ), &loaded ) );
+    if (loaded)
+    {
+        OK( IInspectable_QueryInterface( loaded, &IID_ITransformGroup_, (void **)&group ) );
+        OK( ((get_matrix_fn)(*(void ***)group)[8])( group, &m ) );
+        CHECK( m.M11 == 2 && m.M22 == 3 && m.OffsetX == 10 && m.OffsetY == 20 );
+        IInspectable_Release( group );
+        IInspectable_Release( loaded );
+    }
+    OK( IXamlReaderStatics_Load( reader, hs( L"<SkewTransform xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" "
+                                             L"AngleX=\"30\" CenterY=\"5\"/>" ), &loaded ) );
+    if (loaded)
+    {
+        OK( IInspectable_QueryInterface( loaded, &IID_ISkewTransform_, (void **)&skew ) );
+        OK( ((get_double_fn)(*(void ***)skew)[10])( skew, &d ) );
+        CHECK( d == 30 );
+        IInspectable_Release( skew );
+        IInspectable_Release( loaded );
+    }
+    IXamlReaderStatics_Release( reader );
+}
+
 static void test_transitions(void)
 {
     static const WCHAR *names[] =
@@ -2170,6 +2323,12 @@ int main( int argc, char **argv )
     {
         printf( "data package\n" ); test_data_package();
         printf( "element events\n" ); test_element_events();
+    printf( "theme transitions\n" ); test_theme_transitions();
+    printf( "progress ring\n" ); test_progress_ring();
+    printf( "transform group\n" ); test_transform_group();
+        printf( "theme transitions\n" ); test_theme_transitions();
+        printf( "progress ring\n" ); test_progress_ring();
+        printf( "transform group\n" ); test_transform_group();
         printf( "%d checks, %d failures\n", checks, failures );
         return failures != 0;
     }

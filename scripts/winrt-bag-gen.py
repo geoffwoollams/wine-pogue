@@ -5,6 +5,8 @@ Usage: winrt-bag-gen.py WINDOWS.WINMD PREFIX CLASS... > dlls/<dll>/<prefix>_gen.
   CLASS   a full class name, or a namespace followed by ".*" for its classes
   -CLASS  leaves a class out (one the DLL implements by hand)
   --hand IInterface.Method=function   the DLL's function does that method: it takes the method's arguments after iface
+  --default=Class.Property=value   a property's value in a new object, when it isn't zero (a number, true or false)
+  --no-statics   leaves the classes' statics to the DLL (XAML's dependency properties, statics_gen.c)
 
 For classes whose job is to do nothing on Wine (ETW logging: LoggingChannel, LoggingFields, ...), or to hold what the app
 gives them. Every interface of a class is on its objects with the metadata's IIDs and vtable order, so 32-bit apps get
@@ -43,7 +45,13 @@ class Gen:
         for s in [s for s in specs if s.startswith('--hand=')]:
             k, v = s[7:].split('=')
             self.hand[k] = v
-        specs = [s for s in specs if not s.startswith('--hand=')]
+        self.no_statics = '--no-statics' in specs
+        self.defaults = {}
+        for s in [s for s in specs if s.startswith('--default=')]:
+            k, v = s[10:].split('=')
+            cls, prop = k.rsplit('.', 1)
+            self.defaults.setdefault(cls, []).append((prop, v))
+        specs = [s for s in specs if not s.startswith(('--hand=', '--default=')) and s != '--no-statics']
         drop = [s[1:] for s in specs if s.startswith('-')]
         for s in specs:
             if s.startswith('-'): continue
@@ -131,13 +139,17 @@ class Gen:
         return name
 
     def class_ifaces(self, n):
+        """the class's interfaces, its default first, then its base classes' (up to DependencyObject, not its own)"""
         out = []
-        i = self.w.types[n]
-        ifs = self.w.ifaces[i]
-        first = [ifc for ifc, ii in ifs if self.w.attr(ii, 'DefaultAttribute')]
-        for ifc in first + [ifc for ifc, ii in ifs if ifc not in first]:
-            t = self.w.typespec(ifc)
-            if t.kind == 'named' and t.name in self.w.types: out.append(t)
+        while n and n in self.w.types and n not in ('Windows.UI.Xaml.DependencyObject', 'System.Object'):
+            i = self.w.types[n]
+            ifs = self.w.ifaces[i]
+            first = [ifc for ifc, ii in ifs if self.w.attr(ii, 'DefaultAttribute')]
+            for ifc in first + [ifc for ifc, ii in ifs if ifc not in first]:
+                t = self.w.typespec(ifc)
+                if t.kind == 'named' and t.name in self.w.types and t.name not in [o.name for o in out]: out.append(t)
+            r = self.w.md.tables[0x02][i]
+            n = self.w.typename_of(r[3]) if r[3][1] else None
         return out
 
     def methods_of(self, t):
@@ -268,6 +280,19 @@ class Gen:
 
     def emit_class(self, key, name, ifaces, slots, ctor, factory, statics, target=None):
         out = []
+        init = 'NULL'
+        defaults = [] if target else self.defaults.get(name, []) + self.defaults.get(name.rsplit('.', 1)[1], [])
+        if defaults:
+            lines = []
+            for prop, v in defaults:
+                for i, (p, kind, size, auto) in enumerate(slots):
+                    if p.lower() != prop.lower(): continue
+                    val = {'true': '1', 'false': '0'}.get(v.lower(), v)
+                    ctype = {1: 'boolean', 4: 'INT32', 8: 'DOUBLE'}[size] if '.' in val or size != 4 else 'INT32'
+                    if size == 4 and '.' in val: ctype = 'FLOAT'
+                    lines.append('    { %s v = %s; bag_put_value( obj, %d, &v, sizeof(v) ); }\n' % (ctype, val, i))
+            out.append('static void bag_init_%s( IInspectable *obj )\n{\n%s}\n\n' % (key, ''.join(lines)))
+            init = 'bag_init_%s' % key
         vtbls = []
         for t in ifaces:
             ic = cid(t.name)
@@ -292,9 +317,9 @@ class Gen:
             'static const struct bag_class *const bag_autos_%s[] = { %s };\n' % (key, ', '.join(
                 '&' + s[3] if s[3] else 'NULL' for s in slots) or 'NULL') +
             'static const struct bag_class bag_class_%s = { L"%s", %d, bag_iids_%s, bag_vtbls_%s, %d, bag_names_%s, '
-            'bag_kinds_%s, bag_autos_%s, %s, %s, %s };\n\n' % (
+            'bag_kinds_%s, bag_autos_%s, %s, %s, %s, %s };\n\n' % (
                 key, name, len(vtbls), key, key, len(slots), key, key, key, 'TRUE' if ctor else 'FALSE',
-                '&bag_class_%s' % factory if factory else 'NULL', '&bag_class_%s' % statics if statics else 'NULL'))
+                '&bag_class_%s' % factory if factory else 'NULL', '&bag_class_%s' % statics if statics else 'NULL', init))
         return ''.join(out)
 
     def emit(self):
@@ -315,7 +340,7 @@ class Gen:
                 except Exception:
                     ctor = True
             for v in w.attr((0x02, i + 1), 'StaticAttribute'):
-                statics.append(Type('named', attr_string(v, 2)[0]))
+                if not self.no_statics: statics.append(Type('named', attr_string(v, 2)[0]))
             fkey = skey = None
             if factories:
                 fkey = key + '_factory'
@@ -353,6 +378,26 @@ class Gen:
         out += 'static const struct bag_class *const bag_classes[] =\n{\n%s    NULL\n};\n\n' % ''.join(entries)
         out += ('HRESULT %s_get_activation_factory( const WCHAR *name, IActivationFactory **factory )\n{\n'
                 '    return bag_get_activation_factory( bag_classes, name, factory );\n}\n\n' % self.prefix)
+        out += ('/* for the DLL: a new object of a class by name, whether an object is one of these, and its properties by name */\n'
+                'IInspectable *%(p)s_create( const WCHAR *name )\n{\n    UINT32 i;\n'
+                '    for (i = 0; bag_classes[i]; i++) if (!wcscmp( bag_classes[i]->name, name )) return bag_new( bag_classes[i] );\n'
+                '    return NULL;\n}\n\n'
+                'BOOL %(p)s_is_ours( IInspectable *object )\n{\n    UINT32 i;\n'
+                '    if (!object || (*(void ***)object)[0] != (void *)bag_QueryInterface) return FALSE;\n'
+                '    for (i = 0; bag_classes[i]; i++) if (bag_from( object )->cls == bag_classes[i]) return TRUE;\n'
+                '    return FALSE;\n}\n\n'
+                'BOOL %(p)s_set_value( IInspectable *object, const WCHAR *name, const void *value, size_t size )\n{\n'
+                '    int i = %(p)s_is_ours( object ) ? bag_slot( bag_from( object )->cls, name ) : -1;\n'
+                '    if (i < 0 || bag_from( object )->cls->kinds[i] != BAG_VALUE) return FALSE;\n'
+                '    bag_put_value( object, i, value, size );\n    return TRUE;\n}\n\n'
+                'BOOL %(p)s_set_object( IInspectable *object, const WCHAR *name, IInspectable *value )\n{\n'
+                '    int i = %(p)s_is_ours( object ) ? bag_slot( bag_from( object )->cls, name ) : -1;\n'
+                '    if (i < 0 || bag_from( object )->cls->kinds[i] != BAG_OBJECT) return FALSE;\n'
+                '    bag_put_object( object, i, value );\n    return TRUE;\n}\n\n'
+                'BOOL %(p)s_get_value( IInspectable *object, const WCHAR *name, void *value, size_t size )\n{\n'
+                '    int i = %(p)s_is_ours( object ) ? bag_slot( bag_from( object )->cls, name ) : -1;\n'
+                '    if (i < 0 || bag_from( object )->cls->kinds[i] != BAG_VALUE) return FALSE;\n'
+                '    bag_get_value( object, i, value, size );\n    return TRUE;\n}\n\n' % {'p': self.prefix})
         out += '/* classes to register:\n%s */\n' % ''.join(' *   %s\n' % n for n in registered)
         return out
 
