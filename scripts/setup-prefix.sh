@@ -133,7 +133,7 @@ if [ "$VERIFY" = 1 ]; then
 fi
 
 wine_env
-export WINEDEBUG=-all WINEDLLOVERRIDES="mscoree,mshtml=d"
+export WINEDEBUG=-all WINEDLLOVERRIDES="mscoree=d"   # mshtml stays: Wine Gecko (share/wine/gecko) draws web views
 if [ ! -f "$PREFIX/system.reg" ]; then
     info "Creating Wine prefix in $PREFIX"
     mkdir -p "$PREFIX"

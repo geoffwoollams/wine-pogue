@@ -16,6 +16,7 @@ built="$("$WINE_ROOT/bin/wine" --version 2>/dev/null || true)"
 [ -f "$DXVK_DXGI" ] && [ -f "$DXVK_D3D11" ] && [ -f "$DXVK_D3D10CORE" ] || die "no dxgi.dll / d3d11.dll in $BUILD/dxvk: run scripts/build-dxvk.sh"
 [ -f "$DXVK32/dxgi.dll" ] && [ -f "$DXVK32/d3d11.dll" ] && [ -f "$DXVK32/d3d10core.dll" ] || die "no 32-bit DXVK in $DXVK32: run scripts/build-dxvk.sh"
 [ -z "$(git -C "$REPO" status --porcelain patches docker scripts 2>/dev/null)" ] || die "uncommitted changes in patches/, docker/ or scripts/: the release's source must match a commit"
+[ -d "$WINE_ROOT/share/wine/gecko/wine-gecko-$GECKO_VERSION-x86_64" ] && [ -d "$WINE_ROOT/share/wine/gecko/wine-gecko-$GECKO_VERSION-x86" ] || die "Wine Gecko $GECKO_VERSION missing from the build: run scripts/build-wine.sh"
 [ -f "$BUILD/src/wine/COPYING.LIB" ] && [ -f "$BUILD/src/dxvk/LICENSE" ] || die "Wine and DXVK sources not found in $BUILD/src (their licence texts are packaged): build with build-wine.sh and build-dxvk.sh"
 # Guard against shipping a private build: the public build never reads add-on licences from a file
 if grep -qaP "uwp_emu|u\\x00w\\x00p\\x00_\\x00e\\x00m\\x00u" "$WINE_ROOT/lib/wine/x86_64-windows/twinapi.appcore.dll"; then die "this Wine build contains add-on (DLC) unlocking code and must not be released: rebuild with scripts/build-wine.sh"; fi
@@ -68,6 +69,8 @@ Everything in this archive is free software. The source for each part:
   (Wine, LGPL 2.1 or later) are unmodified copies from $GE_PROTON_VERSION by GloriousEggroll, https://github.com/GloriousEggroll/proton-ge-custom
   (tag $GE_PROTON_VERSION; its vkd3d-proton and wine sources are the submodules at that tag). Wine's own source is at
   https://gitlab.winehq.org/wine/wine and vkd3d-proton's at https://github.com/HansKristian-Work/vkd3d-proton.
+* wine-root/usr/local/share/wine/gecko/: Wine Gecko $GECKO_VERSION for 64-bit and 32-bit apps (Mozilla Public License 2.0),
+  the unmodified builds from $GECKO_URL; its source is wine-gecko-$GECKO_VERSION-src.tar.xz there.
 
 If you cannot get any of the source from these places, ask in an issue at https://github.com/$RELEASE_REPO and it will be provided.
 No Microsoft software and no game or app files are included.
@@ -113,6 +116,7 @@ scripts/run-app.sh
 * DXVK ${DXVK_VER:-$DXVK_COMMIT} (D3D10/11 over Vulkan, with CoreWindow swap chains), 64-bit and 32-bit
 * vkd3d-proton ${VKD3D_VER:-from $GE_PROTON_VERSION} (D3D12 over Vulkan), from $GE_PROTON_VERSION
 * wintypes and windows.storage from $GE_PROTON_VERSION's Wine
+* Wine Gecko $GECKO_VERSION (the HTML engine behind WebView and WebView2), 64-bit and 32-bit
 
 Licences and source information are in \`SOURCE.txt\` and \`licenses/\` inside the archive. It contains no Microsoft software and no app files.
 EOT

@@ -24,11 +24,33 @@ WINE_GIT="https://gitlab.winehq.org/wine/wine.git"
 DXVK_COMMIT="1011dd97474a1c8c2608f3466429e4df45b36b7c"     # DXVK v3.2
 DXVK_GIT="https://github.com/doitsujin/dxvk.git"
 GE_PROTON_VERSION="GE-Proton11-15"
+GECKO_VERSION="2.47.4"                                       # Wine Gecko (mshtml's HTML engine: WebView, WebView2), unpacked into share/wine/gecko
+GECKO_URL="https://dl.winehq.org/wine/wine-gecko/$GECKO_VERSION"
+GECKO_SHA256_x86_64="fd88fc7e537d058d7a8abf0c1ebc90c574892a466de86706a26d254710a82814"
+GECKO_SHA256_x86="2cfc8d5c948602e21eff8a78613e1826f2d033df9672cace87fed56e8310afb6"
 RELEASE_REPO="${UWP_RELEASE_REPO:-geoffwoollams/wine-uwp}"   # GitHub repository whose releases fetch-release.sh downloads
 RELEASE_ASSET="wine-uwp-x86_64.tar.xz"
 RUNNER_ASSET="wine-uwp-runner-x86_64.tar.xz"               # the same Wine as a Lutris/Heroic runner (make-runner.sh)
 RUNNER_NAME="wine-$RELEASE_VERSION"                          # the runner's folder: the name Lutris and Heroic list it under (wine-11.23-uwp12)
 COMPONENT_DLLS="d3d12.dll d3d12core.dll wintypes.dll windows.storage.dll"
+
+# Wine Gecko for 64-bit and 32-bit apps, unpacked where Wine's mshtml looks first (<datadir>/gecko/wine-gecko-<ver>-<arch>),
+# so no prefix needs it installed. The archives are kept in build/gecko and checked against the pinned hashes.
+install_gecko() {   # install_gecko SHARE_WINE_DIR
+    local a f sum dest="$1/gecko"
+    mkdir -p "$BUILD/gecko" "$dest"
+    for a in x86_64 x86; do
+        [ -d "$dest/wine-gecko-$GECKO_VERSION-$a" ] && continue
+        f="$BUILD/gecko/wine-gecko-$GECKO_VERSION-$a.tar.xz"
+        if [ ! -f "$f" ]; then
+            curl -sSfL -o "$f.part" "$GECKO_URL/wine-gecko-$GECKO_VERSION-$a.tar.xz" || die "could not download wine-gecko $a"
+            mv "$f.part" "$f"
+        fi
+        sum="GECKO_SHA256_$a"
+        echo "${!sum}  $f" | sha256sum -c --quiet - || { rm -f "$f"; die "wine-gecko $a: checksum mismatch"; }
+        tar -C "$dest" -xJf "$f"
+    done
+}
 
 die() { echo "error: $*" >&2; exit 1; }
 info() { echo "==> $*"; }
