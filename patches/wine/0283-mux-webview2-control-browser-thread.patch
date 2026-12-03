@@ -1,0 +1,1505 @@
+Subject: WinUI 2's WebView2 control on Wine's WebView2; web views on a thread of their own.
+
+windows.ui.xaml answers Microsoft.UI.Xaml.Controls.WebView2 (WinUI 2's control, which apps create themselves) when WINE_UWP_WEBVIEW2=wine: a XAML element driving a CoreWebView2Controller from uwpwebview2.dll, made when the control enters the window's tree or EnsureCoreWebView2Async, Source or NavigateToString needs it. Its window follows the element after every layout, and NavigationStarting, NavigationCompleted and WebMessageReceived are raised again with the control as their sender; CoreWebView2Initialized, ExecuteScriptAsync, CanGoBack/CanGoForward, GoBack, GoForward, Reload, Close and the dependency properties are there. Elements of classes from other libraries get a Control's generated interfaces (IFrameworkElement4 and the rest).
+
+uwpweb runs every web view on a single-threaded apartment of its own: an app's UI thread (an application STA) made COM create the WebBrowser control on another thread behind proxies, which failed to marshal and hung the game. Calls are sent to that thread and events are sent back to the creating thread, so Cancel and Handled still answer.
+
+Still opt-in: the casual games' ad page (Bing's ad SDK script) is written for current browsers (arrow functions, classes, template literals, async/await, fetch), which Wine's jscript doesn't run, so ads show as empty white boxes.
+
+diff --git a/dlls/combase/roapi.c b/dlls/combase/roapi.c
+index 02ac707..3fe08c2 100644
+--- a/dlls/combase/roapi.c
++++ b/dlls/combase/roapi.c
+@@ -357,15 +357,23 @@ static HRESULT get_library_for_classid(const WCHAR *classid, WCHAR **out)
+ 
+     *out = NULL;
+ 
+-    /* WebView2: there is no Edge here, so the package's own WebView2 library finds no runtime. With
+-     * WINE_UWP_WEBVIEW2=wine, Wine's answers on Wine Gecko (uwpwebview2.dll). Not yet by default: WinUI 2's
+-     * WebView2 control, which apps then create, looks for Edge itself and fails. */
++    /* WebView2: there is no Edge here, so the package's own WebView2 library finds no runtime, and WinUI 2's
++     * WebView2 control looks for Edge with its own loader. With WINE_UWP_WEBVIEW2=wine, Wine answers both on Wine
++     * Gecko: WebView2's classes in uwpwebview2.dll, the control in windows.ui.xaml.dll. Not by default yet: pages
++     * written for current browsers (the casual games' ad pages) need more JavaScript than Wine's jscript has, and
++     * show as empty white boxes. */
+     if (!wcsncmp(classid, L"Microsoft.Web.WebView2.Core.", 28) && wine_webview2())
+     {
+         TRACE("%s from Wine's uwpwebview2.dll.\n", debugstr_w(classid));
+         *out = wcsdup(L"uwpwebview2.dll");
+         return *out ? S_OK : E_OUTOFMEMORY;
+     }
++    if (!wcscmp(classid, L"Microsoft.UI.Xaml.Controls.WebView2") && wine_webview2())
++    {
++        TRACE("%s from Wine's windows.ui.xaml.dll.\n", debugstr_w(classid));
++        *out = wcsdup(L"windows.ui.xaml.dll");
++        return *out ? S_OK : E_OUTOFMEMORY;
++    }
+ 
+     for (i = 0; i < ARRAY_SIZE(wine_package_classes) && local_ads(); i++)
+     {
+diff --git a/dlls/uwpweb/host.c b/dlls/uwpweb/host.c
+index 5773e79..c01a39a 100644
+--- a/dlls/uwpweb/host.c
++++ b/dlls/uwpweb/host.c
+@@ -89,6 +89,8 @@ struct uwpweb
+     WORD pad_buttons;
+     DWORD pad_repeat;
+     IUnknown *init_doc;         /* the page document the scripts last ran in (not referenced: compared only) */
++    HWND notify_hwnd;           /* on the creating thread, when the browser runs on browser_thread: events go there */
++    DWORD app_thread;
+ };
+ 
+ static CRITICAL_SECTION web_cs;
+@@ -102,6 +104,147 @@ static CRITICAL_SECTION web_cs = { &web_cs_debug, -1, 0, 0, 0, 0 };
+ 
+ static HINSTANCE instance;
+ 
++/* An app's UI thread is often in the multi-threaded apartment, where the WebBrowser control (and what mshtml makes)
++ * would be made on other threads behind proxies. Web views made from such a thread run on browser_thread, a
++ * single-threaded apartment of their own; their window is still a child of the app's, calls to them are sent to
++ * that thread, and their events are sent back to the creating thread (so Cancel and Handled still answer). Web
++ * views made from a single-threaded apartment run on that thread, as before. */
++#define WM_UWPWEB_CALL     (WM_USER + 0x100)
++#define WM_UWPWEB_EVENT    (WM_USER + 0x101)
++#define WM_UWPWEB_RESOURCE (WM_USER + 0x102)
++
++static DWORD browser_tid;
++static HWND browser_hwnd;
++
++struct call
++{
++    int count;
++    void *func;
++    UINT_PTR a[6];
++    UINT_PTR ret;
++};
++
++typedef UINT_PTR (WINAPI *func1)( UINT_PTR );
++typedef UINT_PTR (WINAPI *func2)( UINT_PTR, UINT_PTR );
++typedef UINT_PTR (WINAPI *func3)( UINT_PTR, UINT_PTR, UINT_PTR );
++typedef UINT_PTR (WINAPI *func4)( UINT_PTR, UINT_PTR, UINT_PTR, UINT_PTR );
++typedef UINT_PTR (WINAPI *func5)( UINT_PTR, UINT_PTR, UINT_PTR, UINT_PTR, UINT_PTR );
++typedef UINT_PTR (WINAPI *func6)( UINT_PTR, UINT_PTR, UINT_PTR, UINT_PTR, UINT_PTR, UINT_PTR );
++
++static void run_call( struct call *c )
++{
++    switch (c->count)
++    {
++    case 1: c->ret = ((func1)c->func)( c->a[0] ); break;
++    case 2: c->ret = ((func2)c->func)( c->a[0], c->a[1] ); break;
++    case 3: c->ret = ((func3)c->func)( c->a[0], c->a[1], c->a[2] ); break;
++    case 4: c->ret = ((func4)c->func)( c->a[0], c->a[1], c->a[2], c->a[3] ); break;
++    case 5: c->ret = ((func5)c->func)( c->a[0], c->a[1], c->a[2], c->a[3], c->a[4] ); break;
++    case 6: c->ret = ((func6)c->func)( c->a[0], c->a[1], c->a[2], c->a[3], c->a[4], c->a[5] ); break;
++    }
++}
++
++static UINT_PTR call_browser( int count, void *func, UINT_PTR a0, UINT_PTR a1, UINT_PTR a2, UINT_PTR a3, UINT_PTR a4, UINT_PTR a5 )
++{
++    struct call c = { count, func, { a0, a1, a2, a3, a4, a5 }, 0 };
++    SendMessageW( browser_hwnd, WM_UWPWEB_CALL, 0, (LPARAM)&c );
++    return c.ret;
++}
++
++#define REMOTE(web) ((web) && (web)->notify_hwnd && GetCurrentThreadId() != browser_tid)
++#define U(x) ((UINT_PTR)(x))
++
++static LRESULT CALLBACK browser_wndproc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
++{
++    if (msg == WM_UWPWEB_CALL)
++    {
++        run_call( (struct call *)lparam );
++        return 0;
++    }
++    return DefWindowProcW( hwnd, msg, wparam, lparam );
++}
++
++static DWORD WINAPI browser_thread( void *ready )
++{
++    WNDCLASSW cls = { 0 };
++    MSG msg;
++
++    SetThreadDescription( GetCurrentThread(), L"uwpweb_browser" );
++    OleInitialize( NULL );
++    cls.lpfnWndProc = browser_wndproc;
++    cls.hInstance = instance;
++    cls.lpszClassName = L"UWPWebViewThread";
++    RegisterClassW( &cls );
++    browser_hwnd = CreateWindowW( L"UWPWebViewThread", NULL, 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, instance, NULL );
++    browser_tid = GetCurrentThreadId();
++    SetEvent( ready );
++    while (GetMessageW( &msg, NULL, 0, 0 ))
++    {
++        TranslateMessage( &msg );
++        DispatchMessageW( &msg );
++    }
++    return 0;
++}
++
++static BOOL CALLBACK start_browser_thread( INIT_ONCE *once, void *param, void **context )
++{
++    HANDLE ready = CreateEventW( NULL, TRUE, FALSE, NULL ), thread;
++
++    if (!(thread = CreateThread( NULL, 0, browser_thread, ready, 0, NULL ))) return FALSE;
++    WaitForSingleObject( ready, INFINITE );
++    CloseHandle( ready );
++    CloseHandle( thread );
++    return TRUE;
++}
++
++/* the creating thread's side: events and app-answered requests, sent from the browser thread */
++struct event_message
++{
++    struct uwpweb *web;
++    enum uwpweb_event event;
++    struct uwpweb_event_args *args;
++};
++
++struct resource_message
++{
++    struct uwpweb *web;
++    const WCHAR *url, *method;
++    IStream **body;
++    WCHAR **type;
++    int *status;
++    HRESULT hr;
++};
++
++static void raise_here( struct uwpweb *web, enum uwpweb_event event, struct uwpweb_event_args *args );
++static HRESULT resource_here( struct uwpweb *web, const WCHAR *url, const WCHAR *method, IStream **body, WCHAR **type, int *status );
++
++static LRESULT CALLBACK notify_wndproc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
++{
++    if (msg == WM_UWPWEB_EVENT)
++    {
++        struct event_message *m = (struct event_message *)lparam;
++        raise_here( m->web, m->event, m->args );
++        return 0;
++    }
++    if (msg == WM_UWPWEB_RESOURCE)
++    {
++        struct resource_message *m = (struct resource_message *)lparam;
++        m->hr = resource_here( m->web, m->url, m->method, m->body, m->type, m->status );
++        return 0;
++    }
++    return DefWindowProcW( hwnd, msg, wparam, lparam );
++}
++
++static BOOL CALLBACK register_notify_class( INIT_ONCE *once, void *param, void **context )
++{
++    WNDCLASSW cls = { 0 };
++    cls.lpfnWndProc = notify_wndproc;
++    cls.hInstance = instance;
++    cls.lpszClassName = L"UWPWebViewNotify";
++    RegisterClassW( &cls );
++    return TRUE;
++}
++
+ /* The user agent of Windows' WebView (EdgeHTML), which apps and their ad SDKs ask for and send on */
+ static WCHAR user_agent[512] = L"Mozilla/5.0 (Windows NT 10.0; Win64; x64; WebView/3.0) AppleWebKit/537.36 "
+                                L"(KHTML, like Gecko) Chrome/70.0.3538.102 Safari/537.36 Edge/18.19045";
+@@ -172,7 +315,7 @@ static BOOL CALLBACK process_init( INIT_ONCE *once, void *param, void **context
+     return TRUE;
+ }
+ 
+-static void raise( struct uwpweb *web, enum uwpweb_event event, struct uwpweb_event_args *args )
++static void raise_here( struct uwpweb *web, enum uwpweb_event event, struct uwpweb_event_args *args )
+ {
+     if (!web->callback) return;
+     IOleClientSite_AddRef( &web->IOleClientSite_iface );
+@@ -180,6 +323,14 @@ static void raise( struct uwpweb *web, enum uwpweb_event event, struct uwpweb_ev
+     IOleClientSite_Release( &web->IOleClientSite_iface );
+ }
+ 
++static void raise( struct uwpweb *web, enum uwpweb_event event, struct uwpweb_event_args *args )
++{
++    struct event_message m = { web, event, args };
++
++    if (!web->notify_hwnd || GetCurrentThreadId() == web->app_thread) raise_here( web, event, args );
++    else if (web->callback) SendMessageW( web->notify_hwnd, WM_UWPWEB_EVENT, 0, (LPARAM)&m );
++}
++
+ /* ---- scripts ---- */
+ 
+ /* text as a JavaScript string literal */
+@@ -296,7 +447,7 @@ static HRESULT run_for_result( struct uwpweb *web, WCHAR *code, BSTR *result )
+     return hr;
+ }
+ 
+-HRESULT WINAPI uwpweb_eval( struct uwpweb *web, const WCHAR *script, BOOL json, BSTR *result )
++static HRESULT WINAPI web_eval_here( struct uwpweb *web, const WCHAR *script, BOOL json, BSTR *result )
+ {
+     WCHAR *q = js_quote( script );
+     HRESULT hr;
+@@ -318,7 +469,13 @@ HRESULT WINAPI uwpweb_eval( struct uwpweb *web, const WCHAR *script, BOOL json,
+     return hr;
+ }
+ 
+-HRESULT WINAPI uwpweb_invoke( struct uwpweb *web, const WCHAR *name, UINT32 count, const WCHAR **args, BSTR *result )
++HRESULT WINAPI uwpweb_eval( struct uwpweb *web, const WCHAR *script, BOOL json, BSTR *result )
++{
++    if (REMOTE(web)) return call_browser( 4, web_eval_here, U(web), U(script), json, U(result), 0, 0 );
++    return web_eval_here( web, script, json, result );
++}
++
++static HRESULT WINAPI web_invoke_here( struct uwpweb *web, const WCHAR *name, UINT32 count, const WCHAR **args, BSTR *result )
+ {
+     WCHAR *call, *q, *next;
+     UINT32 i;
+@@ -344,6 +501,12 @@ HRESULT WINAPI uwpweb_invoke( struct uwpweb *web, const WCHAR *name, UINT32 coun
+     return hr;
+ }
+ 
++HRESULT WINAPI uwpweb_invoke( struct uwpweb *web, const WCHAR *name, UINT32 count, const WCHAR **args, BSTR *result )
++{
++    if (REMOTE(web)) return call_browser( 5, web_invoke_here, U(web), U(name), count, U(args), U(result), 0 );
++    return web_invoke_here( web, name, count, args, result );
++}
++
+ /* window.chrome.webview, as WebView2 gives its pages */
+ static const WCHAR bootstrap_script[] =
+     L"(function(){var w=window;if(w.chrome&&w.chrome.webview&&w.chrome.webview.__uwpweb)return;"
+@@ -423,7 +586,7 @@ static BOOL is_top_window( struct uwpweb *web, IHTMLWindow2 *window )
+     return ret;
+ }
+ 
+-HRESULT WINAPI uwpweb_add_document_script( struct uwpweb *web, const WCHAR *text, UINT32 *id )
++static HRESULT WINAPI web_add_document_script_here( struct uwpweb *web, const WCHAR *text, UINT32 *id )
+ {
+     struct document_script *script;
+ 
+@@ -438,7 +601,13 @@ HRESULT WINAPI uwpweb_add_document_script( struct uwpweb *web, const WCHAR *text
+     return S_OK;
+ }
+ 
+-void WINAPI uwpweb_remove_document_script( struct uwpweb *web, UINT32 id )
++HRESULT WINAPI uwpweb_add_document_script( struct uwpweb *web, const WCHAR *text, UINT32 *id )
++{
++    if (REMOTE(web)) return call_browser( 3, web_add_document_script_here, U(web), U(text), U(id), 0, 0, 0 );
++    return web_add_document_script_here( web, text, id );
++}
++
++static void WINAPI web_remove_document_script_here( struct uwpweb *web, UINT32 id )
+ {
+     struct document_script *script;
+ 
+@@ -452,7 +621,13 @@ void WINAPI uwpweb_remove_document_script( struct uwpweb *web, UINT32 id )
+     }
+ }
+ 
+-HRESULT WINAPI uwpweb_post_message( struct uwpweb *web, const WCHAR *message, BOOL as_string )
++void WINAPI uwpweb_remove_document_script( struct uwpweb *web, UINT32 id )
++{
++    if (REMOTE(web)) { call_browser( 2, web_remove_document_script_here, U(web), id, 0, 0, 0, 0 ); return; }
++    web_remove_document_script_here( web, id );
++}
++
++static HRESULT WINAPI web_post_message_here( struct uwpweb *web, const WCHAR *message, BOOL as_string )
+ {
+     WCHAR *q = as_string ? js_quote( message ) : NULL, *code;
+     HRESULT hr;
+@@ -467,7 +642,13 @@ HRESULT WINAPI uwpweb_post_message( struct uwpweb *web, const WCHAR *message, BO
+     return hr;
+ }
+ 
+-HRESULT WINAPI uwpweb_add_host_object( struct uwpweb *web, const WCHAR *name, IDispatch *object, BOOL on_window )
++HRESULT WINAPI uwpweb_post_message( struct uwpweb *web, const WCHAR *message, BOOL as_string )
++{
++    if (REMOTE(web)) return call_browser( 3, web_post_message_here, U(web), U(message), as_string, 0, 0, 0 );
++    return web_post_message_here( web, message, as_string );
++}
++
++static HRESULT WINAPI web_add_host_object_here( struct uwpweb *web, const WCHAR *name, IDispatch *object, BOOL on_window )
+ {
+     struct host_object *obj;
+ 
+@@ -485,7 +666,13 @@ HRESULT WINAPI uwpweb_add_host_object( struct uwpweb *web, const WCHAR *name, ID
+     return S_OK;
+ }
+ 
+-void WINAPI uwpweb_remove_host_object( struct uwpweb *web, const WCHAR *name )
++HRESULT WINAPI uwpweb_add_host_object( struct uwpweb *web, const WCHAR *name, IDispatch *object, BOOL on_window )
++{
++    if (REMOTE(web)) return call_browser( 4, web_add_host_object_here, U(web), U(name), U(object), on_window, 0, 0 );
++    return web_add_host_object_here( web, name, object, on_window );
++}
++
++static void WINAPI web_remove_host_object_here( struct uwpweb *web, const WCHAR *name )
+ {
+     struct host_object *obj;
+ 
+@@ -500,6 +687,12 @@ void WINAPI uwpweb_remove_host_object( struct uwpweb *web, const WCHAR *name )
+     }
+ }
+ 
++void WINAPI uwpweb_remove_host_object( struct uwpweb *web, const WCHAR *name )
++{
++    if (REMOTE(web)) { call_browser( 2, web_remove_host_object_here, U(web), U(name), 0, 0, 0, 0 ); return; }
++    web_remove_host_object_here( web, name );
++}
++
+ /* ---- window.external ---- */
+ 
+ enum { EXT_NOTIFY = 1, EXT_POST, EXT_RESULT, EXT_HOST, EXT_INIT };
+@@ -1211,7 +1404,31 @@ static BOOL CALLBACK register_class( INIT_ONCE *once, void *param, void **contex
+     return TRUE;
+ }
+ 
+-struct uwpweb *WINAPI uwpweb_create( HWND parent, uwpweb_callback callback, void *context )
++/* The WebBrowser control on this thread, whatever its apartment: apps' UI threads are often in the
++ * multi-threaded apartment, where CoCreateInstance would make it on another thread and hand out a proxy */
++static HRESULT create_browser( IOleObject **ole )
++{
++    HRESULT (WINAPI *get_class_object)( REFCLSID, REFIID, void ** );
++    IClassFactory *factory;
++    APTTYPEQUALIFIER qualifier;
++    APTTYPE type;
++    HMODULE module;
++    HRESULT hr;
++
++    if (SUCCEEDED(CoGetApartmentType( &type, &qualifier )) && type == APTTYPE_STA)
++        return CoCreateInstance( &CLSID_WebBrowser, NULL, CLSCTX_INPROC_SERVER, &IID_IOleObject, (void **)ole );
++    if (!(module = LoadLibraryW( L"ieframe.dll" ))) return HRESULT_FROM_WIN32( GetLastError() );
++    if (!(get_class_object = (void *)GetProcAddress( module, "DllGetClassObject" ))) return E_FAIL;
++    if (FAILED(hr = get_class_object( &CLSID_WebBrowser, &IID_IClassFactory, (void **)&factory ))) return hr;
++    hr = IClassFactory_CreateInstance( factory, NULL, &IID_IOleObject, (void **)ole );
++    IClassFactory_Release( factory );
++    return hr;
++}
++
++static void WINAPI destroy_here( struct uwpweb *web );
++
++static struct uwpweb *WINAPI create_here( HWND parent, uwpweb_callback callback, void *context, HWND notify,
++                                          DWORD app_thread )
+ {
+     static INIT_ONCE init = INIT_ONCE_STATIC_INIT, cls = INIT_ONCE_STATIC_INIT;
+     IConnectionPointContainer *container;
+@@ -1234,6 +1451,8 @@ struct uwpweb *WINAPI uwpweb_create( HWND parent, uwpweb_callback callback, void
+     web->callback = callback;
+     web->context = context;
+     web->parent = parent;
++    web->notify_hwnd = notify;
++    web->app_thread = app_thread;
+     web->script_enabled = TRUE;
+     list_init( &web->scripts );
+     list_init( &web->host_objects );
+@@ -1246,7 +1465,7 @@ struct uwpweb *WINAPI uwpweb_create( HWND parent, uwpweb_callback callback, void
+     if (!web->hwnd) goto failed;
+     SetWindowLongPtrW( web->hwnd, GWLP_USERDATA, (LONG_PTR)web );
+ 
+-    hr = CoCreateInstance( &CLSID_WebBrowser, NULL, CLSCTX_INPROC_SERVER, &IID_IOleObject, (void **)&web->ole );
++    hr = create_browser( &web->ole );
+     if (FAILED(hr))
+     {
+         ERR( "no WebBrowser control: %#lx.\n", hr );
+@@ -1274,11 +1493,11 @@ struct uwpweb *WINAPI uwpweb_create( HWND parent, uwpweb_callback callback, void
+     return web;
+ 
+ failed:
+-    uwpweb_destroy( web );
++    destroy_here( web );
+     return NULL;
+ }
+ 
+-void WINAPI uwpweb_destroy( struct uwpweb *web )
++static void WINAPI destroy_here( struct uwpweb *web )
+ {
+     struct document_script *script, *next_script;
+     struct host_object *obj, *next_obj;
+@@ -1344,7 +1563,46 @@ void WINAPI uwpweb_destroy( struct uwpweb *web )
+     IOleClientSite_Release( &web->IOleClientSite_iface );
+ }
+ 
+-void WINAPI uwpweb_set_bounds( struct uwpweb *web, const RECT *rect, BOOL visible )
++struct uwpweb *WINAPI uwpweb_create( HWND parent, uwpweb_callback callback, void *context )
++{
++    static INIT_ONCE thread_once = INIT_ONCE_STATIC_INIT, notify_once = INIT_ONCE_STATIC_INIT;
++    APTTYPEQUALIFIER qualifier;
++    struct uwpweb *web;
++    APTTYPE type;
++    HWND notify;
++
++    /* Only a thread that is uwpweb's own runs it directly: an app's UI thread may be a single-threaded apartment
++     * where COM still makes the WebBrowser control elsewhere (an application STA), behind proxies. */
++    if (GetCurrentThreadId() == browser_tid && browser_tid)
++        return create_here( parent, callback, context, NULL, 0 );
++    if (SUCCEEDED(CoGetApartmentType( &type, &qualifier )))
++        TRACE( "apartment %d qualifier %d: the web view runs on its own thread.\n", type, qualifier );
++    if (!InitOnceExecuteOnce( &thread_once, start_browser_thread, NULL, NULL )) return NULL;
++    InitOnceExecuteOnce( &notify_once, register_notify_class, NULL, NULL );
++    if (!(notify = CreateWindowW( L"UWPWebViewNotify", NULL, 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, instance, NULL )))
++        return NULL;
++    web = (struct uwpweb *)call_browser( 5, create_here, U(parent), U(callback), U(context), U(notify),
++                                         GetCurrentThreadId(), 0 );
++    if (!web) DestroyWindow( notify );
++    return web;
++}
++
++void WINAPI uwpweb_destroy( struct uwpweb *web )
++{
++    HWND notify;
++
++    if (!web) return;
++    web->callback = NULL;
++    if (!(notify = web->notify_hwnd) || GetCurrentThreadId() == browser_tid)
++    {
++        destroy_here( web );
++        return;
++    }
++    call_browser( 1, destroy_here, U(web), 0, 0, 0, 0, 0 );
++    DestroyWindow( notify );
++}
++
++static void WINAPI web_set_bounds_here( struct uwpweb *web, const RECT *rect, BOOL visible )
+ {
+     UINT flags = SWP_NOACTIVATE | SWP_NOZORDER;
+ 
+@@ -1364,12 +1622,18 @@ void WINAPI uwpweb_set_bounds( struct uwpweb *web, const RECT *rect, BOOL visibl
+     }
+ }
+ 
++void WINAPI uwpweb_set_bounds( struct uwpweb *web, const RECT *rect, BOOL visible )
++{
++    if (REMOTE(web)) { call_browser( 3, web_set_bounds_here, U(web), U(rect), visible, 0, 0, 0 ); return; }
++    web_set_bounds_here( web, rect, visible );
++}
++
+ HWND WINAPI uwpweb_get_window( struct uwpweb *web )
+ {
+     return web ? web->hwnd : NULL;
+ }
+ 
+-HRESULT WINAPI uwpweb_navigate( struct uwpweb *web, const WCHAR *url, const WCHAR *method, const WCHAR *headers,
++static HRESULT WINAPI web_navigate_here( struct uwpweb *web, const WCHAR *url, const WCHAR *method, const WCHAR *headers,
+                                 const void *body, DWORD body_size )
+ {
+     VARIANT flags, target, post, head;
+@@ -1408,7 +1672,14 @@ HRESULT WINAPI uwpweb_navigate( struct uwpweb *web, const WCHAR *url, const WCHA
+     return hr;
+ }
+ 
+-HRESULT WINAPI uwpweb_navigate_to_string( struct uwpweb *web, const WCHAR *html )
++HRESULT WINAPI uwpweb_navigate( struct uwpweb *web, const WCHAR *url, const WCHAR *method, const WCHAR *headers,
++                                const void *body, DWORD body_size )
++{
++    if (REMOTE(web)) return call_browser( 6, web_navigate_here, U(web), U(url), U(method), U(headers), U(body), body_size );
++    return web_navigate_here( web, url, method, headers, body, body_size );
++}
++
++static HRESULT WINAPI web_navigate_to_string_here( struct uwpweb *web, const WCHAR *html )
+ {
+     WCHAR url[64];
+     UINT32 id;
+@@ -1418,11 +1689,44 @@ HRESULT WINAPI uwpweb_navigate_to_string( struct uwpweb *web, const WCHAR *html
+     return uwpweb_navigate( web, url, NULL, NULL, NULL, 0 );
+ }
+ 
+-void WINAPI uwpweb_go_back( struct uwpweb *web ) { if (web && web->browser) IWebBrowser2_GoBack( web->browser ); }
+-void WINAPI uwpweb_go_forward( struct uwpweb *web ) { if (web && web->browser) IWebBrowser2_GoForward( web->browser ); }
+-void WINAPI uwpweb_stop( struct uwpweb *web ) { if (web && web->browser) IWebBrowser2_Stop( web->browser ); }
++HRESULT WINAPI uwpweb_navigate_to_string( struct uwpweb *web, const WCHAR *html )
++{
++    if (REMOTE(web)) return call_browser( 2, web_navigate_to_string_here, U(web), U(html), 0, 0, 0, 0 );
++    return web_navigate_to_string_here( web, html );
++}
+ 
+-void WINAPI uwpweb_reload( struct uwpweb *web )
++static void WINAPI web_go_back_here( struct uwpweb *web )
++{
++    if (web && web->browser) IWebBrowser2_GoBack( web->browser );
++}
++
++void WINAPI uwpweb_go_back( struct uwpweb *web )
++{
++    if (REMOTE(web)) { call_browser( 1, web_go_back_here, U(web), 0, 0, 0, 0, 0 ); return; }
++    web_go_back_here( web );
++}
++static void WINAPI web_go_forward_here( struct uwpweb *web )
++{
++    if (web && web->browser) IWebBrowser2_GoForward( web->browser );
++}
++
++void WINAPI uwpweb_go_forward( struct uwpweb *web )
++{
++    if (REMOTE(web)) { call_browser( 1, web_go_forward_here, U(web), 0, 0, 0, 0, 0 ); return; }
++    web_go_forward_here( web );
++}
++static void WINAPI web_stop_here( struct uwpweb *web )
++{
++    if (web && web->browser) IWebBrowser2_Stop( web->browser );
++}
++
++void WINAPI uwpweb_stop( struct uwpweb *web )
++{
++    if (REMOTE(web)) { call_browser( 1, web_stop_here, U(web), 0, 0, 0, 0, 0 ); return; }
++    web_stop_here( web );
++}
++
++static void WINAPI web_reload_here( struct uwpweb *web )
+ {
+     VARIANT level;
+     if (!web || !web->browser) return;
+@@ -1431,18 +1735,30 @@ void WINAPI uwpweb_reload( struct uwpweb *web )
+     IWebBrowser2_Refresh2( web->browser, &level );
+ }
+ 
++void WINAPI uwpweb_reload( struct uwpweb *web )
++{
++    if (REMOTE(web)) { call_browser( 1, web_reload_here, U(web), 0, 0, 0, 0, 0 ); return; }
++    web_reload_here( web );
++}
++
+ BOOL WINAPI uwpweb_can_go_back( struct uwpweb *web ) { return web && web->can_back; }
+ BOOL WINAPI uwpweb_can_go_forward( struct uwpweb *web ) { return web && web->can_forward; }
+ BOOL WINAPI uwpweb_is_loading( struct uwpweb *web ) { return web && web->loading; }
+ 
+-BSTR WINAPI uwpweb_get_title( struct uwpweb *web )
++static BSTR WINAPI web_get_title_here( struct uwpweb *web )
+ {
+     BSTR title = NULL;
+     if (web && web->browser) IWebBrowser2_get_LocationName( web->browser, &title );
+     return title ? title : SysAllocString( L"" );
+ }
+ 
+-BSTR WINAPI uwpweb_get_url( struct uwpweb *web )
++BSTR WINAPI uwpweb_get_title( struct uwpweb *web )
++{
++    if (REMOTE(web)) return (BSTR)call_browser( 1, web_get_title_here, U(web), 0, 0, 0, 0, 0 );
++    return web_get_title_here( web );
++}
++
++static BSTR WINAPI web_get_url_here( struct uwpweb *web )
+ {
+     BSTR url = NULL, ret;
+     if (web && web->browser) IWebBrowser2_get_LocationURL( web->browser, &url );
+@@ -1452,7 +1768,13 @@ BSTR WINAPI uwpweb_get_url( struct uwpweb *web )
+     return ret;
+ }
+ 
+-void WINAPI uwpweb_set_background( struct uwpweb *web, COLORREF color, BYTE alpha )
++BSTR WINAPI uwpweb_get_url( struct uwpweb *web )
++{
++    if (REMOTE(web)) return (BSTR)call_browser( 1, web_get_url_here, U(web), 0, 0, 0, 0, 0 );
++    return web_get_url_here( web );
++}
++
++static void WINAPI web_set_background_here( struct uwpweb *web, COLORREF color, BYTE alpha )
+ {
+     WCHAR script[160];
+ 
+@@ -1463,12 +1785,23 @@ void WINAPI uwpweb_set_background( struct uwpweb *web, COLORREF color, BYTE alph
+     run_script( web, script );
+ }
+ 
++void WINAPI uwpweb_set_background( struct uwpweb *web, COLORREF color, BYTE alpha )
++{
++    if (REMOTE(web)) { call_browser( 3, web_set_background_here, U(web), color, alpha, 0, 0, 0 ); return; }
++    web_set_background_here( web, color, alpha );
++}
++
+ void WINAPI uwpweb_set_script_enabled( struct uwpweb *web, BOOL enabled )
+ {
+     if (web) web->script_enabled = enabled;
+ }
+ 
+-void WINAPI uwpweb_set_zoom( struct uwpweb *web, double factor )
++static void WINAPI zoom_remote( struct uwpweb *web, const double *factor )
++{
++    uwpweb_set_zoom( web, *factor );
++}
++
++static void WINAPI web_set_zoom_here( struct uwpweb *web, double factor )
+ {
+     VARIANT in, out;
+ 
+@@ -1479,6 +1812,12 @@ void WINAPI uwpweb_set_zoom( struct uwpweb *web, double factor )
+     IWebBrowser2_ExecWB( web->browser, OLECMDID_OPTICAL_ZOOM, OLECMDEXECOPT_DONTPROMPTUSER, &in, &out );
+ }
+ 
++void WINAPI uwpweb_set_zoom( struct uwpweb *web, double factor )
++{
++    if (REMOTE(web)) { call_browser( 2, zoom_remote, U(web), U(&factor), 0, 0, 0, 0 ); return; }
++    web_set_zoom_here( web, factor );
++}
++
+ /* the window Gecko draws the page in, which takes the keys */
+ static HWND content_window( struct uwpweb *web )
+ {
+@@ -1487,14 +1826,20 @@ static HWND content_window( struct uwpweb *web )
+     return hwnd;
+ }
+ 
+-void WINAPI uwpweb_focus( struct uwpweb *web )
++static void WINAPI web_focus_here( struct uwpweb *web )
+ {
+     if (!web || !web->hwnd) return;
+     if (web->ole) IOleObject_DoVerb( web->ole, OLEIVERB_UIACTIVATE, NULL, &web->IOleClientSite_iface, -1, web->hwnd, &web->rect );
+     SetFocus( content_window( web ) );
+ }
+ 
+-HRESULT WINAPI uwpweb_capture( struct uwpweb *web, IStream *stream, BOOL jpeg )
++void WINAPI uwpweb_focus( struct uwpweb *web )
++{
++    if (REMOTE(web)) { call_browser( 1, web_focus_here, U(web), 0, 0, 0, 0, 0 ); return; }
++    web_focus_here( web );
++}
++
++static HRESULT WINAPI web_capture_here( struct uwpweb *web, IStream *stream, BOOL jpeg )
+ {
+     IWICImagingFactory *factory = NULL;
+     IWICBitmapEncoder *encoder = NULL;
+@@ -1535,6 +1880,12 @@ HRESULT WINAPI uwpweb_capture( struct uwpweb *web, IStream *stream, BOOL jpeg )
+     return hr;
+ }
+ 
++HRESULT WINAPI uwpweb_capture( struct uwpweb *web, IStream *stream, BOOL jpeg )
++{
++    if (REMOTE(web)) return call_browser( 3, web_capture_here, U(web), U(stream), jpeg, 0, 0, 0 );
++    return web_capture_here( web, stream, jpeg );
++}
++
+ void WINAPI uwpweb_set_resource_callback( struct uwpweb *web, uwpweb_resource_callback callback, void *context )
+ {
+     if (!web) return;
+@@ -1542,12 +1893,22 @@ void WINAPI uwpweb_set_resource_callback( struct uwpweb *web, uwpweb_resource_ca
+     web->resource_context = context;
+ }
+ 
+-HRESULT web_resource( struct uwpweb *web, const WCHAR *url, const WCHAR *method, IStream **body, WCHAR **type, int *status )
++static HRESULT resource_here( struct uwpweb *web, const WCHAR *url, const WCHAR *method, IStream **body, WCHAR **type, int *status )
+ {
+     if (!web->resource) return S_FALSE;
+     return web->resource( web->resource_context, url, method, body, type, status );
+ }
+ 
++HRESULT web_resource( struct uwpweb *web, const WCHAR *url, const WCHAR *method, IStream **body, WCHAR **type, int *status )
++{
++    struct resource_message m = { web, url, method, body, type, status, S_FALSE };
++
++    if (!web->resource) return S_FALSE;
++    if (!web->notify_hwnd || GetCurrentThreadId() == web->app_thread) return resource_here( web, url, method, body, type, status );
++    SendMessageW( web->notify_hwnd, WM_UWPWEB_RESOURCE, 0, (LPARAM)&m );
++    return m.hr;
++}
++
+ HRESULT WINAPI uwpweb_map_host_to_folder( struct uwpweb *web, const WCHAR *host, const WCHAR *folder )
+ {
+     struct folder_mapping *map, *next;
+@@ -1610,7 +1971,7 @@ static void send_key( HWND hwnd, WORD vk, BOOL shift )
+ 
+ /* The d-pad and the left stick move between links and buttons (Tab, Shift+Tab), A follows one (Enter), B goes
+  * back, the right stick scrolls: what a controller does in Windows' WebView on Xbox. */
+-BOOL WINAPI uwpweb_gamepad( struct uwpweb *web, WORD buttons, short lx, short ly, short rx, short ry )
++static BOOL WINAPI web_gamepad_here( struct uwpweb *web, WORD buttons, short lx, short ly, short rx, short ry )
+ {
+     WORD pressed, dirs = 0;
+     DWORD now = GetTickCount();
+@@ -1646,6 +2007,12 @@ BOOL WINAPI uwpweb_gamepad( struct uwpweb *web, WORD buttons, short lx, short ly
+     return used;
+ }
+ 
++BOOL WINAPI uwpweb_gamepad( struct uwpweb *web, WORD buttons, short lx, short ly, short rx, short ry )
++{
++    if (REMOTE(web)) return call_browser( 6, web_gamepad_here, U(web), buttons, (UINT_PTR)(INT_PTR)lx, (UINT_PTR)(INT_PTR)ly, (UINT_PTR)(INT_PTR)rx, (UINT_PTR)(INT_PTR)ry );
++    return web_gamepad_here( web, buttons, lx, ly, rx, ry );
++}
++
+ BOOL WINAPI DllMain( HINSTANCE inst, DWORD reason, void *reserved )
+ {
+     if (reason == DLL_PROCESS_ATTACH)
+diff --git a/dlls/windows.ui.xaml/element.c b/dlls/windows.ui.xaml/element.c
+index 19bc39f..eed2eb9 100644
+--- a/dlls/windows.ui.xaml/element.c
++++ b/dlls/windows.ui.xaml/element.c
+@@ -176,6 +176,10 @@ static HRESULT WINAPI inner_QueryInterface( IInspectable *iface, REFIID iid, voi
+         return S_OK;
+     else if (xaml_generated_query( impl->class_name, impl->outer, &impl->tearoffs, iid, out ))
+         return S_OK;
++    /* a class of another library Wine answers (WinUI 2's WebView2): a Control's interfaces */
++    else if (wcsncmp( impl->class_name, L"Windows.", 8 ) &&
++             xaml_generated_query( RuntimeClass_Windows_UI_Xaml_Controls_Control, impl->outer, &impl->tearoffs, iid, out ))
++        return S_OK;
+     else
+     {
+         if (report_missing_interface( impl->class_name, iid ) && iid_first_time( iid ))
+diff --git a/dlls/windows.ui.xaml/main.c b/dlls/windows.ui.xaml/main.c
+index 27f512b..48a5b59 100644
+--- a/dlls/windows.ui.xaml/main.c
++++ b/dlls/windows.ui.xaml/main.c
+@@ -54,6 +54,8 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
+         IActivationFactory_QueryInterface( border_factory, &IID_IActivationFactory, (void **)factory );
+     if (!wcscmp( buffer, RuntimeClass_Windows_UI_Xaml_Controls_WebView ))
+         IActivationFactory_QueryInterface( webview_factory, &IID_IActivationFactory, (void **)factory );
++    if (!wcscmp( buffer, L"Microsoft.UI.Xaml.Controls.WebView2" ))
++        IActivationFactory_QueryInterface( mux_webview2_factory, &IID_IActivationFactory, (void **)factory );
+     if (!wcscmp( buffer, RuntimeClass_Windows_UI_Xaml_Controls_Viewbox ))
+         IActivationFactory_QueryInterface( viewbox_factory, &IID_IActivationFactory, (void **)factory );
+     if (!wcscmp( buffer, RuntimeClass_Windows_UI_Xaml_Controls_Button ))
+diff --git a/dlls/windows.ui.xaml/Makefile.in b/dlls/windows.ui.xaml/Makefile.in
+index bb7e7c2..d441c8a 100644
+--- a/dlls/windows.ui.xaml/Makefile.in
++++ b/dlls/windows.ui.xaml/Makefile.in
+@@ -52,6 +52,7 @@ SOURCES = \
+ 	listview.c \
+ 	main.c \
+ 	media.c \
++	muxwebview2.c \
+ 	mediaplayer.c \
+ 	members.c \
+ 	menu.c \
+diff --git a/dlls/windows.ui.xaml/muxwebview2.c b/dlls/windows.ui.xaml/muxwebview2.c
+new file mode 100644
+index 0000000..91c4257
+--- /dev/null
++++ b/dlls/windows.ui.xaml/muxwebview2.c
+@@ -0,0 +1,725 @@
++/* WinUI 2's Microsoft.UI.Xaml.Controls.WebView2, answered by Wine
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <math.h>
++
++#include "wine/list.h"
++#include "private.h"
++#include "wine/iid_once.h"
++
++#define WIDL_using_Microsoft_Web_WebView2_Core
++#include "initguid.h"
++#include "microsoft.web.webview2.core.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(xaml);
++
++/* WinUI 2's own WebView2 control looks for Edge with the WebView2 loader built into it, and there is no Edge. This
++ * one is a XAML element driving Wine's WebView2 (Microsoft.Web.WebView2.Core, uwpwebview2.dll, on Wine Gecko): its
++ * controller's window follows the element after every layout as the XAML WebView's does, and the CoreWebView2's
++ * events are raised again with the control as their sender. combase gives apps this class instead of WinUI 2's
++ * (patch 0283), as apps create it themselves (C# "new WebView2()", and markup through the app's type information). */
++
++/* Microsoft.UI.Xaml.Controls.IWebView2, IWebView2Factory, IWebView2Statics, ICoreWebView2InitializedEventArgs
++ * (Microsoft.UI.Xaml.winmd). Their methods are in the vtables below, in the metadata's order. */
++static const GUID IID_IMuxWebView2 = {0x04c2c789,0x3936,0x542f,{0x87,0x06,0x87,0xb1,0x99,0xa7,0x3f,0xeb}};
++static const GUID IID_IMuxWebView2Factory = {0xfb4ec2ce,0x3074,0x5c42,{0xb6,0x55,0x64,0xfb,0x81,0xfb,0xd0,0x40}};
++static const GUID IID_IMuxWebView2Statics = {0x048c21ab,0x4300,0x5908,{0x88,0xa2,0x7f,0xb8,0xf2,0xa8,0x25,0x22}};
++static const GUID IID_IMuxCoreWebView2InitializedEventArgs = {0xee59d277,0x8b2e,0x57ab,{0x86,0x31,0x91,0xd2,0x7b,0x12,0xeb,0xd9}};
++
++static const WCHAR class_name[] = L"Microsoft.UI.Xaml.Controls.WebView2";
++
++typedef struct { const void *const *lpVtbl; } IMuxWebView2;
++
++enum mux_event { MEV_COMPLETED, MEV_MESSAGE, MEV_STARTING, MEV_PROCESS_FAILED, MEV_INITIALIZED, MEV_COUNT };
++
++struct forwarder;
++
++struct mux_webview2
++{
++    struct xaml_element element;
++    IMuxWebView2 IMuxWebView2_iface;
++    struct list entry;
++    struct event_list events[MEV_COUNT];
++    ICoreWebView2Controller *controller;
++    ICoreWebView2 *core;
++    IUriRuntimeClass *source;
++    struct forwarder *forwarders[4];
++    EventRegistrationToken tokens[4];
++    HWND parent;
++    BOOL initialized, closed;
++};
++
++static struct list mux_webviews = LIST_INIT( mux_webviews );
++
++static inline struct mux_webview2 *impl_from_element( struct xaml_element *element )
++{
++    return CONTAINING_RECORD( element, struct mux_webview2, element );
++}
++
++/* Invoke(sender, args) is slot 3 of every handler */
++typedef HRESULT (WINAPI *handler_invoke)( IUnknown *handler, IInspectable *sender, IInspectable *args );
++
++static void mux_raise( struct mux_webview2 *impl, enum mux_event ev, IInspectable *args )
++{
++    struct event_list *list = &impl->events[ev];
++    IUnknown **handlers;
++    UINT32 i, count = list->count;
++
++    if (!count || !(handlers = calloc( count, sizeof(*handlers) ))) return;
++    for (i = 0; i < count; i++) if ((handlers[i] = list->handlers[i])) IUnknown_AddRef( handlers[i] );
++    for (i = 0; i < count; i++)
++    {
++        if (!handlers[i]) continue;
++        ((handler_invoke *)*(void ***)handlers[i])[3]( handlers[i], (IInspectable *)&impl->IMuxWebView2_iface, args );
++        IUnknown_Release( handlers[i] );
++    }
++    free( handlers );
++}
++
++/* ---- CoreWebView2's events, raised again as the control's ---- */
++
++enum forward_kind { FWD_STARTING, FWD_COMPLETED, FWD_MESSAGE, FWD_SOURCE };
++
++struct forwarder
++{
++    const void *vtbl;
++    LONG ref;
++    struct mux_webview2 *owner;   /* not referenced; cleared when it goes */
++    enum forward_kind kind;
++};
++
++static HRESULT WINAPI forwarder_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    struct forwarder *impl = CONTAINING_RECORD( iface, struct forwarder, vtbl );
++    /* any TypedEventHandler<CoreWebView2, ...> it is registered as */
++    *out = iface;
++    InterlockedIncrement( &impl->ref );
++    return S_OK;
++}
++
++static ULONG WINAPI forwarder_AddRef( void *iface )
++{
++    return InterlockedIncrement( &CONTAINING_RECORD( iface, struct forwarder, vtbl )->ref );
++}
++
++static ULONG WINAPI forwarder_Release( void *iface )
++{
++    struct forwarder *impl = CONTAINING_RECORD( iface, struct forwarder, vtbl );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref) free( impl );
++    return ref;
++}
++
++static HRESULT WINAPI forwarder_Invoke( void *iface, IInspectable *sender, IInspectable *args )
++{
++    struct forwarder *impl = CONTAINING_RECORD( iface, struct forwarder, vtbl );
++    struct mux_webview2 *owner = impl->owner;
++    HSTRING source = NULL;
++    IUriRuntimeClass *uri;
++
++    if (!owner) return S_OK;
++    switch (impl->kind)
++    {
++    case FWD_STARTING: mux_raise( owner, MEV_STARTING, args ); break;
++    case FWD_COMPLETED: mux_raise( owner, MEV_COMPLETED, args ); break;
++    case FWD_MESSAGE: mux_raise( owner, MEV_MESSAGE, args ); break;
++    case FWD_SOURCE:
++        /* Source follows the page */
++        if (owner->core && SUCCEEDED(ICoreWebView2_get_Source( owner->core, &source )) && WindowsGetStringLen( source ) &&
++            wcscmp( WindowsGetStringRawBuffer( source, NULL ), L"about:blank" ))
++        {
++            IUriRuntimeClassFactory *factory = NULL;
++            HSTRING name;
++            WindowsCreateString( L"Windows.Foundation.Uri", 22, &name );
++            RoGetActivationFactory( name, &IID_IUriRuntimeClassFactory, (void **)&factory );
++            WindowsDeleteString( name );
++            if (factory && SUCCEEDED(IUriRuntimeClassFactory_CreateUri( factory, source, &uri )))
++            {
++                if (owner->source) IUriRuntimeClass_Release( owner->source );
++                owner->source = uri;
++            }
++            if (factory) IUriRuntimeClassFactory_Release( factory );
++        }
++        WindowsDeleteString( source );
++        break;
++    }
++    return S_OK;
++}
++
++static const void *forwarder_vtbl[] = { forwarder_QueryInterface, forwarder_AddRef, forwarder_Release, forwarder_Invoke };
++
++static struct forwarder *forwarder_create( struct mux_webview2 *owner, enum forward_kind kind )
++{
++    struct forwarder *impl = calloc( 1, sizeof(*impl) );
++    if (!impl) return NULL;
++    impl->vtbl = forwarder_vtbl;
++    impl->ref = 1;
++    impl->owner = owner;
++    impl->kind = kind;
++    return impl;
++}
++
++/* ---- CoreWebView2InitializedEventArgs ---- */
++
++struct initialized_args
++{
++    const void *vtbl;
++    LONG ref;
++    HRESULT error;
++};
++
++static HRESULT WINAPI init_args_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    struct initialized_args *impl = CONTAINING_RECORD( iface, struct initialized_args, vtbl );
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IMuxCoreWebView2InitializedEventArgs ))
++    {
++        *out = iface;
++        InterlockedIncrement( &impl->ref );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI init_args_AddRef( void *iface )
++{
++    return InterlockedIncrement( &CONTAINING_RECORD( iface, struct initialized_args, vtbl )->ref );
++}
++
++static ULONG WINAPI init_args_Release( void *iface )
++{
++    struct initialized_args *impl = CONTAINING_RECORD( iface, struct initialized_args, vtbl );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref) free( impl );
++    return ref;
++}
++
++static HRESULT WINAPI init_args_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI init_args_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    return WindowsCreateString( L"Microsoft.UI.Xaml.Controls.CoreWebView2InitializedEventArgs", 59, name );
++}
++static HRESULT WINAPI init_args_GetTrustLevel( void *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++static HRESULT WINAPI init_args_get_Exception( void *iface, HRESULT *value )
++{
++    *value = CONTAINING_RECORD( iface, struct initialized_args, vtbl )->error;
++    return S_OK;
++}
++
++static const void *init_args_vtbl[] =
++{
++    init_args_QueryInterface, init_args_AddRef, init_args_Release, init_args_GetIids, init_args_GetRuntimeClassName,
++    init_args_GetTrustLevel, init_args_get_Exception,
++};
++
++/* ---- the CoreWebView2 behind the control ---- */
++
++/* an operation that is complete (Wine's WebView2 completes them at once): its result */
++static HRESULT operation_result( IInspectable *operation, IInspectable **result )
++{
++    typedef HRESULT (WINAPI *get_results)( IInspectable *, IInspectable ** );
++    IAsyncInfo *info;
++    AsyncStatus status = Error;
++    HRESULT hr;
++
++    if (FAILED(hr = IInspectable_QueryInterface( operation, &IID_IAsyncInfo, (void **)&info ))) return hr;
++    IAsyncInfo_get_Status( info, &status );
++    if (status != Completed) IAsyncInfo_get_ErrorCode( info, &hr );
++    IAsyncInfo_Release( info );
++    if (status != Completed) return FAILED(hr) ? hr : E_FAIL;
++    return ((get_results *)*(void ***)operation)[8]( operation, result );   /* IAsyncOperation<T>::GetResults */
++}
++
++static HRESULT create_core( struct mux_webview2 *impl )
++{
++    ICoreWebView2ControllerWindowReferenceStatics *window_statics = NULL;
++    ICoreWebView2ControllerWindowReference *window = NULL;
++    ICoreWebView2EnvironmentStatics *statics = NULL;
++    ICoreWebView2Environment *environment = NULL;
++    IInspectable *operation = NULL, *result = NULL;
++    struct initialized_args *args;
++    HSTRING name;
++    HRESULT hr;
++    UINT i;
++
++    if (impl->initialized || impl->closed) return impl->core ? S_OK : E_FAIL;
++    impl->initialized = TRUE;
++    impl->parent = window_current_hwnd();
++
++    WindowsCreateString( RuntimeClass_Microsoft_Web_WebView2_Core_CoreWebView2Environment,
++                         wcslen( RuntimeClass_Microsoft_Web_WebView2_Core_CoreWebView2Environment ), &name );
++    hr = RoGetActivationFactory( name, &IID_ICoreWebView2EnvironmentStatics, (void **)&statics );
++    WindowsDeleteString( name );
++    if (SUCCEEDED(hr)) hr = ICoreWebView2EnvironmentStatics_CreateAsync( statics, (IAsyncOperation_CoreWebView2Environment **)&operation );
++    if (SUCCEEDED(hr)) hr = operation_result( operation, &result );
++    if (SUCCEEDED(hr)) hr = IInspectable_QueryInterface( result, &IID_ICoreWebView2Environment, (void **)&environment );
++    if (operation) IInspectable_Release( operation );
++    if (result) IInspectable_Release( result );
++    operation = result = NULL;
++
++    if (SUCCEEDED(hr))
++    {
++        WindowsCreateString( RuntimeClass_Microsoft_Web_WebView2_Core_CoreWebView2ControllerWindowReference,
++                             wcslen( RuntimeClass_Microsoft_Web_WebView2_Core_CoreWebView2ControllerWindowReference ), &name );
++        hr = RoGetActivationFactory( name, &IID_ICoreWebView2ControllerWindowReferenceStatics, (void **)&window_statics );
++        WindowsDeleteString( name );
++    }
++    if (SUCCEEDED(hr)) hr = ICoreWebView2ControllerWindowReferenceStatics_CreateFromWindowHandle( window_statics, (UINT_PTR)impl->parent, &window );
++    if (SUCCEEDED(hr)) hr = ICoreWebView2Environment_CreateCoreWebView2ControllerAsync( environment, window,
++                                                                                      (IAsyncOperation_CoreWebView2Controller **)&operation );
++    if (SUCCEEDED(hr)) hr = operation_result( operation, &result );
++    if (SUCCEEDED(hr)) hr = IInspectable_QueryInterface( result, &IID_ICoreWebView2Controller, (void **)&impl->controller );
++    if (SUCCEEDED(hr)) hr = ICoreWebView2Controller_get_CoreWebView2( impl->controller, &impl->core );
++    if (operation) IInspectable_Release( operation );
++    if (result) IInspectable_Release( result );
++    if (window) ICoreWebView2ControllerWindowReference_Release( window );
++    if (window_statics) ICoreWebView2ControllerWindowReferenceStatics_Release( window_statics );
++    if (environment) ICoreWebView2Environment_Release( environment );
++    if (statics) ICoreWebView2EnvironmentStatics_Release( statics );
++
++    if (SUCCEEDED(hr))
++    {
++        static const enum forward_kind kinds[4] = { FWD_STARTING, FWD_COMPLETED, FWD_MESSAGE, FWD_SOURCE };
++        for (i = 0; i < 4; i++) impl->forwarders[i] = forwarder_create( impl, kinds[i] );
++        if (impl->forwarders[0]) ICoreWebView2_add_NavigationStarting( impl->core, (void *)impl->forwarders[0], &impl->tokens[0] );
++        if (impl->forwarders[1]) ICoreWebView2_add_NavigationCompleted( impl->core, (void *)impl->forwarders[1], &impl->tokens[1] );
++        if (impl->forwarders[2]) ICoreWebView2_add_WebMessageReceived( impl->core, (void *)impl->forwarders[2], &impl->tokens[2] );
++        if (impl->forwarders[3]) ICoreWebView2_add_SourceChanged( impl->core, (void *)impl->forwarders[3], &impl->tokens[3] );
++        /* hidden until the first layout places it */
++        ICoreWebView2Controller_put_IsVisible( impl->controller, FALSE );
++    }
++    TRACE( "%p: CoreWebView2 %p, hr %#lx.\n", impl, impl->core, hr );
++
++    if ((args = calloc( 1, sizeof(*args) )))
++    {
++        args->vtbl = init_args_vtbl;
++        args->ref = 1;
++        args->error = hr;
++        mux_raise( impl, MEV_INITIALIZED, (IInspectable *)&args->vtbl );
++        init_args_Release( &args->vtbl );
++    }
++    window_invalidate();
++    return hr;
++}
++
++static void close_core( struct mux_webview2 *impl )
++{
++    UINT i;
++
++    for (i = 0; i < 4; i++)
++    {
++        if (!impl->forwarders[i]) continue;
++        impl->forwarders[i]->owner = NULL;
++        forwarder_Release( &impl->forwarders[i]->vtbl );
++        impl->forwarders[i] = NULL;
++    }
++    if (impl->core)
++    {
++        ICoreWebView2_Release( impl->core );
++        impl->core = NULL;
++    }
++    if (impl->controller)
++    {
++        ICoreWebView2Controller_Close( impl->controller );
++        ICoreWebView2Controller_Release( impl->controller );
++        impl->controller = NULL;
++    }
++}
++
++static HRESULT navigate_source( struct mux_webview2 *impl )
++{
++    HSTRING str = NULL;
++    HRESULT hr;
++
++    if (!impl->source) return S_OK;
++    if (FAILED(hr = create_core( impl ))) return hr;
++    if (FAILED(IUriRuntimeClass_get_AbsoluteUri( impl->source, &str )) || !str) IUriRuntimeClass_get_RawUri( impl->source, &str );
++    hr = ICoreWebView2_Navigate( impl->core, str );
++    WindowsDeleteString( str );
++    return hr;
++}
++
++/* after each layout: the controller's window over the element, shown when the element is */
++void mux_webview2_update_windows( float scale )
++{
++    struct mux_webview2 *impl;
++    HWND parent = window_current_hwnd();
++
++    LIST_FOR_EACH_ENTRY( impl, &mux_webviews, struct mux_webview2, entry )
++    {
++        struct xaml_element *e, *root = &impl->element;
++        struct layout_rect *b = &impl->element.bounds;
++        BOOL shown = TRUE;
++        Rect rect;
++
++        for (e = &impl->element; e; e = e->parent)
++        {
++            if (e->visibility != Visibility_Visible || e->opacity <= 0) shown = FALSE;
++            root = e;
++        }
++        /* WinUI 2's control makes its CoreWebView2 once it is in the window's tree (Loaded), shown or not */
++        if (!impl->initialized && window_root_shown( root )) create_core( impl );
++        shown = shown && window_root_shown( root ) && b->width > 0 && b->height > 0;
++        if (!impl->controller) continue;
++        if (parent && parent != impl->parent)
++        {
++            ICoreWebView2ControllerWindowReferenceStatics *statics = NULL;
++            ICoreWebView2ControllerWindowReference *window = NULL;
++            HSTRING name;
++
++            WindowsCreateString( RuntimeClass_Microsoft_Web_WebView2_Core_CoreWebView2ControllerWindowReference,
++                                 wcslen( RuntimeClass_Microsoft_Web_WebView2_Core_CoreWebView2ControllerWindowReference ), &name );
++            if (SUCCEEDED(RoGetActivationFactory( name, &IID_ICoreWebView2ControllerWindowReferenceStatics, (void **)&statics )) &&
++                SUCCEEDED(ICoreWebView2ControllerWindowReferenceStatics_CreateFromWindowHandle( statics, (UINT_PTR)parent, &window )))
++            {
++                ICoreWebView2Controller_put_ParentWindow( impl->controller, window );
++                ICoreWebView2ControllerWindowReference_Release( window );
++                impl->parent = parent;
++            }
++            if (statics) ICoreWebView2ControllerWindowReferenceStatics_Release( statics );
++            WindowsDeleteString( name );
++        }
++        rect.X = roundf( b->x * scale );
++        rect.Y = roundf( b->y * scale );
++        rect.Width = roundf( (b->x + b->width) * scale ) - rect.X;
++        rect.Height = roundf( (b->y + b->height) * scale ) - rect.Y;
++        ICoreWebView2Controller_put_Bounds( impl->controller, rect );
++        ICoreWebView2Controller_put_IsVisible( impl->controller, shown );
++    }
++}
++
++/* ---- the element ---- */
++
++static HRESULT mux_query_interface( struct xaml_element *element, REFIID iid, void **out )
++{
++    struct mux_webview2 *impl = impl_from_element( element );
++
++    if (IsEqualGUID( iid, &IID_IMuxWebView2 )) *out = &impl->IMuxWebView2_iface;
++    else return E_NOINTERFACE;
++    IInspectable_AddRef( (IInspectable *)*out );
++    return S_OK;
++}
++
++static void mux_measure( struct xaml_element *element, struct layout_context *ctx, float avail_width,
++                         float avail_height, float *width, float *height )
++{
++    *width = *height = 0;
++}
++
++static void mux_render( struct xaml_element *element, struct layout_context *ctx )
++{
++    /* the page is the controller's own window, over this */
++}
++
++static BOOL mux_hit_self( struct xaml_element *element, float x, float y )
++{
++    return TRUE;
++}
++
++static BOOL mux_focusable( struct xaml_element *element )
++{
++    return TRUE;
++}
++
++static void mux_focus_changed( struct xaml_element *element )
++{
++    struct mux_webview2 *impl = impl_from_element( element );
++    if (impl->controller && focus_get() == element)
++        ICoreWebView2Controller_MoveFocus( impl->controller, CoreWebView2MoveFocusReason_Programmatic );
++}
++
++static void mux_destroy( struct xaml_element *element )
++{
++    struct mux_webview2 *impl = impl_from_element( element );
++    UINT32 i;
++
++    list_remove( &impl->entry );
++    close_core( impl );
++    for (i = 0; i < MEV_COUNT; i++) event_list_clear( &impl->events[i] );
++    if (impl->source) IUriRuntimeClass_Release( impl->source );
++    free( impl );
++}
++
++static const struct element_ops mux_ops =
++{
++    .query_interface = mux_query_interface,
++    .measure = mux_measure,
++    .render = mux_render,
++    .hit_self = mux_hit_self,
++    .focusable = mux_focusable,
++    .focus_changed = mux_focus_changed,
++    .destroy = mux_destroy,
++};
++
++/* ---- Microsoft.UI.Xaml.Controls.IWebView2 ---- */
++
++DEFINE_IINSPECTABLE_( mux, IMuxWebView2, struct mux_webview2, impl_from_IMuxWebView2, IMuxWebView2_iface, impl->element.outer )
++
++static HRESULT WINAPI mux_get_CoreWebView2( IMuxWebView2 *iface, ICoreWebView2 **value )
++{
++    struct mux_webview2 *impl = impl_from_IMuxWebView2( iface );
++    if ((*value = impl->core)) ICoreWebView2_AddRef( *value );
++    return S_OK;
++}
++
++static HRESULT WINAPI mux_EnsureCoreWebView2Async( IMuxWebView2 *iface, IAsyncAction **operation )
++{
++    struct mux_webview2 *impl = impl_from_IMuxWebView2( iface );
++
++    TRACE( "%p.\n", iface );
++    create_core( impl );
++    return async_done_action_create( (IInspectable **)operation );
++}
++
++static HRESULT WINAPI mux_ExecuteScriptAsync( IMuxWebView2 *iface, HSTRING script, IAsyncOperation_HSTRING **operation )
++{
++    struct mux_webview2 *impl = impl_from_IMuxWebView2( iface );
++    HRESULT hr;
++
++    TRACE( "%p, %s.\n", iface, debugstr_hstring( script ) );
++    if (FAILED(hr = create_core( impl ))) return hr;
++    return ICoreWebView2_ExecuteScriptAsync( impl->core, script, operation );
++}
++
++static HRESULT WINAPI mux_get_Source( IMuxWebView2 *iface, IUriRuntimeClass **value )
++{
++    struct mux_webview2 *impl = impl_from_IMuxWebView2( iface );
++    if ((*value = impl->source)) IUriRuntimeClass_AddRef( *value );
++    return S_OK;
++}
++
++static HRESULT WINAPI mux_put_Source( IMuxWebView2 *iface, IUriRuntimeClass *value )
++{
++    struct mux_webview2 *impl = impl_from_IMuxWebView2( iface );
++
++    TRACE( "%p, %p.\n", iface, value );
++    if (value) IUriRuntimeClass_AddRef( value );
++    if (impl->source) IUriRuntimeClass_Release( impl->source );
++    impl->source = value;
++    return navigate_source( impl );
++}
++
++static HRESULT WINAPI mux_get_CanGoForward( IMuxWebView2 *iface, boolean *value )
++{
++    struct mux_webview2 *impl = impl_from_IMuxWebView2( iface );
++    *value = FALSE;
++    return impl->core ? ICoreWebView2_get_CanGoForward( impl->core, value ) : S_OK;
++}
++
++static HRESULT WINAPI mux_put_CanGoForward( IMuxWebView2 *iface, boolean value ) { return S_OK; }
++
++static HRESULT WINAPI mux_get_CanGoBack( IMuxWebView2 *iface, boolean *value )
++{
++    struct mux_webview2 *impl = impl_from_IMuxWebView2( iface );
++    *value = FALSE;
++    return impl->core ? ICoreWebView2_get_CanGoBack( impl->core, value ) : S_OK;
++}
++
++static HRESULT WINAPI mux_put_CanGoBack( IMuxWebView2 *iface, boolean value ) { return S_OK; }
++
++static HRESULT WINAPI mux_Reload( IMuxWebView2 *iface )
++{
++    struct mux_webview2 *impl = impl_from_IMuxWebView2( iface );
++    return impl->core ? ICoreWebView2_Reload( impl->core ) : S_OK;
++}
++
++static HRESULT WINAPI mux_GoForward( IMuxWebView2 *iface )
++{
++    struct mux_webview2 *impl = impl_from_IMuxWebView2( iface );
++    return impl->core ? ICoreWebView2_GoForward( impl->core ) : S_OK;
++}
++
++static HRESULT WINAPI mux_GoBack( IMuxWebView2 *iface )
++{
++    struct mux_webview2 *impl = impl_from_IMuxWebView2( iface );
++    return impl->core ? ICoreWebView2_GoBack( impl->core ) : S_OK;
++}
++
++static HRESULT WINAPI mux_NavigateToString( IMuxWebView2 *iface, HSTRING html )
++{
++    struct mux_webview2 *impl = impl_from_IMuxWebView2( iface );
++    HRESULT hr;
++
++    TRACE( "%p, %s.\n", iface, debugstr_hstring( html ) );
++    if (FAILED(hr = create_core( impl ))) return hr;
++    return ICoreWebView2_NavigateToString( impl->core, html );
++}
++
++static HRESULT WINAPI mux_Close( IMuxWebView2 *iface )
++{
++    struct mux_webview2 *impl = impl_from_IMuxWebView2( iface );
++
++    TRACE( "%p.\n", iface );
++    close_core( impl );
++    impl->closed = TRUE;
++    return S_OK;
++}
++
++#define MUX_EVENT( name, ev )                                                                              \
++    static HRESULT WINAPI mux_add_##name( IMuxWebView2 *iface, IUnknown *handler, EventRegistrationToken *token ) \
++    {                                                                                                      \
++        if (!handler || !token) return E_POINTER;                                                          \
++        return event_list_add( &impl_from_IMuxWebView2( iface )->events[ev], handler, token );             \
++    }                                                                                                      \
++    static HRESULT WINAPI mux_remove_##name( IMuxWebView2 *iface, EventRegistrationToken token )           \
++    {                                                                                                      \
++        return event_list_remove( &impl_from_IMuxWebView2( iface )->events[ev], token );                   \
++    }
++
++MUX_EVENT( NavigationCompleted, MEV_COMPLETED )
++MUX_EVENT( WebMessageReceived, MEV_MESSAGE )
++MUX_EVENT( NavigationStarting, MEV_STARTING )
++MUX_EVENT( CoreProcessFailed, MEV_PROCESS_FAILED )
++
++/* a handler added after the CoreWebView2 is there still hears of it */
++static HRESULT WINAPI mux_add_CoreWebView2Initialized( IMuxWebView2 *iface, IUnknown *handler, EventRegistrationToken *token )
++{
++    return event_list_add( &impl_from_IMuxWebView2( iface )->events[MEV_INITIALIZED], handler, token );
++}
++
++static HRESULT WINAPI mux_remove_CoreWebView2Initialized( IMuxWebView2 *iface, EventRegistrationToken token )
++{
++    return event_list_remove( &impl_from_IMuxWebView2( iface )->events[MEV_INITIALIZED], token );
++}
++
++static const void *mux_vtbl[] =
++{
++    mux_QueryInterface, mux_AddRef, mux_Release, mux_GetIids, mux_GetRuntimeClassName, mux_GetTrustLevel,
++    mux_get_CoreWebView2, mux_EnsureCoreWebView2Async, mux_ExecuteScriptAsync, mux_get_Source, mux_put_Source,
++    mux_get_CanGoForward, mux_put_CanGoForward, mux_get_CanGoBack, mux_put_CanGoBack, mux_Reload, mux_GoForward,
++    mux_GoBack, mux_NavigateToString, mux_Close,
++    mux_add_NavigationCompleted, mux_remove_NavigationCompleted, mux_add_WebMessageReceived,
++    mux_remove_WebMessageReceived, mux_add_NavigationStarting, mux_remove_NavigationStarting,
++    mux_add_CoreProcessFailed, mux_remove_CoreProcessFailed, mux_add_CoreWebView2Initialized,
++    mux_remove_CoreWebView2Initialized,
++};
++
++/* ---- the factory: IActivationFactory, IWebView2Factory (composable), IWebView2Statics ---- */
++
++struct mux_statics
++{
++    IActivationFactory IActivationFactory_iface;
++    struct { const void *const *lpVtbl; } factory_iface;
++    struct { const void *const *lpVtbl; } statics_iface;
++};
++
++static HRESULT mux_create( IInspectable *outer, IInspectable **inner, IInspectable **value )
++{
++    struct mux_webview2 *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    element_init( &impl->element, &mux_ops, class_name, outer );
++    impl->IMuxWebView2_iface.lpVtbl = mux_vtbl;
++    list_add_tail( &mux_webviews, &impl->entry );
++    TRACE( "created %p, outer %p.\n", impl, outer );
++    return element_compose( &impl->element, outer, inner, &impl->IMuxWebView2_iface, (void **)value );
++}
++
++static HRESULT WINAPI mux_factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct mux_statics *impl = CONTAINING_RECORD( iface, struct mux_statics, IActivationFactory_iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++        *out = &impl->IActivationFactory_iface;
++    else if (IsEqualGUID( iid, &IID_IMuxWebView2Factory )) *out = &impl->factory_iface;
++    else if (IsEqualGUID( iid, &IID_IMuxWebView2Statics )) *out = &impl->statics_iface;
++    else
++    {
++        if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    return S_OK;
++}
++
++static ULONG WINAPI mux_factory_AddRef( IActivationFactory *iface ) { return 2; }
++static ULONG WINAPI mux_factory_Release( IActivationFactory *iface ) { return 1; }
++static HRESULT WINAPI mux_factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI mux_factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI mux_factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI mux_factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    return mux_create( NULL, NULL, instance );
++}
++
++static const struct IActivationFactoryVtbl mux_factory_vtbl =
++{
++    mux_factory_QueryInterface, mux_factory_AddRef, mux_factory_Release, mux_factory_GetIids,
++    mux_factory_GetRuntimeClassName, mux_factory_GetTrustLevel, mux_factory_ActivateInstance,
++};
++
++#define STATICS_IMPL( iface, member ) CONTAINING_RECORD( iface, struct mux_statics, member )
++
++static HRESULT WINAPI composable_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    return mux_factory_QueryInterface( &STATICS_IMPL( iface, factory_iface )->IActivationFactory_iface, iid, out );
++}
++static ULONG WINAPI composable_AddRef( void *iface ) { return 2; }
++static ULONG WINAPI composable_Release( void *iface ) { return 1; }
++static HRESULT WINAPI composable_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI composable_GetRuntimeClassName( void *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI composable_GetTrustLevel( void *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI composable_CreateInstance( void *iface, IInspectable *outer, IInspectable **inner, IInspectable **value )
++{
++    TRACE( "outer %p, inner %p, value %p.\n", outer, inner, value );
++    return mux_create( outer, inner, value );
++}
++
++static const void *composable_vtbl[] =
++{
++    composable_QueryInterface, composable_AddRef, composable_Release, composable_GetIids,
++    composable_GetRuntimeClassName, composable_GetTrustLevel, composable_CreateInstance,
++};
++
++static HRESULT WINAPI statics_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    return mux_factory_QueryInterface( &STATICS_IMPL( iface, statics_iface )->IActivationFactory_iface, iid, out );
++}
++
++static HRESULT WINAPI statics_get_SourceProperty( void *iface, IDependencyProperty **value )
++{
++    if ((*value = dp_builtin( class_name, L"Source" ))) IDependencyProperty_AddRef( *value );
++    return S_OK;
++}
++
++static HRESULT WINAPI statics_get_CanGoForwardProperty( void *iface, IDependencyProperty **value )
++{
++    if ((*value = dp_builtin( class_name, L"CanGoForward" ))) IDependencyProperty_AddRef( *value );
++    return S_OK;
++}
++
++static HRESULT WINAPI statics_get_CanGoBackProperty( void *iface, IDependencyProperty **value )
++{
++    if ((*value = dp_builtin( class_name, L"CanGoBack" ))) IDependencyProperty_AddRef( *value );
++    return S_OK;
++}
++
++static const void *statics_vtbl[] =
++{
++    statics_QueryInterface, composable_AddRef, composable_Release, composable_GetIids,
++    composable_GetRuntimeClassName, composable_GetTrustLevel, statics_get_SourceProperty,
++    statics_get_CanGoForwardProperty, statics_get_CanGoBackProperty,
++};
++
++static struct mux_statics mux_statics = { { &mux_factory_vtbl }, { composable_vtbl }, { statics_vtbl } };
++IActivationFactory *mux_webview2_factory = &mux_statics.IActivationFactory_iface;
+diff --git a/dlls/windows.ui.xaml/private.h b/dlls/windows.ui.xaml/private.h
+index 572f496..cf77ea7 100644
+--- a/dlls/windows.ui.xaml/private.h
++++ b/dlls/windows.ui.xaml/private.h
+@@ -986,6 +986,8 @@ HRESULT xaml_read_stream( __x_ABI_CWindows_CStorage_CStreams_CIRandomAccessStrea
+ BOOL window_root_shown( struct xaml_element *root );
+ void webview_update_windows( float scale );   /* webview.c: the web views' windows follow their elements */
+ extern IActivationFactory *webview_factory;
++extern IActivationFactory *mux_webview2_factory;   /* muxwebview2.c: WinUI 2's WebView2 */
++void mux_webview2_update_windows( float scale );
+ BOOL webview_set_markup( IInspectable *target, const WCHAR *name, const WCHAR *str );
+ BOOL viewbox_set_markup( IInspectable *target, const WCHAR *name, IInspectable *object, INT32 number );
+ void element_raise_layout_events(void);   /* element.c: Loaded and SizeChanged, after a layout pass */
+diff --git a/dlls/windows.ui.xaml/webview.c b/dlls/windows.ui.xaml/webview.c
+index ff9bc75..e7c81e9 100644
+--- a/dlls/windows.ui.xaml/webview.c
++++ b/dlls/windows.ui.xaml/webview.c
+@@ -556,6 +556,7 @@ void webview_update_windows( float scale )
+         uwpweb_set_bounds( impl->web, &rect, shown );
+         impl->shown = shown;
+     }
++    mux_webview2_update_windows( scale );
+ }
+ 
+ /* ---- the element ---- */
