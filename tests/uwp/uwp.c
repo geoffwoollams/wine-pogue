@@ -3088,6 +3088,42 @@ static void test_keyboard_accelerators(void)
     IInspectable_Release( object );
 }
 
+static void test_connected_animation(void)
+{
+    static const GUID IID_IConnectedAnimationServiceStatics_ = {0xc7078ea5,0xd688,0x40e8,{0x8f,0x90,0x96,0xa6,0x27,0x92,0x73,0xd2}};
+    typedef HRESULT (WINAPI *get_fn)( void *iface, IInspectable **value );
+    typedef HRESULT (WINAPI *prepare_fn)( void *iface, HSTRING key, IInspectable *source, IInspectable **value );
+    typedef HRESULT (WINAPI *get_key_fn)( void *iface, HSTRING key, IInspectable **value );
+    typedef HRESULT (WINAPI *start_fn)( void *iface, IInspectable *destination, boolean *value );
+    IInspectable *service = NULL, *animation = NULL, *again = NULL, *element;
+    boolean started = FALSE;
+    void *statics;
+
+    statics = factory( L"Windows.UI.Xaml.Media.Animation.ConnectedAnimationService", &IID_IConnectedAnimationServiceStatics_ );
+    if (!statics) return;
+    OK( ((get_fn)(*(void ***)statics)[6])( statics, &service ) );
+    CHECK( service != NULL );
+    if (!service) return;
+    element = activate( L"Windows.UI.Xaml.Controls.Border", &IID_IInspectable );
+    OK( ((prepare_fn)(*(void ***)service)[10])( service, hs( L"hero" ), element, &animation ) );
+    CHECK( animation != NULL );
+    OK( ((get_key_fn)(*(void ***)service)[11])( service, hs( L"hero" ), &again ) );
+    CHECK( again != NULL );
+    if (again)
+    {
+        OK( ((start_fn)(*(void ***)again)[8])( again, element, &started ) );
+        CHECK( started );
+        IInspectable_Release( again );
+    }
+    again = (IInspectable *)1;
+    OK( ((get_key_fn)(*(void ***)service)[11])( service, hs( L"hero" ), &again ) );
+    CHECK( !again );
+    if (animation) IInspectable_Release( animation );
+    IInspectable_Release( element );
+    IInspectable_Release( service );
+    IUnknown_Release( (IUnknown *)statics );
+}
+
 int main( int argc, char **argv )
 {
     int port = argc > 1 ? atoi( argv[1] ) : 0;
@@ -3120,6 +3156,7 @@ int main( int argc, char **argv )
         printf( "picker flyouts\n" ); test_picker_flyouts();
         printf( "menu flyout\n" ); test_menu_flyout();
         printf( "keyboard accelerators\n" ); test_keyboard_accelerators();
+        printf( "connected animation\n" ); test_connected_animation();
         printf( "%d checks, %d failures\n", checks, failures );
         return failures != 0;
     }
