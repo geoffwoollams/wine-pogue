@@ -1,0 +1,1153 @@
+Subject: DependencyObjectCollection, StorageLibrary, completion-port file locks, fail-fast diagnostics
+
+Windows.UI.Xaml.DependencyObjectCollection: a composable DependencyObject that is an observable vector of DependencyObjects (WinUI 2 keeps behaviors and triggers in it). Windows.Storage.StorageLibrary: the Music, Pictures, Videos and Documents libraries, each its known folder, with a fixed folder list, declined add/remove requests and a change tracker that has nothing to report. LockFileEx on a handle bound to an I/O completion port now posts the completion and fills in the OVERLAPPED status when the lock is taken at once, as Windows does. RaiseFailFastException logs its caller's stack by module and offset, and the record's parameters, since a fail fast leaves nothing else to go on. pickers.c set a handler inside an AddRef macro's argument.
+
+diff --git a/dlls/kernelbase/debug.c b/dlls/kernelbase/debug.c
+--- a/dlls/kernelbase/debug.c
++++ b/dlls/kernelbase/debug.c
+@@ -347,9 +347,33 @@ void WINAPI DECLSPEC_HOTPATCH RaiseFailFastException( EXCEPTION_RECORD *record,
+ {
+     EXCEPTION_RECORD rec;
+     CONTEXT ctx;
++    void *frames[16];
++    USHORT count, i;
+ 
+     WARN( "(%p, %p, %lx)\n", record, context, flags );
+ 
++    /* the app is giving up: say who did, which is all there is to go on afterwards */
++    ERR( "fail fast, code %#lx at %p:\n", record ? record->ExceptionCode : STATUS_FAIL_FAST_EXCEPTION,
++         record ? record->ExceptionAddress : NULL );
++    if (record)
++        for (i = 0; i < min( record->NumberParameters, EXCEPTION_MAXIMUM_PARAMETERS ); i++)
++        {
++            const WCHAR *str = (const WCHAR *)record->ExceptionInformation[i];
++            ERR( "  parameter %u: %#Ix %s\n", i, record->ExceptionInformation[i],
++                 str && !IsBadStringPtrW( str, 512 ) ? debugstr_wn( str, 200 ) : "" );
++        }
++    count = RtlCaptureStackBackTrace( 0, ARRAY_SIZE(frames), frames, NULL );
++    for (i = 0; i < count; i++)
++    {
++        WCHAR name[MAX_PATH] = L"?", *p;
++        void *base = NULL;
++
++        if (RtlPcToFileHeader( frames[i], &base ) && base)
++            GetModuleFileNameW( base, name, ARRAY_SIZE(name) );
++        p = wcsrchr( name, '\\' ) ? wcsrchr( name, '\\' ) + 1 : name;
++        ERR( "  %2u: %s+%#Ix\n", i, debugstr_w( p ), (ULONG_PTR)frames[i] - (ULONG_PTR)base );
++    }
++
+     if (flags & FAIL_FAST_NO_HARD_ERROR_DLG)
+         TerminateProcess( GetCurrentProcess(), STATUS_FAIL_FAST_EXCEPTION );
+ 
+diff --git a/dlls/kernelbase/file.c b/dlls/kernelbase/file.c
+--- a/dlls/kernelbase/file.c
++++ b/dlls/kernelbase/file.c
+@@ -3457,6 +3457,7 @@ BOOL WINAPI DECLSPEC_HOTPATCH LockFileEx( HANDLE file, DWORD flags, DWORD reserv
+ {
+     LARGE_INTEGER count, offset;
+     LPVOID cvalue = NULL;
++    NTSTATUS status;
+ 
+     if (reserved)
+     {
+@@ -3474,10 +3475,15 @@ BOOL WINAPI DECLSPEC_HOTPATCH LockFileEx( HANDLE file, DWORD flags, DWORD reserv
+ 
+     if (((ULONG_PTR)overlapped->hEvent & 1) == 0) cvalue = overlapped;
+ 
+-    return set_ntstatus( NtLockFile( file, overlapped->hEvent, NULL, cvalue,
+-                                     NULL, &offset, &count, NULL,
+-                                     flags & LOCKFILE_FAIL_IMMEDIATELY,
+-                                     flags & LOCKFILE_EXCLUSIVE_LOCK ));
++    status = NtLockFile( file, overlapped->hEvent, NULL, cvalue, NULL, &offset, &count, NULL,
++                         flags & LOCKFILE_FAIL_IMMEDIATELY, flags & LOCKFILE_EXCLUSIVE_LOCK );
++    /* the overlapped structure is the lock's status block, as GetOverlappedResult reads it */
++    if (status != STATUS_PENDING)
++    {
++        overlapped->Internal = status;
++        overlapped->InternalHigh = 0;
++    }
++    return set_ntstatus( status );
+ }
+ 
+ 
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -6849,7 +6849,6 @@ NTSTATUS WINAPI NtLockFile( HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, void
+                             IO_STATUS_BLOCK *io_status, LARGE_INTEGER *offset,
+                             LARGE_INTEGER *count, ULONG *key, BOOLEAN dont_wait, BOOLEAN exclusive )
+ {
+-    static int warn;
+     unsigned int ret;
+     HANDLE handle;
+     BOOLEAN async;
+@@ -6859,7 +6858,6 @@ NTSTATUS WINAPI NtLockFile( HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, void
+         FIXME("Unimplemented yet parameter\n");
+         return STATUS_NOT_IMPLEMENTED;
+     }
+-    if (apc_user && !warn++) FIXME("I/O completion on lock not implemented yet\n");
+ 
+     for (;;)
+     {
+@@ -6878,6 +6876,9 @@ NTSTATUS WINAPI NtLockFile( HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, void
+         if (ret != STATUS_PENDING)
+         {
+             if (!ret && event) NtSetEvent( event, NULL );
++            /* a lock taken at once completes on the file's completion port too, as other I/O does (the server leaves
++             * it out for FILE_SKIP_COMPLETION_PORT_ON_SUCCESS) */
++            if (!ret && apc_user) add_completion( file, (ULONG_PTR)apc_user, STATUS_SUCCESS, 0, FALSE );
+             return ret;
+         }
+         if (async)
+diff --git a/dlls/windows.storage.applicationdata/Makefile.in b/dlls/windows.storage.applicationdata/Makefile.in
+--- a/dlls/windows.storage.applicationdata/Makefile.in
++++ b/dlls/windows.storage.applicationdata/Makefile.in
+@@ -6,6 +6,7 @@ SOURCES = \
+ 	applicationdata.c \
+ 	classes.idl \
+ 	filestatics.c \
++	library.c \
+ 	main.c \
+ 	storagefile.c \
+ 	storagefolder_gen.c \
+diff --git a/dlls/windows.storage.applicationdata/library.c b/dlls/windows.storage.applicationdata/library.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.storage.applicationdata/library.c
+@@ -0,0 +1,353 @@
++/* Windows.Storage.StorageLibrary: the Music, Pictures, Videos and Documents libraries
++ *
++ * A library is its known folder (which the prefix links to the user's Linux one); its folder list can't be changed
++ * (the requests to add or remove folders are declined, as a user cancelling the picker), and its change tracker never
++ * has changes to report.
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++#include "shlobj.h"
++#include "knownfolders.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(data);
++
++static const GUID IID_IStorageLibrary_local = {0x1edd7103,0x0e5e,0x4d6c,{0xb5,0xe8,0x93,0x18,0x98,0x3d,0x6a,0x03}};
++static const GUID IID_IStorageLibrary2_local = {0x5b0ce348,0xfcb3,0x4031,{0xaf,0xb0,0xa6,0x8d,0x7b,0xd4,0x45,0x34}};
++static const GUID IID_IStorageLibrary3_local = {0x8a281291,0x2154,0x4201,{0x81,0x13,0xd2,0xc0,0x5c,0xe1,0xad,0x23}};
++static const GUID IID_IStorageLibraryStatics_local = {0x4208a6db,0x684a,0x49c6,{0x9e,0x59,0x90,0x12,0x1e,0xe0,0x50,0xd6}};
++static const GUID IID_IStorageLibraryStatics2_local = {0xffb08ddc,0xfa75,0x4695,{0xb9,0xd1,0x7f,0x81,0xf9,0x78,0x32,0xe3}};
++static const GUID IID_IStorageLibraryChangeTracker_local = {0x9e157316,0x6073,0x44f6,{0x96,0x81,0x74,0x92,0xd1,0x28,0x6c,0x90}};
++static const GUID IID_IStorageLibraryChangeReader_local = {0xf205bc83,0xfca2,0x41f9,{0x89,0x54,0xee,0x2e,0x99,0x1e,0xb9,0x6f}};
++static const GUID IID_IObservableVector_StorageFolder_lib = {0x358f44df,0x2a45,0x5cb8,{0x93,0x85,0x1f,0xf6,0x68,0x08,0xcd,0xe0}};
++static const GUID IID_IVector_StorageFolder_lib = {0x6c26b7be,0x5f01,0x5a60,{0x9d,0xd7,0xfd,0x17,0xbe,0x3a,0x9d,0xd6}};
++static const GUID IID_IIterable_StorageFolder_lib = {0x4669befc,0xae5c,0x52b1,{0x8a,0x97,0x54,0x66,0xce,0x61,0xe9,0x4e}};
++static const GUID IID_IIterator_StorageFolder_lib = {0x5aac96fb,0xb3b9,0x5a7f,{0xa9,0x20,0x4b,0x5a,0x8d,0xf8,0x11,0x68}};
++static const GUID IID_IAsyncOperation_StorageLibrary_lib = {0x2f160a19,0x99c1,0x52b9,{0x8d,0xca,0x14,0xe4,0xab,0x79,0xf2,0x87}};
++static const GUID IID_IAsyncOperation_StorageFolder_lib = {0x6be9e7d7,0xe83a,0x5cbc,{0x80,0x2c,0x17,0x68,0x96,0x0b,0x52,0xc3}};
++static const GUID IID_IAsyncOperation_boolean_local = {0xcdb5efb3,0x5788,0x509d,{0x9b,0xe1,0x71,0xcc,0xb8,0xa3,0x36,0x2a}};
++
++/* ---- the objects: one IInspectable slot table each ---- */
++
++struct lobj;
++struct lslot { const void *const *vtbl; struct lobj *obj; };
++struct lobj
++{
++    LONG ref;
++    const WCHAR *class_name;
++    UINT32 count;
++    const GUID *iids[4];
++    struct lslot slots[4];
++    IStorageFolder *folder;   /* the library's folder (library, folder list, iterator) */
++    UINT32 index;             /* an iterator's position */
++};
++
++#define LOBJ( iface ) (((struct lslot *)(iface))->obj)
++
++static HRESULT WINAPI lobj_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    struct lobj *obj = LOBJ( iface );
++    UINT32 i;
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject )) i = 0;
++    else
++    {
++        for (i = 0; i < obj->count; i++) if (IsEqualGUID( iid, obj->iids[i] )) break;
++        if (i == obj->count)
++        {
++            *out = NULL;
++            return E_NOINTERFACE;
++        }
++    }
++    *out = &obj->slots[i];
++    InterlockedIncrement( &obj->ref );
++    return S_OK;
++}
++static ULONG WINAPI lobj_AddRef( void *iface ) { return InterlockedIncrement( &LOBJ( iface )->ref ); }
++static ULONG WINAPI lobj_Release( void *iface )
++{
++    struct lobj *obj = LOBJ( iface );
++    ULONG ref = InterlockedDecrement( &obj->ref );
++    if (!ref)
++    {
++        if (obj->folder) IStorageFolder_Release( obj->folder );
++        free( obj );
++    }
++    return ref;
++}
++static HRESULT WINAPI lobj_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI lobj_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    const WCHAR *n = LOBJ( iface )->class_name;
++    return WindowsCreateString( n, wcslen( n ), name );
++}
++static HRESULT WINAPI lobj_GetTrustLevel( void *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++#define LHEAD lobj_QueryInterface, lobj_AddRef, lobj_Release, lobj_GetIids, lobj_GetRuntimeClassName, lobj_GetTrustLevel
++
++static struct lobj *lobj_create( const WCHAR *class_name, IStorageFolder *folder )
++{
++    struct lobj *obj = calloc( 1, sizeof(*obj) );
++    if (!obj) return NULL;
++    obj->ref = 1;
++    obj->class_name = class_name;
++    if ((obj->folder = folder)) IStorageFolder_AddRef( folder );
++    return obj;
++}
++
++static void lobj_add( struct lobj *obj, const GUID *iid, const void *const *vtbl )
++{
++    obj->iids[obj->count] = iid;
++    obj->slots[obj->count].vtbl = vtbl;
++    obj->slots[obj->count].obj = obj;
++    obj->count++;
++}
++
++/* ---- the folder list: the library's one folder ---- */
++
++static HRESULT WINAPI list_add_VectorChanged( void *iface, IUnknown *handler, EventRegistrationToken *token ) { token->value = 1; return S_OK; }
++static HRESULT WINAPI list_remove_VectorChanged( void *iface, EventRegistrationToken token ) { return S_OK; }
++
++/* implements Windows.Foundation.Collections.IObservableVector`1 */
++static const void *const observable_vtbl[] = { LHEAD, list_add_VectorChanged, list_remove_VectorChanged };
++
++static HRESULT WINAPI list_GetAt( void *iface, UINT32 index, IStorageFolder **value )
++{
++    if (index) return E_BOUNDS;
++    IStorageFolder_AddRef( (*value = LOBJ( iface )->folder) );
++    return S_OK;
++}
++static HRESULT WINAPI list_get_Size( void *iface, UINT32 *value ) { *value = 1; return S_OK; }
++static HRESULT WINAPI list_GetView( void *iface, IInspectable **value )
++{
++    IUnknown *folder = (IUnknown *)LOBJ( iface )->folder;
++    return entry_vector_create( 0, &folder, 1, (IUnknown **)value );
++}
++static HRESULT WINAPI list_IndexOf( void *iface, IStorageFolder *item, UINT32 *index, boolean *found )
++{
++    *index = 0;
++    *found = item == LOBJ( iface )->folder;
++    return S_OK;
++}
++/* the list is the library's definition, which the app can't edit */
++static HRESULT WINAPI list_SetAt( void *iface, UINT32 index, IStorageFolder *item ) { return E_ACCESSDENIED; }
++static HRESULT WINAPI list_InsertAt( void *iface, UINT32 index, IStorageFolder *item ) { return E_ACCESSDENIED; }
++static HRESULT WINAPI list_RemoveAt( void *iface, UINT32 index ) { return E_ACCESSDENIED; }
++static HRESULT WINAPI list_Append( void *iface, IStorageFolder *item ) { return E_ACCESSDENIED; }
++static HRESULT WINAPI list_RemoveAtEnd( void *iface ) { return E_ACCESSDENIED; }
++static HRESULT WINAPI list_Clear( void *iface ) { return E_ACCESSDENIED; }
++static HRESULT WINAPI list_GetMany( void *iface, UINT32 start, UINT32 size, IStorageFolder **items, UINT32 *count )
++{
++    *count = 0;
++    if (start || !size) return S_OK;
++    IStorageFolder_AddRef( (items[0] = LOBJ( iface )->folder) );
++    *count = 1;
++    return S_OK;
++}
++static HRESULT WINAPI list_ReplaceAll( void *iface, UINT32 count, IStorageFolder **items ) { return E_ACCESSDENIED; }
++
++/* implements Windows.Foundation.Collections.IVector`1 */
++static const void *const vector_vtbl[] =
++{
++    LHEAD, list_GetAt, list_get_Size, list_GetView, list_IndexOf, list_SetAt, list_InsertAt, list_RemoveAt, list_Append,
++    list_RemoveAtEnd, list_Clear, list_GetMany, list_ReplaceAll,
++};
++
++static HRESULT WINAPI iter_get_Current( void *iface, IStorageFolder **value ) { return list_GetAt( iface, LOBJ( iface )->index, value ); }
++static HRESULT WINAPI iter_get_HasCurrent( void *iface, boolean *value ) { *value = !LOBJ( iface )->index; return S_OK; }
++static HRESULT WINAPI iter_MoveNext( void *iface, boolean *value )
++{
++    LOBJ( iface )->index = 1;
++    *value = FALSE;
++    return S_OK;
++}
++static HRESULT WINAPI iter_GetMany( void *iface, UINT32 size, IStorageFolder **items, UINT32 *count )
++{
++    HRESULT hr = list_GetMany( iface, LOBJ( iface )->index, size, items, count );
++    LOBJ( iface )->index += *count;
++    return hr;
++}
++
++/* implements Windows.Foundation.Collections.IIterator`1 */
++static const void *const iterator_vtbl[] = { LHEAD, iter_get_Current, iter_get_HasCurrent, iter_MoveNext, iter_GetMany };
++
++static HRESULT WINAPI iterable_First( void *iface, void **value )
++{
++    struct lobj *iter = lobj_create( L"Windows.Foundation.Collections.IIterator`1", LOBJ( iface )->folder );
++    if (!iter) return E_OUTOFMEMORY;
++    lobj_add( iter, &IID_IIterator_StorageFolder_lib, iterator_vtbl );
++    *value = &iter->slots[0];
++    return S_OK;
++}
++
++/* implements Windows.Foundation.Collections.IIterable`1 */
++static const void *const iterable_vtbl[] = { LHEAD, iterable_First };
++
++/* ---- the change tracker and its reader: no changes ---- */
++
++static HRESULT WINAPI reader_ReadBatchAsync( void *iface, void **value )
++{
++    IUnknown *view;
++    HRESULT hr;
++    static const GUID IID_IAsyncOperation_ChangeView = {0x66e11b8a,0x9003,0x52c9,{0x84,0xa8,0xae,0x5c,0xce,0xbe,0x8c,0xf9}};
++
++    if (FAILED(hr = entry_vector_create( 2, NULL, 0, &view ))) return hr;
++    return storage_operation_create( &IID_IAsyncOperation_ChangeView, S_OK, view, value );
++}
++static HRESULT WINAPI reader_AcceptChangesAsync( void *iface, IAsyncAction **value ) { return storage_action_create( S_OK, value ); }
++
++/* implements Windows.Storage.IStorageLibraryChangeReader */
++static const void *const reader_vtbl[] = { LHEAD, reader_ReadBatchAsync, reader_AcceptChangesAsync };
++
++static HRESULT WINAPI tracker_GetChangeReader( void *iface, void **value )
++{
++    struct lobj *reader = lobj_create( L"Windows.Storage.StorageLibraryChangeReader", NULL );
++    if (!reader) return E_OUTOFMEMORY;
++    lobj_add( reader, &IID_IStorageLibraryChangeReader_local, reader_vtbl );
++    *value = &reader->slots[0];
++    return S_OK;
++}
++static HRESULT WINAPI tracker_Enable( void *iface ) { return S_OK; }
++static HRESULT WINAPI tracker_Reset( void *iface ) { return S_OK; }
++
++/* implements Windows.Storage.IStorageLibraryChangeTracker */
++static const void *const tracker_vtbl[] = { LHEAD, tracker_GetChangeReader, tracker_Enable, tracker_Reset };
++
++/* ---- StorageLibrary ---- */
++
++static HRESULT WINAPI library_RequestAddFolderAsync( void *iface, void **value )
++{
++    /* the folder picker, cancelled: a null folder */
++    return storage_operation_create( &IID_IAsyncOperation_StorageFolder_lib, S_OK, NULL, value );
++}
++static HRESULT WINAPI library_RequestRemoveFolderAsync( void *iface, IStorageFolder *folder, void **value )
++{
++    boolean removed = FALSE;
++    return storage_value_operation_create( &IID_IAsyncOperation_boolean_local, &removed, sizeof(removed), value );
++}
++static HRESULT WINAPI library_get_Folders( void *iface, void **value )
++{
++    struct lobj *list = lobj_create( L"Windows.Foundation.Collections.IObservableVector`1", LOBJ( iface )->folder );
++    if (!list) return E_OUTOFMEMORY;
++    lobj_add( list, &IID_IObservableVector_StorageFolder_lib, observable_vtbl );
++    lobj_add( list, &IID_IVector_StorageFolder_lib, vector_vtbl );
++    lobj_add( list, &IID_IIterable_StorageFolder_lib, iterable_vtbl );
++    *value = &list->slots[0];
++    return S_OK;
++}
++static HRESULT WINAPI library_get_SaveFolder( void *iface, IStorageFolder **value )
++{
++    IStorageFolder_AddRef( (*value = LOBJ( iface )->folder) );
++    return S_OK;
++}
++static HRESULT WINAPI library_add_DefinitionChanged( void *iface, IUnknown *handler, EventRegistrationToken *token ) { token->value = 1; return S_OK; }
++static HRESULT WINAPI library_remove_DefinitionChanged( void *iface, EventRegistrationToken token ) { return S_OK; }
++
++/* implements Windows.Storage.IStorageLibrary */
++static const void *const library_vtbl[] =
++{
++    LHEAD, library_RequestAddFolderAsync, library_RequestRemoveFolderAsync, library_get_Folders, library_get_SaveFolder,
++    library_add_DefinitionChanged, library_remove_DefinitionChanged,
++};
++
++static HRESULT WINAPI library_get_ChangeTracker( void *iface, void **value )
++{
++    struct lobj *tracker = lobj_create( L"Windows.Storage.StorageLibraryChangeTracker", NULL );
++    if (!tracker) return E_OUTOFMEMORY;
++    lobj_add( tracker, &IID_IStorageLibraryChangeTracker_local, tracker_vtbl );
++    *value = &tracker->slots[0];
++    return S_OK;
++}
++
++/* implements Windows.Storage.IStorageLibrary2 */
++static const void *const library2_vtbl[] = { LHEAD, library_get_ChangeTracker };
++
++static HRESULT WINAPI library_AreFolderSuggestionsAvailableAsync( void *iface, void **value )
++{
++    boolean available = FALSE;
++    return storage_value_operation_create( &IID_IAsyncOperation_boolean_local, &available, sizeof(available), value );
++}
++
++/* implements Windows.Storage.IStorageLibrary3 */
++static const void *const library3_vtbl[] = { LHEAD, library_AreFolderSuggestionsAvailableAsync };
++
++static HRESULT library_get( INT32 id, void **value )
++{
++    static const KNOWNFOLDERID *const ids[] = { &FOLDERID_Music, &FOLDERID_Pictures, &FOLDERID_Videos, &FOLDERID_Documents };
++    IStorageFolder *folder = NULL;
++    struct lobj *library;
++    WCHAR *path;
++    HRESULT hr;
++
++    TRACE( "library %d.\n", id );
++    *value = NULL;
++    if (id < 0 || id >= ARRAY_SIZE(ids)) return E_INVALIDARG;
++    if (FAILED(hr = SHGetKnownFolderPath( ids[id], KF_FLAG_CREATE, NULL, &path ))) return hr;
++    hr = storage_folder_create( path, &folder );
++    CoTaskMemFree( path );
++    if (FAILED(hr)) return hr;
++    library = lobj_create( L"Windows.Storage.StorageLibrary", folder );
++    IStorageFolder_Release( folder );
++    if (!library) return E_OUTOFMEMORY;
++    lobj_add( library, &IID_IStorageLibrary_local, library_vtbl );
++    lobj_add( library, &IID_IStorageLibrary2_local, library2_vtbl );
++    lobj_add( library, &IID_IStorageLibrary3_local, library3_vtbl );
++    return storage_operation_create( &IID_IAsyncOperation_StorageLibrary_lib, S_OK, (IUnknown *)&library->slots[0], value );
++}
++
++/* ---- the statics ---- */
++
++static HRESULT WINAPI statics_QueryInterface( void *iface, REFIID iid, void **out );
++static ULONG WINAPI statics_AddRef( void *iface ) { return 2; }
++static ULONG WINAPI statics_Release( void *iface ) { return 1; }
++static HRESULT WINAPI statics_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    return WindowsCreateString( L"Windows.Storage.StorageLibrary", 30, name );
++}
++
++#define SHEAD statics_QueryInterface, statics_AddRef, statics_Release, lobj_GetIids, statics_GetRuntimeClassName, lobj_GetTrustLevel
++
++static HRESULT WINAPI statics_GetLibraryAsync( void *iface, INT32 id, void **value ) { return library_get( id, value ); }
++static HRESULT WINAPI statics_GetLibraryForUserAsync( void *iface, IInspectable *user, INT32 id, void **value ) { return library_get( id, value ); }
++static HRESULT WINAPI statics_ActivateInstance( void *iface, IInspectable **instance ) { return E_NOTIMPL; }
++
++/* implements Windows.Storage.IStorageLibraryStatics */
++static const void *const statics_vtbl[] = { SHEAD, statics_GetLibraryAsync };
++/* implements Windows.Storage.IStorageLibraryStatics2 */
++static const void *const statics2_vtbl[] = { SHEAD, statics_GetLibraryForUserAsync };
++static const void *const factory_vtbl[] = { SHEAD, statics_ActivateInstance };
++
++static struct { const void *const *factory, *const *statics, *const *statics2; } library_statics = { factory_vtbl, statics_vtbl, statics2_vtbl };
++
++static HRESULT WINAPI statics_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IActivationFactory ))
++        *out = &library_statics.factory;
++    else if (IsEqualGUID( iid, &IID_IStorageLibraryStatics_local )) *out = &library_statics.statics;
++    else if (IsEqualGUID( iid, &IID_IStorageLibraryStatics2_local )) *out = &library_statics.statics2;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    return S_OK;
++}
++
++IActivationFactory *storage_library_factory = (IActivationFactory *)&library_statics.factory;
+diff --git a/dlls/windows.storage.applicationdata/main.c b/dlls/windows.storage.applicationdata/main.c
+--- a/dlls/windows.storage.applicationdata/main.c
++++ b/dlls/windows.storage.applicationdata/main.c
+@@ -64,6 +64,8 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
+         IActivationFactory_QueryInterface( access_permissions_factory, &IID_IActivationFactory, (void **)factory );
+     if (!wcscmp( buffer, L"Windows.Storage.StorageFile" ))
+         IActivationFactory_QueryInterface( storage_file_factory, &IID_IActivationFactory, (void **)factory );
++    if (!wcscmp( buffer, L"Windows.Storage.StorageLibrary" ))
++        IActivationFactory_QueryInterface( storage_library_factory, &IID_IActivationFactory, (void **)factory );
+     if (!wcscmp( buffer, L"Windows.Storage.KnownFolders" ))
+         IActivationFactory_QueryInterface( known_folders_factory, &IID_IActivationFactory, (void **)factory );
+ 
+diff --git a/dlls/windows.storage.applicationdata/pickers.c b/dlls/windows.storage.applicationdata/pickers.c
+--- a/dlls/windows.storage.applicationdata/pickers.c
++++ b/dlls/windows.storage.applicationdata/pickers.c
+@@ -519,7 +519,11 @@ static HRESULT WINAPI pick_op_put_Completed( struct pick_op *op, IUnknown *handl
+     }
+     op->handler_set = TRUE;
+     status = op->status;
+-    if (status == Started && handler) IUnknown_AddRef( (op->handler = handler) );
++    if (status == Started && handler)
++    {
++        op->handler = handler;
++        IUnknown_AddRef( handler );
++    }
+     LeaveCriticalSection( &op->cs );
+ 
+     if (status != Started && handler)
+diff --git a/dlls/windows.storage.applicationdata/private.h b/dlls/windows.storage.applicationdata/private.h
+--- a/dlls/windows.storage.applicationdata/private.h
++++ b/dlls/windows.storage.applicationdata/private.h
+@@ -54,6 +54,7 @@ extern HRESULT storage_file_create( const WCHAR *path, IStorageFile **out );
+ extern HRESULT storage_file_operation( HRESULT hr, IStorageFile *file, IAsyncOperation_StorageFile **operation );
+ extern HRESULT storage_operation_create( const GUID *iid, HRESULT hr, IUnknown *object, void **out );
+ extern HRESULT storage_action_create( HRESULT hr, IAsyncAction **out );
++extern IActivationFactory *storage_library_factory;   /* library.c */
+ extern HRESULT storage_file_vector_create( IUnknown **files, UINT32 count, IUnknown **view );
+ extern HRESULT entry_vector_create( int kind, IUnknown **items, UINT32 count, IUnknown **view );   /* 0 folders, 1 files, 2 items */
+ extern HRESULT storage_value_operation_create( const GUID *iid, const void *value, UINT32 size, void **out );
+diff --git a/dlls/windows.storage.applicationdata/windows.storage.applicationdata.rgs b/dlls/windows.storage.applicationdata/windows.storage.applicationdata.rgs
+--- a/dlls/windows.storage.applicationdata/windows.storage.applicationdata.rgs
++++ b/dlls/windows.storage.applicationdata/windows.storage.applicationdata.rgs
+@@ -28,6 +28,10 @@ HKLM
+                     {
+                         val 'DllPath' = s '%MODULE%'
+                     }
++                    ForceRemove Windows.Storage.StorageLibrary
++                    {
++                        val 'DllPath' = s '%MODULE%'
++                    }
+                     ForceRemove Windows.Storage.StorageFile
+                     {
+                         val 'DllPath' = s '%MODULE%'
+diff --git a/dlls/windows.ui.xaml/Makefile.in b/dlls/windows.ui.xaml/Makefile.in
+--- a/dlls/windows.ui.xaml/Makefile.in
++++ b/dlls/windows.ui.xaml/Makefile.in
+@@ -20,6 +20,7 @@ SOURCES = \
+ 	content.c \
+ 	definitions.c \
+ 	dependency.c \
++	do_collection.c \
+ 	dialog.c \
+ 	element.c \
+ 	element_ext.c \
+diff --git a/dlls/windows.ui.xaml/classes.idl b/dlls/windows.ui.xaml/classes.idl
+--- a/dlls/windows.ui.xaml/classes.idl
++++ b/dlls/windows.ui.xaml/classes.idl
+@@ -1244,6 +1244,15 @@ namespace Windows.UI.Xaml.Shapes {
+     runtimeclass Shape;
+ }
+ 
++/* do_collection.c */
++namespace Windows.UI.Xaml {
++    [activatable(Windows.Foundation.UniversalApiContract, 1.0), contract(Windows.Foundation.UniversalApiContract, 1.0)]
++    runtimeclass DependencyObjectCollection
++    {
++        [default] interface IInspectable;
++    }
++}
++
+ /* struct helpers, struct_helpers.c */
+ namespace Windows.UI.Xaml {
+     [activatable(Windows.Foundation.UniversalApiContract, 1.0), contract(Windows.Foundation.UniversalApiContract, 1.0)]
+diff --git a/dlls/windows.ui.xaml/do_collection.c b/dlls/windows.ui.xaml/do_collection.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.ui.xaml/do_collection.c
+@@ -0,0 +1,570 @@
++/* Windows.UI.Xaml.DependencyObjectCollection: an observable vector of DependencyObjects that is itself one
++ *
++ * WinUI 2 keeps its behaviors, triggers and other attached lists in it; apps derive from it.
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(xaml);
++
++static const GUID IID_IObservableVector_DO = {0xfac6f4d2,0x96fd,0x5ceb,{0x80,0xbf,0x46,0xac,0x65,0x29,0xfc,0x65}};
++static const GUID IID_IVector_DO = {0x771b857e,0xab5c,0x5db8,{0xa0,0x21,0x39,0x7c,0x92,0xcd,0xc4,0x4c}};
++static const GUID IID_IIterable_DO = {0xf66c6bd3,0x55b4,0x5bbb,{0xb8,0x2a,0x6d,0x9c,0xe3,0x83,0x09,0x1a}};
++static const GUID IID_IIterator_DO = {0x29f8d454,0x905d,0x587e,{0xb9,0xd8,0xbf,0xd4,0x18,0x80,0x5a,0x65}};
++static const GUID IID_IDependencyObjectCollectionFactory_local = {0x051e79ff,0xb3a8,0x49ee,{0xb5,0xaf,0xac,0x8f,0x68,0xb6,0x49,0xe4}};
++static const GUID IID_IVectorChangedEventArgs_local = {0x575933df,0x34fe,0x4480,{0xaf,0x15,0x07,0x69,0x1f,0x3d,0x5d,0x9b}};
++
++enum { S_OBSERVABLE, S_VECTOR, S_ITERABLE, S_DO, S_DO2, S_COUNT };
++
++struct collection
++{
++    struct coll_slot { const void *const *vtbl; struct collection *coll; } slots[S_COUNT];
++    const void *const *inner_vtbl;
++    IInspectable *outer;
++    struct xaml_weak_source weak;
++    LONG ref;
++    CRITICAL_SECTION cs;
++    IInspectable **items;
++    UINT32 count, size;
++    struct { IUnknown *handler; INT64 token; } *handlers;
++    UINT32 handler_count;
++};
++
++static LONG64 coll_token;
++
++#define COLL( iface ) (((struct coll_slot *)(iface))->coll)
++#define INNER( iface ) CONTAINING_RECORD( (const void *const **)(iface), struct collection, inner_vtbl )
++#define DO_IFACE( coll ) ((IDependencyObject *)&(coll)->slots[S_DO])
++
++static const GUID *const slot_iids[S_COUNT] =
++{
++    &IID_IObservableVector_DO, &IID_IVector_DO, &IID_IIterable_DO, &IID_IDependencyObject, &IID_IDependencyObject2,
++};
++
++/* ---- the non-delegating IInspectable ---- */
++
++static HRESULT WINAPI inner_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    struct collection *coll = INNER( iface );
++    UINT32 i;
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable )) *out = &coll->inner_vtbl;
++    else if (IsEqualGUID( iid, &IID_IAgileObject )) *out = &coll->slots[S_OBSERVABLE];
++    else if (IsEqualGUID( iid, &IID_IWeakReferenceSource )) *out = &coll->weak.IWeakReferenceSource_iface;
++    else
++    {
++        for (i = 0; i < S_COUNT; i++) if (IsEqualGUID( iid, slot_iids[i] )) break;
++        if (i == S_COUNT)
++        {
++            *out = NULL;
++            return E_NOINTERFACE;
++        }
++        *out = &coll->slots[i];
++    }
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI inner_AddRef( void *iface ) { return InterlockedIncrement( &INNER( iface )->ref ); }
++
++static ULONG WINAPI inner_Release( void *iface )
++{
++    struct collection *coll = INNER( iface );
++    ULONG ref = InterlockedDecrement( &coll->ref ), i;
++
++    if (!ref)
++    {
++        for (i = 0; i < coll->count; i++) if (coll->items[i]) IInspectable_Release( coll->items[i] );
++        for (i = 0; i < coll->handler_count; i++) IUnknown_Release( coll->handlers[i].handler );
++        free( coll->items );
++        free( coll->handlers );
++        xaml_weak_source_free( &coll->weak );
++        dp_store_free( DO_IFACE( coll ) );
++        coll->cs.DebugInfo->Spare[0] = 0;
++        DeleteCriticalSection( &coll->cs );
++        free( coll );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI coll_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI coll_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    return WindowsCreateString( L"Windows.UI.Xaml.DependencyObjectCollection", 42, name );
++}
++static HRESULT WINAPI coll_GetTrustLevel( void *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static const void *const inner_vtbl[] =
++{
++    inner_QueryInterface, inner_AddRef, inner_Release, coll_GetIids, coll_GetRuntimeClassName, coll_GetTrustLevel,
++};
++
++/* ---- the interfaces handed out: they go to the outer object ---- */
++
++static HRESULT WINAPI coll_QueryInterface( void *iface, REFIID iid, void **out ) { return IInspectable_QueryInterface( COLL( iface )->outer, iid, out ); }
++static ULONG WINAPI coll_AddRef( void *iface ) { return IInspectable_AddRef( COLL( iface )->outer ); }
++static ULONG WINAPI coll_Release( void *iface ) { return IInspectable_Release( COLL( iface )->outer ); }
++
++#define COLL_HEAD coll_QueryInterface, coll_AddRef, coll_Release, coll_GetIids, coll_GetRuntimeClassName, coll_GetTrustLevel
++
++/* VectorChanged arguments */
++struct changed_args { const void *const *vtbl; LONG ref; INT32 change; UINT32 index; };
++
++static HRESULT WINAPI args_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IVectorChangedEventArgs_local ))
++    {
++        *out = iface;
++        InterlockedIncrement( &((struct changed_args *)iface)->ref );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++static ULONG WINAPI args_AddRef( void *iface ) { return InterlockedIncrement( &((struct changed_args *)iface)->ref ); }
++static ULONG WINAPI args_Release( void *iface )
++{
++    ULONG ref = InterlockedDecrement( &((struct changed_args *)iface)->ref );
++    if (!ref) free( iface );
++    return ref;
++}
++static HRESULT WINAPI args_get_CollectionChange( void *iface, INT32 *value ) { *value = ((struct changed_args *)iface)->change; return S_OK; }
++static HRESULT WINAPI args_get_Index( void *iface, UINT32 *value ) { *value = ((struct changed_args *)iface)->index; return S_OK; }
++
++static const void *const args_vtbl[] =
++{
++    args_QueryInterface, args_AddRef, args_Release, coll_GetIids, coll_GetRuntimeClassName, coll_GetTrustLevel,
++    args_get_CollectionChange, args_get_Index,
++};
++
++typedef HRESULT (WINAPI *invoke_fn)( IUnknown *handler, void *sender, void *args );
++
++/* CollectionChange: Reset 0, ItemInserted 1, ItemRemoved 2, ItemChanged 3 */
++static void changed( struct collection *coll, INT32 change, UINT32 index )
++{
++    struct changed_args *args;
++    IUnknown **list;
++    UINT32 i, n;
++
++    EnterCriticalSection( &coll->cs );
++    n = coll->handler_count;
++    if (!n || !(list = malloc( n * sizeof(*list) )))
++    {
++        LeaveCriticalSection( &coll->cs );
++        return;
++    }
++    for (i = 0; i < n; i++)
++    {
++        list[i] = coll->handlers[i].handler;
++        IUnknown_AddRef( list[i] );
++    }
++    LeaveCriticalSection( &coll->cs );
++    if ((args = calloc( 1, sizeof(*args) )))
++    {
++        args->vtbl = args_vtbl;
++        args->ref = 1;
++        args->change = change;
++        args->index = index;
++        for (i = 0; i < n; i++) ((invoke_fn)(*(void ***)list[i])[3])( list[i], &coll->slots[S_OBSERVABLE], args );
++        args_Release( args );
++    }
++    for (i = 0; i < n; i++) IUnknown_Release( list[i] );
++    free( list );
++}
++
++static HRESULT WINAPI observable_add_VectorChanged( void *iface, IUnknown *handler, EventRegistrationToken *token )
++{
++    struct collection *coll = COLL( iface );
++    void *list;
++
++    if (!handler || !token) return E_INVALIDARG;
++    EnterCriticalSection( &coll->cs );
++    if (!(list = realloc( coll->handlers, (coll->handler_count + 1) * sizeof(*coll->handlers) )))
++    {
++        LeaveCriticalSection( &coll->cs );
++        return E_OUTOFMEMORY;
++    }
++    coll->handlers = list;
++    IUnknown_AddRef( handler );
++    coll->handlers[coll->handler_count].handler = handler;
++    coll->handlers[coll->handler_count].token = token->value = InterlockedIncrement64( &coll_token );
++    coll->handler_count++;
++    LeaveCriticalSection( &coll->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI observable_remove_VectorChanged( void *iface, EventRegistrationToken token )
++{
++    struct collection *coll = COLL( iface );
++    IUnknown *handler = NULL;
++    UINT32 i;
++
++    EnterCriticalSection( &coll->cs );
++    for (i = 0; i < coll->handler_count; i++)
++    {
++        if (coll->handlers[i].token != token.value) continue;
++        handler = coll->handlers[i].handler;
++        memmove( &coll->handlers[i], &coll->handlers[i + 1], (coll->handler_count - i - 1) * sizeof(*coll->handlers) );
++        coll->handler_count--;
++        break;
++    }
++    LeaveCriticalSection( &coll->cs );
++    if (handler) IUnknown_Release( handler );
++    return S_OK;
++}
++
++/* implements Windows.Foundation.Collections.IObservableVector`1 */
++static const void *const observable_vtbl[] = { COLL_HEAD, observable_add_VectorChanged, observable_remove_VectorChanged };
++
++/* ---- IVector<DependencyObject> ---- */
++
++static HRESULT WINAPI vector_GetAt( void *iface, UINT32 index, IInspectable **value )
++{
++    struct collection *coll = COLL( iface );
++    HRESULT hr = S_OK;
++
++    EnterCriticalSection( &coll->cs );
++    if (index >= coll->count) hr = E_BOUNDS;
++    else if ((*value = coll->items[index])) IInspectable_AddRef( *value );
++    LeaveCriticalSection( &coll->cs );
++    return hr;
++}
++static HRESULT WINAPI vector_get_Size( void *iface, UINT32 *value ) { *value = COLL( iface )->count; return S_OK; }
++static HRESULT WINAPI vector_GetView( void *iface, IInspectable **value ) { *value = NULL; return E_NOTIMPL; }
++static HRESULT WINAPI vector_IndexOf( void *iface, IInspectable *item, UINT32 *index, boolean *found )
++{
++    struct collection *coll = COLL( iface );
++    UINT32 i;
++
++    *found = FALSE;
++    *index = 0;
++    EnterCriticalSection( &coll->cs );
++    for (i = 0; i < coll->count; i++)
++        if (coll->items[i] == item) { *found = TRUE; *index = i; break; }
++    LeaveCriticalSection( &coll->cs );
++    return S_OK;
++}
++static HRESULT WINAPI vector_SetAt( void *iface, UINT32 index, IInspectable *item )
++{
++    struct collection *coll = COLL( iface );
++    IInspectable *old;
++
++    EnterCriticalSection( &coll->cs );
++    if (index >= coll->count)
++    {
++        LeaveCriticalSection( &coll->cs );
++        return E_BOUNDS;
++    }
++    old = coll->items[index];
++    if ((coll->items[index] = item)) IInspectable_AddRef( item );
++    LeaveCriticalSection( &coll->cs );
++    if (old) IInspectable_Release( old );
++    changed( coll, 3, index );
++    return S_OK;
++}
++static HRESULT WINAPI vector_InsertAt( void *iface, UINT32 index, IInspectable *item )
++{
++    struct collection *coll = COLL( iface );
++
++    EnterCriticalSection( &coll->cs );
++    if (index > coll->count)
++    {
++        LeaveCriticalSection( &coll->cs );
++        return E_BOUNDS;
++    }
++    if (coll->count == coll->size)
++    {
++        UINT32 size = max( 8, coll->size * 2 );
++        IInspectable **items = realloc( coll->items, size * sizeof(*items) );
++        if (!items)
++        {
++            LeaveCriticalSection( &coll->cs );
++            return E_OUTOFMEMORY;
++        }
++        coll->items = items;
++        coll->size = size;
++    }
++    memmove( &coll->items[index + 1], &coll->items[index], (coll->count - index) * sizeof(*coll->items) );
++    if ((coll->items[index] = item)) IInspectable_AddRef( item );
++    coll->count++;
++    LeaveCriticalSection( &coll->cs );
++    changed( coll, 1, index );
++    return S_OK;
++}
++static HRESULT WINAPI vector_RemoveAt( void *iface, UINT32 index )
++{
++    struct collection *coll = COLL( iface );
++    IInspectable *old;
++
++    EnterCriticalSection( &coll->cs );
++    if (index >= coll->count)
++    {
++        LeaveCriticalSection( &coll->cs );
++        return E_BOUNDS;
++    }
++    old = coll->items[index];
++    memmove( &coll->items[index], &coll->items[index + 1], (coll->count - index - 1) * sizeof(*coll->items) );
++    coll->count--;
++    LeaveCriticalSection( &coll->cs );
++    if (old) IInspectable_Release( old );
++    changed( coll, 2, index );
++    return S_OK;
++}
++static HRESULT WINAPI vector_Append( void *iface, IInspectable *item ) { return vector_InsertAt( iface, COLL( iface )->count, item ); }
++static HRESULT WINAPI vector_RemoveAtEnd( void *iface )
++{
++    struct collection *coll = COLL( iface );
++    return coll->count ? vector_RemoveAt( iface, coll->count - 1 ) : E_BOUNDS;
++}
++static HRESULT WINAPI vector_Clear( void *iface )
++{
++    struct collection *coll = COLL( iface );
++    IInspectable **items;
++    UINT32 i, n;
++
++    EnterCriticalSection( &coll->cs );
++    items = coll->items;
++    n = coll->count;
++    coll->items = NULL;
++    coll->count = coll->size = 0;
++    LeaveCriticalSection( &coll->cs );
++    for (i = 0; i < n; i++) if (items[i]) IInspectable_Release( items[i] );
++    free( items );
++    changed( coll, 0, 0 );
++    return S_OK;
++}
++static HRESULT WINAPI vector_GetMany( void *iface, UINT32 start, UINT32 size, IInspectable **items, UINT32 *count )
++{
++    struct collection *coll = COLL( iface );
++    UINT32 i;
++
++    *count = 0;
++    EnterCriticalSection( &coll->cs );
++    for (i = start; i < coll->count && *count < size; i++)
++        if ((items[(*count)++] = coll->items[i])) IInspectable_AddRef( coll->items[i] );
++    LeaveCriticalSection( &coll->cs );
++    return S_OK;
++}
++static HRESULT WINAPI vector_ReplaceAll( void *iface, UINT32 count, IInspectable **items )
++{
++    struct collection *coll = COLL( iface );
++    IInspectable **old, **copy = NULL;
++    UINT32 i, n;
++
++    if (count && !(copy = malloc( count * sizeof(*copy) ))) return E_OUTOFMEMORY;
++    for (i = 0; i < count; i++) if ((copy[i] = items[i])) IInspectable_AddRef( items[i] );
++    EnterCriticalSection( &coll->cs );
++    old = coll->items;
++    n = coll->count;
++    coll->items = copy;
++    coll->count = coll->size = count;
++    LeaveCriticalSection( &coll->cs );
++    for (i = 0; i < n; i++) if (old[i]) IInspectable_Release( old[i] );
++    free( old );
++    changed( coll, 0, 0 );
++    return S_OK;
++}
++
++/* implements Windows.Foundation.Collections.IVector`1 */
++static const void *const vector_vtbl[] =
++{
++    COLL_HEAD, vector_GetAt, vector_get_Size, vector_GetView, vector_IndexOf, vector_SetAt, vector_InsertAt,
++    vector_RemoveAt, vector_Append, vector_RemoveAtEnd, vector_Clear, vector_GetMany, vector_ReplaceAll,
++};
++
++/* ---- IIterable<DependencyObject> ---- */
++
++struct iterator { const void *const *vtbl; LONG ref; struct collection *coll; UINT32 index; };
++
++static HRESULT WINAPI iter_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IIterator_DO ))
++    {
++        *out = iface;
++        InterlockedIncrement( &((struct iterator *)iface)->ref );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++static ULONG WINAPI iter_AddRef( void *iface ) { return InterlockedIncrement( &((struct iterator *)iface)->ref ); }
++static ULONG WINAPI iter_Release( void *iface )
++{
++    struct iterator *iter = iface;
++    ULONG ref = InterlockedDecrement( &iter->ref );
++    if (!ref)
++    {
++        IInspectable_Release( iter->coll->outer );
++        free( iter );
++    }
++    return ref;
++}
++static HRESULT WINAPI iter_get_Current( void *iface, IInspectable **value )
++{
++    struct iterator *iter = iface;
++    return vector_GetAt( &iter->coll->slots[S_VECTOR], iter->index, value );
++}
++static HRESULT WINAPI iter_get_HasCurrent( void *iface, boolean *value )
++{
++    struct iterator *iter = iface;
++    *value = iter->index < iter->coll->count;
++    return S_OK;
++}
++static HRESULT WINAPI iter_MoveNext( void *iface, boolean *value )
++{
++    struct iterator *iter = iface;
++    if (iter->index < iter->coll->count) iter->index++;
++    return iter_get_HasCurrent( iface, value );
++}
++static HRESULT WINAPI iter_GetMany( void *iface, UINT32 size, IInspectable **items, UINT32 *count )
++{
++    struct iterator *iter = iface;
++    HRESULT hr = vector_GetMany( &iter->coll->slots[S_VECTOR], iter->index, size, items, count );
++    iter->index += *count;
++    return hr;
++}
++
++static const void *const iterator_vtbl[] =
++{
++    iter_QueryInterface, iter_AddRef, iter_Release, coll_GetIids, coll_GetRuntimeClassName, coll_GetTrustLevel,
++    iter_get_Current, iter_get_HasCurrent, iter_MoveNext, iter_GetMany,
++};
++
++static HRESULT WINAPI iterable_First( void *iface, IInspectable **value )
++{
++    struct iterator *iter;
++
++    if (!(iter = calloc( 1, sizeof(*iter) ))) return E_OUTOFMEMORY;
++    iter->vtbl = iterator_vtbl;
++    iter->ref = 1;
++    iter->coll = COLL( iface );
++    IInspectable_AddRef( iter->coll->outer );
++    *value = (IInspectable *)iter;
++    return S_OK;
++}
++
++/* implements Windows.Foundation.Collections.IIterable`1 */
++static const void *const iterable_vtbl[] = { COLL_HEAD, iterable_First };
++
++/* ---- IDependencyObject, IDependencyObject2: the object's own dependency properties ---- */
++
++static HRESULT WINAPI do_GetValue( void *iface, IDependencyProperty *dp, IInspectable **result ) { return dp_get_value( iface, dp, result ); }
++static HRESULT WINAPI do_SetValue( void *iface, IDependencyProperty *dp, IInspectable *value ) { return dp_set_value( iface, dp, value ); }
++static HRESULT WINAPI do_ClearValue( void *iface, IDependencyProperty *dp ) { return dp_clear_value( iface, dp ); }
++static HRESULT WINAPI do_ReadLocalValue( void *iface, IDependencyProperty *dp, IInspectable **result ) { return dp_read_local_value( iface, dp, result ); }
++static HRESULT WINAPI do_get_Dispatcher( void *iface, ICoreDispatcher **value ) { return xaml_get_dispatcher( value ); }
++
++/* implements Windows.UI.Xaml.IDependencyObject */
++static const void *const do_vtbl[] =
++{
++    COLL_HEAD, do_GetValue, do_SetValue, do_ClearValue, do_ReadLocalValue, do_GetValue /* GetAnimationBaseValue */,
++    do_get_Dispatcher,
++};
++
++static HRESULT WINAPI do2_RegisterPropertyChangedCallback( void *iface, IDependencyProperty *dp, IDependencyPropertyChangedCallback *callback, INT64 *token )
++{
++    return dp_register_callback( DO_IFACE( COLL( iface ) ), dp, callback, token );
++}
++static HRESULT WINAPI do2_UnregisterPropertyChangedCallback( void *iface, IDependencyProperty *dp, INT64 token )
++{
++    return dp_unregister_callback( DO_IFACE( COLL( iface ) ), dp, token );
++}
++
++/* implements Windows.UI.Xaml.IDependencyObject2 */
++static const void *const do2_vtbl[] = { COLL_HEAD, do2_RegisterPropertyChangedCallback, do2_UnregisterPropertyChangedCallback };
++
++static HRESULT collection_create( IInspectable *outer, IInspectable **inner, void **value )
++{
++    static const void *const *const vtbls[S_COUNT] = { observable_vtbl, vector_vtbl, iterable_vtbl, do_vtbl, do2_vtbl };
++    struct collection *coll;
++    UINT32 i;
++
++    *value = NULL;
++    if (inner) *inner = NULL;
++    if (!(coll = calloc( 1, sizeof(*coll) ))) return E_OUTOFMEMORY;
++    for (i = 0; i < S_COUNT; i++)
++    {
++        coll->slots[i].vtbl = vtbls[i];
++        coll->slots[i].coll = coll;
++    }
++    coll->inner_vtbl = inner_vtbl;
++    coll->outer = outer ? outer : (IInspectable *)&coll->inner_vtbl;
++    xaml_weak_source_init( &coll->weak, &coll->outer );
++    coll->ref = 1;
++    InitializeCriticalSectionEx( &coll->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
++    coll->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": collection.cs");
++    if (outer)
++    {
++        *inner = (IInspectable *)&coll->inner_vtbl;
++        IInspectable_AddRef( outer );
++    }
++    *value = &coll->slots[S_OBSERVABLE];
++    return S_OK;
++}
++
++/* ---- the factory ---- */
++
++static HRESULT WINAPI factory_QueryInterface( void *iface, REFIID iid, void **out );
++static ULONG WINAPI factory_AddRef( void *iface ) { return 2; }
++static ULONG WINAPI factory_Release( void *iface ) { return 1; }
++
++static HRESULT WINAPI factory_ActivateInstance( void *iface, IInspectable **instance )
++{
++    return collection_create( NULL, NULL, (void **)instance );
++}
++
++static const void *const factory_vtbl[] =
++{
++    factory_QueryInterface, factory_AddRef, factory_Release, coll_GetIids, coll_GetRuntimeClassName, coll_GetTrustLevel,
++    factory_ActivateInstance,
++};
++
++static HRESULT WINAPI composable_CreateInstance( void *iface, IInspectable *outer, IInspectable **inner, void **value )
++{
++    TRACE( "outer %p.\n", outer );
++    return collection_create( outer, inner, value );
++}
++
++/* implements Windows.UI.Xaml.IDependencyObjectCollectionFactory */
++static const void *const composable_vtbl[] =
++{
++    factory_QueryInterface, factory_AddRef, factory_Release, coll_GetIids, coll_GetRuntimeClassName, coll_GetTrustLevel,
++    composable_CreateInstance,
++};
++
++static struct { const void *const *factory; const void *const *composable; } coll_factory = { factory_vtbl, composable_vtbl };
++
++static HRESULT WINAPI factory_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IActivationFactory ))
++        *out = &coll_factory.factory;
++    else if (IsEqualGUID( iid, &IID_IDependencyObjectCollectionFactory_local ))
++        *out = &coll_factory.composable;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    return S_OK;
++}
++
++IActivationFactory *dependency_object_collection_factory = (IActivationFactory *)&coll_factory.factory;
+diff --git a/dlls/windows.ui.xaml/main.c b/dlls/windows.ui.xaml/main.c
+--- a/dlls/windows.ui.xaml/main.c
++++ b/dlls/windows.ui.xaml/main.c
+@@ -224,6 +224,8 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
+     if (!wcscmp( buffer, L"Windows.UI.Xaml.DependencyObject" ))
+         IActivationFactory_QueryInterface( dependency_object_factory, &IID_IActivationFactory, (void **)factory );
+ 
++    if (!wcscmp( buffer, L"Windows.UI.Xaml.DependencyObjectCollection" ))
++        IActivationFactory_QueryInterface( dependency_object_collection_factory, &IID_IActivationFactory, (void **)factory );
+     if (!wcscmp( buffer, L"Windows.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer" ))
+         IActivationFactory_QueryInterface( framework_element_automation_peer_factory, &IID_IActivationFactory, (void **)factory );
+ 
+diff --git a/dlls/windows.ui.xaml/private.h b/dlls/windows.ui.xaml/private.h
+--- a/dlls/windows.ui.xaml/private.h
++++ b/dlls/windows.ui.xaml/private.h
+@@ -252,7 +252,8 @@ BOOL element_is_local_property( IInspectable *target, const WCHAR *name );
+ /* peer.c */
+ extern IActivationFactory *framework_element_automation_peer_factory;
+ extern IActivationFactory *peer_generated_factory( const WCHAR *name );
+-extern IActivationFactory *struct_helper_factory( const WCHAR *name );   /* struct_helpers.c */   /* peer.c, peer_gen.c */
++extern IActivationFactory *struct_helper_factory( const WCHAR *name );
++extern IActivationFactory *dependency_object_collection_factory;   /* do_collection.c */   /* struct_helpers.c */   /* peer.c, peer_gen.c */
+ 
+ /* pointer.c */
+ enum control_override   /* IControlOverrides' methods, in order */
