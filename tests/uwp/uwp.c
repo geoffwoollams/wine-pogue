@@ -3269,6 +3269,86 @@ static void test_items_control_parts(void)
     IItemsControl_Release( control );
 }
 
+/* generated members with behaviour: RenderTargetBitmap, TreeView.Expand, StartDragAsync */
+static void test_more_members(void)
+{
+    static const GUID IID_IRenderTargetBitmap_ = {0x500dee81,0x893c,0x4c0a,{0x8f,0xec,0x46,0x78,0xac,0x71,0x75,0x89}};
+    static const GUID IID_ITreeView_ = {0x9353cc5c,0xdd6e,0x453c,{0xae,0xdd,0x0c,0x3a,0xc9,0x93,0x97,0x8b}};
+    static const GUID IID_ITreeViewNode_ = {0xc04c8ed3,0x9af2,0x4e75,{0xa3,0x29,0x74,0x97,0xa1,0x10,0xe7,0xa8}};
+    static const GUID IID_IUIElement3_ = {0xbc2b28f1,0x26f2,0x4aab,{0xb2,0x56,0x3b,0x53,0x50,0x88,0x1e,0x37}};
+    typedef HRESULT (WINAPI *get_int_fn)( void *iface, INT32 *value );
+    typedef HRESULT (WINAPI *get_bool_fn)( void *iface, boolean *value );
+    typedef HRESULT (WINAPI *obj_op_fn)( void *iface, IInspectable *arg, IInspectable **result );
+    typedef HRESULT (WINAPI *size_op_fn)( void *iface, IInspectable *arg, INT32 w, INT32 h, IInspectable **result );
+    typedef HRESULT (WINAPI *op_fn)( void *iface, IInspectable **result );
+    typedef HRESULT (WINAPI *node_fn)( void *iface, IInspectable *node );
+    typedef HRESULT (WINAPI *results_fn)( void *iface, void *results );
+    IInspectable *op = NULL, *element, *buffer = NULL;
+    void *bitmap, *tree, *node, *ui3;
+    INT32 width = 0, height = 0, dropped = -1;
+    boolean expanded = FALSE;
+    UINT32 length = 0;
+
+    element = activate( L"Windows.UI.Xaml.Controls.Border", &IID_IInspectable );
+    bitmap = activate( L"Windows.UI.Xaml.Media.Imaging.RenderTargetBitmap", &IID_IRenderTargetBitmap_ );
+    if (bitmap && element)
+    {
+        OK( ((size_op_fn)(*(void ***)bitmap)[9])( bitmap, element, 20, 10, &op ) );
+        CHECK( op != NULL );
+        if (op) IInspectable_Release( op );
+        OK( ((get_int_fn)(*(void ***)bitmap)[6])( bitmap, &width ) );
+        OK( ((get_int_fn)(*(void ***)bitmap)[7])( bitmap, &height ) );
+        CHECK( width == 20 && height == 10 );
+        op = NULL;
+        OK( ((op_fn)(*(void ***)bitmap)[10])( bitmap, &op ) );
+        if (op)
+        {
+            OK( ((results_fn)(*(void ***)op)[8])( op, &buffer ) );
+            if (buffer)
+            {
+                IBuffer *b;
+                if (SUCCEEDED(IInspectable_QueryInterface( buffer, &IID_IBuffer, (void **)&b )))
+                {
+                    IBuffer_get_Length( b, &length );
+                    IBuffer_Release( b );
+                }
+                IInspectable_Release( buffer );
+            }
+            CHECK( length == 20 * 10 * 4 );
+            IInspectable_Release( op );
+        }
+        else CHECK( !"GetPixelsAsync" );
+        IUnknown_Release( (IUnknown *)bitmap );
+    }
+    tree = activate( L"Windows.UI.Xaml.Controls.TreeView", &IID_ITreeView_ );
+    node = activate( L"Windows.UI.Xaml.Controls.TreeViewNode", &IID_ITreeViewNode_ );
+    if (tree && node)
+    {
+        OK( ((node_fn)(*(void ***)tree)[10])( tree, node ) );
+        OK( ((get_bool_fn)(*(void ***)node)[9])( node, &expanded ) );
+        CHECK( expanded );
+        OK( ((node_fn)(*(void ***)tree)[11])( tree, node ) );
+        OK( ((get_bool_fn)(*(void ***)node)[9])( node, &expanded ) );
+        CHECK( !expanded );
+    }
+    if (tree) IUnknown_Release( (IUnknown *)tree );
+    if (node) IUnknown_Release( (IUnknown *)node );
+    if (element && SUCCEEDED(IInspectable_QueryInterface( element, &IID_IUIElement3_, &ui3 )))
+    {
+        op = NULL;
+        OK( ((obj_op_fn)(*(void ***)ui3)[14])( ui3, NULL, &op ) );
+        if (op)
+        {
+            OK( ((results_fn)(*(void ***)op)[8])( op, &dropped ) );
+            CHECK( dropped == 0 );   /* DataPackageOperation.None */
+            IInspectable_Release( op );
+        }
+        else CHECK( !"StartDragAsync" );
+        IUnknown_Release( (IUnknown *)ui3 );
+    }
+    if (element) IInspectable_Release( element );
+}
+
 int main( int argc, char **argv )
 {
     int port = argc > 1 ? atoi( argv[1] ) : 0;
@@ -3304,6 +3384,7 @@ int main( int argc, char **argv )
         printf( "connected animation\n" ); test_connected_animation();
         printf( "video ad\n" ); test_video_ad();
         printf( "items control parts\n" ); test_items_control_parts();
+        printf( "more members\n" ); test_more_members();
         printf( "%d checks, %d failures\n", checks, failures );
         return failures != 0;
     }

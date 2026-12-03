@@ -53,7 +53,59 @@ MEMBER_HAND = {('IControl', 'Focus'): 'control_focus', ('IControl', 'ApplyTempla
 # methods whose whole work is a line or two (often accepting what Wine has nothing to do for): the body, with {result}
 # the out parameter, {0}, {1}... the others
 _OK = 'return S_OK;'
-CODE = {('IAutoSuggestBoxTextChangedEventArgs', 'CheckCurrent'): '*{result} = TRUE;\n    return S_OK;',
+CODE = {
+        ('IScrollContentPresenter', 'LineUp'): 'return scroll_info_scroll( GEN_TARGET, TRUE, 0, -1 );',
+        ('IScrollContentPresenter', 'LineDown'): 'return scroll_info_scroll( GEN_TARGET, TRUE, 0, 1 );',
+        ('IScrollContentPresenter', 'LineLeft'): 'return scroll_info_scroll( GEN_TARGET, FALSE, 0, -1 );',
+        ('IScrollContentPresenter', 'LineRight'): 'return scroll_info_scroll( GEN_TARGET, FALSE, 0, 1 );',
+        ('IScrollContentPresenter', 'MouseWheelUp'): 'return scroll_info_scroll( GEN_TARGET, TRUE, 1, -1 );',
+        ('IScrollContentPresenter', 'MouseWheelDown'): 'return scroll_info_scroll( GEN_TARGET, TRUE, 1, 1 );',
+        ('IScrollContentPresenter', 'MouseWheelLeft'): 'return scroll_info_scroll( GEN_TARGET, FALSE, 1, -1 );',
+        ('IScrollContentPresenter', 'MouseWheelRight'): 'return scroll_info_scroll( GEN_TARGET, FALSE, 1, 1 );',
+        ('IScrollContentPresenter', 'PageUp'): 'return scroll_info_scroll( GEN_TARGET, TRUE, 2, -1 );',
+        ('IScrollContentPresenter', 'PageDown'): 'return scroll_info_scroll( GEN_TARGET, TRUE, 2, 1 );',
+        ('IScrollContentPresenter', 'PageLeft'): 'return scroll_info_scroll( GEN_TARGET, FALSE, 2, -1 );',
+        ('IScrollContentPresenter', 'PageRight'): 'return scroll_info_scroll( GEN_TARGET, FALSE, 2, 1 );',
+        ('IScrollContentPresenter', 'SetHorizontalOffset'): 'return scroll_info_scroll( GEN_TARGET, FALSE, 3, {0} );',
+        ('IScrollContentPresenter', 'SetVerticalOffset'): 'return scroll_info_scroll( GEN_TARGET, TRUE, 3, {0} );',
+        ('IScrollContentPresenter', 'MakeVisible'): '*{result} = {1};\n    return scroll_info_make_visible( {0} );',
+        ('ICarouselPanel', 'LineUp'): 'return scroll_info_scroll( GEN_TARGET, TRUE, 0, -1 );',
+        ('ICarouselPanel', 'LineDown'): 'return scroll_info_scroll( GEN_TARGET, TRUE, 0, 1 );',
+        ('ICarouselPanel', 'LineLeft'): 'return scroll_info_scroll( GEN_TARGET, FALSE, 0, -1 );',
+        ('ICarouselPanel', 'LineRight'): 'return scroll_info_scroll( GEN_TARGET, FALSE, 0, 1 );',
+        ('ICarouselPanel', 'MouseWheelUp'): 'return scroll_info_scroll( GEN_TARGET, TRUE, 1, -1 );',
+        ('ICarouselPanel', 'MouseWheelDown'): 'return scroll_info_scroll( GEN_TARGET, TRUE, 1, 1 );',
+        ('ICarouselPanel', 'MouseWheelLeft'): 'return scroll_info_scroll( GEN_TARGET, FALSE, 1, -1 );',
+        ('ICarouselPanel', 'MouseWheelRight'): 'return scroll_info_scroll( GEN_TARGET, FALSE, 1, 1 );',
+        ('ICarouselPanel', 'PageUp'): 'return scroll_info_scroll( GEN_TARGET, TRUE, 2, -1 );',
+        ('ICarouselPanel', 'PageDown'): 'return scroll_info_scroll( GEN_TARGET, TRUE, 2, 1 );',
+        ('ICarouselPanel', 'PageLeft'): 'return scroll_info_scroll( GEN_TARGET, FALSE, 2, -1 );',
+        ('ICarouselPanel', 'PageRight'): 'return scroll_info_scroll( GEN_TARGET, FALSE, 2, 1 );',
+        ('ICarouselPanel', 'SetHorizontalOffset'): 'return scroll_info_scroll( GEN_TARGET, FALSE, 3, {0} );',
+        ('ICarouselPanel', 'SetVerticalOffset'): 'return scroll_info_scroll( GEN_TARGET, TRUE, 3, {0} );',
+        ('ICarouselPanel', 'MakeVisible'): '*{result} = {1};\n    return scroll_info_make_visible( {0} );',
+        ('IOrientedVirtualizingPanel', 'LineUp'): 'return scroll_info_scroll( GEN_TARGET, TRUE, 0, -1 );',
+        ('IOrientedVirtualizingPanel', 'LineDown'): 'return scroll_info_scroll( GEN_TARGET, TRUE, 0, 1 );',
+        ('IOrientedVirtualizingPanel', 'LineLeft'): 'return scroll_info_scroll( GEN_TARGET, FALSE, 0, -1 );',
+        ('IOrientedVirtualizingPanel', 'LineRight'): 'return scroll_info_scroll( GEN_TARGET, FALSE, 0, 1 );',
+        ('IOrientedVirtualizingPanel', 'MouseWheelUp'): 'return scroll_info_scroll( GEN_TARGET, TRUE, 1, -1 );',
+        ('IOrientedVirtualizingPanel', 'MouseWheelDown'): 'return scroll_info_scroll( GEN_TARGET, TRUE, 1, 1 );',
+        ('IOrientedVirtualizingPanel', 'MouseWheelLeft'): 'return scroll_info_scroll( GEN_TARGET, FALSE, 1, -1 );',
+        ('IOrientedVirtualizingPanel', 'MouseWheelRight'): 'return scroll_info_scroll( GEN_TARGET, FALSE, 1, 1 );',
+        ('IOrientedVirtualizingPanel', 'PageUp'): 'return scroll_info_scroll( GEN_TARGET, TRUE, 2, -1 );',
+        ('IOrientedVirtualizingPanel', 'PageDown'): 'return scroll_info_scroll( GEN_TARGET, TRUE, 2, 1 );',
+        ('IOrientedVirtualizingPanel', 'PageLeft'): 'return scroll_info_scroll( GEN_TARGET, FALSE, 2, -1 );',
+        ('IOrientedVirtualizingPanel', 'PageRight'): 'return scroll_info_scroll( GEN_TARGET, FALSE, 2, 1 );',
+        ('IOrientedVirtualizingPanel', 'SetHorizontalOffset'): 'return scroll_info_scroll( GEN_TARGET, FALSE, 3, {0} );',
+        ('IOrientedVirtualizingPanel', 'SetVerticalOffset'): 'return scroll_info_scroll( GEN_TARGET, TRUE, 3, {0} );',
+        ('IOrientedVirtualizingPanel', 'MakeVisible'): '*{result} = {1};\n    return scroll_info_make_visible( {0} );',
+        ('ITreeView', 'Expand'): 'return tree_view_expand( GEN_TARGET, {0}, TRUE );',
+        ('ITreeView', 'Collapse'): 'return tree_view_expand( GEN_TARGET, {0}, FALSE );',
+        ('IRenderTargetBitmap', 'RenderAsync'): 'return render_target_render( GEN_TARGET, {0}, 0, 0, {result} );',
+        ('IRenderTargetBitmap', 'RenderToSizeAsync'): 'return render_target_render( GEN_TARGET, {0}, {1}, {2}, {result} );',
+        ('IRenderTargetBitmap', 'GetPixelsAsync'): 'INT32 width = 0, height = 0;\n    gen_IRenderTargetBitmap_get_PixelWidth( iface, &width );\n    gen_IRenderTargetBitmap_get_PixelHeight( iface, &height );\n    return render_target_get_pixels( width, height, &{result_iid}, {result} );',
+        ('IUIElement3', 'StartDragAsync'): 'return async_done_int_create( &{result_iid}, 0, {result} );',
+       ('IAutoSuggestBoxTextChangedEventArgs', 'CheckCurrent'): '*{result} = TRUE;\n    return S_OK;',
         ('ICalendarView', 'SetDisplayDate'): _OK, ('ICalendarView', 'SetYearDecadeDisplayDimensions'): _OK,
         ('ICalendarDatePicker', 'SetDisplayDate'): _OK, ('ICalendarDatePicker', 'SetYearDecadeDisplayDimensions'): _OK,
         ('ICalendarViewDayItem', 'SetDensityColors'): _OK, ('IControl4', 'RemoveFocusEngagement'): _OK,
@@ -1209,6 +1261,19 @@ static void gen_markup_store( IInspectable *target, const WCHAR *owner, const WC
     if (!(key = gen_key( target ))) return;
     if ((dp = dp_attached( gen_attached_owner( owner, buf, ARRAY_SIZE(buf) ), name, NULL ))) dp_set_value( key, dp, value );
     IDependencyObject_Release( key );
+}
+
+/* a generated property's value, read-only ones too (RenderTargetBitmap.PixelWidth), for the other files */
+void xaml_generated_store_int( IInspectable *target, const WCHAR *owner, const WCHAR *name, INT32 value )
+{
+    IPropertyValueStatics *statics = gen_property_values();
+    IInspectable *boxed = NULL;
+
+    if (statics && SUCCEEDED(IPropertyValueStatics_CreateInt32( statics, value, &boxed )))
+    {
+        gen_markup_store( target, owner, name, boxed );
+        IInspectable_Release( boxed );
+    }
 }
 
 static int gen_markup_cmp( const struct gen_markup_prop *prop, const WCHAR *owner, const WCHAR *name )
