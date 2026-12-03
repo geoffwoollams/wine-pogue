@@ -1,0 +1,870 @@
+Subject: twinapi.appcore: BackgroundDownloader downloads.
+
+BackgroundDownloader.CreateDownload makes a DownloadOperation whose StartAsync (and AttachAsync) downloads the URI into the result file with WinHTTP on a thread of its own: IAsyncOperationWithProgress<DownloadOperation, DownloadOperation> with progress (BytesReceived, TotalBytesToReceive, Status) and completion, Cancel, the response's status code (ResponseInformation), the operation's Guid, RequestedUri, CostPolicy and Priority. GetCurrentDownloadsAsync finishes with an empty list, as downloads don't outlive the process.
+
+diff --git a/dlls/twinapi.appcore/Makefile.in b/dlls/twinapi.appcore/Makefile.in
+--- a/dlls/twinapi.appcore/Makefile.in
++++ b/dlls/twinapi.appcore/Makefile.in
+@@ -1,6 +1,7 @@
+ EXTRADEFS = -D_CONTRACT_GEN
+ MODULE    = twinapi.appcore.dll
+-IMPORTS   = combase advapi32 user32 gdi32
++IMPORTS   = combase advapi32 user32 gdi32 ole32
++DELAYIMPORTS = winhttp
+ 
+ SOURCES = \
+ 	advertising_manager.c \
+@@ -9,6 +10,7 @@ SOURCES = \
+ 	app_icon.c \
+ 	application_view.c \
+ 	auth_probe.c \
++	background_transfer.c \
+ 	background.c \
+ 	causality.c \
+ 	classes.idl \
+diff --git a/dlls/twinapi.appcore/background_transfer.c b/dlls/twinapi.appcore/background_transfer.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/twinapi.appcore/background_transfer.c
+@@ -0,0 +1,779 @@
++/* Windows.Networking.BackgroundTransfer: BackgroundDownloader's downloads
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* BackgroundDownloader.CreateDownload( uri, file ) makes a DownloadOperation; its StartAsync downloads the URI into the
++ * file with WinHTTP on a thread of its own, giving progress (BackgroundDownloadProgress) to the operation's Progress
++ * handler as it goes and finishing it as Completed, or with the error. Downloads don't outlive the process, so
++ * GetCurrentDownloadsAsync has none to give back. */
++
++#include "private.h"
++#include "winhttp.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
++
++static const GUID IID_IDownloadOperation_ = {0xbd87ebb0,0x5714,0x4e09,{0xba,0x68,0xbe,0xf7,0x39,0x03,0xb0,0xd7}};
++static const GUID IID_IBackgroundTransferOperation_ = {0xded06846,0x90ca,0x44fb,{0x8f,0xb1,0x12,0x41,0x54,0xc0,0xd5,0x39}};
++static const GUID IID_IBackgroundTransferOperationPriority_ = {0x04854327,0x5254,0x4b3a,{0x91,0x5e,0x0a,0xa4,0x92,0x75,0xc0,0xf9}};
++static const GUID IID_IResponseInformation_ = {0xf8bb9a12,0xf713,0x4792,{0x8b,0x68,0xd9,0xd2,0x97,0xf9,0x1d,0x2e}};
++/* IAsyncOperationWithProgress<DownloadOperation, DownloadOperation> */
++static const GUID IID_IAsyncOperationWithProgress_Download = {0xe86a4f5d,0x743a,0x5f18,{0x9d,0x4c,0xbc,0x8e,0xd5,0x94,0x26,0x59}};
++/* IVectorView<DownloadOperation>, IIterable<DownloadOperation> */
++static const GUID IID_IVectorView_Download = {0xf87d9755,0x2a7d,0x59fc,{0xbc,0x92,0xb4,0x86,0x36,0xf4,0xd9,0x55}};
++static const GUID IID_IIterable_Download = {0xf6fd69cb,0xe6e7,0x56d5,{0x9b,0xe6,0xe0,0xdc,0x46,0x83,0xfa,0x80}};
++static const GUID IID_IStorageItem_ = {0x4207a996,0xca2f,0x42f7,{0xbd,0xe8,0x8b,0x10,0x45,0x7a,0x7f,0x30}};
++
++typedef HRESULT (WINAPI *method)(void);
++
++enum { STATUS_IDLE = 0, STATUS_RUNNING = 1, STATUS_COMPLETED = 5, STATUS_CANCELED = 6, STATUS_ERROR = 7 };
++
++struct download_progress
++{
++    UINT64 received, total;
++    INT32 status;
++    boolean response_changed, restarted;
++};
++
++struct download
++{
++    const method *vtbl;                 /* IDownloadOperation */
++    const method *transfer_vtbl;        /* IBackgroundTransferOperation */
++    const method *priority_vtbl;        /* IBackgroundTransferOperationPriority */
++    const method *async_vtbl;           /* IAsyncOperationWithProgress<DownloadOperation, DownloadOperation> */
++    IAsyncInfo IAsyncInfo_iface;
++    LONG ref;
++    CRITICAL_SECTION cs;
++    GUID guid;
++    IInspectable *uri, *file;
++    WCHAR *url, *path;
++    struct download_progress progress;
++    INT32 priority, cost_policy;
++    HRESULT error;
++    UINT32 status_code;
++    IUnknown *progress_handler, *completed_handler;
++    BOOL started;
++};
++
++#define IMPL( field ) CONTAINING_RECORD( iface, struct download, field )
++
++static HRESULT download_query( struct download *impl, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IDownloadOperation_ ))
++        *out = &impl->vtbl;
++    else if (IsEqualGUID( iid, &IID_IBackgroundTransferOperation_ )) *out = &impl->transfer_vtbl;
++    else if (IsEqualGUID( iid, &IID_IBackgroundTransferOperationPriority_ )) *out = &impl->priority_vtbl;
++    else if (IsEqualGUID( iid, &IID_IAsyncOperationWithProgress_Download )) *out = &impl->async_vtbl;
++    else if (IsEqualGUID( iid, &IID_IAsyncInfo )) *out = &impl->IAsyncInfo_iface;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    InterlockedIncrement( &impl->ref );
++    return S_OK;
++}
++
++static ULONG download_release( struct download *impl )
++{
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        if (impl->uri) IInspectable_Release( impl->uri );
++        if (impl->file) IInspectable_Release( impl->file );
++        if (impl->progress_handler) IUnknown_Release( impl->progress_handler );
++        if (impl->completed_handler) IUnknown_Release( impl->completed_handler );
++        free( impl->url );
++        free( impl->path );
++        DeleteCriticalSection( &impl->cs );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI common_GetIids( void *iface, ULONG *count, IID **iids ) { *count = 0; *iids = NULL; return S_OK; }
++static HRESULT WINAPI common_GetTrustLevel( void *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI download_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    static const WCHAR class[] = L"Windows.Networking.BackgroundTransfer.DownloadOperation";
++    return WindowsCreateString( class, ARRAY_SIZE(class) - 1, name );
++}
++
++#define FORWARDERS( prefix, field ) \
++    static HRESULT WINAPI prefix##_QueryInterface( void *iface, REFIID iid, void **out ) { return download_query( IMPL( field ), iid, out ); } \
++    static ULONG WINAPI prefix##_AddRef( void *iface ) { return InterlockedIncrement( &IMPL( field )->ref ); } \
++    static ULONG WINAPI prefix##_Release( void *iface ) { return download_release( IMPL( field ) ); }
++
++FORWARDERS( op, vtbl )
++FORWARDERS( transfer, transfer_vtbl )
++FORWARDERS( priority, priority_vtbl )
++FORWARDERS( async, async_vtbl )
++
++/* ---- the download, on its thread ---- */
++
++typedef HRESULT (WINAPI *progress_invoke)( IUnknown *handler, void *info, struct download_progress progress );
++typedef HRESULT (WINAPI *completed_invoke)( IUnknown *handler, void *info, AsyncStatus status );
++
++static void report_progress( struct download *impl )
++{
++    struct download_progress progress;
++    IUnknown *handler;
++
++    EnterCriticalSection( &impl->cs );
++    progress = impl->progress;
++    if ((handler = impl->progress_handler)) IUnknown_AddRef( handler );
++    LeaveCriticalSection( &impl->cs );
++    if (!handler) return;
++    ((progress_invoke)(*(void ***)handler)[3])( handler, &impl->async_vtbl, progress );
++    IUnknown_Release( handler );
++}
++
++static void finish( struct download *impl, INT32 status, HRESULT error )
++{
++    IUnknown *handler;
++
++    EnterCriticalSection( &impl->cs );
++    impl->progress.status = status;
++    impl->error = error;
++    if ((handler = impl->completed_handler)) IUnknown_AddRef( handler );
++    LeaveCriticalSection( &impl->cs );
++    TRACE( "%p: %s, status %d, error %#lx, %I64u bytes.\n", impl, debugstr_w(impl->url), status, error, impl->progress.received );
++    report_progress( impl );
++    if (handler)
++    {
++        ((completed_invoke)(*(void ***)handler)[3])( handler, &impl->async_vtbl,
++                                                     status == STATUS_COMPLETED ? Completed : status == STATUS_CANCELED ? Canceled : Error );
++        IUnknown_Release( handler );
++    }
++}
++
++static HRESULT winhttp_hr(void)
++{
++    return HRESULT_FROM_WIN32( GetLastError() );
++}
++
++static DWORD CALLBACK download_thread( void *arg )
++{
++    struct download *impl = arg;
++    HINTERNET session = NULL, connection = NULL, request = NULL;
++    URL_COMPONENTS url = { sizeof(url) };
++    WCHAR host[256], path[4096];
++    DWORD status = 0, size = sizeof(status), available, read, written;
++    UINT64 total = 0;
++    HANDLE file = INVALID_HANDLE_VALUE;
++    HRESULT hr = S_OK;
++    BYTE buffer[65536];
++
++    url.lpszHostName = host;
++    url.dwHostNameLength = ARRAY_SIZE(host);
++    url.lpszUrlPath = path;
++    url.dwUrlPathLength = ARRAY_SIZE(path);
++    url.dwExtraInfoLength = 1;
++    if (!WinHttpCrackUrl( impl->url, 0, 0, &url )) { hr = winhttp_hr(); goto done; }
++    if (url.dwExtraInfoLength && url.lpszExtraInfo && wcslen( path ) + url.dwExtraInfoLength < ARRAY_SIZE(path))
++        wcsncat( path, url.lpszExtraInfo, url.dwExtraInfoLength );
++    if (!(session = WinHttpOpen( L"Microsoft-WNS/10.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, NULL, NULL, 0 )) ||
++        !(connection = WinHttpConnect( session, host, url.nPort, 0 )) ||
++        !(request = WinHttpOpenRequest( connection, L"GET", path, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
++                                        url.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0 )) ||
++        !WinHttpSendRequest( request, WINHTTP_NO_ADDITIONAL_HEADERS, 0, NULL, 0, 0, 0 ) ||
++        !WinHttpReceiveResponse( request, NULL ))
++    {
++        hr = winhttp_hr();
++        goto done;
++    }
++    WinHttpQueryHeaders( request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
++                         &status, &size, WINHTTP_NO_HEADER_INDEX );
++    size = sizeof(total);
++    if (!WinHttpQueryHeaders( request, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER64, WINHTTP_HEADER_NAME_BY_INDEX,
++                              &total, &size, WINHTTP_NO_HEADER_INDEX ))
++        total = 0;
++    EnterCriticalSection( &impl->cs );
++    impl->status_code = status;
++    impl->progress.total = total;
++    impl->progress.response_changed = TRUE;
++    LeaveCriticalSection( &impl->cs );
++    if (status >= 400)
++    {
++        hr = 0x80190000 | status;   /* HTTP_E_STATUS_... */
++        goto done;
++    }
++    if ((file = CreateFileW( impl->path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, 0, NULL )) == INVALID_HANDLE_VALUE)
++    {
++        hr = HRESULT_FROM_WIN32( GetLastError() );
++        goto done;
++    }
++    report_progress( impl );
++    for (;;)
++    {
++        if (impl->progress.status == STATUS_CANCELED) break;
++        if (!WinHttpQueryDataAvailable( request, &available )) { hr = winhttp_hr(); break; }
++        if (!available) break;
++        if (!WinHttpReadData( request, buffer, min( available, sizeof(buffer) ), &read )) { hr = winhttp_hr(); break; }
++        if (!read) break;
++        if (!WriteFile( file, buffer, read, &written, NULL )) { hr = HRESULT_FROM_WIN32( GetLastError() ); break; }
++        EnterCriticalSection( &impl->cs );
++        impl->progress.received += read;
++        impl->progress.response_changed = FALSE;
++        LeaveCriticalSection( &impl->cs );
++        report_progress( impl );
++    }
++
++done:
++    if (file != INVALID_HANDLE_VALUE) CloseHandle( file );
++    if (request) WinHttpCloseHandle( request );
++    if (connection) WinHttpCloseHandle( connection );
++    if (session) WinHttpCloseHandle( session );
++    if (impl->progress.status == STATUS_CANCELED) finish( impl, STATUS_CANCELED, HRESULT_FROM_WIN32( ERROR_CANCELLED ) );
++    else finish( impl, SUCCEEDED(hr) ? STATUS_COMPLETED : STATUS_ERROR, hr );
++    download_release( impl );
++    return 0;
++}
++
++static HRESULT start( struct download *impl, void **operation )
++{
++    BOOL run;
++
++    if (!operation) return E_POINTER;
++    EnterCriticalSection( &impl->cs );
++    if ((run = !impl->started))
++    {
++        impl->started = TRUE;
++        impl->progress.status = STATUS_RUNNING;
++    }
++    LeaveCriticalSection( &impl->cs );
++    if (run)
++    {
++        InterlockedIncrement( &impl->ref );   /* the thread's */
++        if (!QueueUserWorkItem( download_thread, impl, WT_EXECUTELONGFUNCTION ))
++        {
++            download_release( impl );
++            finish( impl, STATUS_ERROR, HRESULT_FROM_WIN32( GetLastError() ) );
++        }
++    }
++    InterlockedIncrement( &impl->ref );
++    *operation = &impl->async_vtbl;
++    return S_OK;
++}
++
++/* ---- IDownloadOperation ---- */
++
++static HRESULT WINAPI op_get_ResultFile( void *iface, IInspectable **value )
++{
++    struct download *impl = IMPL( vtbl );
++    if ((*value = impl->file)) IInspectable_AddRef( *value );
++    return S_OK;
++}
++
++static HRESULT WINAPI op_get_Progress( void *iface, struct download_progress *value )
++{
++    struct download *impl = IMPL( vtbl );
++    EnterCriticalSection( &impl->cs );
++    *value = impl->progress;
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI op_StartAsync( void *iface, void **operation )
++{
++    TRACE( "iface %p.\n", iface );
++    return start( IMPL( vtbl ), operation );
++}
++
++static HRESULT WINAPI op_Pause( void *iface ) { return S_OK; }
++static HRESULT WINAPI op_Resume( void *iface ) { return S_OK; }
++
++static const method op_vtbl[] =
++{
++    (method)op_QueryInterface, (method)op_AddRef, (method)op_Release,
++    (method)common_GetIids, (method)download_GetRuntimeClassName, (method)common_GetTrustLevel,
++    (method)op_get_ResultFile, (method)op_get_Progress, (method)op_StartAsync, (method)op_StartAsync /* AttachAsync */,
++    (method)op_Pause, (method)op_Resume,
++};
++
++/* ---- IBackgroundTransferOperation ---- */
++
++static HRESULT WINAPI transfer_get_Guid( void *iface, GUID *value )
++{
++    *value = IMPL( transfer_vtbl )->guid;
++    return S_OK;
++}
++
++static HRESULT WINAPI transfer_get_RequestedUri( void *iface, IInspectable **value )
++{
++    struct download *impl = IMPL( transfer_vtbl );
++    if ((*value = impl->uri)) IInspectable_AddRef( *value );
++    return S_OK;
++}
++
++static HRESULT WINAPI transfer_get_Method( void *iface, HSTRING *value )
++{
++    return WindowsCreateString( L"GET", 3, value );
++}
++
++static HRESULT WINAPI transfer_get_Group( void *iface, HSTRING *value )
++{
++    *value = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI transfer_get_CostPolicy( void *iface, INT32 *value )
++{
++    *value = IMPL( transfer_vtbl )->cost_policy;
++    return S_OK;
++}
++
++static HRESULT WINAPI transfer_put_CostPolicy( void *iface, INT32 value )
++{
++    IMPL( transfer_vtbl )->cost_policy = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI transfer_GetResultStreamAt( void *iface, UINT64 position, IInspectable **value )
++{
++    FIXME( "iface %p, position %I64u: not implemented.\n", iface, position );
++    *value = NULL;
++    return E_NOTIMPL;
++}
++
++/* ResponseInformation: the status code and the URI (redirections are followed in place) */
++struct response
++{
++    const method *vtbl;
++    LONG ref;
++    UINT32 status;
++    IInspectable *uri;
++};
++
++static HRESULT WINAPI response_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    struct response *impl = CONTAINING_RECORD( iface, struct response, vtbl );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IResponseInformation_ ))
++    {
++        InterlockedIncrement( &impl->ref );
++        *out = iface;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI response_AddRef( void *iface ) { return InterlockedIncrement( &CONTAINING_RECORD( iface, struct response, vtbl )->ref ); }
++
++static ULONG WINAPI response_Release( void *iface )
++{
++    struct response *impl = CONTAINING_RECORD( iface, struct response, vtbl );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref)
++    {
++        if (impl->uri) IInspectable_Release( impl->uri );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI response_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    static const WCHAR class[] = L"Windows.Networking.BackgroundTransfer.ResponseInformation";
++    return WindowsCreateString( class, ARRAY_SIZE(class) - 1, name );
++}
++
++static HRESULT WINAPI response_get_IsResumable( void *iface, boolean *value ) { *value = FALSE; return S_OK; }
++
++static HRESULT WINAPI response_get_ActualUri( void *iface, IInspectable **value )
++{
++    struct response *impl = CONTAINING_RECORD( iface, struct response, vtbl );
++    if ((*value = impl->uri)) IInspectable_AddRef( *value );
++    return S_OK;
++}
++
++static HRESULT WINAPI response_get_StatusCode( void *iface, UINT32 *value )
++{
++    *value = CONTAINING_RECORD( iface, struct response, vtbl )->status;
++    return S_OK;
++}
++
++static HRESULT WINAPI response_get_Headers( void *iface, IInspectable **value )
++{
++    FIXME( "iface %p: no headers.\n", iface );
++    *value = NULL;
++    return E_NOTIMPL;
++}
++
++static const method response_vtbl[] =
++{
++    (method)response_QueryInterface, (method)response_AddRef, (method)response_Release,
++    (method)common_GetIids, (method)response_GetRuntimeClassName, (method)common_GetTrustLevel,
++    (method)response_get_IsResumable, (method)response_get_ActualUri, (method)response_get_StatusCode,
++    (method)response_get_Headers,
++};
++
++static HRESULT WINAPI transfer_GetResponseInformation( void *iface, IInspectable **value )
++{
++    struct download *impl = IMPL( transfer_vtbl );
++    struct response *response;
++
++    *value = NULL;
++    if (!impl->status_code) return S_OK;   /* no response yet */
++    if (!(response = calloc( 1, sizeof(*response) ))) return E_OUTOFMEMORY;
++    response->vtbl = response_vtbl;
++    response->ref = 1;
++    response->status = impl->status_code;
++    if ((response->uri = impl->uri)) IInspectable_AddRef( response->uri );
++    *value = (IInspectable *)&response->vtbl;
++    return S_OK;
++}
++
++static const method transfer_vtbl[] =
++{
++    (method)transfer_QueryInterface, (method)transfer_AddRef, (method)transfer_Release,
++    (method)common_GetIids, (method)download_GetRuntimeClassName, (method)common_GetTrustLevel,
++    (method)transfer_get_Guid, (method)transfer_get_RequestedUri, (method)transfer_get_Method, (method)transfer_get_Group,
++    (method)transfer_get_CostPolicy, (method)transfer_put_CostPolicy, (method)transfer_GetResultStreamAt,
++    (method)transfer_GetResponseInformation,
++};
++
++/* ---- IBackgroundTransferOperationPriority ---- */
++
++static HRESULT WINAPI priority_get_Priority( void *iface, INT32 *value )
++{
++    *value = IMPL( priority_vtbl )->priority;
++    return S_OK;
++}
++
++static HRESULT WINAPI priority_put_Priority( void *iface, INT32 value )
++{
++    IMPL( priority_vtbl )->priority = value;
++    return S_OK;
++}
++
++static const method priority_vtbl[] =
++{
++    (method)priority_QueryInterface, (method)priority_AddRef, (method)priority_Release,
++    (method)common_GetIids, (method)download_GetRuntimeClassName, (method)common_GetTrustLevel,
++    (method)priority_get_Priority, (method)priority_put_Priority,
++};
++
++/* ---- IAsyncOperationWithProgress<DownloadOperation, DownloadOperation> ---- */
++
++static HRESULT WINAPI async_put_Progress( void *iface, IUnknown *handler )
++{
++    struct download *impl = IMPL( async_vtbl );
++    IUnknown *old;
++
++    if (handler) IUnknown_AddRef( handler );
++    EnterCriticalSection( &impl->cs );
++    old = impl->progress_handler;
++    impl->progress_handler = handler;
++    LeaveCriticalSection( &impl->cs );
++    if (old) IUnknown_Release( old );
++    return S_OK;
++}
++
++static HRESULT WINAPI async_get_Progress( void *iface, IUnknown **handler )
++{
++    struct download *impl = IMPL( async_vtbl );
++    EnterCriticalSection( &impl->cs );
++    if ((*handler = impl->progress_handler)) IUnknown_AddRef( *handler );
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static BOOL is_finished( INT32 status )
++{
++    return status == STATUS_COMPLETED || status == STATUS_CANCELED || status == STATUS_ERROR;
++}
++
++static HRESULT WINAPI async_put_Completed( void *iface, IUnknown *handler )
++{
++    struct download *impl = IMPL( async_vtbl );
++    INT32 status;
++
++    if (!handler) return E_POINTER;
++    EnterCriticalSection( &impl->cs );
++    if (impl->completed_handler)
++    {
++        LeaveCriticalSection( &impl->cs );
++        return E_ILLEGAL_DELEGATE_ASSIGNMENT;
++    }
++    impl->completed_handler = handler;
++    IUnknown_AddRef( handler );
++    status = impl->progress.status;
++    LeaveCriticalSection( &impl->cs );
++    if (is_finished( status ))   /* done already: now */
++        ((completed_invoke)(*(void ***)handler)[3])( handler, &impl->async_vtbl,
++                                                     status == STATUS_COMPLETED ? Completed : status == STATUS_CANCELED ? Canceled : Error );
++    return S_OK;
++}
++
++static HRESULT WINAPI async_get_Completed( void *iface, IUnknown **handler )
++{
++    struct download *impl = IMPL( async_vtbl );
++    EnterCriticalSection( &impl->cs );
++    if ((*handler = impl->completed_handler)) IUnknown_AddRef( *handler );
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI async_GetResults( void *iface, void **results )
++{
++    struct download *impl = IMPL( async_vtbl );
++
++    if (!results) return E_POINTER;
++    *results = NULL;
++    if (impl->progress.status == STATUS_ERROR) return impl->error;
++    if (!is_finished( impl->progress.status )) return E_ILLEGAL_METHOD_CALL;
++    InterlockedIncrement( &impl->ref );
++    *results = &impl->vtbl;
++    return S_OK;
++}
++
++static const method async_vtbl[] =
++{
++    (method)async_QueryInterface, (method)async_AddRef, (method)async_Release,
++    (method)common_GetIids, (method)download_GetRuntimeClassName, (method)common_GetTrustLevel,
++    (method)async_put_Progress, (method)async_get_Progress, (method)async_put_Completed, (method)async_get_Completed,
++    (method)async_GetResults,
++};
++
++static inline struct download *impl_from_IAsyncInfo( IAsyncInfo *iface )
++{
++    return CONTAINING_RECORD( iface, struct download, IAsyncInfo_iface );
++}
++
++static HRESULT WINAPI info_QueryInterface( IAsyncInfo *iface, REFIID iid, void **out )
++{
++    return download_query( impl_from_IAsyncInfo( iface ), iid, out );
++}
++
++static ULONG WINAPI info_AddRef( IAsyncInfo *iface ) { return InterlockedIncrement( &impl_from_IAsyncInfo( iface )->ref ); }
++static ULONG WINAPI info_Release( IAsyncInfo *iface ) { return download_release( impl_from_IAsyncInfo( iface ) ); }
++static HRESULT WINAPI info_GetIids( IAsyncInfo *iface, ULONG *count, IID **iids ) { return common_GetIids( iface, count, iids ); }
++static HRESULT WINAPI info_GetRuntimeClassName( IAsyncInfo *iface, HSTRING *name ) { return download_GetRuntimeClassName( iface, name ); }
++static HRESULT WINAPI info_GetTrustLevel( IAsyncInfo *iface, TrustLevel *level ) { return common_GetTrustLevel( iface, level ); }
++
++static HRESULT WINAPI info_get_Id( IAsyncInfo *iface, UINT32 *id )
++{
++    *id = impl_from_IAsyncInfo( iface )->guid.Data1 | 1;
++    return S_OK;
++}
++
++static HRESULT WINAPI info_get_Status( IAsyncInfo *iface, AsyncStatus *status )
++{
++    INT32 s = impl_from_IAsyncInfo( iface )->progress.status;
++    *status = s == STATUS_COMPLETED ? Completed : s == STATUS_CANCELED ? Canceled : s == STATUS_ERROR ? Error : Started;
++    return S_OK;
++}
++
++static HRESULT WINAPI info_get_ErrorCode( IAsyncInfo *iface, HRESULT *code )
++{
++    *code = impl_from_IAsyncInfo( iface )->error;
++    return S_OK;
++}
++
++static HRESULT WINAPI info_Cancel( IAsyncInfo *iface )
++{
++    struct download *impl = impl_from_IAsyncInfo( iface );
++    EnterCriticalSection( &impl->cs );
++    if (!is_finished( impl->progress.status )) impl->progress.status = STATUS_CANCELED;   /* the thread stops */
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI info_Close( IAsyncInfo *iface ) { return S_OK; }
++
++static const IAsyncInfoVtbl info_vtbl =
++{
++    info_QueryInterface, info_AddRef, info_Release, info_GetIids, info_GetRuntimeClassName, info_GetTrustLevel,
++    info_get_Id, info_get_Status, info_get_ErrorCode, info_Cancel, info_Close,
++};
++
++/* BackgroundDownloader.CreateDownload */
++HRESULT background_download_create( IInspectable *uri, IInspectable *file, IInspectable **result )
++{
++    typedef HRESULT (WINAPI *get_str_fn)( void *iface, HSTRING *value );
++    struct download *impl;
++    IInspectable *item;
++    HSTRING str = NULL;
++
++    if (!result) return E_POINTER;
++    *result = NULL;
++    if (!uri || !file) return E_INVALIDARG;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->vtbl = op_vtbl;
++    impl->transfer_vtbl = transfer_vtbl;
++    impl->priority_vtbl = priority_vtbl;
++    impl->async_vtbl = async_vtbl;
++    impl->IAsyncInfo_iface.lpVtbl = &info_vtbl;
++    impl->ref = 1;
++    InitializeCriticalSection( &impl->cs );
++    CoCreateGuid( &impl->guid );
++    IInspectable_AddRef( (impl->uri = uri) );
++    IInspectable_AddRef( (impl->file = file) );
++    /* Uri.AbsoluteUri, and the file's Path */
++    if (SUCCEEDED(((get_str_fn)(*(void ***)uri)[6])( uri, &str )))
++    {
++        impl->url = wcsdup( WindowsGetStringRawBuffer( str, NULL ) );
++        WindowsDeleteString( str );
++    }
++    if (SUCCEEDED(IInspectable_QueryInterface( file, &IID_IStorageItem_, (void **)&item )))
++    {
++        if (SUCCEEDED(((get_str_fn)(*(void ***)item)[12])( item, &str )))
++        {
++            impl->path = wcsdup( WindowsGetStringRawBuffer( str, NULL ) );
++            WindowsDeleteString( str );
++        }
++        IInspectable_Release( item );
++    }
++    TRACE( "%p: %s to %s.\n", impl, debugstr_w(impl->url), debugstr_w(impl->path) );
++    if (!impl->url || !impl->path)
++    {
++        download_release( impl );
++        return E_INVALIDARG;
++    }
++    *result = (IInspectable *)&impl->vtbl;
++    return S_OK;
++}
++
++/* ---- GetCurrentDownloadsAsync: an empty list, done ---- */
++
++struct empty_list
++{
++    const method *view_vtbl;
++    const method *iterable_vtbl;
++    const method *iterator_vtbl;
++    const method *op_vtbl;
++    IAsyncInfo IAsyncInfo_iface;
++};
++
++static struct empty_list empty_list;
++
++static HRESULT WINAPI empty_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IVectorView_Download )) *out = &empty_list.view_vtbl;
++    else if (IsEqualGUID( iid, &IID_IIterable_Download )) *out = &empty_list.iterable_vtbl;
++    else if (IsEqualGUID( iid, &IID_IAsyncInfo )) *out = &empty_list.IAsyncInfo_iface;
++    else if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ))
++        *out = iface;
++    else if (iface == &empty_list.op_vtbl) *out = iface;   /* the IAsyncOperation<IVectorView<DownloadOperation>> */
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    return S_OK;
++}
++
++static ULONG WINAPI empty_AddRef( void *iface ) { return 2; }
++static ULONG WINAPI empty_Release( void *iface ) { return 1; }
++static HRESULT WINAPI empty_GetRuntimeClassName( void *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI empty_GetAt( void *iface, UINT32 index, void **value ) { *value = NULL; return E_BOUNDS; }
++static HRESULT WINAPI empty_get_Size( void *iface, UINT32 *value ) { *value = 0; return S_OK; }
++static HRESULT WINAPI empty_IndexOf( void *iface, void *value, UINT32 *index, boolean *found ) { *index = 0; *found = FALSE; return S_OK; }
++static HRESULT WINAPI empty_GetMany( void *iface, UINT32 start, UINT32 size, void **items, UINT32 *count ) { *count = 0; return S_OK; }
++static HRESULT WINAPI empty_First( void *iface, void **value ) { *value = &empty_list.iterator_vtbl; return S_OK; }
++static HRESULT WINAPI empty_get_HasCurrent( void *iface, boolean *value ) { *value = FALSE; return S_OK; }
++static HRESULT WINAPI empty_MoveNext( void *iface, boolean *value ) { *value = FALSE; return S_OK; }
++static HRESULT WINAPI empty_iterator_GetMany( void *iface, UINT32 size, void **items, UINT32 *count ) { *count = 0; return S_OK; }
++
++typedef HRESULT (WINAPI *op_completed_invoke)( IUnknown *handler, void *info, AsyncStatus status );
++
++static HRESULT WINAPI empty_put_Completed( void *iface, IUnknown *handler )
++{
++    if (!handler) return E_POINTER;
++    ((op_completed_invoke)(*(void ***)handler)[3])( handler, iface, Completed );
++    return S_OK;
++}
++
++static HRESULT WINAPI empty_get_Completed( void *iface, IUnknown **handler ) { *handler = NULL; return S_OK; }
++
++static HRESULT WINAPI empty_GetResults( void *iface, void **results )
++{
++    *results = &empty_list.view_vtbl;
++    return S_OK;
++}
++
++static const method empty_view_vtbl[] =
++{
++    (method)empty_QueryInterface, (method)empty_AddRef, (method)empty_Release,
++    (method)common_GetIids, (method)empty_GetRuntimeClassName, (method)common_GetTrustLevel,
++    (method)empty_GetAt, (method)empty_get_Size, (method)empty_IndexOf, (method)empty_GetMany,
++};
++
++static const method empty_iterable_vtbl[] =
++{
++    (method)empty_QueryInterface, (method)empty_AddRef, (method)empty_Release,
++    (method)common_GetIids, (method)empty_GetRuntimeClassName, (method)common_GetTrustLevel,
++    (method)empty_First,
++};
++
++static const method empty_iterator_vtbl[] =
++{
++    (method)empty_QueryInterface, (method)empty_AddRef, (method)empty_Release,
++    (method)common_GetIids, (method)empty_GetRuntimeClassName, (method)common_GetTrustLevel,
++    (method)empty_GetAt /* get_Current: there is none */, (method)empty_get_HasCurrent, (method)empty_MoveNext,
++    (method)empty_iterator_GetMany,
++};
++
++static const method empty_op_vtbl[] =
++{
++    (method)empty_QueryInterface, (method)empty_AddRef, (method)empty_Release,
++    (method)common_GetIids, (method)empty_GetRuntimeClassName, (method)common_GetTrustLevel,
++    (method)empty_put_Completed, (method)empty_get_Completed, (method)empty_GetResults,
++};
++
++static HRESULT WINAPI empty_info_QueryInterface( IAsyncInfo *iface, REFIID iid, void **out )
++{
++    return empty_QueryInterface( &empty_list.op_vtbl, iid, out );
++}
++
++static ULONG WINAPI empty_info_AddRef( IAsyncInfo *iface ) { return 2; }
++static ULONG WINAPI empty_info_Release( IAsyncInfo *iface ) { return 1; }
++static HRESULT WINAPI empty_info_GetIids( IAsyncInfo *iface, ULONG *count, IID **iids ) { return common_GetIids( iface, count, iids ); }
++static HRESULT WINAPI empty_info_GetRuntimeClassName( IAsyncInfo *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI empty_info_GetTrustLevel( IAsyncInfo *iface, TrustLevel *level ) { return common_GetTrustLevel( iface, level ); }
++static HRESULT WINAPI empty_info_get_Id( IAsyncInfo *iface, UINT32 *id ) { *id = 1; return S_OK; }
++static HRESULT WINAPI empty_info_get_Status( IAsyncInfo *iface, AsyncStatus *status ) { *status = Completed; return S_OK; }
++static HRESULT WINAPI empty_info_get_ErrorCode( IAsyncInfo *iface, HRESULT *code ) { *code = S_OK; return S_OK; }
++static HRESULT WINAPI empty_info_Cancel( IAsyncInfo *iface ) { return S_OK; }
++static HRESULT WINAPI empty_info_Close( IAsyncInfo *iface ) { return S_OK; }
++
++static const IAsyncInfoVtbl empty_info_vtbl =
++{
++    empty_info_QueryInterface, empty_info_AddRef, empty_info_Release, empty_info_GetIids, empty_info_GetRuntimeClassName,
++    empty_info_GetTrustLevel, empty_info_get_Id, empty_info_get_Status, empty_info_get_ErrorCode, empty_info_Cancel,
++    empty_info_Close,
++};
++
++static struct empty_list empty_list =
++{
++    empty_view_vtbl, empty_iterable_vtbl, empty_iterator_vtbl, empty_op_vtbl, { &empty_info_vtbl },
++};
++
++/* BackgroundDownloader.GetCurrentDownloadsAsync (and ...ForGroup): none, as downloads don't outlive the process */
++HRESULT background_current_downloads( IInspectable **result )
++{
++    TRACE( "\n" );
++    if (!result) return E_POINTER;
++    *result = (IInspectable *)&empty_list.op_vtbl;
++    return S_OK;
++}
+diff --git a/dlls/twinapi.appcore/objects_gen.c b/dlls/twinapi.appcore/objects_gen.c
+--- a/dlls/twinapi.appcore/objects_gen.c
++++ b/dlls/twinapi.appcore/objects_gen.c
+@@ -32,6 +32,8 @@
+ #include "activation.h"
+ 
+ extern HRESULT completed_bool_operation( BOOL result, void **out );   /* extended_execution.c */
++extern HRESULT background_download_create( IInspectable *uri, IInspectable *file, IInspectable **result );   /* background_transfer.c */
++extern HRESULT background_current_downloads( IInspectable **result );
+ 
+ #include "wine/debug.h"
+ 
+@@ -11629,8 +11631,8 @@ static const struct gen_class gen_Windows_Networking_BackgroundTransfer_Backgrou
+ 
+ static HRESULT WINAPI gen_Windows_Networking_BackgroundTransfer_BackgroundDownloader_IBackgroundDownloader_CreateDownload( void *iface, IInspectable * p_uri, IInspectable * p_resultFile, IInspectable * *result )
+ {
+-    FIXME( "iface %p stub!\n", iface );
+-    return E_NOTIMPL;
++    TRACE( "iface %p\n", iface );
++    return background_download_create( p_uri, p_resultFile, result );
+ }
+ 
+ static HRESULT WINAPI gen_Windows_Networking_BackgroundTransfer_BackgroundDownloader_IBackgroundDownloader_CreateDownloadFromFile( void *iface, IInspectable * p_uri, IInspectable * p_resultFile, IInspectable * p_requestBodyFile, IInspectable * *result )
+@@ -11714,20 +11716,20 @@ static HRESULT WINAPI gen_Windows_Networking_BackgroundTransfer_BackgroundDownlo
+ 
+ static HRESULT WINAPI gen_Windows_Networking_BackgroundTransfer_BackgroundDownloader_IBackgroundDownloaderStaticMethods_GetCurrentDownloadsAsync( void *iface, IInspectable * *result )
+ {
+-    FIXME( "iface %p stub!\n", iface );
+-    return E_NOTIMPL;
++    TRACE( "iface %p\n", iface );
++    return background_current_downloads( result );
+ }
+ 
+ static HRESULT WINAPI gen_Windows_Networking_BackgroundTransfer_BackgroundDownloader_IBackgroundDownloaderStaticMethods_GetCurrentDownloadsForGroupAsync( void *iface, HSTRING p_group, IInspectable * *result )
+ {
+-    FIXME( "iface %p stub!\n", iface );
+-    return E_NOTIMPL;
++    TRACE( "iface %p\n", iface );
++    return background_current_downloads( result );
+ }
+ 
+ static HRESULT WINAPI gen_Windows_Networking_BackgroundTransfer_BackgroundDownloader_IBackgroundDownloaderStaticMethods2_GetCurrentDownloadsForTransferGroupAsync( void *iface, IInspectable * p_group, IInspectable * *result )
+ {
+-    FIXME( "iface %p stub!\n", iface );
+-    return E_NOTIMPL;
++    TRACE( "iface %p\n", iface );
++    return background_current_downloads( result );
+ }
+ 
+ static const struct gen_class gen_Windows_Networking_BackgroundTransfer_BackgroundTransferCompletionGroup_class;
+diff --git a/dlls/twinapi.appcore/private.h b/dlls/twinapi.appcore/private.h
+--- a/dlls/twinapi.appcore/private.h
++++ b/dlls/twinapi.appcore/private.h
+@@ -74,6 +74,8 @@ extern IActivationFactory *user_activity_request_manager_factory;
+ extern IActivationFactory *jump_list_factory;
+ extern IActivationFactory *taskbar_manager_factory;
+ extern HRESULT completed_bool_operation( BOOL result, void **out );   /* extended_execution.c */
++extern HRESULT background_download_create( IInspectable *uri, IInspectable *file, IInspectable **result );   /* background_transfer.c */
++extern HRESULT background_current_downloads( IInspectable **result );
+ extern IActivationFactory *keyboard_capabilities_factory;
+ extern IActivationFactory *mouse_capabilities_factory;
+ extern IActivationFactory *touch_capabilities_factory;
