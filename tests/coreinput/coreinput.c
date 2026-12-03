@@ -1,11 +1,14 @@
 /* CoreWindow input handlers: a code-only app (CoreApplication.Run with its own IFrameworkView) adds and removes
  * KeyDown, CharacterReceived and AcceleratorKeyActivated handlers the way games do between screens, then sends its
  * window key messages and checks that only the handlers still added are called. Games' intro videos listen for a key
- * to skip with a handler added after many others came and went. Built with build.sh, run with run.sh. */
+ * to skip with a handler added after many others came and went. Then ApplicationView.TryResizeView and
+ * SetPreferredMinSize resize the window (not in full screen), and leaving full screen gives back the size the app
+ * asked for. Built with build.sh, run with run.sh. */
 #define COBJMACROS
 #define WIDL_using_Windows_Foundation
 #define WIDL_using_Windows_ApplicationModel_Core
 #define WIDL_using_Windows_UI_Core
+#define WIDL_using_Windows_UI_ViewManagement
 #include <stdio.h>
 #include <string.h>
 #include <windows.h>
@@ -14,6 +17,7 @@
 #include <roapi.h>
 #include <windows.applicationmodel.core.h>
 #include <windows.ui.core.h>
+#include <windows.ui.viewmanagement.h>
 
 static int checks, failures;
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
@@ -182,6 +186,118 @@ static void test_handlers( ICoreWindow *window )
 /* ---- the app's view ---- */
 static ICoreWindow *app_window;
 
+static void pump( DWORD ms )
+{
+    DWORD start = GetTickCount();
+    MSG msg;
+
+    while (GetTickCount() - start < ms)
+    {
+        while (PeekMessageW( &msg, NULL, 0, 0, PM_REMOVE )) { TranslateMessage( &msg ); DispatchMessageW( &msg ); }
+        Sleep( 10 );
+    }
+}
+
+static SIZE client_size( HWND hwnd )
+{
+    RECT rect;
+    SIZE size;
+
+    GetClientRect( hwnd, &rect );
+    size.cx = rect.right;
+    size.cy = rect.bottom;
+    return size;
+}
+
+/* ApplicationView.TryResizeView resizes the window, not in full screen; SetPreferredMinSize is its smallest size. */
+static void test_resize( ICoreWindow *window )
+{
+    IApplicationViewStatics2 *statics;
+    core_window_interop *interop;
+    IApplicationView *view;
+    IApplicationView3 *view3;
+    Size size;
+    boolean full, done;
+    HSTRING name;
+    HWND hwnd = NULL;
+    SIZE client;
+    HRESULT hr;
+
+    if (SUCCEEDED(ICoreWindow_QueryInterface( window, &IID_ICoreWindowInterop_test, (void **)&interop )))
+    {
+        interop->lpVtbl->get_WindowHandle( interop, &hwnd );
+        interop->lpVtbl->Release( interop );
+    }
+    ok( hwnd != NULL, "no HWND\n" );
+    WindowsCreateString( RuntimeClass_Windows_UI_ViewManagement_ApplicationView,
+                         wcslen( RuntimeClass_Windows_UI_ViewManagement_ApplicationView ), &name );
+    hr = RoGetActivationFactory( name, &IID_IApplicationViewStatics2, (void **)&statics );
+    WindowsDeleteString( name );
+    ok( hr == S_OK, "ApplicationView statics: %#lx\n", hr );
+    if (FAILED(hr) || !hwnd) return;
+    hr = IApplicationViewStatics2_GetForCurrentView( statics, &view );
+    IApplicationViewStatics2_Release( statics );
+    ok( hr == S_OK, "GetForCurrentView: %#lx\n", hr );
+    if (FAILED(hr)) return;
+    hr = IApplicationView_QueryInterface( view, &IID_IApplicationView3, (void **)&view3 );
+    IApplicationView_Release( view );
+    ok( hr == S_OK, "IApplicationView3: %#lx\n", hr );
+    if (FAILED(hr)) return;
+
+    full = FALSE;
+    IApplicationView3_get_IsFullScreenMode( view3, &full );
+    if (full)
+    {
+        size.Width = 800; size.Height = 600;
+        done = TRUE;
+        IApplicationView3_TryResizeView( view3, size, &done );
+        ok( !done, "TryResizeView worked in full screen\n" );
+        IApplicationView3_ExitFullScreenMode( view3 );
+        pump( 500 );
+    }
+
+    size.Width = 400; size.Height = 300;
+    IApplicationView3_SetPreferredMinSize( view3, size );
+
+    size.Width = 800; size.Height = 600;
+    done = FALSE;
+    IApplicationView3_TryResizeView( view3, size, &done );
+    pump( 300 );
+    client = client_size( hwnd );
+    ok( done, "TryResizeView 800x600 failed\n" );
+    ok( client.cx == 800 && client.cy == 600, "800x600 gave %ldx%ld\n", client.cx, client.cy );
+
+    size.Width = 100; size.Height = 100;
+    done = FALSE;
+    IApplicationView3_TryResizeView( view3, size, &done );
+    pump( 300 );
+    client = client_size( hwnd );
+    ok( done, "TryResizeView 100x100 failed\n" );
+    ok( client.cx == 400 && client.cy == 300, "100x100 gave %ldx%ld, not the minimum 400x300\n", client.cx, client.cy );
+
+    size.Width = 100000; size.Height = 100000;
+    done = TRUE;
+    IApplicationView3_TryResizeView( view3, size, &done );
+    ok( !done, "TryResizeView bigger than the screen worked\n" );
+
+    size.Width = 640; size.Height = 480;
+    IApplicationView3_TryResizeView( view3, size, &done );
+    pump( 300 );
+    done = FALSE;
+    IApplicationView3_TryEnterFullScreenMode( view3, &done );
+    pump( 500 );
+    ok( done, "TryEnterFullScreenMode failed\n" );
+    size.Width = 800; size.Height = 600;
+    done = TRUE;
+    IApplicationView3_TryResizeView( view3, size, &done );
+    ok( !done, "TryResizeView worked in full screen\n" );
+    IApplicationView3_ExitFullScreenMode( view3 );
+    pump( 500 );
+    client = client_size( hwnd );
+    ok( client.cx == 640 && client.cy == 480, "leaving full screen gave %ldx%ld, not 640x480\n", client.cx, client.cy );
+    IApplicationView3_Release( view3 );
+}
+
 static HRESULT WINAPI view_QueryInterface( IFrameworkView *iface, REFIID iid, void **out ) { *out = iface; return S_OK; }
 static ULONG WINAPI view_AddRef( IFrameworkView *iface ) { return 2; }
 static ULONG WINAPI view_Release( IFrameworkView *iface ) { return 1; }
@@ -199,6 +315,7 @@ static HRESULT WINAPI view_Load( IFrameworkView *iface, HSTRING entry ) { return
 static HRESULT WINAPI view_Run( IFrameworkView *iface )
 {
     test_handlers( app_window );
+    test_resize( app_window );
     return S_OK;
 }
 static HRESULT WINAPI view_Uninitialize( IFrameworkView *iface ) { return S_OK; }
