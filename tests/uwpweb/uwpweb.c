@@ -127,7 +127,12 @@ static int run_page( const char *file, int seconds )
     hwnd = CreateWindowExW( 0, L"STATIC", L"uwpweb page", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 820, 640,
                             NULL, NULL, NULL, NULL );
     if (!(web = uwpweb_create( hwnd, page_callback, NULL ))) return 1;
-    uwpweb_set_bounds( web, &rect, TRUE );
+    if (GetEnvironmentVariableA( "UWPWEB_HIDDEN", NULL, 0 ))   /* as an app keeps a web view until it has loaded */
+    {
+        RECT none = { 0, 0, 0, 0 };
+        uwpweb_set_bounds( web, &none, FALSE );
+    }
+    else uwpweb_set_bounds( web, &rect, TRUE );
     uwpweb_map_host_to_folder( web, page_host ? page_host : L"uwpweb.test", path );
     /* script errors go to window.external.notify */
     uwpweb_add_document_script( web, L"window.onerror=function(m,u,l,c,e){window.external.notify('error: '+m+' at '+u+':'+l+':'+c);};", NULL );
