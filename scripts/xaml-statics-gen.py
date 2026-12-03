@@ -13,7 +13,7 @@ anything else returns E_NOTIMPL. xaml_generated_statics() adds them to a class's
 script's --classes output lists the classes to register in classes.idl that have no factory yet.
 Run it again when an interface gets its own implementation elsewhere: it is then left out.
 """
-import importlib.util, os, re, sys, collections
+import importlib.util, os, re, struct, sys, collections
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -31,7 +31,87 @@ HAND = {('IStoryboardStatics', 'SetTarget'): 'storyboard_set_target',
         ('IItemsControlStatics', 'ItemsControlFromItemContainer'): 'items_from_container'}
 # instance methods a file of the DLL does: (interface, method) -> its function, which takes the object (the tear-off's
 # outer) and the method's arguments
-MEMBER_HAND = {('IControl', 'Focus'): 'control_focus', ('IControl', 'ApplyTemplate'): 'control_apply_template'}
+MEMBER_HAND = {('IControl', 'Focus'): 'control_focus', ('IControl', 'ApplyTemplate'): 'control_apply_template',
+               ('ITextBox8', 'Undo'): 'textbox_undo', ('ITextBox8', 'Redo'): 'textbox_redo',
+               ('ITextBox8', 'PasteFromClipboard'): 'textbox_paste', ('ITextBox8', 'CopySelectionToClipboard'): 'textbox_copy',
+               ('ITextBox8', 'CutSelectionToClipboard'): 'textbox_cut', ('ITextBox8', 'ClearUndoRedoHistory'): 'textbox_clear_history',
+               ('ITextBox8', 'get_CanUndo'): 'textbox_can_undo', ('ITextBox8', 'get_CanRedo'): 'textbox_can_redo',
+               ('IPasswordBox5', 'PasteFromClipboard'): 'textbox_paste',
+               ('IListBox', 'ScrollIntoView'): 'list_box_scroll_into_view', ('IListBox', 'SelectAll'): 'list_box_select_all',
+               ('IListViewBase4', 'SelectRange'): 'list_view_select_range',
+               ('IListViewBase4', 'DeselectRange'): 'list_view_deselect_range',
+               ('INavigationView', 'MenuItemFromContainer'): 'navigation_view_item_from_container',
+               ('INavigationView', 'ContainerFromMenuItem'): 'navigation_view_container_from_item',
+               ('ISemanticZoom', 'ToggleActiveView'): 'semantic_zoom_toggle',
+               ('ITextBlock7', 'CopySelectionToClipboard'): 'text_block_copy',
+               ('IHub', 'ScrollToSection'): 'hub_scroll_to_section',
+               ('IMenuFlyout', 'get_Items'): 'menu_get_items', ('IMenuFlyoutSubItem', 'get_Items'): 'menu_get_items',
+               ('IRichTextBlock', 'Focus'): 'element_focus_member', ('IRichTextBlockOverflow', 'Focus'): 'element_focus_member'}
+# methods whose whole work is a line or two (often accepting what Wine has nothing to do for): the body, with {result}
+# the out parameter, {0}, {1}... the others
+_OK = 'return S_OK;'
+CODE = {('IAutoSuggestBoxTextChangedEventArgs', 'CheckCurrent'): '*{result} = TRUE;\n    return S_OK;',
+        ('ICalendarView', 'SetDisplayDate'): _OK, ('ICalendarView', 'SetYearDecadeDisplayDimensions'): _OK,
+        ('ICalendarDatePicker', 'SetDisplayDate'): _OK, ('ICalendarDatePicker', 'SetYearDecadeDisplayDimensions'): _OK,
+        ('ICalendarViewDayItem', 'SetDensityColors'): _OK, ('IControl4', 'RemoveFocusEngagement'): _OK,
+        ('IListViewBase2', 'SetDesiredContainerUpdateDuration'): _OK,
+        ('IListViewBase5', 'IsDragSource'): '*{result} = FALSE;\n    return S_OK;',
+        ('IMediaTransportControls3', 'Show'): _OK, ('IMediaTransportControls3', 'Hide'): _OK,
+        ('IParallaxView', 'RefreshAutomaticHorizontalOffsets'): _OK, ('IParallaxView', 'RefreshAutomaticVerticalOffsets'): _OK,
+        ('IThumb', 'CancelDrag'): _OK, ('IRefreshContainer', 'RequestRefresh'): _OK, ('IRefreshVisualizer', 'RequestRefresh'): _OK,
+        ('ISwipeControl', 'Close'): _OK, ('ITreeView', 'SelectAll'): _OK,
+        ('IXamlUICommand', 'NotifyCanExecuteChanged'): _OK,
+        ('IUIElement9', 'StartAnimation'): _OK, ('IUIElement9', 'StopAnimation'): _OK,
+        ('IUIElement2', 'CancelDirectManipulations'): '*{result} = TRUE;\n    return S_OK;',
+        ('IRichTextBlock', 'SelectAll'): _OK, ('IRichTextBlock6', 'CopySelectionToClipboard'): _OK,
+        ('IBindingExpression', 'UpdateSource'): _OK,
+        ('IContainerContentChangingEventArgs', 'RegisterUpdateCallback'): _OK,
+        ('IContainerContentChangingEventArgs', 'RegisterUpdateCallbackWithPhase'): _OK,
+        ('IUIElementStatics3', 'TryStartDirectManipulation'): '*{result} = FALSE;\n    return S_OK;',
+        ('IUIElementStatics8', 'RegisterAsScrollPort'): _OK,
+        ('IDatePickerFlyout', 'ShowAtAsync'): 'return picker_show_at( GEN_TARGET, &{result_iid}, 0, {result} );',
+        ('ITimePickerFlyout', 'ShowAtAsync'): 'return picker_show_at( GEN_TARGET, &{result_iid}, 0, {result} );',
+        ('IListPickerFlyout', 'ShowAtAsync'): 'return picker_show_at( GEN_TARGET, &{result_iid}, 1, {result} );',
+        ('IPickerFlyout', 'ShowAtAsync'): 'return picker_show_at( GEN_TARGET, &{result_iid}, 2, {result} );',
+        ('IMenuFlyout2', 'ShowAt'): 'return menu_flyout_show_at( GEN_TARGET, {0}, {1}.X, {1}.Y );',
+        ('IGeometryStatics', 'get_StandardFlatteningTolerance'): '*{result} = 0.25;\n    return S_OK;',
+        ('IFrame5', 'NavigateToType'):
+            '__x_ABI_CWindows_CUI_CXaml_CInterop_CTypeName name = {{ {0}.Name, {0}.Kind }};\n    IFrame *frame;\n    HRESULT hr;\n'
+            '    if (FAILED(hr = IInspectable_QueryInterface( GEN_TARGET, &IID_IFrame, (void **)&frame ))) return hr;\n'
+            '    hr = IFrame_Navigate( frame, name, {1}, {result} );\n    IFrame_Release( frame );\n    return hr;'}
+# the values Windows gives properties nothing has set, where they aren't zero (Boolean, Int32 or Double)
+DEFAULTS = {('SemanticZoom', 'IsZoomedInViewActive'): True, ('SemanticZoom', 'CanChangeViews'): True,
+            ('SemanticZoom', 'IsZoomOutButtonEnabled'): True,
+            ('NavigationView', 'IsPaneOpen'): True, ('NavigationView', 'IsSettingsVisible'): True,
+            ('NavigationView', 'IsPaneToggleButtonVisible'): True, ('NavigationView', 'AlwaysShowHeader'): True,
+            ('NavigationView', 'IsPaneVisible'): True,
+            ('NavigationView', 'OpenPaneLength'): 320.0, ('NavigationView', 'CompactPaneLength'): 48.0,
+            ('NavigationView', 'CompactModeThresholdWidth'): 641.0, ('NavigationView', 'ExpandedModeThresholdWidth'): 1008.0,
+            ('SplitView', 'OpenPaneLength'): 320.0, ('SplitView', 'CompactPaneLength'): 48.0,
+            ('Pivot', 'IsHeaderItemsCarouselEnabled'): True, ('FlipView', 'UseTouchAnimationsForAllNavigation'): True,
+            ('RatingControl', 'MaxRating'): 5, ('RatingControl', 'IsClearEnabled'): True,
+            ('RatingControl', 'InitialSetValue'): 1, ('RatingControl', 'Value'): -1.0,
+            ('CalendarView', 'IsTodayHighlighted'): True, ('CalendarView', 'IsGroupLabelVisible'): True,
+            ('CalendarView', 'NumberOfWeeksInView'): 6,
+            ('CalendarDatePicker', 'IsTodayHighlighted'): True, ('CalendarDatePicker', 'IsGroupLabelVisible'): True,
+            ('DatePicker', 'DayVisible'): True, ('DatePicker', 'MonthVisible'): True, ('DatePicker', 'YearVisible'): True,
+            ('TimePicker', 'MinuteIncrement'): 1, ('AutoSuggestBox', 'UpdateTextOnSelect'): True,
+            ('ListViewBase', 'ShowsScrollingPlaceholders'): True, ('ListViewBase', 'IsMultiSelectCheckBoxEnabled'): True, ('Frame', 'IsNavigationStackEnabled'): True,
+            ('TreeView', 'CanDragItems'): True, ('TreeView', 'CanReorderItems'): True,
+            ('MediaTransportControls', 'IsVolumeButtonVisible'): True,
+            ('MediaTransportControls', 'IsSeekBarVisible'): True, ('MediaTransportControls', 'IsVolumeEnabled'): True,
+            ('MediaTransportControls', 'IsSeekEnabled'): True,
+            ('MediaTransportControls', 'IsFullWindowButtonVisible'): True, ('MediaTransportControls', 'IsFullWindowEnabled'): True,
+            ('MediaTransportControls', 'IsZoomButtonVisible'): True, ('MediaTransportControls', 'IsZoomEnabled'): True,
+            ('MediaTransportControls', 'IsCompact'): False, ('PersonPicture', 'PreferSmallImage'): False,
+            ('ColorPicker', 'IsColorSliderVisible'): True, ('ColorPicker', 'IsColorChannelTextInputVisible'): True,
+            ('ColorPicker', 'IsHexInputVisible'): True, ('ColorPicker', 'IsColorPreviewVisible'): True,
+            ('ColorPicker', 'MaxHue'): 359, ('ColorPicker', 'MaxSaturation'): 100, ('ColorPicker', 'MaxValue'): 100,
+            ('ColorPicker', 'MinSaturation'): 0, ('ColorPicker', 'IsMoreButtonVisible'): False}
+
+HAND.update({('ISelectorStatics', 'GetIsSelectionActive'): 'selector_is_selection_active',
+             ('ITimelineStatics', 'get_AllowDependentAnimations'): 'timeline_get_allow_dependent',
+             ('ITimelineStatics', 'put_AllowDependentAnimations'): 'timeline_put_allow_dependent'})
 # interfaces generated for every class that has them even though some classes implement them by hand: the generated
 # tear-off is only asked for by an object whose own code doesn't answer it (ListView, TextBox... for IControl)
 ALWAYS = {'Windows.UI.Xaml.Controls.IControl'}
@@ -76,6 +156,7 @@ class Gen:
                 else: self.registered.discard(ns + '.' + m.group(2))
         self.structs = collections.OrderedDict()   # full name -> C name
         self.guids = collections.OrderedDict()     # C name -> guid string
+        self.markup_props = {}                     # (owner short, property) -> (kind, enum full name or None)
         self.short_used = collections.Counter()
 
     # ---- types
@@ -198,6 +279,10 @@ class Gen:
         if iface_short == 'IXamlBindingHelperStatics' and m['name'] == 'ConvertValue':
             names = [p.split()[-1].lstrip('*') for p in ps]
             return fn, True, '%s\n{\n    return xaml_binding_convert( %s.Name, %s, result );\n}\n' % (sig, names[0], names[1])
+        if (iface_short, name) in CODE:
+            names = [p.split()[-1].lstrip('*') for p in ps]
+            result = names[-1] if names and names[-1] == 'result' else 'result'
+            return fn, True, '%s\n{\n    %s\n}\n' % (sig, CODE[(iface_short, name)].format(*names, result=result))
         if (iface_short, name) in HAND:
             return fn, True, '%s\n{\n    return %s( %s );\n}\n' % (
                 sig, HAND[(iface_short, name)], ', '.join(p.split()[-1].lstrip('*') for p in ps))
@@ -290,6 +375,12 @@ class Gen:
         sig = 'static HRESULT WINAPI %s( void *iface%s )' % (fn, ''.join(', ' + p for p in self.params(m)))
         r, args, special = m['ret'], m['args'], bool(m['flags'] & 0x0800)
         stub = (fn, False, '%s\n{\n    FIXME( "iface %%p stub!\\n", iface );\n    return E_NOTIMPL;\n}\n' % sig)
+        if (iface_short, name) in CODE:
+            names = [p.split()[-1].lstrip('*') for p in self.params(m)]
+            result = names[-1] if names and names[-1] == 'result' else 'result'
+            code = CODE[(iface_short, name)]
+            result_iid = self.value_iid(r) if '{result_iid}' in code else None
+            return fn, True, '%s\n{\n    %s\n}\n' % (sig, code.format(*names, result=result, result_iid=result_iid))
         if (iface_short, name) in MEMBER_HAND:
             return fn, True, '%s\n{\n    return %s( %s );\n}\n' % (sig, MEMBER_HAND[(iface_short, name)], ', '.join(
                 ['GEN_TARGET'] + [p.split()[-1].lstrip('*') for p in self.params(m)]))
@@ -316,6 +407,12 @@ class Gen:
             if iid is False: return None
             return '%s_GET_OBJ( %s, %s, %s, %s )\n' % (pfx, fn, owner, prop, '&' + iid if iid else 'NULL')
         kind = BOXABLE.get(ct) or {'INT32': 'Int32', 'UINT32': 'UInt32'}.get(ct)
+        default = DEFAULTS.get((owner, prop)) if pfx == 'GEN_M' else None
+        if kind and default is not None:
+            want = {bool: 'Boolean', int: 'Int32', float: 'Double'}[type(default)]
+            if kind != want: sys.exit('DEFAULTS: %s.%s is a %s, not a %s' % (owner, prop, kind, want))
+            lit = ('TRUE' if default else 'FALSE') if isinstance(default, bool) else repr(default)
+            return 'GEN_M_GET_DEFAULT( %s, %s, %s, %s, %s, %s )\n' % (fn, owner, prop, ct, kind, lit)
         if kind: return '%s_GET( %s, %s, %s, %s, %s )\n' % (pfx, fn, owner, prop, ct, kind)
         if t.kind == 'named' and self.kind_of(t.name) == 'struct':
             try: iid = self.reference_iid(t)
@@ -325,14 +422,39 @@ class Gen:
 
     def set_code(self, pfx, fn, t, owner, prop):
         ct = self.ctype(t)
-        if ct == 'IInspectable *': return '%s_PUT_OBJ( %s, %s, %s )\n' % (pfx, fn, owner, prop)
+        if ct == 'IInspectable *':
+            if pfx == 'GEN_M':
+                plain = t.kind == 'prim' and t.name == 'IInspectable'
+                self.markup_props[(owner, prop)] = ('Object' if plain else 'Typed', None)
+            return '%s_PUT_OBJ( %s, %s, %s )\n' % (pfx, fn, owner, prop)
         kind = BOXABLE.get(ct) or {'INT32': 'Int32', 'UINT32': 'UInt32'}.get(ct)
+        if kind and pfx == 'GEN_M' and kind in ('Boolean', 'Int32', 'UInt32', 'Int64', 'Double', 'Single', 'String'):
+            enum = t.name if t.kind == 'named' and self.kind_of(t.name) == 'enum' else None
+            self.markup_props[(owner, prop)] = (kind, enum)
         if kind: return '%s_PUT( %s, %s, %s, %s, %s )\n' % (pfx, fn, owner, prop, ct, kind)
         if t.kind == 'named' and self.kind_of(t.name) == 'struct':
             try: iid = self.reference_iid(t)
             except KeyError: return None
             return '%s_PUT_STRUCT( %s, %s, %s, %s, %s )\n' % (pfx, fn, owner, prop, ct, iid)
         return None
+
+    def markup_table(self):
+        """the generated properties markup can set: their type, and an enum's literals as "Name=value;..." """
+        consts = {}
+        for typ, parent, value in self.w.md.tables.get(0x0B, []):
+            if parent[0] == 0x04: consts[parent[1]] = struct.unpack('<i' if (typ & 0xff) == 0x08 else '<I', value[:4])[0]
+        enums = {}
+        for kind, enum in self.markup_props.values():
+            if not enum or enum in enums: continue
+            lits = ['%s=%d' % (fname, consts.get(f, 0)) for flags, fname, _, f in self.w.fields(self.w.types[enum])
+                    if flags & 0x10]
+            enums[enum] = ';'.join(lits)
+        rows = []
+        for (owner, prop), (kind, enum) in sorted(self.markup_props.items()):
+            rows.append('    { L"%s", L"%s", GEN_MARKUP_%s, %s },' % (owner, prop, kind.upper(),
+                                                                 'L"%s"' % enums[enum] if enum else 'NULL'))
+        return ('\n/* the properties markup sets through the generated interfaces (by owner, then name) */\n'
+                'static const struct gen_markup_prop gen_markup_props[] =\n{\n%s\n};\n' % '\n'.join(rows))
 
     def members(self):
         """(class full name, parent full name or None, [(iface full, C name, [fn])]) for every Windows.UI.Xaml class."""
@@ -352,11 +474,10 @@ class Gen:
                 ex = self.w.attr((0x02, self.w.types[s] + 1), 'ExclusiveToAttribute')
                 if not ex or attr_string(ex[0], 2)[0] != full: continue
                 ms = self.w.methods(self.w.types[s])
-                if not ms: continue
                 short = s.rsplit('.', 1)[1]
                 self.short_used[short] += 1
                 cname = short if self.short_used[short] == 1 else '%s_%d' % (short, self.short_used[short])
-                fns, real, bs = [], 0, []
+                fns, real, bs = [], 0 if ms else 1, []   # a marker interface (IMenuFlyoutItemBase) is answered too
                 for m in ms:
                     fn, ok, body = self.member(full.rsplit('.', 1)[1], cname, m)
                     fns.append(fn)
@@ -430,6 +551,8 @@ HEADER = r'''/* Generated by scripts/xaml-statics-gen.py from Windows metadata: 
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#include <math.h>
+
 #include "private.h"
 #include "wine/list.h"
 
@@ -439,6 +562,20 @@ typedef struct { INT64 Duration; } gen_TimeSpan;
 '''
 
 RUNTIME = r'''
+/* a property markup can set (gen_markup_props) */
+enum gen_markup_kind
+{
+    GEN_MARKUP_OBJECT, GEN_MARKUP_TYPED, GEN_MARKUP_BOOLEAN, GEN_MARKUP_INT32, GEN_MARKUP_UINT32, GEN_MARKUP_INT64,
+    GEN_MARKUP_DOUBLE, GEN_MARKUP_SINGLE, GEN_MARKUP_STRING,
+};
+
+struct gen_markup_prop
+{
+    const WCHAR *owner;
+    const WCHAR *name;
+    enum gen_markup_kind kind;
+    const WCHAR *literals;   /* an enum's: "Name=value;..." */
+};
 /* ---- the values ---- */
 
 static HRESULT gen_dp( const WCHAR *owner, const WCHAR *name, void **result )
@@ -972,6 +1109,18 @@ BOOL xaml_generated_is_tearoff( void *iface )
 #define GEN_M_GET( fn, owner, name, type, kind ) \
     static HRESULT WINAPI fn( void *iface, type *result ) \
     GEN_GET_BODY( GEN_TARGET, owner, name, gen_unbox_##kind( value, result ) )
+#define GEN_M_GET_DEFAULT( fn, owner, name, type, kind, def ) \
+    static HRESULT WINAPI fn( void *iface, type *result ) \
+    { \
+        IInspectable *value; \
+        HRESULT hr; \
+        if (!result) return E_POINTER; \
+        *result = def; \
+        if (FAILED(hr = gen_get( GEN_TARGET, L ## #owner, L ## #name, &value )) || !value) return hr; \
+        hr = gen_unbox_##kind( value, result ); \
+        IInspectable_Release( value ); \
+        return hr; \
+    }
 #define GEN_M_GET_STRUCT( fn, owner, name, type, iid ) \
     static HRESULT WINAPI fn( void *iface, type *result ) \
     GEN_GET_BODY( GEN_TARGET, owner, name, gen_unbox_struct( value, &iid, result, sizeof(*result) ) )
@@ -995,6 +1144,162 @@ BOOL xaml_generated_is_tearoff( void *iface )
 '''
 
 MEMBERS_TAIL = r'''
+/* what markup sets: kept where gen_get finds it (the built-in property would send it back to the markup engine) */
+static void gen_markup_store( IInspectable *target, const WCHAR *owner, const WCHAR *name, IInspectable *value )
+{
+    IDependencyObject *key;
+    IDependencyProperty *dp;
+    WCHAR buf[128];
+
+    if (!(key = gen_key( target ))) return;
+    if ((dp = dp_attached( gen_attached_owner( owner, buf, ARRAY_SIZE(buf) ), name, NULL ))) dp_set_value( key, dp, value );
+    IDependencyObject_Release( key );
+}
+
+static int gen_markup_cmp( const struct gen_markup_prop *prop, const WCHAR *owner, const WCHAR *name )
+{
+    int ret = wcscmp( owner, prop->owner );
+    return ret ? ret : wcscmp( name, prop->name );
+}
+
+/* the property name of owner (a short class name) or of a class it derives from */
+static const struct gen_markup_prop *gen_markup_find( const WCHAR *owner, const WCHAR *name )
+{
+    const WCHAR *short_name, *dot;
+    WCHAR buf[128];
+    UINT32 lo, hi, mid, depth, i;
+    int cmp;
+
+    for (depth = 0; owner && depth < 32; depth++)
+    {
+        lo = 0;
+        hi = ARRAY_SIZE(gen_markup_props);
+        while (lo < hi)
+        {
+            mid = (lo + hi) / 2;
+            if (!(cmp = gen_markup_cmp( &gen_markup_props[mid], owner, name ))) return &gen_markup_props[mid];
+            if (cmp < 0) hi = mid;
+            else lo = mid + 1;
+        }
+        /* the class it derives from */
+        for (i = 0, short_name = NULL; i < ARRAY_SIZE(gen_types); i++)
+        {
+            if (!(dot = wcsrchr( gen_types[i].name, '.' )) || wcscmp( dot + 1, owner )) continue;
+            short_name = gen_types[i].parent;
+            break;
+        }
+        if (!short_name || !(dot = wcsrchr( short_name, '.' ))) return NULL;
+        lstrcpynW( buf, dot + 1, ARRAY_SIZE(buf) );
+        owner = buf;
+    }
+    return NULL;
+}
+
+/* an enum literal ("Bottom") or literals ("Left, Top" for flags) as its value */
+static BOOL gen_markup_enum( const WCHAR *literals, const WCHAR *str, INT64 *value )
+{
+    const WCHAR *p, *end, *name;
+    WCHAR *stop;
+    SIZE_T len;
+    BOOL found;
+
+    *value = 0;
+    while (*str)
+    {
+        while (*str == ' ' || *str == ',' || *str == '|') str++;
+        if (!*str) break;
+        for (end = str; *end && *end != ',' && *end != '|'; end++) ;
+        len = end - str;
+        while (len && str[len - 1] == ' ') len--;
+        found = FALSE;
+        for (p = literals; p && *p; p = wcschr( p, ';' ) ? wcschr( p, ';' ) + 1 : NULL)
+        {
+            name = p;
+            if (!(p = wcschr( p, '=' ))) break;
+            if (p - name == len && !wcsnicmp( name, str, len ))
+            {
+                *value |= wcstol( p + 1, NULL, 10 );
+                found = TRUE;
+                break;
+            }
+        }
+        if (!found)
+        {
+            INT64 number = wcstol( str, &stop, 10 );
+            if (stop == str) return FALSE;
+            *value |= number;
+        }
+        str = end;
+    }
+    return TRUE;
+}
+
+/* markup sets a property of a class whose interfaces are generated: owner's (or a base class's) name to str (a
+ * string), number (has_number: a number or a boolean), or object (is_object, may be NULL); FALSE if it isn't one */
+BOOL xaml_generated_set_markup( IInspectable *target, const WCHAR *owner, const WCHAR *name, const WCHAR *str,
+                                BOOL has_number, double number, BOOL is_object, IInspectable *object )
+{
+    const struct gen_markup_prop *prop = gen_markup_find( owner, name );
+    IPropertyValueStatics *statics = gen_property_values();
+    IInspectable *value = NULL;
+    HSTRING string = NULL;
+    INT64 integer = 0;
+    double real = 0;
+    BOOL flag = FALSE;
+    HRESULT hr = E_FAIL;
+
+    if (!prop || !statics) return FALSE;
+    TRACE( "%s.%s (%s.%s): %s %f object %p.\n", debugstr_w(owner), debugstr_w(name), debugstr_w(prop->owner),
+           debugstr_w(prop->name), debugstr_w(str), number, object );
+    if (is_object)
+    {
+        if (object && prop->kind != GEN_MARKUP_OBJECT && prop->kind != GEN_MARKUP_TYPED) return FALSE;
+        gen_markup_store( target, prop->owner, prop->name, object );
+        return TRUE;
+    }
+    switch (prop->kind)
+    {
+    case GEN_MARKUP_TYPED:
+        return FALSE;
+    case GEN_MARKUP_OBJECT:
+    case GEN_MARKUP_STRING:
+        if (!str) return FALSE;
+        if (SUCCEEDED(WindowsCreateString( str, wcslen( str ), &string )))
+            hr = IPropertyValueStatics_CreateString( statics, string, &value );
+        WindowsDeleteString( string );
+        break;
+    case GEN_MARKUP_BOOLEAN:
+        if (has_number) flag = number != 0;
+        else if (str) flag = !wcsicmp( str, L"True" ) || !wcscmp( str, L"1" );
+        else return FALSE;
+        hr = IPropertyValueStatics_CreateBoolean( statics, flag, &value );
+        break;
+    case GEN_MARKUP_INT32:
+    case GEN_MARKUP_UINT32:
+    case GEN_MARKUP_INT64:
+        if (has_number) integer = (INT64)number;
+        else if (!str || !gen_markup_enum( prop->literals, str, &integer )) return FALSE;
+        if (prop->kind == GEN_MARKUP_INT32) hr = IPropertyValueStatics_CreateInt32( statics, integer, &value );
+        else if (prop->kind == GEN_MARKUP_UINT32) hr = IPropertyValueStatics_CreateUInt32( statics, integer, &value );
+        else hr = IPropertyValueStatics_CreateInt64( statics, integer, &value );
+        break;
+    case GEN_MARKUP_DOUBLE:
+    case GEN_MARKUP_SINGLE:
+        if (has_number) real = number;
+        else if (!str) return FALSE;
+        else if (!wcsicmp( str, L"Auto" ) || !wcsicmp( str, L"NaN" )) real = NAN;
+        else if (!wcsicmp( str, L"Infinity" )) real = INFINITY;
+        else if (!wcsicmp( str, L"-Infinity" )) real = -INFINITY;
+        else real = wcstod( str, NULL );
+        if (prop->kind == GEN_MARKUP_DOUBLE) hr = IPropertyValueStatics_CreateDouble( statics, real, &value );
+        else hr = IPropertyValueStatics_CreateSingle( statics, real, &value );
+        break;
+    }
+    if (FAILED(hr)) return FALSE;
+    gen_markup_store( target, prop->owner, prop->name, value );
+    IInspectable_Release( value );
+    return TRUE;
+}
 static int __cdecl gen_type_cmp( const void *a, const void *b )
 {
     return wcscmp( a, ((const struct gen_type *)b)->name );
@@ -1109,6 +1414,7 @@ def main():
     out.append(RUNTIME)
     used_kinds = set(re.findall(r'gen_(?:un)?box_(\w+)\(', ''.join(bodies + member_bodies)))
     used_kinds |= set(re.findall(r'GEN_[AM]_(?:GET|PUT)\( \w+, \w+, \w+, \w+, (\w+) \)', ''.join(bodies + member_bodies)))
+    used_kinds |= set(re.findall(r'GEN_M_GET_DEFAULT\( \w+, \w+, \w+, \w+, (\w+),', ''.join(bodies + member_bodies)))
     for kind, ct in sorted({(BOXABLE.get(c), c) for c in BOXABLE}):
         if kind not in used_kinds: continue
         if ct in ('gen_Point', 'gen_Size', 'gen_Rect', 'gen_TimeSpan', 'gen_DateTime'):
@@ -1154,6 +1460,7 @@ def main():
         out.append('    { L"%s", %s, %d, %s },' % (full, 'L"%s"' % parent if parent else 'NULL', len(entries),
                                                   'gen_%s_ifaces' % full.replace('.', '_') if entries else 'NULL'))
     out.append('};')
+    out.append(g.markup_table())
     out.append(MEMBERS_TAIL)
     text = '\n'.join(out)
     # bodies of functions no table uses (an interface left out) are dropped by the compiler only if static & unused:

@@ -2890,6 +2890,147 @@ static void test_binding_helper(void)
     IUnknown_Release( (IUnknown *)helper );
 }
 
+static void test_generated_members(void)
+{
+    static const GUID IID_ITextBox8_ = {0x1eb6d027,0x0317,0x5c37,{0x8a,0xea,0xf7,0x47,0xae,0x7f,0x04,0x63}};
+    static const GUID IID_ISemanticZoom_ = {0x019fff21,0xece6,0x4fbc,{0xbf,0x40,0x89,0x38,0xd4,0x81,0x3e,0x27}};
+    typedef HRESULT (WINAPI *call_fn)( void *iface );
+    typedef HRESULT (WINAPI *get_bool_fn)( void *iface, boolean *value );
+    boolean can = TRUE, active = FALSE;
+    ITextBox *box;
+    HSTRING text;
+    void *box8, *zoom;
+
+    box = activate( L"Windows.UI.Xaml.Controls.TextBox", &IID_ITextBox );
+    OK( ITextBox_QueryInterface( box, &IID_ITextBox8_, &box8 ) );
+    OK( ITextBox_put_Text( box, hs( L"hello" ) ) );
+    OK( ((get_bool_fn)(*(void ***)box8)[7])( box8, &can ) );
+    CHECK( !can );
+    OK( ITextBox_SelectAll( box ) );
+    OK( ((call_fn)(*(void ***)box8)[20])( box8 ) );   /* CutSelectionToClipboard */
+    OK( ITextBox_get_Text( box, &text ) );
+    CHECK( !wcscmp( raw( text ), L"" ) );
+    OK( ((get_bool_fn)(*(void ***)box8)[7])( box8, &can ) );
+    CHECK( can );
+    OK( ((call_fn)(*(void ***)box8)[16])( box8 ) );   /* Undo */
+    OK( ITextBox_get_Text( box, &text ) );
+    CHECK( !wcscmp( raw( text ), L"hello" ) );
+    OK( ((get_bool_fn)(*(void ***)box8)[8])( box8, &can ) );
+    CHECK( can );
+    OK( ((call_fn)(*(void ***)box8)[17])( box8 ) );   /* Redo */
+    OK( ITextBox_get_Text( box, &text ) );
+    CHECK( !wcscmp( raw( text ), L"" ) );
+    OK( ((call_fn)(*(void ***)box8)[21])( box8 ) );   /* ClearUndoRedoHistory */
+    OK( ((get_bool_fn)(*(void ***)box8)[7])( box8, &can ) );
+    CHECK( !can );
+    IUnknown_Release( (IUnknown *)box8 );
+    ITextBox_Release( box );
+
+    zoom = activate( L"Windows.UI.Xaml.Controls.SemanticZoom", &IID_ISemanticZoom_ );
+    OK( ((get_bool_fn)(*(void ***)zoom)[10])( zoom, &active ) );
+    CHECK( active );
+    OK( ((call_fn)(*(void ***)zoom)[18])( zoom ) );   /* ToggleActiveView */
+    OK( ((get_bool_fn)(*(void ***)zoom)[10])( zoom, &active ) );
+    CHECK( !active );
+    IUnknown_Release( (IUnknown *)zoom );
+}
+
+static void test_picker_flyouts(void)
+{
+    static const GUID IID_IListPickerFlyout_ = {0x0f0cb9d7,0xe5f3,0x45e6,{0x90,0x63,0xff,0x7b,0xbb,0x19,0x3c,0x47}};
+    static const GUID IID_IPickerFlyout_ = {0xa336ffdb,0x08d9,0x43e6,{0x94,0x4e,0xf2,0xe5,0xc7,0xce,0xe6,0x30}};
+    typedef HRESULT (WINAPI *show_fn)( void *iface, IInspectable *target, IInspectable **op );
+    typedef HRESULT (WINAPI *results_fn)( void *iface, void *result );
+    IVectorView_IInspectable *view = NULL;
+    IInspectable *flyout, *op = NULL;
+    AsyncStatus status = Started;
+    boolean picked = TRUE;
+    IAsyncInfo *info;
+    UINT32 size = 1;
+    void *iface;
+
+    flyout = activate( L"Windows.UI.Xaml.Controls.ListPickerFlyout", &IID_IInspectable );
+    OK( IInspectable_QueryInterface( flyout, &IID_IListPickerFlyout_, &iface ) );
+    OK( ((show_fn)(*(void ***)iface)[25])( iface, NULL, &op ) );
+    CHECK( op != NULL );
+    OK( IInspectable_QueryInterface( op, &IID_IAsyncInfo, (void **)&info ) );
+    OK( IAsyncInfo_get_Status( info, &status ) );
+    CHECK( status == Completed );
+    IAsyncInfo_Release( info );
+    OK( ((results_fn)(*(void ***)op)[8])( op, &view ) );
+    CHECK( view != NULL );
+    if (view)
+    {
+        OK( IVectorView_IInspectable_get_Size( view, &size ) );
+        CHECK( size == 0 );
+        IVectorView_IInspectable_Release( view );
+    }
+    IInspectable_Release( op );
+    IUnknown_Release( (IUnknown *)iface );
+    IInspectable_Release( flyout );
+
+    flyout = activate( L"Windows.UI.Xaml.Controls.PickerFlyout", &IID_IInspectable );
+    OK( IInspectable_QueryInterface( flyout, &IID_IPickerFlyout_, &iface ) );
+    OK( ((show_fn)(*(void ***)iface)[12])( iface, NULL, &op ) );
+    OK( ((results_fn)(*(void ***)op)[8])( op, &picked ) );
+    CHECK( !picked );
+    IInspectable_Release( op );
+    IUnknown_Release( (IUnknown *)iface );
+    IInspectable_Release( flyout );
+}
+
+static void test_menu_flyout(void)
+{
+    static const GUID IID_IMenuFlyout_ = {0xad3210f1,0x985b,0x4171,{0xbb,0xba,0x67,0xbc,0xc7,0x29,0x64,0x9b}};
+    static const GUID IID_IMenuFlyoutItem_ = {0x160775cf,0xb598,0x44af,{0xa4,0x88,0xc3,0xce,0x2a,0xf6,0xd3,0xf0}};
+    static const GUID IID_IMenuFlyoutSubItem_ = {0xe5386550,0xfe2c,0x43e2,{0xa7,0x3f,0x62,0x16,0x8f,0x61,0x99,0x73}};
+    typedef HRESULT (WINAPI *get_object_fn)( void *iface, IInspectable **value );
+    typedef HRESULT (WINAPI *get_string_fn)( void *iface, HSTRING *value );
+    IVector_IInspectable *items = NULL, *sub_items = NULL;
+    IXamlReaderStatics *reader;
+    IInspectable *object = NULL, *item = NULL;
+    void *menu, *iface;
+    HSTRING text = NULL;
+    UINT32 size = 0;
+
+    OK( RoGetActivationFactory( hs( L"Windows.UI.Xaml.Markup.XamlReader" ), &IID_IXamlReaderStatics, (void **)&reader ) );
+    OK( IXamlReaderStatics_Load( reader, hs(
+        L"<MenuFlyout xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'>"
+        L"<MenuFlyoutItem Text='Open'/><MenuFlyoutSeparator/><ToggleMenuFlyoutItem Text='Bold' IsChecked='True'/>"
+        L"<MenuFlyoutSubItem Text='More'><MenuFlyoutItem Text='Deep'/></MenuFlyoutSubItem></MenuFlyout>" ), &object ) );
+    IXamlReaderStatics_Release( reader );
+    CHECK( object != NULL );
+    if (!object) return;
+    OK( IInspectable_GetRuntimeClassName( object, &text ) );
+    CHECK( !wcscmp( raw( text ), L"Windows.UI.Xaml.Controls.MenuFlyout" ) );
+    OK( IInspectable_QueryInterface( object, &IID_IMenuFlyout_, &menu ) );
+    OK( ((get_object_fn)(*(void ***)menu)[6])( menu, (IInspectable **)&items ) );
+    CHECK( items != NULL );
+    if (items)
+    {
+        OK( IVector_IInspectable_get_Size( items, &size ) );
+        CHECK( size == 4 );
+        OK( IVector_IInspectable_GetAt( items, 0, &item ) );
+        OK( IInspectable_QueryInterface( item, &IID_IMenuFlyoutItem_, &iface ) );
+        OK( ((get_string_fn)(*(void ***)iface)[6])( iface, &text ) );
+        CHECK( !wcscmp( raw( text ), L"Open" ) );
+        IUnknown_Release( (IUnknown *)iface );
+        IInspectable_Release( item );
+        OK( IVector_IInspectable_GetAt( items, 3, &item ) );
+        OK( IInspectable_QueryInterface( item, &IID_IMenuFlyoutSubItem_, &iface ) );
+        OK( ((get_object_fn)(*(void ***)iface)[6])( iface, (IInspectable **)&sub_items ) );
+        size = 0;
+        if (sub_items) IVector_IInspectable_get_Size( sub_items, &size );
+        CHECK( size == 1 );
+        if (sub_items) IVector_IInspectable_Release( sub_items );
+        IUnknown_Release( (IUnknown *)iface );
+        IInspectable_Release( item );
+        IVector_IInspectable_Release( items );
+    }
+    IUnknown_Release( (IUnknown *)menu );
+    IInspectable_Release( object );
+}
+
 int main( int argc, char **argv )
 {
     int port = argc > 1 ? atoi( argv[1] ) : 0;
@@ -2918,6 +3059,9 @@ int main( int argc, char **argv )
         printf( "api information\n" ); test_api_information();
         printf( "text inlines\n" ); test_text_inlines();
         printf( "binding helper\n" ); test_binding_helper();
+        printf( "generated members\n" ); test_generated_members();
+        printf( "picker flyouts\n" ); test_picker_flyouts();
+        printf( "menu flyout\n" ); test_menu_flyout();
         printf( "%d checks, %d failures\n", checks, failures );
         return failures != 0;
     }

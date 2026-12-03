@@ -41,9 +41,11 @@ def main():
     for n, i in sorted(w.types.items()):
         if not n.startswith('Windows.UI.Xaml.') or w.kind(i) != 'runtimeclass': continue
         c = chain(n)
-        if 'Windows.UI.Xaml.FrameworkElement' not in c: continue
+        if 'Windows.UI.Xaml.FrameworkElement' not in c and 'Windows.UI.Xaml.Controls.Primitives.FlyoutBase' not in c:
+            continue
         if ('RuntimeClass_' + n.replace('.', '_')) in main_c or ('L"%s"' % n) in main_c: continue
-        if 'Windows.UI.Xaml.Controls.Primitives.Selector' in c: kind = 'GENERIC_SELECTOR'
+        if 'Windows.UI.Xaml.Controls.Primitives.FlyoutBase' in c: kind = 'GENERIC_FLYOUT'
+        elif 'Windows.UI.Xaml.Controls.Primitives.Selector' in c: kind = 'GENERIC_SELECTOR'
         elif 'Windows.UI.Xaml.Controls.ItemsControl' in c: kind = 'GENERIC_ITEMS'
         elif 'Windows.UI.Xaml.Controls.ContentControl' in c: kind = 'GENERIC_CONTENT'
         elif 'Windows.UI.Xaml.Controls.Panel' in c: kind = 'GENERIC_PANEL'
