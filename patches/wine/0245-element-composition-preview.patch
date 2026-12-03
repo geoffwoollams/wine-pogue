@@ -1,0 +1,382 @@
+Subject: windows.ui.xaml: ElementCompositionPreview
+
+WinUI 2 and apps animate elements through their composition Visuals: each element gets a ContainerVisual of the shared Compositor (the same one each time), with its child visual, implicit show/hide animations, translation flag, and the ScrollViewer manipulation (Translation, Pan, Scale, CenterPoint, Zoom) and pointer position (Position) property sets. The XAML renderer doesn't draw these visuals.
+
+diff --git a/dlls/windows.ui.xaml/Makefile.in b/dlls/windows.ui.xaml/Makefile.in
+--- a/dlls/windows.ui.xaml/Makefile.in
++++ b/dlls/windows.ui.xaml/Makefile.in
+@@ -14,6 +14,7 @@ SOURCES = \
+ 	collection.c \
+ 	commandbar.c \
+ 	composable.c \
++	composition_preview.c \
+ 	composition.c \
+ 	data.c \
+ 	color_helper.c \
+diff --git a/dlls/windows.ui.xaml/classes.idl b/dlls/windows.ui.xaml/classes.idl
+--- a/dlls/windows.ui.xaml/classes.idl
++++ b/dlls/windows.ui.xaml/classes.idl
+@@ -1244,6 +1244,15 @@ namespace Windows.UI.Xaml.Shapes {
+     runtimeclass Shape;
+ }
+ 
++/* composition_preview.c */
++namespace Windows.UI.Xaml.Hosting {
++    [activatable(Windows.Foundation.UniversalApiContract, 1.0), contract(Windows.Foundation.UniversalApiContract, 1.0)]
++    runtimeclass ElementCompositionPreview
++    {
++        [default] interface IInspectable;
++    }
++}
++
+ /* do_collection.c */
+ namespace Windows.UI.Xaml {
+     [activatable(Windows.Foundation.UniversalApiContract, 1.0), contract(Windows.Foundation.UniversalApiContract, 1.0)]
+diff --git a/dlls/windows.ui.xaml/composition_preview.c b/dlls/windows.ui.xaml/composition_preview.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.ui.xaml/composition_preview.c
+@@ -0,0 +1,318 @@
++/* Windows.UI.Xaml.Hosting.ElementCompositionPreview: an element's composition visual
++ *
++ * WinUI 2 and apps animate elements through their Visuals (implicit show/hide animations, translation, shadows,
++ * pointer-driven effects). Each element gets a ContainerVisual of the shared Compositor, kept with its child visual,
++ * implicit animations and property sets. The XAML renderer doesn't draw composition trees, so these change nothing
++ * on screen, but the calls work and what was set reads back.
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++#include "roapi.h"
++#include "wine/list.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(xaml);
++
++static const GUID IID_ICompositor_local = {0xb403ca50,0x7f8c,0x4e83,{0x98,0x5f,0xcc,0x45,0x06,0x00,0x36,0xd8}};
++static const GUID IID_IVisual_local = {0x117e202d,0xa859,0x4c89,{0x87,0x3b,0xc2,0xaa,0x56,0x67,0x88,0xe3}};
++static const GUID IID_IElementCompositionPreviewStatics_local = {0x08c92b38,0xec99,0x4c55,{0xbc,0x85,0xa1,0xc1,0x80,0xb2,0x76,0x46}};
++static const GUID IID_IElementCompositionPreviewStatics2_local = {0x24148fbb,0x23d6,0x4f37,{0xba,0x0c,0x07,0x33,0xe7,0x99,0x72,0x2d}};
++static const GUID IID_IElementCompositionPreviewStatics3_local = {0x843bc4c3,0xc105,0x59fe,{0xa3,0xd1,0x37,0x3c,0x1d,0x3e,0x6f,0xbc}};
++
++struct element_composition
++{
++    struct list entry;
++    IUnknown *identity;     /* the element (referenced: its visual lives as long) */
++    IInspectable *visual, *child, *show, *hide, *pointer_set, *scroll_set;
++    boolean translation;
++};
++
++static struct list elements = LIST_INIT( elements );
++static IInspectable *compositor;
++static CRITICAL_SECTION preview_cs;
++static CRITICAL_SECTION_DEBUG preview_cs_debug =
++{
++    0, 0, &preview_cs,
++    { &preview_cs_debug.ProcessLocksList, &preview_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": preview_cs") }
++};
++static CRITICAL_SECTION preview_cs = { &preview_cs_debug, -1, 0, 0, 0, 0 };
++
++typedef HRESULT (WINAPI *create_fn)( void *, IInspectable ** );
++typedef struct { FLOAT X, Y, Z; } vector3;
++
++/* the compositor's ICompositor, made once */
++static void *get_compositor(void)
++{
++    HSTRING_HEADER header;
++    HSTRING name;
++    void *iface = NULL;
++
++    if (!compositor)
++    {
++        IInspectable *created;
++        WindowsCreateStringReference( L"Windows.UI.Composition.Compositor", 33, &header, &name );
++        if (FAILED(RoActivateInstance( name, &created ))) return NULL;
++        if (InterlockedCompareExchangePointer( (void **)&compositor, created, NULL )) IInspectable_Release( created );
++    }
++    IInspectable_QueryInterface( compositor, &IID_ICompositor_local, &iface );
++    if (iface) IUnknown_Release( (IUnknown *)iface );   /* the compositor holds it */
++    return iface;
++}
++
++/* the element's entry, made when asked for */
++static struct element_composition *element_entry( IInspectable *element )
++{
++    struct element_composition *entry;
++    IUnknown *identity;
++
++    if (!element || FAILED(IInspectable_QueryInterface( element, &IID_IUnknown, (void **)&identity ))) return NULL;
++    LIST_FOR_EACH_ENTRY( entry, &elements, struct element_composition, entry )
++    {
++        if (entry->identity != identity) continue;
++        IUnknown_Release( identity );
++        return entry;
++    }
++    if (!(entry = calloc( 1, sizeof(*entry) )))
++    {
++        IUnknown_Release( identity );
++        return NULL;
++    }
++    entry->identity = identity;
++    list_add_tail( &elements, &entry->entry );
++    return entry;
++}
++
++static HRESULT property_set_create( IInspectable **out )
++{
++    void *comp = get_compositor();
++    if (!comp) return E_FAIL;
++    return ((create_fn)(*(void ***)comp)[18])( comp, out );   /* CreatePropertySet */
++}
++
++static void insert_vector3( IInspectable *set, const WCHAR *name, float x, float y, float z )
++{
++    typedef HRESULT (WINAPI *insert_fn)( void *, HSTRING, vector3 );
++    HSTRING_HEADER header;
++    HSTRING str;
++    vector3 v = { x, y, z };
++
++    WindowsCreateStringReference( name, wcslen( name ), &header, &str );
++    ((insert_fn)(*(void ***)set)[12])( set, str, v );   /* InsertVector3 */
++}
++
++static void insert_scalar( IInspectable *set, const WCHAR *name, float value )
++{
++    typedef HRESULT (WINAPI *insert_fn)( void *, HSTRING, FLOAT );
++    HSTRING_HEADER header;
++    HSTRING str;
++
++    WindowsCreateStringReference( name, wcslen( name ), &header, &str );
++    ((insert_fn)(*(void ***)set)[10])( set, str, value );   /* InsertScalar */
++}
++
++static void set_object( IInspectable **field, IInspectable *value )
++{
++    if (value) IInspectable_AddRef( value );
++    if (*field) IInspectable_Release( *field );
++    *field = value;
++}
++
++/* ---- the statics ---- */
++
++static HRESULT WINAPI preview_GetElementVisual( void *iface, IInspectable *element, IInspectable **value )
++{
++    struct element_composition *entry;
++    HRESULT hr = S_OK;
++
++    TRACE( "element %p.\n", element );
++    *value = NULL;
++    if (!element) return E_INVALIDARG;
++    EnterCriticalSection( &preview_cs );
++    if (!(entry = element_entry( element ))) hr = E_OUTOFMEMORY;
++    else if (!entry->visual)
++    {
++        void *comp = get_compositor();
++        IInspectable *container;
++
++        if (!comp) hr = E_FAIL;
++        else if (SUCCEEDED(hr = ((create_fn)(*(void ***)comp)[9])( comp, &container )))   /* CreateContainerVisual */
++        {
++            hr = IInspectable_QueryInterface( container, &IID_IVisual_local, (void **)&entry->visual );
++            IInspectable_Release( container );
++        }
++    }
++    if (SUCCEEDED(hr)) IInspectable_AddRef( (*value = entry->visual) );
++    LeaveCriticalSection( &preview_cs );
++    return hr;
++}
++
++static HRESULT WINAPI preview_GetElementChildVisual( void *iface, IInspectable *element, IInspectable **value )
++{
++    struct element_composition *entry;
++
++    *value = NULL;
++    EnterCriticalSection( &preview_cs );
++    if ((entry = element_entry( element )) && (*value = entry->child)) IInspectable_AddRef( *value );
++    LeaveCriticalSection( &preview_cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI preview_SetElementChildVisual( void *iface, IInspectable *element, IInspectable *visual )
++{
++    struct element_composition *entry;
++
++    TRACE( "element %p, visual %p.\n", element, visual );
++    EnterCriticalSection( &preview_cs );
++    if ((entry = element_entry( element ))) set_object( &entry->child, visual );
++    LeaveCriticalSection( &preview_cs );
++    return entry ? S_OK : E_INVALIDARG;
++}
++
++/* the scroll viewer's manipulation: Translation, Pan, Scale and CenterPoint, at rest */
++static HRESULT WINAPI preview_GetScrollViewerManipulationPropertySet( void *iface, IInspectable *viewer, IInspectable **value )
++{
++    struct element_composition *entry;
++    HRESULT hr = S_OK;
++
++    *value = NULL;
++    EnterCriticalSection( &preview_cs );
++    if (!(entry = element_entry( viewer ))) hr = E_INVALIDARG;
++    else if (!entry->scroll_set && SUCCEEDED(hr = property_set_create( &entry->scroll_set )))
++    {
++        insert_vector3( entry->scroll_set, L"Translation", 0, 0, 0 );
++        insert_vector3( entry->scroll_set, L"Pan", 0, 0, 0 );
++        insert_vector3( entry->scroll_set, L"Scale", 1, 1, 1 );
++        insert_vector3( entry->scroll_set, L"CenterPoint", 0, 0, 0 );
++        insert_scalar( entry->scroll_set, L"Zoom", 1 );
++    }
++    if (SUCCEEDED(hr)) IInspectable_AddRef( (*value = entry->scroll_set) );
++    LeaveCriticalSection( &preview_cs );
++    return hr;
++}
++
++static HRESULT WINAPI preview_SetImplicitShowAnimation( void *iface, IInspectable *element, IInspectable *animation )
++{
++    struct element_composition *entry;
++    EnterCriticalSection( &preview_cs );
++    if ((entry = element_entry( element ))) set_object( &entry->show, animation );
++    LeaveCriticalSection( &preview_cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI preview_SetImplicitHideAnimation( void *iface, IInspectable *element, IInspectable *animation )
++{
++    struct element_composition *entry;
++    EnterCriticalSection( &preview_cs );
++    if ((entry = element_entry( element ))) set_object( &entry->hide, animation );
++    LeaveCriticalSection( &preview_cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI preview_SetIsTranslationEnabled( void *iface, IInspectable *element, boolean value )
++{
++    struct element_composition *entry;
++    EnterCriticalSection( &preview_cs );
++    if ((entry = element_entry( element ))) entry->translation = value;
++    LeaveCriticalSection( &preview_cs );
++    return S_OK;
++}
++
++/* the pointer's position over the element: Position, at the origin until it moves */
++static HRESULT WINAPI preview_GetPointerPositionPropertySet( void *iface, IInspectable *element, IInspectable **value )
++{
++    struct element_composition *entry;
++    HRESULT hr = S_OK;
++
++    *value = NULL;
++    EnterCriticalSection( &preview_cs );
++    if (!(entry = element_entry( element ))) hr = E_INVALIDARG;
++    else if (!entry->pointer_set && SUCCEEDED(hr = property_set_create( &entry->pointer_set )))
++        insert_vector3( entry->pointer_set, L"Position", 0, 0, 0 );
++    if (SUCCEEDED(hr)) IInspectable_AddRef( (*value = entry->pointer_set) );
++    LeaveCriticalSection( &preview_cs );
++    return hr;
++}
++
++/* AppWindow content: secondary windows aren't made here, so there is none */
++static HRESULT WINAPI preview_SetAppWindowContent( void *iface, IInspectable *window, IInspectable *content )
++{
++    FIXME( "window %p, content %p: no AppWindow content.\n", window, content );
++    return S_OK;
++}
++
++static HRESULT WINAPI preview_GetAppWindowContent( void *iface, IInspectable *window, IInspectable **value )
++{
++    *value = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI preview_QueryInterface( void *iface, REFIID iid, void **out );
++static ULONG WINAPI preview_AddRef( void *iface ) { return 2; }
++static ULONG WINAPI preview_Release( void *iface ) { return 1; }
++static HRESULT WINAPI preview_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI preview_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    return WindowsCreateString( L"Windows.UI.Xaml.Hosting.ElementCompositionPreview", 49, name );
++}
++static HRESULT WINAPI preview_GetTrustLevel( void *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++static HRESULT WINAPI preview_ActivateInstance( void *iface, IInspectable **instance ) { return E_NOTIMPL; }
++
++#define PREVIEW_HEAD preview_QueryInterface, preview_AddRef, preview_Release, preview_GetIids, preview_GetRuntimeClassName, preview_GetTrustLevel
++
++/* implements Windows.UI.Xaml.Hosting.IElementCompositionPreviewStatics */
++static const void *const statics_vtbl[] =
++{
++    PREVIEW_HEAD, preview_GetElementVisual, preview_GetElementChildVisual, preview_SetElementChildVisual,
++    preview_GetScrollViewerManipulationPropertySet,
++};
++
++/* implements Windows.UI.Xaml.Hosting.IElementCompositionPreviewStatics2 */
++static const void *const statics2_vtbl[] =
++{
++    PREVIEW_HEAD, preview_SetImplicitShowAnimation, preview_SetImplicitHideAnimation, preview_SetIsTranslationEnabled,
++    preview_GetPointerPositionPropertySet,
++};
++
++/* implements Windows.UI.Xaml.Hosting.IElementCompositionPreviewStatics3 */
++static const void *const statics3_vtbl[] = { PREVIEW_HEAD, preview_SetAppWindowContent, preview_GetAppWindowContent };
++
++static const void *const factory_vtbl[] = { PREVIEW_HEAD, preview_ActivateInstance };
++
++static struct { const void *const *factory, *const *statics, *const *statics2, *const *statics3; } preview =
++{
++    factory_vtbl, statics_vtbl, statics2_vtbl, statics3_vtbl,
++};
++
++static HRESULT WINAPI preview_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IActivationFactory ))
++        *out = &preview.factory;
++    else if (IsEqualGUID( iid, &IID_IElementCompositionPreviewStatics_local )) *out = &preview.statics;
++    else if (IsEqualGUID( iid, &IID_IElementCompositionPreviewStatics2_local )) *out = &preview.statics2;
++    else if (IsEqualGUID( iid, &IID_IElementCompositionPreviewStatics3_local )) *out = &preview.statics3;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    return S_OK;
++}
++
++IActivationFactory *element_composition_preview_factory = (IActivationFactory *)&preview.factory;
+diff --git a/dlls/windows.ui.xaml/main.c b/dlls/windows.ui.xaml/main.c
+--- a/dlls/windows.ui.xaml/main.c
++++ b/dlls/windows.ui.xaml/main.c
+@@ -224,6 +224,8 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
+     if (!wcscmp( buffer, L"Windows.UI.Xaml.DependencyObject" ))
+         IActivationFactory_QueryInterface( dependency_object_factory, &IID_IActivationFactory, (void **)factory );
+ 
++    if (!wcscmp( buffer, L"Windows.UI.Xaml.Hosting.ElementCompositionPreview" ))
++        IActivationFactory_QueryInterface( element_composition_preview_factory, &IID_IActivationFactory, (void **)factory );
+     if (!wcscmp( buffer, L"Windows.UI.Xaml.DependencyObjectCollection" ))
+         IActivationFactory_QueryInterface( dependency_object_collection_factory, &IID_IActivationFactory, (void **)factory );
+     if (!wcscmp( buffer, L"Windows.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer" ))
+diff --git a/dlls/windows.ui.xaml/private.h b/dlls/windows.ui.xaml/private.h
+--- a/dlls/windows.ui.xaml/private.h
++++ b/dlls/windows.ui.xaml/private.h
+@@ -253,7 +253,8 @@ BOOL element_is_local_property( IInspectable *target, const WCHAR *name );
+ extern IActivationFactory *framework_element_automation_peer_factory;
+ extern IActivationFactory *peer_generated_factory( const WCHAR *name );
+ extern IActivationFactory *struct_helper_factory( const WCHAR *name );
+-extern IActivationFactory *dependency_object_collection_factory;   /* do_collection.c */   /* struct_helpers.c */   /* peer.c, peer_gen.c */
++extern IActivationFactory *dependency_object_collection_factory;   /* do_collection.c */
++extern IActivationFactory *element_composition_preview_factory;   /* composition_preview.c */   /* struct_helpers.c */   /* peer.c, peer_gen.c */
+ 
+ /* pointer.c */
+ enum control_override   /* IControlOverrides' methods, in order */
