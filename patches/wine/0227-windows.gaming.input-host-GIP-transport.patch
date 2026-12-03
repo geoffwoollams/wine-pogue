@@ -1,0 +1,998 @@
+Subject: windows.gaming.input: GIP messages to Xbox controllers over USB, through the host, firmware never
+
+GipGameControllerProvider.SendMessage/SendReceiveMessage and LegacyGip SetHomeLedIntensity now reach the controller: a
+Unix side (Linux usbfs) takes the controller's GIP interface from xpad, sends the message with GIP framing (sequence
+numbers, acknowledgements, fragments), reads its answer, and gives the interface back after 3 s without messages.
+provider.c holds the controller's HID device meanwhile and rebinds the same provider when it comes back, so apps keep
+their controller objects. Firmware updates, power/reset, authentication and unknown system messages are always
+refused, and every packet is logged.
+
+diff --git a/dlls/windows.gaming.input/Makefile.in b/dlls/windows.gaming.input/Makefile.in
+--- a/dlls/windows.gaming.input/Makefile.in
++++ b/dlls/windows.gaming.input/Makefile.in
+@@ -1,4 +1,5 @@
+ MODULE = windows.gaming.input.dll
++UNIXLIB = windows.gaming.input.so
+ IMPORTS = combase uuid user32 dinput8 setupapi hid
+ 
+ SOURCES = \
+@@ -12,6 +13,8 @@ SOURCES = \
+ 	force_feedback.c \
+ 	gamepad.c \
+ 	gip.c \
++	gip_transport.c \
++	gip_unix.c \
+ 	main.c \
+ 	manager.c \
+ 	preview.c \
+diff --git a/dlls/windows.gaming.input/gip.c b/dlls/windows.gaming.input/gip.c
+--- a/dlls/windows.gaming.input/gip.c
++++ b/dlls/windows.gaming.input/gip.c
+@@ -30,9 +30,8 @@ WINE_DEFAULT_DEBUG_CHANNEL(input);
+  * that is a GIP device on Windows is wrapped in a GIP provider that answers for the interfaces every gamepad
+  * declares ([MS-GIPUSB]: IController, IGamepad, INavigationController).
+  *
+- * Nothing is ever sent to the controller through it. SendMessage and SendReceiveMessage log the message and
+- * fail with E_ACCESSDENIED; UpdateFirmwareAsync fails at once. Sending GIP messages (settings, and above all
+- * firmware) needs the controller's real protocol traffic, recorded on Windows, and its own review. */
++ * SendMessage and SendReceiveMessage go to the controller through the host (gip_transport.c), which refuses
++ * firmware, power and unknown system messages; UpdateFirmwareAsync fails at once: firmware is never written. */
+ 
+ /* Microsoft's controllers that are GIP devices over USB (on Bluetooth they are HID devices instead) */
+ static const UINT16 gip_usb_products[] =
+@@ -153,25 +152,29 @@ static void log_message( const char *what, GipMessageClass message_class, BYTE m
+     for (i = 0; i < size && i < 64; i++) len += sprintf( hex + len, "%02x ", data[i] );
+     if (size > 64) strcpy( hex + len, "..." );
+     else hex[len] = 0;
+-    FIXME( "%s blocked: class %d, message %#x, %u bytes: %s\n", what, message_class, message_id, size, hex );
++    FIXME( "%s: class %d, message %#x, %u bytes: %s\n", what, message_class, message_id, size, hex );
+ }
+ 
+ static HRESULT WINAPI gip_SendMessage( IGipGameControllerProvider *iface, GipMessageClass message_class, BYTE message_id,
+                                        UINT32 size, BYTE *buffer )
+ {
++    struct gip_provider *impl = impl_from_IGipGameControllerProvider( iface );
++
+     TRACE( "iface %p.\n", iface );
+     log_message( "SendMessage", message_class, message_id, size, buffer );
+-    return E_ACCESSDENIED;
++    return gip_device_send( impl->device, message_class, message_id, buffer, size, NULL, 0 );
+ }
+ 
+ static HRESULT WINAPI gip_SendReceiveMessage( IGipGameControllerProvider *iface, GipMessageClass message_class,
+                                               BYTE message_id, UINT32 request_size, BYTE *request,
+                                               UINT32 response_size, BYTE *response )
+ {
++    struct gip_provider *impl = impl_from_IGipGameControllerProvider( iface );
++
+     TRACE( "iface %p, response_size %u.\n", iface, response_size );
+     log_message( "SendReceiveMessage", message_class, message_id, request_size, request );
+     if (response && response_size) memset( response, 0, response_size );
+-    return E_ACCESSDENIED;
++    return gip_device_send( impl->device, message_class, message_id, request, request_size, response, response_size );
+ }
+ 
+ static HRESULT WINAPI gip_UpdateFirmwareAsync( IGipGameControllerProvider *iface, __x_ABI_CWindows_CStorage_CStreams_CIInputStream *image,
+diff --git a/dlls/windows.gaming.input/gip_transport.c b/dlls/windows.gaming.input/gip_transport.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.gaming.input/gip_transport.c
+@@ -0,0 +1,392 @@
++/* GIP messages to Xbox controllers over USB, through the host
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++#include "gip_unix.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(input);
++
++/* On Windows the GIP driver (xboxgip.sys) owns the controller and apps send it GIP messages through
++ * GipGameControllerProvider. Under Linux the host's driver (xpad) owns it, so a message is sent by taking the
++ * controller's GIP interface from xpad for a moment (the controller's USB node, made accessible by the udev rule in
++ * docs/xbox-accessories.md), sending it and reading the answer, and giving the interface back to xpad once the app
++ * has sent nothing for a few seconds. Meanwhile the controller's HID device disappears from Wine and comes back:
++ * provider.c holds it, so that apps keep the same controller.
++ *
++ * What may be sent: the app's own (vendor) messages, which carry settings such as button remapping and profiles, and
++ * the system messages that read or set harmless things (metadata, LED, extended device information). Firmware
++ * updates, power and reset commands, authentication, and unknown system messages are refused: a failed firmware
++ * update can leave a controller unusable, and "stop" left one silent until it was plugged in again. Every message
++ * sent and received is logged. */
++
++#define GIP_FLAG_FRAGMENT       0x80
++#define GIP_FLAG_INIT_FRAGMENT  0x40
++#define GIP_FLAG_SYSTEM         0x20
++#define GIP_FLAG_ACK            0x10
++
++#define GIP_CMD_ACKNOWLEDGE  0x01
++#define GIP_CMD_INPUT        0x20
++
++#define GIP_PACKET_SIZE      64
++#define GIP_IDLE_RELEASE_MS  3000
++
++struct gip_session
++{
++    struct list entry;
++    UINT16 vendor, product;
++    char serial[64];
++    WCHAR device_path[MAX_PATH];   /* the Wine provider's, held while the interface is ours */
++    INT32 fd;
++    BYTE ep_in, ep_out;
++    BOOL claimed;
++    BYTE seq[256];
++    HANDLE idle_timer;
++};
++
++static struct list sessions = LIST_INIT( sessions );
++static CRITICAL_SECTION gip_cs;
++static CRITICAL_SECTION_DEBUG gip_cs_debug =
++{
++    0, 0, &gip_cs,
++    { &gip_cs_debug.ProcessLocksList, &gip_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": gip_cs") }
++};
++static CRITICAL_SECTION gip_cs = { &gip_cs_debug, -1, 0, 0, 0, 0 };
++
++static BOOL unix_ready(void)
++{
++    static LONG state;   /* 0 unknown, 1 ready, 2 unavailable */
++
++    if (!state) InterlockedCompareExchange( &state, __wine_init_unix_call() ? 2 : 1, 0 );
++    return state == 1;
++}
++
++/* system messages that may be sent: the ones that read the device or set something harmless */
++static BOOL gip_system_message_allowed( BYTE message_id )
++{
++    switch (message_id)
++    {
++    case 0x04:   /* metadata request */
++    case 0x09:   /* rumble */
++    case 0x0a:   /* LED */
++    case 0x1e:   /* extended commands: serial number, capabilities */
++        return TRUE;
++    default:     /* 0x05 power and reset, 0x06 authentication, 0x0c firmware, and anything unknown */
++        return FALSE;
++    }
++}
++
++BOOL gip_message_allowed( GipMessageClass message_class, BYTE message_id )
++{
++    if (message_class != GipMessageClass_Command) return TRUE;   /* the app's own messages: settings */
++    return gip_system_message_allowed( message_id );
++}
++
++static void log_packet( const char *what, const BYTE *data, UINT32 size )
++{
++    char hex[3 * GIP_PACKET_SIZE + 4];
++    UINT32 i, len = 0;
++
++    for (i = 0; i < size && i < GIP_PACKET_SIZE; i++) len += sprintf( hex + len, "%02x ", data[i] );
++    hex[len] = 0;
++    FIXME( "GIP %s %s\n", what, hex );
++}
++
++static UINT32 put_varint( BYTE *out, UINT32 value )
++{
++    UINT32 n = 0;
++    do
++    {
++        out[n] = value & 0x7f;
++        value >>= 7;
++        if (value) out[n] |= 0x80;
++        n++;
++    } while (value);
++    return n;
++}
++
++static BOOL get_varint( const BYTE *data, UINT32 size, UINT32 *pos, UINT32 *value )
++{
++    UINT32 shift = 0;
++
++    *value = 0;
++    while (*pos < size && shift < 32)
++    {
++        BYTE b = data[(*pos)++];
++        *value |= (b & 0x7f) << shift;
++        if (!(b & 0x80)) return TRUE;
++        shift += 7;
++    }
++    return FALSE;
++}
++
++static HRESULT transfer( struct gip_session *session, BYTE endpoint, BYTE *data, UINT32 size, UINT32 timeout, UINT32 *done )
++{
++    struct gip_io_params params = { .fd = session->fd, .endpoint = endpoint, .size = size, .data = (UINT_PTR)data, .timeout = timeout };
++
++    WINE_UNIX_CALL( unix_gip_transfer, &params );
++    if (params.done < 0) return HRESULT_FROM_WIN32( ERROR_TIMEOUT );
++    if (done) *done = params.done;
++    return S_OK;
++}
++
++static HRESULT write_packet( struct gip_session *session, BYTE type, BYTE flags, BYTE seq, const BYTE *payload, UINT32 len,
++                             const UINT32 *extra )
++{
++    BYTE packet[GIP_PACKET_SIZE];
++    UINT32 n = 0;
++
++    packet[n++] = type;
++    packet[n++] = flags;
++    packet[n++] = seq;
++    n += put_varint( packet + n, len );
++    if (extra) n += put_varint( packet + n, *extra );
++    if (n + len > sizeof(packet)) return E_INVALIDARG;
++    memcpy( packet + n, payload, len );
++    n += len;
++    log_packet( ">", packet, n );
++    return transfer( session, session->ep_out, packet, n, 1000, NULL );
++}
++
++static void send_ack( struct gip_session *session, BYTE type, BYTE flags, BYTE seq, UINT32 received, UINT32 remaining )
++{
++    BYTE ack[9] = { 0, type, flags & GIP_FLAG_SYSTEM, received, received >> 8, received >> 16, received >> 24,
++                    remaining, remaining >> 8 };
++    write_packet( session, GIP_CMD_ACKNOWLEDGE, GIP_FLAG_SYSTEM | (flags & 0x07), seq, ack, sizeof(ack), NULL );
++}
++
++/* one complete message from the controller (fragments reassembled), acknowledged when it asks for it */
++struct gip_message
++{
++    BYTE type, flags, seq;
++    UINT32 size;
++    BYTE data[4096];
++};
++
++static HRESULT read_message( struct gip_session *session, struct gip_message *msg, DWORD deadline )
++{
++    BYTE packet[GIP_PACKET_SIZE];
++    UINT32 done, pos, len, value, fragment_total = 0;
++    BOOL in_fragment = FALSE;
++    HRESULT hr;
++
++    for (;;)
++    {
++        DWORD now = GetTickCount();
++        if ((LONG)(deadline - now) <= 0) return HRESULT_FROM_WIN32( ERROR_TIMEOUT );
++        if (FAILED(hr = transfer( session, session->ep_in, packet, sizeof(packet), min( deadline - now, 100 ), &done ))) continue;
++        if (done < 4) continue;
++        pos = 3;
++        if (!get_varint( packet, done, &pos, &len )) continue;
++        if (packet[0] == GIP_CMD_INPUT && !(packet[1] & GIP_FLAG_SYSTEM)) continue;   /* input reports, 125 a second */
++        log_packet( "<", packet, done );
++
++        if (packet[1] & GIP_FLAG_FRAGMENT)
++        {
++            if (!get_varint( packet, done, &pos, &value )) continue;
++            if (packet[1] & GIP_FLAG_INIT_FRAGMENT)
++            {
++                in_fragment = TRUE;
++                fragment_total = value;
++                msg->type = packet[0];
++                msg->flags = packet[1] & ~(GIP_FLAG_FRAGMENT | GIP_FLAG_INIT_FRAGMENT);
++                msg->seq = packet[2];
++                msg->size = 0;
++            }
++            else if (!in_fragment || packet[0] != msg->type) continue;
++            if (!len)   /* the end */
++            {
++                if (packet[1] & GIP_FLAG_ACK) send_ack( session, packet[0], packet[1], packet[2], msg->size, 0 );
++                return S_OK;
++            }
++            if (pos + len > done || msg->size + len > sizeof(msg->data)) return E_FAIL;
++            memcpy( msg->data + msg->size, packet + pos, len );
++            msg->size += len;
++            if (packet[1] & GIP_FLAG_ACK)
++                send_ack( session, packet[0], packet[1], packet[2], msg->size,
++                          fragment_total > msg->size ? fragment_total - msg->size : 0 );
++            continue;
++        }
++
++        msg->type = packet[0];
++        msg->flags = packet[1];
++        msg->seq = packet[2];
++        msg->size = min( len, done - pos );
++        memcpy( msg->data, packet + pos, msg->size );
++        if (packet[1] & GIP_FLAG_ACK) send_ack( session, packet[0], packet[1], packet[2], msg->size, 0 );
++        return S_OK;
++    }
++}
++
++static void CALLBACK idle_release( void *param, BOOLEAN fired );
++
++static void session_release( struct gip_session *session )
++{
++    struct gip_fd_params params = { .fd = session->fd };
++
++    if (!session->claimed) return;
++    WINE_UNIX_CALL( unix_gip_release, &params );
++    session->claimed = FALSE;
++    TRACE( "%04x:%04x given back to the host's driver.\n", session->vendor, session->product );
++    provider_release_hold( session->device_path );
++}
++
++static void CALLBACK idle_release( void *param, BOOLEAN fired )
++{
++    struct gip_session *session = param;
++
++    EnterCriticalSection( &gip_cs );
++    session_release( session );
++    LeaveCriticalSection( &gip_cs );
++}
++
++static void session_touch( struct gip_session *session )
++{
++    if (session->idle_timer) DeleteTimerQueueTimer( NULL, session->idle_timer, NULL );
++    session->idle_timer = NULL;
++    CreateTimerQueueTimer( &session->idle_timer, NULL, idle_release, session, GIP_IDLE_RELEASE_MS, 0, WT_EXECUTEONLYONCE );
++}
++
++/* the controller's session, its GIP interface claimed from the host's driver */
++static struct gip_session *session_get( UINT16 vendor, UINT16 product, const char *serial, const WCHAR *device_path )
++{
++    struct gip_open_params open_params = { .vendor = vendor, .product = product };
++    struct gip_session *session;
++    struct gip_fd_params params;
++
++    if (!unix_ready()) return NULL;
++    LIST_FOR_EACH_ENTRY( session, &sessions, struct gip_session, entry )
++        if (session->vendor == vendor && session->product == product && !strcmp( session->serial, serial )) goto found;
++
++    lstrcpynA( open_params.serial, serial, sizeof(open_params.serial) );
++    if (WINE_UNIX_CALL( unix_gip_open, &open_params ) || open_params.fd == -1)
++    {
++        ERR( "controller %04x:%04x %s not found or not accessible.\n", vendor, product, serial );
++        return NULL;
++    }
++    if (!(session = calloc( 1, sizeof(*session) ))) return NULL;
++    session->vendor = vendor;
++    session->product = product;
++    lstrcpynA( session->serial, serial, sizeof(session->serial) );
++    session->fd = open_params.fd;
++    session->ep_in = open_params.ep_in;
++    session->ep_out = open_params.ep_out;
++    list_add_tail( &sessions, &session->entry );
++
++found:
++    lstrcpynW( session->device_path, device_path, MAX_PATH );
++    if (!session->claimed)
++    {
++        provider_hold( session->device_path );
++        params.fd = session->fd;
++        if (WINE_UNIX_CALL( unix_gip_claim, &params ))
++        {
++            provider_release_hold( session->device_path );
++            return NULL;
++        }
++        session->claimed = TRUE;
++        TRACE( "%04x:%04x %s claimed.\n", vendor, product, serial );
++    }
++    session_touch( session );
++    return session;
++}
++
++static HRESULT send_message( struct gip_session *session, BYTE type, BYTE flags, const BYTE *data, UINT32 size )
++{
++    UINT32 offset = 0, chunk, total = size;
++    struct gip_message ack;
++    BYTE seq;
++    HRESULT hr;
++
++    seq = session->seq[type] = session->seq[type] % 0xff + 1;
++    if (size <= GIP_PACKET_SIZE - 8)
++        hr = write_packet( session, type, flags, seq, data, size, NULL );
++    else
++    {
++        /* fragments: the first with the total size, the others with their offset, then an empty one */
++        for (hr = S_OK; SUCCEEDED(hr) && offset < size; offset += chunk)
++        {
++            chunk = min( size - offset, GIP_PACKET_SIZE - 12 );
++            hr = write_packet( session, type, flags | GIP_FLAG_FRAGMENT | (offset ? 0 : GIP_FLAG_INIT_FRAGMENT), seq,
++                               data + offset, chunk, offset ? &offset : &total );
++        }
++        if (SUCCEEDED(hr)) hr = write_packet( session, type, flags | GIP_FLAG_FRAGMENT, seq, NULL, 0, &total );
++    }
++    if (FAILED(hr) || !(flags & GIP_FLAG_ACK)) return hr;
++
++    /* the controller acknowledges it */
++    while (SUCCEEDED(hr = read_message( session, &ack, GetTickCount() + 500 )))
++        if (ack.type == GIP_CMD_ACKNOWLEDGE && ack.size >= 2 && ack.data[1] == type) break;
++    if (FAILED(hr)) WARN( "message %#x wasn't acknowledged.\n", type );
++    return S_OK;
++}
++
++static BYTE message_flags( GipMessageClass message_class )
++{
++    switch (message_class)
++    {
++    case GipMessageClass_Command: return GIP_FLAG_SYSTEM | GIP_FLAG_ACK;
++    case GipMessageClass_LowLatency: return 0;
++    default: return GIP_FLAG_ACK;
++    }
++}
++
++/* send a message to the controller and, with response, wait for its answer (the same message id and class) */
++HRESULT gip_transport_send( UINT16 vendor, UINT16 product, const char *serial, const WCHAR *device_path,
++                            GipMessageClass message_class, BYTE message_id, const BYTE *data, UINT32 size,
++                            BYTE *response, UINT32 response_size )
++{
++    BYTE flags = message_flags( message_class );
++    struct gip_session *session;
++    struct gip_message *msg;
++    DWORD deadline;
++    HRESULT hr;
++
++    if (!gip_message_allowed( message_class, message_id ))
++    {
++        FIXME( "GIP class %d message %#x refused: firmware, power and unknown system messages are never sent.\n",
++               message_class, message_id );
++        return E_ACCESSDENIED;
++    }
++
++    EnterCriticalSection( &gip_cs );
++    if (!(session = session_get( vendor, product, serial, device_path )))
++    {
++        LeaveCriticalSection( &gip_cs );
++        return HRESULT_FROM_WIN32( ERROR_DEVICE_NOT_CONNECTED );
++    }
++    hr = send_message( session, message_id, flags, data, size );
++    if (SUCCEEDED(hr) && response && (msg = malloc( sizeof(*msg) )))
++    {
++        memset( response, 0, response_size );
++        deadline = GetTickCount() + 2000;
++        while (SUCCEEDED(hr = read_message( session, msg, deadline )))
++        {
++            if (msg->type != message_id || (msg->flags & GIP_FLAG_SYSTEM) != (flags & GIP_FLAG_SYSTEM)) continue;
++            memcpy( response, msg->data, min( msg->size, response_size ) );
++            break;
++        }
++        free( msg );
++    }
++    session_touch( session );
++    LeaveCriticalSection( &gip_cs );
++    return hr;
++}
+diff --git a/dlls/windows.gaming.input/gip_unix.c b/dlls/windows.gaming.input/gip_unix.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.gaming.input/gip_unix.c
+@@ -0,0 +1,213 @@
++/* windows.gaming.input's Unix side: raw USB access to a GIP controller (Linux usbfs)
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <strings.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <unistd.h>
++#include <dirent.h>
++#include <sys/ioctl.h>
++#ifdef __linux__
++#include <linux/usbdevice_fs.h>
++#endif
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++
++#include "wine/debug.h"
++#include "gip_unix.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(input);
++
++#ifdef __linux__
++
++static BOOL read_sysfs( const char *dir, const char *name, char *buf, size_t size )
++{
++    char path[512];
++    size_t len;
++    FILE *file;
++
++    snprintf( path, sizeof(path), "%s/%s", dir, name );
++    if (!(file = fopen( path, "r" ))) return FALSE;
++    len = fread( buf, 1, size - 1, file );
++    fclose( file );
++    buf[len] = 0;
++    while (len && (buf[len - 1] == '\n' || buf[len - 1] == ' ')) buf[--len] = 0;
++    return TRUE;
++}
++
++/* interface 0's interrupt endpoints, from its ep_XX folders (ep_02, ep_82) */
++static void find_endpoints( const char *dev, const char *name, BYTE *in, BYTE *out )
++{
++    char path[700], type[32];
++    struct dirent *entry;
++    DIR *dir;
++
++    *in = 0x82;
++    *out = 0x02;
++    snprintf( path, sizeof(path), "%s/%s:1.0", dev, name );
++    if (!(dir = opendir( path ))) return;
++    while ((entry = readdir( dir )))
++    {
++        char ep_dir[1024];
++        unsigned int ep;
++
++        if (strncmp( entry->d_name, "ep_", 3 ) || sscanf( entry->d_name + 3, "%x", &ep ) != 1) continue;
++        snprintf( ep_dir, sizeof(ep_dir), "%s/%s", path, entry->d_name );
++        if (!read_sysfs( ep_dir, "type", type, sizeof(type) ) || strcmp( type, "Interrupt" )) continue;
++        if (ep & 0x80) *in = ep;
++        else *out = ep;
++    }
++    closedir( dir );
++}
++
++static NTSTATUS gip_open( void *args )
++{
++    struct gip_open_params *params = args;
++    char dev[300], buf[128];
++    unsigned int vendor, product, bus, devnum;
++    struct dirent *entry;
++    DIR *dir;
++
++    params->fd = -1;
++    if (!(dir = opendir( "/sys/bus/usb/devices" ))) return STATUS_NOT_SUPPORTED;
++    while ((entry = readdir( dir )))
++    {
++        if (entry->d_name[0] == '.' || strchr( entry->d_name, ':' )) continue;
++        snprintf( dev, sizeof(dev), "/sys/bus/usb/devices/%s", entry->d_name );
++        if (!read_sysfs( dev, "idVendor", buf, sizeof(buf) ) || sscanf( buf, "%x", &vendor ) != 1) continue;
++        if (!read_sysfs( dev, "idProduct", buf, sizeof(buf) ) || sscanf( buf, "%x", &product ) != 1) continue;
++        if (vendor != params->vendor || product != params->product) continue;
++        if (params->serial[0] && (!read_sysfs( dev, "serial", buf, sizeof(buf) ) || strcasecmp( buf, params->serial ))) continue;
++        if (!read_sysfs( dev, "busnum", buf, sizeof(buf) ) || sscanf( buf, "%u", &bus ) != 1) continue;
++        if (!read_sysfs( dev, "devnum", buf, sizeof(buf) ) || sscanf( buf, "%u", &devnum ) != 1) continue;
++        snprintf( buf, sizeof(buf), "/dev/bus/usb/%03u/%03u", bus, devnum );
++        if ((params->fd = open( buf, O_RDWR | O_CLOEXEC )) == -1)
++        {
++            ERR( "can't open %s (%s): the udev rule for Xbox controllers isn't installed? (see docs/xbox-accessories.md)\n",
++                 buf, strerror( errno ) );
++            continue;
++        }
++        find_endpoints( "/sys/bus/usb/devices", entry->d_name, &params->ep_in, &params->ep_out );
++        TRACE( "%04x:%04x %s: %s, endpoints %#x %#x\n", vendor, product, params->serial, buf, params->ep_in, params->ep_out );
++        break;
++    }
++    closedir( dir );
++    return params->fd == -1 ? STATUS_NO_SUCH_DEVICE : STATUS_SUCCESS;
++}
++
++static NTSTATUS gip_claim( void *args )
++{
++    struct gip_fd_params *params = args;
++    struct usbdevfs_ioctl command = { .ifno = 0, .ioctl_code = USBDEVFS_DISCONNECT };
++    int interface = 0;
++
++    if (ioctl( params->fd, USBDEVFS_IOCTL, &command ) == -1 && errno != ENODATA)
++        WARN( "detaching the host's driver failed: %s\n", strerror( errno ) );
++    if (ioctl( params->fd, USBDEVFS_CLAIMINTERFACE, &interface ) == -1)
++    {
++        ERR( "claiming the controller's interface failed: %s\n", strerror( errno ) );
++        command.ioctl_code = USBDEVFS_CONNECT;
++        ioctl( params->fd, USBDEVFS_IOCTL, &command );
++        return STATUS_DEVICE_BUSY;
++    }
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS gip_release( void *args )
++{
++    struct gip_fd_params *params = args;
++    struct usbdevfs_ioctl command = { .ifno = 0, .ioctl_code = USBDEVFS_CONNECT };
++    int interface = 0;
++
++    ioctl( params->fd, USBDEVFS_RELEASEINTERFACE, &interface );
++    if (ioctl( params->fd, USBDEVFS_IOCTL, &command ) == -1)
++        WARN( "giving the controller back to the host's driver failed: %s\n", strerror( errno ) );
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS gip_transfer( void *args )
++{
++    struct gip_io_params *params = args;
++    struct usbdevfs_bulktransfer transfer =
++    {
++        .ep = params->endpoint,
++        .len = params->size,
++        .timeout = params->timeout,
++        .data = (void *)(ULONG_PTR)params->data,
++    };
++
++    params->done = ioctl( params->fd, USBDEVFS_BULK, &transfer );
++    if (params->done == -1 && errno != ETIMEDOUT) WARN( "endpoint %#x: %s\n", params->endpoint, strerror( errno ) );
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS gip_close( void *args )
++{
++    struct gip_fd_params *params = args;
++    close( params->fd );
++    return STATUS_SUCCESS;
++}
++
++#else
++
++static NTSTATUS gip_open( void *args ) { ((struct gip_open_params *)args)->fd = -1; return STATUS_NOT_SUPPORTED; }
++static NTSTATUS gip_claim( void *args ) { return STATUS_NOT_SUPPORTED; }
++static NTSTATUS gip_release( void *args ) { return STATUS_NOT_SUPPORTED; }
++static NTSTATUS gip_transfer( void *args ) { ((struct gip_io_params *)args)->done = -1; return STATUS_NOT_SUPPORTED; }
++static NTSTATUS gip_close( void *args ) { return STATUS_NOT_SUPPORTED; }
++
++#endif
++
++const unixlib_entry_t __wine_unix_call_funcs[] =
++{
++    gip_open,
++    gip_claim,
++    gip_release,
++    gip_transfer,
++    gip_close,
++};
++
++C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_gip_funcs_count );
++
++#ifdef _WIN64
++const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
++{
++    gip_open,
++    gip_claim,
++    gip_release,
++    gip_transfer,
++    gip_close,
++};
++
++C_ASSERT( ARRAYSIZE(__wine_unix_call_wow64_funcs) == unix_gip_funcs_count );
++#endif
+diff --git a/dlls/windows.gaming.input/gip_unix.h b/dlls/windows.gaming.input/gip_unix.h
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.gaming.input/gip_unix.h
+@@ -0,0 +1,56 @@
++/* windows.gaming.input's Unix side: raw USB access to a GIP controller (Linux usbfs)
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "wine/unixlib.h"
++
++/* the same layout in 32-bit and 64-bit code: the WoW64 table is the native one */
++struct gip_open_params
++{
++    UINT16 vendor;
++    UINT16 product;
++    char serial[64];   /* the USB serial number string, or empty for any */
++    INT32 fd;          /* out: -1 if not found or not accessible */
++    BYTE ep_in;        /* out: interface 0's interrupt endpoints */
++    BYTE ep_out;
++};
++
++struct gip_fd_params
++{
++    INT32 fd;
++};
++
++struct gip_io_params
++{
++    INT32 fd;
++    BYTE endpoint;
++    UINT32 size;
++    UINT64 data;
++    UINT32 timeout;   /* milliseconds */
++    INT32 done;       /* out: bytes transferred, or -1 */
++};
++
++enum gip_unix_funcs
++{
++    unix_gip_open,
++    unix_gip_claim,     /* detach the host's driver (xpad) from interface 0 and claim it */
++    unix_gip_release,   /* release interface 0 and give it back to the host's driver */
++    unix_gip_transfer,  /* one interrupt transfer, in or out by the endpoint's direction */
++    unix_gip_close,
++    unix_gip_funcs_count,
++};
+diff --git a/dlls/windows.gaming.input/preview.c b/dlls/windows.gaming.input/preview.c
+--- a/dlls/windows.gaming.input/preview.c
++++ b/dlls/windows.gaming.input/preview.c
+@@ -166,14 +166,69 @@ static HRESULT WINAPI legacy_gip_get_PreferredTypes( ILegacyGipGameControllerPro
+ 
+ static HRESULT WINAPI legacy_gip_ExecuteCommand( ILegacyGipGameControllerProvider *iface, DeviceCommand command )
+ {
+-    FIXME( "iface %p, command %d: blocked, nothing is sent to the controller.\n", iface, command );
++    /* the device commands are resets and power changes: "stop" once left a controller silent until replugged */
++    FIXME( "iface %p, command %d: refused, power and reset commands are never sent.\n", iface, command );
+     return E_ACCESSDENIED;
+ }
+ 
++/* the Xbox button's LED: GIP system message 0x0a, mode 1 (on) or 0 (off), and its brightness (at most 0x32) */
+ static HRESULT WINAPI legacy_gip_SetHomeLedIntensity( ILegacyGipGameControllerProvider *iface, BYTE intensity )
+ {
+-    FIXME( "iface %p, intensity %u: blocked, nothing is sent to the controller.\n", iface, intensity );
+-    return E_ACCESSDENIED;
++    struct legacy_gip *impl = impl_from_ILegacyGipGameControllerProvider( iface );
++    BYTE led[3] = { 0x00, intensity ? 0x01 : 0x00, min( intensity, 0x32 ) };
++
++    TRACE( "iface %p, intensity %u.\n", iface, intensity );
++    return gip_device_send( impl->device, GipMessageClass_Command, 0x0a, led, sizeof(led), NULL, 0 );
++}
++
++/* the controller's USB serial number string as the host reports it (for Series controllers, the GIP serial in hex) */
++BOOL gip_usb_serial( IGameControllerProvider *device, char *serial, UINT32 size )
++{
++    IWineGameControllerProvider *wine_provider;
++    WCHAR string[128];
++    HSTRING path = NULL;
++    HANDLE file;
++    BOOL ret;
++
++    *serial = 0;
++    if (FAILED(IGameControllerProvider_QueryInterface( device, &IID_IWineGameControllerProvider, (void **)&wine_provider )))
++        return FALSE;
++    IWineGameControllerProvider_get_NonRoamableId( wine_provider, &path );
++    IWineGameControllerProvider_Release( wine_provider );
++    file = CreateFileW( WindowsGetStringRawBuffer( path, NULL ), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
++                        OPEN_EXISTING, 0, NULL );
++    WindowsDeleteString( path );
++    if (file == INVALID_HANDLE_VALUE) return FALSE;
++    ret = HidD_GetSerialNumberString( file, string, sizeof(string) );
++    CloseHandle( file );
++    string[ARRAY_SIZE(string) - 1] = 0;
++    if (!ret) return FALSE;
++    WideCharToMultiByte( CP_ACP, 0, string, -1, serial, size, NULL, NULL );
++    serial[size - 1] = 0;
++    return TRUE;
++}
++
++/* a GIP message to the controller of a Wine provider, through the host (gip_transport.c) */
++HRESULT gip_device_send( IGameControllerProvider *device, GipMessageClass message_class, BYTE message_id,
++                         const BYTE *data, UINT32 size, BYTE *response, UINT32 response_size )
++{
++    IWineGameControllerProvider *wine_provider;
++    UINT16 vendor = 0, product = 0;
++    HSTRING path = NULL;
++    char serial[64];
++    HRESULT hr;
++
++    IGameControllerProvider_get_HardwareVendorId( device, &vendor );
++    IGameControllerProvider_get_HardwareProductId( device, &product );
++    gip_usb_serial( device, serial, sizeof(serial) );
++    if (FAILED(hr = IGameControllerProvider_QueryInterface( device, &IID_IWineGameControllerProvider, (void **)&wine_provider )))
++        return hr;
++    IWineGameControllerProvider_get_NonRoamableId( wine_provider, &path );
++    IWineGameControllerProvider_Release( wine_provider );
++    hr = gip_transport_send( vendor, product, serial, WindowsGetStringRawBuffer( path, NULL ), message_class, message_id,
++                             data, size, response, response_size );
++    WindowsDeleteString( path );
++    return hr;
+ }
+ 
+ /* The controller's GIP serial number. Microsoft's Xbox Series X|S controllers report it, hex-encoded, as their USB
+diff --git a/dlls/windows.gaming.input/private.h b/dlls/windows.gaming.input/private.h
+--- a/dlls/windows.gaming.input/private.h
++++ b/dlls/windows.gaming.input/private.h
+@@ -71,6 +71,15 @@ extern void provider_remove( const WCHAR *device_path );
+ 
+ extern void manager_on_provider_created( IGameControllerProvider *provider );
+ extern BOOL gip_is_device( IGameControllerProvider *provider );
++extern BOOL gip_usb_serial( IGameControllerProvider *device, char *serial, UINT32 size );
++extern BOOL gip_message_allowed( GipMessageClass message_class, BYTE message_id );
++extern HRESULT gip_transport_send( UINT16 vendor, UINT16 product, const char *serial, const WCHAR *device_path,
++                                   GipMessageClass message_class, BYTE message_id, const BYTE *data, UINT32 size,
++                                   BYTE *response, UINT32 response_size );
++extern HRESULT gip_device_send( IGameControllerProvider *device, GipMessageClass message_class, BYTE message_id,
++                                const BYTE *data, UINT32 size, BYTE *response, UINT32 response_size );
++extern void provider_hold( const WCHAR *device_path );
++extern void provider_release_hold( const WCHAR *device_path );
+ extern IGameControllerProvider *gip_provider_device( IGameControllerProvider *provider );   /* referenced, or NULL */
+ extern HRESULT gip_provider_id( IGameControllerProvider *provider, HSTRING *value );
+ extern IGameControllerProvider *manager_get_device( IGameController *controller );          /* referenced, or NULL */
+diff --git a/dlls/windows.gaming.input/provider.c b/dlls/windows.gaming.input/provider.c
+--- a/dlls/windows.gaming.input/provider.c
++++ b/dlls/windows.gaming.input/provider.c
+@@ -63,6 +63,9 @@ struct provider
+     BYTE haptics_report;
+     HIDP_CAPS caps;
+     HANDLE device;
++
++    LONG holds;          /* the GIP transport has the controller's USB interface (gip_transport.c) */
++    BOOL detached;       /* its HID device went away while held: rebound when it comes back */
+ };
+ 
+ static inline struct provider *impl_from_IWineGameControllerProvider( IWineGameControllerProvider *iface )
+@@ -779,6 +782,114 @@ static const DIDATAFORMAT data_format_hid =
+     (LPDIOBJECTDATAFORMAT)data_format_hid_objs
+ };
+ 
++/* the "VID_xxxx&PID_xxxx" part of a HID device path, the same when the device comes back under another instance */
++static BOOL same_hardware( const WCHAR *a, const WCHAR *b )
++{
++    const WCHAR *x = wcsstr( a, L"VID_" ), *y = wcsstr( b, L"VID_" );
++    if (!x) x = wcsstr( a, L"vid_" );
++    if (!y) y = wcsstr( b, L"vid_" );
++    return x && y && !wcsnicmp( x, y, 17 );
++}
++
++/* a held controller's HID device came back: the same provider (and the apps' controller objects) uses it again */
++static BOOL provider_rebind( const WCHAR *device_path, IDirectInputDevice8W *dinput_device )
++{
++    struct provider *entry, *found = NULL;
++
++    EnterCriticalSection( &provider_cs );
++    LIST_FOR_EACH_ENTRY( entry, &provider_list, struct provider, entry )
++        if (entry->detached && same_hardware( entry->device_path, device_path )) { found = entry; break; }
++    if (found)
++    {
++        IDirectInputDevice8_Unacquire( found->dinput_device );
++        IDirectInputDevice8_Release( found->dinput_device );
++        IDirectInputDevice_AddRef( dinput_device );
++        found->dinput_device = dinput_device;
++        HidD_FreePreparsedData( found->preparsed );
++        found->preparsed = NULL;
++        if (found->device) CloseHandle( found->device );
++        found->device = NULL;
++        free( found->report_buf );
++        found->report_buf = NULL;
++        lstrcpynW( found->device_path, device_path, MAX_PATH );
++        open_haptics_device( found );
++        found->detached = FALSE;
++        TRACE( "held controller back as %s.\n", debugstr_w( device_path ) );
++    }
++    LeaveCriticalSection( &provider_cs );
++    return found != NULL;
++}
++
++static struct provider *find_provider( const WCHAR *device_path )
++{
++    struct provider *entry;
++    LIST_FOR_EACH_ENTRY( entry, &provider_list, struct provider, entry )
++        if (!wcsicmp( entry->device_path, device_path ) || (entry->detached && same_hardware( entry->device_path, device_path )))
++            return entry;
++    return NULL;
++}
++
++void provider_hold( const WCHAR *device_path )
++{
++    struct provider *entry;
++
++    EnterCriticalSection( &provider_cs );
++    if ((entry = find_provider( device_path ))) entry->holds++;
++    LeaveCriticalSection( &provider_cs );
++}
++
++static DWORD WINAPI release_hold_thread( void *param )
++{
++    WCHAR *device_path = param;
++    IGameControllerProvider *provider = NULL;
++    struct provider *entry;
++    UINT i;
++
++    /* the host's driver takes the controller again: give its HID device a few seconds to come back */
++    for (i = 0; i < 50; i++)
++    {
++        Sleep( 100 );
++        EnterCriticalSection( &provider_cs );
++        entry = find_provider( device_path );
++        if (!entry || entry->holds || !entry->detached)
++        {
++            LeaveCriticalSection( &provider_cs );
++            free( device_path );
++            return 0;
++        }
++        LeaveCriticalSection( &provider_cs );
++    }
++    EnterCriticalSection( &provider_cs );
++    if ((entry = find_provider( device_path )) && !entry->holds && entry->detached)
++    {
++        list_remove( &entry->entry );
++        provider = &entry->IGameControllerProvider_iface;
++    }
++    LeaveCriticalSection( &provider_cs );
++    if (provider)
++    {
++        WARN( "%s didn't come back from the GIP transport.\n", debugstr_w( device_path ) );
++        manager_on_provider_removed( provider );
++        IGameControllerProvider_Release( provider );
++    }
++    free( device_path );
++    return 0;
++}
++
++void provider_release_hold( const WCHAR *device_path )
++{
++    struct provider *entry;
++    HANDLE thread;
++    WCHAR *copy;
++
++    EnterCriticalSection( &provider_cs );
++    if ((entry = find_provider( device_path )) && entry->holds) entry->holds--;
++    LeaveCriticalSection( &provider_cs );
++    if (!(copy = wcsdup( device_path ))) return;
++    if ((thread = CreateThread( NULL, 0, release_hold_thread, copy, 0, NULL ))) CloseHandle( thread );
++    else free( copy );
++}
++
+ void provider_create( const WCHAR *device_path )
+ {
+     IDirectInputDevice8W *dinput_device;
+@@ -809,6 +920,8 @@ void provider_create( const WCHAR *device_path )
+     if (FAILED(hr = IDirectInputDevice8_SetDataFormat( dinput_device, format ))) goto done;
+     if (FAILED(hr = IDirectInputDevice8_Acquire( dinput_device ))) goto done;
+ 
++    if (provider_rebind( device_path, dinput_device )) goto done;
++
+     if (!(impl = calloc( 1, sizeof(*impl) ))) goto done;
+     impl->IWineGameControllerProvider_iface.lpVtbl = &wine_provider_vtbl;
+     impl->IGameControllerProvider_iface.lpVtbl = &game_provider_vtbl;
+@@ -846,6 +959,14 @@ void provider_remove( const WCHAR *device_path )
+     EnterCriticalSection( &provider_cs );
+     LIST_FOR_EACH_ENTRY( entry, &provider_list, struct provider, entry )
+         if ((found = !wcsicmp( entry->device_path, device_path ))) break;
++    if (found && entry->holds)
++    {
++        /* the GIP transport took the controller from the host's driver: it comes back shortly */
++        TRACE( "%s held: kept while it is away.\n", debugstr_w( device_path ) );
++        entry->detached = TRUE;
++        LeaveCriticalSection( &provider_cs );
++        return;
++    }
+     if (found) list_remove( &entry->entry );
+     LeaveCriticalSection( &provider_cs );
+ 
