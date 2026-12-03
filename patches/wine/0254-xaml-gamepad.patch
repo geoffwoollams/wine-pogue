@@ -1,0 +1,216 @@
+Subject: windows.ui.xaml: Gamepad keys and focus navigation.
+
+A controller's buttons reach XAML as VirtualKey.Gamepad* key events (the first XInput controller, while the window is in front); unhandled, the D-pad and left stick move the focus with repeats, A presses the focused control, B acts as Escape and Menu opens the context menu.
+
+diff --git a/dlls/windows.ui.xaml/Makefile.in b/dlls/windows.ui.xaml/Makefile.in
+--- a/dlls/windows.ui.xaml/Makefile.in
++++ b/dlls/windows.ui.xaml/Makefile.in
+@@ -30,6 +30,7 @@ SOURCES = \
+ 	element_ext.c \
+ 	flyout.c \
+ 	framework_statics.c \
++	gamepad.c \
+ 	gestures.c \
+ 	font_family.c \
+ 	focus.c \
+diff --git a/dlls/windows.ui.xaml/focus.c b/dlls/windows.ui.xaml/focus.c
+--- a/dlls/windows.ui.xaml/focus.c
++++ b/dlls/windows.ui.xaml/focus.c
+@@ -768,6 +768,7 @@ BOOL focus_key( BOOL down, WPARAM vk, LPARAM lparam )
+     /* the context menu key, Shift+F10 and the gamepad's Menu button: ContextRequested with no position */
+     if (!handled && down && (vk == VK_APPS || vk == VK_GAMEPAD_MENU || (vk == VK_F10 && GetKeyState( VK_SHIFT ) < 0)))
+         handled = gestures_context_requested( start, FALSE, 0, 0 );
++    if (!handled && vk >= 0xc3 && vk <= 0xda) handled = gamepad_default( focused, down, vk );   /* VirtualKey.Gamepad* */
+     for (element = start; !handled && element; element = element->parent)
+         if (element->ops->key) handled = element->ops->key( element, down, vk );
+     IUIElement_Release( &start->IUIElement_iface );
+diff --git a/dlls/windows.ui.xaml/gamepad.c b/dlls/windows.ui.xaml/gamepad.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.ui.xaml/gamepad.c
+@@ -0,0 +1,142 @@
++/* The gamepad in XAML: its buttons as key events, and focus navigation with them
++ *
++ * As on Windows, a controller's buttons reach XAML as keys (VirtualKey.GamepadA, GamepadDPadUp, the left stick as
++ * GamepadLeftThumbstickUp, ...): KeyDown and KeyUp on the focused element, held directions repeating. What no handler
++ * takes moves the focus (the D-pad and the left stick), presses the focused control (A, as Space does), backs out
++ * (B, as Escape does) or asks for a context menu (Menu, focus.c). The controller is the first one XInput sees: an Xbox
++ * one, or a DualSense, DualShock 4 or Switch Pro controller through SDL. Only while the XAML window is in front.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++#include "xinput.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(xaml);
++
++/* VirtualKey.Gamepad* (winuser.h's VK_GAMEPAD_*) */
++enum
++{
++    GP_A = 0xc3, GP_B, GP_X, GP_Y, GP_RIGHT_SHOULDER, GP_LEFT_SHOULDER, GP_LEFT_TRIGGER, GP_RIGHT_TRIGGER,
++    GP_DPAD_UP, GP_DPAD_DOWN, GP_DPAD_LEFT, GP_DPAD_RIGHT, GP_MENU, GP_VIEW, GP_LEFT_THUMB, GP_RIGHT_THUMB,
++    GP_LS_UP, GP_LS_DOWN, GP_LS_RIGHT, GP_LS_LEFT, GP_RS_UP, GP_RS_DOWN, GP_RS_RIGHT, GP_RS_LEFT,
++};
++
++#define STICK_THRESHOLD 16000
++#define TRIGGER_THRESHOLD 64
++#define REPEAT_DELAY 400
++#define REPEAT_INTERVAL 120
++
++static DWORD (WINAPI *pXInputGetState)( DWORD, XINPUT_STATE * );
++static BOOL xinput_loaded;
++static BYTE down[256];          /* gamepad keys held */
++static DWORD repeat_at[256];    /* when a held direction repeats next */
++
++static void read_keys( const XINPUT_GAMEPAD *pad, BYTE *keys )
++{
++    static const struct { WORD button; BYTE vk; } buttons[] =
++    {
++        { XINPUT_GAMEPAD_A, GP_A }, { XINPUT_GAMEPAD_B, GP_B }, { XINPUT_GAMEPAD_X, GP_X }, { XINPUT_GAMEPAD_Y, GP_Y },
++        { XINPUT_GAMEPAD_RIGHT_SHOULDER, GP_RIGHT_SHOULDER }, { XINPUT_GAMEPAD_LEFT_SHOULDER, GP_LEFT_SHOULDER },
++        { XINPUT_GAMEPAD_DPAD_UP, GP_DPAD_UP }, { XINPUT_GAMEPAD_DPAD_DOWN, GP_DPAD_DOWN },
++        { XINPUT_GAMEPAD_DPAD_LEFT, GP_DPAD_LEFT }, { XINPUT_GAMEPAD_DPAD_RIGHT, GP_DPAD_RIGHT },
++        { XINPUT_GAMEPAD_START, GP_MENU }, { XINPUT_GAMEPAD_BACK, GP_VIEW },
++        { XINPUT_GAMEPAD_LEFT_THUMB, GP_LEFT_THUMB }, { XINPUT_GAMEPAD_RIGHT_THUMB, GP_RIGHT_THUMB },
++    };
++    UINT32 i;
++
++    memset( keys, 0, 256 );
++    for (i = 0; i < ARRAY_SIZE(buttons); i++) if (pad->wButtons & buttons[i].button) keys[buttons[i].vk] = 1;
++    if (pad->bLeftTrigger > TRIGGER_THRESHOLD) keys[GP_LEFT_TRIGGER] = 1;
++    if (pad->bRightTrigger > TRIGGER_THRESHOLD) keys[GP_RIGHT_TRIGGER] = 1;
++    if (pad->sThumbLY > STICK_THRESHOLD) keys[GP_LS_UP] = 1;
++    if (pad->sThumbLY < -STICK_THRESHOLD) keys[GP_LS_DOWN] = 1;
++    if (pad->sThumbLX > STICK_THRESHOLD) keys[GP_LS_RIGHT] = 1;
++    if (pad->sThumbLX < -STICK_THRESHOLD) keys[GP_LS_LEFT] = 1;
++    if (pad->sThumbRY > STICK_THRESHOLD) keys[GP_RS_UP] = 1;
++    if (pad->sThumbRY < -STICK_THRESHOLD) keys[GP_RS_DOWN] = 1;
++    if (pad->sThumbRX > STICK_THRESHOLD) keys[GP_RS_RIGHT] = 1;
++    if (pad->sThumbRX < -STICK_THRESHOLD) keys[GP_RS_LEFT] = 1;
++}
++
++static BOOL is_direction( BYTE vk )
++{
++    return (vk >= GP_DPAD_UP && vk <= GP_DPAD_RIGHT) || (vk >= GP_LS_UP && vk <= GP_LS_LEFT);
++}
++
++/* a gamepad key no handler took: what Windows does with it */
++BOOL gamepad_default( struct xaml_element *focused, BOOL is_down, WPARAM vk )
++{
++    switch (vk)
++    {
++    case GP_DPAD_UP: case GP_DPAD_LEFT: case GP_LS_UP: case GP_LS_LEFT:
++        return is_down && focus_move( TRUE, FocusState_Keyboard );
++    case GP_DPAD_DOWN: case GP_DPAD_RIGHT: case GP_LS_DOWN: case GP_LS_RIGHT:
++        return is_down && focus_move( FALSE, FocusState_Keyboard );
++    case GP_A:
++        return focused && focused->ops->key && focused->ops->key( focused, is_down, VK_SPACE );
++    case GP_B:
++    {
++        struct xaml_element *element;
++        for (element = focused; element; element = element->parent)
++            if (element->ops->key && element->ops->key( element, is_down, VK_ESCAPE )) return TRUE;
++        return FALSE;
++    }
++    }
++    return FALSE;
++}
++
++/* the window's gamepad timer: key events for what changed since the last poll */
++void gamepad_poll( HWND hwnd )
++{
++    XINPUT_STATE state;
++    BYTE keys[256];
++    DWORD now = GetTickCount();
++    UINT32 i;
++
++    if (!xinput_loaded)
++    {
++        HMODULE module = LoadLibraryW( L"xinput1_4.dll" );
++        xinput_loaded = TRUE;
++        if (module) pXInputGetState = (void *)GetProcAddress( module, "XInputGetState" );
++    }
++    if (!pXInputGetState) return;
++    if (GetForegroundWindow() != hwnd && GetAncestor( GetForegroundWindow(), GA_ROOT ) != GetAncestor( hwnd, GA_ROOT ))
++        return;
++    for (i = 0; i < XUSER_MAX_COUNT; i++) if (!pXInputGetState( i, &state )) break;
++    if (i == XUSER_MAX_COUNT) memset( keys, 0, sizeof(keys) );
++    else read_keys( &state.Gamepad, keys );
++
++    for (i = GP_A; i <= GP_RS_LEFT; i++)
++    {
++        if (keys[i] && !down[i])
++        {
++            down[i] = 1;
++            repeat_at[i] = now + REPEAT_DELAY;
++            TRACE( "gamepad key %#x down.\n", i );
++            focus_key( TRUE, i, 1 );
++        }
++        else if (!keys[i] && down[i])
++        {
++            down[i] = 0;
++            focus_key( FALSE, i, 1 | (1u << 30) | (1u << 31) );
++        }
++        else if (keys[i] && is_direction( i ) && (INT32)(now - repeat_at[i]) >= 0)
++        {
++            repeat_at[i] = now + REPEAT_INTERVAL;
++            focus_key( TRUE, i, 1 | (1u << 30) );   /* a repeat: the key was down */
++        }
++    }
++}
+diff --git a/dlls/windows.ui.xaml/private.h b/dlls/windows.ui.xaml/private.h
+--- a/dlls/windows.ui.xaml/private.h
++++ b/dlls/windows.ui.xaml/private.h
+@@ -331,6 +331,8 @@ void dragdrop_cancel(void);
+ void dragdrop_register( HWND hwnd );
+ struct xaml_element *window_hit( float x, float y );   /* window.c */
+ float view_scale(void);   /* window.c */
++void gamepad_poll( HWND hwnd );   /* gamepad.c */
++BOOL gamepad_default( struct xaml_element *focused, BOOL down, WPARAM vk );
+ void element_bring_into_view( struct xaml_element *element, __x_ABI_CWindows_CUI_CXaml_CIBringIntoViewOptions *options );   /* element_ext.c */
+ void scroll_bring_into_view( struct xaml_element *element, float x, float y, float width, float height );   /* scroll.c */
+ IDependencyProperty *dp_attached( const WCHAR *owner, const WCHAR *name, const WCHAR *type );   /* not referenced */
+diff --git a/dlls/windows.ui.xaml/window.c b/dlls/windows.ui.xaml/window.c
+--- a/dlls/windows.ui.xaml/window.c
++++ b/dlls/windows.ui.xaml/window.c
+@@ -52,6 +52,7 @@ struct xaml_window
+ static struct xaml_window *current_window;
+ 
+ #define FRAME_TIMER_ID 0x5ea1   /* CompositionTarget.Rendering, at 60 Hz */
++#define GAMEPAD_TIMER_ID 0x5ea2 /* the controller's buttons as keys (gamepad.c) */
+ static BOOL frame_timer_wanted;
+ 
+ /* composition.c: run the frame timer while CompositionTarget has handlers */
+@@ -850,6 +851,11 @@ static LRESULT CALLBACK window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM
+             window_raise_visibility( window, TRUE );
+             return 0;
+         }
++        if (wparam == GAMEPAD_TIMER_ID)
++        {
++            gamepad_poll( hwnd );
++            return 0;
++        }
+         if (wparam != FRAME_TIMER_ID) break;
+         composition_frame();
+         return 0;
+@@ -1197,6 +1203,7 @@ HRESULT window_create_for_core_window( ICoreWindow *core_window )
+     {
+         impl->old_proc = (WNDPROC)SetWindowLongPtrW( impl->hwnd, GWLP_WNDPROC, (LONG_PTR)window_proc );
+         dragdrop_register( impl->hwnd );
++        SetTimer( impl->hwnd, GAMEPAD_TIMER_ID, 33, NULL );
+         if (frame_timer_wanted) SetTimer( impl->hwnd, FRAME_TIMER_ID, 16, NULL );
+     }
+     else
