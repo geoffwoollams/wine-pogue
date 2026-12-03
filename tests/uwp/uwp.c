@@ -2749,6 +2749,41 @@ static void test_hyperlink_button(void)
     IUriRuntimeClassFactory_Release( uri_factory );
 }
 
+/* ApiInformation answers from the metadata, at Windows 10 2004's contract versions */
+static void test_api_information(void)
+{
+    static const GUID IID_IApiInformationStatics_ = {0x997439fe,0xf681,0x4a11,{0xb4,0x16,0xc1,0x3a,0x47,0xe8,0xba,0x36}};
+    typedef HRESULT (WINAPI *two_fn)( void *iface, HSTRING a, HSTRING b, boolean *value );
+    typedef HRESULT (WINAPI *one_fn)( void *iface, HSTRING a, boolean *value );
+    typedef HRESULT (WINAPI *arity_fn)( void *iface, HSTRING a, HSTRING b, UINT32 n, boolean *value );
+    typedef HRESULT (WINAPI *contract_fn)( void *iface, HSTRING a, UINT16 major, boolean *value );
+    void *api;
+    boolean b;
+
+    api = factory( L"Windows.Foundation.Metadata.ApiInformation", &IID_IApiInformationStatics_ );
+#define TWO( slot, t, m, expect ) do { b = !(expect); OK( ((two_fn)(*(void ***)api)[slot])( api, hs( t ), hs( m ), &b ) ); CHECK( b == (expect) ); } while (0)
+    TWO( 7, L"Windows.Storage.StorageFile", L"GetFileFromPathAsync", TRUE );
+    TWO( 7, L"Windows.Storage.StorageFile", L"NoSuchMethod", FALSE );
+    TWO( 9, L"Windows.UI.Xaml.UIElement", L"PointerPressed", TRUE );
+    TWO( 10, L"Windows.UI.Xaml.FrameworkElement", L"ActualWidth", TRUE );
+    TWO( 11, L"Windows.UI.Xaml.FrameworkElement", L"ActualWidth", TRUE );    /* read-only */
+    TWO( 11, L"Windows.UI.Xaml.FrameworkElement", L"Width", FALSE );
+    TWO( 12, L"Windows.UI.Xaml.FrameworkElement", L"Width", TRUE );          /* writeable */
+    TWO( 13, L"Windows.UI.Xaml.Visibility", L"Collapsed", TRUE );
+    TWO( 13, L"Windows.UI.Xaml.Visibility", L"Hidden", FALSE );
+#undef TWO
+    b = FALSE;
+    OK( ((arity_fn)(*(void ***)api)[8])( api, hs( L"Windows.Storage.StorageFile" ), hs( L"GetFileFromPathAsync" ), 1, &b ) );
+    CHECK( b );
+    OK( ((one_fn)(*(void ***)api)[6])( api, hs( L"Windows.UI.Xaml.Visibility" ), &b ) );
+    CHECK( b );
+    OK( ((contract_fn)(*(void ***)api)[14])( api, hs( L"Windows.Foundation.UniversalApiContract" ), 10, &b ) );
+    CHECK( b );
+    OK( ((contract_fn)(*(void ***)api)[14])( api, hs( L"Windows.Foundation.UniversalApiContract" ), 11, &b ) );
+    CHECK( !b );
+    IUnknown_Release( (IUnknown *)api );
+}
+
 int main( int argc, char **argv )
 {
     int port = argc > 1 ? atoi( argv[1] ) : 0;
@@ -2774,6 +2809,7 @@ int main( int argc, char **argv )
         printf( "generic classes\n" ); test_generic_classes();
         printf( "popup\n" ); test_popup();
         printf( "hyperlink button\n" ); test_hyperlink_button();
+        printf( "api information\n" ); test_api_information();
         printf( "%d checks, %d failures\n", checks, failures );
         return failures != 0;
     }
