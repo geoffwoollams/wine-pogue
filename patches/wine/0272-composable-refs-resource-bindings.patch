@@ -1,0 +1,233 @@
+Subject: windows.ui.xaml: Composable classes' references; bindings on resources and to an element's own properties.
+
+A DataTemplateSelector, MarkupExtension or CustomXamlResourceLoader that an app class derives from AddRefs the interfaces it hands out through them, as their Release goes to the app's object: each QueryInterface cost the app's object a reference, and it went away while still in use (Jigsaw failed fast laying out its hub). A {Binding} on an object in Resources (a CollectionViewSource's Source) uses the DataContext of the element whose Resources hold it. A {RelativeSource Self} binding follows the element's other property. ItemsControl doesn't generate its items again from inside the generation. RoReportUnhandledError logs the error, and a fail fast shows 64 frames.
+
+diff --git a/dlls/combase/roapi.c b/dlls/combase/roapi.c
+--- a/dlls/combase/roapi.c
++++ b/dlls/combase/roapi.c
+@@ -929,7 +929,16 @@ BOOL WINAPI RoOriginateErrorW(HRESULT error, UINT max_len, const WCHAR *message)
+  */
+ HRESULT WINAPI RoReportUnhandledError(IRestrictedErrorInfo *info)
+ {
+-    FIXME("(%p): stub\n", info);
++    BSTR description = NULL, restricted = NULL, capability = NULL;
++    HRESULT error = S_OK;
++
++    /* the app is about to end over this error (.NET's unhandled exceptions come here first): say what it was */
++    if (info && SUCCEEDED(IRestrictedErrorInfo_GetErrorDetails(info, &description, &error, &restricted, &capability)))
++        ERR("unhandled error %#lx: %s %s\n", error, debugstr_w(description), debugstr_w(restricted));
++    else FIXME("(%p): no details\n", info);
++    SysFreeString(description);
++    SysFreeString(restricted);
++    SysFreeString(capability);
+     return S_OK;
+ }
+ 
+diff --git a/dlls/kernelbase/debug.c b/dlls/kernelbase/debug.c
+--- a/dlls/kernelbase/debug.c
++++ b/dlls/kernelbase/debug.c
+@@ -347,7 +347,7 @@ void WINAPI DECLSPEC_HOTPATCH RaiseFailFastException( EXCEPTION_RECORD *record,
+ {
+     EXCEPTION_RECORD rec;
+     CONTEXT ctx;
+-    void *frames[16];
++    void *frames[64];
+     USHORT count, i;
+ 
+     WARN( "(%p, %p, %lx)\n", record, context, flags );
+diff --git a/dlls/windows.ui.xaml/binding.c b/dlls/windows.ui.xaml/binding.c
+--- a/dlls/windows.ui.xaml/binding.c
++++ b/dlls/windows.ui.xaml/binding.c
+@@ -36,6 +36,8 @@ struct data_binding
+     IPropertyChangedEventHandler IPropertyChangedEventHandler_iface;
+     struct data_binding *next;
+     struct xaml_element *target;       /* not referenced: the binding goes when the target does */
++    IInspectable *target_object;       /* a target that isn't an element (a CollectionViewSource in Resources), whose
++                                        * DataContext is the element's (target); referenced */
+     WCHAR property[96];
+     IInspectable *binding;             /* the Binding object, referenced */
+     WCHAR path[256];
+@@ -427,7 +429,7 @@ static void set_target( struct data_binding *b, IInspectable *value )
+     IInspectable *text = value_for_target( b->property, value );
+ 
+     b->updating = TRUE;
+-    markup_set_value( b->target->outer, b->property, text ? text : value, FALSE );
++    markup_set_value( b->target_object ? b->target_object : b->target->outer, b->property, text ? text : value, FALSE );
+     b->updating = FALSE;
+     if (text) IInspectable_Release( text );
+ }
+@@ -441,7 +443,7 @@ static void set_fallback( struct data_binding *b, const WCHAR *name )
+     else if (bag_get_string( b->binding, name, buf, ARRAY_SIZE(buf) ))
+     {
+         b->updating = TRUE;
+-        markup_set_string( b->target->outer, b->property, buf, FALSE );
++        markup_set_string( b->target_object ? b->target_object : b->target->outer, b->property, buf, FALSE );
+         b->updating = FALSE;
+     }
+ }
+@@ -461,7 +463,7 @@ static void evaluate( struct data_binding *b )
+         source = element ? element->outer : NULL;
+         if (!element) WARN( "ElementName %s not found.\n", debugstr_w(b->element_name) );
+     }
+-    else if (b->self) source = b->target->outer;
++    else if (b->self) source = b->target_object ? b->target_object : b->target->outer;
+     else if (!(source = bag_get_object( b->binding, L"Source" ))) source = element_data_context( b->target );
+     if (!source)
+     {
+@@ -515,24 +517,33 @@ static void evaluate( struct data_binding *b )
+ static void free_binding( struct data_binding *b )
+ {
+     unsubscribe( b );
++    if (b->target_object) IInspectable_Release( b->target_object );
+     IInspectable_Release( b->binding );
+     free( b );
+ }
+ 
+-void binding_attach( IInspectable *target, const WCHAR *property, IInspectable *binding )
++/* context: for a target that isn't an element, the element whose DataContext the binding uses (the one whose
++ * Resources hold it) */
++void binding_attach_context( IInspectable *target, const WCHAR *property, IInspectable *binding, IInspectable *context )
+ {
+     struct xaml_element *element = element_from_object( target );
++    IInspectable *target_object = NULL;
+     struct data_binding *b, **p;
+     WCHAR mode[32];
+ 
+     if (!element)
+     {
+-        FIXME( "{Binding} on %p.%s, which isn't an element, is not supported.\n", target, debugstr_w(property) );
+-        return;
++        if (!(element = context ? element_from_object( context ) : NULL))
++        {
++            FIXME( "{Binding} on %p.%s, which isn't an element, is not supported.\n", target, debugstr_w(property) );
++            return;
++        }
++        target_object = target;
+     }
+     for (p = &bindings; *p; p = &(*p)->next)
+     {
+-        if ((*p)->target != element || wcscmp( (*p)->property, property )) continue;
++        if ((*p)->target != element || (*p)->target_object != target_object || wcscmp( (*p)->property, property ))
++            continue;
+         b = *p;
+         *p = b->next;
+         free_binding( b );
+@@ -541,6 +552,7 @@ void binding_attach( IInspectable *target, const WCHAR *property, IInspectable *
+     if (!(b = calloc( 1, sizeof(*b) ))) return;
+     b->IPropertyChangedEventHandler_iface.lpVtbl = &handler_vtbl;
+     b->target = element;
++    if ((b->target_object = target_object)) IInspectable_AddRef( target_object );
+     lstrcpynW( b->property, property, ARRAY_SIZE(b->property) );
+     IInspectable_AddRef( (b->binding = binding) );
+     bag_get_string( binding, L"Path", b->path, ARRAY_SIZE(b->path) );
+@@ -566,6 +578,11 @@ void binding_attach( IInspectable *target, const WCHAR *property, IInspectable *
+     window_invalidate();
+ }
+ 
++void binding_attach( IInspectable *target, const WCHAR *property, IInspectable *binding )
++{
++    binding_attach_context( target, property, binding, NULL );
++}
++
+ void element_bindings_refresh( struct xaml_element *element )
+ {
+     struct data_binding *b;
+@@ -600,12 +617,15 @@ void element_property_changed( IInspectable *object, const WCHAR *property )
+     if (!element) return;
+     for (b = bindings; b; b = b->next)
+     {
+-        if (b->source_element == element && !wcscmp( b->leaf_member, property ) && b->target != element)
++        /* a binding to another of the element's own properties ({RelativeSource Self}) follows it too */
++        if (b->source_element == element && !wcscmp( b->leaf_member, property ) &&
++            (b->target != element || b->target_object || wcscmp( b->property, property )))
+         {
+             evaluate( b );
+             continue;
+         }
+-        if (b->target != element || b->updating || b->mode != BindingMode_TwoWay || wcscmp( b->property, property ) || !b->leaf)
++        if (b->target != element || b->target_object || b->updating || b->mode != BindingMode_TwoWay ||
++            wcscmp( b->property, property ) || !b->leaf)
+             continue;
+         /* TwoWay: the target changed, write it back */
+         value = markup_get_value( object, property );
+diff --git a/dlls/windows.ui.xaml/composable.c b/dlls/windows.ui.xaml/composable.c
+--- a/dlls/windows.ui.xaml/composable.c
++++ b/dlls/windows.ui.xaml/composable.c
+@@ -83,7 +83,10 @@ static HRESULT WINAPI inner_QueryInterface( void *iface, REFIID iid, void **out
+         *out = NULL;
+         return E_NOINTERFACE;
+     }
+-    InterlockedIncrement( &impl->ref );
++    /* the interfaces other than the inner IInspectable delegate to the outer object (an app's class): AddRef through
++     * the interface, as its Release goes there too, or each QueryInterface would cost the app's object a reference */
++    if (*out == &impl->inner_vtbl) InterlockedIncrement( &impl->ref );
++    else IUnknown_AddRef( (IUnknown *)*out );
+     return S_OK;
+ }
+ 
+diff --git a/dlls/windows.ui.xaml/items.c b/dlls/windows.ui.xaml/items.c
+--- a/dlls/windows.ui.xaml/items.c
++++ b/dlls/windows.ui.xaml/items.c
+@@ -65,6 +65,7 @@ struct items_control
+     IItemContainerMapping IItemContainerMapping_iface;
+     IControlProtected IControlProtected_iface;
+     BOOL template_applied;              /* the app class's OnApplyTemplate ran */
++    BOOL generating;                    /* in generate(): app code it runs (a template selector) may lay out */
+     IVectorChangedEventHandler_IInspectable IVectorChangedEventHandler_iface;
+     IInspectable *items;              /* our IVector<Object> */
+     IInspectable *items_source;
+@@ -362,11 +363,13 @@ static void generate( struct items_control *impl )
+     boolean has;
+     UINT32 i;
+ 
++    if (impl->generating) return;
+     impl->dirty = FALSE;
+     ensure_parts( impl );
+     if (!impl->panel) return;
+     list_free_data( impl );
+     if (FAILED(IInspectable_QueryInterface( impl->panel_object, &IID_IPanel, (void **)&panel ))) return;
++    impl->generating = TRUE;
+     IPanel_get_Children( panel, &children );
+     IPanel_Release( panel );
+     IVector_UIElement_Clear( children );
+@@ -420,6 +423,7 @@ static void generate( struct items_control *impl )
+         WindowsDeleteString( name );
+     }
+     IVector_UIElement_Release( children );
++    impl->generating = FALSE;
+     if (impl->kind != ITEMS_CONTROL) list_generated( impl );
+ }
+ 
+diff --git a/dlls/windows.ui.xaml/private.h b/dlls/windows.ui.xaml/private.h
+--- a/dlls/windows.ui.xaml/private.h
++++ b/dlls/windows.ui.xaml/private.h
+@@ -461,6 +461,7 @@ HRESULT storyboard_set_target( IInspectable *timeline, IInspectable *target );
+ 
+ /* binding.c: {Binding} and DataContext */
+ void binding_attach( IInspectable *target, const WCHAR *property, IInspectable *binding );
++void binding_attach_context( IInspectable *target, const WCHAR *property, IInspectable *binding, IInspectable *context );
+ IInspectable *binding_read_member( IInspectable *object, const WCHAR *name );   /* object.name, referenced */
+ /* generic.c, generic_gen.c: factories for the element classes without one of their own */
+ enum generic_base { GENERIC_CONTROL, GENERIC_CONTENT, GENERIC_ITEMS, GENERIC_SELECTOR, GENERIC_PANEL, GENERIC_FLYOUT, GENERIC_DOBJECT };
+diff --git a/dlls/windows.ui.xaml/xbf.c b/dlls/windows.ui.xaml/xbf.c
+--- a/dlls/windows.ui.xaml/xbf.c
++++ b/dlls/windows.ui.xaml/xbf.c
+@@ -2648,8 +2648,16 @@ static HRESULT set_property( struct writer *w, IInspectable *target, const struc
+     if (value->kind == XV_OBJECT && value->object && !bag_from_object( target ) && !style_from_object( target ) &&
+         (bag = bag_from_object( value->object )) && !wcscmp( bag->type, L"Binding" ))
+     {
+-        /* {Binding}: the property follows its source from now on */
+-        binding_attach( target, prop->name, value->object );
++        /* {Binding}: the property follows its source from now on; an object that isn't an element (a
++         * CollectionViewSource in Resources) takes the DataContext of the element it belongs to */
++        IInspectable *context = NULL;
++        UINT32 i;
++
++        if (w && !element_from_object( target ))
++            for (i = w->sp; i-- > 0 && !context;)
++                if (w->stack[i].kind == XV_OBJECT && w->stack[i].object && element_from_object( w->stack[i].object ))
++                    context = w->stack[i].object;
++        binding_attach_context( target, prop->name, value->object, context );
+         return S_OK;
+     }
+     if ((sink = sink_from_object( target )))
