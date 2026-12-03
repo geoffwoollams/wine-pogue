@@ -129,7 +129,7 @@ class CompGen(ogen.ObjGen):
                     else: bodies.append('PH_%s_%s( %s, %d )\n' % (op.upper(), kind, fn, i))
                 cguid = 'gen_IID_' + iname.replace('.', '_')
                 self.guids[cguid] = self.w.guid(self.w.types[iname])
-                tables.append('/* implements %s */\nstatic const void *const gen_%s_%s_vtbl[] =\n{\n    COBJ_HEAD,\n%s\n};\n' % (
+                tables.append('/* implements %s */\nstatic const void *const gen_%s_%s_vtbl[] =\n{\n    GEN_HEAD,\n%s\n};\n' % (
                     iname, cls, short, ''.join('    %s,\n' % f for f in fns)))
                 iface_entries.append((cguid, 'gen_%s_%s_vtbl' % (cls, short)))
             for prop, (i, kind, ct, t) in props.items():
@@ -175,7 +175,7 @@ def main():
     winmd, tree = sys.argv[1], sys.argv[2]
     g = CompGen(winmd, tree)
     protos, bodies, tables, creators = g.run_classes()
-    out = [HEADER, '\ntypedef TimeSpan gen_TimeSpan;\n', g.struct_defs(), '\n']
+    out = [HEADER, '\n#define GEN_HEAD cobj_QueryInterface, cobj_AddRef, cobj_Release, cobj_GetIids, cobj_GetRuntimeClassName, cobj_GetTrustLevel\n\ntypedef TimeSpan gen_TimeSpan;\n', g.struct_defs(), '\n']
     out += [xgen.guid_c(c, v) + '\n' for c, v in g.guids.items()]
     out.append('\n')
     out += [p + '\n' for p in protos]
