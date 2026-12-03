@@ -1,0 +1,880 @@
+Subject: wpnapps: toasts as desktop notifications
+
+ToastNotifier.Show sends the toast to the desktop's notification server over D-Bus (org.freedesktop.Notifications, which KDE, GNOME and the other Linux desktops implement; libdbus is loaded at run time): the first text is the title, the others the body, an appLogoOverride image or the package's logo the icon, another image the picture. Clicking it raises the toast's Activated with its launch arguments and brings the app to the front; closing it raises Dismissed with the reason. Hide closes it. wpnapps gets a Unix side for this, with fixed-size parameters only, so 32-bit apps need no thunks. SuppressPopup toasts aren't shown.
+
+diff --git a/dlls/wpnapps/Makefile.in b/dlls/wpnapps/Makefile.in
+--- a/dlls/wpnapps/Makefile.in
++++ b/dlls/wpnapps/Makefile.in
+@@ -1,5 +1,7 @@
+ MODULE    = wpnapps.dll
+-IMPORTS   = combase ucrtbase
++UNIXLIB   = wpnapps.so
++IMPORTS   = combase ucrtbase user32
++UNIX_CFLAGS = $(DBUS_CFLAGS)
+ 
+ SOURCES = \
+ 	classes.idl \
+@@ -7,6 +9,7 @@ SOURCES = \
+ 	facebookruntime.idl \
+ 	imu.c \
+ 	main.c \
++	notify_unix.c \
+ 	scheduled_toast.c \
+ 	sensors.c \
+ 	sensors_more.c \
+diff --git a/dlls/wpnapps/notify_unix.c b/dlls/wpnapps/notify_unix.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/wpnapps/notify_unix.c
+@@ -0,0 +1,276 @@
++/* wpnapps' Unix side: toasts as desktop notifications over D-Bus
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#include <stdarg.h>
++#include <stdio.h>
++#include <string.h>
++#include <dlfcn.h>
++#include <pthread.h>
++#ifdef SONAME_LIBDBUS_1
++# include <dbus/dbus.h>
++#endif
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winternl.h"
++#include "unixlib.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(wpnapps);
++
++#ifdef SONAME_LIBDBUS_1
++
++#define DBUS_FUNCS \
++    DO_FUNC(dbus_bus_add_match); \
++    DO_FUNC(dbus_bus_get_private); \
++    DO_FUNC(dbus_connection_flush); \
++    DO_FUNC(dbus_connection_pop_message); \
++    DO_FUNC(dbus_connection_read_write); \
++    DO_FUNC(dbus_connection_send); \
++    DO_FUNC(dbus_connection_send_with_reply_and_block); \
++    DO_FUNC(dbus_connection_set_exit_on_disconnect); \
++    DO_FUNC(dbus_error_free); \
++    DO_FUNC(dbus_error_init); \
++    DO_FUNC(dbus_error_is_set); \
++    DO_FUNC(dbus_message_get_args); \
++    DO_FUNC(dbus_message_is_signal); \
++    DO_FUNC(dbus_message_iter_append_basic); \
++    DO_FUNC(dbus_message_iter_close_container); \
++    DO_FUNC(dbus_message_iter_init_append); \
++    DO_FUNC(dbus_message_iter_open_container); \
++    DO_FUNC(dbus_message_new_method_call); \
++    DO_FUNC(dbus_message_unref); \
++    DO_FUNC(dbus_threads_init_default)
++
++#define DO_FUNC(f) static typeof(f) * p_##f
++DBUS_FUNCS;
++#undef DO_FUNC
++
++static pthread_once_t init_once = PTHREAD_ONCE_INIT;
++static BOOL dbus_loaded;
++static pthread_mutex_t send_lock = PTHREAD_MUTEX_INITIALIZER;
++static DBusConnection *send_conn, *listen_conn;
++
++#define NOTIFY_NAME  "org.freedesktop.Notifications"
++#define NOTIFY_PATH  "/org/freedesktop/Notifications"
++
++static void load_dbus(void)
++{
++    void *handle;
++
++    if (!(handle = dlopen( SONAME_LIBDBUS_1, RTLD_NOW )))
++    {
++        WARN( "no %s: toasts won't reach the desktop.\n", SONAME_LIBDBUS_1 );
++        return;
++    }
++#define DO_FUNC(f) if (!(p_##f = dlsym( handle, #f ))) { WARN( "no " #f "\n" ); return; }
++    DBUS_FUNCS;
++#undef DO_FUNC
++    p_dbus_threads_init_default();
++    dbus_loaded = TRUE;
++}
++
++static DBusConnection *connect_session(void)
++{
++    DBusConnection *conn;
++    DBusError error;
++
++    p_dbus_error_init( &error );
++    if (!(conn = p_dbus_bus_get_private( DBUS_BUS_SESSION, &error )))
++    {
++        WARN( "no session bus: %s\n", error.message );
++        p_dbus_error_free( &error );
++        return NULL;
++    }
++    p_dbus_connection_set_exit_on_disconnect( conn, FALSE );
++    return conn;
++}
++
++static void append_string_hint( DBusMessageIter *dict, const char *key, const char *value )
++{
++    DBusMessageIter entry, variant;
++
++    p_dbus_message_iter_open_container( dict, DBUS_TYPE_DICT_ENTRY, NULL, &entry );
++    p_dbus_message_iter_append_basic( &entry, DBUS_TYPE_STRING, &key );
++    p_dbus_message_iter_open_container( &entry, DBUS_TYPE_VARIANT, "s", &variant );
++    p_dbus_message_iter_append_basic( &variant, DBUS_TYPE_STRING, &value );
++    p_dbus_message_iter_close_container( &entry, &variant );
++    p_dbus_message_iter_close_container( dict, &entry );
++}
++
++static NTSTATUS notify_show( void *args )
++{
++    struct notify_show_params *params = args;
++    const char *app = params->app_name, *icon = params->icon, *summary = params->summary, *body = params->body;
++    const char *action_default = "default", *action_label = "Open";
++    DBusMessage *msg, *reply;
++    DBusMessageIter iter, array, dict;
++    DBusError error;
++    dbus_uint32_t id = 0;
++
++    params->id = 0;
++    pthread_once( &init_once, load_dbus );
++    if (!dbus_loaded) return STATUS_NOT_SUPPORTED;
++    pthread_mutex_lock( &send_lock );
++    if (!send_conn) send_conn = connect_session();
++    if (!send_conn || !(msg = p_dbus_message_new_method_call( NOTIFY_NAME, NOTIFY_PATH, NOTIFY_NAME, "Notify" )))
++    {
++        pthread_mutex_unlock( &send_lock );
++        return STATUS_NOT_SUPPORTED;
++    }
++    p_dbus_message_iter_init_append( msg, &iter );
++    p_dbus_message_iter_append_basic( &iter, DBUS_TYPE_STRING, &app );
++    p_dbus_message_iter_append_basic( &iter, DBUS_TYPE_UINT32, &params->replaces_id );
++    p_dbus_message_iter_append_basic( &iter, DBUS_TYPE_STRING, &icon );
++    p_dbus_message_iter_append_basic( &iter, DBUS_TYPE_STRING, &summary );
++    p_dbus_message_iter_append_basic( &iter, DBUS_TYPE_STRING, &body );
++    /* clicking the notification invokes "default": the toast's Activated */
++    p_dbus_message_iter_open_container( &iter, DBUS_TYPE_ARRAY, "s", &array );
++    p_dbus_message_iter_append_basic( &array, DBUS_TYPE_STRING, &action_default );
++    p_dbus_message_iter_append_basic( &array, DBUS_TYPE_STRING, &action_label );
++    p_dbus_message_iter_close_container( &iter, &array );
++    p_dbus_message_iter_open_container( &iter, DBUS_TYPE_ARRAY, "{sv}", &dict );
++    if (params->image[0]) append_string_hint( &dict, "image-path", params->image );
++    p_dbus_message_iter_close_container( &iter, &dict );
++    p_dbus_message_iter_append_basic( &iter, DBUS_TYPE_INT32, &params->timeout_ms );
++
++    p_dbus_error_init( &error );
++    reply = p_dbus_connection_send_with_reply_and_block( send_conn, msg, 5000, &error );
++    p_dbus_message_unref( msg );
++    pthread_mutex_unlock( &send_lock );
++    if (!reply)
++    {
++        WARN( "Notify failed: %s\n", error.message );
++        p_dbus_error_free( &error );
++        return STATUS_UNSUCCESSFUL;
++    }
++    p_dbus_message_get_args( reply, &error, DBUS_TYPE_UINT32, &id, DBUS_TYPE_INVALID );
++    if (p_dbus_error_is_set( &error )) p_dbus_error_free( &error );
++    p_dbus_message_unref( reply );
++    params->id = id;
++    TRACE( "%s: %s -> %u\n", debugstr_a(summary), debugstr_a(body), id );
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS notify_close( void *args )
++{
++    struct notify_close_params *params = args;
++    DBusMessage *msg;
++    DBusMessageIter iter;
++
++    pthread_once( &init_once, load_dbus );
++    if (!dbus_loaded || !params->id) return STATUS_NOT_SUPPORTED;
++    pthread_mutex_lock( &send_lock );
++    if (!send_conn) send_conn = connect_session();
++    if (send_conn && (msg = p_dbus_message_new_method_call( NOTIFY_NAME, NOTIFY_PATH, NOTIFY_NAME, "CloseNotification" )))
++    {
++        p_dbus_message_iter_init_append( msg, &iter );
++        p_dbus_message_iter_append_basic( &iter, DBUS_TYPE_UINT32, &params->id );
++        p_dbus_connection_send( send_conn, msg, NULL );
++        p_dbus_connection_flush( send_conn );
++        p_dbus_message_unref( msg );
++    }
++    pthread_mutex_unlock( &send_lock );
++    return STATUS_SUCCESS;
++}
++
++/* the next click or close of any notification, or NONE after the timeout; one caller at a time */
++static NTSTATUS notify_wait( void *args )
++{
++    struct notify_wait_params *params = args;
++    DBusMessage *msg;
++    DBusError error;
++    UINT32 waited = 0;
++
++    params->kind = NOTIFY_EVENT_NONE;
++    pthread_once( &init_once, load_dbus );
++    if (!dbus_loaded) return STATUS_NOT_SUPPORTED;
++    if (!listen_conn)
++    {
++        if (!(listen_conn = connect_session())) return STATUS_NOT_SUPPORTED;
++        p_dbus_error_init( &error );
++        p_dbus_bus_add_match( listen_conn, "type='signal',interface='" NOTIFY_NAME "'", &error );
++        if (p_dbus_error_is_set( &error )) p_dbus_error_free( &error );
++    }
++    for (;;)
++    {
++        while ((msg = p_dbus_connection_pop_message( listen_conn )))
++        {
++            dbus_uint32_t id = 0, reason = 0;
++            const char *action = NULL;
++
++            p_dbus_error_init( &error );
++            if (p_dbus_message_is_signal( msg, NOTIFY_NAME, "ActionInvoked" ) &&
++                p_dbus_message_get_args( msg, &error, DBUS_TYPE_UINT32, &id, DBUS_TYPE_STRING, &action, DBUS_TYPE_INVALID ))
++            {
++                params->kind = NOTIFY_EVENT_ACTIVATED;
++                params->id = id;
++                snprintf( params->action, sizeof(params->action), "%s", action ? action : "" );
++            }
++            else if (p_dbus_message_is_signal( msg, NOTIFY_NAME, "NotificationClosed" ) &&
++                     p_dbus_message_get_args( msg, &error, DBUS_TYPE_UINT32, &id, DBUS_TYPE_UINT32, &reason, DBUS_TYPE_INVALID ))
++            {
++                params->kind = NOTIFY_EVENT_CLOSED;
++                params->id = id;
++                params->reason = reason;
++            }
++            if (p_dbus_error_is_set( &error )) p_dbus_error_free( &error );
++            p_dbus_message_unref( msg );
++            if (params->kind != NOTIFY_EVENT_NONE) return STATUS_SUCCESS;
++        }
++        if (waited >= params->timeout_ms) return STATUS_SUCCESS;
++        if (!p_dbus_connection_read_write( listen_conn, 200 )) return STATUS_UNSUCCESSFUL;
++        waited += 200;
++    }
++}
++
++#else
++
++static NTSTATUS notify_show( void *args ) { ((struct notify_show_params *)args)->id = 0; return STATUS_NOT_SUPPORTED; }
++static NTSTATUS notify_close( void *args ) { return STATUS_NOT_SUPPORTED; }
++static NTSTATUS notify_wait( void *args ) { return STATUS_NOT_SUPPORTED; }
++
++#endif
++
++const unixlib_entry_t __wine_unix_call_funcs[] =
++{
++    notify_show,
++    notify_close,
++    notify_wait,
++};
++
++C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count );
++
++#ifdef _WIN64
++/* the parameters are the same in 32 bits: fixed-size fields only */
++const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
++{
++    notify_show,
++    notify_close,
++    notify_wait,
++};
++#endif
+diff --git a/dlls/wpnapps/private.h b/dlls/wpnapps/private.h
+--- a/dlls/wpnapps/private.h
++++ b/dlls/wpnapps/private.h
+@@ -84,6 +84,8 @@ extern IActivationFactory *motion_sensor_factory( const WCHAR *name );
+ 
+ extern HRESULT toast_notification_create( IInspectable *content, void **out );   /* toast.c */
+ extern void toast_trace( void *notification );
++extern BOOL toast_show_desktop( void *notification );
++extern void toast_hide_desktop( void *notification );
+ extern HRESULT toast_template_content( INT32 type, void **out );   /* templates.c */
+ extern HRESULT tile_template_content( INT32 type, void **out );
+ #endif /* __WPNAPPS_PRIVATE_H */
+diff --git a/dlls/wpnapps/toast.c b/dlls/wpnapps/toast.c
+--- a/dlls/wpnapps/toast.c
++++ b/dlls/wpnapps/toast.c
+@@ -259,3 +259,473 @@ void toast_trace( void *notification )
+     FIXME( "toast: %s\n", debugstr_hstring( text ) );
+     WindowsDeleteString( text );
+ }
++
++/* ---- toasts on the Linux desktop: freedesktop notifications through the Unix side ---- */
++
++#include "winuser.h"
++#include "roapi.h"
++#include "wine/unixlib.h"
++#include "unixlib.h"
++
++static const GUID IID_IXmlNodeSelector_local = {0x63dbba8b,0xd0db,0x4fe1,{0xb7,0x45,0xf9,0x43,0x3a,0xfd,0xc2,0x5b}};
++static const GUID IID_IXmlElement_local = {0x2dfb8a1f,0x6b10,0x4ef8,{0x9f,0x83,0xef,0xcc,0xe8,0xfa,0xec,0x37}};
++static const GUID IID_IToastActivatedEventArgs_local = {0xe3bf92f3,0xc197,0x436f,{0x82,0x65,0x06,0x25,0x82,0x4f,0x8d,0xac}};
++static const GUID IID_IToastDismissedEventArgs_local = {0x3f89d935,0xd9cb,0x4538,{0xa0,0xf0,0xff,0xe7,0x65,0x99,0x38,0xf8}};
++static const GUID IID_IPackageStatics_local = {0x4e534bdf,0x2960,0x4878,{0x97,0xa4,0x96,0x24,0xde,0xb7,0x2f,0x2d}};
++static const GUID IID_IPackage2_local = {0xa6612fb6,0x7688,0x4ace,{0x95,0xfb,0x35,0x95,0x38,0xe7,0xaa,0x01}};
++
++extern char * CDECL wine_get_unix_file_name( const WCHAR *dos );
++
++typedef HRESULT (WINAPI *get_str_fn)( void *, HSTRING * );
++typedef HRESULT (WINAPI *get_obj_fn)( void *, void ** );
++typedef HRESULT (WINAPI *str_obj_fn)( void *, HSTRING, void ** );
++typedef HRESULT (WINAPI *get_u32_fn)( void *, UINT32 * );
++typedef HRESULT (WINAPI *idx_obj_fn)( void *, UINT32, void ** );
++typedef HRESULT (WINAPI *str_str_fn)( void *, HSTRING, HSTRING * );
++
++static INIT_ONCE unix_once = INIT_ONCE_STATIC_INIT;
++static BOOL unix_ready;
++
++static BOOL CALLBACK init_unix( INIT_ONCE *once, void *param, void **context )
++{
++    unix_ready = !__wine_init_unix_call();
++    return TRUE;
++}
++
++/* shown toasts by notification id, referenced until closed */
++static struct { UINT32 id; struct toast *toast; HSTRING launch; } shown[32];
++static CRITICAL_SECTION shown_cs;
++static CRITICAL_SECTION_DEBUG shown_cs_debug =
++{
++    0, 0, &shown_cs,
++    { &shown_cs_debug.ProcessLocksList, &shown_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": shown_cs") }
++};
++static CRITICAL_SECTION shown_cs = { &shown_cs_debug, -1, 0, 0, 0, 0 };
++
++static void utf8( const WCHAR *str, UINT32 len, char *out, int size )
++{
++    int n = WideCharToMultiByte( CP_UTF8, 0, str, len, out, size - 1, NULL, NULL );
++    out[max( n, 0 )] = 0;
++}
++
++static HSTRING attribute( IInspectable *element, const WCHAR *name )
++{
++    HSTRING_HEADER header;
++    HSTRING str, value = NULL;
++    void *e;
++
++    if (!element || FAILED(IInspectable_QueryInterface( element, &IID_IXmlElement_local, &e ))) return NULL;
++    WindowsCreateStringReference( name, wcslen( name ), &header, &str );
++    ((str_str_fn)(*(void ***)e)[7])( e, str, &value );   /* GetAttribute */
++    IUnknown_Release( (IUnknown *)e );
++    return value;
++}
++
++/* the nodes an XPath selects, as a node list (or NULL) */
++static void *select_nodes( IInspectable *doc, const WCHAR *xpath )
++{
++    HSTRING_HEADER header;
++    HSTRING str;
++    void *selector, *list = NULL;
++
++    if (FAILED(IInspectable_QueryInterface( doc, &IID_IXmlNodeSelector_local, &selector ))) return NULL;
++    WindowsCreateStringReference( xpath, wcslen( xpath ), &header, &str );
++    ((str_obj_fn)(*(void ***)selector)[7])( selector, str, &list );   /* SelectNodes */
++    IUnknown_Release( (IUnknown *)selector );
++    return list;
++}
++
++/* an image src as a Unix path: ms-appx:/// is in the package, file:/// and plain paths are files */
++static void image_path( HSTRING src, char *out, int size )
++{
++    const WCHAR *s = WindowsGetStringRawBuffer( src, NULL );
++    WCHAR path[MAX_PATH], *p;
++    char *unix_path;
++
++    out[0] = 0;
++    if (!s || !*s) return;
++    if (!wcsnicmp( s, L"ms-appx:///", 11 ))
++    {
++        GetModuleFileNameW( NULL, path, ARRAY_SIZE(path) );
++        if ((p = wcsrchr( path, '\\' ))) p[1] = 0;
++        lstrcatW( path, s + 11 );
++    }
++    else if (!wcsnicmp( s, L"file:///", 8 )) lstrcpynW( path, s + 8, ARRAY_SIZE(path) );
++    else if (wcsstr( s, L"://" )) return;   /* web images: not fetched */
++    else lstrcpynW( path, s, ARRAY_SIZE(path) );
++    for (p = path; *p; p++) if (*p == '/') *p = '\\';
++    if (GetFileAttributesW( path ) == INVALID_FILE_ATTRIBUTES) return;
++    if ((unix_path = wine_get_unix_file_name( path )))
++    {
++        lstrcpynA( out, unix_path, size );
++        HeapFree( GetProcessHeap(), 0, unix_path );
++    }
++}
++
++/* the package's small logo, for the notification's icon */
++static void package_logo( char *out, int size )
++{
++    static const WCHAR *const patterns[] = { L"Assets\\Square44x44Logo*.png", L"Assets\\*StoreLogo*.png", L"*StoreLogo*.png" };
++    WCHAR dir[MAX_PATH], path[MAX_PATH], *p;
++    WIN32_FIND_DATAW data;
++    HANDLE find;
++    char *unix_path;
++    UINT32 i;
++
++    out[0] = 0;
++    GetModuleFileNameW( NULL, dir, ARRAY_SIZE(dir) );
++    if ((p = wcsrchr( dir, '\\' ))) p[1] = 0;
++    for (i = 0; i < ARRAY_SIZE(patterns); i++)
++    {
++        swprintf( path, ARRAY_SIZE(path), L"%s%s", dir, patterns[i] );
++        if ((find = FindFirstFileW( path, &data )) == INVALID_HANDLE_VALUE) continue;
++        FindClose( find );
++        if ((p = wcsrchr( path, '\\' ))) p[1] = 0;
++        lstrcatW( path, data.cFileName );
++        if ((unix_path = wine_get_unix_file_name( path )))
++        {
++            lstrcpynA( out, unix_path, size );
++            HeapFree( GetProcessHeap(), 0, unix_path );
++            return;
++        }
++    }
++}
++
++static void app_name( char *out, int size )
++{
++    HSTRING_HEADER header;
++    HSTRING name, display = NULL;
++    void *statics, *package, *package2;
++    WCHAR exe[MAX_PATH], *p;
++
++    WindowsCreateStringReference( L"Windows.ApplicationModel.Package", 32, &header, &name );
++    if (SUCCEEDED(RoGetActivationFactory( name, &IID_IPackageStatics_local, &statics )))
++    {
++        if (SUCCEEDED(((get_obj_fn)(*(void ***)statics)[6])( statics, &package )) && package)
++        {
++            if (SUCCEEDED(IUnknown_QueryInterface( (IUnknown *)package, &IID_IPackage2_local, &package2 )))
++            {
++                ((get_str_fn)(*(void ***)package2)[6])( package2, &display );
++                IUnknown_Release( (IUnknown *)package2 );
++            }
++            IUnknown_Release( (IUnknown *)package );
++        }
++        IUnknown_Release( (IUnknown *)statics );
++    }
++    if (WindowsGetStringLen( display ) && !WindowsIsStringEmpty( display ) &&
++        wcsncmp( WindowsGetStringRawBuffer( display, NULL ), L"ms-resource:", 12 ))
++    {
++        UINT32 len;
++        const WCHAR *s = WindowsGetStringRawBuffer( display, &len );
++        utf8( s, len, out, size );
++        WindowsDeleteString( display );
++        return;
++    }
++    WindowsDeleteString( display );
++    GetModuleFileNameW( NULL, exe, ARRAY_SIZE(exe) );
++    p = wcsrchr( exe, '\\' ) ? wcsrchr( exe, '\\' ) + 1 : exe;
++    if (wcsrchr( p, '.' )) *wcsrchr( p, '.' ) = 0;
++    utf8( p, -1, out, size );
++}
++
++/* ---- events from the desktop: a click raises Activated, closing raises Dismissed ---- */
++
++struct event_args { const void *const *vtbl; LONG ref; HSTRING arguments; INT32 reason; const GUID *iid; const WCHAR *name; };
++
++static HRESULT WINAPI args_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    struct event_args *args = iface;
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, args->iid ))
++    {
++        *out = iface;
++        InterlockedIncrement( &args->ref );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++static ULONG WINAPI args_AddRef( void *iface ) { return InterlockedIncrement( &((struct event_args *)iface)->ref ); }
++static ULONG WINAPI args_Release( void *iface )
++{
++    struct event_args *args = iface;
++    ULONG ref = InterlockedDecrement( &args->ref );
++    if (!ref)
++    {
++        WindowsDeleteString( args->arguments );
++        free( args );
++    }
++    return ref;
++}
++static HRESULT WINAPI args_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    const WCHAR *n = ((struct event_args *)iface)->name;
++    return WindowsCreateString( n, wcslen( n ), name );
++}
++static HRESULT WINAPI args_get_Arguments( void *iface, HSTRING *value ) { return WindowsDuplicateString( ((struct event_args *)iface)->arguments, value ); }
++static HRESULT WINAPI args_get_Reason( void *iface, INT32 *value ) { *value = ((struct event_args *)iface)->reason; return S_OK; }
++
++/* implements Windows.UI.Notifications.IToastActivatedEventArgs */
++static const void *const activated_args_vtbl[] =
++{
++    args_QueryInterface, args_AddRef, args_Release, toast_GetIids, args_GetRuntimeClassName, toast_GetTrustLevel,
++    args_get_Arguments,
++};
++
++/* implements Windows.UI.Notifications.IToastDismissedEventArgs */
++static const void *const dismissed_args_vtbl[] =
++{
++    args_QueryInterface, args_AddRef, args_Release, toast_GetIids, args_GetRuntimeClassName, toast_GetTrustLevel,
++    args_get_Reason,
++};
++
++typedef HRESULT (WINAPI *invoke_fn)( IUnknown *handler, void *sender, void *args );
++
++static void raise_toast_event( struct toast *toast, int ev, struct event_args *args )
++{
++    IUnknown *list[ARRAY_SIZE(toast->handlers[0])];
++    UINT32 i, n = 0;
++
++    EnterCriticalSection( &shown_cs );
++    for (i = 0; i < ARRAY_SIZE(toast->handlers[ev]); i++)
++        if ((list[n] = toast->handlers[ev][i].handler))
++        {
++            IUnknown_AddRef( list[n] );
++            n++;
++        }
++    LeaveCriticalSection( &shown_cs );
++    for (i = 0; i < n; i++)
++    {
++        ((invoke_fn)(*(void ***)list[i])[3])( list[i], &toast->slots[TOAST_MAIN], args );
++        IUnknown_Release( list[i] );
++    }
++}
++
++static BOOL CALLBACK find_app_window( HWND hwnd, LPARAM param )
++{
++    DWORD pid;
++    GetWindowThreadProcessId( hwnd, &pid );
++    if (pid != GetCurrentProcessId() || !IsWindowVisible( hwnd ) || GetWindow( hwnd, GW_OWNER )) return TRUE;
++    *(HWND *)param = hwnd;
++    return FALSE;
++}
++
++static DWORD WINAPI listen_thread( void *param )
++{
++    struct notify_wait_params params;
++
++    for (;;)
++    {
++        struct toast *toast = NULL;
++        HSTRING launch = NULL;
++        UINT32 i;
++
++        memset( &params, 0, sizeof(params) );
++        params.timeout_ms = 60000;
++        if (WINE_UNIX_CALL( unix_notify_wait, &params )) return 0;
++        if (params.kind == NOTIFY_EVENT_NONE) continue;
++        EnterCriticalSection( &shown_cs );
++        for (i = 0; i < ARRAY_SIZE(shown); i++)
++        {
++            if (!shown[i].toast || shown[i].id != params.id) continue;
++            toast = shown[i].toast;
++            launch = shown[i].launch;
++            if (params.kind == NOTIFY_EVENT_CLOSED)
++            {
++                shown[i].toast = NULL;
++                shown[i].launch = NULL;
++            }
++            else
++            {
++                toast_AddRef( &toast->slots[TOAST_MAIN] );
++                WindowsDuplicateString( launch, &launch );
++            }
++            break;
++        }
++        LeaveCriticalSection( &shown_cs );
++        if (!toast) continue;
++
++        if (params.kind == NOTIFY_EVENT_ACTIVATED)
++        {
++            struct event_args *args = calloc( 1, sizeof(*args) );
++            HWND hwnd = NULL;
++
++            TRACE( "toast %p clicked (%s).\n", toast, params.action );
++            if (args)
++            {
++                args->vtbl = activated_args_vtbl;
++                args->ref = 1;
++                args->iid = &IID_IToastActivatedEventArgs_local;
++                args->name = L"Windows.UI.Notifications.ToastActivatedEventArgs";
++                WindowsDuplicateString( launch, &args->arguments );
++                raise_toast_event( toast, EV_ACTIVATED, args );
++                args_Release( args );
++            }
++            /* the app comes to the front, as a click on a toast does on Windows */
++            EnumWindows( find_app_window, (LPARAM)&hwnd );
++            if (hwnd)
++            {
++                if (IsIconic( hwnd )) ShowWindow( hwnd, SW_RESTORE );
++                SetForegroundWindow( hwnd );
++            }
++        }
++        else
++        {
++            struct event_args *args = calloc( 1, sizeof(*args) );
++
++            TRACE( "toast %p closed, reason %u.\n", toast, params.reason );
++            if (args)
++            {
++                args->vtbl = dismissed_args_vtbl;
++                args->ref = 1;
++                args->iid = &IID_IToastDismissedEventArgs_local;
++                args->name = L"Windows.UI.Notifications.ToastDismissedEventArgs";
++                /* freedesktop reasons: 1 expired, 2 dismissed by the user, 3 closed by a call */
++                args->reason = params.reason == 1 ? 2 /* TimedOut */ : params.reason == 3 ? 1 /* ApplicationHidden */ : 0;
++                raise_toast_event( toast, EV_DISMISSED, args );
++                args_Release( args );
++            }
++        }
++        WindowsDeleteString( launch );
++        toast_Release( &toast->slots[TOAST_MAIN] );
++    }
++}
++
++/* shows a toast on the desktop; FALSE when there's no notification service */
++BOOL toast_show_desktop( void *notification )
++{
++    static INIT_ONCE listen_once = INIT_ONCE_STATIC_INIT;
++    struct toast_slot *slot = notification;
++    struct notify_show_params *params;
++    struct toast *toast;
++    void *list;
++    HSTRING image = NULL, logo = NULL, launch = NULL;
++    BOOL pending;
++    UINT32 i, n = 0;
++
++    if (!notification || slot->vtbl != toast_vtbl) return FALSE;
++    toast = slot->toast;
++    InitOnceExecuteOnce( &unix_once, init_unix, NULL, NULL );
++    if (!unix_ready || toast->suppress_popup || !(params = calloc( 1, sizeof(*params) ))) return FALSE;
++
++    /* the first text is the title, the others the body; an appLogoOverride image is the icon, another the picture */
++    if ((list = select_nodes( toast->content, L"//text" )))
++    {
++        ((get_u32_fn)(*(void ***)list)[6])( list, &n );
++        for (i = 0; i < n; i++)
++        {
++            typedef HRESULT (WINAPI *get_text_fn)( void *, HSTRING * );
++            static const GUID IID_IXmlNodeSerializer = {0x5cc5b382,0xe6dd,0x4991,{0xab,0xef,0x06,0xd8,0xd2,0xe7,0xbd,0x0c}};
++            void *node = NULL, *serializer;
++            HSTRING text = NULL;
++
++            if (FAILED(((idx_obj_fn)(*(void ***)list)[7])( list, i, &node )) || !node) continue;
++            if (SUCCEEDED(IUnknown_QueryInterface( (IUnknown *)node, &IID_IXmlNodeSerializer, &serializer )))
++            {
++                ((get_text_fn)(*(void ***)serializer)[7])( serializer, &text );
++                IUnknown_Release( (IUnknown *)serializer );
++            }
++            IUnknown_Release( (IUnknown *)node );
++            if (WindowsGetStringLen( text ))
++            {
++                UINT32 len;
++                const WCHAR *s = WindowsGetStringRawBuffer( text, &len );
++                if (!params->summary[0]) utf8( s, len, params->summary, sizeof(params->summary) );
++                else
++                {
++                    size_t used = strlen( params->body );
++                    if (used) lstrcpynA( params->body + used, "\n", sizeof(params->body) - used ), used++;
++                    utf8( s, len, params->body + used, sizeof(params->body) - used );
++                }
++            }
++            WindowsDeleteString( text );
++        }
++        IUnknown_Release( (IUnknown *)list );
++    }
++    if ((list = select_nodes( toast->content, L"//image" )))
++    {
++        ((get_u32_fn)(*(void ***)list)[6])( list, &n );
++        for (i = 0; i < n; i++)
++        {
++            void *node = NULL;
++            HSTRING placement, src;
++
++            if (FAILED(((idx_obj_fn)(*(void ***)list)[7])( list, i, &node )) || !node) continue;
++            placement = attribute( node, L"placement" );
++            src = attribute( node, L"src" );
++            if (!wcscmp( WindowsGetStringRawBuffer( placement, NULL ), L"appLogoOverride" ) && !logo) logo = src;
++            else if (!image) image = src;
++            else WindowsDeleteString( src );
++            WindowsDeleteString( placement );
++            IUnknown_Release( (IUnknown *)node );
++        }
++        IUnknown_Release( (IUnknown *)list );
++    }
++    if ((list = select_nodes( toast->content, L"/toast" )))
++    {
++        void *node = NULL;
++        if (SUCCEEDED(((idx_obj_fn)(*(void ***)list)[7])( list, 0, &node )) && node)
++        {
++            launch = attribute( node, L"launch" );
++            IUnknown_Release( (IUnknown *)node );
++        }
++        IUnknown_Release( (IUnknown *)list );
++    }
++
++    app_name( params->app_name, sizeof(params->app_name) );
++    image_path( logo, params->icon, sizeof(params->icon) );
++    image_path( image, params->image, sizeof(params->image) );
++    if (!params->icon[0]) package_logo( params->icon, sizeof(params->icon) );
++    if (!params->summary[0]) lstrcpynA( params->summary, params->app_name, sizeof(params->summary) );
++    params->timeout_ms = -1;
++    WindowsDeleteString( image );
++    WindowsDeleteString( logo );
++
++    if (WINE_UNIX_CALL( unix_notify_show, params ) || !params->id)
++    {
++        WindowsDeleteString( launch );
++        free( params );
++        return FALSE;
++    }
++    TRACE( "toast %p is notification %u.\n", toast, params->id );
++
++    EnterCriticalSection( &shown_cs );
++    for (i = 0; i < ARRAY_SIZE(shown); i++) if (!shown[i].toast) break;
++    if (i == ARRAY_SIZE(shown))
++    {
++        /* forget the oldest */
++        toast_Release( &shown[0].toast->slots[TOAST_MAIN] );
++        WindowsDeleteString( shown[0].launch );
++        memmove( &shown[0], &shown[1], sizeof(shown) - sizeof(shown[0]) );
++        i = ARRAY_SIZE(shown) - 1;
++    }
++    shown[i].id = params->id;
++    shown[i].toast = toast;
++    shown[i].launch = launch;
++    toast_AddRef( &toast->slots[TOAST_MAIN] );
++    LeaveCriticalSection( &shown_cs );
++    free( params );
++
++    if (InitOnceBeginInitialize( &listen_once, 0, &pending, NULL ) && pending)
++    {
++        HANDLE thread = CreateThread( NULL, 0, listen_thread, NULL, 0, NULL );
++        if (thread) CloseHandle( thread );
++        InitOnceComplete( &listen_once, 0, NULL );
++    }
++    return TRUE;
++}
++
++/* ToastNotifier.Hide: the notification goes from the desktop */
++void toast_hide_desktop( void *notification )
++{
++    struct toast_slot *slot = notification;
++    struct notify_close_params params = {0};
++    UINT32 i;
++
++    if (!notification || slot->vtbl != toast_vtbl || !unix_ready) return;
++    EnterCriticalSection( &shown_cs );
++    for (i = 0; i < ARRAY_SIZE(shown); i++) if (shown[i].toast == slot->toast) params.id = shown[i].id;
++    LeaveCriticalSection( &shown_cs );
++    if (params.id) WINE_UNIX_CALL( unix_notify_close, &params );
++}
+diff --git a/dlls/wpnapps/toast_notification.c b/dlls/wpnapps/toast_notification.c
+--- a/dlls/wpnapps/toast_notification.c
++++ b/dlls/wpnapps/toast_notification.c
+@@ -524,17 +524,19 @@ static HRESULT WINAPI toast_notifier_GetTrustLevel( IToastNotifier *iface, Trust
+     return S_OK;
+ }
+ 
+-/* no desktop toast: the text goes to the log */
++/* the toast pops up as a desktop notification (KDE, GNOME... through org.freedesktop.Notifications) */
+ static HRESULT WINAPI toast_notifier_Show( IToastNotifier *iface, IToastNotification *notification )
+ {
+     if (!notification) return E_INVALIDARG;
+     toast_trace( notification );
++    toast_show_desktop( notification );
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI toast_notifier_Hide( IToastNotifier *iface, IToastNotification *notification )
+ {
+     TRACE( "(%p, %p)\n", iface, notification );
++    toast_hide_desktop( notification );
+     return S_OK;
+ }
+ 
+diff --git a/dlls/wpnapps/unixlib.h b/dlls/wpnapps/unixlib.h
+new file mode 100644
+--- /dev/null
++++ b/dlls/wpnapps/unixlib.h
+@@ -0,0 +1,57 @@
++/* wpnapps' Unix side: desktop notifications over D-Bus (org.freedesktop.Notifications), which KDE, GNOME and the other
++ * Linux desktops implement. Only fixed-size fields, so 32-bit callers need no thunks.
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "wine/unixlib.h"
++
++struct notify_show_params
++{
++    char app_name[256];
++    char summary[512];
++    char body[2048];
++    char icon[1024];           /* a Unix path or file:// URI, or empty */
++    char image[1024];          /* the toast's image, a Unix path, or empty */
++    UINT32 replaces_id;
++    INT32 timeout_ms;          /* -1: the desktop's default */
++    UINT32 id;                 /* out: the notification's id, 0 if it couldn't be shown */
++};
++
++struct notify_close_params
++{
++    UINT32 id;
++};
++
++enum notify_event_kind { NOTIFY_EVENT_NONE, NOTIFY_EVENT_ACTIVATED, NOTIFY_EVENT_CLOSED };
++
++struct notify_wait_params
++{
++    UINT32 timeout_ms;
++    UINT32 id;                 /* out */
++    UINT32 kind;               /* out: enum notify_event_kind */
++    UINT32 reason;             /* out: NotificationClosed's reason (1 expired, 2 dismissed, 3 closed by the app) */
++    char action[64];           /* out: ActionInvoked's action key */
++};
++
++enum wpnapps_funcs
++{
++    unix_notify_show,
++    unix_notify_close,
++    unix_notify_wait,
++    unix_funcs_count,
++};
