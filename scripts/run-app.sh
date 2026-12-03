@@ -77,15 +77,21 @@ if [ ! -f "$SYS32/uwp-wintypes.dll" ] && [ -f "$SYS32/wintypes.dll" ] && ! head 
         /v DllPath /d 'C:\windows\system32\uwp-wintypes.dll' /f >/dev/null 2>&1
 fi
 strip_timezone_mui   # a Wine update of the prefix puts the MUI time zone names back, which breaks IL2CPP apps
-# Our patched DXVK (the CoreWindow swap chains UWP apps use) must stay in the prefix: a launcher that manages DXVK
-# (Lutris, for instance) links its own release over it, and Unity games then crash at start. Put ours back.
+# Our patched DXVK (the CoreWindow swap chains UWP apps use) and vkd3d-proton must stay in the prefix: a launcher that
+# manages DXVK or VKD3D (Lutris, for instance, run on this prefix) links its own releases over them, and Unity games
+# then crash at start. Put ours back. (The runner build doesn't need this: Wine itself loads its own copies for UWP apps.)
+VKD3D64="" VKD3D32_DIR=""
+read -r VKD3D64 _ < <(find_components 2>/dev/null) || true
+read -r VKD3D32_DIR _ < <(find_components32 2>/dev/null) || true
 for pair in "$DXVK_DXGI:system32/dxgi.dll" "$DXVK_D3D11:system32/d3d11.dll" "$DXVK_D3D10CORE:system32/d3d10core.dll" \
-            "$DXVK32/dxgi.dll:syswow64/dxgi.dll" "$DXVK32/d3d11.dll:syswow64/d3d11.dll" "$DXVK32/d3d10core.dll:syswow64/d3d10core.dll"; do
+            "$DXVK32/dxgi.dll:syswow64/dxgi.dll" "$DXVK32/d3d11.dll:syswow64/d3d11.dll" "$DXVK32/d3d10core.dll:syswow64/d3d10core.dll" \
+            ${VKD3D64:+"$VKD3D64/d3d12.dll:system32/d3d12.dll" "$VKD3D64/d3d12core.dll:system32/d3d12core.dll"} \
+            ${VKD3D32_DIR:+"$VKD3D32_DIR/d3d12.dll:syswow64/d3d12.dll" "$VKD3D32_DIR/d3d12core.dll:syswow64/d3d12core.dll"}; do
     ours="${pair%%:*}" installed="$PREFIX/drive_c/windows/${pair#*:}"
     [ -f "$ours" ] && [ -e "$installed" ] || continue
     [ "${pair#*:}" != "${pair#*:syswow64}" ] && [ ! -L "$installed" ] && head -c 96 "$installed" | grep -qa "Wine builtin DLL" && continue
     if [ -L "$installed" ] || ! cmp -s "$ours" "$installed"; then
-        echo "warning: ${pair#*:} was replaced (by $(readlink "$installed" || echo "another DXVK")): putting wine-uwp's DXVK back" >&2
+        echo "warning: ${pair#*:} was replaced (by $(readlink "$installed" || echo "another DXVK")): putting wine-uwp's own back" >&2
         rm -f "$installed" && cp "$ours" "$installed"
     fi
 done
