@@ -2629,6 +2629,126 @@ static void test_generic_classes(void)
     }
 }
 
+static LONG popup_events;
+
+static HRESULT WINAPI popup_handler_QueryInterface( IEventHandler_IInspectable *iface, REFIID iid, void **out )
+{
+    *out = iface;
+    return S_OK;
+}
+static ULONG WINAPI popup_handler_AddRef( IEventHandler_IInspectable *iface ) { return 2; }
+static ULONG WINAPI popup_handler_Release( IEventHandler_IInspectable *iface ) { return 1; }
+static HRESULT WINAPI popup_handler_Invoke( IEventHandler_IInspectable *iface, IInspectable *sender, IInspectable *args )
+{
+    popup_events++;
+    return S_OK;
+}
+static const IEventHandler_IInspectableVtbl popup_handler_vtbl =
+{
+    popup_handler_QueryInterface, popup_handler_AddRef, popup_handler_Release, popup_handler_Invoke,
+};
+
+/* Popup: IsOpen, Child, offsets, Opened and Closed */
+static void test_popup(void)
+{
+    IEventHandler_IInspectable handler = { &popup_handler_vtbl };
+    EventRegistrationToken token;
+    IXamlReaderStatics *reader;
+    IInspectable *loaded;
+    IUIElement *child, *got = NULL;
+    IPopup *popup;
+    boolean open = TRUE;
+    DOUBLE d = 0;
+
+    popup = activate( L"Windows.UI.Xaml.Controls.Primitives.Popup", &IID_IPopup );
+    child = activate( L"Windows.UI.Xaml.Controls.Border", &IID_IUIElement );
+    OK( IPopup_get_IsOpen( popup, &open ) );
+    CHECK( !open );
+    OK( IPopup_put_Child( popup, child ) );
+    OK( IPopup_get_Child( popup, &got ) );
+    CHECK( got == child );
+    if (got) IUIElement_Release( got );
+    OK( IPopup_put_HorizontalOffset( popup, 25 ) );
+    OK( IPopup_get_HorizontalOffset( popup, &d ) );
+    CHECK( d == 25 );
+    OK( IPopup_add_Opened( popup, &handler, &token ) );
+    OK( IPopup_add_Closed( popup, &handler, &token ) );
+    OK( IPopup_put_IsOpen( popup, TRUE ) );
+    OK( IPopup_get_IsOpen( popup, &open ) );
+    CHECK( open );
+    OK( IPopup_put_IsOpen( popup, FALSE ) );
+    CHECK( popup_events == 2 );
+    IUIElement_Release( child );
+    IPopup_Release( popup );
+
+    OK( RoGetActivationFactory( hs( L"Windows.UI.Xaml.Markup.XamlReader" ), &IID_IXamlReaderStatics, (void **)&reader ) );
+    OK( IXamlReaderStatics_Load( reader, hs( L"<Popup xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" "
+                                             L"HorizontalOffset=\"10\" IsLightDismissEnabled=\"True\"><Border/></Popup>" ), &loaded ) );
+    if (loaded)
+    {
+        boolean dismiss = FALSE;
+        OK( IInspectable_QueryInterface( loaded, &IID_IPopup, (void **)&popup ) );
+        got = NULL;
+        OK( IPopup_get_Child( popup, &got ) );
+        CHECK( got != NULL );
+        if (got) IUIElement_Release( got );
+        OK( IPopup_get_HorizontalOffset( popup, &d ) );
+        CHECK( d == 10 );
+        OK( IPopup_get_IsLightDismissEnabled( popup, &dismiss ) );
+        CHECK( dismiss );
+        IPopup_Release( popup );
+        IInspectable_Release( loaded );
+    }
+    IXamlReaderStatics_Release( reader );
+}
+
+/* HyperlinkButton: a ButtonBase with NavigateUri, from code and markup */
+static void test_hyperlink_button(void)
+{
+    static const GUID IID_IHyperlinkButton_ = {0xccebaca3,0x3b5c,0x4f4c,{0x9b,0xfd,0x86,0x88,0x7b,0xc7,0x97,0x72}};
+    typedef HRESULT (WINAPI *get_uri_fn)( void *iface, IUriRuntimeClass **value );
+    typedef HRESULT (WINAPI *put_uri_fn)( void *iface, IUriRuntimeClass *value );
+    IUriRuntimeClassFactory *uri_factory;
+    IUriRuntimeClass *uri, *got = NULL;
+    IXamlReaderStatics *reader;
+    IInspectable *link, *loaded;
+    IButtonBase *base;
+    HSTRING str;
+
+    link = activate( L"Windows.UI.Xaml.Controls.HyperlinkButton", &IID_IHyperlinkButton_ );
+    OK( IInspectable_QueryInterface( link, &IID_IButtonBase, (void **)&base ) );
+    IButtonBase_Release( base );
+    uri_factory = factory( L"Windows.Foundation.Uri", &IID_IUriRuntimeClassFactory );
+    OK( IUriRuntimeClassFactory_CreateUri( uri_factory, hs( L"https://example.com/" ), &uri ) );
+    OK( ((put_uri_fn)(*(void ***)link)[7])( link, uri ) );
+    OK( ((get_uri_fn)(*(void ***)link)[6])( link, &got ) );
+    CHECK( got == uri );
+    if (got) IUriRuntimeClass_Release( got );
+    IUriRuntimeClass_Release( uri );
+    IInspectable_Release( link );
+
+    OK( RoGetActivationFactory( hs( L"Windows.UI.Xaml.Markup.XamlReader" ), &IID_IXamlReaderStatics, (void **)&reader ) );
+    OK( IXamlReaderStatics_Load( reader, hs( L"<HyperlinkButton xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" "
+                                             L"NavigateUri=\"https://example.org/x\" Content=\"Link\"/>" ), &loaded ) );
+    if (loaded)
+    {
+        got = NULL;
+        OK( IInspectable_QueryInterface( loaded, &IID_IHyperlinkButton_, (void **)&link ) );
+        OK( ((get_uri_fn)(*(void ***)link)[6])( link, &got ) );
+        CHECK( got != NULL );
+        if (got)
+        {
+            OK( IUriRuntimeClass_get_AbsoluteUri( got, &str ) );
+            CHECK( !wcscmp( raw( str ), L"https://example.org/x" ) );
+            IUriRuntimeClass_Release( got );
+        }
+        IInspectable_Release( link );
+        IInspectable_Release( loaded );
+    }
+    IXamlReaderStatics_Release( reader );
+    IUriRuntimeClassFactory_Release( uri_factory );
+}
+
 int main( int argc, char **argv )
 {
     int port = argc > 1 ? atoi( argv[1] ) : 0;
@@ -2652,6 +2772,8 @@ int main( int argc, char **argv )
         printf( "combo box\n" ); test_combo_box();
         printf( "collection view source\n" ); test_collection_view_source();
         printf( "generic classes\n" ); test_generic_classes();
+        printf( "popup\n" ); test_popup();
+        printf( "hyperlink button\n" ); test_hyperlink_button();
         printf( "%d checks, %d failures\n", checks, failures );
         return failures != 0;
     }
