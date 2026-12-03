@@ -1,0 +1,398 @@
+Subject: windows.ui.xaml: CompositionScaleChanged, independent input on its own thread; twinapi.appcore: hidden pointer kept in the window.
+
+SwapChainPanel raises CompositionScaleChanged once after its first layout, as Windows does, and CompositionScaleX/Y give the view scale: Minecraft 1.0 multiplies pointer positions by the scale it last heard of, which stayed 0, so its menus saw the mouse at the top left corner (no hover, no clicks). A CoreIndependentInputSource made on another thread than the window's raises its pointer events on that thread (the one that pumps its dispatcher) through a message-only window, instead of on the UI thread. The CoreWindow confines the pointer to its client area while the app has hidden it (PointerCursor null, mouse look) and the window is active, and letting go of the capture a press took is no longer reported as PointerCaptureLost, which made Minecraft stop mouse look after a click.
+
+diff --git a/dlls/twinapi.appcore/core_gen.c b/dlls/twinapi.appcore/core_gen.c
+--- a/dlls/twinapi.appcore/core_gen.c
++++ b/dlls/twinapi.appcore/core_gen.c
+@@ -2714,6 +2714,28 @@
+ #define RESIZE_BORDER 6      /* the borderless window is resized by dragging this much of its edges and corners */
+ #define TITLE_BAR_ZONE 8     /* the pointer this close to the top brings the title bar down: into the app, past its edge */
+ 
++/* An app hides the pointer (PointerCursor null) for mouse look, which it then reads from MouseDevice.MouseMoved. On
++ * Windows the hidden pointer stays in the window while it is active; here it is confined to the client area, or it
++ * leaves a window that isn't full screen, and a click outside it goes to another window. */
++static HWND cursor_clipped;
++
++static void update_cursor_clip(HWND hwnd, struct core_window *window, BOOL active)
++{
++    RECT rect;
++
++    if (window && !window->hcursor && active && !IsIconic(hwnd) && GetClientRect(hwnd, &rect) &&
++        rect.right > 0 && rect.bottom > 0)
++    {
++        MapWindowPoints(hwnd, NULL, (POINT *)&rect, 2);
++        if (ClipCursor(&rect)) cursor_clipped = hwnd;
++    }
++    else if (cursor_clipped == hwnd)
++    {
++        cursor_clipped = NULL;
++        ClipCursor(NULL);
++    }
++}
++
+ static LRESULT CALLBACK core_window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
+ {
+     struct core_window *window = (struct core_window *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+@@ -2754,6 +2776,7 @@
+             POINT pt;
+             GetCursorPos(&pt);
+             if (WindowFromPoint(pt) == hwnd) SetCursor(window->hcursor);
++            update_cursor_clip(hwnd, window, GetForegroundWindow() == hwnd);
+         }
+         return 0;
+     case WM_CLOSE:
+@@ -2764,6 +2787,7 @@
+         break;
+     case WM_ACTIVATE:
+         if (LOWORD(wparam) == WA_INACTIVE) overlay_hide();
++        update_cursor_clip(hwnd, window, LOWORD(wparam) != WA_INACTIVE && !HIWORD(wparam));
+         break;
+     case WM_NCCALCSIZE:
+         /* the borderless window has a sizing frame (WS_THICKFRAME, which is what lets the window manager resize it)
+@@ -2796,6 +2820,7 @@
+     case WM_WINDOWPOSCHANGED:
+         /* the bar moves with the window as it moves, not a timer tick later */
+         overlay_follow(hwnd);
++        if (cursor_clipped == hwnd) update_cursor_clip(hwnd, window, GetForegroundWindow() == hwnd);
+         break;
+     case WM_EXITSIZEMOVE:
+         /* leaving full screen goes back to where the window was left */
+@@ -2807,8 +2832,9 @@
+         if (wparam == SIZE_MINIMIZED) overlay_hide();
+         break;
+     case WM_MOUSEMOVE: case WM_LBUTTONDOWN:
+-        /* the pointer (or a swipe from the edge) reaching the top of the window brings the title bar down */
+-        overlay_pointer(hwnd, (short)HIWORD(lparam));
++        /* the pointer (or a swipe from the edge) reaching the top of the window brings the title bar down, but not
++         * the hidden pointer of mouse look, held in the window */
++        if (cursor_clipped != hwnd) overlay_pointer(hwnd, (short)HIWORD(lparam));
+         break;
+     }
+     if (window && core_input_message(hwnd, msg, wparam, lparam, &window->ICoreWindow_iface))
+diff --git a/dlls/twinapi.appcore/core_input_gen.c b/dlls/twinapi.appcore/core_input_gen.c
+--- a/dlls/twinapi.appcore/core_input_gen.c
++++ b/dlls/twinapi.appcore/core_input_gen.c
+@@ -1505,6 +1505,17 @@
+ }
+ 
+ static BOOL pointer_inside;
++static BOOL releasing_capture;   /* the capture a press took is let go on the release */
++
++/* The window takes the capture while a button is down, as Windows does; letting it go when the last button is
++ * released isn't the capture being lost: Minecraft 1.0 takes PointerCaptureLost to mean it lost the mouse, and its
++ * mouse look stopped after a click. */
++static void release_press_capture(void)
++{
++    releasing_capture = TRUE;
++    ReleaseCapture();
++    releasing_capture = FALSE;
++}
+ 
+ static void raise_pointer(ICoreWindow *sender, int ev, struct pointer_data *d)
+ {
+@@ -1793,7 +1804,7 @@
+         POINT pt;
+ 
+         /* PointerCaptureLost: the window's capture (taken on a press or by SetPointerCapture) went elsewhere */
+-        if ((HWND)lparam == hwnd) return FALSE;
++        if ((HWND)lparam == hwnd || releasing_capture) return FALSE;
+         GetCursorPos(&pt);
+         ScreenToClient(hwnd, &pt);
+         d.x = pt.x / core_view_scale(); d.y = pt.y / core_view_scale();
+@@ -1822,18 +1833,18 @@
+         {
+         case WM_LBUTTONDOWN: ev = EV_PPRESSED; d.kind = PointerUpdateKind_LeftButtonPressed; SetCapture(hwnd); break;
+         case WM_LBUTTONUP: ev = EV_PRELEASED; d.kind = PointerUpdateKind_LeftButtonReleased;
+-            if (!(keys & (MK_RBUTTON | MK_MBUTTON | MK_XBUTTON1 | MK_XBUTTON2))) ReleaseCapture(); break;
++            if (!(keys & (MK_RBUTTON | MK_MBUTTON | MK_XBUTTON1 | MK_XBUTTON2))) release_press_capture(); break;
+         case WM_RBUTTONDOWN: ev = EV_PPRESSED; d.kind = PointerUpdateKind_RightButtonPressed; SetCapture(hwnd); break;
+         case WM_RBUTTONUP: ev = EV_PRELEASED; d.kind = PointerUpdateKind_RightButtonReleased;
+-            if (!(keys & (MK_LBUTTON | MK_MBUTTON | MK_XBUTTON1 | MK_XBUTTON2))) ReleaseCapture(); break;
++            if (!(keys & (MK_LBUTTON | MK_MBUTTON | MK_XBUTTON1 | MK_XBUTTON2))) release_press_capture(); break;
+         case WM_MBUTTONDOWN: ev = EV_PPRESSED; d.kind = PointerUpdateKind_MiddleButtonPressed; SetCapture(hwnd); break;
+         case WM_MBUTTONUP: ev = EV_PRELEASED; d.kind = PointerUpdateKind_MiddleButtonReleased;
+-            if (!(keys & (MK_LBUTTON | MK_RBUTTON | MK_XBUTTON1 | MK_XBUTTON2))) ReleaseCapture(); break;
++            if (!(keys & (MK_LBUTTON | MK_RBUTTON | MK_XBUTTON1 | MK_XBUTTON2))) release_press_capture(); break;
+         case WM_XBUTTONDOWN: ev = EV_PPRESSED; SetCapture(hwnd);
+             d.kind = HIWORD(wparam) == XBUTTON1 ? PointerUpdateKind_XButton1Pressed : PointerUpdateKind_XButton2Pressed; break;
+         case WM_XBUTTONUP: ev = EV_PRELEASED;
+             d.kind = HIWORD(wparam) == XBUTTON1 ? PointerUpdateKind_XButton1Released : PointerUpdateKind_XButton2Released;
+-            if (!(keys & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON))) ReleaseCapture(); break;
++            if (!(keys & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON))) release_press_capture(); break;
+         case WM_MOUSEWHEEL: ev = EV_PWHEEL; d.wheel = (short)HIWORD(wparam); break;
+         case WM_MOUSEHWHEEL: ev = EV_PWHEEL; d.wheel = (short)HIWORD(wparam); d.horizontal_wheel = TRUE; break;
+         default: ev = EV_PMOVED; d.kind = PointerUpdateKind_Other; break;
+diff --git a/dlls/windows.ui.xaml/element.c b/dlls/windows.ui.xaml/element.c
+--- a/dlls/windows.ui.xaml/element.c
++++ b/dlls/windows.ui.xaml/element.c
+@@ -2300,6 +2300,7 @@
+         free( events );
+         break;   /* what they queue waits for the next layout */
+     }
++    swapchain_raise_scale_changed();
+     raise_layout_updated( changed );
+ }
+ 
+diff --git a/dlls/windows.ui.xaml/private.h b/dlls/windows.ui.xaml/private.h
+--- a/dlls/windows.ui.xaml/private.h
++++ b/dlls/windows.ui.xaml/private.h
+@@ -366,6 +366,7 @@
+ void dragdrop_register( HWND hwnd );
+ struct xaml_element *window_hit( float x, float y );   /* window.c */
+ float view_scale(void);   /* window.c */
++void swapchain_raise_scale_changed(void);   /* swapchain.c */
+ void gamepad_poll( HWND hwnd );   /* gamepad.c */
+ BOOL gamepad_default( struct xaml_element *focused, BOOL down, WPARAM vk );
+ void element_bring_into_view( struct xaml_element *element, __x_ABI_CWindows_CUI_CXaml_CIBringIntoViewOptions *options );   /* element_ext.c */
+diff --git a/dlls/windows.ui.xaml/swapchain.c b/dlls/windows.ui.xaml/swapchain.c
+--- a/dlls/windows.ui.xaml/swapchain.c
++++ b/dlls/windows.ui.xaml/swapchain.c
+@@ -59,8 +59,12 @@
+     struct xaml_element *element;
+     IUnknown *swapchain;
+     struct event_list scale_changed;
++    BOOL scale_pending;   /* CompositionScaleChanged is raised after the next layout */
+ };
+ 
++static struct swapchain_panel **scale_pending;
++static UINT32 scale_pending_count, scale_pending_capacity;
++
+ static struct swapchain_panel *active_panel;   /* the panel whose swap chain is on the window */
+ 
+ BOOL window_swapchain_active(void)
+@@ -73,23 +77,82 @@
+ DEFINE_IINSPECTABLE_( panel_iface, ISwapChainPanel, struct swapchain_panel, impl_from_ISwapChainPanel, ISwapChainPanel_iface,
+                       impl->element->outer )
+ 
++/* the panel's pixels per view pixel: the view's scale, as nothing scales the panel itself */
+ static HRESULT WINAPI panel_iface_get_CompositionScaleX( ISwapChainPanel *iface, FLOAT *value )
+ {
+-    *value = 1.0f;
++    *value = view_scale();
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI panel_iface_get_CompositionScaleY( ISwapChainPanel *iface, FLOAT *value )
+ {
+-    *value = 1.0f;
++    *value = view_scale();
+     return S_OK;
+ }
+ 
++/* Windows raises CompositionScaleChanged when the panel is first laid out with its scale, and games take the scale
++ * from it: Minecraft 1.0 multiplies pointer positions by the scale it last heard of, which stays 0 without the
++ * event, so the mouse was at the top left corner for its menus. The scale never changes after that here. */
+ static HRESULT WINAPI panel_iface_add_CompositionScaleChanged( ISwapChainPanel *iface,
+         ITypedEventHandler_SwapChainPanel_IInspectable *handler, EventRegistrationToken *token )
+ {
+-    TRACE( "iface %p, handler %p: the scale doesn't change.\n", iface, handler );
+-    return event_list_add( &impl_from_ISwapChainPanel( iface )->scale_changed, (IUnknown *)handler, token );
++    struct swapchain_panel *impl = impl_from_ISwapChainPanel( iface );
++    HRESULT hr;
++
++    TRACE( "iface %p, handler %p.\n", iface, handler );
++    if (FAILED(hr = event_list_add( &impl->scale_changed, (IUnknown *)handler, token ))) return hr;
++    if (!impl->scale_pending)
++    {
++        if (scale_pending_count == scale_pending_capacity)
++        {
++            UINT32 capacity = max( 4, scale_pending_capacity * 2 );
++            struct swapchain_panel **list = realloc( scale_pending, capacity * sizeof(*list) );
++            if (!list) return S_OK;
++            scale_pending = list;
++            scale_pending_capacity = capacity;
++        }
++        scale_pending[scale_pending_count++] = impl;
++        impl->scale_pending = TRUE;
++        window_invalidate();   /* so a layout runs */
++    }
++    return S_OK;
++}
++
++static void raise_scale_changed( struct swapchain_panel *impl )
++{
++    struct event_list *list = &impl->scale_changed;
++    UINT32 i, count = list->count;
++    IUnknown **handlers;
++    HRESULT hr;
++
++    TRACE( "panel %p, scale %.2f, %u handlers.\n", impl, view_scale(), count );
++    if (!count || !(handlers = calloc( count, sizeof(*handlers) ))) return;
++    for (i = 0; i < count; i++) if ((handlers[i] = list->handlers[i])) IUnknown_AddRef( handlers[i] );
++    for (i = 0; i < count; i++)
++    {
++        if (!handlers[i]) continue;
++        hr = ITypedEventHandler_SwapChainPanel_IInspectable_Invoke( (ITypedEventHandler_SwapChainPanel_IInspectable *)handlers[i],
++                                                                    &impl->ISwapChainPanel_iface, NULL );
++        if (FAILED(hr)) WARN( "handler %p failed, hr %#lx.\n", handlers[i], hr );
++        IUnknown_Release( handlers[i] );
++    }
++    free( handlers );
++}
++
++/* called after a layout pass on the UI thread */
++void swapchain_raise_scale_changed(void)
++{
++    struct swapchain_panel *impl;
++
++    while (scale_pending_count)
++    {
++        impl = scale_pending[--scale_pending_count];
++        impl->scale_pending = FALSE;
++        if (impl->background) continue;
++        IInspectable_AddRef( impl->element->outer );   /* a handler may let the panel go */
++        raise_scale_changed( impl );
++        IInspectable_Release( impl->element->outer );
++    }
+ }
+ 
+ static HRESULT WINAPI panel_iface_remove_CompositionScaleChanged( ISwapChainPanel *iface, EventRegistrationToken token )
+@@ -231,6 +294,12 @@
+     if (!impl) return;
+     if (active_panel == impl) active_panel = NULL;
+     if (impl->swapchain) IUnknown_Release( impl->swapchain );
++    if (impl->scale_pending)
++    {
++        UINT32 i;
++        for (i = 0; i < scale_pending_count; i++)
++            if (scale_pending[i] == impl) scale_pending[i] = scale_pending[--scale_pending_count];
++    }
+     event_list_clear( &impl->scale_changed );
+     free( impl );
+ }
+@@ -258,6 +327,7 @@
+     struct event_list events[EVENT_COUNT], input_enabled;
+     struct forward_handler forward[EVENT_COUNT];
+     EventRegistrationToken tokens[EVENT_COUNT];
++    HWND hwnd;   /* message-only window on the thread that made the source, which its handlers run on */
+ };
+ 
+ static inline struct input_source *source_from_ICoreInputSourceBase( ICoreInputSourceBase *iface )
+@@ -300,6 +370,7 @@
+         for (i = 0; i < EVENT_COUNT; i++) event_list_clear( &impl->events[i] );
+         event_list_clear( &impl->input_enabled );
+         if (impl->window) ICoreWindow_Release( impl->window );
++        if (impl->hwnd && !DestroyWindow( impl->hwnd )) PostMessageW( impl->hwnd, WM_CLOSE, 0, 0 );
+         free( impl );
+     }
+     return ref;
+@@ -487,15 +558,15 @@
+     return ICoreInputSourceBase_Release( &forward_from_iface( iface )->source->ICoreInputSourceBase_iface );
+ }
+ 
+-static HRESULT WINAPI forward_Invoke( ITypedEventHandler_CoreWindow_PointerEventArgs *iface, ICoreWindow *sender, IPointerEventArgs *args )
++#define WM_SOURCE_EVENT (WM_USER + 0x4e1)
++
++static void source_deliver( struct input_source *source, enum pointer_event event, IPointerEventArgs *args )
+ {
+-    struct forward_handler *handler = forward_from_iface( iface );
+-    struct input_source *source = handler->source;
+-    struct event_list *list = &source->events[handler->event];
++    struct event_list *list = &source->events[event];
+     IUnknown **handlers;
+     UINT32 i, count = list->count;
+ 
+-    if (!source->enabled || !count || !(handlers = calloc( count, sizeof(*handlers) ))) return S_OK;
++    if (!source->enabled || !count || !(handlers = calloc( count, sizeof(*handlers) ))) return;
+     for (i = 0; i < count; i++) if ((handlers[i] = list->handlers[i])) IUnknown_AddRef( handlers[i] );
+     for (i = 0; i < count; i++)
+     {
+@@ -505,6 +576,88 @@
+         IUnknown_Release( handlers[i] );
+     }
+     free( handlers );
++}
++
++/* On Windows the source's events are raised on the thread that pumps its dispatcher, which is the thread that
++ * made it (games make it on an input thread and call ProcessEvents there); the CoreWindow raises them on the UI
++ * thread, so they are posted to that thread's window. Minecraft 1.0 ignores mouse positions given on the UI thread. */
++static LRESULT CALLBACK source_wndproc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
++{
++    if (msg == WM_SOURCE_EVENT)
++    {
++        struct input_source *source = (struct input_source *)GetWindowLongPtrW( hwnd, GWLP_USERDATA );
++        IPointerEventArgs *args = (IPointerEventArgs *)lparam;
++        source_deliver( source, wparam, args );
++        IPointerEventArgs_Release( args );
++        ICoreInputSourceBase_Release( &source->ICoreInputSourceBase_iface );
++        return 0;
++    }
++    if (msg == WM_CLOSE)
++    {
++        DestroyWindow( hwnd );
++        return 0;
++    }
++    return DefWindowProcW( hwnd, msg, wparam, lparam );
++}
++
++/* ICoreWindowInterop {45D64A29-A63E-4CB6-B498-5781D298CB4F} (corewindow.h), not in Wine's IDL */
++static const GUID IID_ICoreWindowInterop_local = { 0x45d64a29, 0xa63e, 0x4cb6, { 0xb4, 0x98, 0x57, 0x81, 0xd2, 0x98, 0xcb, 0x4f } };
++typedef struct ICoreWindowInterop ICoreWindowInterop;
++struct ICoreWindowInteropVtbl
++{
++    HRESULT (WINAPI *QueryInterface)( ICoreWindowInterop *iface, REFIID iid, void **out );
++    ULONG (WINAPI *AddRef)( ICoreWindowInterop *iface );
++    ULONG (WINAPI *Release)( ICoreWindowInterop *iface );
++    HRESULT (WINAPI *get_WindowHandle)( ICoreWindowInterop *iface, HWND *hwnd );
++};
++struct ICoreWindowInterop { const struct ICoreWindowInteropVtbl *lpVtbl; };
++
++/* the thread the CoreWindow's events are raised on */
++static DWORD core_window_thread( ICoreWindow *window )
++{
++    ICoreWindowInterop *interop;
++    HWND hwnd = NULL;
++
++    if (FAILED(ICoreWindow_QueryInterface( window, &IID_ICoreWindowInterop_local, (void **)&interop ))) return 0;
++    interop->lpVtbl->get_WindowHandle( interop, &hwnd );
++    interop->lpVtbl->Release( interop );
++    return hwnd ? GetWindowThreadProcessId( hwnd, NULL ) : 0;
++}
++
++static HWND source_create_window( struct input_source *source )
++{
++    static const WCHAR class_name[] = L"WineCoreIndependentInputSource";
++    static LONG registered;
++    HWND hwnd;
++
++    if (!InterlockedExchange( &registered, 1 ))
++    {
++        WNDCLASSW wc = { 0 };
++        wc.lpfnWndProc = source_wndproc;
++        wc.hInstance = GetModuleHandleW( NULL );
++        wc.lpszClassName = class_name;
++        RegisterClassW( &wc );
++    }
++    if ((hwnd = CreateWindowExW( 0, class_name, NULL, 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, GetModuleHandleW( NULL ), NULL )))
++        SetWindowLongPtrW( hwnd, GWLP_USERDATA, (LONG_PTR)source );
++    return hwnd;
++}
++
++static HRESULT WINAPI forward_Invoke( ITypedEventHandler_CoreWindow_PointerEventArgs *iface, ICoreWindow *sender, IPointerEventArgs *args )
++{
++    struct forward_handler *handler = forward_from_iface( iface );
++    struct input_source *source = handler->source;
++
++    if (!source->enabled || !source->events[handler->event].count) return S_OK;
++    if (source->hwnd && GetWindowThreadProcessId( source->hwnd, NULL ) != GetCurrentThreadId())
++    {
++        ICoreInputSourceBase_AddRef( &source->ICoreInputSourceBase_iface );
++        IPointerEventArgs_AddRef( args );
++        if (PostMessageW( source->hwnd, WM_SOURCE_EVENT, handler->event, (LPARAM)args )) return S_OK;
++        IPointerEventArgs_Release( args );
++        ICoreInputSourceBase_Release( &source->ICoreInputSourceBase_iface );
++    }
++    source_deliver( source, handler->event, args );
+     return S_OK;
+ }
+ 
+@@ -529,6 +682,8 @@
+     impl->ref = 1;
+     impl->enabled = TRUE;
+     ICoreWindow_AddRef( (impl->window = window) );
++    /* made on another thread than the window's: raise the events there */
++    if (core_window_thread( window ) != GetCurrentThreadId()) impl->hwnd = source_create_window( impl );
+     for (i = 0; i < EVENT_COUNT; i++)
+     {
+         impl->forward[i].ITypedEventHandler_iface.lpVtbl = &forward_vtbl;

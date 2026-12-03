@@ -25,7 +25,7 @@ UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplica
 
 | | App | Status |
 |---|---|---|
-| ✅ | Minecraft for Windows (`Microsoft.MinecraftUWP`) | Playable including LAN play.<br><br>✅ 1.21.114<br>✅ 1.19.83<br>✅ 1.16.221.1<br>⚠️ 1.0.0.16 (controller only)<br>✅ 0.14.0.1 |
+| ✅ | Minecraft for Windows (`Microsoft.MinecraftUWP`) | Playable including LAN play.<br><br>✅ 1.21.114<br>✅ 1.19.83<br>✅ 1.16.221.1<br>✅ 1.0.0.16<br>✅ 0.14.0.1 |
 | ✅ | Halo Wars 2 (`Microsoft.HoganThreshold`) | Playable. See [the example](#example-halo-wars-2). |
 | ✅ | Gears of War 4 (`Microsoft.SpartaUWP`) | Playable. See [the example](#example-gears-of-war-4). |
 | ✅ | Crackdown 3 (`Microsoft.48248D2C77101`) | Playable. |
