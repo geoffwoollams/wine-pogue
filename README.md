@@ -2,7 +2,7 @@
 
 Run **UWP (Microsoft Store) apps and games** on Linux with a patched Wine 11.23 (development release).
 
-<p align="center"><a href="scripts/winrt-coverage.py"><img src=".github/winrt-methods.svg" width="800" alt="3,834 of 33,757 Windows Runtime methods implemented (11.4%), written in Wine's C, no Microsoft DLLs"></a></p>
+<p align="center"><img src=".github/winrt-methods.svg" width="800" alt="3,834 of 33,757 Windows Runtime methods implemented (11.4%), written in Wine's C, no Microsoft DLLs"></p>
 
 UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplication`, get a `CoreWindow`, and read their identity, storage, licence and sign-in from WinRT classes that Wine 11.23 mostly lacks. This project adds the missing pieces, without touching the app's files:
 
@@ -44,23 +44,19 @@ UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplica
 
 Other native C++ UWP apps may work; many will need WinRT classes this project doesn't have yet. XAML apps (built with `Windows.UI.Xaml` pages and markup) have partial support: simple ones start and work, real Store apps will often still stop or look wrong; see [XAML apps](#xaml-apps). Reports and patches are welcome.
 
-## Recommended: UWP Launcher
+## Quick start: Lutris or Heroic
 
-The easiest way to use wine-uwp is **[UWP Launcher](https://github.com/geoffwoollams/wine-uwp-gui)**, its graphical front end. It is one file: download `wine-uwp-gui-x86_64` from its [releases](https://github.com/geoffwoollams/wine-uwp-gui/releases) and run it.
+wine-uwp is a Wine runner: add it to Lutris or Heroic like any other Wine version, and run a UWP game the way you run any Windows game. Each [release](https://github.com/geoffwoollams/wine-uwp/releases) has **`wine-uwp-runner-x86_64.tar.xz`**, the patched Wine with DXVK and vkd3d-proton built in. No set-up scripts are needed: Wine reads the app's `AppxManifest.xml` itself as it starts.
 
 ```bash
-chmod +x wine-uwp-gui-x86_64 && ./wine-uwp-gui-x86_64
+wget https://github.com/geoffwoollams/wine-uwp/releases/latest/download/wine-uwp-runner-x86_64.tar.xz
+mkdir -p ~/.local/share/lutris/runners/wine
+tar -xJf wine-uwp-runner-x86_64.tar.xz -C ~/.local/share/lutris/runners/wine      # Lutris
+mkdir -p ~/.config/heroic/tools/wine
+tar -xJf wine-uwp-runner-x86_64.tar.xz -C ~/.config/heroic/tools/wine             # Heroic
 ```
 
-It offers to add itself to your applications menu under Games, then downloads wine-uwp's latest release and keeps it up to date (no git needed). From there you install apps from package files, folders or install discs (ISOs), or add the ones already on this PC, and play them from a library with their artwork, play time, logs, per-app options, versions kept side by side, and Steam shortcuts. It uses the same data folder as the scripts below, so you can use both.
-
-The rest of this README covers the scripts themselves, which UWP Launcher runs for you.
-
-## Lutris, Heroic and other launchers: the runner release
-
-Each [release](https://github.com/geoffwoollams/wine-uwp/releases) also has **`wine-uwp-runner-x86_64.tar.xz`**: the same Wine packed as a runner, the way Lutris and Heroic expect their Wine versions (a folder with `bin/wine`, `lib/wine` and `share/wine`), with DXVK and vkd3d-proton built in. Point a game at it and start it: no set-up scripts are needed, because Wine reads the app's `AppxManifest.xml` itself as it starts.
-
-The archive holds one folder, `wine-<version>` (for example `wine-11.23-uwp12`), which is the name Lutris and Heroic list it under. Extract it into your launcher's Wine folder, then restart the launcher so it lists the new version.
+The archive holds one folder, `wine-<version>` (for example `wine-11.23-uwp12`), which is the name Lutris and Heroic list it under; restart the launcher so it lists the new version. Step by step:
 
 **Lutris**
 
@@ -95,14 +91,26 @@ WINEPREFIX=~/Games/prefixes/my-game ~/path/to/wine-<version>/bin/wine /path/to/G
 Notes:
 
 - Apps must be unpacked folders. A packed `.appx`/`.msix` (or bundle) is a zip file: unpack it with UWP Launcher, `scripts/setup-prefix.sh`, or `unzip` (then use the folder with `AppxManifest.xml`).
-- The [requirements](#quick-start-prebuilt-release) are the same as for the release: Vulkan, GStreamer for music and video, and `python3`.
+- The [requirements](#scripts-prebuilt-release) are the same as for the release: Vulkan, GStreamer for music and video, and `python3`.
 - **Framework packages** an app depends on (`Microsoft.VCLibs`, .NET Native, WinUI) are not in the archive. Wine looks for them in `~/.local/share/wine-uwp/frameworks` (shared with UWP Launcher and the scripts, so apps set up there once are ready) and the prefix's `C:\Program Files\WindowsApps`. The first time one is missing, Wine takes it from the game's `redist` folder or downloads Microsoft's public copy into that folder (with `python3`); the launcher's log says so. `mrt100.dll`, which .NET Native apps need, has no public download: copy it from `C:\Windows\System32` on a Windows PC into `~/.local/share/wine-uwp/frameworks/system/`.
 - The first time an app starts (and after it is updated), Wine also links any file names a plain `unzip` left percent-encoded (`edit%400.5x.png`) under their real names, and checks the app's executables and DLLs against the package's own list (`AppxBlockMap.xml`): ones changed or added after install are named in the launcher's log. The VC++ runtime always comes from the `Microsoft.VCLibs` framework, as with UWP Launcher, so a replaced `vcruntime140_app.dll` in the game's folder isn't used.
 - If the launcher points at the wrong executable (some packages carry more than one, such as Solitaire's small `Microsoft.MicrosoftSolitaireCollection.exe` beside `Solitaire.exe`), the log names the right one.
 - Wine also registers the app's WinRT classes from its manifest and applies its settings from [`apps/`](apps) (the runner carries a copy); variables you set in the launcher's options win.
 - Version slots, menu shortcuts and the per-user `apps/<package>.env` files belong to UWP Launcher and the scripts.
 
-## Quick start: prebuilt release
+## UWP Launcher: everything in one app
+
+For more than a runner can do, use **[UWP Launcher](https://github.com/geoffwoollams/wine-uwp-gui)**, wine-uwp's own launcher: it installs apps from `.appx`/`.msix` packages, bundles, folders or install discs, imports their framework packages, opens the files and links an app registers for (file associations and protocols such as `minecraft://`), manages add-ons and DLC, keeps several versions of an app side by side, and shows your library with artwork and play time. It is one file: download `wine-uwp-gui-x86_64` from its [releases](https://github.com/geoffwoollams/wine-uwp-gui/releases) and run it.
+
+```bash
+chmod +x wine-uwp-gui-x86_64 && ./wine-uwp-gui-x86_64
+```
+
+It offers to add itself to your applications menu under Games, then downloads wine-uwp's latest release and keeps it up to date (no git needed). From there you install apps from package files, folders or install discs (ISOs), or add the ones already on this PC, and play them from a library with their artwork, play time, logs, per-app options, versions kept side by side, and Steam shortcuts. It uses the same data folder as the scripts below, so you can use both.
+
+The rest of this README covers the scripts themselves, which UWP Launcher runs for you.
+
+## Scripts: prebuilt release
 
 The [releases page](https://github.com/geoffwoollams/wine-uwp/releases) has the patched Wine, `dxgi.dll` and the D3D12/WinRT DLLs ready to use. No Docker, no compiling, no GE-Proton.
 
@@ -250,7 +258,7 @@ tests/xaml/run.sh
 | `WINE_UWP_XBL_LOG=1` | List each request the fake Xbox Live answers, and with what, on stderr (and so in the run log) |
 | `WINE_UWP_GAMERTAG=name` | The player name apps see for the offline Xbox user, and Minecraft's LAN name (default: the first name from your account's full name, or else your Linux user name with a capital first letter). The user ID comes from your user name (or this setting) and the computer name, so two people on the same LAN don't clash. |
 | `WINE_REPORT_HOSTNAMES=1` | Report the PC's real IP addresses to the app (off by default) |
-| `WINEDEBUG=-all` | Turn off logging (default logs errors, fixmes and the WinRT channel) |
+| `WINEDEBUG=-all` | Turn off logging (a release logs errors only; a build from source also logs fixmes and the WinRT channel; `WINEDEBUG=err+all,fixme+all,+twinapi` gives a release the full log) |
 | `UWP_WRAPPER="mangohud gamemoderun"` | A command to start the app's Wine through, such as MangoHud or GameMode |
 | `UWP_OPEN_FILE=/path/to/file` | Start the app to open that file (file activation: `Activated` with `ActivationKind.File` and the file as a `StorageFile`), as a file type association does on Windows. A link (`minecraft://...`) starts the app with protocol activation instead (`ActivationKind.Protocol`, with the `Uri`) |
 | `UWP_LAUNCHER_EXEC=...` | The command launchers made by `setup-prefix.sh` run, followed by the package name (default: this repo's `run-app.sh`); UWP Launcher sets it to its own `--run` |

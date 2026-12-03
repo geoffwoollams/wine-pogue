@@ -91,6 +91,10 @@ tar -C "$RUNNER_STAGE" -cf - "wine-$VERSION" | xz -T0 -6 > "$REPO/dist/$RUNNER_A
 (cd "$REPO/dist" && sha256sum "$RUNNER_ASSET" > "$RUNNER_ASSET.sha256")
 info "Wrote $REPO/dist/$RUNNER_ASSET ($(du -h "$REPO/dist/$RUNNER_ASSET" | cut -f1))"
 
+# the versions of what the release contains, for the notes
+DXVK_VER="$(sed -n 's/^DXVK_COMMIT=.*# *DXVK \(v[^ ]*\).*/\1/p' "$REPO/scripts/common.sh")"
+read -r VKD3D_DIR _ < <(find_components 2>/dev/null) || VKD3D_DIR=""
+VKD3D_VER="$( [ -n "$VKD3D_DIR" ] && strings "$VKD3D_DIR/d3d12core.dll" 2>/dev/null | grep -m1 -E '^[0-9]+\.[0-9]+\.[0-9]+$' )"
 cat > "$REPO/dist/NOTES.md" <<EOT
 Prebuilt Wine $WINE_TAG with UWP/WinRT support, a CoreWindow-capable DXVK (64-bit and 32-bit), and the D3D12/WinRT DLLs they need. Runs 64-bit (x64) apps and 32-bit (x86) Windows 8.1 apps.
 
@@ -102,6 +106,13 @@ scripts/run-app.sh
 \`\`\`
 
 **Lutris, Heroic and other launchers:** \`wine-uwp-runner-x86_64.tar.xz\` is the same Wine as a runner. Unpack it into \`~/.local/share/lutris/runners/wine/\` (Lutris) or \`~/.config/heroic/tools/wine/\` (Heroic), choose \`wine-$VERSION\` as the game's Wine version, and point the game at the executable in the unpacked app folder. No set-up scripts are needed.
+
+**Included:**
+
+* Wine ${WINE_TAG#wine-} with the wine-uwp patches (wine-$VERSION)
+* DXVK ${DXVK_VER:-$DXVK_COMMIT} (D3D10/11 over Vulkan, with CoreWindow swap chains), 64-bit and 32-bit
+* vkd3d-proton ${VKD3D_VER:-from $GE_PROTON_VERSION} (D3D12 over Vulkan), from $GE_PROTON_VERSION
+* wintypes and windows.storage from $GE_PROTON_VERSION's Wine
 
 Licences and source information are in \`SOURCE.txt\` and \`licenses/\` inside the archive. It contains no Microsoft software and no app files.
 EOT
