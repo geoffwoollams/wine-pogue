@@ -9,7 +9,7 @@ UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplica
 - a `CoreApplication`/`CoreWindow` host (window with the app's own icon, fullscreen, lifecycle, keyboard, and mouse input including pointer events, raw mouse motion for mouse look and a hideable cursor)
 - package identity read from the app's `AppxManifest.xml`
 - `ApplicationData` (local files and settings), `GameSaveProvider` (Xbox connected storage kept on disk), `DisplayRequest`
-- an Xbox sign-in for your Linux user and a fake Xbox Live that answers games' requests in the process as for a signed-in, online player (nothing is sent to Microsoft); an offline Store licence for the app itself and its free add-ons (`StoreContext`, the older `CurrentApp` and `CurrentAppSimulator`); a local Xbox Live device address lets games create their sessions
+- an Xbox sign-in for your Linux user and a fake Xbox Live that answers games' requests in the process as for a signed-in, online player (nothing is sent to Microsoft), including the Windows 8 Xbox LIVE SDK that older games carry in their package (`Microsoft.Xbox.dll`: signed in at once, profile, friends, achievements, leaderboards and multiplayer sessions answered locally); an offline Store licence for the app itself and its free add-ons (`StoreContext`, the older `CurrentApp` and `CurrentAppSimulator`); a local Xbox Live device address lets games create their sessions
 - `MessageDialog` (shown as a small window of its own) and other everyday WinRT classes games ask for, including real network sockets and WebSockets (`Windows.Networking.Sockets`) for LAN, direct-connect and online play
 - audio and video decoding through GStreamer (Wine's Media Foundation and DirectShow decoders: WMA, MP3, Ogg, WebM and more)
 - `MediaPlayer` that really plays sound and video: `MediaSource` (from a link, a file or a stream), `MediaPlaybackItem` (with its audio and video track lists), `MediaPlaybackList` (with shuffle) and `MediaPlaybackSession`, with sound through the default audio device, position, seeking, pause, volume, playback rate, looping and the `MediaOpened`, `MediaEnded` and `MediaFailed` events; video frames go to the app's own Direct3D 11 texture in frame server mode (`VideoFrameAvailable`, `CopyFrameToVideoSurface`), to XAML's `MediaPlayerElement` and `MediaElement`, whose transport controls work with mouse, touch, keyboard and controller, and to `MediaPlayer.GetSurface` drawn by a composition visual
@@ -36,7 +36,7 @@ UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplica
 | ✅ | Asphalt 7: Heat (`GAMELOFTSA.Asphalt7HeatByGameloft`) | Playable. |
 | ✅ | Despicable Me: Minion Rush (`GAMELOFTSA.DespicableMeMinionRush`) | Playable (32-bit). |
 | ✅ | Hydro Thunder Hurricane (`Microsoft.Studios.HydroThunderHurricane`) | Playable (32-bit). |
-| ✅ | Jetpack Joyride (`HalfbrickStudiosPtyLtd.JetpackJoyride`) | Playable (32-bit). |
+| ✅ | Jetpack Joyride (`HalfbrickStudiosPtyLtd.JetpackJoyride`) | Playable (32-bit), signed in to Xbox LIVE. |
 | ✅ | Forza Horizon 3 (`Microsoft.OpusPG`) | Playable. |
 | ✅ | Forza Motorsport 7 (`Microsoft.ApolloBaseGame`) | Playable. |
 | ✅ | Microsoft Solitaire Collection (`Microsoft.MicrosoftSolitaireCollection`) | Playable. |
