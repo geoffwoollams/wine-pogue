@@ -284,6 +284,9 @@ FRAMEWORK_DOWNLOADS = {
         "x64": ("8.2501.31001.0", NUGET + "microsoft.ui.xaml/2.8.7/microsoft.ui.xaml.2.8.7.nupkg",
                 "tools/AppX/x64/Release/Microsoft.UI.Xaml.2.8.appx",
                 "1421dba0b7f1da87e6ad52e17c25d38bcd2159bd7f91c85034cfa837238abaaa"),
+        "x86": ("8.2501.31001.0", NUGET + "microsoft.ui.xaml/2.8.7/microsoft.ui.xaml.2.8.7.nupkg",
+                "tools/AppX/x86/Release/Microsoft.UI.Xaml.2.8.appx",
+                "a8fbd7e1c5db042061fa7916127f603f773ff23d6d3a120a66ca1174c9d80540"),
     },
     "Microsoft.NET.Native.Framework.2.2": {
         "x64": ("2.2.29512.0",
@@ -291,6 +294,11 @@ FRAMEWORK_DOWNLOADS = {
                 "runtime.win10-x64.microsoft.net.native.sharedlibrary.2.2.8-rel-29512-01.nupkg",
                 "tools/SharedLibrary/ret/Native/Microsoft.NET.Native.Framework.2.2.appx",
                 "c195047f4af9c3ff3d92c40e55a901cf7cfa08a679b8ca2543bb104bab2f7ff1"),
+        "x86": ("2.2.29512.0",
+                NUGET + "runtime.win10-x86.microsoft.net.native.sharedlibrary/2.2.8-rel-29512-01/"
+                "runtime.win10-x86.microsoft.net.native.sharedlibrary.2.2.8-rel-29512-01.nupkg",
+                "tools/SharedLibrary/ret/Native/Microsoft.NET.Native.Framework.2.2.appx",
+                "e4c5dff287b59e27eb9da6ccd02ed1c76d3f6001eceb0f20e71eebd507b3aad2"),
     },
     "Microsoft.NET.Native.Runtime.2.2": {
         "x64": ("2.2.28604.0",
@@ -298,6 +306,11 @@ FRAMEWORK_DOWNLOADS = {
                 "runtime.win10-x64.microsoft.net.native.compiler.2.2.9-rel-29512-01.nupkg",
                 "tools/Runtime/x64/Microsoft.NET.Native.Runtime.2.2.appx",
                 "27fae660d8c609e020703bb463b6601e62811dc75db19975bcb7d68d959b527d"),
+        "x86": ("2.2.28604.0",
+                NUGET + "runtime.win10-x86.microsoft.net.native.compiler/2.2.9-rel-29512-01/"
+                "runtime.win10-x86.microsoft.net.native.compiler.2.2.9-rel-29512-01.nupkg",
+                "tools/Runtime/x86/Microsoft.NET.Native.Runtime.2.2.appx",
+                "ec7e811dca0cb511c69859c65aa1d94ccd5cc3cab3ec7f9d6bab95abb03149a8"),
     },
 }
 
@@ -471,16 +484,13 @@ def link_frameworks(package_dir, store, app_dir):
         pri_target = os.path.join(app_dir, name + ".pri")
         if os.path.exists(pri) and not os.path.lexists(pri_target):
             os.symlink(pri, pri_target)
-        # the system DLLs this framework needs
+        # the system DLLs this framework needs: Microsoft's copy when one was imported (wine-uwp's Wine has its own
+        # mrt100.dll, which it uses otherwise)
         for dll, prefix in SYSTEM_DLLS.items():
             path = os.path.join(store, "system", dll)
             target = os.path.join(app_dir, dll)
-            if name.startswith(prefix):
-                if os.path.exists(path):
-                    if not os.path.lexists(target):
-                        os.symlink(path, target)
-                else:
-                    print("MISSING\t%s (C:\\Windows\\System32 on Windows, for %s)\t-" % (dll, name))
+            if name.startswith(prefix) and os.path.exists(path) and not os.path.lexists(target):
+                os.symlink(path, target)
     for folder in linked:
         print("LINKED\t%s" % folder)
 
