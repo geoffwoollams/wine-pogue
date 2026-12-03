@@ -2828,6 +2828,68 @@ static void test_text_inlines(void)
     IXamlReaderStatics_Release( reader );
 }
 
+/* XamlBindingHelper (compiled x:Bind code) and ItemsControl's generator */
+static void test_binding_helper(void)
+{
+    static const GUID IID_IXamlBindingHelperStatics_ = {0xf65cfb71,0xc80c,0x4ffa,{0x86,0xee,0x55,0x87,0x54,0xee,0x33,0x6d}};
+    typedef HRESULT (WINAPI *set_double_fn)( void *iface, IInspectable *target, IInspectable *dp, DOUBLE value );
+    typedef HRESULT (WINAPI *set_string_fn)( void *iface, IInspectable *target, IInspectable *dp, HSTRING value );
+    IFrameworkElementStatics *fe_statics;
+    ITextBlockStatics *tb_statics;
+    IDependencyProperty *width_dp, *text_dp;
+    IItemContainerGenerator *generator;
+    IObservableVector_IInspectable *items;
+    IDependencyObject *container = NULL;
+    IFrameworkElement *fe;
+    IItemsControl *control;
+    ITextBlock *tb;
+    void *helper;
+    HSTRING text;
+    DOUBLE d = 0;
+
+    helper = factory( L"Windows.UI.Xaml.Markup.XamlBindingHelper", &IID_IXamlBindingHelperStatics_ );
+    fe_statics = factory( L"Windows.UI.Xaml.FrameworkElement", &IID_IFrameworkElementStatics );
+    tb_statics = factory( L"Windows.UI.Xaml.Controls.TextBlock", &IID_ITextBlockStatics );
+    OK( IFrameworkElementStatics_get_WidthProperty( fe_statics, &width_dp ) );
+    OK( ITextBlockStatics_get_TextProperty( tb_statics, &text_dp ) );
+
+    fe = activate( L"Windows.UI.Xaml.Controls.Border", &IID_IFrameworkElement );
+    OK( ((set_double_fn)(*(void ***)helper)[16])( helper, (IInspectable *)fe, (IInspectable *)width_dp, 50 ) );
+    OK( IFrameworkElement_get_Width( fe, &d ) );
+    CHECK( d == 50 );
+    IFrameworkElement_Release( fe );
+
+    tb = activate( L"Windows.UI.Xaml.Controls.TextBlock", &IID_ITextBlock );
+    OK( ((set_string_fn)(*(void ***)helper)[12])( helper, (IInspectable *)tb, (IInspectable *)text_dp, hs( L"bound" ) ) );
+    OK( ITextBlock_get_Text( tb, &text ) );
+    CHECK( !wcscmp( raw( text ), L"bound" ) );
+    ITextBlock_Release( tb );
+
+    control = activate( L"Windows.UI.Xaml.Controls.ListView", &IID_IItemsControl );
+    OK( IItemsControl_get_Items( control, &items ) );
+    tb = activate( L"Windows.UI.Xaml.Controls.TextBlock", &IID_ITextBlock );
+    {
+        IVector_IInspectable *vector;
+        OK( IObservableVector_IInspectable_QueryInterface( items, &IID_IVector_IInspectable, (void **)&vector ) );
+        OK( IVector_IInspectable_Append( vector, (IInspectable *)tb ) );
+        IVector_IInspectable_Release( vector );
+    }
+    OK( IItemsControl_get_ItemContainerGenerator( control, &generator ) );
+    OK( IItemContainerGenerator_ContainerFromIndex( generator, 0, &container ) );
+    CHECK( container != NULL );
+    if (container) IDependencyObject_Release( container );
+    IItemContainerGenerator_Release( generator );
+    ITextBlock_Release( tb );
+    IObservableVector_IInspectable_Release( items );
+    IItemsControl_Release( control );
+
+    IDependencyProperty_Release( width_dp );
+    IDependencyProperty_Release( text_dp );
+    ITextBlockStatics_Release( tb_statics );
+    IFrameworkElementStatics_Release( fe_statics );
+    IUnknown_Release( (IUnknown *)helper );
+}
+
 int main( int argc, char **argv )
 {
     int port = argc > 1 ? atoi( argv[1] ) : 0;
@@ -2855,6 +2917,7 @@ int main( int argc, char **argv )
         printf( "hyperlink button\n" ); test_hyperlink_button();
         printf( "api information\n" ); test_api_information();
         printf( "text inlines\n" ); test_text_inlines();
+        printf( "binding helper\n" ); test_binding_helper();
         printf( "%d checks, %d failures\n", checks, failures );
         return failures != 0;
     }

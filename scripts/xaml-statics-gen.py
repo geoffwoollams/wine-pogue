@@ -24,7 +24,11 @@ cov = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cov)
 
 # methods a file of the DLL does: (interface, method) -> its function, which takes the method's arguments
-HAND = {('IStoryboardStatics', 'SetTarget'): 'storyboard_set_target'}
+HAND = {('IStoryboardStatics', 'SetTarget'): 'storyboard_set_target',
+        ('IXamlBindingHelperStatics', 'SuspendRendering'): 'xaml_binding_suspend_rendering',
+        ('IXamlBindingHelperStatics', 'ResumeRendering'): 'xaml_binding_resume_rendering',
+        ('IItemsControlStatics', 'GetItemsOwner'): 'items_get_items_owner',
+        ('IItemsControlStatics', 'ItemsControlFromItemContainer'): 'items_from_container'}
 # instance methods a file of the DLL does: (interface, method) -> its function, which takes the object (the tear-off's
 # outer) and the method's arguments
 MEMBER_HAND = {('IControl', 'Focus'): 'control_focus', ('IControl', 'ApplyTemplate'): 'control_apply_template'}
@@ -39,7 +43,7 @@ C_PRIM = {'boolean': 'boolean', 'WCHAR': 'WCHAR', 'INT8': 'INT8', 'BYTE': 'BYTE'
           'HSTRING': 'HSTRING', 'GUID': 'GUID', 'HRESULT': 'HRESULT', 'IInspectable': 'IInspectable *'}
 # value types an attached accessor can box and unbox (the PropertyValue kinds), by C type
 BOXABLE = {'boolean': 'Boolean', 'INT32': 'Int32', 'UINT32': 'UInt32', 'INT64': 'Int64', 'UINT64': 'UInt64',
-           'DOUBLE': 'Double', 'FLOAT': 'Single', 'HSTRING': 'String', 'gen_TimeSpan': 'TimeSpan',
+           'DOUBLE': 'Double', 'FLOAT': 'Single', 'HSTRING': 'String', 'gen_TimeSpan': 'TimeSpan', 'gen_DateTime': 'DateTime',
            'gen_Point': 'Point', 'gen_Size': 'Size', 'gen_Rect': 'Rect', 'WCHAR': 'Char16', 'BYTE': 'UInt8',
            'INT16': 'Int16', 'UINT16': 'UInt16'}
 
@@ -175,6 +179,25 @@ class Gen:
                 and r.kind == 'prim' and r.name == 'void' and args[1][1].kind != 'array' and ('get_%sProperty' % mm.group(1)) in names:
             code = self.set_code('GEN_A', fn, args[1][1], cls_short, mm.group(1))
             if code: return fn, True, code
+        # XamlBindingHelper (compiled x:Bind code): SetPropertyFrom<Type>( dependencyObject, propertyToSet, value )
+        mm = re.match(r'^SetPropertyFrom(\w+)$', m['name'])
+        if mm and iface_short == 'IXamlBindingHelperStatics' and len(args) == 3:
+            names = [p.split()[-1].lstrip('*') for p in ps]
+            ct = self.ctype(args[2][1])
+            if mm.group(1) == 'String':
+                body = '    return xaml_binding_set_string( %s, %s, %s );\n' % tuple(names)
+            elif ct.strip() == 'IInspectable *':
+                body = '    return xaml_binding_set( %s, %s, %s );\n' % tuple(names)
+            elif BOXABLE.get(ct):
+                body = ('    IInspectable *value = NULL;\n    HRESULT hr = gen_box_%s( %s, &value );\n'
+                        '    if (SUCCEEDED(hr)) hr = xaml_binding_set( %s, %s, value );\n'
+                        '    if (value) IInspectable_Release( value );\n    return hr;\n') % (
+                            BOXABLE[ct], names[2], names[0], names[1])
+            else: body = None
+            if body: return fn, True, '%s\n{\n%s}\n' % (sig, body)
+        if iface_short == 'IXamlBindingHelperStatics' and m['name'] == 'ConvertValue':
+            names = [p.split()[-1].lstrip('*') for p in ps]
+            return fn, True, '%s\n{\n    return xaml_binding_convert( %s.Name, %s, result );\n}\n' % (sig, names[0], names[1])
         if (iface_short, name) in HAND:
             return fn, True, '%s\n{\n    return %s( %s );\n}\n' % (
                 sig, HAND[(iface_short, name)], ', '.join(p.split()[-1].lstrip('*') for p in ps))
@@ -1088,8 +1111,9 @@ def main():
     used_kinds |= set(re.findall(r'GEN_[AM]_(?:GET|PUT)\( \w+, \w+, \w+, \w+, (\w+) \)', ''.join(bodies + member_bodies)))
     for kind, ct in sorted({(BOXABLE.get(c), c) for c in BOXABLE}):
         if kind not in used_kinds: continue
-        if ct in ('gen_Point', 'gen_Size', 'gen_Rect', 'gen_TimeSpan'):
-            real = {'gen_Point': 'Point', 'gen_Size': 'Size', 'gen_Rect': 'Rect', 'gen_TimeSpan': 'TimeSpan'}[ct]
+        if ct in ('gen_Point', 'gen_Size', 'gen_Rect', 'gen_TimeSpan', 'gen_DateTime'):
+            real = {'gen_Point': 'Point', 'gen_Size': 'Size', 'gen_Rect': 'Rect', 'gen_TimeSpan': 'TimeSpan',
+                    'gen_DateTime': 'DateTime'}[ct]
             out.append('GEN_BOX_STRUCT( %s, %s, %s )' % (kind, ct, real))
         else:
             out.append('GEN_BOX( %s, %s )' % (kind, ct))
