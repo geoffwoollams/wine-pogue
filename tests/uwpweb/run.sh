@@ -19,6 +19,7 @@ if [ -n "${UWPWEB_PAGE:-}" ]; then   # UWPWEB_PAGE=/path/page.html [UWPWEB_SECON
     for f in ${UWPWEB_FILES:-}; do cp "$f" "$WINEPREFIX/drive_c/"; done
     [ -n "${UWPWEB_MESSAGE:-}" ] && cp "$UWPWEB_MESSAGE" "$WINEPREFIX/drive_c/message.json" && export UWPWEB_MESSAGE='C:\message.json'
     [ -n "${UWPWEB_MESSAGE2:-}" ] && cp "$UWPWEB_MESSAGE2" "$WINEPREFIX/drive_c/message2.json" && export UWPWEB_MESSAGE2='C:\message2.json'
+    [ -n "${UWPWEB_SITE:-}" ] && cp -r "$UWPWEB_SITE"/. "$WINEPREFIX/drive_c/"   # UWPWEB_SITE=folder: its files, for UWPWEB_URL's path
     timeout 180 wine uwpweb.exe 'C:\page.html' "${UWPWEB_SECONDS:-10}"; RC=$?
 else
     timeout 180 wine uwpweb.exe; RC=$?

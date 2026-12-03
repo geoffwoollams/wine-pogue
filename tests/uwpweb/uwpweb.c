@@ -93,6 +93,8 @@ static void page_callback( void *context, enum uwpweb_event event, struct uwpweb
     fflush( stdout );
 }
 
+static WCHAR *page_host;
+
 static int run_page( const char *file, int seconds )
 {
     WCHAR path[MAX_PATH], url[MAX_PATH + 16];
@@ -107,12 +109,26 @@ static int run_page( const char *file, int seconds )
     /* served from https://uwpweb.test/, as a web site would be */
     if (!(name = wcsrchr( path, '\\' ))) return 1;
     *name++ = 0;
-    swprintf( url, MAX_PATH + 16, L"https://uwpweb.test/%s", name );
+    {
+        /* UWPWEB_URL=https://host/path: the page is served as that address (its host mapped to its folder) */
+        static char want[1024];
+        if (GetEnvironmentVariableA( "UWPWEB_URL", want, sizeof(want) ))
+        {
+            WCHAR host[256], *h, *e;
+            MultiByteToWideChar( CP_UTF8, 0, want, -1, url, MAX_PATH + 16 );
+            h = wcsstr( url, L"://" ) + 3;
+            e = h + wcscspn( h, L"/" );
+            memcpy( host, h, (e - h) * sizeof(WCHAR) );
+            host[e - h] = 0;
+            page_host = wcsdup( host );
+        }
+        else swprintf( url, MAX_PATH + 16, L"https://uwpweb.test/%s", name );
+    }
     hwnd = CreateWindowExW( 0, L"STATIC", L"uwpweb page", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 820, 640,
                             NULL, NULL, NULL, NULL );
     if (!(web = uwpweb_create( hwnd, page_callback, NULL ))) return 1;
     uwpweb_set_bounds( web, &rect, TRUE );
-    uwpweb_map_host_to_folder( web, L"uwpweb.test", path );
+    uwpweb_map_host_to_folder( web, page_host ? page_host : L"uwpweb.test", path );
     /* script errors go to window.external.notify */
     uwpweb_add_document_script( web, L"window.onerror=function(m,u,l,c,e){window.external.notify('error: '+m+' at '+u+':'+l+':'+c);};", NULL );
     uwpweb_navigate( web, url, NULL, NULL, NULL, 0 );
