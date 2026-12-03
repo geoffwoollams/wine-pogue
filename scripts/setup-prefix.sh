@@ -144,16 +144,16 @@ fi
 SYS32="$PREFIX/drive_c/windows/system32"
 
 info "Installing vkd3d-proton (D3D12), DXVK dxgi and the WinRT DLLs"
-cp "$VKD3D_DIR/d3d12.dll" "$VKD3D_DIR/d3d12core.dll" "$SYS32/"
+cp -f --no-preserve=mode "$VKD3D_DIR/d3d12.dll" "$VKD3D_DIR/d3d12core.dll" "$SYS32/"
 # Wine PE builds from GE-Proton: windows.storage overrides ours as a native DLL; GE-Proton's wintypes only serves its
 # DataReader, registered to it under another name (uwptool.py WINE_CLASSES), so everything else uses our wintypes
 python3 -I "$REPO/scripts/uwptool.py" native-copy "$WINEDLL_DIR/windows.storage.dll" "$SYS32/windows.storage.dll"
 python3 -I "$REPO/scripts/uwptool.py" native-copy "$WINEDLL_DIR/wintypes.dll" "$SYS32/uwp-wintypes.dll"
-cp "$WINE_ROOT/lib/wine/x86_64-windows/wintypes.dll" "$SYS32/wintypes.dll"   # replaces the native copy older setups made
-cp "$DXVK_DXGI" "$SYS32/dxgi.dll"
+cp -f --no-preserve=mode "$WINE_ROOT/lib/wine/x86_64-windows/wintypes.dll" "$SYS32/wintypes.dll"   # replaces the native copy older setups made
+cp -f --no-preserve=mode "$DXVK_DXGI" "$SYS32/dxgi.dll"
 # D3D11 (Unity) and Direct2D (XAML) need DXVK's d3d11 and d3d10core with its dxgi; older releases don't have them
 for dll in "$DXVK_D3D11" "$DXVK_D3D10CORE"; do
-    if [ -f "$dll" ]; then cp "$dll" "$SYS32/"; else echo "warning: no $dll: D3D11 and XAML apps will fail (run scripts/build-dxvk.sh)" >&2; fi
+    if [ -f "$dll" ]; then cp -f --no-preserve=mode "$dll" "$SYS32/"; else echo "warning: no $dll: D3D11 and XAML apps will fail (run scripts/build-dxvk.sh)" >&2; fi
 done
 # a prefix made by an older build lacks classes our patches register (msxml6: FreeThreadedXMLHTTP60, for Xbox Live)
 wine regsvr32 /s msxml6.dll >/dev/null 2>&1 || echo "warning: could not register msxml6.dll" >&2
@@ -166,11 +166,11 @@ if [ "$(python3 -I "$REPO/scripts/uwptool.py" arch "$PKG_DIR")" = x86 ]; then
     for dll in "$DXVK32/dxgi.dll" "$DXVK32/d3d11.dll" "$DXVK32/d3d10core.dll" "$WINE_ROOT/lib/wine/i386-windows/wintypes.dll"; do
         [ -f "$dll" ] || die "$dll not found: run scripts/fetch-release.sh or scripts/build-dxvk.sh and scripts/build-wine.sh (x86 apps need the 32-bit DXVK)"
     done
-    cp "$VKD3D32/d3d12.dll" "$VKD3D32/d3d12core.dll" "$SYSWOW/"
+    cp -f --no-preserve=mode "$VKD3D32/d3d12.dll" "$VKD3D32/d3d12core.dll" "$SYSWOW/"
     python3 -I "$REPO/scripts/uwptool.py" native-copy "$WINEDLL32/windows.storage.dll" "$SYSWOW/windows.storage.dll"
     python3 -I "$REPO/scripts/uwptool.py" native-copy "$WINEDLL32/wintypes.dll" "$SYSWOW/uwp-wintypes.dll"
-    cp "$WINE_ROOT/lib/wine/i386-windows/wintypes.dll" "$SYSWOW/wintypes.dll"
-    cp "$DXVK32/dxgi.dll" "$DXVK32/d3d11.dll" "$DXVK32/d3d10core.dll" "$SYSWOW/"
+    cp -f --no-preserve=mode "$WINE_ROOT/lib/wine/i386-windows/wintypes.dll" "$SYSWOW/wintypes.dll"
+    cp -f --no-preserve=mode "$DXVK32/dxgi.dll" "$DXVK32/d3d11.dll" "$DXVK32/d3d10core.dll" "$SYSWOW/"
 fi
 
 # Controllers: games see a pad only if it is an XInput (Xbox-style) gamepad. Wine's SDL backend presents every
@@ -266,8 +266,6 @@ while IFS=$'\t' read -r state name version; do
     case "$state" in
         LINKED) info "Framework $name" ;;
         MISSING) case "$name" in
-                     mrt100.dll*) echo "warning: $PKG_NAME needs mrt100.dll, which has no public download: copy it from" \
-                                       "C:\\Windows\\System32 on a Windows PC and pass it with --frameworks (see README)" >&2 ;;
                      *) echo "warning: $PKG_NAME needs the framework package $name (version $version or later), which isn't" \
                              "imported: copy it from C:\\Program Files\\WindowsApps on a Windows PC and pass it with" \
                              "--frameworks (see README)" >&2 ;;

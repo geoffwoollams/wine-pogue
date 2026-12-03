@@ -27,7 +27,7 @@ for tool in function_grep.pl widl winebuild winecpp winedump wineg++ winegcc win
 # the graphics DLLs in place of Wine's own: Wine loads them as its builtin ones, and uwp.c keeps a launcher's DXVK
 # or vkd3d (no CoreWindow swap chain) from replacing them for a UWP app
 place() {   # place SRC DEST_DIR NAME
-    cp "$1" "$2/$3"
+    cp --no-preserve=mode "$1" "$2/$3"
     chmod 644 "$2/$3"
 }
 W64="$OUT/lib/wine/x86_64-windows" W32="$OUT/lib/wine/i386-windows"

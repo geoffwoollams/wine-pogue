@@ -72,7 +72,7 @@ wine_env
 SYS32="$PREFIX/drive_c/windows/system32"
 if [ ! -f "$SYS32/uwp-wintypes.dll" ] && [ -f "$SYS32/wintypes.dll" ] && ! head -c 96 "$SYS32/wintypes.dll" | grep -qa "Wine builtin DLL"; then
     mv "$SYS32/wintypes.dll" "$SYS32/uwp-wintypes.dll"
-    cp "$WINE_ROOT/lib/wine/x86_64-windows/wintypes.dll" "$SYS32/wintypes.dll"
+    cp -f --no-preserve=mode "$WINE_ROOT/lib/wine/x86_64-windows/wintypes.dll" "$SYS32/wintypes.dll"
     WINEDEBUG=-all wine reg add 'HKLM\Software\Microsoft\WindowsRuntime\ActivatableClassId\Windows.Storage.Streams.DataReader' \
         /v DllPath /d 'C:\windows\system32\uwp-wintypes.dll' /f >/dev/null 2>&1
 fi
@@ -92,7 +92,7 @@ for pair in "$DXVK_DXGI:system32/dxgi.dll" "$DXVK_D3D11:system32/d3d11.dll" "$DX
     [ "${pair#*:}" != "${pair#*:syswow64}" ] && [ ! -L "$installed" ] && head -c 96 "$installed" | grep -qa "Wine builtin DLL" && continue
     if [ -L "$installed" ] || ! cmp -s "$ours" "$installed"; then
         echo "warning: ${pair#*:} was replaced (by $(readlink "$installed" || echo "another DXVK")): putting wine-uwp's own back" >&2
-        rm -f "$installed" && cp "$ours" "$installed"
+        rm -f "$installed" && cp --no-preserve=mode "$ours" "$installed"
     fi
 done
 export WINEDLLOVERRIDES="${UWP_DLLOVERRIDES:-mscoree,mshtml=d;dxgi=n;d3d11=n;d3d10core=n;d3d12=n;d3d12core=n;windows.storage=n}"
