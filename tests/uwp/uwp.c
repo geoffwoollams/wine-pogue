@@ -1515,6 +1515,216 @@ done:
     DestroyWindow( hwnd );
 }
 
+/* ---- a delegate for any handler: Invoke( sender, args ), kept for the test to look at ---- */
+
+struct test_handler
+{
+    const void *const *vtbl;
+    LONG ref;
+    int calls;
+    IInspectable *sender, *args;
+    void (*callback)( struct test_handler *handler );
+    void *context;
+};
+
+static HRESULT WINAPI test_handler_QueryInterface( struct test_handler *iface, REFIID iid, void **out )
+{
+    *out = iface;   /* any delegate IID */
+    InterlockedIncrement( &iface->ref );
+    return S_OK;
+}
+static ULONG WINAPI test_handler_AddRef( struct test_handler *iface ) { return InterlockedIncrement( &iface->ref ); }
+static ULONG WINAPI test_handler_Release( struct test_handler *iface ) { return InterlockedDecrement( &iface->ref ); }
+static HRESULT WINAPI test_handler_Invoke( struct test_handler *iface, IInspectable *sender, IInspectable *args )
+{
+    iface->calls++;
+    if (iface->args) IInspectable_Release( iface->args );
+    if ((iface->args = args)) IInspectable_AddRef( args );
+    iface->sender = sender;
+    if (iface->callback) iface->callback( iface );
+    return S_OK;
+}
+static const void *const test_handler_vtbl[] = { test_handler_QueryInterface, test_handler_AddRef, test_handler_Release, test_handler_Invoke };
+
+static void test_handler_init( struct test_handler *handler )
+{
+    memset( handler, 0, sizeof(*handler) );
+    handler->vtbl = test_handler_vtbl;
+    handler->ref = 1;
+}
+
+/* a DataProviderHandler: Invoke( request ) */
+static HRESULT WINAPI provider_Invoke( struct test_handler *iface, IDataProviderRequest *request )
+{
+    HSTRING format = NULL;
+    IInspectable *value;
+    IPropertyValueStatics *statics;
+    IDataProviderDeferral *deferral;
+
+    iface->calls++;
+    IDataProviderRequest_get_FormatId( request, &format );
+    if (!wcscmp( raw( format ), L"Custom" ) &&
+        SUCCEEDED(RoGetActivationFactory( hs( L"Windows.Foundation.PropertyValue" ), &IID_IPropertyValueStatics, (void **)&statics )))
+    {
+        IDataProviderRequest_GetDeferral( request, &deferral );
+        IPropertyValueStatics_CreateString( statics, hs( L"provided" ), &value );
+        IDataProviderRequest_SetData( request, value );
+        IInspectable_Release( value );
+        IDataProviderDeferral_Complete( deferral );
+        IDataProviderDeferral_Release( deferral );
+        IPropertyValueStatics_Release( statics );
+    }
+    WindowsDeleteString( format );
+    return S_OK;
+}
+static const void *const provider_vtbl[] = { test_handler_QueryInterface, test_handler_AddRef, test_handler_Release, provider_Invoke };
+
+/* DataPackage: formats, a provider, properties, the view, OperationCompleted and Clipboard.SetContent */
+static void test_data_package(void)
+{
+    IDataPackage *package = activate( L"Windows.ApplicationModel.DataTransfer.DataPackage", &IID_IDataPackage );
+    IAsyncOperation_HSTRING *text_op;
+    IAsyncOperation_IInspectable *data_op;
+    IDataPackagePropertySet *props;
+    IDataPackagePropertySetView *props_view;
+    IDataPackageView *view;
+    IVectorView_HSTRING *formats;
+    IVector_HSTRING *file_types;
+    IClipboardStatics *clipboard;
+    IPropertyValue *pv;
+    IInspectable *data;
+    struct test_handler completed, provider;
+    EventRegistrationToken token;
+    DataPackageOperation op;
+    HSTRING str = NULL;
+    boolean found;
+    UINT32 size;
+    HANDLE mem;
+
+    OK( IDataPackage_SetText( package, hs( L"hello" ) ) );
+    OK( IDataPackage_SetHtmlFormat( package, hs( L"<b>hi</b>" ) ) );
+    test_handler_init( &provider );
+    provider.vtbl = provider_vtbl;
+    OK( IDataPackage_SetDataProvider( package, hs( L"Custom" ), (IDataProviderHandler *)&provider ) );
+    OK( IDataPackage_get_Properties( package, &props ) );
+    OK( IDataPackagePropertySet_put_Title( props, hs( L"A title" ) ) );
+    OK( IDataPackagePropertySet_get_FileTypes( props, &file_types ) );
+    OK( IVector_HSTRING_Append( file_types, hs( L".txt" ) ) );
+    IVector_HSTRING_Release( file_types );
+    IDataPackagePropertySet_Release( props );
+    OK( IDataPackage_put_RequestedOperation( package, DataPackageOperation_Move ) );
+
+    OK( IDataPackage_GetView( package, &view ) );
+    OK( IDataPackageView_get_AvailableFormats( view, &formats ) );
+    OK( IVectorView_HSTRING_get_Size( formats, &size ) );
+    CHECK( size == 3 );
+    IVectorView_HSTRING_Release( formats );
+    OK( IDataPackageView_Contains( view, hs( L"HTML Format" ), &found ) );
+    CHECK( found );
+    OK( IDataPackageView_Contains( view, hs( L"Bitmap" ), &found ) );
+    CHECK( !found );
+    OK( IDataPackageView_get_RequestedOperation( view, &op ) );
+    CHECK( op == DataPackageOperation_Move );
+    OK( IDataPackageView_GetTextAsync( view, &text_op ) );
+    OK( IAsyncOperation_HSTRING_GetResults( text_op, &str ) );
+    CHECK( str && !wcscmp( raw( str ), L"hello" ) );
+    IAsyncOperation_HSTRING_Release( text_op );
+    OK( IDataPackageView_GetDataAsync( view, hs( L"Custom" ), &data_op ) );
+    OK( IAsyncOperation_IInspectable_GetResults( data_op, &data ) );
+    CHECK( provider.calls == 1 );
+    CHECK( data && SUCCEEDED(IInspectable_QueryInterface( data, &IID_IPropertyValue, (void **)&pv )) );
+    if (data && pv)
+    {
+        OK( IPropertyValue_GetString( pv, &str ) );
+        CHECK( !wcscmp( raw( str ), L"provided" ) );
+        IPropertyValue_Release( pv );
+        IInspectable_Release( data );
+    }
+    IAsyncOperation_IInspectable_Release( data_op );
+    OK( IDataPackageView_get_Properties( view, &props_view ) );
+    OK( IDataPackagePropertySetView_get_Title( props_view, &str ) );
+    CHECK( !wcscmp( raw( str ), L"A title" ) );
+    IDataPackagePropertySetView_Release( props_view );
+
+    test_handler_init( &completed );
+    OK( IDataPackage_add_OperationCompleted( package, (void *)&completed, &token ) );
+    OK( IDataPackageView_ReportOperationCompleted( view, DataPackageOperation_Copy ) );
+    CHECK( completed.calls == 1 );
+    if (completed.args)
+    {
+        IOperationCompletedEventArgs *args;
+        OK( IInspectable_QueryInterface( completed.args, &IID_IOperationCompletedEventArgs, (void **)&args ) );
+        OK( IOperationCompletedEventArgs_get_Operation( args, &op ) );
+        CHECK( op == DataPackageOperation_Copy );
+        IOperationCompletedEventArgs_Release( args );
+    }
+    IDataPackageView_Release( view );
+
+    OK( RoGetActivationFactory( hs( L"Windows.ApplicationModel.DataTransfer.Clipboard" ), &IID_IClipboardStatics, (void **)&clipboard ) );
+    OK( IClipboardStatics_SetContent( clipboard, package ) );
+    CHECK( OpenClipboard( NULL ) );
+    mem = GetClipboardData( CF_UNICODETEXT );
+    CHECK( mem && !wcscmp( GlobalLock( mem ), L"hello" ) );
+    if (mem) GlobalUnlock( mem );
+    CloseClipboard();
+    IClipboardStatics_Release( clipboard );
+    IDataPackage_Release( package );
+}
+
+/* UIElement: ManipulationMode and AllowDrop are kept, AddHandler takes a routed event, StartBringIntoView raises
+ * BringIntoViewRequested with the element */
+static void test_element_events(void)
+{
+    static const GUID IID_IBringIntoViewRequestedEventArgs_ = {0x0e629ec4,0x2206,0x4c8b,{0x94,0xae,0xbd,0xb6,0x6a,0x4e,0xbf,0xd1}};
+    IUIElement *element = activate( L"Windows.UI.Xaml.Controls.Button", &IID_IUIElement );
+    IUIElementStatics *statics;
+    IUIElement5 *element5;
+    IUIElement8 *element8;
+    IRoutedEvent *event;
+    __x_ABI_CWindows_CUI_CXaml_CInput_CManipulationModes mode;
+    struct test_handler key, bring;
+    EventRegistrationToken token;
+    IInspectable *target;
+    boolean allow;
+
+    OK( IUIElement_put_ManipulationMode( element, 1 | 64 ) );
+    OK( IUIElement_get_ManipulationMode( element, &mode ) );
+    CHECK( mode == (1 | 64) );
+    OK( IUIElement_put_AllowDrop( element, TRUE ) );
+    OK( IUIElement_get_AllowDrop( element, &allow ) );
+    CHECK( allow );
+
+    OK( RoGetActivationFactory( hs( L"Windows.UI.Xaml.UIElement" ), &IID_IUIElementStatics, (void **)&statics ) );
+    OK( IUIElementStatics_get_KeyDownEvent( statics, &event ) );
+    CHECK( event != NULL );
+    test_handler_init( &key );
+    OK( IUIElement_AddHandler( element, event, (IInspectable *)&key, TRUE ) );
+    CHECK( key.ref == 2 );
+    OK( IUIElement_RemoveHandler( element, event, (IInspectable *)&key ) );
+    CHECK( key.ref == 1 );
+    IUIElementStatics_Release( statics );
+
+    OK( IUIElement_QueryInterface( element, &IID_IUIElement8, (void **)&element8 ) );
+    test_handler_init( &bring );
+    OK( IUIElement8_add_BringIntoViewRequested( element8, (void *)&bring, &token ) );
+    OK( IUIElement_QueryInterface( element, &IID_IUIElement5, (void **)&element5 ) );
+    OK( IUIElement5_StartBringIntoView( element5 ) );
+    CHECK( bring.calls == 1 );
+    if (bring.args)
+    {
+        IBringIntoViewRequestedEventArgs *args;
+        OK( IInspectable_QueryInterface( bring.args, &IID_IBringIntoViewRequestedEventArgs_, (void **)&args ) );
+        OK( IBringIntoViewRequestedEventArgs_get_TargetElement( args, (IUIElement **)&target ) );
+        CHECK( target != NULL );
+        if (target) IInspectable_Release( target );
+        IBringIntoViewRequestedEventArgs_Release( args );
+    }
+    OK( IUIElement8_remove_BringIntoViewRequested( element8, token ) );
+    IUIElement5_Release( element5 );
+    IUIElement8_Release( element8 );
+    IUIElement_Release( element );
+}
+
 static void test_transitions(void)
 {
     static const WCHAR *names[] =
@@ -1956,6 +2166,13 @@ int main( int argc, char **argv )
     wcscat( dir, L"uwp-test" );
     CreateDirectoryW( dir, NULL );
 
+    if ((argc > 1 && !strcmp( argv[1], "events" )) || (argc > 2 && !strcmp( argv[2], "events" )))
+    {
+        printf( "data package\n" ); test_data_package();
+        printf( "element events\n" ); test_element_events();
+        printf( "%d checks, %d failures\n", checks, failures );
+        return failures != 0;
+    }
     if (argc > 1 && !strcmp( argv[1], "package" ))
     {
         printf( "package links\n" ); test_package_links();
@@ -1984,6 +2201,8 @@ int main( int argc, char **argv )
         test_composition( GetFileAttributesW( webm ) != INVALID_FILE_ATTRIBUTES ? webm : NULL );
     }
     printf( "transitions\n" ); test_transitions();
+    printf( "data package\n" ); test_data_package();
+    printf( "element events\n" ); test_element_events();
     printf( "scheduled toasts\n" ); test_scheduled_toasts();
     printf( "bitmaps\n" ); test_bitmaps( dir );
     printf( "xaml statics\n" ); test_xaml_statics();
