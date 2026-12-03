@@ -153,6 +153,9 @@ class Gen:
         mm = re.match(r'^get_(\w+)Property$', m['name'])
         if mm and not args and dp_type:
             return fn, True, 'GEN_DP( %s, %s, %s )\n' % (fn, cls_short, mm.group(1))
+        mm = re.match(r'^get_(\w+)Event$', m['name'])
+        if mm and not args and r.kind == 'named' and r.name == 'Windows.UI.Xaml.RoutedEvent':
+            return fn, True, 'GEN_ROUTED_EVENT( %s, %s, %s )\n' % (fn, cls_short, mm.group(1))
         mm = re.match(r'^Get(\w+)$', m['name'])
         if mm and len(args) == 1 and args[0][1].kind in ('named',) and self.kind_of(args[0][1].name) in ('runtimeclass', 'interface') \
                 and not (r.kind == 'prim' and r.name == 'void') and r.kind != 'array' and ('get_%sProperty' % mm.group(1)) in names:
@@ -782,6 +785,14 @@ static HRESULT WINAPI gen_GetTrustLevel( void *iface, TrustLevel *level )
     *level = BaseTrust;
     return S_OK;
 }
+
+/* a routed event (UIElement.KeyDownEvent), for UIElement.AddHandler */
+#define GEN_ROUTED_EVENT( fn, owner, name ) \
+    static HRESULT WINAPI fn( void *iface, void **result ) \
+    { \
+        TRACE( "iface %p, result %p\n", iface, result ); \
+        return routed_event_get( L ## #owner, L ## #name, (IInspectable **)result ); \
+    }
 
 #define GEN_DP( fn, owner, name ) \
     static HRESULT WINAPI fn( void *iface, void **result ) \
