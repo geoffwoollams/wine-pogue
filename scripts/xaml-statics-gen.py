@@ -54,6 +54,10 @@ MEMBER_HAND = {('IControl', 'Focus'): 'control_focus', ('IControl', 'ApplyTempla
 # the out parameter, {0}, {1}... the others
 _OK = 'return S_OK;'
 CODE = {
+        ('IAutomationPeerStatics', 'ListenerExists'): '*{result} = FALSE;   /* no screen reader listens */\n    return S_OK;',
+        ('IAutomationPeerStatics3', 'GenerateRawElementProviderRuntimeId'):
+            'static LONG next;\n    UINT32 id[2] = {{ 0x77696e65, (UINT32)InterlockedIncrement( &next ) }};\n'
+            '    memcpy( {result}, id, sizeof(id) );\n    return S_OK;',
         ('IMapTileBitmapRequest', 'GetDeferral'): 'return deferral_done_create( &{result_iid}, {result} );',
         ('IMapTileUriRequest', 'GetDeferral'): 'return deferral_done_create( &{result_iid}, {result} );',
         ('IWebViewWebResourceRequestedEventArgs', 'GetDeferral'): 'return deferral_done_create( &{result_iid}, {result} );',
