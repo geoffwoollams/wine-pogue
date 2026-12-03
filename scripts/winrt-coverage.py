@@ -81,14 +81,30 @@ def scan(tree, known):
     by_short = collections.defaultdict(list)
     for full in known: by_short[full.rsplit('.', 1)[1]].append(full)
     implemented = {}   # full interface name -> set of implemented method slots
+    # list macros of the headers (a DLL's private.h: ANIM_HEAD, GENERIC_HEAD; Wine's own: BAG_HEAD), with line breaks joined
+    def header_defines(paths):
+        out = {}
+        for path in paths:
+            try:
+                text = open(path, encoding='utf-8', errors='replace').read().replace('\\\n', ' ')
+            except OSError:
+                continue
+            out.update({d.group(1): d.group(2) for d in DEFINE.finditer(text)})
+        return out
+    wine_include = os.path.join(tree, 'include', 'wine')
+    common = header_defines(os.path.join(wine_include, f) for f in os.listdir(wine_include) if f.endswith('.h')) \
+        if os.path.isdir(wine_include) else {}
     for root, _, files in os.walk(os.path.join(tree, 'dlls')):
         if os.sep + 'tests' in root: continue
+        dir_defines = dict(common)
+        dir_defines.update(header_defines(os.path.join(root, f) for f in files if f.endswith('.h')))
         for f in files:
             if not f.endswith('.c'): continue
             text = open(os.path.join(root, f), encoding='utf-8', errors='replace').read()
             if 'Vtbl' not in text and 'void *' not in text: continue
             bodies = None
-            defines = {d.group(1): d.group(2) for d in DEFINE.finditer(text)}
+            defines = dict(dir_defines)
+            defines.update({d.group(1): d.group(2) for d in DEFINE.finditer(text)})
             tables = []   # (interface name, entries): typed vtables, then untyped tables of function pointers
             for m in VTBL.finditer(text):
                 tables.append((full_name(m.group(1)), m.group(3)))

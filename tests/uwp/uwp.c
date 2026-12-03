@@ -2784,6 +2784,50 @@ static void test_api_information(void)
     IUnknown_Release( (IUnknown *)api );
 }
 
+/* TextBlock.Inlines: Runs, LineBreaks and Spans, from code and markup */
+static void test_text_inlines(void)
+{
+    static const GUID IID_IRun_ = {0x59553c83,0x0e14,0x49bd,{0xb8,0x4b,0xc5,0x26,0xf3,0x03,0x43,0x49}};
+    typedef HRESULT (WINAPI *put_text_fn)( void *iface, HSTRING value );
+    __FIVector_1_Windows__CUI__CXaml__CDocuments__CInline *inlines;
+    IVector_IInspectable *vector;
+    IXamlReaderStatics *reader;
+    IInspectable *run, *brk, *loaded;
+    ITextBlock *tb;
+    HSTRING text;
+
+    tb = activate( L"Windows.UI.Xaml.Controls.TextBlock", &IID_ITextBlock );
+    OK( ITextBlock_get_Inlines( tb, &inlines ) );
+    vector = (IVector_IInspectable *)inlines;   /* IVector<Inline>: the same vtable */
+    IVector_IInspectable_AddRef( vector );
+    run = activate( L"Windows.UI.Xaml.Documents.Run", &IID_IRun_ );
+    OK( ((put_text_fn)(*(void ***)run)[7])( run, hs( L"Hello" ) ) );   /* IRun.put_Text */
+    OK( IVector_IInspectable_Append( vector, run ) );
+    brk = activate( L"Windows.UI.Xaml.Documents.LineBreak", &IID_IInspectable );
+    OK( IVector_IInspectable_Append( vector, brk ) );
+    OK( ITextBlock_get_Text( tb, &text ) );
+    CHECK( !wcscmp( raw( text ), L"Hello\n" ) );
+    IInspectable_Release( brk );
+    IInspectable_Release( run );
+    IVector_IInspectable_Release( vector );
+    __FIVector_1_Windows__CUI__CXaml__CDocuments__CInline_Release( inlines );
+    ITextBlock_Release( tb );
+
+    OK( RoGetActivationFactory( hs( L"Windows.UI.Xaml.Markup.XamlReader" ), &IID_IXamlReaderStatics, (void **)&reader ) );
+    OK( IXamlReaderStatics_Load( reader, hs( L"<TextBlock xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\">"
+                                             L"One <Run Text=\"two\"/><Bold>three</Bold><LineBreak/>four</TextBlock>" ), &loaded ) );
+    if (loaded)
+    {
+        OK( IInspectable_QueryInterface( loaded, &IID_ITextBlock, (void **)&tb ) );
+        OK( ITextBlock_get_Text( tb, &text ) );
+        CHECK( !wcscmp( raw( text ), L"One twothree\nfour" ) );
+        if (wcscmp( raw( text ), L"One twothree\nfour" )) printf( "  text %ls\n", raw( text ) );
+        ITextBlock_Release( tb );
+        IInspectable_Release( loaded );
+    }
+    IXamlReaderStatics_Release( reader );
+}
+
 int main( int argc, char **argv )
 {
     int port = argc > 1 ? atoi( argv[1] ) : 0;
@@ -2810,6 +2854,7 @@ int main( int argc, char **argv )
         printf( "popup\n" ); test_popup();
         printf( "hyperlink button\n" ); test_hyperlink_button();
         printf( "api information\n" ); test_api_information();
+        printf( "text inlines\n" ); test_text_inlines();
         printf( "%d checks, %d failures\n", checks, failures );
         return failures != 0;
     }
