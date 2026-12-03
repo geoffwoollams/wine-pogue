@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Count how much of the Windows Runtime API a Wine source tree implements.
 
-Usage: winrt-coverage.py WINDOWS.WINMD WINE_SOURCE_DIR [--json] [--by-namespace] [--svg FILE]
+Usage: winrt-coverage.py WINDOWS.WINMD WINE_SOURCE_DIR [--json] [--by-namespace] [--by-class [PREFIX]] [--svg FILE]
 
+--by-class lists the runtime classes that are partly implemented (their interfaces, statics and factories), the
+most complete first, with the methods still missing; PREFIX limits it to classes whose name starts with it.
 --svg FILE writes the count as the card README.md shows (.github/winrt-methods.svg).
 
 Known: every method of every non-generic WinRT interface under Windows.* in the metadata (Windows.winmd from
@@ -176,6 +178,36 @@ def write_svg(path, done, total):
         f.write(svg)
 
 
+def class_report(path, implemented, prefix):
+    """the partly implemented runtime classes, most complete first, and what each still lacks"""
+    w = WinRT(Metadata(path))
+    rows = []
+    for full, idx in w.types.items():
+        if not full.startswith('Windows.') or not full.startswith(prefix) or w.kind(idx) != 'runtimeclass': continue
+        ifaces = [w.typespec(i).name for i, _ in w.ifaces[idx]]
+        for attr in ('StaticAttribute', 'ActivatableAttribute', 'ComposableAttribute'):
+            for v in w.attr((0x02, idx + 1), attr):
+                try:
+                    from winmd2idl import attr_string
+                    name = attr_string(v, 2)[0]
+                    if name in w.types and w.kind(w.types[name]) == 'interface': ifaces.append(name)
+                except Exception:
+                    pass
+        total, done, missing = 0, 0, []
+        for name in dict.fromkeys(ifaces):
+            if not name or '`' in name or name not in w.types: continue
+            methods = [m['name'] for m in w.methods(w.types[name])]
+            have = implemented.get(name, set())
+            total += len(methods)
+            done += sum(1 for i in range(len(methods)) if i in have)
+            missing += ['%s.%s' % (name.rsplit('.', 1)[1], m) for i, m in enumerate(methods) if i not in have]
+        if done and total: rows.append((done / total, full, done, total, missing))
+    for frac, full, done, total, missing in sorted(rows, key=lambda r: (-r[0], -r[3])):
+        if frac >= 1: continue
+        print(f'{100 * frac:5.1f}%  {done:4}/{total:<4} {full}')
+        print('        missing: ' + ', '.join(missing[:12]) + (' ...' if len(missing) > 12 else ''))
+
+
 def main():
     argv = sys.argv[1:]
     svg = None
@@ -184,6 +216,12 @@ def main():
         if i + 1 >= len(argv): sys.exit(__doc__)
         svg = argv[i + 1]
         del argv[i:i + 2]
+    by_class = None
+    if '--by-class' in argv:
+        i = argv.index('--by-class')
+        by_class = argv[i + 1] if i + 1 < len(argv) and not argv[i + 1].startswith('--') and \
+            not os.path.exists(argv[i + 1]) else ''
+        del argv[i:i + (2 if by_class else 1)]
     args = [a for a in argv if not a.startswith('--')]
     if len(args) != 2: sys.exit(__doc__)
     known = known_interfaces(args[0])
@@ -197,6 +235,8 @@ def main():
                               implemented_interfaces=ifaces)))
     else:
         print(f'{done} of {total} WinRT methods ({100 * done / total:.1f}%), in {ifaces} of {len(known)} interfaces')
+    if by_class is not None:
+        class_report(args[0], implemented, by_class)
     if '--by-namespace' in sys.argv:
         ns_total, ns_done = collections.Counter(), collections.Counter()
         for full, n in known.items():
