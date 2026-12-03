@@ -3412,6 +3412,56 @@ static void test_languages_and_pointer_devices(void)
     }
 }
 
+/* BackgroundDownloader: a download into a StorageFile, from the test server */
+static void test_background_download( const WCHAR *dir, int port )
+{
+    static const GUID IID_IBackgroundDownloader_ = {0xc1c79333,0x6649,0x4b1d,{0xa8,0x26,0xa4,0xb3,0xdd,0x23,0x4d,0x0b}};
+    static const GUID IID_IDownloadOperation_ = {0xbd87ebb0,0x5714,0x4e09,{0xba,0x68,0xbe,0xf7,0x39,0x03,0xb0,0xd7}};
+    typedef HRESULT (WINAPI *create_fn)( void *iface, IUriRuntimeClass *uri, IStorageFile *file, void **result );
+    typedef HRESULT (WINAPI *start_fn)( void *iface, void **result );
+    struct { UINT64 received, total; INT32 status; boolean changed, restarted; } progress = {0};
+    typedef HRESULT (WINAPI *progress_fn)( void *iface, void *value );
+    IStorageFileStatics *statics = factory( L"Windows.Storage.StorageFile", &IID_IStorageFileStatics );
+    IUriRuntimeClassFactory *uris = factory( L"Windows.Foundation.Uri", &IID_IUriRuntimeClassFactory );
+    WCHAR path[MAX_PATH], url[64];
+    IUriRuntimeClass *uri = NULL;
+    IStorageFile *file = NULL;
+    void *downloader, *download = NULL, *op = NULL;
+    char data[64] = {0};
+    DWORD read = 0;
+    HANDLE handle;
+
+    swprintf( path, MAX_PATH, L"%s\\download.txt", dir );
+    CloseHandle( CreateFileW( path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL ) );
+    OK( IStorageFileStatics_GetFileFromPathAsync( statics, hs( path ), &file_op ) );
+    if (FAILED(wait_async( file_op ))) return;
+    OK( IAsyncOperation_StorageFile_GetResults( file_op, &file ) );
+    swprintf( url, ARRAY_SIZE(url), L"http://127.0.0.1:%d/file", port );
+    OK( IUriRuntimeClassFactory_CreateUri( uris, hs( url ), &uri ) );
+    downloader = activate( L"Windows.Networking.BackgroundTransfer.BackgroundDownloader", &IID_IBackgroundDownloader_ );
+    if (!downloader || !file || !uri) return;
+    OK( ((create_fn)(*(void ***)downloader)[6])( downloader, uri, file, &download ) );
+    CHECK( download != NULL );
+    if (!download) return;
+    OK( ((start_fn)(*(void ***)download)[8])( download, &op ) );
+    if (op)
+    {
+        OK( wait_async( op ) );
+        IUnknown_Release( (IUnknown *)op );
+    }
+    OK( ((progress_fn)(*(void ***)download)[7])( download, &progress ) );
+    CHECK( progress.status == 5 );   /* Completed */
+    CHECK( progress.received == 23 );
+    handle = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL );
+    ReadFile( handle, data, sizeof(data) - 1, &read, NULL );
+    CloseHandle( handle );
+    CHECK( !strcmp( data, "hello wine-uwp download" ) );
+    IUnknown_Release( (IUnknown *)download );
+    IUnknown_Release( (IUnknown *)downloader );
+    IUriRuntimeClass_Release( uri );
+    IStorageFile_Release( file );
+}
+
 int main( int argc, char **argv )
 {
     int port = argc > 1 ? atoi( argv[1] ) : 0;
@@ -3493,6 +3543,7 @@ int main( int argc, char **argv )
     printf( "pickers\n" ); test_pickers( dir );
     printf( "access lists and known folders\n" ); test_access_lists( dir );
     printf( "winhttp\n" ); test_winhttp( port );
+    printf( "background download\n" ); test_background_download( dir, port );
     printf( "websocket\n" ); test_websocket( port );
     if (argc > 2) { printf( "dialogs\n" ); test_dialogs(); }
 
