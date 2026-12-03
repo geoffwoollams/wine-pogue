@@ -640,6 +640,8 @@ static HRESULT gen_event_add( IInspectable *target, const WCHAR *name, IUnknown 
     HRESULT hr = E_OUTOFMEMORY;
 
     if (!handler || !token) return E_INVALIDARG;
+    /* an element's (DragStarting, BringIntoViewRequested): kept where the code raising it finds it */
+    if (element_from_object( target )) return element_event_add( element_from_object( target ), name, handler, token );
     if (!(key = gen_key( target ))) return E_INVALIDARG;
     EnterCriticalSection( &gen_events_cs );
     if ((event = gen_event_find( key, name, TRUE ))) hr = event_list_add( &event->handlers, handler, token );
@@ -654,6 +656,7 @@ static HRESULT gen_event_remove( IInspectable *target, const WCHAR *name, EventR
     IDependencyObject *key;
     struct gen_event *event;
 
+    if (element_from_object( target )) return element_event_remove( element_from_object( target ), name, token );
     if (!(key = gen_key( target ))) return E_INVALIDARG;
     EnterCriticalSection( &gen_events_cs );
     if ((event = gen_event_find( key, name, FALSE ))) event_list_remove( &event->handlers, token );

@@ -1,0 +1,3690 @@
+Subject: windows.ui.xaml: Raise UIElement's other events.
+
+Holding, the manipulation events (with inertia), ContextRequested and ContextCanceled (right click, hold, Shift+F10, the menu key, the gamepad's Menu button; unhandled, the ContextFlyout opens), GettingFocus and LosingFocus (cancel and redirect, and FocusManager's), NoFocusCandidateFound, PreviewKeyDown and PreviewKeyUp, ProcessKeyboardAccelerators, CharacterReceived, the access key events (Alt), and BringIntoViewRequested (StartBringIntoView and keyboard focus; unhandled, ScrollViewers scroll). ManipulationMode and AllowDrop are kept. Event args are property bags made by scripts/xaml-args-gen.py from Windows metadata (args_gen.c).
+
+diff --git a/dlls/windows.ui.xaml/Makefile.in b/dlls/windows.ui.xaml/Makefile.in
+--- a/dlls/windows.ui.xaml/Makefile.in
++++ b/dlls/windows.ui.xaml/Makefile.in
+@@ -3,6 +3,8 @@ IMPORTS = combase user32 gdi32 advapi32 d2d1 dwrite ole32 uuid
+ 
+ SOURCES = \
+ 	animation.c \
++	args.c \
++	args_gen.c \
+ 	acrylic.c \
+ 	application.c \
+ 	automation.c \
+@@ -27,6 +29,7 @@ SOURCES = \
+ 	element_ext.c \
+ 	flyout.c \
+ 	framework_statics.c \
++	gestures.c \
+ 	font_family.c \
+ 	focus.c \
+ 	helpers.c \
+@@ -57,6 +60,7 @@ SOURCES = \
+ 	text_block.c \
+ 	textbox.c \
+ 	timer.c \
++	uievents.c \
+ 	uid.c \
+ 	viewbox.c \
+ 	webview.c \
+diff --git a/dlls/windows.ui.xaml/args.c b/dlls/windows.ui.xaml/args.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.ui.xaml/args.c
+@@ -0,0 +1,359 @@
++/* Event argument classes as property bags: the objects behind args_gen.c, and what the code raising events uses
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++#include "args.h"
++#include "wine/iid_once.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(xaml);
++
++union args_value
++{
++    BYTE bytes[32];     /* the largest struct property is 20 bytes (ManipulationDelta) */
++    HSTRING str;
++    IInspectable *obj;
++};
++
++struct args_iface
++{
++    const void *const *vtbl;
++    struct args_object *object;
++};
++
++struct args_object
++{
++    struct args_iface ifaces[8];
++    LONG ref;
++    const struct args_class *cls;
++    union args_value values[];
++};
++
++static inline struct args_object *args_from( void *iface )
++{
++    return ((struct args_iface *)iface)->object;
++}
++
++HRESULT WINAPI args_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    struct args_object *impl = args_from( iface );
++    UINT32 i;
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ))
++        i = 0;
++    else
++    {
++        for (i = 0; i < impl->cls->iface_count; i++) if (IsEqualGUID( iid, impl->cls->iids[i] )) break;
++        if (i == impl->cls->iface_count)
++        {
++            if (iid_first_time( iid )) FIXME( "%s: %s not implemented, returning E_NOINTERFACE.\n",
++                                              debugstr_w(impl->cls->name), debugstr_guid(iid) );
++            *out = NULL;
++            return E_NOINTERFACE;
++        }
++    }
++    *out = &impl->ifaces[i];
++    InterlockedIncrement( &impl->ref );
++    return S_OK;
++}
++
++ULONG WINAPI args_AddRef( void *iface )
++{
++    return InterlockedIncrement( &args_from( iface )->ref );
++}
++
++ULONG WINAPI args_Release( void *iface )
++{
++    struct args_object *impl = args_from( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    UINT32 i;
++
++    if (!ref)
++    {
++        for (i = 0; i < impl->cls->slot_count; i++)
++        {
++            if (impl->cls->kinds[i] == ARG_STRING) WindowsDeleteString( impl->values[i].str );
++            else if (impl->cls->kinds[i] == ARG_OBJECT && impl->values[i].obj) IInspectable_Release( impl->values[i].obj );
++        }
++        free( impl );
++    }
++    return ref;
++}
++
++HRESULT WINAPI args_GetIids( void *iface, ULONG *count, IID **iids )
++{
++    *count = 0;
++    *iids = NULL;
++    return S_OK;
++}
++
++HRESULT WINAPI args_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    const WCHAR *str = args_from( iface )->cls->name;
++    return WindowsCreateString( str, wcslen( str ), name );
++}
++
++HRESULT WINAPI args_GetTrustLevel( void *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static IInspectable *args_create( const struct args_class *cls )
++{
++    struct args_object *impl;
++    UINT32 i;
++
++    if (!(impl = calloc( 1, offsetof( struct args_object, values[cls->slot_count] ) ))) return NULL;
++    for (i = 0; i < cls->iface_count && i < ARRAY_SIZE(impl->ifaces); i++)
++    {
++        impl->ifaces[i].vtbl = cls->vtbls[i];
++        impl->ifaces[i].object = impl;
++    }
++    impl->ref = 1;
++    impl->cls = cls;
++    return (IInspectable *)&impl->ifaces[0];
++}
++
++HRESULT args_get_value( void *iface, UINT32 slot, void *value, size_t size )
++{
++    memcpy( value, args_from( iface )->values[slot].bytes, min( size, sizeof(union args_value) ) );
++    return S_OK;
++}
++
++HRESULT args_put_value( void *iface, UINT32 slot, const void *value, size_t size )
++{
++    memcpy( args_from( iface )->values[slot].bytes, value, min( size, sizeof(union args_value) ) );
++    return S_OK;
++}
++
++HRESULT args_get_string( void *iface, UINT32 slot, HSTRING *value )
++{
++    return WindowsDuplicateString( args_from( iface )->values[slot].str, value );
++}
++
++HRESULT args_put_string( void *iface, UINT32 slot, HSTRING value )
++{
++    struct args_object *impl = args_from( iface );
++    WindowsDeleteString( impl->values[slot].str );
++    impl->values[slot].str = NULL;
++    return WindowsDuplicateString( value, &impl->values[slot].str );
++}
++
++HRESULT args_get_object( void *iface, UINT32 slot, IInspectable **value )
++{
++    struct args_object *impl = args_from( iface );
++
++    if (!impl->values[slot].obj && impl->cls->autos[slot]) impl->values[slot].obj = args_create( impl->cls->autos[slot] );
++    if ((*value = impl->values[slot].obj)) IInspectable_AddRef( *value );
++    return S_OK;
++}
++
++HRESULT args_put_object( void *iface, UINT32 slot, IInspectable *value )
++{
++    struct args_object *impl = args_from( iface );
++    if (value) IInspectable_AddRef( value );
++    if (impl->values[slot].obj) IInspectable_Release( impl->values[slot].obj );
++    impl->values[slot].obj = value;
++    return S_OK;
++}
++
++static int slot_of( struct args_object *impl, const WCHAR *name )
++{
++    UINT32 i;
++    for (i = 0; i < impl->cls->slot_count; i++) if (!wcscmp( impl->cls->names[i], name )) return i;
++    ERR( "%s has no %s.\n", debugstr_w(impl->cls->name), debugstr_w(name) );
++    return -1;
++}
++
++/* ---- for the code raising events ---- */
++
++/* new event args of a class ("Windows.UI.Xaml.Input.HoldingRoutedEventArgs"), with its source (OriginalSource) */
++IInspectable *args_new( const WCHAR *name, struct xaml_element *source )
++{
++    IInspectable *args = NULL;
++    UINT32 i;
++
++    for (i = 0; args_classes[i]; i++)
++        if (!wcscmp( args_classes[i]->name, name ) && (args = args_create( args_classes[i] ))) break;
++    if (!args)
++    {
++        ERR( "no event args class %s.\n", debugstr_w(name) );
++        return NULL;
++    }
++    if (source && source->outer) args_set_object( args, L"OriginalSource", source->outer );
++    return args;
++}
++
++BOOL args_is_bag( IInspectable *args )
++{
++    return (*(void ***)args)[0] == (void *)args_QueryInterface;
++}
++
++BOOL args_has( IInspectable *args, const WCHAR *name )
++{
++    struct args_object *impl = args_from( args );
++    UINT32 i;
++    for (i = 0; i < impl->cls->slot_count; i++) if (!wcscmp( impl->cls->names[i], name )) return TRUE;
++    return FALSE;
++}
++
++void args_set( IInspectable *args, const WCHAR *name, const void *value, size_t size )
++{
++    int i = slot_of( args_from( args ), name );
++    if (i >= 0) args_put_value( args, i, value, size );
++}
++
++void args_get( IInspectable *args, const WCHAR *name, void *value, size_t size )
++{
++    int i = slot_of( args_from( args ), name );
++    if (i >= 0) args_get_value( args, i, value, size );
++    else memset( value, 0, size );
++}
++
++void args_set_int( IInspectable *args, const WCHAR *name, INT32 value )
++{
++    args_set( args, name, &value, sizeof(value) );
++}
++
++void args_set_bool( IInspectable *args, const WCHAR *name, BOOL value )
++{
++    boolean b = !!value;
++    args_set( args, name, &b, sizeof(b) );
++}
++
++BOOL args_get_bool( IInspectable *args, const WCHAR *name )
++{
++    boolean b = FALSE;
++    args_get( args, name, &b, sizeof(b) );
++    return b;
++}
++
++void args_set_string( IInspectable *args, const WCHAR *name, const WCHAR *value )
++{
++    int i = slot_of( args_from( args ), name );
++    HSTRING str;
++    if (i < 0 || FAILED(WindowsCreateString( value, wcslen( value ), &str ))) return;
++    args_put_string( args, i, str );
++    WindowsDeleteString( str );
++}
++
++void args_set_object( IInspectable *args, const WCHAR *name, IInspectable *value )
++{
++    int i = slot_of( args_from( args ), name );
++    if (i >= 0) args_put_object( args, i, value );
++}
++
++/* referenced */
++IInspectable *args_get_object_by_name( IInspectable *args, const WCHAR *name )
++{
++    IInspectable *value = NULL;
++    int i = slot_of( args_from( args ), name );
++    if (i >= 0) args_get_object( args, i, &value );
++    return value;
++}
++
++/* where the event happened, in window pixels; GetPosition gives it relative to an element */
++void args_set_position( IInspectable *args, float x, float y )
++{
++    Point p = { x, y };
++    args_set( args, L"Position", &p, sizeof(p) );
++    args_set_bool( args, L"HasPosition", TRUE );
++}
++
++/* ---- the methods that aren't properties ---- */
++
++HRESULT args_get_position( void *iface, IInspectable *relative_to, void *value )
++{
++    struct xaml_element *element = relative_to ? element_from_object( relative_to ) : NULL;
++    Point *p = value;
++
++    args_get( (IInspectable *)iface, L"Position", p, sizeof(*p) );
++    if (element)
++    {
++        p->X -= element->bounds.x;
++        p->Y -= element->bounds.y;
++    }
++    return S_OK;
++}
++
++HRESULT args_try_get_position( void *iface, IInspectable *relative_to, void *point, boolean *value )
++{
++    args_get_position( iface, relative_to, point );
++    *value = args_get_bool( (IInspectable *)iface, L"HasPosition" );
++    return S_OK;
++}
++
++HRESULT args_complete( void *iface )
++{
++    args_set_bool( (IInspectable *)iface, L"Completed", TRUE );
++    return S_OK;
++}
++
++HRESULT args_try_cancel( void *iface, boolean *value )
++{
++    args_set_bool( (IInspectable *)iface, L"Cancel", TRUE );
++    *value = TRUE;
++    return S_OK;
++}
++
++HRESULT args_try_set_new_focused_element( void *iface, IInspectable *element, boolean *value )
++{
++    args_set_object( (IInspectable *)iface, L"NewFocusedElement", element );
++    *value = TRUE;
++    return S_OK;
++}
++
++/* DragOperationDeferral: the drop is finished when the handler returns, so Complete has nothing to wait for */
++static const GUID IID_IDragOperationDeferral_local = {0xba73ecba,0x1b73,0x4086,{0xb3,0xd3,0xc2,0x23,0xbe,0xea,0x16,0x33}};
++
++static HRESULT WINAPI deferral_QueryInterface( IInspectable *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IDragOperationDeferral_local ))
++    {
++        *out = iface;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++static ULONG WINAPI deferral_AddRef( IInspectable *iface ) { return 2; }
++static ULONG WINAPI deferral_Release( IInspectable *iface ) { return 1; }
++static HRESULT WINAPI deferral_GetIids( IInspectable *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI deferral_GetRuntimeClassName( IInspectable *iface, HSTRING *name )
++{
++    static const WCHAR class_name[] = L"Windows.UI.Xaml.DragOperationDeferral";
++    return WindowsCreateString( class_name, wcslen( class_name ), name );
++}
++static HRESULT WINAPI deferral_GetTrustLevel( IInspectable *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++static HRESULT WINAPI deferral_Complete( IInspectable *iface ) { return S_OK; }
++
++/* implements Windows.UI.Xaml.IDragOperationDeferral */
++static const void *const deferral_vtbl[] =
++{
++    deferral_QueryInterface, deferral_AddRef, deferral_Release,
++    deferral_GetIids, deferral_GetRuntimeClassName, deferral_GetTrustLevel,
++    deferral_Complete,
++};
++
++static struct { const void *const *vtbl; } deferral = { deferral_vtbl };
++
++HRESULT args_get_deferral( void *iface, IInspectable **value )
++{
++    *value = (IInspectable *)&deferral;
++    return S_OK;
++}
+diff --git a/dlls/windows.ui.xaml/args.h b/dlls/windows.ui.xaml/args.h
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.ui.xaml/args.h
+@@ -0,0 +1,60 @@
++/* Event argument classes as property bags (args_gen.c, args.c)
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_XAML_ARGS_H
++#define __WINE_XAML_ARGS_H
++
++enum args_kind { ARG_VALUE, ARG_STRING, ARG_OBJECT };
++
++struct args_class
++{
++    const WCHAR *name;
++    UINT32 iface_count;
++    const GUID *const *iids;            /* the class's interfaces, its default first */
++    const void *const *const *vtbls;
++    UINT32 slot_count;                  /* its properties, by name, then the hidden ones */
++    const WCHAR *const *names;
++    const BYTE *kinds;
++    const struct args_class *const *autos;   /* for an object property: the class made when it is first read */
++};
++
++#define ARGS_HEAD args_QueryInterface, args_AddRef, args_Release, args_GetIids, args_GetRuntimeClassName, args_GetTrustLevel
++
++HRESULT WINAPI args_QueryInterface( void *iface, REFIID iid, void **out );
++ULONG WINAPI args_AddRef( void *iface );
++ULONG WINAPI args_Release( void *iface );
++HRESULT WINAPI args_GetIids( void *iface, ULONG *count, IID **iids );
++HRESULT WINAPI args_GetRuntimeClassName( void *iface, HSTRING *name );
++HRESULT WINAPI args_GetTrustLevel( void *iface, TrustLevel *level );
++
++HRESULT args_get_value( void *iface, UINT32 slot, void *value, size_t size );
++HRESULT args_put_value( void *iface, UINT32 slot, const void *value, size_t size );
++HRESULT args_get_string( void *iface, UINT32 slot, HSTRING *value );
++HRESULT args_put_string( void *iface, UINT32 slot, HSTRING value );
++HRESULT args_get_object( void *iface, UINT32 slot, IInspectable **value );
++HRESULT args_put_object( void *iface, UINT32 slot, IInspectable *value );
++
++HRESULT args_get_position( void *iface, IInspectable *relative_to, void *value );
++HRESULT args_try_get_position( void *iface, IInspectable *relative_to, void *point, boolean *value );
++HRESULT args_complete( void *iface );
++HRESULT args_try_cancel( void *iface, boolean *value );
++HRESULT args_try_set_new_focused_element( void *iface, IInspectable *element, boolean *value );
++HRESULT args_get_deferral( void *iface, IInspectable **value );
++
++extern const struct args_class *const args_classes[];
++
++#endif
+diff --git a/dlls/windows.ui.xaml/args_gen.c b/dlls/windows.ui.xaml/args_gen.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.ui.xaml/args_gen.c
+@@ -0,0 +1,1613 @@
++/* Generated by scripts/xaml-args-gen.py from Windows metadata: do not edit, run the script again. */
++
++#include "private.h"
++#include "args.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(xaml);
++
++typedef struct { UINT32 v[3]; } args_struct12_4;
++typedef struct { UINT32 v[4]; } args_struct16_4;
++typedef struct { UINT32 v[5]; } args_struct20_4;
++typedef struct { UINT32 v[2]; } args_struct8_4;
++
++static const GUID IID_args_IBringIntoViewRequestedEventArgs = {0x0e629ec4,0x2206,0x4c8b,{0x94,0xae,0xbd,0xb6,0x6a,0x4e,0xbf,0xd1}};
++static const GUID IID_args_IDragEventArgs = {0xb440c7c3,0x02b4,0x4980,{0x93,0x42,0x25,0xda,0xe1,0xc0,0xf1,0x88}};
++static const GUID IID_args_IDragEventArgs2 = {0x26336658,0x2917,0x411d,{0xbf,0xc3,0x2f,0x22,0x47,0x1c,0xbb,0xe7}};
++static const GUID IID_args_IDragEventArgs3 = {0xd04fc3c6,0x8119,0x427a,{0x81,0x52,0x5f,0x95,0x50,0xcc,0x04,0x16}};
++static const GUID IID_args_IDragStartingEventArgs = {0x6800d3fa,0x90b8,0x46f9,{0x8e,0x30,0x5a,0xc2,0x5f,0x73,0xf0,0xf9}};
++static const GUID IID_args_IDragStartingEventArgs2 = {0xd855e08e,0x44b6,0x4211,{0xbd,0x0b,0x7f,0xdd,0xbb,0x6e,0x82,0x31}};
++static const GUID IID_args_IDragUI = {0x2d9bd838,0x7c60,0x4842,{0x91,0x70,0x34,0x6f,0xe1,0x0a,0x22,0x6a}};
++static const GUID IID_args_IDragUIOverride = {0xbd6c9dfa,0xc961,0x4861,{0xb7,0xa5,0xbf,0x4f,0xe4,0xa8,0xa6,0xef}};
++static const GUID IID_args_IDropCompletedEventArgs = {0x6c4fc188,0x95bc,0x4261,{0x9e,0xc5,0x21,0xca,0xb6,0x77,0xb7,0x34}};
++static const GUID IID_args_IRoutedEventArgs = {0x5c985ac6,0xd802,0x4b38,{0xa2,0x23,0xbf,0x07,0x0c,0x43,0xfe,0xdf}};
++static const GUID IID_args_Input_IAccessKeyDisplayDismissedEventArgs = {0x8a610dc6,0xd72d,0x4ca8,{0x9f,0x66,0x55,0x6f,0x35,0xb5,0x13,0xda}};
++static const GUID IID_args_Input_IAccessKeyDisplayRequestedEventArgs = {0x0c079e55,0x13fe,0x4d03,{0xa6,0x1d,0xe1,0x2f,0x06,0x56,0x72,0x86}};
++static const GUID IID_args_Input_IAccessKeyInvokedEventArgs = {0xcfe9cd97,0xc718,0x4091,{0xb7,0xdd,0xad,0xf1,0xc0,0x72,0xb1,0xe1}};
++static const GUID IID_args_Input_ICharacterReceivedRoutedEventArgs = {0x7849fd82,0x48e4,0x444d,{0x94,0x19,0x93,0xab,0x88,0x92,0xc1,0x07}};
++static const GUID IID_args_Input_IContextRequestedEventArgs = {0x42618e0a,0x1cb6,0x46fb,{0x83,0x74,0x0a,0xec,0x68,0xaa,0x5e,0x51}};
++static const GUID IID_args_Input_IGettingFocusEventArgs = {0xfa05b9ce,0xc67c,0x4be8,{0x8f,0xd4,0xc4,0x4d,0x67,0x87,0x7e,0x0d}};
++static const GUID IID_args_Input_IGettingFocusEventArgs2 = {0x88754d7b,0xb4b9,0x4959,{0x8b,0xce,0x89,0xbf,0x21,0x2e,0xd4,0xeb}};
++static const GUID IID_args_Input_IGettingFocusEventArgs3 = {0x4e024891,0xdb3f,0x5e78,{0xb7,0x5a,0x62,0xbf,0xc3,0x51,0x07,0x35}};
++static const GUID IID_args_Input_IHoldingRoutedEventArgs = {0xc246ff23,0xd80d,0x44de,{0x8d,0xb9,0x0d,0x81,0x5e,0x26,0x9a,0xc0}};
++static const GUID IID_args_Input_IInertiaExpansionBehavior = {0x751d87e5,0x8d42,0x44c5,{0x96,0x5e,0x3c,0xd3,0x0c,0xc9,0xd6,0xf7}};
++static const GUID IID_args_Input_IInertiaRotationBehavior = {0x424cfb2e,0xbbfd,0x4625,{0xae,0x78,0x20,0xc6,0x5b,0xf1,0xef,0xaf}};
++static const GUID IID_args_Input_IInertiaTranslationBehavior = {0x45d3a512,0x3b32,0x4882,{0xa4,0xc2,0xec,0xfa,0x2d,0x4b,0x6d,0xf0}};
++static const GUID IID_args_Input_ILosingFocusEventArgs = {0xf9f683c7,0xd789,0x472b,{0xaa,0x93,0x6d,0x41,0x05,0xe6,0xda,0xbe}};
++static const GUID IID_args_Input_ILosingFocusEventArgs2 = {0x0493fad9,0xc27f,0x469f,{0x8e,0x62,0x52,0xb3,0xa4,0xf7,0xcd,0x54}};
++static const GUID IID_args_Input_ILosingFocusEventArgs3 = {0xc98900bd,0x0b79,0x566e,{0xad,0x1f,0x43,0x6f,0xa5,0x13,0xae,0x22}};
++static const GUID IID_args_Input_IManipulationCompletedRoutedEventArgs = {0xb5ad9b23,0x2f41,0x498e,{0x83,0x19,0x01,0x5e,0xe8,0xa7,0x53,0x46}};
++static const GUID IID_args_Input_IManipulationDeltaRoutedEventArgs = {0x400d5794,0x4c6f,0x491d,{0x82,0xd6,0x35,0x17,0x10,0x93,0x99,0xc6}};
++static const GUID IID_args_Input_IManipulationInertiaStartingRoutedEventArgs = {0x246a91a9,0xca43,0x4c0b,{0xac,0xef,0x81,0xe8,0xb8,0x14,0x75,0x20}};
++static const GUID IID_args_Input_IManipulationStartedRoutedEventArgs = {0x5db1aa05,0x9f80,0x48b6,{0xae,0x6c,0x4f,0x11,0x9d,0xe8,0xff,0x13}};
++static const GUID IID_args_Input_IManipulationStartingRoutedEventArgs = {0x18d636b7,0x53a4,0x4c15,{0xa4,0x98,0xf3,0xa9,0xca,0x21,0x2a,0x42}};
++static const GUID IID_args_Input_INoFocusCandidateFoundEventArgs = {0xec3601a7,0x1007,0x48f9,{0xb6,0xb3,0xed,0x0b,0xea,0x53,0x93,0x7d}};
++static const GUID IID_args_Input_IProcessKeyboardAcceleratorEventArgs = {0xfb79c216,0x972b,0x440c,{0x9b,0x83,0x2b,0x41,0x98,0xdc,0xf0,0x9d}};
++
++const struct args_class args_class_Input_HoldingRoutedEventArgs;
++const struct args_class args_class_Input_ManipulationStartingRoutedEventArgs;
++const struct args_class args_class_Input_ManipulationStartedRoutedEventArgs;
++const struct args_class args_class_Input_ManipulationDeltaRoutedEventArgs;
++const struct args_class args_class_Input_ManipulationInertiaStartingRoutedEventArgs;
++const struct args_class args_class_Input_ManipulationCompletedRoutedEventArgs;
++const struct args_class args_class_Input_InertiaTranslationBehavior;
++const struct args_class args_class_Input_InertiaRotationBehavior;
++const struct args_class args_class_Input_InertiaExpansionBehavior;
++const struct args_class args_class_Input_ContextRequestedEventArgs;
++const struct args_class args_class_Input_AccessKeyDisplayRequestedEventArgs;
++const struct args_class args_class_Input_AccessKeyDisplayDismissedEventArgs;
++const struct args_class args_class_Input_AccessKeyInvokedEventArgs;
++const struct args_class args_class_Input_GettingFocusEventArgs;
++const struct args_class args_class_Input_LosingFocusEventArgs;
++const struct args_class args_class_Input_NoFocusCandidateFoundEventArgs;
++const struct args_class args_class_Input_CharacterReceivedRoutedEventArgs;
++const struct args_class args_class_Input_ProcessKeyboardAcceleratorEventArgs;
++const struct args_class args_class_BringIntoViewRequestedEventArgs;
++const struct args_class args_class_DragEventArgs;
++const struct args_class args_class_DragStartingEventArgs;
++const struct args_class args_class_DropCompletedEventArgs;
++const struct args_class args_class_DragUI;
++const struct args_class args_class_DragUIOverride;
++const struct args_class args_class_RoutedEventArgs;
++
++static HRESULT WINAPI args_Input_HoldingRoutedEventArgs_IHoldingRoutedEventArgs_get_PointerDeviceType( void *iface, INT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 0, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_HoldingRoutedEventArgs_IHoldingRoutedEventArgs_get_HoldingState( void *iface, INT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 1, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_HoldingRoutedEventArgs_IHoldingRoutedEventArgs_get_Handled( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 2, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_HoldingRoutedEventArgs_IHoldingRoutedEventArgs_put_Handled( void *iface, boolean value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_value( iface, 2, &value, sizeof(value) );
++}
++static HRESULT WINAPI args_Input_HoldingRoutedEventArgs_IHoldingRoutedEventArgs_GetPosition( void *iface, IInspectable * relativeTo, args_struct8_4 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_position( iface, relativeTo, value );
++}
++/* implements Windows.UI.Xaml.Input.IHoldingRoutedEventArgs */
++static const void *const args_vtbl_Input_HoldingRoutedEventArgs_Input_IHoldingRoutedEventArgs[] =
++{
++    ARGS_HEAD,
++    args_Input_HoldingRoutedEventArgs_IHoldingRoutedEventArgs_get_PointerDeviceType,
++    args_Input_HoldingRoutedEventArgs_IHoldingRoutedEventArgs_get_HoldingState,
++    args_Input_HoldingRoutedEventArgs_IHoldingRoutedEventArgs_get_Handled,
++    args_Input_HoldingRoutedEventArgs_IHoldingRoutedEventArgs_put_Handled,
++    args_Input_HoldingRoutedEventArgs_IHoldingRoutedEventArgs_GetPosition,
++};
++
++static HRESULT WINAPI args_Input_HoldingRoutedEventArgs_IRoutedEventArgs_get_OriginalSource( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_object( iface, 4, value );
++}
++/* implements Windows.UI.Xaml.IRoutedEventArgs */
++static const void *const args_vtbl_Input_HoldingRoutedEventArgs_IRoutedEventArgs[] =
++{
++    ARGS_HEAD,
++    args_Input_HoldingRoutedEventArgs_IRoutedEventArgs_get_OriginalSource,
++};
++
++static HRESULT WINAPI args_Input_ManipulationStartingRoutedEventArgs_IManipulationStartingRoutedEventArgs_get_Mode( void *iface, INT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 0, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_ManipulationStartingRoutedEventArgs_IManipulationStartingRoutedEventArgs_put_Mode( void *iface, INT32 value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_value( iface, 0, &value, sizeof(value) );
++}
++static HRESULT WINAPI args_Input_ManipulationStartingRoutedEventArgs_IManipulationStartingRoutedEventArgs_get_Container( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_object( iface, 1, value );
++}
++static HRESULT WINAPI args_Input_ManipulationStartingRoutedEventArgs_IManipulationStartingRoutedEventArgs_put_Container( void *iface, IInspectable * value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_object( iface, 1, value );
++}
++static HRESULT WINAPI args_Input_ManipulationStartingRoutedEventArgs_IManipulationStartingRoutedEventArgs_get_Pivot( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_object( iface, 2, value );
++}
++static HRESULT WINAPI args_Input_ManipulationStartingRoutedEventArgs_IManipulationStartingRoutedEventArgs_put_Pivot( void *iface, IInspectable * value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_object( iface, 2, value );
++}
++static HRESULT WINAPI args_Input_ManipulationStartingRoutedEventArgs_IManipulationStartingRoutedEventArgs_get_Handled( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 3, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_ManipulationStartingRoutedEventArgs_IManipulationStartingRoutedEventArgs_put_Handled( void *iface, boolean value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_value( iface, 3, &value, sizeof(value) );
++}
++/* implements Windows.UI.Xaml.Input.IManipulationStartingRoutedEventArgs */
++static const void *const args_vtbl_Input_ManipulationStartingRoutedEventArgs_Input_IManipulationStartingRoutedEventArgs[] =
++{
++    ARGS_HEAD,
++    args_Input_ManipulationStartingRoutedEventArgs_IManipulationStartingRoutedEventArgs_get_Mode,
++    args_Input_ManipulationStartingRoutedEventArgs_IManipulationStartingRoutedEventArgs_put_Mode,
++    args_Input_ManipulationStartingRoutedEventArgs_IManipulationStartingRoutedEventArgs_get_Container,
++    args_Input_ManipulationStartingRoutedEventArgs_IManipulationStartingRoutedEventArgs_put_Container,
++    args_Input_ManipulationStartingRoutedEventArgs_IManipulationStartingRoutedEventArgs_get_Pivot,
++    args_Input_ManipulationStartingRoutedEventArgs_IManipulationStartingRoutedEventArgs_put_Pivot,
++    args_Input_ManipulationStartingRoutedEventArgs_IManipulationStartingRoutedEventArgs_get_Handled,
++    args_Input_ManipulationStartingRoutedEventArgs_IManipulationStartingRoutedEventArgs_put_Handled,
++};
++
++static HRESULT WINAPI args_Input_ManipulationStartingRoutedEventArgs_IRoutedEventArgs_get_OriginalSource( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_object( iface, 4, value );
++}
++/* implements Windows.UI.Xaml.IRoutedEventArgs */
++static const void *const args_vtbl_Input_ManipulationStartingRoutedEventArgs_IRoutedEventArgs[] =
++{
++    ARGS_HEAD,
++    args_Input_ManipulationStartingRoutedEventArgs_IRoutedEventArgs_get_OriginalSource,
++};
++
++static HRESULT WINAPI args_Input_ManipulationStartedRoutedEventArgs_IManipulationStartedRoutedEventArgs_get_Container( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_object( iface, 0, value );
++}
++static HRESULT WINAPI args_Input_ManipulationStartedRoutedEventArgs_IManipulationStartedRoutedEventArgs_get_Position( void *iface, args_struct8_4 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 1, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_ManipulationStartedRoutedEventArgs_IManipulationStartedRoutedEventArgs_get_Handled( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 2, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_ManipulationStartedRoutedEventArgs_IManipulationStartedRoutedEventArgs_put_Handled( void *iface, boolean value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_value( iface, 2, &value, sizeof(value) );
++}
++static HRESULT WINAPI args_Input_ManipulationStartedRoutedEventArgs_IManipulationStartedRoutedEventArgs_get_PointerDeviceType( void *iface, INT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 3, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_ManipulationStartedRoutedEventArgs_IManipulationStartedRoutedEventArgs_get_Cumulative( void *iface, args_struct20_4 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 4, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_ManipulationStartedRoutedEventArgs_IManipulationStartedRoutedEventArgs_Complete( void *iface )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_complete( iface );
++}
++/* implements Windows.UI.Xaml.Input.IManipulationStartedRoutedEventArgs */
++static const void *const args_vtbl_Input_ManipulationStartedRoutedEventArgs_Input_IManipulationStartedRoutedEventArgs[] =
++{
++    ARGS_HEAD,
++    args_Input_ManipulationStartedRoutedEventArgs_IManipulationStartedRoutedEventArgs_get_Container,
++    args_Input_ManipulationStartedRoutedEventArgs_IManipulationStartedRoutedEventArgs_get_Position,
++    args_Input_ManipulationStartedRoutedEventArgs_IManipulationStartedRoutedEventArgs_get_Handled,
++    args_Input_ManipulationStartedRoutedEventArgs_IManipulationStartedRoutedEventArgs_put_Handled,
++    args_Input_ManipulationStartedRoutedEventArgs_IManipulationStartedRoutedEventArgs_get_PointerDeviceType,
++    args_Input_ManipulationStartedRoutedEventArgs_IManipulationStartedRoutedEventArgs_get_Cumulative,
++    args_Input_ManipulationStartedRoutedEventArgs_IManipulationStartedRoutedEventArgs_Complete,
++};
++
++static HRESULT WINAPI args_Input_ManipulationStartedRoutedEventArgs_IRoutedEventArgs_get_OriginalSource( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_object( iface, 5, value );
++}
++/* implements Windows.UI.Xaml.IRoutedEventArgs */
++static const void *const args_vtbl_Input_ManipulationStartedRoutedEventArgs_IRoutedEventArgs[] =
++{
++    ARGS_HEAD,
++    args_Input_ManipulationStartedRoutedEventArgs_IRoutedEventArgs_get_OriginalSource,
++};
++
++static HRESULT WINAPI args_Input_ManipulationDeltaRoutedEventArgs_IManipulationDeltaRoutedEventArgs_get_Container( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_object( iface, 0, value );
++}
++static HRESULT WINAPI args_Input_ManipulationDeltaRoutedEventArgs_IManipulationDeltaRoutedEventArgs_get_Position( void *iface, args_struct8_4 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 1, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_ManipulationDeltaRoutedEventArgs_IManipulationDeltaRoutedEventArgs_get_IsInertial( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 2, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_ManipulationDeltaRoutedEventArgs_IManipulationDeltaRoutedEventArgs_get_Delta( void *iface, args_struct20_4 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 3, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_ManipulationDeltaRoutedEventArgs_IManipulationDeltaRoutedEventArgs_get_Cumulative( void *iface, args_struct20_4 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 4, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_ManipulationDeltaRoutedEventArgs_IManipulationDeltaRoutedEventArgs_get_Velocities( void *iface, args_struct16_4 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 5, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_ManipulationDeltaRoutedEventArgs_IManipulationDeltaRoutedEventArgs_get_Handled( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 6, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_ManipulationDeltaRoutedEventArgs_IManipulationDeltaRoutedEventArgs_put_Handled( void *iface, boolean value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_value( iface, 6, &value, sizeof(value) );
++}
++static HRESULT WINAPI args_Input_ManipulationDeltaRoutedEventArgs_IManipulationDeltaRoutedEventArgs_get_PointerDeviceType( void *iface, INT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 7, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_ManipulationDeltaRoutedEventArgs_IManipulationDeltaRoutedEventArgs_Complete( void *iface )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_complete( iface );
++}
++/* implements Windows.UI.Xaml.Input.IManipulationDeltaRoutedEventArgs */
++static const void *const args_vtbl_Input_ManipulationDeltaRoutedEventArgs_Input_IManipulationDeltaRoutedEventArgs[] =
++{
++    ARGS_HEAD,
++    args_Input_ManipulationDeltaRoutedEventArgs_IManipulationDeltaRoutedEventArgs_get_Container,
++    args_Input_ManipulationDeltaRoutedEventArgs_IManipulationDeltaRoutedEventArgs_get_Position,
++    args_Input_ManipulationDeltaRoutedEventArgs_IManipulationDeltaRoutedEventArgs_get_IsInertial,
++    args_Input_ManipulationDeltaRoutedEventArgs_IManipulationDeltaRoutedEventArgs_get_Delta,
++    args_Input_ManipulationDeltaRoutedEventArgs_IManipulationDeltaRoutedEventArgs_get_Cumulative,
++    args_Input_ManipulationDeltaRoutedEventArgs_IManipulationDeltaRoutedEventArgs_get_Velocities,
++    args_Input_ManipulationDeltaRoutedEventArgs_IManipulationDeltaRoutedEventArgs_get_Handled,
++    args_Input_ManipulationDeltaRoutedEventArgs_IManipulationDeltaRoutedEventArgs_put_Handled,
++    args_Input_ManipulationDeltaRoutedEventArgs_IManipulationDeltaRoutedEventArgs_get_PointerDeviceType,
++    args_Input_ManipulationDeltaRoutedEventArgs_IManipulationDeltaRoutedEventArgs_Complete,
++};
++
++static HRESULT WINAPI args_Input_ManipulationDeltaRoutedEventArgs_IRoutedEventArgs_get_OriginalSource( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_object( iface, 8, value );
++}
++/* implements Windows.UI.Xaml.IRoutedEventArgs */
++static const void *const args_vtbl_Input_ManipulationDeltaRoutedEventArgs_IRoutedEventArgs[] =
++{
++    ARGS_HEAD,
++    args_Input_ManipulationDeltaRoutedEventArgs_IRoutedEventArgs_get_OriginalSource,
++};
++
++static HRESULT WINAPI args_Input_ManipulationInertiaStartingRoutedEventArgs_IManipulationInertiaStartingRoutedEventArgs_get_Container( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_object( iface, 0, value );
++}
++static HRESULT WINAPI args_Input_ManipulationInertiaStartingRoutedEventArgs_IManipulationInertiaStartingRoutedEventArgs_get_ExpansionBehavior( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_object( iface, 1, value );
++}
++static HRESULT WINAPI args_Input_ManipulationInertiaStartingRoutedEventArgs_IManipulationInertiaStartingRoutedEventArgs_put_ExpansionBehavior( void *iface, IInspectable * value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_object( iface, 1, value );
++}
++static HRESULT WINAPI args_Input_ManipulationInertiaStartingRoutedEventArgs_IManipulationInertiaStartingRoutedEventArgs_get_RotationBehavior( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_object( iface, 2, value );
++}
++static HRESULT WINAPI args_Input_ManipulationInertiaStartingRoutedEventArgs_IManipulationInertiaStartingRoutedEventArgs_put_RotationBehavior( void *iface, IInspectable * value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_object( iface, 2, value );
++}
++static HRESULT WINAPI args_Input_ManipulationInertiaStartingRoutedEventArgs_IManipulationInertiaStartingRoutedEventArgs_get_TranslationBehavior( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_object( iface, 3, value );
++}
++static HRESULT WINAPI args_Input_ManipulationInertiaStartingRoutedEventArgs_IManipulationInertiaStartingRoutedEventArgs_put_TranslationBehavior( void *iface, IInspectable * value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_object( iface, 3, value );
++}
++static HRESULT WINAPI args_Input_ManipulationInertiaStartingRoutedEventArgs_IManipulationInertiaStartingRoutedEventArgs_get_Handled( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 4, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_ManipulationInertiaStartingRoutedEventArgs_IManipulationInertiaStartingRoutedEventArgs_put_Handled( void *iface, boolean value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_value( iface, 4, &value, sizeof(value) );
++}
++static HRESULT WINAPI args_Input_ManipulationInertiaStartingRoutedEventArgs_IManipulationInertiaStartingRoutedEventArgs_get_PointerDeviceType( void *iface, INT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 5, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_ManipulationInertiaStartingRoutedEventArgs_IManipulationInertiaStartingRoutedEventArgs_get_Delta( void *iface, args_struct20_4 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 6, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_ManipulationInertiaStartingRoutedEventArgs_IManipulationInertiaStartingRoutedEventArgs_get_Cumulative( void *iface, args_struct20_4 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 7, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_ManipulationInertiaStartingRoutedEventArgs_IManipulationInertiaStartingRoutedEventArgs_get_Velocities( void *iface, args_struct16_4 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 8, value, sizeof(*value) );
++}
++/* implements Windows.UI.Xaml.Input.IManipulationInertiaStartingRoutedEventArgs */
++static const void *const args_vtbl_Input_ManipulationInertiaStartingRoutedEventArgs_Input_IManipulationInertiaStartingRoutedEventArgs[] =
++{
++    ARGS_HEAD,
++    args_Input_ManipulationInertiaStartingRoutedEventArgs_IManipulationInertiaStartingRoutedEventArgs_get_Container,
++    args_Input_ManipulationInertiaStartingRoutedEventArgs_IManipulationInertiaStartingRoutedEventArgs_get_ExpansionBehavior,
++    args_Input_ManipulationInertiaStartingRoutedEventArgs_IManipulationInertiaStartingRoutedEventArgs_put_ExpansionBehavior,
++    args_Input_ManipulationInertiaStartingRoutedEventArgs_IManipulationInertiaStartingRoutedEventArgs_get_RotationBehavior,
++    args_Input_ManipulationInertiaStartingRoutedEventArgs_IManipulationInertiaStartingRoutedEventArgs_put_RotationBehavior,
++    args_Input_ManipulationInertiaStartingRoutedEventArgs_IManipulationInertiaStartingRoutedEventArgs_get_TranslationBehavior,
++    args_Input_ManipulationInertiaStartingRoutedEventArgs_IManipulationInertiaStartingRoutedEventArgs_put_TranslationBehavior,
++    args_Input_ManipulationInertiaStartingRoutedEventArgs_IManipulationInertiaStartingRoutedEventArgs_get_Handled,
++    args_Input_ManipulationInertiaStartingRoutedEventArgs_IManipulationInertiaStartingRoutedEventArgs_put_Handled,
++    args_Input_ManipulationInertiaStartingRoutedEventArgs_IManipulationInertiaStartingRoutedEventArgs_get_PointerDeviceType,
++    args_Input_ManipulationInertiaStartingRoutedEventArgs_IManipulationInertiaStartingRoutedEventArgs_get_Delta,
++    args_Input_ManipulationInertiaStartingRoutedEventArgs_IManipulationInertiaStartingRoutedEventArgs_get_Cumulative,
++    args_Input_ManipulationInertiaStartingRoutedEventArgs_IManipulationInertiaStartingRoutedEventArgs_get_Velocities,
++};
++
++static HRESULT WINAPI args_Input_ManipulationInertiaStartingRoutedEventArgs_IRoutedEventArgs_get_OriginalSource( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_object( iface, 9, value );
++}
++/* implements Windows.UI.Xaml.IRoutedEventArgs */
++static const void *const args_vtbl_Input_ManipulationInertiaStartingRoutedEventArgs_IRoutedEventArgs[] =
++{
++    ARGS_HEAD,
++    args_Input_ManipulationInertiaStartingRoutedEventArgs_IRoutedEventArgs_get_OriginalSource,
++};
++
++static HRESULT WINAPI args_Input_ManipulationCompletedRoutedEventArgs_IManipulationCompletedRoutedEventArgs_get_Container( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_object( iface, 0, value );
++}
++static HRESULT WINAPI args_Input_ManipulationCompletedRoutedEventArgs_IManipulationCompletedRoutedEventArgs_get_Position( void *iface, args_struct8_4 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 1, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_ManipulationCompletedRoutedEventArgs_IManipulationCompletedRoutedEventArgs_get_IsInertial( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 2, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_ManipulationCompletedRoutedEventArgs_IManipulationCompletedRoutedEventArgs_get_Cumulative( void *iface, args_struct20_4 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 3, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_ManipulationCompletedRoutedEventArgs_IManipulationCompletedRoutedEventArgs_get_Velocities( void *iface, args_struct16_4 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 4, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_ManipulationCompletedRoutedEventArgs_IManipulationCompletedRoutedEventArgs_get_Handled( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 5, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_ManipulationCompletedRoutedEventArgs_IManipulationCompletedRoutedEventArgs_put_Handled( void *iface, boolean value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_value( iface, 5, &value, sizeof(value) );
++}
++static HRESULT WINAPI args_Input_ManipulationCompletedRoutedEventArgs_IManipulationCompletedRoutedEventArgs_get_PointerDeviceType( void *iface, INT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 6, value, sizeof(*value) );
++}
++/* implements Windows.UI.Xaml.Input.IManipulationCompletedRoutedEventArgs */
++static const void *const args_vtbl_Input_ManipulationCompletedRoutedEventArgs_Input_IManipulationCompletedRoutedEventArgs[] =
++{
++    ARGS_HEAD,
++    args_Input_ManipulationCompletedRoutedEventArgs_IManipulationCompletedRoutedEventArgs_get_Container,
++    args_Input_ManipulationCompletedRoutedEventArgs_IManipulationCompletedRoutedEventArgs_get_Position,
++    args_Input_ManipulationCompletedRoutedEventArgs_IManipulationCompletedRoutedEventArgs_get_IsInertial,
++    args_Input_ManipulationCompletedRoutedEventArgs_IManipulationCompletedRoutedEventArgs_get_Cumulative,
++    args_Input_ManipulationCompletedRoutedEventArgs_IManipulationCompletedRoutedEventArgs_get_Velocities,
++    args_Input_ManipulationCompletedRoutedEventArgs_IManipulationCompletedRoutedEventArgs_get_Handled,
++    args_Input_ManipulationCompletedRoutedEventArgs_IManipulationCompletedRoutedEventArgs_put_Handled,
++    args_Input_ManipulationCompletedRoutedEventArgs_IManipulationCompletedRoutedEventArgs_get_PointerDeviceType,
++};
++
++static HRESULT WINAPI args_Input_ManipulationCompletedRoutedEventArgs_IRoutedEventArgs_get_OriginalSource( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_object( iface, 7, value );
++}
++/* implements Windows.UI.Xaml.IRoutedEventArgs */
++static const void *const args_vtbl_Input_ManipulationCompletedRoutedEventArgs_IRoutedEventArgs[] =
++{
++    ARGS_HEAD,
++    args_Input_ManipulationCompletedRoutedEventArgs_IRoutedEventArgs_get_OriginalSource,
++};
++
++static HRESULT WINAPI args_Input_InertiaTranslationBehavior_IInertiaTranslationBehavior_get_DesiredDeceleration( void *iface, DOUBLE *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 0, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_InertiaTranslationBehavior_IInertiaTranslationBehavior_put_DesiredDeceleration( void *iface, DOUBLE value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_value( iface, 0, &value, sizeof(value) );
++}
++static HRESULT WINAPI args_Input_InertiaTranslationBehavior_IInertiaTranslationBehavior_get_DesiredDisplacement( void *iface, DOUBLE *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 1, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_InertiaTranslationBehavior_IInertiaTranslationBehavior_put_DesiredDisplacement( void *iface, DOUBLE value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_value( iface, 1, &value, sizeof(value) );
++}
++/* implements Windows.UI.Xaml.Input.IInertiaTranslationBehavior */
++static const void *const args_vtbl_Input_InertiaTranslationBehavior_Input_IInertiaTranslationBehavior[] =
++{
++    ARGS_HEAD,
++    args_Input_InertiaTranslationBehavior_IInertiaTranslationBehavior_get_DesiredDeceleration,
++    args_Input_InertiaTranslationBehavior_IInertiaTranslationBehavior_put_DesiredDeceleration,
++    args_Input_InertiaTranslationBehavior_IInertiaTranslationBehavior_get_DesiredDisplacement,
++    args_Input_InertiaTranslationBehavior_IInertiaTranslationBehavior_put_DesiredDisplacement,
++};
++
++static HRESULT WINAPI args_Input_InertiaRotationBehavior_IInertiaRotationBehavior_get_DesiredDeceleration( void *iface, DOUBLE *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 0, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_InertiaRotationBehavior_IInertiaRotationBehavior_put_DesiredDeceleration( void *iface, DOUBLE value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_value( iface, 0, &value, sizeof(value) );
++}
++static HRESULT WINAPI args_Input_InertiaRotationBehavior_IInertiaRotationBehavior_get_DesiredRotation( void *iface, DOUBLE *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 1, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_InertiaRotationBehavior_IInertiaRotationBehavior_put_DesiredRotation( void *iface, DOUBLE value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_value( iface, 1, &value, sizeof(value) );
++}
++/* implements Windows.UI.Xaml.Input.IInertiaRotationBehavior */
++static const void *const args_vtbl_Input_InertiaRotationBehavior_Input_IInertiaRotationBehavior[] =
++{
++    ARGS_HEAD,
++    args_Input_InertiaRotationBehavior_IInertiaRotationBehavior_get_DesiredDeceleration,
++    args_Input_InertiaRotationBehavior_IInertiaRotationBehavior_put_DesiredDeceleration,
++    args_Input_InertiaRotationBehavior_IInertiaRotationBehavior_get_DesiredRotation,
++    args_Input_InertiaRotationBehavior_IInertiaRotationBehavior_put_DesiredRotation,
++};
++
++static HRESULT WINAPI args_Input_InertiaExpansionBehavior_IInertiaExpansionBehavior_get_DesiredDeceleration( void *iface, DOUBLE *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 0, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_InertiaExpansionBehavior_IInertiaExpansionBehavior_put_DesiredDeceleration( void *iface, DOUBLE value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_value( iface, 0, &value, sizeof(value) );
++}
++static HRESULT WINAPI args_Input_InertiaExpansionBehavior_IInertiaExpansionBehavior_get_DesiredExpansion( void *iface, DOUBLE *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 1, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_InertiaExpansionBehavior_IInertiaExpansionBehavior_put_DesiredExpansion( void *iface, DOUBLE value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_value( iface, 1, &value, sizeof(value) );
++}
++/* implements Windows.UI.Xaml.Input.IInertiaExpansionBehavior */
++static const void *const args_vtbl_Input_InertiaExpansionBehavior_Input_IInertiaExpansionBehavior[] =
++{
++    ARGS_HEAD,
++    args_Input_InertiaExpansionBehavior_IInertiaExpansionBehavior_get_DesiredDeceleration,
++    args_Input_InertiaExpansionBehavior_IInertiaExpansionBehavior_put_DesiredDeceleration,
++    args_Input_InertiaExpansionBehavior_IInertiaExpansionBehavior_get_DesiredExpansion,
++    args_Input_InertiaExpansionBehavior_IInertiaExpansionBehavior_put_DesiredExpansion,
++};
++
++static HRESULT WINAPI args_Input_ContextRequestedEventArgs_IContextRequestedEventArgs_get_Handled( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 0, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_ContextRequestedEventArgs_IContextRequestedEventArgs_put_Handled( void *iface, boolean value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_value( iface, 0, &value, sizeof(value) );
++}
++static HRESULT WINAPI args_Input_ContextRequestedEventArgs_IContextRequestedEventArgs_TryGetPosition( void *iface, IInspectable * relativeTo, args_struct8_4 *point, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_try_get_position( iface, relativeTo, point, value );
++}
++/* implements Windows.UI.Xaml.Input.IContextRequestedEventArgs */
++static const void *const args_vtbl_Input_ContextRequestedEventArgs_Input_IContextRequestedEventArgs[] =
++{
++    ARGS_HEAD,
++    args_Input_ContextRequestedEventArgs_IContextRequestedEventArgs_get_Handled,
++    args_Input_ContextRequestedEventArgs_IContextRequestedEventArgs_put_Handled,
++    args_Input_ContextRequestedEventArgs_IContextRequestedEventArgs_TryGetPosition,
++};
++
++static HRESULT WINAPI args_Input_ContextRequestedEventArgs_IRoutedEventArgs_get_OriginalSource( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_object( iface, 2, value );
++}
++/* implements Windows.UI.Xaml.IRoutedEventArgs */
++static const void *const args_vtbl_Input_ContextRequestedEventArgs_IRoutedEventArgs[] =
++{
++    ARGS_HEAD,
++    args_Input_ContextRequestedEventArgs_IRoutedEventArgs_get_OriginalSource,
++};
++
++static HRESULT WINAPI args_Input_AccessKeyDisplayRequestedEventArgs_IAccessKeyDisplayRequestedEventArgs_get_PressedKeys( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_string( iface, 0, value );
++}
++/* implements Windows.UI.Xaml.Input.IAccessKeyDisplayRequestedEventArgs */
++static const void *const args_vtbl_Input_AccessKeyDisplayRequestedEventArgs_Input_IAccessKeyDisplayRequestedEventArgs[] =
++{
++    ARGS_HEAD,
++    args_Input_AccessKeyDisplayRequestedEventArgs_IAccessKeyDisplayRequestedEventArgs_get_PressedKeys,
++};
++
++/* implements Windows.UI.Xaml.Input.IAccessKeyDisplayDismissedEventArgs */
++static const void *const args_vtbl_Input_AccessKeyDisplayDismissedEventArgs_Input_IAccessKeyDisplayDismissedEventArgs[] =
++{
++    ARGS_HEAD,
++};
++
++static HRESULT WINAPI args_Input_AccessKeyInvokedEventArgs_IAccessKeyInvokedEventArgs_get_Handled( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 0, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_AccessKeyInvokedEventArgs_IAccessKeyInvokedEventArgs_put_Handled( void *iface, boolean value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_value( iface, 0, &value, sizeof(value) );
++}
++/* implements Windows.UI.Xaml.Input.IAccessKeyInvokedEventArgs */
++static const void *const args_vtbl_Input_AccessKeyInvokedEventArgs_Input_IAccessKeyInvokedEventArgs[] =
++{
++    ARGS_HEAD,
++    args_Input_AccessKeyInvokedEventArgs_IAccessKeyInvokedEventArgs_get_Handled,
++    args_Input_AccessKeyInvokedEventArgs_IAccessKeyInvokedEventArgs_put_Handled,
++};
++
++static HRESULT WINAPI args_Input_GettingFocusEventArgs_IGettingFocusEventArgs_get_OldFocusedElement( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_object( iface, 0, value );
++}
++static HRESULT WINAPI args_Input_GettingFocusEventArgs_IGettingFocusEventArgs_get_NewFocusedElement( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_object( iface, 1, value );
++}
++static HRESULT WINAPI args_Input_GettingFocusEventArgs_IGettingFocusEventArgs_put_NewFocusedElement( void *iface, IInspectable * value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_object( iface, 1, value );
++}
++static HRESULT WINAPI args_Input_GettingFocusEventArgs_IGettingFocusEventArgs_get_FocusState( void *iface, INT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 2, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_GettingFocusEventArgs_IGettingFocusEventArgs_get_Direction( void *iface, INT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 3, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_GettingFocusEventArgs_IGettingFocusEventArgs_get_Handled( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 4, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_GettingFocusEventArgs_IGettingFocusEventArgs_put_Handled( void *iface, boolean value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_value( iface, 4, &value, sizeof(value) );
++}
++static HRESULT WINAPI args_Input_GettingFocusEventArgs_IGettingFocusEventArgs_get_InputDevice( void *iface, INT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 5, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_GettingFocusEventArgs_IGettingFocusEventArgs_get_Cancel( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 6, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_GettingFocusEventArgs_IGettingFocusEventArgs_put_Cancel( void *iface, boolean value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_value( iface, 6, &value, sizeof(value) );
++}
++/* implements Windows.UI.Xaml.Input.IGettingFocusEventArgs */
++static const void *const args_vtbl_Input_GettingFocusEventArgs_Input_IGettingFocusEventArgs[] =
++{
++    ARGS_HEAD,
++    args_Input_GettingFocusEventArgs_IGettingFocusEventArgs_get_OldFocusedElement,
++    args_Input_GettingFocusEventArgs_IGettingFocusEventArgs_get_NewFocusedElement,
++    args_Input_GettingFocusEventArgs_IGettingFocusEventArgs_put_NewFocusedElement,
++    args_Input_GettingFocusEventArgs_IGettingFocusEventArgs_get_FocusState,
++    args_Input_GettingFocusEventArgs_IGettingFocusEventArgs_get_Direction,
++    args_Input_GettingFocusEventArgs_IGettingFocusEventArgs_get_Handled,
++    args_Input_GettingFocusEventArgs_IGettingFocusEventArgs_put_Handled,
++    args_Input_GettingFocusEventArgs_IGettingFocusEventArgs_get_InputDevice,
++    args_Input_GettingFocusEventArgs_IGettingFocusEventArgs_get_Cancel,
++    args_Input_GettingFocusEventArgs_IGettingFocusEventArgs_put_Cancel,
++};
++
++static HRESULT WINAPI args_Input_GettingFocusEventArgs_IGettingFocusEventArgs2_TryCancel( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_try_cancel( iface, value );
++}
++static HRESULT WINAPI args_Input_GettingFocusEventArgs_IGettingFocusEventArgs2_TrySetNewFocusedElement( void *iface, IInspectable * element, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_try_set_new_focused_element( iface, element, value );
++}
++/* implements Windows.UI.Xaml.Input.IGettingFocusEventArgs2 */
++static const void *const args_vtbl_Input_GettingFocusEventArgs_Input_IGettingFocusEventArgs2[] =
++{
++    ARGS_HEAD,
++    args_Input_GettingFocusEventArgs_IGettingFocusEventArgs2_TryCancel,
++    args_Input_GettingFocusEventArgs_IGettingFocusEventArgs2_TrySetNewFocusedElement,
++};
++
++static HRESULT WINAPI args_Input_GettingFocusEventArgs_IGettingFocusEventArgs3_get_CorrelationId( void *iface, GUID *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 7, value, sizeof(*value) );
++}
++/* implements Windows.UI.Xaml.Input.IGettingFocusEventArgs3 */
++static const void *const args_vtbl_Input_GettingFocusEventArgs_Input_IGettingFocusEventArgs3[] =
++{
++    ARGS_HEAD,
++    args_Input_GettingFocusEventArgs_IGettingFocusEventArgs3_get_CorrelationId,
++};
++
++static HRESULT WINAPI args_Input_GettingFocusEventArgs_IRoutedEventArgs_get_OriginalSource( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_object( iface, 8, value );
++}
++/* implements Windows.UI.Xaml.IRoutedEventArgs */
++static const void *const args_vtbl_Input_GettingFocusEventArgs_IRoutedEventArgs[] =
++{
++    ARGS_HEAD,
++    args_Input_GettingFocusEventArgs_IRoutedEventArgs_get_OriginalSource,
++};
++
++static HRESULT WINAPI args_Input_LosingFocusEventArgs_ILosingFocusEventArgs_get_OldFocusedElement( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_object( iface, 0, value );
++}
++static HRESULT WINAPI args_Input_LosingFocusEventArgs_ILosingFocusEventArgs_get_NewFocusedElement( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_object( iface, 1, value );
++}
++static HRESULT WINAPI args_Input_LosingFocusEventArgs_ILosingFocusEventArgs_put_NewFocusedElement( void *iface, IInspectable * value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_object( iface, 1, value );
++}
++static HRESULT WINAPI args_Input_LosingFocusEventArgs_ILosingFocusEventArgs_get_FocusState( void *iface, INT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 2, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_LosingFocusEventArgs_ILosingFocusEventArgs_get_Direction( void *iface, INT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 3, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_LosingFocusEventArgs_ILosingFocusEventArgs_get_Handled( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 4, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_LosingFocusEventArgs_ILosingFocusEventArgs_put_Handled( void *iface, boolean value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_value( iface, 4, &value, sizeof(value) );
++}
++static HRESULT WINAPI args_Input_LosingFocusEventArgs_ILosingFocusEventArgs_get_InputDevice( void *iface, INT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 5, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_LosingFocusEventArgs_ILosingFocusEventArgs_get_Cancel( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 6, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_LosingFocusEventArgs_ILosingFocusEventArgs_put_Cancel( void *iface, boolean value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_value( iface, 6, &value, sizeof(value) );
++}
++/* implements Windows.UI.Xaml.Input.ILosingFocusEventArgs */
++static const void *const args_vtbl_Input_LosingFocusEventArgs_Input_ILosingFocusEventArgs[] =
++{
++    ARGS_HEAD,
++    args_Input_LosingFocusEventArgs_ILosingFocusEventArgs_get_OldFocusedElement,
++    args_Input_LosingFocusEventArgs_ILosingFocusEventArgs_get_NewFocusedElement,
++    args_Input_LosingFocusEventArgs_ILosingFocusEventArgs_put_NewFocusedElement,
++    args_Input_LosingFocusEventArgs_ILosingFocusEventArgs_get_FocusState,
++    args_Input_LosingFocusEventArgs_ILosingFocusEventArgs_get_Direction,
++    args_Input_LosingFocusEventArgs_ILosingFocusEventArgs_get_Handled,
++    args_Input_LosingFocusEventArgs_ILosingFocusEventArgs_put_Handled,
++    args_Input_LosingFocusEventArgs_ILosingFocusEventArgs_get_InputDevice,
++    args_Input_LosingFocusEventArgs_ILosingFocusEventArgs_get_Cancel,
++    args_Input_LosingFocusEventArgs_ILosingFocusEventArgs_put_Cancel,
++};
++
++static HRESULT WINAPI args_Input_LosingFocusEventArgs_ILosingFocusEventArgs2_TryCancel( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_try_cancel( iface, value );
++}
++static HRESULT WINAPI args_Input_LosingFocusEventArgs_ILosingFocusEventArgs2_TrySetNewFocusedElement( void *iface, IInspectable * element, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_try_set_new_focused_element( iface, element, value );
++}
++/* implements Windows.UI.Xaml.Input.ILosingFocusEventArgs2 */
++static const void *const args_vtbl_Input_LosingFocusEventArgs_Input_ILosingFocusEventArgs2[] =
++{
++    ARGS_HEAD,
++    args_Input_LosingFocusEventArgs_ILosingFocusEventArgs2_TryCancel,
++    args_Input_LosingFocusEventArgs_ILosingFocusEventArgs2_TrySetNewFocusedElement,
++};
++
++static HRESULT WINAPI args_Input_LosingFocusEventArgs_ILosingFocusEventArgs3_get_CorrelationId( void *iface, GUID *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 7, value, sizeof(*value) );
++}
++/* implements Windows.UI.Xaml.Input.ILosingFocusEventArgs3 */
++static const void *const args_vtbl_Input_LosingFocusEventArgs_Input_ILosingFocusEventArgs3[] =
++{
++    ARGS_HEAD,
++    args_Input_LosingFocusEventArgs_ILosingFocusEventArgs3_get_CorrelationId,
++};
++
++static HRESULT WINAPI args_Input_LosingFocusEventArgs_IRoutedEventArgs_get_OriginalSource( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_object( iface, 8, value );
++}
++/* implements Windows.UI.Xaml.IRoutedEventArgs */
++static const void *const args_vtbl_Input_LosingFocusEventArgs_IRoutedEventArgs[] =
++{
++    ARGS_HEAD,
++    args_Input_LosingFocusEventArgs_IRoutedEventArgs_get_OriginalSource,
++};
++
++static HRESULT WINAPI args_Input_NoFocusCandidateFoundEventArgs_INoFocusCandidateFoundEventArgs_get_Direction( void *iface, INT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 0, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_NoFocusCandidateFoundEventArgs_INoFocusCandidateFoundEventArgs_get_Handled( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 1, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_NoFocusCandidateFoundEventArgs_INoFocusCandidateFoundEventArgs_put_Handled( void *iface, boolean value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_value( iface, 1, &value, sizeof(value) );
++}
++static HRESULT WINAPI args_Input_NoFocusCandidateFoundEventArgs_INoFocusCandidateFoundEventArgs_get_InputDevice( void *iface, INT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 2, value, sizeof(*value) );
++}
++/* implements Windows.UI.Xaml.Input.INoFocusCandidateFoundEventArgs */
++static const void *const args_vtbl_Input_NoFocusCandidateFoundEventArgs_Input_INoFocusCandidateFoundEventArgs[] =
++{
++    ARGS_HEAD,
++    args_Input_NoFocusCandidateFoundEventArgs_INoFocusCandidateFoundEventArgs_get_Direction,
++    args_Input_NoFocusCandidateFoundEventArgs_INoFocusCandidateFoundEventArgs_get_Handled,
++    args_Input_NoFocusCandidateFoundEventArgs_INoFocusCandidateFoundEventArgs_put_Handled,
++    args_Input_NoFocusCandidateFoundEventArgs_INoFocusCandidateFoundEventArgs_get_InputDevice,
++};
++
++static HRESULT WINAPI args_Input_NoFocusCandidateFoundEventArgs_IRoutedEventArgs_get_OriginalSource( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_object( iface, 3, value );
++}
++/* implements Windows.UI.Xaml.IRoutedEventArgs */
++static const void *const args_vtbl_Input_NoFocusCandidateFoundEventArgs_IRoutedEventArgs[] =
++{
++    ARGS_HEAD,
++    args_Input_NoFocusCandidateFoundEventArgs_IRoutedEventArgs_get_OriginalSource,
++};
++
++static HRESULT WINAPI args_Input_CharacterReceivedRoutedEventArgs_ICharacterReceivedRoutedEventArgs_get_Character( void *iface, WCHAR *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 0, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_CharacterReceivedRoutedEventArgs_ICharacterReceivedRoutedEventArgs_get_KeyStatus( void *iface, args_struct12_4 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 1, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_CharacterReceivedRoutedEventArgs_ICharacterReceivedRoutedEventArgs_get_Handled( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 2, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_CharacterReceivedRoutedEventArgs_ICharacterReceivedRoutedEventArgs_put_Handled( void *iface, boolean value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_value( iface, 2, &value, sizeof(value) );
++}
++/* implements Windows.UI.Xaml.Input.ICharacterReceivedRoutedEventArgs */
++static const void *const args_vtbl_Input_CharacterReceivedRoutedEventArgs_Input_ICharacterReceivedRoutedEventArgs[] =
++{
++    ARGS_HEAD,
++    args_Input_CharacterReceivedRoutedEventArgs_ICharacterReceivedRoutedEventArgs_get_Character,
++    args_Input_CharacterReceivedRoutedEventArgs_ICharacterReceivedRoutedEventArgs_get_KeyStatus,
++    args_Input_CharacterReceivedRoutedEventArgs_ICharacterReceivedRoutedEventArgs_get_Handled,
++    args_Input_CharacterReceivedRoutedEventArgs_ICharacterReceivedRoutedEventArgs_put_Handled,
++};
++
++static HRESULT WINAPI args_Input_CharacterReceivedRoutedEventArgs_IRoutedEventArgs_get_OriginalSource( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_object( iface, 3, value );
++}
++/* implements Windows.UI.Xaml.IRoutedEventArgs */
++static const void *const args_vtbl_Input_CharacterReceivedRoutedEventArgs_IRoutedEventArgs[] =
++{
++    ARGS_HEAD,
++    args_Input_CharacterReceivedRoutedEventArgs_IRoutedEventArgs_get_OriginalSource,
++};
++
++static HRESULT WINAPI args_Input_ProcessKeyboardAcceleratorEventArgs_IProcessKeyboardAcceleratorEventArgs_get_Key( void *iface, INT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 0, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_ProcessKeyboardAcceleratorEventArgs_IProcessKeyboardAcceleratorEventArgs_get_Modifiers( void *iface, INT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 1, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_ProcessKeyboardAcceleratorEventArgs_IProcessKeyboardAcceleratorEventArgs_get_Handled( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 2, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_ProcessKeyboardAcceleratorEventArgs_IProcessKeyboardAcceleratorEventArgs_put_Handled( void *iface, boolean value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_value( iface, 2, &value, sizeof(value) );
++}
++/* implements Windows.UI.Xaml.Input.IProcessKeyboardAcceleratorEventArgs */
++static const void *const args_vtbl_Input_ProcessKeyboardAcceleratorEventArgs_Input_IProcessKeyboardAcceleratorEventArgs[] =
++{
++    ARGS_HEAD,
++    args_Input_ProcessKeyboardAcceleratorEventArgs_IProcessKeyboardAcceleratorEventArgs_get_Key,
++    args_Input_ProcessKeyboardAcceleratorEventArgs_IProcessKeyboardAcceleratorEventArgs_get_Modifiers,
++    args_Input_ProcessKeyboardAcceleratorEventArgs_IProcessKeyboardAcceleratorEventArgs_get_Handled,
++    args_Input_ProcessKeyboardAcceleratorEventArgs_IProcessKeyboardAcceleratorEventArgs_put_Handled,
++};
++
++static HRESULT WINAPI args_BringIntoViewRequestedEventArgs_IBringIntoViewRequestedEventArgs_get_TargetElement( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_object( iface, 0, value );
++}
++static HRESULT WINAPI args_BringIntoViewRequestedEventArgs_IBringIntoViewRequestedEventArgs_put_TargetElement( void *iface, IInspectable * value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_object( iface, 0, value );
++}
++static HRESULT WINAPI args_BringIntoViewRequestedEventArgs_IBringIntoViewRequestedEventArgs_get_AnimationDesired( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 1, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_BringIntoViewRequestedEventArgs_IBringIntoViewRequestedEventArgs_put_AnimationDesired( void *iface, boolean value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_value( iface, 1, &value, sizeof(value) );
++}
++static HRESULT WINAPI args_BringIntoViewRequestedEventArgs_IBringIntoViewRequestedEventArgs_get_TargetRect( void *iface, args_struct16_4 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 2, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_BringIntoViewRequestedEventArgs_IBringIntoViewRequestedEventArgs_put_TargetRect( void *iface, args_struct16_4 value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_value( iface, 2, &value, sizeof(value) );
++}
++static HRESULT WINAPI args_BringIntoViewRequestedEventArgs_IBringIntoViewRequestedEventArgs_get_HorizontalAlignmentRatio( void *iface, DOUBLE *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 3, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_BringIntoViewRequestedEventArgs_IBringIntoViewRequestedEventArgs_get_VerticalAlignmentRatio( void *iface, DOUBLE *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 4, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_BringIntoViewRequestedEventArgs_IBringIntoViewRequestedEventArgs_get_HorizontalOffset( void *iface, DOUBLE *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 5, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_BringIntoViewRequestedEventArgs_IBringIntoViewRequestedEventArgs_put_HorizontalOffset( void *iface, DOUBLE value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_value( iface, 5, &value, sizeof(value) );
++}
++static HRESULT WINAPI args_BringIntoViewRequestedEventArgs_IBringIntoViewRequestedEventArgs_get_VerticalOffset( void *iface, DOUBLE *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 6, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_BringIntoViewRequestedEventArgs_IBringIntoViewRequestedEventArgs_put_VerticalOffset( void *iface, DOUBLE value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_value( iface, 6, &value, sizeof(value) );
++}
++static HRESULT WINAPI args_BringIntoViewRequestedEventArgs_IBringIntoViewRequestedEventArgs_get_Handled( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 7, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_BringIntoViewRequestedEventArgs_IBringIntoViewRequestedEventArgs_put_Handled( void *iface, boolean value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_value( iface, 7, &value, sizeof(value) );
++}
++/* implements Windows.UI.Xaml.IBringIntoViewRequestedEventArgs */
++static const void *const args_vtbl_BringIntoViewRequestedEventArgs_IBringIntoViewRequestedEventArgs[] =
++{
++    ARGS_HEAD,
++    args_BringIntoViewRequestedEventArgs_IBringIntoViewRequestedEventArgs_get_TargetElement,
++    args_BringIntoViewRequestedEventArgs_IBringIntoViewRequestedEventArgs_put_TargetElement,
++    args_BringIntoViewRequestedEventArgs_IBringIntoViewRequestedEventArgs_get_AnimationDesired,
++    args_BringIntoViewRequestedEventArgs_IBringIntoViewRequestedEventArgs_put_AnimationDesired,
++    args_BringIntoViewRequestedEventArgs_IBringIntoViewRequestedEventArgs_get_TargetRect,
++    args_BringIntoViewRequestedEventArgs_IBringIntoViewRequestedEventArgs_put_TargetRect,
++    args_BringIntoViewRequestedEventArgs_IBringIntoViewRequestedEventArgs_get_HorizontalAlignmentRatio,
++    args_BringIntoViewRequestedEventArgs_IBringIntoViewRequestedEventArgs_get_VerticalAlignmentRatio,
++    args_BringIntoViewRequestedEventArgs_IBringIntoViewRequestedEventArgs_get_HorizontalOffset,
++    args_BringIntoViewRequestedEventArgs_IBringIntoViewRequestedEventArgs_put_HorizontalOffset,
++    args_BringIntoViewRequestedEventArgs_IBringIntoViewRequestedEventArgs_get_VerticalOffset,
++    args_BringIntoViewRequestedEventArgs_IBringIntoViewRequestedEventArgs_put_VerticalOffset,
++    args_BringIntoViewRequestedEventArgs_IBringIntoViewRequestedEventArgs_get_Handled,
++    args_BringIntoViewRequestedEventArgs_IBringIntoViewRequestedEventArgs_put_Handled,
++};
++
++static HRESULT WINAPI args_BringIntoViewRequestedEventArgs_IRoutedEventArgs_get_OriginalSource( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_object( iface, 8, value );
++}
++/* implements Windows.UI.Xaml.IRoutedEventArgs */
++static const void *const args_vtbl_BringIntoViewRequestedEventArgs_IRoutedEventArgs[] =
++{
++    ARGS_HEAD,
++    args_BringIntoViewRequestedEventArgs_IRoutedEventArgs_get_OriginalSource,
++};
++
++static HRESULT WINAPI args_DragEventArgs_IDragEventArgs_get_Handled( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 0, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_DragEventArgs_IDragEventArgs_put_Handled( void *iface, boolean value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_value( iface, 0, &value, sizeof(value) );
++}
++static HRESULT WINAPI args_DragEventArgs_IDragEventArgs_get_Data( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_object( iface, 1, value );
++}
++static HRESULT WINAPI args_DragEventArgs_IDragEventArgs_put_Data( void *iface, IInspectable * value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_object( iface, 1, value );
++}
++static HRESULT WINAPI args_DragEventArgs_IDragEventArgs_GetPosition( void *iface, IInspectable * relativeTo, args_struct8_4 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_position( iface, relativeTo, value );
++}
++/* implements Windows.UI.Xaml.IDragEventArgs */
++static const void *const args_vtbl_DragEventArgs_IDragEventArgs[] =
++{
++    ARGS_HEAD,
++    args_DragEventArgs_IDragEventArgs_get_Handled,
++    args_DragEventArgs_IDragEventArgs_put_Handled,
++    args_DragEventArgs_IDragEventArgs_get_Data,
++    args_DragEventArgs_IDragEventArgs_put_Data,
++    args_DragEventArgs_IDragEventArgs_GetPosition,
++};
++
++static HRESULT WINAPI args_DragEventArgs_IDragEventArgs2_get_DataView( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_object( iface, 3, value );
++}
++static HRESULT WINAPI args_DragEventArgs_IDragEventArgs2_get_DragUIOverride( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_object( iface, 4, value );
++}
++static HRESULT WINAPI args_DragEventArgs_IDragEventArgs2_get_Modifiers( void *iface, INT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 5, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_DragEventArgs_IDragEventArgs2_get_AcceptedOperation( void *iface, INT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 6, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_DragEventArgs_IDragEventArgs2_put_AcceptedOperation( void *iface, INT32 value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_value( iface, 6, &value, sizeof(value) );
++}
++static HRESULT WINAPI args_DragEventArgs_IDragEventArgs2_GetDeferral( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_deferral( iface, value );
++}
++/* implements Windows.UI.Xaml.IDragEventArgs2 */
++static const void *const args_vtbl_DragEventArgs_IDragEventArgs2[] =
++{
++    ARGS_HEAD,
++    args_DragEventArgs_IDragEventArgs2_get_DataView,
++    args_DragEventArgs_IDragEventArgs2_get_DragUIOverride,
++    args_DragEventArgs_IDragEventArgs2_get_Modifiers,
++    args_DragEventArgs_IDragEventArgs2_get_AcceptedOperation,
++    args_DragEventArgs_IDragEventArgs2_put_AcceptedOperation,
++    args_DragEventArgs_IDragEventArgs2_GetDeferral,
++};
++
++static HRESULT WINAPI args_DragEventArgs_IDragEventArgs3_get_AllowedOperations( void *iface, INT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 7, value, sizeof(*value) );
++}
++/* implements Windows.UI.Xaml.IDragEventArgs3 */
++static const void *const args_vtbl_DragEventArgs_IDragEventArgs3[] =
++{
++    ARGS_HEAD,
++    args_DragEventArgs_IDragEventArgs3_get_AllowedOperations,
++};
++
++static HRESULT WINAPI args_DragEventArgs_IRoutedEventArgs_get_OriginalSource( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_object( iface, 8, value );
++}
++/* implements Windows.UI.Xaml.IRoutedEventArgs */
++static const void *const args_vtbl_DragEventArgs_IRoutedEventArgs[] =
++{
++    ARGS_HEAD,
++    args_DragEventArgs_IRoutedEventArgs_get_OriginalSource,
++};
++
++static HRESULT WINAPI args_DragStartingEventArgs_IDragStartingEventArgs_get_Cancel( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 0, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_DragStartingEventArgs_IDragStartingEventArgs_put_Cancel( void *iface, boolean value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_value( iface, 0, &value, sizeof(value) );
++}
++static HRESULT WINAPI args_DragStartingEventArgs_IDragStartingEventArgs_get_Data( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_object( iface, 1, value );
++}
++static HRESULT WINAPI args_DragStartingEventArgs_IDragStartingEventArgs_get_DragUI( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_object( iface, 2, value );
++}
++static HRESULT WINAPI args_DragStartingEventArgs_IDragStartingEventArgs_GetDeferral( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_deferral( iface, value );
++}
++static HRESULT WINAPI args_DragStartingEventArgs_IDragStartingEventArgs_GetPosition( void *iface, IInspectable * relativeTo, args_struct8_4 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_position( iface, relativeTo, value );
++}
++/* implements Windows.UI.Xaml.IDragStartingEventArgs */
++static const void *const args_vtbl_DragStartingEventArgs_IDragStartingEventArgs[] =
++{
++    ARGS_HEAD,
++    args_DragStartingEventArgs_IDragStartingEventArgs_get_Cancel,
++    args_DragStartingEventArgs_IDragStartingEventArgs_put_Cancel,
++    args_DragStartingEventArgs_IDragStartingEventArgs_get_Data,
++    args_DragStartingEventArgs_IDragStartingEventArgs_get_DragUI,
++    args_DragStartingEventArgs_IDragStartingEventArgs_GetDeferral,
++    args_DragStartingEventArgs_IDragStartingEventArgs_GetPosition,
++};
++
++static HRESULT WINAPI args_DragStartingEventArgs_IDragStartingEventArgs2_get_AllowedOperations( void *iface, INT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 4, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_DragStartingEventArgs_IDragStartingEventArgs2_put_AllowedOperations( void *iface, INT32 value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_value( iface, 4, &value, sizeof(value) );
++}
++/* implements Windows.UI.Xaml.IDragStartingEventArgs2 */
++static const void *const args_vtbl_DragStartingEventArgs_IDragStartingEventArgs2[] =
++{
++    ARGS_HEAD,
++    args_DragStartingEventArgs_IDragStartingEventArgs2_get_AllowedOperations,
++    args_DragStartingEventArgs_IDragStartingEventArgs2_put_AllowedOperations,
++};
++
++static HRESULT WINAPI args_DragStartingEventArgs_IRoutedEventArgs_get_OriginalSource( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_object( iface, 5, value );
++}
++/* implements Windows.UI.Xaml.IRoutedEventArgs */
++static const void *const args_vtbl_DragStartingEventArgs_IRoutedEventArgs[] =
++{
++    ARGS_HEAD,
++    args_DragStartingEventArgs_IRoutedEventArgs_get_OriginalSource,
++};
++
++static HRESULT WINAPI args_DropCompletedEventArgs_IDropCompletedEventArgs_get_DropResult( void *iface, INT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 0, value, sizeof(*value) );
++}
++/* implements Windows.UI.Xaml.IDropCompletedEventArgs */
++static const void *const args_vtbl_DropCompletedEventArgs_IDropCompletedEventArgs[] =
++{
++    ARGS_HEAD,
++    args_DropCompletedEventArgs_IDropCompletedEventArgs_get_DropResult,
++};
++
++static HRESULT WINAPI args_DropCompletedEventArgs_IRoutedEventArgs_get_OriginalSource( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_object( iface, 1, value );
++}
++/* implements Windows.UI.Xaml.IRoutedEventArgs */
++static const void *const args_vtbl_DropCompletedEventArgs_IRoutedEventArgs[] =
++{
++    ARGS_HEAD,
++    args_DropCompletedEventArgs_IRoutedEventArgs_get_OriginalSource,
++};
++
++static HRESULT WINAPI args_DragUI_IDragUI_SetContentFromBitmapImage( void *iface, IInspectable * bitmapImage )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++static HRESULT WINAPI args_DragUI_IDragUI_SetContentFromBitmapImageWithAnchorPoint( void *iface, IInspectable * bitmapImage, args_struct8_4 anchorPoint )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++static HRESULT WINAPI args_DragUI_IDragUI_SetContentFromSoftwareBitmap( void *iface, IInspectable * softwareBitmap )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++static HRESULT WINAPI args_DragUI_IDragUI_SetContentFromSoftwareBitmapWithAnchorPoint( void *iface, IInspectable * softwareBitmap, args_struct8_4 anchorPoint )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++static HRESULT WINAPI args_DragUI_IDragUI_SetContentFromDataPackage( void *iface )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++/* implements Windows.UI.Xaml.IDragUI */
++static const void *const args_vtbl_DragUI_IDragUI[] =
++{
++    ARGS_HEAD,
++    args_DragUI_IDragUI_SetContentFromBitmapImage,
++    args_DragUI_IDragUI_SetContentFromBitmapImageWithAnchorPoint,
++    args_DragUI_IDragUI_SetContentFromSoftwareBitmap,
++    args_DragUI_IDragUI_SetContentFromSoftwareBitmapWithAnchorPoint,
++    args_DragUI_IDragUI_SetContentFromDataPackage,
++};
++
++static HRESULT WINAPI args_DragUIOverride_IDragUIOverride_get_Caption( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_string( iface, 0, value );
++}
++static HRESULT WINAPI args_DragUIOverride_IDragUIOverride_put_Caption( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_string( iface, 0, value );
++}
++static HRESULT WINAPI args_DragUIOverride_IDragUIOverride_get_IsContentVisible( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 1, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_DragUIOverride_IDragUIOverride_put_IsContentVisible( void *iface, boolean value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_value( iface, 1, &value, sizeof(value) );
++}
++static HRESULT WINAPI args_DragUIOverride_IDragUIOverride_get_IsCaptionVisible( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 2, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_DragUIOverride_IDragUIOverride_put_IsCaptionVisible( void *iface, boolean value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_value( iface, 2, &value, sizeof(value) );
++}
++static HRESULT WINAPI args_DragUIOverride_IDragUIOverride_get_IsGlyphVisible( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 3, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_DragUIOverride_IDragUIOverride_put_IsGlyphVisible( void *iface, boolean value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_value( iface, 3, &value, sizeof(value) );
++}
++static HRESULT WINAPI args_DragUIOverride_IDragUIOverride_Clear( void *iface )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++static HRESULT WINAPI args_DragUIOverride_IDragUIOverride_SetContentFromBitmapImage( void *iface, IInspectable * bitmapImage )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++static HRESULT WINAPI args_DragUIOverride_IDragUIOverride_SetContentFromBitmapImageWithAnchorPoint( void *iface, IInspectable * bitmapImage, args_struct8_4 anchorPoint )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++static HRESULT WINAPI args_DragUIOverride_IDragUIOverride_SetContentFromSoftwareBitmap( void *iface, IInspectable * softwareBitmap )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++static HRESULT WINAPI args_DragUIOverride_IDragUIOverride_SetContentFromSoftwareBitmapWithAnchorPoint( void *iface, IInspectable * softwareBitmap, args_struct8_4 anchorPoint )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++/* implements Windows.UI.Xaml.IDragUIOverride */
++static const void *const args_vtbl_DragUIOverride_IDragUIOverride[] =
++{
++    ARGS_HEAD,
++    args_DragUIOverride_IDragUIOverride_get_Caption,
++    args_DragUIOverride_IDragUIOverride_put_Caption,
++    args_DragUIOverride_IDragUIOverride_get_IsContentVisible,
++    args_DragUIOverride_IDragUIOverride_put_IsContentVisible,
++    args_DragUIOverride_IDragUIOverride_get_IsCaptionVisible,
++    args_DragUIOverride_IDragUIOverride_put_IsCaptionVisible,
++    args_DragUIOverride_IDragUIOverride_get_IsGlyphVisible,
++    args_DragUIOverride_IDragUIOverride_put_IsGlyphVisible,
++    args_DragUIOverride_IDragUIOverride_Clear,
++    args_DragUIOverride_IDragUIOverride_SetContentFromBitmapImage,
++    args_DragUIOverride_IDragUIOverride_SetContentFromBitmapImageWithAnchorPoint,
++    args_DragUIOverride_IDragUIOverride_SetContentFromSoftwareBitmap,
++    args_DragUIOverride_IDragUIOverride_SetContentFromSoftwareBitmapWithAnchorPoint,
++};
++
++static HRESULT WINAPI args_RoutedEventArgs_IRoutedEventArgs_get_OriginalSource( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_object( iface, 0, value );
++}
++/* implements Windows.UI.Xaml.IRoutedEventArgs */
++static const void *const args_vtbl_RoutedEventArgs_IRoutedEventArgs[] =
++{
++    ARGS_HEAD,
++    args_RoutedEventArgs_IRoutedEventArgs_get_OriginalSource,
++};
++
++static const GUID *const args_iids_Input_HoldingRoutedEventArgs[] = { &IID_args_Input_IHoldingRoutedEventArgs, &IID_args_IRoutedEventArgs };
++static const void *const *const args_vtbls_Input_HoldingRoutedEventArgs[] = { args_vtbl_Input_HoldingRoutedEventArgs_Input_IHoldingRoutedEventArgs, args_vtbl_Input_HoldingRoutedEventArgs_IRoutedEventArgs };
++static const WCHAR *const args_names_Input_HoldingRoutedEventArgs[] = { L"PointerDeviceType", L"HoldingState", L"Handled", L"Position", L"OriginalSource", L"HasPosition", L"Completed" };
++static const BYTE args_kinds_Input_HoldingRoutedEventArgs[] = { ARG_VALUE, ARG_VALUE, ARG_VALUE, ARG_VALUE, ARG_OBJECT, ARG_VALUE, ARG_VALUE };
++static const struct args_class *const args_autos_Input_HoldingRoutedEventArgs[] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL };
++const struct args_class args_class_Input_HoldingRoutedEventArgs = { L"Windows.UI.Xaml.Input.HoldingRoutedEventArgs", 2, args_iids_Input_HoldingRoutedEventArgs, args_vtbls_Input_HoldingRoutedEventArgs, 7, args_names_Input_HoldingRoutedEventArgs, args_kinds_Input_HoldingRoutedEventArgs, args_autos_Input_HoldingRoutedEventArgs };
++
++static const GUID *const args_iids_Input_ManipulationStartingRoutedEventArgs[] = { &IID_args_Input_IManipulationStartingRoutedEventArgs, &IID_args_IRoutedEventArgs };
++static const void *const *const args_vtbls_Input_ManipulationStartingRoutedEventArgs[] = { args_vtbl_Input_ManipulationStartingRoutedEventArgs_Input_IManipulationStartingRoutedEventArgs, args_vtbl_Input_ManipulationStartingRoutedEventArgs_IRoutedEventArgs };
++static const WCHAR *const args_names_Input_ManipulationStartingRoutedEventArgs[] = { L"Mode", L"Container", L"Pivot", L"Handled", L"OriginalSource", L"HasPosition", L"Completed" };
++static const BYTE args_kinds_Input_ManipulationStartingRoutedEventArgs[] = { ARG_VALUE, ARG_OBJECT, ARG_OBJECT, ARG_VALUE, ARG_OBJECT, ARG_VALUE, ARG_VALUE };
++static const struct args_class *const args_autos_Input_ManipulationStartingRoutedEventArgs[] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL };
++const struct args_class args_class_Input_ManipulationStartingRoutedEventArgs = { L"Windows.UI.Xaml.Input.ManipulationStartingRoutedEventArgs", 2, args_iids_Input_ManipulationStartingRoutedEventArgs, args_vtbls_Input_ManipulationStartingRoutedEventArgs, 7, args_names_Input_ManipulationStartingRoutedEventArgs, args_kinds_Input_ManipulationStartingRoutedEventArgs, args_autos_Input_ManipulationStartingRoutedEventArgs };
++
++static const GUID *const args_iids_Input_ManipulationStartedRoutedEventArgs[] = { &IID_args_Input_IManipulationStartedRoutedEventArgs, &IID_args_IRoutedEventArgs };
++static const void *const *const args_vtbls_Input_ManipulationStartedRoutedEventArgs[] = { args_vtbl_Input_ManipulationStartedRoutedEventArgs_Input_IManipulationStartedRoutedEventArgs, args_vtbl_Input_ManipulationStartedRoutedEventArgs_IRoutedEventArgs };
++static const WCHAR *const args_names_Input_ManipulationStartedRoutedEventArgs[] = { L"Container", L"Position", L"Handled", L"PointerDeviceType", L"Cumulative", L"OriginalSource", L"HasPosition", L"Completed" };
++static const BYTE args_kinds_Input_ManipulationStartedRoutedEventArgs[] = { ARG_OBJECT, ARG_VALUE, ARG_VALUE, ARG_VALUE, ARG_VALUE, ARG_OBJECT, ARG_VALUE, ARG_VALUE };
++static const struct args_class *const args_autos_Input_ManipulationStartedRoutedEventArgs[] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
++const struct args_class args_class_Input_ManipulationStartedRoutedEventArgs = { L"Windows.UI.Xaml.Input.ManipulationStartedRoutedEventArgs", 2, args_iids_Input_ManipulationStartedRoutedEventArgs, args_vtbls_Input_ManipulationStartedRoutedEventArgs, 8, args_names_Input_ManipulationStartedRoutedEventArgs, args_kinds_Input_ManipulationStartedRoutedEventArgs, args_autos_Input_ManipulationStartedRoutedEventArgs };
++
++static const GUID *const args_iids_Input_ManipulationDeltaRoutedEventArgs[] = { &IID_args_Input_IManipulationDeltaRoutedEventArgs, &IID_args_IRoutedEventArgs };
++static const void *const *const args_vtbls_Input_ManipulationDeltaRoutedEventArgs[] = { args_vtbl_Input_ManipulationDeltaRoutedEventArgs_Input_IManipulationDeltaRoutedEventArgs, args_vtbl_Input_ManipulationDeltaRoutedEventArgs_IRoutedEventArgs };
++static const WCHAR *const args_names_Input_ManipulationDeltaRoutedEventArgs[] = { L"Container", L"Position", L"IsInertial", L"Delta", L"Cumulative", L"Velocities", L"Handled", L"PointerDeviceType", L"OriginalSource", L"HasPosition", L"Completed" };
++static const BYTE args_kinds_Input_ManipulationDeltaRoutedEventArgs[] = { ARG_OBJECT, ARG_VALUE, ARG_VALUE, ARG_VALUE, ARG_VALUE, ARG_VALUE, ARG_VALUE, ARG_VALUE, ARG_OBJECT, ARG_VALUE, ARG_VALUE };
++static const struct args_class *const args_autos_Input_ManipulationDeltaRoutedEventArgs[] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
++const struct args_class args_class_Input_ManipulationDeltaRoutedEventArgs = { L"Windows.UI.Xaml.Input.ManipulationDeltaRoutedEventArgs", 2, args_iids_Input_ManipulationDeltaRoutedEventArgs, args_vtbls_Input_ManipulationDeltaRoutedEventArgs, 11, args_names_Input_ManipulationDeltaRoutedEventArgs, args_kinds_Input_ManipulationDeltaRoutedEventArgs, args_autos_Input_ManipulationDeltaRoutedEventArgs };
++
++static const GUID *const args_iids_Input_ManipulationInertiaStartingRoutedEventArgs[] = { &IID_args_Input_IManipulationInertiaStartingRoutedEventArgs, &IID_args_IRoutedEventArgs };
++static const void *const *const args_vtbls_Input_ManipulationInertiaStartingRoutedEventArgs[] = { args_vtbl_Input_ManipulationInertiaStartingRoutedEventArgs_Input_IManipulationInertiaStartingRoutedEventArgs, args_vtbl_Input_ManipulationInertiaStartingRoutedEventArgs_IRoutedEventArgs };
++static const WCHAR *const args_names_Input_ManipulationInertiaStartingRoutedEventArgs[] = { L"Container", L"ExpansionBehavior", L"RotationBehavior", L"TranslationBehavior", L"Handled", L"PointerDeviceType", L"Delta", L"Cumulative", L"Velocities", L"OriginalSource", L"HasPosition", L"Completed" };
++static const BYTE args_kinds_Input_ManipulationInertiaStartingRoutedEventArgs[] = { ARG_OBJECT, ARG_OBJECT, ARG_OBJECT, ARG_OBJECT, ARG_VALUE, ARG_VALUE, ARG_VALUE, ARG_VALUE, ARG_VALUE, ARG_OBJECT, ARG_VALUE, ARG_VALUE };
++static const struct args_class *const args_autos_Input_ManipulationInertiaStartingRoutedEventArgs[] = { NULL, &args_class_Input_InertiaExpansionBehavior, &args_class_Input_InertiaRotationBehavior, &args_class_Input_InertiaTranslationBehavior, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
++const struct args_class args_class_Input_ManipulationInertiaStartingRoutedEventArgs = { L"Windows.UI.Xaml.Input.ManipulationInertiaStartingRoutedEventArgs", 2, args_iids_Input_ManipulationInertiaStartingRoutedEventArgs, args_vtbls_Input_ManipulationInertiaStartingRoutedEventArgs, 12, args_names_Input_ManipulationInertiaStartingRoutedEventArgs, args_kinds_Input_ManipulationInertiaStartingRoutedEventArgs, args_autos_Input_ManipulationInertiaStartingRoutedEventArgs };
++
++static const GUID *const args_iids_Input_ManipulationCompletedRoutedEventArgs[] = { &IID_args_Input_IManipulationCompletedRoutedEventArgs, &IID_args_IRoutedEventArgs };
++static const void *const *const args_vtbls_Input_ManipulationCompletedRoutedEventArgs[] = { args_vtbl_Input_ManipulationCompletedRoutedEventArgs_Input_IManipulationCompletedRoutedEventArgs, args_vtbl_Input_ManipulationCompletedRoutedEventArgs_IRoutedEventArgs };
++static const WCHAR *const args_names_Input_ManipulationCompletedRoutedEventArgs[] = { L"Container", L"Position", L"IsInertial", L"Cumulative", L"Velocities", L"Handled", L"PointerDeviceType", L"OriginalSource", L"HasPosition", L"Completed" };
++static const BYTE args_kinds_Input_ManipulationCompletedRoutedEventArgs[] = { ARG_OBJECT, ARG_VALUE, ARG_VALUE, ARG_VALUE, ARG_VALUE, ARG_VALUE, ARG_VALUE, ARG_OBJECT, ARG_VALUE, ARG_VALUE };
++static const struct args_class *const args_autos_Input_ManipulationCompletedRoutedEventArgs[] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
++const struct args_class args_class_Input_ManipulationCompletedRoutedEventArgs = { L"Windows.UI.Xaml.Input.ManipulationCompletedRoutedEventArgs", 2, args_iids_Input_ManipulationCompletedRoutedEventArgs, args_vtbls_Input_ManipulationCompletedRoutedEventArgs, 10, args_names_Input_ManipulationCompletedRoutedEventArgs, args_kinds_Input_ManipulationCompletedRoutedEventArgs, args_autos_Input_ManipulationCompletedRoutedEventArgs };
++
++static const GUID *const args_iids_Input_InertiaTranslationBehavior[] = { &IID_args_Input_IInertiaTranslationBehavior };
++static const void *const *const args_vtbls_Input_InertiaTranslationBehavior[] = { args_vtbl_Input_InertiaTranslationBehavior_Input_IInertiaTranslationBehavior };
++static const WCHAR *const args_names_Input_InertiaTranslationBehavior[] = { L"DesiredDeceleration", L"DesiredDisplacement", L"HasPosition", L"Completed" };
++static const BYTE args_kinds_Input_InertiaTranslationBehavior[] = { ARG_VALUE, ARG_VALUE, ARG_VALUE, ARG_VALUE };
++static const struct args_class *const args_autos_Input_InertiaTranslationBehavior[] = { NULL, NULL, NULL, NULL };
++const struct args_class args_class_Input_InertiaTranslationBehavior = { L"Windows.UI.Xaml.Input.InertiaTranslationBehavior", 1, args_iids_Input_InertiaTranslationBehavior, args_vtbls_Input_InertiaTranslationBehavior, 4, args_names_Input_InertiaTranslationBehavior, args_kinds_Input_InertiaTranslationBehavior, args_autos_Input_InertiaTranslationBehavior };
++
++static const GUID *const args_iids_Input_InertiaRotationBehavior[] = { &IID_args_Input_IInertiaRotationBehavior };
++static const void *const *const args_vtbls_Input_InertiaRotationBehavior[] = { args_vtbl_Input_InertiaRotationBehavior_Input_IInertiaRotationBehavior };
++static const WCHAR *const args_names_Input_InertiaRotationBehavior[] = { L"DesiredDeceleration", L"DesiredRotation", L"HasPosition", L"Completed" };
++static const BYTE args_kinds_Input_InertiaRotationBehavior[] = { ARG_VALUE, ARG_VALUE, ARG_VALUE, ARG_VALUE };
++static const struct args_class *const args_autos_Input_InertiaRotationBehavior[] = { NULL, NULL, NULL, NULL };
++const struct args_class args_class_Input_InertiaRotationBehavior = { L"Windows.UI.Xaml.Input.InertiaRotationBehavior", 1, args_iids_Input_InertiaRotationBehavior, args_vtbls_Input_InertiaRotationBehavior, 4, args_names_Input_InertiaRotationBehavior, args_kinds_Input_InertiaRotationBehavior, args_autos_Input_InertiaRotationBehavior };
++
++static const GUID *const args_iids_Input_InertiaExpansionBehavior[] = { &IID_args_Input_IInertiaExpansionBehavior };
++static const void *const *const args_vtbls_Input_InertiaExpansionBehavior[] = { args_vtbl_Input_InertiaExpansionBehavior_Input_IInertiaExpansionBehavior };
++static const WCHAR *const args_names_Input_InertiaExpansionBehavior[] = { L"DesiredDeceleration", L"DesiredExpansion", L"HasPosition", L"Completed" };
++static const BYTE args_kinds_Input_InertiaExpansionBehavior[] = { ARG_VALUE, ARG_VALUE, ARG_VALUE, ARG_VALUE };
++static const struct args_class *const args_autos_Input_InertiaExpansionBehavior[] = { NULL, NULL, NULL, NULL };
++const struct args_class args_class_Input_InertiaExpansionBehavior = { L"Windows.UI.Xaml.Input.InertiaExpansionBehavior", 1, args_iids_Input_InertiaExpansionBehavior, args_vtbls_Input_InertiaExpansionBehavior, 4, args_names_Input_InertiaExpansionBehavior, args_kinds_Input_InertiaExpansionBehavior, args_autos_Input_InertiaExpansionBehavior };
++
++static const GUID *const args_iids_Input_ContextRequestedEventArgs[] = { &IID_args_Input_IContextRequestedEventArgs, &IID_args_IRoutedEventArgs };
++static const void *const *const args_vtbls_Input_ContextRequestedEventArgs[] = { args_vtbl_Input_ContextRequestedEventArgs_Input_IContextRequestedEventArgs, args_vtbl_Input_ContextRequestedEventArgs_IRoutedEventArgs };
++static const WCHAR *const args_names_Input_ContextRequestedEventArgs[] = { L"Handled", L"Position", L"OriginalSource", L"HasPosition", L"Completed" };
++static const BYTE args_kinds_Input_ContextRequestedEventArgs[] = { ARG_VALUE, ARG_VALUE, ARG_OBJECT, ARG_VALUE, ARG_VALUE };
++static const struct args_class *const args_autos_Input_ContextRequestedEventArgs[] = { NULL, NULL, NULL, NULL, NULL };
++const struct args_class args_class_Input_ContextRequestedEventArgs = { L"Windows.UI.Xaml.Input.ContextRequestedEventArgs", 2, args_iids_Input_ContextRequestedEventArgs, args_vtbls_Input_ContextRequestedEventArgs, 5, args_names_Input_ContextRequestedEventArgs, args_kinds_Input_ContextRequestedEventArgs, args_autos_Input_ContextRequestedEventArgs };
++
++static const GUID *const args_iids_Input_AccessKeyDisplayRequestedEventArgs[] = { &IID_args_Input_IAccessKeyDisplayRequestedEventArgs };
++static const void *const *const args_vtbls_Input_AccessKeyDisplayRequestedEventArgs[] = { args_vtbl_Input_AccessKeyDisplayRequestedEventArgs_Input_IAccessKeyDisplayRequestedEventArgs };
++static const WCHAR *const args_names_Input_AccessKeyDisplayRequestedEventArgs[] = { L"PressedKeys", L"HasPosition", L"Completed" };
++static const BYTE args_kinds_Input_AccessKeyDisplayRequestedEventArgs[] = { ARG_STRING, ARG_VALUE, ARG_VALUE };
++static const struct args_class *const args_autos_Input_AccessKeyDisplayRequestedEventArgs[] = { NULL, NULL, NULL };
++const struct args_class args_class_Input_AccessKeyDisplayRequestedEventArgs = { L"Windows.UI.Xaml.Input.AccessKeyDisplayRequestedEventArgs", 1, args_iids_Input_AccessKeyDisplayRequestedEventArgs, args_vtbls_Input_AccessKeyDisplayRequestedEventArgs, 3, args_names_Input_AccessKeyDisplayRequestedEventArgs, args_kinds_Input_AccessKeyDisplayRequestedEventArgs, args_autos_Input_AccessKeyDisplayRequestedEventArgs };
++
++static const GUID *const args_iids_Input_AccessKeyDisplayDismissedEventArgs[] = { &IID_args_Input_IAccessKeyDisplayDismissedEventArgs };
++static const void *const *const args_vtbls_Input_AccessKeyDisplayDismissedEventArgs[] = { args_vtbl_Input_AccessKeyDisplayDismissedEventArgs_Input_IAccessKeyDisplayDismissedEventArgs };
++static const WCHAR *const args_names_Input_AccessKeyDisplayDismissedEventArgs[] = { L"HasPosition", L"Completed" };
++static const BYTE args_kinds_Input_AccessKeyDisplayDismissedEventArgs[] = { ARG_VALUE, ARG_VALUE };
++static const struct args_class *const args_autos_Input_AccessKeyDisplayDismissedEventArgs[] = { NULL, NULL };
++const struct args_class args_class_Input_AccessKeyDisplayDismissedEventArgs = { L"Windows.UI.Xaml.Input.AccessKeyDisplayDismissedEventArgs", 1, args_iids_Input_AccessKeyDisplayDismissedEventArgs, args_vtbls_Input_AccessKeyDisplayDismissedEventArgs, 2, args_names_Input_AccessKeyDisplayDismissedEventArgs, args_kinds_Input_AccessKeyDisplayDismissedEventArgs, args_autos_Input_AccessKeyDisplayDismissedEventArgs };
++
++static const GUID *const args_iids_Input_AccessKeyInvokedEventArgs[] = { &IID_args_Input_IAccessKeyInvokedEventArgs };
++static const void *const *const args_vtbls_Input_AccessKeyInvokedEventArgs[] = { args_vtbl_Input_AccessKeyInvokedEventArgs_Input_IAccessKeyInvokedEventArgs };
++static const WCHAR *const args_names_Input_AccessKeyInvokedEventArgs[] = { L"Handled", L"HasPosition", L"Completed" };
++static const BYTE args_kinds_Input_AccessKeyInvokedEventArgs[] = { ARG_VALUE, ARG_VALUE, ARG_VALUE };
++static const struct args_class *const args_autos_Input_AccessKeyInvokedEventArgs[] = { NULL, NULL, NULL };
++const struct args_class args_class_Input_AccessKeyInvokedEventArgs = { L"Windows.UI.Xaml.Input.AccessKeyInvokedEventArgs", 1, args_iids_Input_AccessKeyInvokedEventArgs, args_vtbls_Input_AccessKeyInvokedEventArgs, 3, args_names_Input_AccessKeyInvokedEventArgs, args_kinds_Input_AccessKeyInvokedEventArgs, args_autos_Input_AccessKeyInvokedEventArgs };
++
++static const GUID *const args_iids_Input_GettingFocusEventArgs[] = { &IID_args_Input_IGettingFocusEventArgs, &IID_args_Input_IGettingFocusEventArgs2, &IID_args_Input_IGettingFocusEventArgs3, &IID_args_IRoutedEventArgs };
++static const void *const *const args_vtbls_Input_GettingFocusEventArgs[] = { args_vtbl_Input_GettingFocusEventArgs_Input_IGettingFocusEventArgs, args_vtbl_Input_GettingFocusEventArgs_Input_IGettingFocusEventArgs2, args_vtbl_Input_GettingFocusEventArgs_Input_IGettingFocusEventArgs3, args_vtbl_Input_GettingFocusEventArgs_IRoutedEventArgs };
++static const WCHAR *const args_names_Input_GettingFocusEventArgs[] = { L"OldFocusedElement", L"NewFocusedElement", L"FocusState", L"Direction", L"Handled", L"InputDevice", L"Cancel", L"CorrelationId", L"OriginalSource", L"HasPosition", L"Completed" };
++static const BYTE args_kinds_Input_GettingFocusEventArgs[] = { ARG_OBJECT, ARG_OBJECT, ARG_VALUE, ARG_VALUE, ARG_VALUE, ARG_VALUE, ARG_VALUE, ARG_VALUE, ARG_OBJECT, ARG_VALUE, ARG_VALUE };
++static const struct args_class *const args_autos_Input_GettingFocusEventArgs[] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
++const struct args_class args_class_Input_GettingFocusEventArgs = { L"Windows.UI.Xaml.Input.GettingFocusEventArgs", 4, args_iids_Input_GettingFocusEventArgs, args_vtbls_Input_GettingFocusEventArgs, 11, args_names_Input_GettingFocusEventArgs, args_kinds_Input_GettingFocusEventArgs, args_autos_Input_GettingFocusEventArgs };
++
++static const GUID *const args_iids_Input_LosingFocusEventArgs[] = { &IID_args_Input_ILosingFocusEventArgs, &IID_args_Input_ILosingFocusEventArgs2, &IID_args_Input_ILosingFocusEventArgs3, &IID_args_IRoutedEventArgs };
++static const void *const *const args_vtbls_Input_LosingFocusEventArgs[] = { args_vtbl_Input_LosingFocusEventArgs_Input_ILosingFocusEventArgs, args_vtbl_Input_LosingFocusEventArgs_Input_ILosingFocusEventArgs2, args_vtbl_Input_LosingFocusEventArgs_Input_ILosingFocusEventArgs3, args_vtbl_Input_LosingFocusEventArgs_IRoutedEventArgs };
++static const WCHAR *const args_names_Input_LosingFocusEventArgs[] = { L"OldFocusedElement", L"NewFocusedElement", L"FocusState", L"Direction", L"Handled", L"InputDevice", L"Cancel", L"CorrelationId", L"OriginalSource", L"HasPosition", L"Completed" };
++static const BYTE args_kinds_Input_LosingFocusEventArgs[] = { ARG_OBJECT, ARG_OBJECT, ARG_VALUE, ARG_VALUE, ARG_VALUE, ARG_VALUE, ARG_VALUE, ARG_VALUE, ARG_OBJECT, ARG_VALUE, ARG_VALUE };
++static const struct args_class *const args_autos_Input_LosingFocusEventArgs[] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
++const struct args_class args_class_Input_LosingFocusEventArgs = { L"Windows.UI.Xaml.Input.LosingFocusEventArgs", 4, args_iids_Input_LosingFocusEventArgs, args_vtbls_Input_LosingFocusEventArgs, 11, args_names_Input_LosingFocusEventArgs, args_kinds_Input_LosingFocusEventArgs, args_autos_Input_LosingFocusEventArgs };
++
++static const GUID *const args_iids_Input_NoFocusCandidateFoundEventArgs[] = { &IID_args_Input_INoFocusCandidateFoundEventArgs, &IID_args_IRoutedEventArgs };
++static const void *const *const args_vtbls_Input_NoFocusCandidateFoundEventArgs[] = { args_vtbl_Input_NoFocusCandidateFoundEventArgs_Input_INoFocusCandidateFoundEventArgs, args_vtbl_Input_NoFocusCandidateFoundEventArgs_IRoutedEventArgs };
++static const WCHAR *const args_names_Input_NoFocusCandidateFoundEventArgs[] = { L"Direction", L"Handled", L"InputDevice", L"OriginalSource", L"HasPosition", L"Completed" };
++static const BYTE args_kinds_Input_NoFocusCandidateFoundEventArgs[] = { ARG_VALUE, ARG_VALUE, ARG_VALUE, ARG_OBJECT, ARG_VALUE, ARG_VALUE };
++static const struct args_class *const args_autos_Input_NoFocusCandidateFoundEventArgs[] = { NULL, NULL, NULL, NULL, NULL, NULL };
++const struct args_class args_class_Input_NoFocusCandidateFoundEventArgs = { L"Windows.UI.Xaml.Input.NoFocusCandidateFoundEventArgs", 2, args_iids_Input_NoFocusCandidateFoundEventArgs, args_vtbls_Input_NoFocusCandidateFoundEventArgs, 6, args_names_Input_NoFocusCandidateFoundEventArgs, args_kinds_Input_NoFocusCandidateFoundEventArgs, args_autos_Input_NoFocusCandidateFoundEventArgs };
++
++static const GUID *const args_iids_Input_CharacterReceivedRoutedEventArgs[] = { &IID_args_Input_ICharacterReceivedRoutedEventArgs, &IID_args_IRoutedEventArgs };
++static const void *const *const args_vtbls_Input_CharacterReceivedRoutedEventArgs[] = { args_vtbl_Input_CharacterReceivedRoutedEventArgs_Input_ICharacterReceivedRoutedEventArgs, args_vtbl_Input_CharacterReceivedRoutedEventArgs_IRoutedEventArgs };
++static const WCHAR *const args_names_Input_CharacterReceivedRoutedEventArgs[] = { L"Character", L"KeyStatus", L"Handled", L"OriginalSource", L"HasPosition", L"Completed" };
++static const BYTE args_kinds_Input_CharacterReceivedRoutedEventArgs[] = { ARG_VALUE, ARG_VALUE, ARG_VALUE, ARG_OBJECT, ARG_VALUE, ARG_VALUE };
++static const struct args_class *const args_autos_Input_CharacterReceivedRoutedEventArgs[] = { NULL, NULL, NULL, NULL, NULL, NULL };
++const struct args_class args_class_Input_CharacterReceivedRoutedEventArgs = { L"Windows.UI.Xaml.Input.CharacterReceivedRoutedEventArgs", 2, args_iids_Input_CharacterReceivedRoutedEventArgs, args_vtbls_Input_CharacterReceivedRoutedEventArgs, 6, args_names_Input_CharacterReceivedRoutedEventArgs, args_kinds_Input_CharacterReceivedRoutedEventArgs, args_autos_Input_CharacterReceivedRoutedEventArgs };
++
++static const GUID *const args_iids_Input_ProcessKeyboardAcceleratorEventArgs[] = { &IID_args_Input_IProcessKeyboardAcceleratorEventArgs };
++static const void *const *const args_vtbls_Input_ProcessKeyboardAcceleratorEventArgs[] = { args_vtbl_Input_ProcessKeyboardAcceleratorEventArgs_Input_IProcessKeyboardAcceleratorEventArgs };
++static const WCHAR *const args_names_Input_ProcessKeyboardAcceleratorEventArgs[] = { L"Key", L"Modifiers", L"Handled", L"HasPosition", L"Completed" };
++static const BYTE args_kinds_Input_ProcessKeyboardAcceleratorEventArgs[] = { ARG_VALUE, ARG_VALUE, ARG_VALUE, ARG_VALUE, ARG_VALUE };
++static const struct args_class *const args_autos_Input_ProcessKeyboardAcceleratorEventArgs[] = { NULL, NULL, NULL, NULL, NULL };
++const struct args_class args_class_Input_ProcessKeyboardAcceleratorEventArgs = { L"Windows.UI.Xaml.Input.ProcessKeyboardAcceleratorEventArgs", 1, args_iids_Input_ProcessKeyboardAcceleratorEventArgs, args_vtbls_Input_ProcessKeyboardAcceleratorEventArgs, 5, args_names_Input_ProcessKeyboardAcceleratorEventArgs, args_kinds_Input_ProcessKeyboardAcceleratorEventArgs, args_autos_Input_ProcessKeyboardAcceleratorEventArgs };
++
++static const GUID *const args_iids_BringIntoViewRequestedEventArgs[] = { &IID_args_IBringIntoViewRequestedEventArgs, &IID_args_IRoutedEventArgs };
++static const void *const *const args_vtbls_BringIntoViewRequestedEventArgs[] = { args_vtbl_BringIntoViewRequestedEventArgs_IBringIntoViewRequestedEventArgs, args_vtbl_BringIntoViewRequestedEventArgs_IRoutedEventArgs };
++static const WCHAR *const args_names_BringIntoViewRequestedEventArgs[] = { L"TargetElement", L"AnimationDesired", L"TargetRect", L"HorizontalAlignmentRatio", L"VerticalAlignmentRatio", L"HorizontalOffset", L"VerticalOffset", L"Handled", L"OriginalSource", L"HasPosition", L"Completed" };
++static const BYTE args_kinds_BringIntoViewRequestedEventArgs[] = { ARG_OBJECT, ARG_VALUE, ARG_VALUE, ARG_VALUE, ARG_VALUE, ARG_VALUE, ARG_VALUE, ARG_VALUE, ARG_OBJECT, ARG_VALUE, ARG_VALUE };
++static const struct args_class *const args_autos_BringIntoViewRequestedEventArgs[] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
++const struct args_class args_class_BringIntoViewRequestedEventArgs = { L"Windows.UI.Xaml.BringIntoViewRequestedEventArgs", 2, args_iids_BringIntoViewRequestedEventArgs, args_vtbls_BringIntoViewRequestedEventArgs, 11, args_names_BringIntoViewRequestedEventArgs, args_kinds_BringIntoViewRequestedEventArgs, args_autos_BringIntoViewRequestedEventArgs };
++
++static const GUID *const args_iids_DragEventArgs[] = { &IID_args_IDragEventArgs, &IID_args_IDragEventArgs2, &IID_args_IDragEventArgs3, &IID_args_IRoutedEventArgs };
++static const void *const *const args_vtbls_DragEventArgs[] = { args_vtbl_DragEventArgs_IDragEventArgs, args_vtbl_DragEventArgs_IDragEventArgs2, args_vtbl_DragEventArgs_IDragEventArgs3, args_vtbl_DragEventArgs_IRoutedEventArgs };
++static const WCHAR *const args_names_DragEventArgs[] = { L"Handled", L"Data", L"Position", L"DataView", L"DragUIOverride", L"Modifiers", L"AcceptedOperation", L"AllowedOperations", L"OriginalSource", L"HasPosition", L"Completed" };
++static const BYTE args_kinds_DragEventArgs[] = { ARG_VALUE, ARG_OBJECT, ARG_VALUE, ARG_OBJECT, ARG_OBJECT, ARG_VALUE, ARG_VALUE, ARG_VALUE, ARG_OBJECT, ARG_VALUE, ARG_VALUE };
++static const struct args_class *const args_autos_DragEventArgs[] = { NULL, NULL, NULL, NULL, &args_class_DragUIOverride, NULL, NULL, NULL, NULL, NULL, NULL };
++const struct args_class args_class_DragEventArgs = { L"Windows.UI.Xaml.DragEventArgs", 4, args_iids_DragEventArgs, args_vtbls_DragEventArgs, 11, args_names_DragEventArgs, args_kinds_DragEventArgs, args_autos_DragEventArgs };
++
++static const GUID *const args_iids_DragStartingEventArgs[] = { &IID_args_IDragStartingEventArgs, &IID_args_IDragStartingEventArgs2, &IID_args_IRoutedEventArgs };
++static const void *const *const args_vtbls_DragStartingEventArgs[] = { args_vtbl_DragStartingEventArgs_IDragStartingEventArgs, args_vtbl_DragStartingEventArgs_IDragStartingEventArgs2, args_vtbl_DragStartingEventArgs_IRoutedEventArgs };
++static const WCHAR *const args_names_DragStartingEventArgs[] = { L"Cancel", L"Data", L"DragUI", L"Position", L"AllowedOperations", L"OriginalSource", L"HasPosition", L"Completed" };
++static const BYTE args_kinds_DragStartingEventArgs[] = { ARG_VALUE, ARG_OBJECT, ARG_OBJECT, ARG_VALUE, ARG_VALUE, ARG_OBJECT, ARG_VALUE, ARG_VALUE };
++static const struct args_class *const args_autos_DragStartingEventArgs[] = { NULL, NULL, &args_class_DragUI, NULL, NULL, NULL, NULL, NULL };
++const struct args_class args_class_DragStartingEventArgs = { L"Windows.UI.Xaml.DragStartingEventArgs", 3, args_iids_DragStartingEventArgs, args_vtbls_DragStartingEventArgs, 8, args_names_DragStartingEventArgs, args_kinds_DragStartingEventArgs, args_autos_DragStartingEventArgs };
++
++static const GUID *const args_iids_DropCompletedEventArgs[] = { &IID_args_IDropCompletedEventArgs, &IID_args_IRoutedEventArgs };
++static const void *const *const args_vtbls_DropCompletedEventArgs[] = { args_vtbl_DropCompletedEventArgs_IDropCompletedEventArgs, args_vtbl_DropCompletedEventArgs_IRoutedEventArgs };
++static const WCHAR *const args_names_DropCompletedEventArgs[] = { L"DropResult", L"OriginalSource", L"HasPosition", L"Completed" };
++static const BYTE args_kinds_DropCompletedEventArgs[] = { ARG_VALUE, ARG_OBJECT, ARG_VALUE, ARG_VALUE };
++static const struct args_class *const args_autos_DropCompletedEventArgs[] = { NULL, NULL, NULL, NULL };
++const struct args_class args_class_DropCompletedEventArgs = { L"Windows.UI.Xaml.DropCompletedEventArgs", 2, args_iids_DropCompletedEventArgs, args_vtbls_DropCompletedEventArgs, 4, args_names_DropCompletedEventArgs, args_kinds_DropCompletedEventArgs, args_autos_DropCompletedEventArgs };
++
++static const GUID *const args_iids_DragUI[] = { &IID_args_IDragUI };
++static const void *const *const args_vtbls_DragUI[] = { args_vtbl_DragUI_IDragUI };
++static const WCHAR *const args_names_DragUI[] = { L"HasPosition", L"Completed" };
++static const BYTE args_kinds_DragUI[] = { ARG_VALUE, ARG_VALUE };
++static const struct args_class *const args_autos_DragUI[] = { NULL, NULL };
++const struct args_class args_class_DragUI = { L"Windows.UI.Xaml.DragUI", 1, args_iids_DragUI, args_vtbls_DragUI, 2, args_names_DragUI, args_kinds_DragUI, args_autos_DragUI };
++
++static const GUID *const args_iids_DragUIOverride[] = { &IID_args_IDragUIOverride };
++static const void *const *const args_vtbls_DragUIOverride[] = { args_vtbl_DragUIOverride_IDragUIOverride };
++static const WCHAR *const args_names_DragUIOverride[] = { L"Caption", L"IsContentVisible", L"IsCaptionVisible", L"IsGlyphVisible", L"HasPosition", L"Completed" };
++static const BYTE args_kinds_DragUIOverride[] = { ARG_STRING, ARG_VALUE, ARG_VALUE, ARG_VALUE, ARG_VALUE, ARG_VALUE };
++static const struct args_class *const args_autos_DragUIOverride[] = { NULL, NULL, NULL, NULL, NULL, NULL };
++const struct args_class args_class_DragUIOverride = { L"Windows.UI.Xaml.DragUIOverride", 1, args_iids_DragUIOverride, args_vtbls_DragUIOverride, 6, args_names_DragUIOverride, args_kinds_DragUIOverride, args_autos_DragUIOverride };
++
++static const GUID *const args_iids_RoutedEventArgs[] = { &IID_args_IRoutedEventArgs };
++static const void *const *const args_vtbls_RoutedEventArgs[] = { args_vtbl_RoutedEventArgs_IRoutedEventArgs };
++static const WCHAR *const args_names_RoutedEventArgs[] = { L"OriginalSource", L"HasPosition", L"Completed" };
++static const BYTE args_kinds_RoutedEventArgs[] = { ARG_OBJECT, ARG_VALUE, ARG_VALUE };
++static const struct args_class *const args_autos_RoutedEventArgs[] = { NULL, NULL, NULL };
++const struct args_class args_class_RoutedEventArgs = { L"Windows.UI.Xaml.RoutedEventArgs", 1, args_iids_RoutedEventArgs, args_vtbls_RoutedEventArgs, 3, args_names_RoutedEventArgs, args_kinds_RoutedEventArgs, args_autos_RoutedEventArgs };
++
++const struct args_class *const args_classes[] =
++{
++    &args_class_Input_HoldingRoutedEventArgs,
++    &args_class_Input_ManipulationStartingRoutedEventArgs,
++    &args_class_Input_ManipulationStartedRoutedEventArgs,
++    &args_class_Input_ManipulationDeltaRoutedEventArgs,
++    &args_class_Input_ManipulationInertiaStartingRoutedEventArgs,
++    &args_class_Input_ManipulationCompletedRoutedEventArgs,
++    &args_class_Input_InertiaTranslationBehavior,
++    &args_class_Input_InertiaRotationBehavior,
++    &args_class_Input_InertiaExpansionBehavior,
++    &args_class_Input_ContextRequestedEventArgs,
++    &args_class_Input_AccessKeyDisplayRequestedEventArgs,
++    &args_class_Input_AccessKeyDisplayDismissedEventArgs,
++    &args_class_Input_AccessKeyInvokedEventArgs,
++    &args_class_Input_GettingFocusEventArgs,
++    &args_class_Input_LosingFocusEventArgs,
++    &args_class_Input_NoFocusCandidateFoundEventArgs,
++    &args_class_Input_CharacterReceivedRoutedEventArgs,
++    &args_class_Input_ProcessKeyboardAcceleratorEventArgs,
++    &args_class_BringIntoViewRequestedEventArgs,
++    &args_class_DragEventArgs,
++    &args_class_DragStartingEventArgs,
++    &args_class_DropCompletedEventArgs,
++    &args_class_DragUI,
++    &args_class_DragUIOverride,
++    &args_class_RoutedEventArgs,
++    NULL
++};
+diff --git a/dlls/windows.ui.xaml/element.c b/dlls/windows.ui.xaml/element.c
+--- a/dlls/windows.ui.xaml/element.c
++++ b/dlls/windows.ui.xaml/element.c
+@@ -99,6 +99,7 @@ static ULONG WINAPI inner_Release( IInspectable *iface )
+     {
+         xaml_weak_source_free( &impl->weak );
+         element_ext_free( impl );
++        element_events_free( impl );
+         if (impl->default_style_key) IInspectable_Release( impl->default_style_key );
+         if (impl->default_style_uri) IUriRuntimeClass_Release( impl->default_style_uri );
+         dp_store_free( &impl->IDependencyObject_iface );
+@@ -296,16 +297,16 @@ static HRESULT WINAPI uielement_UpdateLayout( IUIElement *iface )
+ 
+ static HRESULT WINAPI uielement_get_AllowDrop(IUIElement *iface, boolean *value)
+ {
+-    TRACE( "iface %p: default.\n", iface );
++    TRACE( "iface %p.\n", iface );
+     if (!value) return E_POINTER;
+-    memset( value, 0, sizeof(*value) );
++    *value = !!element_dp_int( impl_from_IUIElement( iface ), L"UIElement", L"AllowDrop", FALSE );
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI uielement_put_AllowDrop(IUIElement *iface, boolean value)
+ {
+-    FIXME( "iface %p: ignored.\n", iface );
+-    return S_OK;
++    TRACE( "iface %p, value %d.\n", iface, value );
++    return element_dp_set_int( impl_from_IUIElement( iface ), L"UIElement", L"AllowDrop", value, TRUE );
+ }
+ 
+ static HRESULT WINAPI uielement_get_Clip(IUIElement *iface, __x_ABI_CWindows_CUI_CXaml_CMedia_CIRectangleGeometry **value)
+@@ -476,16 +477,17 @@ static HRESULT WINAPI uielement_put_IsHoldingEnabled(IUIElement *iface, boolean
+ 
+ static HRESULT WINAPI uielement_get_ManipulationMode(IUIElement *iface, __x_ABI_CWindows_CUI_CXaml_CInput_CManipulationModes *value)
+ {
+-    TRACE( "iface %p: default.\n", iface );
++    TRACE( "iface %p.\n", iface );
+     if (!value) return E_POINTER;
+-    *value = 1; /* System */
++    *value = element_dp_int( impl_from_IUIElement( iface ), L"UIElement", L"ManipulationMode", 0x10000 /* System */ );
+     return S_OK;
+ }
+ 
++/* gestures.c raises the manipulation events on elements with a mode other than System */
+ static HRESULT WINAPI uielement_put_ManipulationMode(IUIElement *iface, __x_ABI_CWindows_CUI_CXaml_CInput_CManipulationModes value)
+ {
+-    FIXME( "iface %p: ignored.\n", iface );
+-    return S_OK;
++    TRACE( "iface %p, value %#x.\n", iface, value );
++    return element_dp_set_int( impl_from_IUIElement( iface ), L"UIElement", L"ManipulationMode", value, FALSE );
+ }
+ 
+ static HRESULT WINAPI uielement_get_PointerCaptures(IUIElement *iface, __FIVectorView_1_Windows__CUI__CXaml__CInput__CPointer **value)
+@@ -542,54 +544,42 @@ static HRESULT WINAPI uielement_remove_LostFocus(IUIElement *iface, EventRegistr
+ 
+ static HRESULT WINAPI uielement_add_DragEnter(IUIElement *iface, __x_ABI_CWindows_CUI_CXaml_CIDragEventHandler *handler, EventRegistrationToken *value)
+ {
+-    FIXME( "iface %p: handler kept but never raised.\n", iface );
+-    if (!value) return E_POINTER;
+-    value->value = 0x6576;
+-    return S_OK;
++    return element_event_add( impl_from_IUIElement( iface ), L"DragEnter", (IUnknown *)handler, value );
+ }
+ 
+ static HRESULT WINAPI uielement_remove_DragEnter(IUIElement *iface, EventRegistrationToken token)
+ {
+-    return S_OK;
++    return element_event_remove( impl_from_IUIElement( iface ), L"DragEnter", token );
+ }
+ 
+ static HRESULT WINAPI uielement_add_DragLeave(IUIElement *iface, __x_ABI_CWindows_CUI_CXaml_CIDragEventHandler *handler, EventRegistrationToken *value)
+ {
+-    FIXME( "iface %p: handler kept but never raised.\n", iface );
+-    if (!value) return E_POINTER;
+-    value->value = 0x6576;
+-    return S_OK;
++    return element_event_add( impl_from_IUIElement( iface ), L"DragLeave", (IUnknown *)handler, value );
+ }
+ 
+ static HRESULT WINAPI uielement_remove_DragLeave(IUIElement *iface, EventRegistrationToken token)
+ {
+-    return S_OK;
++    return element_event_remove( impl_from_IUIElement( iface ), L"DragLeave", token );
+ }
+ 
+ static HRESULT WINAPI uielement_add_DragOver(IUIElement *iface, __x_ABI_CWindows_CUI_CXaml_CIDragEventHandler *handler, EventRegistrationToken *value)
+ {
+-    FIXME( "iface %p: handler kept but never raised.\n", iface );
+-    if (!value) return E_POINTER;
+-    value->value = 0x6576;
+-    return S_OK;
++    return element_event_add( impl_from_IUIElement( iface ), L"DragOver", (IUnknown *)handler, value );
+ }
+ 
+ static HRESULT WINAPI uielement_remove_DragOver(IUIElement *iface, EventRegistrationToken token)
+ {
+-    return S_OK;
++    return element_event_remove( impl_from_IUIElement( iface ), L"DragOver", token );
+ }
+ 
+ static HRESULT WINAPI uielement_add_Drop(IUIElement *iface, __x_ABI_CWindows_CUI_CXaml_CIDragEventHandler *handler, EventRegistrationToken *value)
+ {
+-    FIXME( "iface %p: handler kept but never raised.\n", iface );
+-    if (!value) return E_POINTER;
+-    value->value = 0x6576;
+-    return S_OK;
++    return element_event_add( impl_from_IUIElement( iface ), L"Drop", (IUnknown *)handler, value );
+ }
+ 
+ static HRESULT WINAPI uielement_remove_Drop(IUIElement *iface, EventRegistrationToken token)
+ {
+-    return S_OK;
++    return element_event_remove( impl_from_IUIElement( iface ), L"Drop", token );
+ }
+ 
+ static HRESULT WINAPI uielement_add_PointerPressed(IUIElement *iface, __x_ABI_CWindows_CUI_CXaml_CInput_CIPointerEventHandler *handler, EventRegistrationToken *value)
+@@ -704,15 +694,12 @@ static HRESULT WINAPI uielement_remove_DoubleTapped(IUIElement *iface, EventRegi
+ 
+ static HRESULT WINAPI uielement_add_Holding(IUIElement *iface, __x_ABI_CWindows_CUI_CXaml_CInput_CIHoldingEventHandler *handler, EventRegistrationToken *value)
+ {
+-    FIXME( "iface %p: handler kept but never raised.\n", iface );
+-    if (!value) return E_POINTER;
+-    value->value = 0x6576;
+-    return S_OK;
++    return element_event_add( impl_from_IUIElement( iface ), L"Holding", (IUnknown *)handler, value );
+ }
+ 
+ static HRESULT WINAPI uielement_remove_Holding(IUIElement *iface, EventRegistrationToken token)
+ {
+-    return S_OK;
++    return element_event_remove( impl_from_IUIElement( iface ), L"Holding", token );
+ }
+ 
+ static HRESULT WINAPI uielement_add_RightTapped(IUIElement *iface, __x_ABI_CWindows_CUI_CXaml_CInput_CIRightTappedEventHandler *handler, EventRegistrationToken *value)
+@@ -728,67 +715,52 @@ static HRESULT WINAPI uielement_remove_RightTapped(IUIElement *iface, EventRegis
+ 
+ static HRESULT WINAPI uielement_add_ManipulationStarting(IUIElement *iface, __x_ABI_CWindows_CUI_CXaml_CInput_CIManipulationStartingEventHandler *handler, EventRegistrationToken *value)
+ {
+-    FIXME( "iface %p: handler kept but never raised.\n", iface );
+-    if (!value) return E_POINTER;
+-    value->value = 0x6576;
+-    return S_OK;
++    return element_event_add( impl_from_IUIElement( iface ), L"ManipulationStarting", (IUnknown *)handler, value );
+ }
+ 
+ static HRESULT WINAPI uielement_remove_ManipulationStarting(IUIElement *iface, EventRegistrationToken token)
+ {
+-    return S_OK;
++    return element_event_remove( impl_from_IUIElement( iface ), L"ManipulationStarting", token );
+ }
+ 
+ static HRESULT WINAPI uielement_add_ManipulationInertiaStarting(IUIElement *iface, __x_ABI_CWindows_CUI_CXaml_CInput_CIManipulationInertiaStartingEventHandler *handler, EventRegistrationToken *value)
+ {
+-    FIXME( "iface %p: handler kept but never raised.\n", iface );
+-    if (!value) return E_POINTER;
+-    value->value = 0x6576;
+-    return S_OK;
++    return element_event_add( impl_from_IUIElement( iface ), L"ManipulationInertiaStarting", (IUnknown *)handler, value );
+ }
+ 
+ static HRESULT WINAPI uielement_remove_ManipulationInertiaStarting(IUIElement *iface, EventRegistrationToken token)
+ {
+-    return S_OK;
++    return element_event_remove( impl_from_IUIElement( iface ), L"ManipulationInertiaStarting", token );
+ }
+ 
+ static HRESULT WINAPI uielement_add_ManipulationStarted(IUIElement *iface, __x_ABI_CWindows_CUI_CXaml_CInput_CIManipulationStartedEventHandler *handler, EventRegistrationToken *value)
+ {
+-    FIXME( "iface %p: handler kept but never raised.\n", iface );
+-    if (!value) return E_POINTER;
+-    value->value = 0x6576;
+-    return S_OK;
++    return element_event_add( impl_from_IUIElement( iface ), L"ManipulationStarted", (IUnknown *)handler, value );
+ }
+ 
+ static HRESULT WINAPI uielement_remove_ManipulationStarted(IUIElement *iface, EventRegistrationToken token)
+ {
+-    return S_OK;
++    return element_event_remove( impl_from_IUIElement( iface ), L"ManipulationStarted", token );
+ }
+ 
+ static HRESULT WINAPI uielement_add_ManipulationDelta(IUIElement *iface, __x_ABI_CWindows_CUI_CXaml_CInput_CIManipulationDeltaEventHandler *handler, EventRegistrationToken *value)
+ {
+-    FIXME( "iface %p: handler kept but never raised.\n", iface );
+-    if (!value) return E_POINTER;
+-    value->value = 0x6576;
+-    return S_OK;
++    return element_event_add( impl_from_IUIElement( iface ), L"ManipulationDelta", (IUnknown *)handler, value );
+ }
+ 
+ static HRESULT WINAPI uielement_remove_ManipulationDelta(IUIElement *iface, EventRegistrationToken token)
+ {
+-    return S_OK;
++    return element_event_remove( impl_from_IUIElement( iface ), L"ManipulationDelta", token );
+ }
+ 
+ static HRESULT WINAPI uielement_add_ManipulationCompleted(IUIElement *iface, __x_ABI_CWindows_CUI_CXaml_CInput_CIManipulationCompletedEventHandler *handler, EventRegistrationToken *value)
+ {
+-    FIXME( "iface %p: handler kept but never raised.\n", iface );
+-    if (!value) return E_POINTER;
+-    value->value = 0x6576;
+-    return S_OK;
++    return element_event_add( impl_from_IUIElement( iface ), L"ManipulationCompleted", (IUnknown *)handler, value );
+ }
+ 
+ static HRESULT WINAPI uielement_remove_ManipulationCompleted(IUIElement *iface, EventRegistrationToken token)
+ {
+-    return S_OK;
++    return element_event_remove( impl_from_IUIElement( iface ), L"ManipulationCompleted", token );
+ }
+ 
+ /* The layout pass of the panel whose MeasureOverride or ArrangeOverride is running: what the app's calls to
+@@ -900,7 +872,7 @@ static struct routed_event routed_events[] =
+     ROUTED_EVENT( ManipulationStarting ), ROUTED_EVENT( ManipulationInertiaStarting ), ROUTED_EVENT( ManipulationStarted ),
+     ROUTED_EVENT( ManipulationDelta ), ROUTED_EVENT( ManipulationCompleted ), ROUTED_EVENT( DragEnter ),
+     ROUTED_EVENT( DragLeave ), ROUTED_EVENT( DragOver ), ROUTED_EVENT( Drop ),
+-    /* IUIElement8's: kept for AddHandler, never raised */
++    /* IUIElement4's and IUIElement8's: kept by name */
+     { { &routed_event_vtbl }, L"BringIntoViewRequested" }, { { &routed_event_vtbl }, L"ContextRequested" },
+ };
+ #undef ROUTED_EVENT
+@@ -962,7 +934,11 @@ static HRESULT WINAPI uielement_AddHandler(IUIElement *iface, __x_ABI_CWindows_C
+            handler, handledEventsToo );
+ 
+     if (!event || !handler) return E_INVALIDARG;
+-    if (!event->add) return S_OK;
++    if (!event->add)   /* IUIElement4's ContextRequested, IUIElement8's BringIntoViewRequested: kept by name */
++    {
++        EventRegistrationToken token;
++        return element_event_add( impl_from_IUIElement( iface ), event->name, (IUnknown *)handler, &token );
++    }
+     if (!(added = calloc( 1, sizeof(*added) ))) return E_OUTOFMEMORY;
+     if (FAILED(hr = (*(add_handler_fn *)((char *)iface->lpVtbl + event->add))( iface, handler, &added->token )))
+     {
+@@ -995,7 +971,12 @@ static HRESULT WINAPI uielement_RemoveHandler(IUIElement *iface, __x_ABI_CWindow
+         break;
+     }
+     LeaveCriticalSection( &added_handlers_cs );
+-    if (!found) return S_OK;
++    if (!found)
++    {
++        /* the tokens of these weren't kept: by handler */
++        if (!event->add) element_event_remove_handler( impl_from_IUIElement( iface ), event->name, (IUnknown *)handler );
++        return S_OK;
++    }
+     (*(remove_handler_fn *)((char *)iface->lpVtbl + event->remove))( iface, found->token );
+     free( found );
+     return S_OK;
+diff --git a/dlls/windows.ui.xaml/element_ext.c b/dlls/windows.ui.xaml/element_ext.c
+--- a/dlls/windows.ui.xaml/element_ext.c
++++ b/dlls/windows.ui.xaml/element_ext.c
+@@ -16,6 +16,7 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
++#include <math.h>
+ #include "private.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(xaml);
+@@ -108,6 +109,28 @@ static HRESULT WINAPI uielement4_put_AccessKey( IUIElement4 *iface, HSTRING valu
+     return WindowsDuplicateString( value, &impl->access_key );
+ }
+ 
++static struct xaml_element *element_from_ext_iface( void *iface );
++
++/* an event kept by name (uievents.c) */
++#define UI_EVENT( pfx, Name ) \
++    static HRESULT WINAPI pfx##_add_##Name( void *iface, IUnknown *handler, EventRegistrationToken *token ) \
++    { return element_event_add( element_from_ext_iface( iface ), L ## #Name, handler, token ); } \
++    static HRESULT WINAPI pfx##_remove_##Name( void *iface, EventRegistrationToken token ) \
++    { return element_event_remove( element_from_ext_iface( iface ), L ## #Name, token ); }
++
++UI_EVENT( uielement4, ContextRequested )
++UI_EVENT( uielement4, ContextCanceled )
++UI_EVENT( uielement4, AccessKeyDisplayRequested )
++UI_EVENT( uielement4, AccessKeyDisplayDismissed )
++UI_EVENT( uielement4, AccessKeyInvoked )
++UI_EVENT( uielement5, GettingFocus )
++UI_EVENT( uielement5, LosingFocus )
++UI_EVENT( uielement5, NoFocusCandidateFound )
++UI_EVENT( uielement7, CharacterReceived )
++UI_EVENT( uielement7, ProcessKeyboardAccelerators )
++UI_EVENT( uielement7, PreviewKeyDown )
++UI_EVENT( uielement7, PreviewKeyUp )
++
+ /* an event the element never raises: the handler is taken and not kept */
+ static HRESULT WINAPI ext_add_event( void *iface, IUnknown *handler, EventRegistrationToken *token )
+ {
+@@ -128,11 +151,11 @@ static const void *const uielement4_vtbl[] =
+     uielement4_get_IsAccessKeyScope, uielement4_put_IsAccessKeyScope,
+     uielement4_get_AccessKeyScopeOwner, uielement4_put_AccessKeyScopeOwner,
+     uielement4_get_AccessKey, uielement4_put_AccessKey,
+-    ext_add_event, ext_remove_event,   /* ContextRequested */
+-    ext_add_event, ext_remove_event,   /* ContextCanceled */
+-    ext_add_event, ext_remove_event,   /* AccessKeyDisplayRequested */
+-    ext_add_event, ext_remove_event,   /* AccessKeyDisplayDismissed */
+-    ext_add_event, ext_remove_event,   /* AccessKeyInvoked */
++    uielement4_add_ContextRequested, uielement4_remove_ContextRequested,
++    uielement4_add_ContextCanceled, uielement4_remove_ContextCanceled,
++    uielement4_add_AccessKeyDisplayRequested, uielement4_remove_AccessKeyDisplayRequested,
++    uielement4_add_AccessKeyDisplayDismissed, uielement4_remove_AccessKeyDisplayDismissed,
++    uielement4_add_AccessKeyInvoked, uielement4_remove_AccessKeyInvoked,
+ };
+ 
+ /* IUIElement5: focus navigation and key tip settings, kept; Lights is not implemented */
+@@ -194,8 +217,58 @@ static HRESULT WINAPI uielement5_put_KeyTipVerticalOffset( IUIElement5 *iface, d
+     return S_OK;
+ }
+ 
+-static HRESULT WINAPI uielement5_StartBringIntoView( IUIElement5 *iface ) { return S_OK; }
+-static HRESULT WINAPI uielement5_StartBringIntoViewWithOptions( IUIElement5 *iface, void *options ) { return S_OK; }
++/* BringIntoViewRequested from the element up; unhandled, the ScrollViewers around it scroll its rect into view */
++void element_bring_into_view( struct xaml_element *element, IBringIntoViewOptions *options )
++{
++    Rect rect = { 0, 0, element->bounds.width, element->bounds.height };
++    boolean animate = TRUE;
++    IReference_Rect *target;
++    IInspectable *args;
++    double nan = NAN;
++    BOOL handled = FALSE;
++
++    if (options)
++    {
++        IBringIntoViewOptions_get_AnimationDesired( options, &animate );
++        if (SUCCEEDED(IBringIntoViewOptions_get_TargetRect( options, &target )) && target)
++        {
++            IReference_Rect_get_Value( target, &rect );
++            IReference_Rect_Release( target );
++        }
++    }
++    if (element_event_listened( element, L"BringIntoViewRequested", TRUE ) &&
++        (args = args_new( L"Windows.UI.Xaml.BringIntoViewRequestedEventArgs", element )))
++    {
++        args_set_object( args, L"TargetElement", element->outer );
++        args_set_bool( args, L"AnimationDesired", animate );
++        args_set( args, L"TargetRect", &rect, sizeof(rect) );
++        args_set( args, L"HorizontalAlignmentRatio", &nan, sizeof(nan) );
++        args_set( args, L"VerticalAlignmentRatio", &nan, sizeof(nan) );
++        handled = element_event_raise( element, L"BringIntoViewRequested", args, TRUE );
++        args_get( args, L"TargetRect", &rect, sizeof(rect) );   /* a handler may change it */
++        IInspectable_Release( args );
++    }
++    if (!handled)
++        scroll_bring_into_view( element, element->bounds.x + rect.X, element->bounds.y + rect.Y, rect.Width, rect.Height );
++}
++
++static HRESULT WINAPI uielement5_StartBringIntoView( IUIElement5 *iface )
++{
++    TRACE( "iface %p.\n", iface );
++    element_bring_into_view( impl_from_IUIElement5( iface ), NULL );
++    return S_OK;
++}
++
++static HRESULT WINAPI uielement5_StartBringIntoViewWithOptions( IUIElement5 *iface, void *options )
++{
++    IBringIntoViewOptions *opts = NULL;
++
++    TRACE( "iface %p, options %p.\n", iface, options );
++    if (options) IInspectable_QueryInterface( (IInspectable *)options, &IID_IBringIntoViewOptions, (void **)&opts );
++    element_bring_into_view( impl_from_IUIElement5( iface ), opts );
++    if (opts) IBringIntoViewOptions_Release( opts );
++    return S_OK;
++}
+ 
+ /* implements Windows.UI.Xaml.IUIElement5 */
+ static const void *const uielement5_vtbl[] =
+@@ -213,9 +286,9 @@ static const void *const uielement5_vtbl[] =
+     uielement5_get_XYFocusRightNavigationStrategy, uielement5_put_XYFocusRightNavigationStrategy,
+     uielement5_get_HighContrastAdjustment, uielement5_put_HighContrastAdjustment,
+     uielement5_get_TabFocusNavigation, uielement5_put_TabFocusNavigation,
+-    ext_add_event, ext_remove_event,   /* GettingFocus */
+-    ext_add_event, ext_remove_event,   /* LosingFocus */
+-    ext_add_event, ext_remove_event,   /* NoFocusCandidateFound */
++    uielement5_add_GettingFocus, uielement5_remove_GettingFocus,
++    uielement5_add_LosingFocus, uielement5_remove_LosingFocus,
++    uielement5_add_NoFocusCandidateFound, uielement5_remove_NoFocusCandidateFound,
+     uielement5_StartBringIntoView, uielement5_StartBringIntoViewWithOptions,
+ };
+ 
+@@ -250,13 +323,21 @@ static const void *const uielement7_vtbl[] =
+     uielement7_QueryInterface, uielement7_AddRef, uielement7_Release,
+     uielement7_GetIids, uielement7_GetRuntimeClassName, uielement7_GetTrustLevel,
+     uielement7_get_KeyboardAccelerators,
+-    ext_add_event, ext_remove_event,   /* CharacterReceived */
+-    ext_add_event, ext_remove_event,   /* ProcessKeyboardAccelerators */
+-    ext_add_event, ext_remove_event,   /* PreviewKeyDown */
+-    ext_add_event, ext_remove_event,   /* PreviewKeyUp */
++    uielement7_add_CharacterReceived, uielement7_remove_CharacterReceived,
++    uielement7_add_ProcessKeyboardAccelerators, uielement7_remove_ProcessKeyboardAccelerators,
++    uielement7_add_PreviewKeyDown, uielement7_remove_PreviewKeyDown,
++    uielement7_add_PreviewKeyUp, uielement7_remove_PreviewKeyUp,
+     uielement7_TryInvokeKeyboardAccelerator,
+ };
+ 
++static struct xaml_element *element_from_ext_iface( void *iface )
++{
++    const void *vtbl = *(const void **)iface;
++    if (vtbl == uielement4_vtbl) return impl_from_IUIElement4( iface );
++    if (vtbl == uielement5_vtbl) return impl_from_IUIElement5( iface );
++    return impl_from_IUIElement7( iface );
++}
++
+ void element_ext_init( struct xaml_element *element )
+ {
+     element->IUIElement4_iface.lpVtbl = (const void *)uielement4_vtbl;
+diff --git a/dlls/windows.ui.xaml/focus.c b/dlls/windows.ui.xaml/focus.c
+--- a/dlls/windows.ui.xaml/focus.c
++++ b/dlls/windows.ui.xaml/focus.c
+@@ -19,6 +19,10 @@
+ 
+ #include "private.h"
+ 
++#ifndef VK_GAMEPAD_MENU
++#define VK_GAMEPAD_MENU 0xcf
++#endif
++
+ WINE_DEFAULT_DEBUG_CHANNEL(xaml);
+ 
+ /* One element has the keyboard focus (referenced while it does). Elements whose ops have focusable() can take it:
+@@ -30,7 +34,9 @@ WINE_DEFAULT_DEBUG_CHANNEL(xaml);
+ 
+ static struct xaml_element *focused;
+ static FocusState focused_state = FocusState_Unfocused;
+-static struct event_list manager_got_focus, manager_lost_focus;
++static struct event_list manager_got_focus, manager_lost_focus, manager_getting_focus, manager_losing_focus;
++static FocusNavigationDirection move_direction = FocusNavigationDirection_None;   /* of the focus_move running */
++static BOOL in_focus_events;
+ 
+ struct xaml_element *focus_get(void)
+ {
+@@ -96,6 +102,84 @@ static void raise_manager_event( struct event_list *list )
+             IEventHandler_IInspectable_Invoke( (IEventHandler_IInspectable *)list->handlers[i], NULL, NULL );
+ }
+ 
++/* FocusInputDeviceKind from how the focus moves */
++static INT32 focus_device( FocusState state )
++{
++    switch (state)
++    {
++    case FocusState_Pointer: return 1;    /* Mouse */
++    case FocusState_Keyboard: return 4;   /* Keyboard */
++    default: return 0;                    /* None */
++    }
++}
++
++static void raise_manager_args( struct event_list *list, IInspectable *args )
++{
++    IUnknown **handlers;
++    UINT32 i, count;
++
++    if (!(count = list->count) || !(handlers = calloc( count, sizeof(*handlers) ))) return;
++    for (i = 0; i < count; i++) if ((handlers[i] = list->handlers[i])) IUnknown_AddRef( handlers[i] );
++    for (i = 0; i < count; i++)
++    {
++        if (!handlers[i]) continue;
++        IEventHandler_IInspectable_Invoke( (IEventHandler_IInspectable *)handlers[i], NULL, args );
++        IUnknown_Release( handlers[i] );
++    }
++    free( handlers );
++}
++
++/* LosingFocus on the old element and GettingFocus on the new one, before the focus moves: a handler can cancel the move
++ * (Cancel, TryCancel) or send the focus elsewhere (NewFocusedElement, TrySetNewFocusedElement). FALSE if cancelled. */
++static BOOL raise_focus_changing( struct xaml_element *old, struct xaml_element **element, FocusState state )
++{
++    static const WCHAR *const classes[2] = { L"Windows.UI.Xaml.Input.LosingFocusEventArgs", L"Windows.UI.Xaml.Input.GettingFocusEventArgs" };
++    static const WCHAR *const events[2] = { L"LosingFocus", L"GettingFocus" };
++    struct event_list *manager_lists[2] = { &manager_losing_focus, &manager_getting_focus };
++    struct xaml_element *target, *start;
++    IInspectable *args, *new_object;
++    BOOL ok = TRUE;
++    GUID correlation;
++    UINT32 i;
++
++    if (!element_event_listened( old, L"LosingFocus", TRUE ) && !element_event_listened( *element, L"GettingFocus", TRUE ) &&
++        !manager_losing_focus.count && !manager_getting_focus.count)
++        return TRUE;
++    CoCreateGuid( &correlation );
++    in_focus_events = TRUE;
++    for (i = 0; i < 2 && ok; i++)
++    {
++        start = i ? *element : old;
++        if (!start && !manager_lists[i]->count) continue;
++        if (!(args = args_new( classes[i], start ))) continue;
++        if (old) args_set_object( args, L"OldFocusedElement", old->outer );
++        args_set_object( args, L"NewFocusedElement", (*element)->outer );
++        args_set_int( args, L"FocusState", state );
++        args_set_int( args, L"Direction", move_direction );
++        args_set_int( args, L"InputDevice", focus_device( state ) );
++        args_set( args, L"CorrelationId", &correlation, sizeof(correlation) );
++        if (start) element_event_raise( start, events[i], args, TRUE );
++        raise_manager_args( manager_lists[i], args );
++        if (args_get_bool( args, L"Cancel" ))
++        {
++            TRACE( "%s cancelled the focus change.\n", debugstr_w(events[i]) );
++            ok = FALSE;
++        }
++        else if ((new_object = args_get_object_by_name( args, L"NewFocusedElement" )))
++        {
++            if ((target = element_from_object( new_object )) && target != *element && element_can_focus( target ))
++            {
++                TRACE( "%s sent the focus to %s.\n", debugstr_w(events[i]), debugstr_w(target->class_name) );
++                *element = target;
++            }
++            IInspectable_Release( new_object );
++        }
++        IInspectable_Release( args );
++    }
++    in_focus_events = FALSE;
++    return ok;
++}
++
+ BOOL focus_set( struct xaml_element *element, FocusState state )
+ {
+     struct xaml_element *old = focused;
+@@ -111,6 +195,14 @@ BOOL focus_set( struct xaml_element *element, FocusState state )
+         if (focused_state != state) { focused_state = state; window_invalidate(); }
+         return TRUE;
+     }
++    if (in_focus_events)
++    {
++        WARN( "focus change from a GettingFocus or LosingFocus handler.\n" );
++        return FALSE;
++    }
++    if (!raise_focus_changing( old, &element, state )) return FALSE;
++    if (focused != old) return TRUE;   /* a handler moved it */
++    if (element == focused) return TRUE;
+     TRACE( "focus to %s (%p), state %d.\n", debugstr_w(element->class_name), element, state );
+     IUIElement_AddRef( &element->IUIElement_iface );
+     focused = element;
+@@ -127,6 +219,8 @@ BOOL focus_set( struct xaml_element *element, FocusState state )
+         if (element->ops->focus_changed) element->ops->focus_changed( element );
+         raise_routed( element, TRUE, element );
+         raise_manager_event( &manager_got_focus );
++        /* keyboard focus scrolls the element into view, as ScrollViewer.BringIntoViewOnFocusChange does */
++        if (focused == element && state == FocusState_Keyboard) element_bring_into_view( element, NULL );
+     }
+     window_invalidate();
+     return TRUE;
+@@ -219,9 +313,29 @@ static struct xaml_element *find_tab_target( struct xaml_element *scope, BOOL ba
+ 
+ BOOL focus_move( BOOL backwards, FocusState state )
+ {
+-    struct xaml_element *target = find_tab_target( window_input_root(), backwards );
++    struct xaml_element *target = find_tab_target( window_input_root(), backwards ), *start;
++    FocusNavigationDirection direction = backwards ? FocusNavigationDirection_Previous : FocusNavigationDirection_Next;
++    IInspectable *args;
++    BOOL ret;
+ 
+-    return target && focus_set( target, state );
++    if (!target)
++    {
++        /* NoFocusCandidateFound, from the focused element (or the content) up */
++        start = focused ? focused : window_input_root();
++        if (start && element_event_listened( start, L"NoFocusCandidateFound", TRUE ) &&
++            (args = args_new( L"Windows.UI.Xaml.Input.NoFocusCandidateFoundEventArgs", start )))
++        {
++            args_set_int( args, L"Direction", direction );
++            args_set_int( args, L"InputDevice", focus_device( state ) );
++            element_event_raise( start, L"NoFocusCandidateFound", args, TRUE );
++            IInspectable_Release( args );
++        }
++        return FALSE;
++    }
++    move_direction = direction;
++    ret = focus_set( target, state );
++    move_direction = FocusNavigationDirection_None;
++    return ret;
+ }
+ 
+ static struct xaml_element *find_edge( struct xaml_element *scope, BOOL last )
+@@ -440,6 +554,16 @@ static BOOL raise_key_event( struct xaml_element *start, BOOL down, WPARAM vk, L
+     args->status.IsKeyReleased = !down;
+     if ((args->source = start->outer)) IInspectable_AddRef( args->source );
+ 
++    /* PreviewKeyDown / PreviewKeyUp first, from the root down to the element */
++    {
++        struct xaml_element *path[128];
++        UINT32 n = 0;
++        for (element = start; element && n < ARRAY_SIZE(path); element = element->parent) path[n++] = element;
++        while (n-- && !args->handled)
++            element_event_invoke( path[n], down ? L"PreviewKeyDown" : L"PreviewKeyUp",
++                                  (IInspectable *)&args->IKeyRoutedEventArgs_iface );
++    }
++
+     for (element = start; element && !args->handled; element = element->parent)
+     {
+         struct event_list *list = down ? &element->key_down : &element->key_up;
+@@ -462,6 +586,173 @@ static BOOL raise_key_event( struct xaml_element *start, BOOL down, WPARAM vk, L
+     return handled;
+ }
+ 
++INT32 key_modifiers_now(void)
++{
++    INT32 modifiers = 0;
++    if (GetKeyState( VK_CONTROL ) < 0) modifiers |= 1;   /* VirtualKeyModifiers_Control */
++    if (GetKeyState( VK_MENU ) < 0) modifiers |= 2;      /* Menu */
++    if (GetKeyState( VK_SHIFT ) < 0) modifiers |= 4;     /* Shift */
++    if (GetKeyState( VK_LWIN ) < 0 || GetKeyState( VK_RWIN ) < 0) modifiers |= 8;   /* Windows */
++    return modifiers;
++}
++
++/* ProcessKeyboardAccelerators, for a key with Ctrl, Alt or the Windows key, or a function key: before KeyDown, which
++ * isn't raised if a handler handles it */
++static BOOL raise_accelerators( struct xaml_element *start, WPARAM vk )
++{
++    INT32 modifiers = key_modifiers_now();
++    IInspectable *args;
++    BOOL handled;
++
++    if (!(modifiers & ~4) && !(vk >= VK_F1 && vk <= VK_F24)) return FALSE;
++    if (!element_event_listened( start, L"ProcessKeyboardAccelerators", TRUE )) return FALSE;
++    if (!(args = args_new( L"Windows.UI.Xaml.Input.ProcessKeyboardAcceleratorEventArgs", NULL ))) return FALSE;
++    args_set_int( args, L"Key", vk );
++    args_set_int( args, L"Modifiers", modifiers );
++    handled = element_event_raise( start, L"ProcessKeyboardAccelerators", args, TRUE );
++    IInspectable_Release( args );
++    return handled;
++}
++
++/* ---- access keys: Alt shows them (AccessKeyDisplayRequested), a key then invokes the element with it ---- */
++
++static BOOL access_keys_shown;
++static BOOL alt_alone;              /* Alt went down and no other key since */
++static WCHAR access_pressed[8];     /* the keys typed so far, for multi-key access keys */
++
++struct access_list { struct xaml_element **items; UINT32 count, capacity; };
++
++static void collect_access_keys( struct xaml_element *element, struct access_list *list )
++{
++    UINT32 i, count;
++
++    if (element->visibility != Visibility_Visible) return;
++    if (element->access_key && WindowsGetStringLen( element->access_key ))
++    {
++        if (list->count == list->capacity)
++        {
++            UINT32 capacity = max( 16, list->capacity * 2 );
++            struct xaml_element **items = realloc( list->items, capacity * sizeof(*items) );
++            if (!items) return;
++            list->items = items;
++            list->capacity = capacity;
++        }
++        list->items[list->count++] = element;
++    }
++    if (!element->ops->child_count) return;
++    count = element->ops->child_count( element );
++    for (i = 0; i < count; i++)
++    {
++        struct xaml_element *child = element->ops->child_at( element, i );
++        if (child) collect_access_keys( child, list );
++    }
++}
++
++static void raise_access_display( BOOL requested )
++{
++    struct access_list list = {0};
++    struct xaml_element *root = window_input_root();
++    IInspectable *args;
++    UINT32 i;
++
++    if (!root) return;
++    collect_access_keys( root, &list );
++    for (i = 0; i < list.count; i++)
++    {
++        const WCHAR *name = requested ? L"AccessKeyDisplayRequested" : L"AccessKeyDisplayDismissed";
++        if (!element_event_listened( list.items[i], name, FALSE )) continue;
++        if (!(args = args_new( requested ? L"Windows.UI.Xaml.Input.AccessKeyDisplayRequestedEventArgs"
++                                         : L"Windows.UI.Xaml.Input.AccessKeyDisplayDismissedEventArgs", NULL ))) continue;
++        if (requested) args_set_string( args, L"PressedKeys", access_pressed );
++        element_event_raise( list.items[i], name, args, FALSE );
++        IInspectable_Release( args );
++    }
++    free( list.items );
++}
++
++static void access_keys_dismiss(void)
++{
++    if (!access_keys_shown) return;
++    access_keys_shown = FALSE;
++    access_pressed[0] = 0;
++    raise_access_display( FALSE );
++}
++
++/* a key while access keys are shown (or with Alt held): TRUE if it invoked or narrowed down an access key */
++static BOOL access_key_typed( WPARAM vk )
++{
++    struct access_list list = {0};
++    struct xaml_element *root = window_input_root(), *found = NULL;
++    WCHAR ch = MapVirtualKeyW( vk, MAPVK_VK_TO_CHAR );
++    size_t len = wcslen( access_pressed );
++    BOOL prefix = FALSE;
++    IInspectable *args;
++    UINT32 i;
++
++    if (!root || !ch || len + 1 >= ARRAY_SIZE(access_pressed)) return FALSE;
++    access_pressed[len] = towupper( ch );
++    access_pressed[len + 1] = 0;
++    collect_access_keys( root, &list );
++    for (i = 0; i < list.count && !found; i++)
++    {
++        const WCHAR *key = WindowsGetStringRawBuffer( list.items[i]->access_key, NULL );
++        if (!wcsicmp( key, access_pressed )) found = list.items[i];
++        else if (!_wcsnicmp( key, access_pressed, len + 1 )) prefix = TRUE;
++    }
++    free( list.items );
++    if (!found)
++    {
++        if (!prefix) access_pressed[len] = 0;
++        else if (access_keys_shown) raise_access_display( TRUE );   /* the keys left to type */
++        return prefix;
++    }
++    TRACE( "access key %s invokes %s.\n", debugstr_w(access_pressed), debugstr_w(found->class_name) );
++    IUIElement_AddRef( &found->IUIElement_iface );
++    if ((args = args_new( L"Windows.UI.Xaml.Input.AccessKeyInvokedEventArgs", NULL )))
++    {
++        BOOL handled = element_event_raise( found, L"AccessKeyInvoked", args, FALSE );
++        IInspectable_Release( args );
++        /* unhandled: what the element does for the keyboard (a button clicks), with the focus on it */
++        if (!handled)
++        {
++            focus_set( found, FocusState_Keyboard );
++            if (found->ops->key && found->ops->key( found, TRUE, VK_SPACE )) found->ops->key( found, FALSE, VK_SPACE );
++        }
++    }
++    if (!found->keep_access_key_display) access_keys_dismiss();
++    else access_pressed[0] = 0;
++    IUIElement_Release( &found->IUIElement_iface );
++    return TRUE;
++}
++
++/* the access key part of a key; TRUE if it used the key */
++static BOOL access_keys( BOOL down, WPARAM vk )
++{
++    if (vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU)
++    {
++        if (down) { alt_alone = TRUE; return FALSE; }
++        if (!alt_alone) return FALSE;
++        alt_alone = FALSE;
++        if (access_keys_shown) access_keys_dismiss();
++        else
++        {
++            access_keys_shown = TRUE;
++            access_pressed[0] = 0;
++            raise_access_display( TRUE );
++        }
++        return TRUE;
++    }
++    if (!down) return FALSE;
++    alt_alone = FALSE;
++    if (access_keys_shown && vk == VK_ESCAPE)
++    {
++        access_keys_dismiss();
++        return TRUE;
++    }
++    if (access_keys_shown || GetKeyState( VK_MENU ) < 0) return access_key_typed( vk );
++    return FALSE;
++}
++
+ /* WM_KEYDOWN / WM_KEYUP for the XAML window; TRUE if XAML used the key */
+ BOOL focus_key( BOOL down, WPARAM vk, LPARAM lparam )
+ {
+@@ -470,18 +761,35 @@ BOOL focus_key( BOOL down, WPARAM vk, LPARAM lparam )
+ 
+     if (!start) return FALSE;
+     IUIElement_AddRef( &start->IUIElement_iface );
+-    handled = raise_key_event( start, down, vk, lparam );
++    handled = (down && raise_accelerators( start, vk )) || raise_key_event( start, down, vk, lparam ) ||
++              access_keys( down, vk );
+     if (!handled && down && vk == VK_TAB)
+         handled = focus_move( GetKeyState( VK_SHIFT ) < 0, FocusState_Keyboard );
++    /* the context menu key, Shift+F10 and the gamepad's Menu button: ContextRequested with no position */
++    if (!handled && down && (vk == VK_APPS || vk == VK_GAMEPAD_MENU || (vk == VK_F10 && GetKeyState( VK_SHIFT ) < 0)))
++        handled = gestures_context_requested( start, FALSE, 0, 0 );
+     for (element = start; !handled && element; element = element->parent)
+         if (element->ops->key) handled = element->ops->key( element, down, vk );
+     IUIElement_Release( &start->IUIElement_iface );
+     return handled;
+ }
+ 
+-/* WM_CHAR: to the focused element, if it takes text */
++/* WM_CHAR: CharacterReceived from the focused element (or the content) up, then to the focused element if it takes
++ * text and no handler handled it */
+ BOOL focus_char( WCHAR ch )
+ {
++    struct xaml_element *start = focused ? focused : window_input_root();
++    IInspectable *args;
++
++    if (start && element_event_listened( start, L"CharacterReceived", TRUE ) &&
++        (args = args_new( L"Windows.UI.Xaml.Input.CharacterReceivedRoutedEventArgs", start )))
++    {
++        BOOL handled;
++        args_set( args, L"Character", &ch, sizeof(ch) );
++        handled = element_event_raise( start, L"CharacterReceived", args, TRUE );
++        IInspectable_Release( args );
++        if (handled) return TRUE;
++    }
+     if (!focused || !focused->ops->character) return FALSE;
+     return focused->ops->character( focused, ch );
+ }
+@@ -676,32 +984,29 @@ static HRESULT WINAPI manager6_remove_LostFocus( IFocusManagerStatics6 *iface, E
+     return event_list_remove( &manager_lost_focus, token );
+ }
+ 
+-static LONG unused_token;
+ 
+ static HRESULT WINAPI manager6_add_GettingFocus( IFocusManagerStatics6 *iface, IEventHandler_GettingFocusEventArgs *handler,
+                                                  EventRegistrationToken *token )
+ {
+-    FIXME( "GettingFocus is never raised.\n" );
+-    token->value = InterlockedIncrement( &unused_token ) | 0x40000000;
+-    return S_OK;
++    TRACE( "handler %p.\n", handler );
++    return event_list_add( &manager_getting_focus, (IUnknown *)handler, token );
+ }
+ 
+ static HRESULT WINAPI manager6_remove_GettingFocus( IFocusManagerStatics6 *iface, EventRegistrationToken token )
+ {
+-    return S_OK;
++    return event_list_remove( &manager_getting_focus, token );
+ }
+ 
+ static HRESULT WINAPI manager6_add_LosingFocus( IFocusManagerStatics6 *iface, IEventHandler_LosingFocusEventArgs *handler,
+                                                 EventRegistrationToken *token )
+ {
+-    FIXME( "LosingFocus is never raised.\n" );
+-    token->value = InterlockedIncrement( &unused_token ) | 0x40000000;
+-    return S_OK;
++    TRACE( "handler %p.\n", handler );
++    return event_list_add( &manager_losing_focus, (IUnknown *)handler, token );
+ }
+ 
+ static HRESULT WINAPI manager6_remove_LosingFocus( IFocusManagerStatics6 *iface, EventRegistrationToken token )
+ {
+-    return S_OK;
++    return event_list_remove( &manager_losing_focus, token );
+ }
+ 
+ static const struct IFocusManagerStatics6Vtbl manager6_vtbl =
+diff --git a/dlls/windows.ui.xaml/gestures.c b/dlls/windows.ui.xaml/gestures.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.ui.xaml/gestures.c
+@@ -0,0 +1,436 @@
++/* Gestures on UIElements: Holding, the manipulation events (with inertia) and ContextRequested
++ *
++ * The pointer is the mouse, which is also what a touch screen gives the window. Holding: the left button held still
++ * for a moment (HoldingState Started, then Completed when it goes up, or Canceled when the pointer moves away); a press
++ * that became a hold or a manipulation is no Tapped. Manipulations: on the nearest element whose ManipulationMode isn't
++ * System or None, ManipulationStarting at the press, ManipulationStarted once the pointer has moved a few pixels,
++ * ManipulationDelta for each move (translation only, along the axes the mode allows), then ManipulationCompleted; with a
++ * TranslateInertia mode and a moving release, ManipulationInertiaStarting and inertial deltas that slow down at the
++ * TranslationBehavior's deceleration. ContextRequested: a right click, Shift+F10 or the context menu key (focus.c),
++ * the gamepad's Menu button, or a hold; unhandled, it shows the element's ContextFlyout.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <math.h>
++#include "private.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(xaml);
++
++#define POINTER_DEVICE_MOUSE 2      /* PointerDeviceType */
++#define HOLD_TIME 600               /* ms */
++#define MOVE_THRESHOLD 6.0f         /* pixels before a press becomes a manipulation, or stops being a hold */
++#define INERTIA_INTERVAL 16         /* ms */
++#define DEFAULT_DECELERATION 0.003f /* px/ms², as Windows' default translation deceleration */
++
++enum { MODE_TRANSLATE_X = 1, MODE_TRANSLATE_Y = 2, MODE_RAILS_X = 4, MODE_RAILS_Y = 8, MODE_TRANSLATE_INERTIA = 64,
++       MODE_ALL = 0xffff, MODE_SYSTEM = 0x10000 };
++enum { HOLDING_STARTED, HOLDING_COMPLETED, HOLDING_CANCELED };
++
++typedef struct { Point Translation; FLOAT Scale, Rotation, Expansion; } manipulation_delta;
++typedef struct { Point Linear; FLOAT Angular, Expansion; } manipulation_velocities;
++
++static struct
++{
++    struct xaml_element *pressed;       /* referenced */
++    float x, y;                         /* the press */
++    UINT_PTR hold_timer;
++    BOOL holding;                       /* Holding Started was raised */
++    BOOL moved;                         /* moved past the threshold since the press */
++    /* the manipulation */
++    struct xaml_element *container;     /* referenced */
++    INT32 mode;
++    BOOL started, completed;
++    float last_x, last_y;
++    DWORD last_time;
++    manipulation_delta cumulative;
++    manipulation_velocities velocity;
++    UINT_PTR inertia_timer;
++    float deceleration;
++} g;
++
++/* ---- dependency property helpers ---- */
++
++static IPropertyValue *element_dp_value( struct xaml_element *element, const WCHAR *owner, const WCHAR *name )
++{
++    IDependencyProperty *dp = dp_builtin( owner, name );
++    IInspectable *value = NULL;
++    IPropertyValue *pv = NULL;
++
++    if (!dp || FAILED(dp_get_value( &element->IDependencyObject_iface, dp, &value )) || !value) return NULL;
++    if (FAILED(IInspectable_QueryInterface( value, &IID_IPropertyValue, (void **)&pv ))) pv = NULL;
++    IInspectable_Release( value );
++    return pv;
++}
++
++INT32 element_dp_int( struct xaml_element *element, const WCHAR *owner, const WCHAR *name, INT32 def )
++{
++    IPropertyValue *pv = element_dp_value( element, owner, name );
++    PropertyType type;
++    INT32 value = def;
++    UINT32 u;
++    boolean b;
++
++    if (!pv) return def;
++    IPropertyValue_get_Type( pv, &type );
++    if (type == PropertyType_Boolean && SUCCEEDED(IPropertyValue_GetBoolean( pv, &b ))) value = b;
++    else if (type == PropertyType_UInt32 && SUCCEEDED(IPropertyValue_GetUInt32( pv, &u ))) value = u;
++    else if (FAILED(IPropertyValue_GetInt32( pv, &value ))) value = def;
++    IPropertyValue_Release( pv );
++    return value;
++}
++
++HRESULT element_dp_set_int( struct xaml_element *element, const WCHAR *owner, const WCHAR *name, INT32 value, BOOL boolean_value )
++{
++    static const WCHAR class_name[] = L"Windows.Foundation.PropertyValue";
++    IDependencyProperty *dp = dp_builtin( owner, name );
++    IPropertyValueStatics *statics;
++    IInspectable *boxed = NULL;
++    HSTRING_HEADER header;
++    HSTRING str;
++    HRESULT hr;
++
++    if (!dp) return E_OUTOFMEMORY;
++    WindowsCreateStringReference( class_name, wcslen( class_name ), &header, &str );
++    if (FAILED(hr = RoGetActivationFactory( str, &IID_IPropertyValueStatics, (void **)&statics ))) return hr;
++    if (boolean_value) hr = IPropertyValueStatics_CreateBoolean( statics, !!value, &boxed );
++    else hr = IPropertyValueStatics_CreateInt32( statics, value, &boxed );
++    IPropertyValueStatics_Release( statics );
++    if (FAILED(hr)) return hr;
++    hr = dp_set_value( &element->IDependencyObject_iface, dp, boxed );
++    IInspectable_Release( boxed );
++    return hr;
++}
++
++static void set_ref( struct xaml_element **slot, struct xaml_element *element )
++{
++    if (element) IUIElement_AddRef( &element->IUIElement_iface );
++    if (*slot) IUIElement_Release( &(*slot)->IUIElement_iface );
++    *slot = element;
++}
++
++/* ---- ContextRequested ---- */
++
++/* from the element up; unhandled, the nearest ContextFlyout opens at its element. has_position: a pointer's, in window
++ * pixels; without one (keyboard, gamepad) TryGetPosition is FALSE. TRUE if something used it. */
++BOOL gestures_context_requested( struct xaml_element *start, BOOL has_position, float x, float y )
++{
++    struct xaml_element *element;
++    IInspectable *args;
++    IFlyoutBase *flyout;
++    BOOL handled = FALSE;
++
++    if (!start) return FALSE;
++    if (element_event_listened( start, L"ContextRequested", TRUE ) &&
++        (args = args_new( L"Windows.UI.Xaml.Input.ContextRequestedEventArgs", start )))
++    {
++        if (has_position) args_set_position( args, x, y );
++        handled = element_event_raise( start, L"ContextRequested", args, TRUE );
++        IInspectable_Release( args );
++    }
++    if (handled) return TRUE;
++    for (element = start; element; element = element->parent)
++    {
++        if (!element->context_flyout) continue;
++        if (FAILED(IInspectable_QueryInterface( element->context_flyout, &IID_IFlyoutBase, (void **)&flyout ))) continue;
++        TRACE( "showing the ContextFlyout of %s.\n", debugstr_w(element->class_name) );
++        IFlyoutBase_ShowAt( flyout, &element->IFrameworkElement_iface );
++        IFlyoutBase_Release( flyout );
++        return TRUE;
++    }
++    return FALSE;
++}
++
++/* ContextCanceled: a hold that would have opened a context menu was moved away */
++static void raise_context_canceled( struct xaml_element *start )
++{
++    IInspectable *args;
++
++    if (!element_event_listened( start, L"ContextCanceled", TRUE )) return;
++    if (!(args = args_new( L"Windows.UI.Xaml.RoutedEventArgs", start ))) return;
++    element_event_raise( start, L"ContextCanceled", args, TRUE );
++    IInspectable_Release( args );
++}
++
++/* ---- Holding ---- */
++
++static BOOL raise_holding( INT32 state, float x, float y )
++{
++    IInspectable *args;
++    BOOL handled;
++
++    if (!g.pressed || !element_event_listened( g.pressed, L"Holding", TRUE )) return FALSE;
++    if (!(args = args_new( L"Windows.UI.Xaml.Input.HoldingRoutedEventArgs", g.pressed ))) return FALSE;
++    args_set_int( args, L"PointerDeviceType", POINTER_DEVICE_MOUSE );
++    args_set_int( args, L"HoldingState", state );
++    args_set_position( args, x, y );
++    handled = element_event_raise( g.pressed, L"Holding", args, TRUE );
++    IInspectable_Release( args );
++    return handled;
++}
++
++static void stop_hold_timer(void)
++{
++    if (g.hold_timer) KillTimer( NULL, g.hold_timer );
++    g.hold_timer = 0;
++}
++
++static void CALLBACK hold_timer_proc( HWND hwnd, UINT msg, UINT_PTR id, DWORD time )
++{
++    stop_hold_timer();
++    if (!g.pressed || g.moved || g.started) return;
++    TRACE( "hold on %s.\n", debugstr_w(g.pressed->class_name) );
++    g.holding = TRUE;
++    if (!raise_holding( HOLDING_STARTED, g.x, g.y ))
++    {
++        /* a touch screen's press and hold is a context request; a mouse's only where there is a menu to show */
++        struct xaml_element *element;
++        for (element = g.pressed; element; element = element->parent)
++            if (element->context_flyout || element_event_listened( element, L"ContextRequested", FALSE )) break;
++        if (element) gestures_context_requested( g.pressed, TRUE, g.x, g.y );
++    }
++}
++
++/* ---- manipulations ---- */
++
++static struct xaml_element *find_container( struct xaml_element *element, INT32 *mode )
++{
++    for (; element; element = element->parent)
++    {
++        *mode = element_dp_int( element, L"UIElement", L"ManipulationMode", MODE_SYSTEM );
++        if (*mode != MODE_SYSTEM && *mode != 0) return element;
++    }
++    return NULL;
++}
++
++static IInspectable *manipulation_args( const WCHAR *class_name, float x, float y )
++{
++    IInspectable *args;
++
++    if (!(args = args_new( class_name, g.container ))) return NULL;
++    args_set_object( args, L"Container", g.container->outer );
++    if (args_has( args, L"PointerDeviceType" )) args_set_int( args, L"PointerDeviceType", POINTER_DEVICE_MOUSE );
++    if (args_has( args, L"Cumulative" )) args_set( args, L"Cumulative", &g.cumulative, sizeof(g.cumulative) );
++    if (args_has( args, L"Velocities" )) args_set( args, L"Velocities", &g.velocity, sizeof(g.velocity) );
++    if (args_has( args, L"Position" ))
++    {
++        Point p = { x - g.container->bounds.x, y - g.container->bounds.y };
++        args_set( args, L"Position", &p, sizeof(p) );
++    }
++    return args;
++}
++
++static void manipulation_end( struct xaml_element *ignored );
++
++static void raise_completed( BOOL inertial, float x, float y )
++{
++    IInspectable *args;
++
++    if (g.completed) return;
++    g.completed = TRUE;
++    if ((args = manipulation_args( L"Windows.UI.Xaml.Input.ManipulationCompletedRoutedEventArgs", x, y )))
++    {
++        args_set_bool( args, L"IsInertial", inertial );
++        element_event_raise( g.container, L"ManipulationCompleted", args, TRUE );
++        IInspectable_Release( args );
++    }
++}
++
++/* one ManipulationDelta; FALSE once a handler called Complete */
++static BOOL raise_delta( float dx, float dy, BOOL inertial, float x, float y )
++{
++    manipulation_delta delta = { { 0, 0 }, 1.0f, 0, 0 };
++    IInspectable *args;
++    BOOL complete = FALSE;
++
++    if (!(g.mode & (MODE_TRANSLATE_X | MODE_RAILS_X))) dx = 0;
++    if (!(g.mode & (MODE_TRANSLATE_Y | MODE_RAILS_Y))) dy = 0;
++    if (!dx && !dy) return TRUE;
++    delta.Translation.X = dx;
++    delta.Translation.Y = dy;
++    g.cumulative.Translation.X += dx;
++    g.cumulative.Translation.Y += dy;
++    if ((args = manipulation_args( L"Windows.UI.Xaml.Input.ManipulationDeltaRoutedEventArgs", x, y )))
++    {
++        args_set( args, L"Delta", &delta, sizeof(delta) );
++        args_set_bool( args, L"IsInertial", inertial );
++        element_event_raise( g.container, L"ManipulationDelta", args, TRUE );
++        complete = args_get_bool( args, L"Completed" );
++        IInspectable_Release( args );
++    }
++    return !complete;
++}
++
++static void stop_inertia(void)
++{
++    if (g.inertia_timer) KillTimer( NULL, g.inertia_timer );
++    g.inertia_timer = 0;
++}
++
++static void CALLBACK inertia_timer_proc( HWND hwnd, UINT msg, UINT_PTR id, DWORD time )
++{
++    float speed = hypotf( g.velocity.Linear.X, g.velocity.Linear.Y ), scale;
++
++    if (!g.container) { stop_inertia(); return; }
++    scale = speed > 0 ? max( 0.0f, speed - g.deceleration * INERTIA_INTERVAL ) / speed : 0;
++    g.velocity.Linear.X *= scale;
++    g.velocity.Linear.Y *= scale;
++    g.last_x += g.velocity.Linear.X * INERTIA_INTERVAL;
++    g.last_y += g.velocity.Linear.Y * INERTIA_INTERVAL;
++    if (scale <= 0 || !raise_delta( g.velocity.Linear.X * INERTIA_INTERVAL, g.velocity.Linear.Y * INERTIA_INTERVAL,
++                                    TRUE, g.last_x, g.last_y ))
++    {
++        stop_inertia();
++        g.velocity.Linear.X = g.velocity.Linear.Y = 0;
++        raise_completed( TRUE, g.last_x, g.last_y );
++        manipulation_end( NULL );
++    }
++}
++
++/* the press: Holding's timer, and ManipulationStarting on the container the press is in */
++void gestures_press( struct xaml_element *target, float x, float y )
++{
++    IInspectable *args;
++
++    stop_inertia();
++    if (g.container && g.started && !g.completed) raise_completed( FALSE, g.last_x, g.last_y );
++    manipulation_end( NULL );
++    set_ref( &g.pressed, target );
++    g.x = g.last_x = x;
++    g.y = g.last_y = y;
++    g.last_time = GetTickCount();
++    g.holding = g.moved = FALSE;
++    if (!target) return;
++    stop_hold_timer();
++    g.hold_timer = SetTimer( NULL, 0, HOLD_TIME, hold_timer_proc );
++
++    if (!(g.container = find_container( target, &g.mode ))) return;
++    IUIElement_AddRef( &g.container->IUIElement_iface );
++    memset( &g.cumulative, 0, sizeof(g.cumulative) );
++    g.cumulative.Scale = 1.0f;
++    memset( &g.velocity, 0, sizeof(g.velocity) );
++    g.started = g.completed = FALSE;
++    if ((args = manipulation_args( L"Windows.UI.Xaml.Input.ManipulationStartingRoutedEventArgs", x, y )))
++    {
++        args_set_int( args, L"Mode", g.mode );
++        element_event_raise( g.container, L"ManipulationStarting", args, TRUE );
++        args_get( args, L"Mode", &g.mode, sizeof(g.mode) );   /* a handler may change it */
++        IInspectable_Release( args );
++    }
++    if (!g.mode || g.mode == MODE_SYSTEM) manipulation_end( NULL );
++}
++
++/* a move with the button down: TRUE if it is now a manipulation */
++BOOL gestures_move( float x, float y )
++{
++    DWORD now = GetTickCount(), dt;
++    IInspectable *args;
++
++    if (!g.pressed && !g.container) return FALSE;
++    if (!g.moved && hypotf( x - g.x, y - g.y ) >= MOVE_THRESHOLD)
++    {
++        g.moved = TRUE;
++        stop_hold_timer();
++        if (g.holding)
++        {
++            raise_holding( HOLDING_CANCELED, x, y );
++            raise_context_canceled( g.pressed );
++            g.holding = FALSE;
++        }
++    }
++    if (!g.container || g.completed || !g.moved) return g.started;
++    if (!g.started)
++    {
++        g.started = TRUE;
++        if ((args = manipulation_args( L"Windows.UI.Xaml.Input.ManipulationStartedRoutedEventArgs", g.x, g.y )))
++        {
++            element_event_raise( g.container, L"ManipulationStarted", args, TRUE );
++            if (args_get_bool( args, L"Completed" )) raise_completed( FALSE, x, y );
++            IInspectable_Release( args );
++        }
++        if (g.completed) return TRUE;
++        g.last_x = g.x;
++        g.last_y = g.y;
++    }
++    dt = max( 1, now - g.last_time );
++    g.velocity.Linear.X = (x - g.last_x) / dt;
++    g.velocity.Linear.Y = (y - g.last_y) / dt;
++    if (!raise_delta( x - g.last_x, y - g.last_y, FALSE, x, y )) raise_completed( FALSE, x, y );
++    g.last_x = x;
++    g.last_y = y;
++    g.last_time = now;
++    return TRUE;
++}
++
++static void manipulation_end( struct xaml_element *ignored )
++{
++    stop_inertia();
++    set_ref( &g.container, NULL );
++    g.started = g.completed = FALSE;
++}
++
++/* the release: TRUE if the press was a hold or a manipulation, which is no tap */
++BOOL gestures_release( float x, float y )
++{
++    BOOL was_gesture = g.holding || g.started;
++    IInspectable *args, *behavior;
++
++    stop_hold_timer();
++    if (g.holding) raise_holding( HOLDING_COMPLETED, x, y );
++    g.holding = FALSE;
++    if (g.container && g.started && !g.completed)
++    {
++        /* a moving release with inertia allowed goes on by itself */
++        if (GetTickCount() - g.last_time > 100) memset( &g.velocity, 0, sizeof(g.velocity) );
++        if ((g.mode & MODE_TRANSLATE_INERTIA) && hypotf( g.velocity.Linear.X, g.velocity.Linear.Y ) > 0.05f &&
++            (args = manipulation_args( L"Windows.UI.Xaml.Input.ManipulationInertiaStartingRoutedEventArgs", x, y )))
++        {
++            manipulation_delta zero = { { 0, 0 }, 1.0f, 0, 0 };
++            args_set( args, L"Delta", &zero, sizeof(zero) );
++            element_event_raise( g.container, L"ManipulationInertiaStarting", args, TRUE );
++            g.deceleration = DEFAULT_DECELERATION;
++            if ((behavior = args_get_object_by_name( args, L"TranslationBehavior" )))
++            {
++                double d = 0;
++                args_get( behavior, L"DesiredDeceleration", &d, sizeof(d) );
++                if (d > 0) g.deceleration = d;
++                IInspectable_Release( behavior );
++            }
++            args_get( args, L"Velocities", &g.velocity, sizeof(g.velocity) );   /* a handler may change them */
++            IInspectable_Release( args );
++            g.last_x = x;
++            g.last_y = y;
++            g.inertia_timer = SetTimer( NULL, 0, INERTIA_INTERVAL, inertia_timer_proc );
++            if (g.inertia_timer)
++            {
++                set_ref( &g.pressed, NULL );
++                return TRUE;
++            }
++        }
++        raise_completed( FALSE, x, y );
++    }
++    if (!g.inertia_timer) manipulation_end( NULL );
++    set_ref( &g.pressed, NULL );
++    return was_gesture;
++}
++
++/* an element leaves the tree */
++void gestures_element_removed( struct xaml_element *element )
++{
++    struct xaml_element *e;
++
++    for (e = g.pressed; e; e = e->parent) if (e == element) { stop_hold_timer(); set_ref( &g.pressed, NULL ); break; }
++    for (e = g.container; e; e = e->parent) if (e == element) { manipulation_end( NULL ); break; }
++}
+diff --git a/dlls/windows.ui.xaml/pointer.c b/dlls/windows.ui.xaml/pointer.c
+--- a/dlls/windows.ui.xaml/pointer.c
++++ b/dlls/windows.ui.xaml/pointer.c
+@@ -737,6 +737,7 @@ BOOL pointer_input( struct xaml_element *target, UINT msg, WPARAM wparam, float
+     {
+     case WM_MOUSEMOVE:
+         raise_routed( route, EV_MOVED, &state );
++        if (state.buttons & MK_LBUTTON) gestures_move( x, y );
+         break;
+     case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: case WM_XBUTTONDOWN:
+         if (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN)
+@@ -746,13 +747,20 @@ BOOL pointer_input( struct xaml_element *target, UINT msg, WPARAM wparam, float
+             press_y = y;
+         }
+         handled = raise_routed( route, EV_PRESSED, &state );
++        if (msg == WM_LBUTTONDOWN) gestures_press( target, x, y );
+         break;
+     case WM_LBUTTONUP: case WM_RBUTTONUP: case WM_MBUTTONUP: case WM_XBUTTONUP:
++    {
++        BOOL gesture = msg == WM_LBUTTONUP && gestures_release( x, y );   /* a hold or a manipulation is no tap */
++
+         handled = raise_routed( route, EV_RELEASED, &state );
+-        if ((msg == WM_LBUTTONUP || msg == WM_RBUTTONUP) && pressed && target && is_ancestor_or_self( pressed, target ) &&
+-            fabsf( x - press_x ) < 10 && fabsf( y - press_y ) < 10)
++        if ((msg == WM_LBUTTONUP || msg == WM_RBUTTONUP) && !gesture && pressed && target &&
++            is_ancestor_or_self( pressed, target ) && fabsf( x - press_x ) < 10 && fabsf( y - press_y ) < 10)
+         {
+-            if (msg == WM_RBUTTONUP) raise_routed( target, EV_RIGHT_TAPPED, &state );
++            if (msg == WM_RBUTTONUP)
++            {
++                if (!raise_routed( target, EV_RIGHT_TAPPED, &state )) gestures_context_requested( target, TRUE, x, y );
++            }
+             else
+             {
+                 DWORD now = GetTickCount();
+@@ -770,6 +778,7 @@ BOOL pointer_input( struct xaml_element *target, UINT msg, WPARAM wparam, float
+         set_ref( &pressed, NULL );
+         if (msg == WM_LBUTTONUP && captured) pointer_release_capture( captured );
+         break;
++    }
+     case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL:
+         handled = raise_routed( route, EV_WHEEL, &state );
+         break;
+@@ -807,6 +816,7 @@ BOOL pointer_is_captured_by( struct xaml_element *element )
+ /* an element leaves the tree: it gets no more pointer events */
+ void pointer_element_removed( struct xaml_element *element )
+ {
++    gestures_element_removed( element );
+     if (hover && is_ancestor_or_self( element, hover )) set_ref( &hover, NULL );
+     if (pressed && is_ancestor_or_self( element, pressed )) set_ref( &pressed, NULL );
+     if (captured && is_ancestor_or_self( element, captured )) set_ref( &captured, NULL );
+diff --git a/dlls/windows.ui.xaml/private.h b/dlls/windows.ui.xaml/private.h
+--- a/dlls/windows.ui.xaml/private.h
++++ b/dlls/windows.ui.xaml/private.h
+@@ -287,6 +287,42 @@ extern IActivationFactory *dependency_object_factory;
+ IInspectable *dp_unset_value(void);
+ IDependencyProperty *dp_builtin( const WCHAR *owner, const WCHAR *name );   /* not referenced */
+ HRESULT routed_event_get( const WCHAR *owner, const WCHAR *name, IInspectable **out );   /* element.c */
++
++/* uievents.c: an element's events kept by name (Holding, ManipulationDelta, GettingFocus, CharacterReceived, ...) */
++HRESULT element_event_add( struct xaml_element *element, const WCHAR *name, IUnknown *handler, EventRegistrationToken *token );
++HRESULT element_event_remove( struct xaml_element *element, const WCHAR *name, EventRegistrationToken token );
++void element_event_remove_handler( struct xaml_element *element, const WCHAR *name, IUnknown *handler );
++void element_events_free( struct xaml_element *element );
++BOOL element_event_listened( struct xaml_element *start, const WCHAR *name, BOOL bubble );
++BOOL element_event_raise( struct xaml_element *start, const WCHAR *name, IInspectable *args, BOOL bubble );
++void element_event_invoke( struct xaml_element *element, const WCHAR *name, IInspectable *args );
++BOOL element_event_tunnel( struct xaml_element *target, const WCHAR *name, IInspectable *args );
++
++/* args.c: event args as property bags (args_gen.c), set and read by property name */
++IInspectable *args_new( const WCHAR *name, struct xaml_element *source );
++BOOL args_is_bag( IInspectable *args );
++BOOL args_has( IInspectable *args, const WCHAR *name );
++void args_set( IInspectable *args, const WCHAR *name, const void *value, size_t size );
++void args_get( IInspectable *args, const WCHAR *name, void *value, size_t size );
++void args_set_int( IInspectable *args, const WCHAR *name, INT32 value );
++void args_set_bool( IInspectable *args, const WCHAR *name, BOOL value );
++BOOL args_get_bool( IInspectable *args, const WCHAR *name );
++void args_set_string( IInspectable *args, const WCHAR *name, const WCHAR *value );
++void args_set_object( IInspectable *args, const WCHAR *name, IInspectable *value );
++IInspectable *args_get_object_by_name( IInspectable *args, const WCHAR *name );
++void args_set_position( IInspectable *args, float x, float y );
++INT32 key_modifiers_now(void);   /* focus.c: VirtualKeyModifiers */
++
++/* gestures.c: Holding, manipulations, ContextRequested */
++INT32 element_dp_int( struct xaml_element *element, const WCHAR *owner, const WCHAR *name, INT32 def );
++HRESULT element_dp_set_int( struct xaml_element *element, const WCHAR *owner, const WCHAR *name, INT32 value, BOOL boolean_value );
++BOOL gestures_context_requested( struct xaml_element *start, BOOL has_position, float x, float y );
++void gestures_press( struct xaml_element *target, float x, float y );
++BOOL gestures_move( float x, float y );
++BOOL gestures_release( float x, float y );
++void gestures_element_removed( struct xaml_element *element );
++void element_bring_into_view( struct xaml_element *element, __x_ABI_CWindows_CUI_CXaml_CIBringIntoViewOptions *options );   /* element_ext.c */
++void scroll_bring_into_view( struct xaml_element *element, float x, float y, float width, float height );   /* scroll.c */
+ IDependencyProperty *dp_attached( const WCHAR *owner, const WCHAR *name, const WCHAR *type );   /* not referenced */
+ const WCHAR *dp_name( IDependencyProperty *dp, const WCHAR **owner, BOOL *builtin );
+ void element_set_app_class( IInspectable *object, const WCHAR *full_name );
+@@ -515,6 +551,8 @@ struct xaml_element
+     BOOL data_context_set;
+     BOOL bindings_dirty;                      /* evaluate the element's {Binding}s on the next layout */
+     IInspectable *visual_state_groups;         /* VisualStateManager.VisualStateGroups (a template's root) */
++    struct ui_event *ui_events;               /* handlers of the events kept by name (uievents.c) */
++    UINT32 ui_event_count;
+     IInspectable *template;                    /* Control.Template */
+     struct template_instance *template_instance;
+     struct template_instance *state_instance;  /* VisualStateManager.GoToState on a UserControl's content */
+diff --git a/dlls/windows.ui.xaml/scroll.c b/dlls/windows.ui.xaml/scroll.c
+--- a/dlls/windows.ui.xaml/scroll.c
++++ b/dlls/windows.ui.xaml/scroll.c
+@@ -187,6 +187,29 @@ static BOOL scroll_to( struct scroll_state *s, double h, double v )
+     return TRUE;
+ }
+ 
++/* scroll the ScrollViewers around an element so that a rect of it (window coordinates) shows, the innermost first */
++void scroll_bring_into_view( struct xaml_element *element, float x, float y, float width, float height )
++{
++    struct xaml_element *e;
++    struct scroll_state *s;
++    double dh, dv;
++
++    for (e = element->parent; e; e = e->parent)
++    {
++        if (wcscmp( e->class_name, L"Windows.UI.Xaml.Controls.ScrollViewer" )) continue;
++        if (!(s = scroll_of( impl_from_element( e ) ))) continue;
++        dh = dv = 0;
++        if (x < e->bounds.x) dh = x - e->bounds.x;
++        else if (x + width > e->bounds.x + s->viewport_w) dh = min( x - e->bounds.x, x + width - e->bounds.x - s->viewport_w );
++        if (y < e->bounds.y) dv = y - e->bounds.y;
++        else if (y + height > e->bounds.y + s->viewport_h) dv = min( y - e->bounds.y, y + height - e->bounds.y - s->viewport_h );
++        if (!dh && !dv) continue;
++        scroll_to( s, s->h_offset + dh, s->v_offset + dv );
++        x -= dh;   /* where it is now, for the ScrollViewers further out */
++        y -= dv;
++    }
++}
++
+ /* ---- layout and drawing ---- */
+ 
+ void scroll_measure( struct button *impl, struct layout_context *ctx, float avail_width, float avail_height,
+diff --git a/dlls/windows.ui.xaml/statics_gen.c b/dlls/windows.ui.xaml/statics_gen.c
+--- a/dlls/windows.ui.xaml/statics_gen.c
++++ b/dlls/windows.ui.xaml/statics_gen.c
+@@ -2782,6 +2782,8 @@ static HRESULT gen_event_add( IInspectable *target, const WCHAR *name, IUnknown
+     HRESULT hr = E_OUTOFMEMORY;
+ 
+     if (!handler || !token) return E_INVALIDARG;
++    /* an element's (DragStarting, BringIntoViewRequested): kept where the code raising it finds it */
++    if (element_from_object( target )) return element_event_add( element_from_object( target ), name, handler, token );
+     if (!(key = gen_key( target ))) return E_INVALIDARG;
+     EnterCriticalSection( &gen_events_cs );
+     if ((event = gen_event_find( key, name, TRUE ))) hr = event_list_add( &event->handlers, handler, token );
+@@ -2796,6 +2798,7 @@ static HRESULT gen_event_remove( IInspectable *target, const WCHAR *name, EventR
+     IDependencyObject *key;
+     struct gen_event *event;
+ 
++    if (element_from_object( target )) return element_event_remove( element_from_object( target ), name, token );
+     if (!(key = gen_key( target ))) return E_INVALIDARG;
+     EnterCriticalSection( &gen_events_cs );
+     if ((event = gen_event_find( key, name, FALSE ))) event_list_remove( &event->handlers, token );
+diff --git a/dlls/windows.ui.xaml/uievents.c b/dlls/windows.ui.xaml/uievents.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.ui.xaml/uievents.c
+@@ -0,0 +1,149 @@
++/* UIElement events kept by name: the newer ones (GettingFocus, CharacterReceived, ContextRequested, ...) and those of
++ * IUIElement raised from several places (Holding, the manipulation and drag events)
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(xaml);
++
++struct ui_event
++{
++    WCHAR name[40];
++    struct event_list handlers;
++};
++
++static struct event_list *find_event( struct xaml_element *element, const WCHAR *name, BOOL create )
++{
++    struct ui_event *events;
++    UINT32 i;
++
++    for (i = 0; i < element->ui_event_count; i++)
++        if (!wcscmp( element->ui_events[i].name, name )) return &element->ui_events[i].handlers;
++    if (!create) return NULL;
++    if (!(events = realloc( element->ui_events, (element->ui_event_count + 1) * sizeof(*events) ))) return NULL;
++    element->ui_events = events;
++    memset( &events[i], 0, sizeof(events[i]) );
++    lstrcpynW( events[i].name, name, ARRAY_SIZE(events[i].name) );
++    element->ui_event_count++;
++    return &events[i].handlers;
++}
++
++HRESULT element_event_add( struct xaml_element *element, const WCHAR *name, IUnknown *handler, EventRegistrationToken *token )
++{
++    struct event_list *list;
++
++    TRACE( "%s %p: %s handler %p.\n", debugstr_w(element->class_name), element, debugstr_w(name), handler );
++    if (!handler || !token) return E_INVALIDARG;
++    if (!(list = find_event( element, name, TRUE ))) return E_OUTOFMEMORY;
++    return event_list_add( list, handler, token );
++}
++
++HRESULT element_event_remove( struct xaml_element *element, const WCHAR *name, EventRegistrationToken token )
++{
++    struct event_list *list = find_event( element, name, FALSE );
++    return list ? event_list_remove( list, token ) : S_OK;
++}
++
++void element_event_remove_handler( struct xaml_element *element, const WCHAR *name, IUnknown *handler )
++{
++    struct event_list *list = find_event( element, name, FALSE );
++    UINT32 i;
++
++    if (!list) return;
++    for (i = 0; i < list->count; i++)
++    {
++        if (list->handlers[i] != handler) continue;
++        IUnknown_Release( handler );
++        list->handlers[i] = NULL;
++        break;
++    }
++}
++
++void element_events_free( struct xaml_element *element )
++{
++    while (element->ui_event_count) event_list_clear( &element->ui_events[--element->ui_event_count].handlers );
++    free( element->ui_events );
++    element->ui_events = NULL;
++}
++
++/* whether a handler (or an app class, which may override the Control method) would see the event */
++BOOL element_event_listened( struct xaml_element *start, const WCHAR *name, BOOL bubble )
++{
++    struct xaml_element *element;
++    struct event_list *list;
++
++    for (element = start; element; element = bubble ? element->parent : NULL)
++        if ((list = find_event( element, name, FALSE )) && list->count) return TRUE;
++    return FALSE;
++}
++
++/* all the handlers take (sender, args): TypedEventHandler<UIElement, T>, HoldingEventHandler, ... share Invoke's slot */
++typedef HRESULT (WINAPI *invoke_fn)( IUnknown *handler, IInspectable *sender, IInspectable *args );
++
++static BOOL handled( IInspectable *args )
++{
++    return args && args_is_bag( args ) && args_has( args, L"Handled" ) && args_get_bool( args, L"Handled" );
++}
++
++/* the element's handlers of the event, none after one sets Handled (for args.c's args) */
++void element_event_invoke( struct xaml_element *element, const WCHAR *name, IInspectable *args )
++{
++    struct event_list *list = find_event( element, name, FALSE );
++    IUnknown **handlers;
++    UINT32 i, count;
++
++    if (!list || !(count = list->count) || !(handlers = calloc( count, sizeof(*handlers) ))) return;
++    TRACE( "%s %p: %s, %u handlers.\n", debugstr_w(element->class_name), element, debugstr_w(name), count );
++    for (i = 0; i < count; i++) if ((handlers[i] = list->handlers[i])) IUnknown_AddRef( handlers[i] );
++    for (i = 0; i < count; i++)
++    {
++        if (!handlers[i]) continue;
++        if (!handled( args )) ((invoke_fn)(*(void ***)handlers[i])[3])( handlers[i], element->outer, args );
++        IUnknown_Release( handlers[i] );
++    }
++    free( handlers );
++}
++
++/* the event on the element, then (bubble) on its ancestors until a handler sets Handled; TRUE if one did */
++BOOL element_event_raise( struct xaml_element *start, const WCHAR *name, IInspectable *args, BOOL bubble )
++{
++    struct xaml_element *element, *next;
++
++    if (!start) return FALSE;
++    IUIElement_AddRef( &start->IUIElement_iface );
++    for (element = start; element && !handled( args ); element = next)
++    {
++        next = bubble ? element->parent : NULL;
++        element_event_invoke( element, name, args );
++    }
++    IUIElement_Release( &start->IUIElement_iface );
++    return handled( args );
++}
++
++/* a tunnelling event (PreviewKeyDown): from the root down to the element */
++BOOL element_event_tunnel( struct xaml_element *target, const WCHAR *name, IInspectable *args )
++{
++    struct xaml_element *element, *path[128];
++    UINT32 count = 0;
++
++    if (!target) return FALSE;
++    for (element = target; element && count < ARRAY_SIZE(path); element = element->parent) path[count++] = element;
++    IUIElement_AddRef( &target->IUIElement_iface );
++    while (count-- && !handled( args )) element_event_invoke( path[count], name, args );
++    IUIElement_Release( &target->IUIElement_iface );
++    return handled( args );
++}
+diff --git a/dlls/windows.ui.xaml/window.c b/dlls/windows.ui.xaml/window.c
+--- a/dlls/windows.ui.xaml/window.c
++++ b/dlls/windows.ui.xaml/window.c
+@@ -880,8 +880,11 @@ static LRESULT CALLBACK window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM
+         break;
+     case WM_KEYDOWN:
+     case WM_KEYUP:
+-        /* XAML's own key events and keyboard navigation; CoreWindow still raises its key events */
+-        focus_key( msg == WM_KEYDOWN, wparam, lparam );
++    case WM_SYSKEYDOWN:
++    case WM_SYSKEYUP:
++        /* XAML's own key events and keyboard navigation (Alt and its combinations too: access keys); CoreWindow
++         * still raises its key events, and Alt+F4 still closes */
++        focus_key( msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN, wparam, lparam );
+         break;
+     case WM_CAPTURECHANGED:
+         if (window->captured && (HWND)lparam != hwnd)
