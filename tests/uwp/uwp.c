@@ -3124,6 +3124,93 @@ static void test_connected_animation(void)
     IUnknown_Release( (IUnknown *)statics );
 }
 
+/* the "watch an ad" of Microsoft's Unity games: the ad is watched at once, without a network */
+static boolean ad_impression;
+static HRESULT WINAPI ad_handler_QueryInterface( IUnknown *iface, REFIID iid, void **out ) { *out = iface; return S_OK; }
+static ULONG WINAPI ad_handler_AddRef( IUnknown *iface ) { return 2; }
+static ULONG WINAPI ad_handler_Release( IUnknown *iface ) { return 1; }
+static HRESULT WINAPI ad_handler_Invoke( IUnknown *iface, IInspectable *sender, boolean value ) { ad_impression = value; return S_OK; }
+static const void *ad_handler_vtbl[] = { ad_handler_QueryInterface, ad_handler_AddRef, ad_handler_Release, ad_handler_Invoke };
+static struct { const void **vtbl; } ad_handler = { ad_handler_vtbl };
+
+static void test_video_ad(void)
+{
+    static const GUID IID_IVideoAd_ = {0x80a47d4f,0x18d6,0x5a96,{0xb2,0xb9,0x4d,0x8c,0xd4,0x9e,0xb2,0x07}};
+    static const GUID IID_IVideoAdResult_ = {0xf72845a1,0xbf96,0x5d6c,{0x8a,0x48,0x29,0x8b,0x98,0x24,0xac,0x29}};
+    static const GUID IID_IAdSdkProviderStatics_ = {0x6ec5a4c6,0x475e,0x57ca,{0xb2,0xe3,0x2c,0x0b,0x33,0xd4,0x17,0xc6}};
+    static const GUID IID_IErrorInfoFactory_ = {0x6a03054a,0x055e,0x53f3,{0x9c,0x7a,0xe4,0xc7,0x22,0xd9,0x30,0xda}};
+    static const GUID IID_IAdSdkConfigData_ = {0xc61f2b57,0x9b8a,0x523d,{0x90,0x78,0xc7,0xb1,0x01,0x11,0x30,0x98}};
+    typedef HRESULT (WINAPI *display_fn)( void *iface, HSTRING placement, IInspectable *data, IUnknown *handler, IInspectable **op );
+    typedef HRESULT (WINAPI *results_fn)( void *iface, IInspectable **results );
+    typedef HRESULT (WINAPI *int_fn)( void *iface, INT32 *value );
+    typedef HRESULT (WINAPI *bool_fn)( void *iface, boolean *value );
+    typedef HRESULT (WINAPI *put_bool_fn)( void *iface, boolean value );
+    typedef HRESULT (WINAPI *create2_fn)( void *iface, INT32 code, HSTRING message, IInspectable **value );
+    IInspectable *ad, *config, *op = NULL, *result = NULL, *error = NULL, *action = NULL;
+    void *provider, *errors, *iface;
+    boolean value = FALSE;
+    INT32 kind = -1, progress = 0;
+
+    provider = factory( L"MCG.Shared.AdProviders.Unity.AdSdk.AdSdkProvider", &IID_IAdSdkProviderStatics_ );
+    if (provider)
+    {
+        OK( ((bool_fn)(*(void ***)provider)[6])( provider, &value ) );
+        CHECK( value );
+        OK( ((results_fn)(*(void ***)provider)[7])( provider, &action ) );
+        CHECK( action != NULL );
+        if (action) IInspectable_Release( action );
+        IUnknown_Release( (IUnknown *)provider );
+    }
+    config = activate( L"MCG.Shared.AdProviders.Unity.AdSdk.AdSdkConfigData", &IID_IAdSdkConfigData_ );
+    if (config)
+    {
+        value = FALSE;
+        OK( ((put_bool_fn)(*(void ***)config)[17])( config, TRUE ) );   /* IsTestSession */
+        OK( ((bool_fn)(*(void ***)config)[16])( config, &value ) );
+        CHECK( value );
+    }
+    ad = activate( L"MCG.Shared.AdProviders.Unity.AdSdk.VideoAd", &IID_IVideoAd_ );
+    if (!ad) return;
+    OK( ((display_fn)(*(void ***)ad)[6])( ad, hs( L"rewarded" ), config, (IUnknown *)&ad_handler, &op ) );
+    CHECK( op != NULL );
+    CHECK( ad_impression );
+    if (op)
+    {
+        OK( ((results_fn)(*(void ***)op)[8])( op, &result ) );
+        CHECK( result != NULL );
+        if (result && SUCCEEDED(IInspectable_QueryInterface( result, &IID_IVideoAdResult_, &iface )))
+        {
+            OK( ((int_fn)(*(void ***)iface)[6])( iface, &kind ) );
+            CHECK( kind == 0 );   /* Success: the game gives its reward */
+            IUnknown_Release( (IUnknown *)iface );
+        }
+        if (result) IInspectable_Release( result );
+        IInspectable_Release( op );
+    }
+    OK( ((int_fn)(*(void ***)ad)[8])( ad, &progress ) );
+    CHECK( progress == 100 );
+    value = FALSE;
+    OK( ((bool_fn)(*(void ***)ad)[9])( ad, &value ) );
+    CHECK( value );
+    IInspectable_Release( ad );
+    if (config) IInspectable_Release( config );
+
+    errors = factory( L"MCG.Shared.AdProviders.Unity.AdSdk.ErrorInfo", &IID_IErrorInfoFactory_ );
+    if (errors)
+    {
+        OK( ((create2_fn)(*(void ***)errors)[7])( errors, 3, hs( L"no ad" ), &error ) );
+        CHECK( error != NULL );
+        if (error)
+        {
+            kind = -1;
+            OK( ((int_fn)(*(void ***)error)[6])( error, &kind ) );
+            CHECK( kind == 3 );
+            IInspectable_Release( error );
+        }
+        IUnknown_Release( (IUnknown *)errors );
+    }
+}
+
 int main( int argc, char **argv )
 {
     int port = argc > 1 ? atoi( argv[1] ) : 0;
@@ -3157,6 +3244,7 @@ int main( int argc, char **argv )
         printf( "menu flyout\n" ); test_menu_flyout();
         printf( "keyboard accelerators\n" ); test_keyboard_accelerators();
         printf( "connected animation\n" ); test_connected_animation();
+        printf( "video ad\n" ); test_video_ad();
         printf( "%d checks, %d failures\n", checks, failures );
         return failures != 0;
     }
