@@ -3349,6 +3349,69 @@ static void test_more_members(void)
     if (element) IInspectable_Release( element );
 }
 
+/* ApplicationLanguages: PrimaryLanguageOverride is kept and leads Languages; PointerDevice.GetPointerDevices */
+static void test_languages_and_pointer_devices(void)
+{
+    static const GUID IID_IApplicationLanguagesStatics_ = {0x75b40847,0x0a4c,0x4a92,{0x95,0x65,0xfd,0x63,0xc9,0x5f,0x7a,0xed}};
+    static const GUID IID_IPointerDeviceStatics_ = {0xd8b89aa1,0xd1c6,0x416e,{0xbd,0x8d,0x57,0x90,0x91,0x4d,0xc5,0x63}};
+    static const GUID IID_IIterable_PointerDevice_ = {0xad26662c,0x845b,0x5c6d,{0xae,0xaa,0x40,0x6f,0x48,0xc2,0x1a,0xe9}};
+    typedef HRESULT (WINAPI *get_str_fn)( void *iface, HSTRING *value );
+    typedef HRESULT (WINAPI *put_str_fn)( void *iface, HSTRING value );
+    typedef HRESULT (WINAPI *get_obj_fn)( void *iface, void **value );
+    typedef HRESULT (WINAPI *size_fn)( void *iface, UINT32 *value );
+    typedef HRESULT (WINAPI *at_fn)( void *iface, UINT32 index, HSTRING *value );
+    void *langs, *devices_statics, *view = NULL, *iterable;
+    HSTRING value = NULL, first = NULL;
+    UINT32 size = 0;
+
+    langs = factory( L"Windows.Globalization.ApplicationLanguages", &IID_IApplicationLanguagesStatics_ );
+    if (langs)
+    {
+        OK( ((put_str_fn)(*(void ***)langs)[7])( langs, hs( L"fr-FR" ) ) );
+        OK( ((get_str_fn)(*(void ***)langs)[6])( langs, &value ) );
+        CHECK( value && !wcscmp( WindowsGetStringRawBuffer( value, NULL ), L"fr-FR" ) );
+        WindowsDeleteString( value );
+        OK( ((get_obj_fn)(*(void ***)langs)[8])( langs, &view ) );
+        if (view)
+        {
+            OK( ((at_fn)(*(void ***)view)[6])( view, 0, &first ) );
+            CHECK( first && !wcscmp( WindowsGetStringRawBuffer( first, NULL ), L"fr-FR" ) );
+            WindowsDeleteString( first );
+            IUnknown_Release( (IUnknown *)view );
+        }
+        OK( ((put_str_fn)(*(void ***)langs)[7])( langs, NULL ) );   /* back to none */
+        value = NULL;
+        OK( ((get_str_fn)(*(void ***)langs)[6])( langs, &value ) );
+        CHECK( !WindowsGetStringLen( value ) );
+        WindowsDeleteString( value );
+        view = NULL;
+        OK( ((get_obj_fn)(*(void ***)langs)[9])( langs, &view ) );   /* ManifestLanguages: the user's outside a package */
+        if (view)
+        {
+            OK( ((size_fn)(*(void ***)view)[7])( view, &size ) );
+            CHECK( size >= 1 );
+            IUnknown_Release( (IUnknown *)view );
+        }
+        IUnknown_Release( (IUnknown *)langs );
+    }
+    devices_statics = factory( L"Windows.Devices.Input.PointerDevice", &IID_IPointerDeviceStatics_ );
+    if (devices_statics)
+    {
+        view = NULL;
+        size = 0;
+        OK( ((get_obj_fn)(*(void ***)devices_statics)[7])( devices_statics, &view ) );
+        if (view)
+        {
+            OK( ((size_fn)(*(void ***)view)[7])( view, &size ) );
+            CHECK( size == 1 );
+            OK( IUnknown_QueryInterface( (IUnknown *)view, &IID_IIterable_PointerDevice_, &iterable ) );
+            if (iterable) IUnknown_Release( (IUnknown *)iterable );
+            IUnknown_Release( (IUnknown *)view );
+        }
+        IUnknown_Release( (IUnknown *)devices_statics );
+    }
+}
+
 int main( int argc, char **argv )
 {
     int port = argc > 1 ? atoi( argv[1] ) : 0;
@@ -3385,6 +3448,7 @@ int main( int argc, char **argv )
         printf( "video ad\n" ); test_video_ad();
         printf( "items control parts\n" ); test_items_control_parts();
         printf( "more members\n" ); test_more_members();
+        printf( "languages and pointer devices\n" ); test_languages_and_pointer_devices();
         printf( "%d checks, %d failures\n", checks, failures );
         return failures != 0;
     }
