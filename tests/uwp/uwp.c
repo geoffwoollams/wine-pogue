@@ -2407,6 +2407,91 @@ static void test_code_animations(void)
     IPropertyValueStatics_Release( values );
 }
 
+/* ComboBox: a Selector with IComboBox (generated), its items in ComboBoxItems */
+static void test_combo_box(void)
+{
+    static const GUID IID_IComboBox_ = {0xb9a8d05c,0xac97,0x47f1,{0xa5,0xf4,0x3f,0x9f,0x4d,0x4b,0x11,0x6c}};
+    static const GUID IID_IComboBoxItem_ = {0x993fd6d2,0x2aae,0x4f3b,{0xb4,0x4d,0x56,0x48,0xf4,0xd0,0x61,0x14}};
+    typedef HRESULT (WINAPI *get_obj_fn)( void *iface, IInspectable **value );
+    typedef HRESULT (WINAPI *get_bool_fn)( void *iface, boolean *value );
+    IPropertyValueStatics *values;
+    IInspectable *combo, *item, *value = NULL, *loaded;
+    IObservableVector_IInspectable *items;
+    IVector_IInspectable *vector;
+    IXamlReaderStatics *reader;
+    IItemsControl *control;
+    ISelector *selector;
+    INT32 index = -1;
+    boolean b = TRUE;
+    HSTRING str;
+    int i;
+
+    values = factory( L"Windows.Foundation.PropertyValue", &IID_IPropertyValueStatics );
+    combo = activate( L"Windows.UI.Xaml.Controls.ComboBox", &IID_IComboBox_ );
+    OK( ((get_bool_fn)(*(void ***)combo)[6])( combo, &b ) );   /* IsDropDownOpen */
+    CHECK( !b );
+    OK( IInspectable_QueryInterface( combo, &IID_IItemsControl, (void **)&control ) );
+    OK( IItemsControl_get_Items( control, &items ) );
+    OK( IObservableVector_IInspectable_QueryInterface( items, &IID_IVector_IInspectable, (void **)&vector ) );
+    for (i = 0; i < 3; i++)
+    {
+        static const WCHAR *names[] = { L"Red", L"Green", L"Blue" };
+        OK( IPropertyValueStatics_CreateString( values, hs( names[i] ), &item ) );
+        OK( IVector_IInspectable_Append( vector, item ) );
+        IInspectable_Release( item );
+    }
+    OK( IInspectable_QueryInterface( combo, &IID_ISelector, (void **)&selector ) );
+    OK( ISelector_put_SelectedIndex( selector, 1 ) );
+    OK( ISelector_get_SelectedIndex( selector, &index ) );
+    CHECK( index == 1 );
+    OK( ISelector_get_SelectedItem( selector, &value ) );
+    CHECK( value != NULL );
+    if (value)
+    {
+        IPropertyValue *pv;
+        OK( IInspectable_QueryInterface( value, &IID_IPropertyValue, (void **)&pv ) );
+        OK( IPropertyValue_GetString( pv, &str ) );
+        CHECK( !wcscmp( raw( str ), L"Green" ) );
+        IPropertyValue_Release( pv );
+        IInspectable_Release( value );
+    }
+    value = NULL;
+    OK( ((get_obj_fn)(*(void ***)combo)[12])( combo, &value ) );   /* SelectionBoxItem */
+    CHECK( value != NULL );
+    if (value) IInspectable_Release( value );
+    ISelector_Release( selector );
+    IVector_IInspectable_Release( vector );
+    IObservableVector_IInspectable_Release( items );
+    IItemsControl_Release( control );
+    IInspectable_Release( combo );
+
+    /* ComboBoxItems from markup, one selected */
+    OK( RoGetActivationFactory( hs( L"Windows.UI.Xaml.Markup.XamlReader" ), &IID_IXamlReaderStatics, (void **)&reader ) );
+    OK( IXamlReaderStatics_Load( reader, hs( L"<ComboBox xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\">"
+                                             L"<ComboBoxItem Content=\"One\"/><ComboBoxItem Content=\"Two\" IsSelected=\"True\"/>"
+                                             L"</ComboBox>" ), &loaded ) );
+    if (loaded)
+    {
+        OK( IInspectable_QueryInterface( loaded, &IID_ISelector, (void **)&selector ) );
+        OK( ISelector_get_SelectedIndex( selector, &index ) );
+        CHECK( index == 1 );
+        OK( ISelector_get_SelectedItem( selector, &value ) );
+        CHECK( value != NULL );
+        if (value)
+        {
+            OK( IInspectable_QueryInterface( value, &IID_IComboBoxItem_, (void **)&item ) );
+            if (item) IInspectable_Release( item );
+            IInspectable_Release( value );
+        }
+        ISelector_Release( selector );
+        IInspectable_Release( loaded );
+    }
+    item = activate( L"Windows.UI.Xaml.Controls.ComboBoxItem", &IID_IComboBoxItem_ );
+    IInspectable_Release( item );
+    IXamlReaderStatics_Release( reader );
+    IPropertyValueStatics_Release( values );
+}
+
 int main( int argc, char **argv )
 {
     int port = argc > 1 ? atoi( argv[1] ) : 0;
@@ -2427,6 +2512,7 @@ int main( int argc, char **argv )
         printf( "transform group\n" ); test_transform_group();
         printf( "generic control\n" ); test_generic_control();
         printf( "code animations\n" ); test_code_animations();
+        printf( "combo box\n" ); test_combo_box();
         printf( "%d checks, %d failures\n", checks, failures );
         return failures != 0;
     }
