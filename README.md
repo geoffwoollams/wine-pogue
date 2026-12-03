@@ -284,16 +284,19 @@ The archive contains the Wine install tree, DXVK's `dxgi.dll`, `d3d11.dll` and `
 
 Everything in a release is free software, and a release contains no Microsoft software and no app files. Framework packages (the VC++ runtime, .NET Native, WinUI) come from your own copies at setup time and are never redistributed here.
 
-This repository is licensed under the **GNU LGPL 2.1 or later**, the same as Wine ([LICENCE](LICENCE)), except the DXVK patch, which is zlib like DXVK. You can use, change and share the patches, scripts and tests under those terms.
+This repository's own work is licensed under the **GNU LGPL 3 or later** (the Wine patches) and the **GNU GPL 3 or later** (everything else of ours), with one additional term under section 7(b) of the GPL 3: the attribution **"Based on wine-uwp by Geoff Woollams, https://github.com/geoffwoollams/wine-uwp"** must be kept in every copy, modified version and work based on it, in its source (the [NOTICE](NOTICE) file), in the documentation or licence files of its binaries, and among the legal notices of any user interface that shows them. See [NOTICE](NOTICE), [LICENCE](LICENCE) (LGPL 3) and [COPYING](COPYING) (GPL 3). Wine, DXVK and the other parts keep their own licences.
 
 | Part | Licence |
 |---|---|
-| Wine and the patches in `patches/wine/` | LGPL 2.1 or later |
-| The scripts, tests, docker files and app settings in this repository | LGPL 2.1 or later |
+| Wine itself | LGPL 2.1 or later |
+| The patches in `patches/wine/` | LGPL 3 or later, plus the attribution term in [NOTICE](NOTICE) |
+| The scripts, tests, docker files and app settings in this repository | GPL 3 or later, plus the attribution term in [NOTICE](NOTICE) |
 | DXVK `dxgi.dll`, `d3d11.dll`, `d3d10core.dll` and the patches in `patches/dxvk/` | zlib |
 | vkd3d-proton `d3d12.dll`, `d3d12core.dll` and Wine's `wintypes.dll`, `windows.storage.dll` (from GE-Proton) | LGPL 2.1 or later |
 
-This is not legal advice. The LGPL requires that anyone who gets the binaries can get the matching source; the release's `SOURCE.txt` and bundled `source/` folder do that.
+A patched Wine build combines Wine (LGPL 2.1 or later) with the patches (LGPL 3 or later), so the build as a whole is under the LGPL 3 or later, which Wine's "or later" allows. Releases from before this change stay under the LGPL 2.1 or later they were published with.
+
+This is not legal advice. The LGPL and GPL require that anyone who gets the binaries can get the matching source; the release's `SOURCE.txt` and bundled `source/` folder do that.
 
 ## Repository layout
 
