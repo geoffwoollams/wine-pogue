@@ -2602,6 +2602,33 @@ static void test_collection_view_source(void)
     IPropertyValueStatics_Release( values );
 }
 
+/* element classes without an implementation of their own are made as their base class, with their own name */
+static void test_generic_classes(void)
+{
+    static const WCHAR *names[] =
+    {
+        L"Windows.UI.Xaml.Controls.Pivot", L"Windows.UI.Xaml.Controls.HyperlinkButton",
+        L"Windows.UI.Xaml.Controls.Primitives.Popup", L"Windows.UI.Xaml.Controls.SemanticZoom",
+        L"Windows.UI.Xaml.Controls.NavigationView", L"Windows.UI.Xaml.Controls.MenuFlyoutItem",
+        L"Windows.UI.Xaml.Controls.ListBox", L"Windows.UI.Xaml.Controls.Primitives.PivotPanel",
+    };
+    IInspectable *object;
+    IUIElement *ui;
+    HSTRING name;
+    UINT32 i;
+
+    for (i = 0; i < ARRAY_SIZE(names); i++)
+    {
+        object = activate( names[i], &IID_IInspectable );
+        OK( IInspectable_GetRuntimeClassName( object, &name ) );
+        CHECK( !wcscmp( raw( name ), names[i] ) );
+        if (wcscmp( raw( name ), names[i] )) printf( "  %ls is %ls\n", names[i], raw( name ) );
+        OK( IInspectable_QueryInterface( object, &IID_IUIElement, (void **)&ui ) );
+        IUIElement_Release( ui );
+        IInspectable_Release( object );
+    }
+}
+
 int main( int argc, char **argv )
 {
     int port = argc > 1 ? atoi( argv[1] ) : 0;
@@ -2624,6 +2651,7 @@ int main( int argc, char **argv )
         printf( "code animations\n" ); test_code_animations();
         printf( "combo box\n" ); test_combo_box();
         printf( "collection view source\n" ); test_collection_view_source();
+        printf( "generic classes\n" ); test_generic_classes();
         printf( "%d checks, %d failures\n", checks, failures );
         return failures != 0;
     }
