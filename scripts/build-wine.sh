@@ -55,6 +55,9 @@ if [ "$(git describe HEAD 2>/dev/null)" != "wine-$RELEASE_VERSION" ]; then
     git -c user.name=wine-uwp -c user.email=wine-uwp@localhost tag -a -f "wine-$RELEASE_VERSION" -m "wine-uwp $RELEASE_VERSION" HEAD >/dev/null
 fi
 
+info "Fetching QuickJS, Babel and the web polyfills"
+fetch_web_tools
+
 info "Building the build container"
 docker build -q -t wine-uwp-build -f "$REPO/docker/Dockerfile.wine" "$REPO/docker" >/dev/null
 
@@ -70,9 +73,26 @@ docker run --rm -u "$(id -u):$(id -g)" -v "$BUILD:/build" -w /build/obj/wine win
        ! grep -q -- '--with-gstreamer --without-ffmpeg' config.status; then
         /build/src/wine/configure --enable-archs=i386,x86_64 --without-oss --with-gstreamer --without-ffmpeg > configure.log
     fi
-    make -j$JOBS > make.log 2>&1 || { tail -30 make.log; exit 1; }
-    make install DESTDIR=/build/wine-root > install.log 2>&1"
+    # QuickJS (uwpweb's Unix side) as a static library, built once per version
+    Q=/build/obj/quickjs-$QUICKJS_VERSION
+    if [ ! -f \$Q/libqjs.a ]; then
+        mkdir -p \$Q
+        for f in dtoa libregexp libunicode quickjs; do
+            gcc -O2 -fPIC -fvisibility=hidden -D_GNU_SOURCE -c /build/src/quickjs/\$f.c -o \$Q/\$f.o || exit 1
+        done
+        ar rcs \$Q/libqjs.a \$Q/*.o
+    fi
+    # and its command line, for converting the web polyfills at build time
+    if [ ! -x \$Q/qjs ]; then
+        gcc -O2 -D_GNU_SOURCE -I/build/src/quickjs -o \$Q/qjs /build/src/quickjs/qjs.c /build/src/quickjs/gen/repl.c \
+            /build/src/quickjs/gen/standalone.c /build/src/quickjs/quickjs-libc.c /build/src/quickjs/dtoa.c \
+            /build/src/quickjs/libregexp.c /build/src/quickjs/libunicode.c /build/src/quickjs/quickjs.c -lm -lpthread || exit 1
+    fi
+    make -j$JOBS \"QUICKJS_CFLAGS=-I/build/src/quickjs\" \"QUICKJS_LIBS=\$Q/libqjs.a\" > make.log 2>&1 || { tail -30 make.log; exit 1; }
+    make install DESTDIR=/build/wine-root \"QUICKJS_CFLAGS=-I/build/src/quickjs\" \"QUICKJS_LIBS=\$Q/libqjs.a\" > install.log 2>&1"
 [ -x "$WINE_ROOT/bin/wine" ] || die "build finished but $WINE_ROOT/bin/wine is missing"
 info "Adding Wine Gecko $GECKO_VERSION (HTML engine for WebView and WebView2)"
 install_gecko "$WINE_ROOT/share/wine"
+info "Adding Babel and the web polyfills (current JavaScript for web views)"
+install_web_tools "$WINE_ROOT/share/wine"
 info "Wine installed in $WINE_ROOT"
