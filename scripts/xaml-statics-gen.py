@@ -23,6 +23,15 @@ spec = importlib.util.spec_from_file_location('cov', os.path.join(HERE, 'winrt-c
 cov = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cov)
 
+# methods a file of the DLL does: (interface, method) -> its function, which takes the method's arguments
+HAND = {('IStoryboardStatics', 'SetTarget'): 'storyboard_set_target'}
+# instance methods a file of the DLL does: (interface, method) -> its function, which takes the object (the tear-off's
+# outer) and the method's arguments
+MEMBER_HAND = {('IControl', 'Focus'): 'control_focus', ('IControl', 'ApplyTemplate'): 'control_apply_template'}
+# interfaces generated for every class that has them even though some classes implement them by hand: the generated
+# tear-off is only asked for by an object whose own code doesn't answer it (ListView, TextBox... for IControl)
+ALWAYS = {'Windows.UI.Xaml.Controls.IControl'}
+
 XAML_MARKER = '/* classes whose static interfaces (dependency properties) statics_gen.c provides */'
 
 C_PRIM = {'boolean': 'boolean', 'WCHAR': 'WCHAR', 'INT8': 'INT8', 'BYTE': 'BYTE', 'INT16': 'INT16', 'UINT16': 'UINT16',
@@ -166,6 +175,9 @@ class Gen:
                 and r.kind == 'prim' and r.name == 'void' and args[1][1].kind != 'array' and ('get_%sProperty' % mm.group(1)) in names:
             code = self.set_code('GEN_A', fn, args[1][1], cls_short, mm.group(1))
             if code: return fn, True, code
+        if (iface_short, name) in HAND:
+            return fn, True, '%s\n{\n    return %s( %s );\n}\n' % (
+                sig, HAND[(iface_short, name)], ', '.join(p.split()[-1].lstrip('*') for p in ps))
         return fn, False, '%s\n{\n    FIXME( "iface %%p stub!\\n", iface );\n    return E_NOTIMPL;\n}\n' % sig
 
     def run(self):
@@ -255,6 +267,9 @@ class Gen:
         sig = 'static HRESULT WINAPI %s( void *iface%s )' % (fn, ''.join(', ' + p for p in self.params(m)))
         r, args, special = m['ret'], m['args'], bool(m['flags'] & 0x0800)
         stub = (fn, False, '%s\n{\n    FIXME( "iface %%p stub!\\n", iface );\n    return E_NOTIMPL;\n}\n' % sig)
+        if (iface_short, name) in MEMBER_HAND:
+            return fn, True, '%s\n{\n    return %s( %s );\n}\n' % (sig, MEMBER_HAND[(iface_short, name)], ', '.join(
+                ['GEN_TARGET'] + [p.split()[-1].lstrip('*') for p in self.params(m)]))
         if not special: return stub
         mm = re.match(r'^(get|put|add|remove)_(\w+)$', m['name'])
         if not mm: return stub
@@ -307,7 +322,8 @@ class Gen:
             entries = []
             for iface, _ in self.w.ifaces[idx]:
                 t = self.w.typespec(iface)
-                if t.kind != 'named' or t.name in self.have_vtable or t.name not in self.w.types: continue
+                if t.kind != 'named' or (t.name in self.have_vtable and t.name not in ALWAYS) or t.name not in self.w.types:
+                    continue
                 s = t.name
                 if s.endswith('Overrides') or '`' in s: continue
                 ex = self.w.attr((0x02, self.w.types[s] + 1), 'ExclusiveToAttribute')
@@ -435,6 +451,7 @@ static HRESULT gen_get( IInspectable *target, const WCHAR *owner, const WCHAR *n
     HRESULT hr;
 
     *value = NULL;
+    if (markup_bag_get( target, name, value )) return S_OK;   /* a storyboard's or an animation's */
     if (!(key = gen_key( target ))) return E_INVALIDARG;
     if (!(dp = dp_builtin( owner, name ))) hr = E_OUTOFMEMORY;
     else hr = dp_get_value( key, dp, value );
@@ -451,6 +468,7 @@ static HRESULT gen_set( IInspectable *target, const WCHAR *owner, const WCHAR *n
     WCHAR buf[128];
     HRESULT hr = E_OUTOFMEMORY;
 
+    if (markup_bag_set( target, name, value )) return S_OK;
     if (!(key = gen_key( target ))) return E_INVALIDARG;
     if ((dp = dp_builtin( owner, name ))) hr = dp_set_value( key, dp, value );
     if (SUCCEEDED(hr) && (dp = dp_attached( gen_attached_owner( owner, buf, ARRAY_SIZE(buf) ), name, NULL )))
@@ -822,11 +840,13 @@ static HRESULT gen_get_object( IInspectable *target, const WCHAR *owner, const W
     return hr;
 }
 
-static HRESULT gen_set_boxed( IInspectable *target, const WCHAR *owner, const WCHAR *name, HRESULT hr, IInspectable *value )
+/* the value boxed by the call that gave hr; value is read after that call (not as its sibling argument, whose order
+ * of evaluation C leaves open: 32-bit compilers read it first) */
+static HRESULT gen_set_boxed( IInspectable *target, const WCHAR *owner, const WCHAR *name, HRESULT hr, IInspectable **value )
 {
     if (FAILED(hr)) return hr;
-    hr = gen_set( target, owner, name, value );
-    IInspectable_Release( value );
+    hr = gen_set( target, owner, name, *value );
+    if (*value) IInspectable_Release( *value );
     return hr;
 }
 
@@ -857,10 +877,10 @@ static HRESULT gen_set_boxed( IInspectable *target, const WCHAR *owner, const WC
     { return gen_set( target, L ## #owner, L ## #name, value ); }
 #define GEN_A_PUT( fn, owner, name, type, kind ) \
     static HRESULT WINAPI fn( void *iface, IInspectable *target, type v ) \
-    { IInspectable *value = NULL; return gen_set_boxed( target, L ## #owner, L ## #name, gen_box_##kind( v, &value ), value ); }
+    { IInspectable *value = NULL; return gen_set_boxed( target, L ## #owner, L ## #name, gen_box_##kind( v, &value ), &value ); }
 #define GEN_A_PUT_STRUCT( fn, owner, name, type, iid ) \
     static HRESULT WINAPI fn( void *iface, IInspectable *target, type v ) \
-    { IInspectable *value = NULL; return gen_set_boxed( target, L ## #owner, L ## #name, gen_box_struct( &iid, &v, sizeof(v), &value ), value ); }
+    { IInspectable *value = NULL; return gen_set_boxed( target, L ## #owner, L ## #name, gen_box_struct( &iid, &v, sizeof(v), &value ), &value ); }
 
 #define GEN_IINSPECTABLE (void *)gen_QueryInterface, (void *)gen_AddRef, (void *)gen_Release, (void *)gen_GetIids, (void *)gen_GetRuntimeClassName, (void *)gen_GetTrustLevel
 '''
@@ -868,11 +888,15 @@ static HRESULT gen_set_boxed( IInspectable *target, const WCHAR *owner, const WC
 MEMBERS = r'''
 /* ---- instance interfaces: a tear-off on the object, for its class and the classes it derives from ---- */
 
+/* An element's generated interfaces: one per interface, kept by the element (its tear-offs list) until it goes away,
+ * with the element's reference count. Apps that derive a class from a control (.NET) aggregate the element and, as
+ * COM aggregation has it, release the outer object through an interface of the inner one they keep using. */
 struct gen_tearoff
 {
     void **vtbl;
-    LONG ref;
-    IInspectable *outer;
+    IInspectable *outer;   /* not referenced */
+    const GUID *iid;
+    struct gen_tearoff *next;
 };
 
 static HRESULT WINAPI gen_tearoff_QueryInterface( void *iface, REFIID iid, void **out )
@@ -884,20 +908,13 @@ static HRESULT WINAPI gen_tearoff_QueryInterface( void *iface, REFIID iid, void 
 static ULONG WINAPI gen_tearoff_AddRef( void *iface )
 {
     struct gen_tearoff *impl = iface;
-    return InterlockedIncrement( &impl->ref );
+    return IInspectable_AddRef( impl->outer );
 }
 
 static ULONG WINAPI gen_tearoff_Release( void *iface )
 {
     struct gen_tearoff *impl = iface;
-    ULONG ref = InterlockedDecrement( &impl->ref );
-
-    if (!ref)
-    {
-        IInspectable_Release( impl->outer );
-        free( impl );
-    }
-    return ref;
+    return IInspectable_Release( impl->outer );
 }
 
 static HRESULT WINAPI gen_tearoff_GetIids( void *iface, ULONG *count, IID **iids )
@@ -918,6 +935,12 @@ static HRESULT WINAPI gen_tearoff_GetTrustLevel( void *iface, TrustLevel *level 
     return S_OK;
 }
 
+/* one of these tear-offs: the markup engine doesn't set a property through one, as that sets the property through it */
+BOOL xaml_generated_is_tearoff( void *iface )
+{
+    return iface && (*(void ***)iface)[0] == (void *)gen_tearoff_QueryInterface;
+}
+
 #define GEN_TARGET (((struct gen_tearoff *)iface)->outer)
 
 #define GEN_M_GET_OBJ( fn, owner, name, iid ) \
@@ -934,10 +957,10 @@ static HRESULT WINAPI gen_tearoff_GetTrustLevel( void *iface, TrustLevel *level 
     { return gen_set( GEN_TARGET, L ## #owner, L ## #name, value ); }
 #define GEN_M_PUT( fn, owner, name, type, kind ) \
     static HRESULT WINAPI fn( void *iface, type v ) \
-    { IInspectable *value = NULL; return gen_set_boxed( GEN_TARGET, L ## #owner, L ## #name, gen_box_##kind( v, &value ), value ); }
+    { IInspectable *value = NULL; return gen_set_boxed( GEN_TARGET, L ## #owner, L ## #name, gen_box_##kind( v, &value ), &value ); }
 #define GEN_M_PUT_STRUCT( fn, owner, name, type, iid ) \
     static HRESULT WINAPI fn( void *iface, type v ) \
-    { IInspectable *value = NULL; return gen_set_boxed( GEN_TARGET, L ## #owner, L ## #name, gen_box_struct( &iid, &v, sizeof(v), &value ), value ); }
+    { IInspectable *value = NULL; return gen_set_boxed( GEN_TARGET, L ## #owner, L ## #name, gen_box_struct( &iid, &v, sizeof(v), &value ), &value ); }
 #define GEN_M_ADD( fn, name ) \
     static HRESULT WINAPI fn( void *iface, IUnknown *handler, EventRegistrationToken *token ) \
     { return gen_event_add( GEN_TARGET, L ## #name, handler, token ); }
@@ -955,12 +978,19 @@ static int __cdecl gen_type_cmp( const void *a, const void *b )
 }
 
 /* an interface of class_name (or a class it derives from) that only has generated members, as a tear-off on outer */
-BOOL xaml_generated_query( const WCHAR *class_name, IInspectable *outer, REFIID iid, void **out )
+BOOL xaml_generated_query( const WCHAR *class_name, IInspectable *outer, void **tearoffs, REFIID iid, void **out )
 {
-    const struct gen_type *type;
     struct gen_tearoff *impl;
+    const struct gen_type *type;
     UINT i;
 
+    for (impl = *tearoffs; impl; impl = impl->next)
+    {
+        if (!IsEqualGUID( iid, impl->iid )) continue;
+        IInspectable_AddRef( outer );
+        *out = impl;
+        return TRUE;
+    }
     while (class_name && (type = bsearch( class_name, gen_types, ARRAY_SIZE(gen_types), sizeof(*type), gen_type_cmp )))
     {
         for (i = 0; i < type->count; i++)
@@ -968,8 +998,11 @@ BOOL xaml_generated_query( const WCHAR *class_name, IInspectable *outer, REFIID 
             if (!IsEqualGUID( iid, type->ifaces[i].iid )) continue;
             if (!(impl = calloc( 1, sizeof(*impl) ))) return FALSE;
             impl->vtbl = type->ifaces[i].vtbl;
-            impl->ref = 1;
-            IInspectable_AddRef( (impl->outer = outer) );
+            impl->outer = outer;
+            impl->iid = type->ifaces[i].iid;
+            impl->next = *tearoffs;
+            *tearoffs = impl;
+            IInspectable_AddRef( outer );
             TRACE( "%s %s: generated tear-off %p.\n", debugstr_w(class_name), debugstr_guid(iid), impl );
             *out = impl;
             return TRUE;
@@ -977,6 +1010,18 @@ BOOL xaml_generated_query( const WCHAR *class_name, IInspectable *outer, REFIID 
         class_name = type->parent;
     }
     return FALSE;
+}
+
+/* the element is going away */
+void xaml_generated_free_tearoffs( void *tearoffs )
+{
+    struct gen_tearoff *impl = tearoffs, *next;
+
+    for (; impl; impl = next)
+    {
+        next = impl->next;
+        free( impl );
+    }
 }
 '''
 
