@@ -14,7 +14,13 @@ export WINEDLLOVERRIDES="mscoree=d" WINEDEBUG="${WINEDEBUG:-err+all}"
 [ -d "$WINEPREFIX" ] || { info "Creating a test prefix in $WINEPREFIX"; WINEDLLOVERRIDES="mscoree=d" wineboot -i >/dev/null 2>&1; wineserver -w; }
 cp "$BUILD/tests/uwpweb/uwpweb.exe" "$WINEPREFIX/drive_c/"
 cd "$WINEPREFIX/drive_c" || exit 1
-timeout 180 wine uwpweb.exe; RC=$?
+if [ -n "${UWPWEB_PAGE:-}" ]; then   # UWPWEB_PAGE=/path/page.html [UWPWEB_SECONDS=10]: run one page, print its messages and errors
+    cp "$UWPWEB_PAGE" "$WINEPREFIX/drive_c/page.html"
+    for f in ${UWPWEB_FILES:-}; do cp "$f" "$WINEPREFIX/drive_c/"; done
+    timeout 180 wine uwpweb.exe 'C:\page.html' "${UWPWEB_SECONDS:-10}"; RC=$?
+else
+    timeout 180 wine uwpweb.exe; RC=$?
+fi
 wineserver -w
 [ -z "${1:-}" ] && { cd / && rm -rf "${TMP:?}"; }
 exit $RC

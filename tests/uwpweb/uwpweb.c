@@ -84,6 +84,38 @@ static void check_eval( struct uwpweb *web, const WCHAR *script, BOOL json, cons
     SysFreeString( result );
 }
 
+static void page_callback( void *context, enum uwpweb_event event, struct uwpweb_event_args *args )
+{
+    if (event == UWPWEB_SCRIPT_NOTIFY) printf( "notify: %ls\n", args->message );
+    else if (event == UWPWEB_WEB_MESSAGE) printf( "message: %ls\n", args->message );
+    else if (event == UWPWEB_NAVIGATION_COMPLETED && !args->is_frame)
+        printf( "completed: %ls %s %#x\n", args->url ? args->url : L"", args->success ? "ok" : "failed", args->status );
+    fflush( stdout );
+}
+
+static int run_page( const char *file, int seconds )
+{
+    WCHAR path[MAX_PATH], url[MAX_PATH + 16];
+    struct uwpweb *web;
+    RECT rect = { 0, 0, 800, 600 };
+    HWND hwnd;
+
+    MultiByteToWideChar( CP_ACP, 0, file, -1, path, MAX_PATH );
+    GetFullPathNameW( path, MAX_PATH, path, NULL );
+    swprintf( url, MAX_PATH + 16, L"file:///%s", path );
+    hwnd = CreateWindowExW( 0, L"STATIC", L"uwpweb page", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 820, 640,
+                            NULL, NULL, NULL, NULL );
+    if (!(web = uwpweb_create( hwnd, page_callback, NULL ))) return 1;
+    uwpweb_set_bounds( web, &rect, TRUE );
+    /* script errors go to window.external.notify */
+    uwpweb_add_document_script( web, L"window.onerror=function(m,u,l,c,e){window.external.notify('error: '+m+' at '+u+':'+l+':'+c);};", NULL );
+    uwpweb_navigate( web, url, NULL, NULL, NULL, 0 );
+    pump( seconds * 1000 );
+    uwpweb_destroy( web );
+    DestroyWindow( hwnd );
+    return 0;
+}
+
 int main( int argc, char **argv )
 {
     WCHAR dir[MAX_PATH], path[MAX_PATH], *p;
@@ -99,6 +131,8 @@ int main( int argc, char **argv )
     int n;
 
     CoInitializeEx( NULL, COINIT_APARTMENTTHREADED );
+    if (argc > 1)   /* uwpweb.exe page.html [seconds]: the page's notifications and script errors, for a while */
+        return run_page( argv[1], argc > 2 ? atoi( argv[2] ) : 10 );
     hwnd = CreateWindowExW( 0, L"STATIC", L"uwpweb test", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 820, 640,
                             NULL, NULL, NULL, NULL );
     web = uwpweb_create( hwnd, callback, NULL );
@@ -145,15 +179,36 @@ int main( int argc, char **argv )
     check( wait_completed( n + 1, 20000 ) && succeeded, "second string page", NULL );
     check_eval( web, L"window.__early", FALSE, L"42", "document script ran" );
 
+    /* a page written for current browsers: made into ES5 as it loads, with polyfills */
+    notified[0] = 0;
+    n = completed;
+    uwpweb_navigate_to_string( web, L"<html><body><script>"
+        L"class A { constructor(x) { this.x = x; } get twice() { return this.x * 2; } static make(v) { return new A(v); } }"
+        L"class B extends A { constructor(x) { super(x + 1); } };"
+        L"const o = { a: { b: 5 }, f(y = 2, ...rest) { return y + rest.length; } };"
+        L"const { a: { b }, f } = o; const [p, ...q] = [1, 2, 3];"
+        L"let sum = 0; for (const v of [1, 2, 3]) sum += v;"
+        L"const parts = [`b=${b}`, `twice=${new B(1).twice}`, `opt=${o.missing?.x ?? 'none'}`, `f=${o.f(undefined, 1, 2)}`,"
+        L"  `spread=${Math.max(...[4, 9, 2])}`, `rest=${q.length}`, `sum=${sum}`, `entries=${Object.entries({x:1}).length}`,"
+        L"  `includes=${[1,2].includes(2)}`, `sym=${Symbol.iterator !== undefined}`];"
+        L"(async () => { const v = await new Promise(r => setTimeout(() => r(7), 10));"
+        L"  window.external.notify(parts.join(',') + ',await=' + v); })();"
+        L"</script></body></html>" );
+    check( wait_completed( n + 1, 30000 ) && succeeded, "modern page loads", NULL );
+    check( wait_for( notified, 15000 ) && !wcscmp( notified, L"b=5,twice=4,opt=none,f=4,spread=9,rest=2,sum=6,entries=1,includes=true,sym=true,await=7" ),
+           "modern JavaScript runs (classes, templates, ?., ??, spread, destructuring, for-of, async)", notified );
+
     /* a file next to the program as ms-appx-web: (not a package: the program's folder), and a virtual host */
     GetModuleFileNameW( NULL, dir, MAX_PATH );
     if ((p = wcsrchr( dir, '\\' ))) *p = 0;
     swprintf( path, MAX_PATH, L"%s\\page.html", dir );
     if ((f = _wfopen( path, L"wb" )))
     {
-        fputs( "<html><head><title>App page</title><link rel='stylesheet' href='style.css'></head><body>app</body></html>", f );
+        fputs( "<html><head><title>App page</title><link rel='stylesheet' href='style.css'><script src='modern.js'></script></head><body>app</body></html>", f );
         fclose( f );
     }
+    swprintf( path, MAX_PATH, L"%s\\modern.js", dir );
+    if ((f = _wfopen( path, L"wb" ))) { fputs( "class M { static of(a) { return a.map(x => x * 2).join(); } }\nwindow.__modern = M.of([1, 2]) + `:${window.__missing?.x ?? 'none'}`;", f ); fclose( f ); }
     swprintf( path, MAX_PATH, L"%s\\style.css", dir );
     if ((f = _wfopen( path, L"wb" ))) { fputs( "body{color:rgb(1,2,3)}", f ); fclose( f ); }
     n = completed;
@@ -165,6 +220,7 @@ int main( int argc, char **argv )
     pump( 500 );
     check_eval( web, L"document.body.currentStyle ? document.body.currentStyle.color : getComputedStyle(document.body).color",
                 FALSE, L"rgb(1, 2, 3)", "relative stylesheet from ms-appx-web" );
+    check_eval( web, L"window.__modern", FALSE, L"2,4:none", "modern script file from ms-appx-web" );
 
     uwpweb_map_host_to_folder( web, L"appassets.test", dir );
     n = completed;

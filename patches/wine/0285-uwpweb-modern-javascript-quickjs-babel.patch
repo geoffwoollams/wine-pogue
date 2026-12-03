@@ -1,0 +1,916 @@
+Subject: Current JavaScript in web views: scripts made into ES5 by Babel in QuickJS, polyfills in every page.
+
+Pages written for current browsers (classes, arrow functions, template literals, destructuring, spread, optional chaining, ??, for...of, async/await) don't parse in Wine's jscript, which has ES5: the casual games' ad SDK page was an empty white box. uwpweb's filters now read HTML pages and JavaScript files whole; scripts in pages and script files that use newer syntax are made into ES5 by Babel (targeting IE 11) running in QuickJS on uwpweb's Unix side (uwpweb.so, linked with QuickJS-ng, which build-wine.sh builds as a static library), one at a time on a thread with a large stack, and cached in $XDG_CACHE_HOME/wine-uwp/js by their hash. Every page gets polyfills first (core-js, fetch, AbortController, and queueMicrotask, since core-js would run Promise callbacks from a MutationObserver Wine never calls), before chrome.webview and the app's document scripts. Babel and the polyfills are read from <datadir>/uwp-web. WINE_UWP_WEB_CONVERT=0 turns both off.
+
+Also: a page addressed as a drive path (C:\page.html) is the web view's own, not opened in the system's browser.
+
+diff --git a/dlls/uwpweb/host.c b/dlls/uwpweb/host.c
+index c01a39a..b8a0291 100644
+--- a/dlls/uwpweb/host.c
++++ b/dlls/uwpweb/host.c
+@@ -554,6 +554,7 @@ static void run_document_scripts( struct uwpweb *web, IHTMLWindow2 *window, BOOL
+     struct document_script *script;
+     struct host_object *obj;
+     IHTMLWindow2 *own = NULL;
++    const WCHAR *polyfills;
+ 
+     if (!window && !(window = own = get_window( web ))) return;
+     if (top)
+@@ -562,6 +563,18 @@ static void run_document_scripts( struct uwpweb *web, IHTMLWindow2 *window, BOOL
+         if (doc && doc == web->init_doc) goto done;
+         web->init_doc = doc;
+     }
++    /* Promise, Symbol, fetch ... for scripts made into ES5 (script.c) */
++    if ((polyfills = script_polyfills()))
++    {
++        WCHAR *code = concat( L"try{", polyfills, L"\n}catch(e){window.external.__uwpwebResult("
++                              L"'polyfills: '+e.name+': '+e.message+' '+(e.number>>>0).toString(16),1);}", NULL );
++        SysFreeString( web->result );
++        web->result = NULL;
++        web->result_set = FALSE;
++        run_script_in( window, code );
++        if (web->result_set) WARN( "%s\n", debugstr_w(web->result) );
++        free( code );
++    }
+     run_script_in( window, bootstrap_script );
+     LIST_FOR_EACH_ENTRY( obj, &web->host_objects, struct host_object, entry ) add_host_object_script( web, window, obj );
+     LIST_FOR_EACH_ENTRY( script, &web->scripts, struct document_script, entry )
+@@ -929,6 +942,7 @@ static BOOL scheme_supported( const WCHAR *url )
+     UINT i;
+ 
+     if (!url) return TRUE;
++    if (iswalpha( url[0] ) && url[1] == ':' && (url[2] == '\\' || url[2] == '/')) return TRUE;   /* a file path */
+     for (i = 0; i < ARRAY_SIZE(schemes); i++) if (!wcsnicmp( url, schemes[i], wcslen( schemes[i] ) )) return TRUE;
+     return !wcschr( url, ':' );
+ }
+diff --git a/dlls/uwpweb/Makefile.in b/dlls/uwpweb/Makefile.in
+index 3e4b88b..869d00d 100644
+--- a/dlls/uwpweb/Makefile.in
++++ b/dlls/uwpweb/Makefile.in
+@@ -1,8 +1,13 @@
+ MODULE    = uwpweb.dll
++UNIXLIB   = uwpweb.so
+ IMPORTLIB = uwpweb
+ IMPORTS   = uuid ole32 oleaut32 urlmon shell32 shlwapi user32 gdi32 advapi32 kernelbase
++UNIX_CFLAGS = $(QUICKJS_CFLAGS)
++UNIX_LIBS   = $(QUICKJS_LIBS) -lm $(PTHREAD_LIBS)
+ 
+ SOURCES = \
+ 	host.c \
+ 	protocol.c \
+-	telemetry.c
++	script.c \
++	telemetry.c \
++	unixlib.c
+diff --git a/dlls/uwpweb/private.h b/dlls/uwpweb/private.h
+index 6fe296c..827ff5d 100644
+--- a/dlls/uwpweb/private.h
++++ b/dlls/uwpweb/private.h
+@@ -35,6 +35,10 @@ void protocol_remove_web( struct uwpweb *web );
+ UINT32 protocol_add_string( const WCHAR *html );   /* uwpweb-string:<id> */
+ const WCHAR *protocol_web_url( const WCHAR *url );  /* the address as apps know it */
+ 
++/* script.c: scripts for current browsers made into ES5, and the polyfills every page gets */
++const WCHAR *script_polyfills(void);
++char *script_convert( const char *src, size_t size, size_t *out_size );
++
+ /* host.c: what protocol.c asks a web view */
+ HRESULT web_resource( struct uwpweb *web, const WCHAR *url, const WCHAR *method, IStream **body, WCHAR **type, int *status );
+ BOOL web_host_folder( struct uwpweb *web, const WCHAR *host, WCHAR *folder, DWORD size );
+diff --git a/dlls/uwpweb/protocol.c b/dlls/uwpweb/protocol.c
+index 29952df..b1e8906 100644
+--- a/dlls/uwpweb/protocol.c
++++ b/dlls/uwpweb/protocol.c
+@@ -498,8 +498,10 @@ static const IClassFactoryVtbl factory_vtbl =
+ static IClassFactory protocol_factory = { &factory_vtbl };
+ 
+ 
+-/* ---- the text/html filter: a call to window.external.__uwpwebInit at the top of every page, after its
+- * doctype, so chrome.webview and the app's document scripts are there before the page's own scripts ---- */
++/* ---- the filters for HTML and JavaScript. A page gets a call to window.external.__uwpwebInit at its top, after its
++ * doctype, so chrome.webview, the polyfills and the app's document scripts are there before the page's own scripts;
++ * scripts written for current browsers, in the page or in their own files, are made into ES5 (script.c). The whole
++ * response is read first, then given on. ---- */
+ 
+ static const char init_script[] = "<script>try{window.external.__uwpwebInit(window)}catch(e){}</script>";
+ 
+@@ -510,10 +512,10 @@ struct filter
+     LONG ref;
+     IInternetProtocol *source;      /* the protocol the data comes from */
+     IInternetProtocolSink *sink;    /* where the notifications go on */
+-    BYTE head[1024];                /* the start of the page, with the script in */
+-    DWORD head_size, head_pos;
+-    BOOL head_done;                 /* the head was read and the script put in */
+-    BOOL source_done;               /* the source has no more data */
++    BOOL html;                      /* a page, else a script */
++    BYTE *data;                     /* what was read, then what is given */
++    size_t size, capacity, pos;
++    BOOL done;                      /* all read and made ready */
+ };
+ 
+ static inline struct filter *impl_from_filter_protocol( IInternetProtocol *iface )
+@@ -557,11 +559,13 @@ static ULONG WINAPI filter_Release( IInternetProtocol *iface )
+     {
+         if (impl->source) IInternetProtocol_Release( impl->source );
+         if (impl->sink) IInternetProtocolSink_Release( impl->sink );
++        free( impl->data );
+         free( impl );
+     }
+     return ref;
+ }
+ 
++/* url is the MIME type here */
+ static HRESULT WINAPI filter_Start( IInternetProtocol *iface, const WCHAR *url, IInternetProtocolSink *sink,
+                                     IInternetBindInfo *bind_info, DWORD flags, HANDLE_PTR reserved )
+ {
+@@ -573,6 +577,7 @@ static HRESULT WINAPI filter_Start( IInternetProtocol *iface, const WCHAR *url,
+     IInternetProtocol_AddRef( impl->source );
+     impl->sink = sink;
+     IInternetProtocolSink_AddRef( sink );
++    impl->html = url && !wcsicmp( url, L"text/html" );
+     return S_OK;
+ }
+ 
+@@ -597,85 +602,152 @@ static HRESULT WINAPI filter_Terminate( IInternetProtocol *iface, DWORD options
+ static HRESULT WINAPI filter_Suspend( IInternetProtocol *iface ) { return E_NOTIMPL; }
+ static HRESULT WINAPI filter_Resume( IInternetProtocol *iface ) { return E_NOTIMPL; }
+ 
+-/* where the script goes: after a byte order mark, white space, a doctype and comments before the markup */
+-static DWORD insert_point( const BYTE *data, DWORD size, BOOL *complete )
++/* where the init script goes: after a byte order mark, white space, a doctype and comments before the markup */
++static size_t insert_point( const BYTE *data, size_t size )
+ {
+-    DWORD i = 0, end;
++    size_t i = 0, end;
+ 
+-    *complete = TRUE;
+     if (size >= 3 && !memcmp( data, "\xef\xbb\xbf", 3 )) i = 3;
+     for (;;)
+     {
+         while (i < size && (data[i] == ' ' || data[i] == '\t' || data[i] == '\r' || data[i] == '\n')) i++;
+-        if (i + 1 >= size) { *complete = i >= size ? FALSE : TRUE; return i; }
+-        if (data[i] != '<' || (data[i + 1] != '!' && data[i + 1] != '?')) return i;
++        if (i + 1 >= size || data[i] != '<' || (data[i + 1] != '!' && data[i + 1] != '?')) return i;
+         for (end = i; end < size && data[end] != '>'; end++);
+-        if (end >= size) { *complete = FALSE; return i; }
++        if (end >= size) return i;
+         i = end + 1;
+     }
+ }
+ 
+-static HRESULT fill_head( struct filter *impl )
++struct buffer
+ {
+-    DWORD room = sizeof(impl->head) - (sizeof(init_script) - 1), read, at;
+-    BOOL complete = FALSE, utf16;
+-    HRESULT hr = S_OK;
++    BYTE *data;
++    size_t size, capacity;
++};
+ 
+-    /* enough of the page to find where its markup starts; what was read before (E_PENDING) is kept */
+-    while (impl->head_size < room)
+-    {
+-        read = 0;
+-        hr = IInternetProtocol_Read( impl->source, impl->head + impl->head_size, room - impl->head_size, &read );
+-        impl->head_size += read;
+-        if (hr == S_FALSE) impl->source_done = TRUE;
+-        if (hr != S_OK || !read) break;
+-        insert_point( impl->head, impl->head_size, &complete );
+-        if (complete) break;
+-    }
+-    if (hr == E_PENDING && !complete && impl->head_size < room)
++static BOOL buffer_add( struct buffer *buf, const void *data, size_t size )
++{
++    if (buf->size + size > buf->capacity)
+     {
+-        insert_point( impl->head, impl->head_size, &complete );
+-        if (!complete) return E_PENDING;
++        size_t capacity = max( buf->capacity * 2, buf->size + size + 4096 );
++        BYTE *p = realloc( buf->data, capacity );
++        if (!p) return FALSE;
++        buf->data = p;
++        buf->capacity = capacity;
+     }
+-    if (FAILED(hr) && hr != E_PENDING && !impl->head_size) return hr;
++    memcpy( buf->data + buf->size, data, size );
++    buf->size += size;
++    return TRUE;
++}
++
++static const BYTE *find_nocase( const BYTE *p, const BYTE *end, const char *what )
++{
++    size_t len = strlen( what );
++    for (; p + len <= end; p++) if (!_strnicmp( (const char *)p, what, len )) return p;
++    return NULL;
++}
++
++/* a <script> tag (from "<script" to its '>') whose content is JavaScript to run here: no src, a script type */
++static BOOL inline_script( const BYTE *tag, const BYTE *tag_end )
++{
++    const BYTE *type;
++    char value[64];
++    size_t i = 0;
++
++    if (find_nocase( tag, tag_end, " src=" ) || find_nocase( tag, tag_end, "\tsrc=" ) || find_nocase( tag, tag_end, "\nsrc=" ))
++        return FALSE;
++    if (!(type = find_nocase( tag, tag_end, "type=" ))) return TRUE;
++    type += 5;
++    if (*type == '"' || *type == '\'') type++;
++    while (type < tag_end && *type != '"' && *type != '\'' && *type != ' ' && *type != '>' && i < sizeof(value) - 1)
++        value[i++] = *type++;
++    value[i] = 0;
++    return !_stricmp( value, "text/javascript" ) || !_stricmp( value, "application/javascript" ) ||
++           !_stricmp( value, "text/ecmascript" ) || !_stricmp( value, "application/ecmascript" ) || !value[0];
++}
++
++static void process_html( struct filter *impl )
++{
++    const BYTE *p = impl->data, *end = impl->data + impl->size, *tag, *tag_end, *close;
++    struct buffer out = { 0 };
++    size_t at, converted_size;
++    char *converted;
+ 
+-    utf16 = impl->head_size >= 2 && (impl->head[0] == 0xff || impl->head[0] == 0xfe);   /* left as it is */
+-    if (!utf16)
++    TRACE( "page of %Iu bytes.\n", impl->size );
++    if (impl->size >= 2 && (impl->data[0] == 0xff || impl->data[0] == 0xfe)) return;   /* UTF-16: left as it is */
++    at = insert_point( impl->data, impl->size );
++    if (!buffer_add( &out, p, at ) || !buffer_add( &out, init_script, sizeof(init_script) - 1 )) goto failed;
++    p += at;
++    while ((tag = find_nocase( p, end, "<script" )))
+     {
+-        at = insert_point( impl->head, impl->head_size, &complete );
+-        memmove( impl->head + at + sizeof(init_script) - 1, impl->head + at, impl->head_size - at );
+-        memcpy( impl->head + at, init_script, sizeof(init_script) - 1 );
+-        impl->head_size += sizeof(init_script) - 1;
++        if (!(tag_end = memchr( tag, '>', end - tag ))) break;
++        tag_end++;
++        if (!(close = find_nocase( tag_end, end, "</script" ))) break;
++        if (!buffer_add( &out, p, tag_end - p )) goto failed;
++        converted = inline_script( tag, tag_end ) ? script_convert( (const char *)tag_end, close - tag_end, &converted_size ) : NULL;
++        if (converted)
++        {
++            BOOL ok = buffer_add( &out, converted, converted_size );
++            free( converted );
++            if (!ok) goto failed;
++        }
++        else if (!buffer_add( &out, tag_end, close - tag_end )) goto failed;
++        p = close;
+     }
+-    impl->head_pos = 0;
+-    impl->head_done = TRUE;
+-    return S_OK;
++    if (!buffer_add( &out, p, end - p )) goto failed;
++    free( impl->data );
++    impl->data = out.data;
++    impl->size = out.size;
++    impl->capacity = out.capacity;
++    return;
++
++failed:
++    free( out.data );
++}
++
++static void process_script( struct filter *impl )
++{
++    size_t size;
++    char *converted = script_convert( (const char *)impl->data, impl->size, &size );
++
++    if (!converted) return;
++    free( impl->data );
++    impl->data = (BYTE *)converted;
++    impl->size = impl->capacity = size;
+ }
+ 
+ static HRESULT WINAPI filter_Read( IInternetProtocol *iface, void *buf, ULONG size, ULONG *read )
+ {
+     struct filter *impl = impl_from_filter_protocol( iface );
+-    ULONG len, more = 0;
++    ULONG len, got;
+     HRESULT hr;
+ 
+     *read = 0;
+-    if (!impl->head_done && (hr = fill_head( impl )) != S_OK) return hr;
+-    if (impl->head_pos < impl->head_size)
++    while (!impl->done)
+     {
+-        len = min( size, impl->head_size - impl->head_pos );
+-        memcpy( buf, impl->head + impl->head_pos, len );
+-        impl->head_pos += len;
+-        *read = len;
+-        if (len == size) return S_OK;
+-        buf = (BYTE *)buf + len;
+-        size -= len;
++        if (impl->capacity - impl->size < 16384)
++        {
++            size_t capacity = max( impl->capacity * 2, 65536 );
++            BYTE *p = realloc( impl->data, capacity );
++            if (!p) return E_OUTOFMEMORY;
++            impl->data = p;
++            impl->capacity = capacity;
++        }
++        got = 0;
++        hr = IInternetProtocol_Read( impl->source, impl->data + impl->size, impl->capacity - impl->size, &got );
++        impl->size += got;
++        if (hr == S_OK && got) continue;
++        if (hr == E_PENDING || (hr == S_OK && !got)) return E_PENDING;
++        if (FAILED(hr) && !impl->size) return hr;
++        /* all of it */
++        if (impl->html) process_html( impl );
++        else process_script( impl );
++        impl->done = TRUE;
+     }
+-    if (impl->source_done) return *read ? S_OK : S_FALSE;
+-    hr = IInternetProtocol_Read( impl->source, buf, size, &more );
+-    *read += more;
+-    if (hr == S_FALSE) impl->source_done = TRUE;
+-    if (*read && (hr == E_PENDING || hr == S_FALSE)) return S_OK;
+-    return hr;
++    len = min( size, impl->size - impl->pos );
++    memcpy( buf, impl->data + impl->pos, len );
++    impl->pos += len;
++    *read = len;
++    return impl->pos < impl->size ? S_OK : S_FALSE;
+ }
+ 
+ static HRESULT WINAPI filter_Seek( IInternetProtocol *iface, LARGE_INTEGER move, DWORD origin, ULARGE_INTEGER *pos )
+@@ -732,8 +804,7 @@ static HRESULT WINAPI filter_sink_ReportProgress( IInternetProtocolSink *iface,
+ static HRESULT WINAPI filter_sink_ReportData( IInternetProtocolSink *iface, DWORD flags, ULONG progress, ULONG max )
+ {
+     struct filter *impl = impl_from_filter_sink( iface );
+-    ULONG extra = sizeof(init_script) - 1;
+-    return impl->sink ? IInternetProtocolSink_ReportData( impl->sink, flags, progress + extra, max ? max + extra : 0 ) : E_UNEXPECTED;
++    return impl->sink ? IInternetProtocolSink_ReportData( impl->sink, flags, progress, max ) : E_UNEXPECTED;
+ }
+ 
+ static HRESULT WINAPI filter_sink_ReportResult( IInternetProtocolSink *iface, HRESULT result, DWORD error, const WCHAR *text )
+@@ -777,13 +848,19 @@ static BOOL CALLBACK register_schemes( INIT_ONCE *once, void *param, void **cont
+     {
+         L"http", L"https", L"ms-appx-web", L"ms-appx", L"ms-appdata", L"ms-local-stream", L"uwpweb-string",
+     };
++    static const WCHAR *const filtered[] =
++    {
++        L"text/html", L"application/javascript", L"text/javascript", L"application/x-javascript",
++        L"application/ecmascript", L"text/ecmascript",
++    };
+     IInternetSession *session;
+     UINT i;
+ 
+     if (FAILED(CoInternetGetSession( 0, &session, 0 ))) return TRUE;
+     for (i = 0; i < ARRAY_SIZE(schemes); i++)
+         IInternetSession_RegisterNameSpace( session, &protocol_factory, &CLSID_NULL, schemes[i], 0, NULL, 0 );
+-    IInternetSession_RegisterMimeFilter( session, &filter_factory, &CLSID_NULL, L"text/html" );
++    for (i = 0; i < ARRAY_SIZE(filtered); i++)
++        IInternetSession_RegisterMimeFilter( session, &filter_factory, &CLSID_NULL, filtered[i] );
+     IInternetSession_Release( session );
+     return TRUE;
+ }
+diff --git a/dlls/uwpweb/script.c b/dlls/uwpweb/script.c
+new file mode 100644
+index 0000000..117ef9f
+--- /dev/null
++++ b/dlls/uwpweb/script.c
+@@ -0,0 +1,176 @@
++/*
++ * Scripts for current browsers, made into ES5 for Wine's jscript (the compiler is on the Unix side)
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "private.h"
++#include "winternl.h"
++#include "unixlib.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(uwpweb);
++
++/* <datadir>/uwp-web/ holds babel.min.js (the compiler) and polyfills.js (core-js, fetch, AbortController), both
++ * from build-wine.sh. WINE_UWP_WEB_CONVERT=0 turns the conversion and the polyfills off. */
++
++static BOOL disabled;
++static char *polyfills;        /* UTF-8 */
++static WCHAR *polyfills_w;
++static BOOL unix_ready;
++
++static char *read_data_file( const WCHAR *name, DWORD *size )
++{
++    WCHAR dir[MAX_PATH], path[MAX_PATH + 64];
++    const WCHAR *d = dir;
++    LARGE_INTEGER file_size;
++    HANDLE file;
++    char *data = NULL;
++    DWORD read;
++
++    if (!GetEnvironmentVariableW( L"WINEDATADIR", dir, ARRAY_SIZE(dir) )) return NULL;
++    if (!wcsncmp( d, L"\\??\\", 4 )) d += 4;
++    swprintf( path, ARRAY_SIZE(path), L"%s\\uwp-web\\%s", d, name );
++    file = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
++    if (file == INVALID_HANDLE_VALUE)
++    {
++        WARN( "%s not found.\n", debugstr_w(path) );
++        return NULL;
++    }
++    if (GetFileSizeEx( file, &file_size ) && file_size.QuadPart < 64 * 1024 * 1024 &&
++        (data = malloc( file_size.LowPart + 1 )) && ReadFile( file, data, file_size.LowPart, &read, NULL ))
++    {
++        data[read] = 0;
++        *size = read;
++    }
++    else
++    {
++        free( data );
++        data = NULL;
++    }
++    CloseHandle( file );
++    return data;
++}
++
++static BOOL CALLBACK init_scripts( INIT_ONCE *once, void *param, void **context )
++{
++    WCHAR buf[8];
++    struct js_init_params params;
++    char *compiler;
++    DWORD size, len;
++
++    if (GetEnvironmentVariableW( L"WINE_UWP_WEB_CONVERT", buf, ARRAY_SIZE(buf) ) && !wcscmp( buf, L"0" ))
++    {
++        disabled = TRUE;
++        return TRUE;
++    }
++    if ((polyfills = read_data_file( L"polyfills.js", &size )))
++    {
++        len = MultiByteToWideChar( CP_UTF8, 0, polyfills, size, NULL, 0 );
++        if ((polyfills_w = malloc( (len + 1) * sizeof(WCHAR) )))
++        {
++            MultiByteToWideChar( CP_UTF8, 0, polyfills, size, polyfills_w, len );
++            polyfills_w[len] = 0;
++        }
++    }
++    if (!(compiler = read_data_file( L"babel.min.js", &size ))) return TRUE;
++    if (!__wine_init_unix_call())
++    {
++        params.compiler = compiler;
++        params.compiler_size = size;
++        unix_ready = !WINE_UNIX_CALL( unix_js_init, &params );
++    }
++    free( compiler );
++    TRACE( "compiler %s, polyfills %s.\n", unix_ready ? "ready" : "missing", polyfills ? "ready" : "missing" );
++    return TRUE;
++}
++
++static void ensure_init(void)
++{
++    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
++    InitOnceExecuteOnce( &once, init_scripts, NULL, NULL );
++}
++
++const WCHAR *script_polyfills(void)
++{
++    ensure_init();
++    return disabled ? NULL : polyfills_w;
++}
++
++static BOOL contains( const char *data, size_t size, const char *what )
++{
++    size_t len = strlen( what ), i;
++    for (i = 0; i + len <= size; i++) if (data[i] == what[0] && !memcmp( data + i, what, len )) return TRUE;
++    return FALSE;
++}
++
++/* Signs of syntax newer than ES5 (and let/const, which jscript has). A plain ES5 script is left as it is; one
++ * that only looks newer costs a conversion, once. */
++static BOOL needs_conversion( const char *data, size_t size )
++{
++    static const char *const markers[] =
++    {
++        "=>", "`", "?.", "??", "...", "class ", "class{", "async ", "await ", "function*", "yield", "**",
++        "const{", "const {", "const[", "const [", "let{", "let {", "let[", "let [", "var{", "var [", " of ",
++        "new.target",
++    };
++    UINT i;
++
++    for (i = 0; i < ARRAY_SIZE(markers); i++) if (contains( data, size, markers[i] )) return TRUE;
++    return FALSE;
++}
++
++/* the script as ES5, in a buffer the caller frees, or NULL to serve it as it is */
++char *script_convert( const char *src, size_t size, size_t *out_size )
++{
++    struct js_convert_params params;
++    UINT32 needed = 0;
++    NTSTATUS status;
++    char *out;
++
++    ensure_init();
++    if (disabled || !unix_ready || !size || size > 16 * 1024 * 1024 || !needs_conversion( src, size ))
++    {
++        TRACE( "%Iu bytes left as they are.\n", size );
++        return NULL;
++    }
++    params.src = src;
++    params.src_size = size;
++    params.dst_size = size * 3 + 65536;
++    params.needed = &needed;
++    if (!(out = malloc( params.dst_size ))) return NULL;
++    params.dst = out;
++    status = WINE_UNIX_CALL( unix_js_convert, &params );
++    if (status == STATUS_BUFFER_TOO_SMALL)
++    {
++        free( out );
++        if (!(out = malloc( needed ))) return NULL;
++        params.dst = out;
++        params.dst_size = needed;
++        status = WINE_UNIX_CALL( unix_js_convert, &params );
++    }
++    if (status)
++    {
++        WARN( "%Iu bytes not converted: %#lx.\n", size, status );
++        free( out );
++        return NULL;
++    }
++    TRACE( "%Iu bytes converted to %u.\n", size, needed );
++    *out_size = needed;
++    return out;
++}
+diff --git a/dlls/uwpweb/unixlib.c b/dlls/uwpweb/unixlib.c
+new file mode 100644
+index 0000000..2ef219b
+--- /dev/null
++++ b/dlls/uwpweb/unixlib.c
+@@ -0,0 +1,310 @@
++/*
++ * uwpweb's Unix side: current JavaScript made into ES5 for Wine's jscript, with QuickJS running Babel
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <errno.h>
++#include <pthread.h>
++#include <unistd.h>
++#include <sys/stat.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winternl.h"
++#include "wine/debug.h"
++
++#include <quickjs.h>
++#include "unixlib.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(uwpweb);
++
++/* Web pages written for current browsers (arrow functions, classes, template literals, optional chaining,
++ * async/await ...) don't parse in Wine's jscript, which has ES5. Babel, running in QuickJS here, makes them into
++ * ES5 as they load (uwpweb's filters), for IE 11 as the target; polyfills given to every page add the built-ins
++ * (Promise, Symbol, fetch ...). Results are kept in $XDG_CACHE_HOME/wine-uwp/js by their source's hash, so each
++ * script is converted once. QuickJS isn't thread-safe and Babel recurses deeply: one conversion at a time, on a
++ * thread with a large stack. */
++
++static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
++static char *compiler;
++static size_t compiler_size;
++static JSRuntime *runtime;
++static JSContext *context;
++static JSValue convert_function;
++static BOOL broken;
++static char cache_dir[4096];
++
++static const char setup_script[] =
++    "globalThis.self = globalThis; globalThis.window = globalThis;"
++    "globalThis.console = { log() {}, info() {}, warn() {}, error() {}, debug() {}, trace() {} };";
++
++static const char convert_script[] =
++    "(function (src) {"
++    "  return Babel.transform(src, {"
++    "    sourceType: 'script', compact: true, comments: false, babelrc: false, configFile: false,"
++    "    generatorOpts: { jsescOption: { minimal: false } },"
++    "    presets: [['env', { targets: { ie: '11' }, modules: false, loose: true, bugfixes: true }]],"
++    "    assumptions: { setPublicClassFields: true }"
++    "  }).code;"
++    "})";
++
++static void log_exception( const char *what )
++{
++    JSValue exception = JS_GetException( context );
++    const char *str = JS_ToCString( context, exception );
++    WARN( "%s: %s\n", what, str ? str : "?" );
++    if (str) JS_FreeCString( context, str );
++    JS_FreeValue( context, exception );
++}
++
++static BOOL start_compiler(void)
++{
++    JSValue value;
++
++    if (context) return TRUE;
++    if (broken || !compiler) return FALSE;
++    broken = TRUE;
++    if (!(runtime = JS_NewRuntime())) return FALSE;
++    JS_SetMaxStackSize( runtime, 24 * 1024 * 1024 );
++    if (!(context = JS_NewContext( runtime ))) return FALSE;
++
++    value = JS_Eval( context, setup_script, strlen( setup_script ), "<setup>", JS_EVAL_TYPE_GLOBAL );
++    JS_FreeValue( context, value );
++    value = JS_Eval( context, compiler, compiler_size, "babel.min.js", JS_EVAL_TYPE_GLOBAL );
++    if (JS_IsException( value ))
++    {
++        log_exception( "loading the compiler" );
++        return FALSE;
++    }
++    JS_FreeValue( context, value );
++    convert_function = JS_Eval( context, convert_script, strlen( convert_script ), "<convert>", JS_EVAL_TYPE_GLOBAL );
++    if (JS_IsException( convert_function ))
++    {
++        log_exception( "the conversion" );
++        return FALSE;
++    }
++    free( compiler );
++    compiler = NULL;
++    broken = FALSE;
++    TRACE( "compiler ready\n" );
++    return TRUE;
++}
++
++static void init_cache_dir(void)
++{
++    const char *base = getenv( "XDG_CACHE_HOME" ), *home = getenv( "HOME" );
++    char path[4000];
++
++    if (base && *base) snprintf( path, sizeof(path), "%s/wine-uwp", base );
++    else if (home && *home) snprintf( path, sizeof(path), "%s/.cache/wine-uwp", home );
++    else return;
++    mkdir( path, 0777 );
++    snprintf( cache_dir, sizeof(cache_dir), "%s/js", path );
++    mkdir( cache_dir, 0777 );
++}
++
++static NTSTATUS js_init( void *args )
++{
++    const struct js_init_params *params = args;
++
++    pthread_mutex_lock( &lock );
++    if (!compiler && !context && (compiler = malloc( params->compiler_size + 1 )))
++    {
++        memcpy( compiler, params->compiler, params->compiler_size );
++        compiler[params->compiler_size] = 0;
++        compiler_size = params->compiler_size;
++        init_cache_dir();
++    }
++    pthread_mutex_unlock( &lock );
++    return STATUS_SUCCESS;
++}
++
++/* 64-bit FNV-1a of the source and the conversion's settings */
++static UINT64 hash( const char *data, size_t size )
++{
++    UINT64 h = 0xcbf29ce484222325ull;
++    size_t i;
++
++    for (i = 0; i < sizeof(convert_script) - 1; i++) h = (h ^ (unsigned char)convert_script[i]) * 0x100000001b3ull;
++    for (i = 0; i < size; i++) h = (h ^ (unsigned char)data[i]) * 0x100000001b3ull;
++    return h ^ size;
++}
++
++static char *cache_path( UINT64 h )
++{
++    static char path[4200];
++    if (!cache_dir[0]) return NULL;
++    snprintf( path, sizeof(path), "%s/%016llx.js", cache_dir, (unsigned long long)h );
++    return path;
++}
++
++static char *cache_read( UINT64 h, size_t *size )
++{
++    char *path = cache_path( h ), *data = NULL;
++    struct stat st;
++    FILE *file;
++
++    if (!path || !(file = fopen( path, "rb" ))) return NULL;
++    if (!fstat( fileno( file ), &st ) && (data = malloc( st.st_size + 1 )) &&
++        fread( data, 1, st.st_size, file ) == (size_t)st.st_size)
++        *size = st.st_size;
++    else
++    {
++        free( data );
++        data = NULL;
++    }
++    fclose( file );
++    return data;
++}
++
++static void cache_write( UINT64 h, const char *data, size_t size )
++{
++    char *path = cache_path( h ), tmp[4300];
++    FILE *file;
++
++    if (!path) return;
++    snprintf( tmp, sizeof(tmp), "%s.%d.tmp", path, (int)getpid() );
++    if (!(file = fopen( tmp, "wb" ))) return;
++    if (fwrite( data, 1, size, file ) == size && !fclose( file )) rename( tmp, path );
++    else unlink( tmp );
++}
++
++struct job
++{
++    const char *src;
++    size_t src_size;
++    char *result;
++    size_t result_size;
++};
++
++static void *convert_thread( void *arg )
++{
++    struct job *job = arg;
++    JSValue src, result;
++    const char *str;
++    size_t len;
++
++    if (runtime) JS_UpdateStackTop( runtime );   /* a new thread for each conversion */
++    if (!start_compiler()) return NULL;
++    src = JS_NewStringLen( context, job->src, job->src_size );
++    result = JS_Call( context, convert_function, JS_UNDEFINED, 1, &src );
++    JS_FreeValue( context, src );
++    if (JS_IsException( result ))
++    {
++        log_exception( "converting a script" );
++        return NULL;
++    }
++    if ((str = JS_ToCStringLen( context, &len, result )))
++    {
++        if ((job->result = malloc( len + 1 )))
++        {
++            memcpy( job->result, str, len );
++            job->result_size = len;
++        }
++        JS_FreeCString( context, str );
++    }
++    JS_FreeValue( context, result );
++    JS_RunGC( runtime );
++    return NULL;
++}
++
++static NTSTATUS js_convert( void *args )
++{
++    const struct js_convert_params *params = args;
++    struct job job = { params->src, params->src_size };
++    UINT64 h = hash( params->src, params->src_size );
++    NTSTATUS status = STATUS_UNSUCCESSFUL;
++    pthread_attr_t attr;
++    pthread_t thread;
++
++    pthread_mutex_lock( &lock );
++    if (!(job.result = cache_read( h, &job.result_size )))
++    {
++        pthread_attr_init( &attr );
++        pthread_attr_setstacksize( &attr, 32 * 1024 * 1024 );
++        if (!pthread_create( &thread, &attr, convert_thread, &job )) pthread_join( thread, NULL );
++        pthread_attr_destroy( &attr );
++        if (job.result) cache_write( h, job.result, job.result_size );
++        TRACE( "converted %u bytes: %s\n", params->src_size, job.result ? "done" : "failed" );
++    }
++    pthread_mutex_unlock( &lock );
++
++    if (job.result)
++    {
++        *params->needed = job.result_size;
++        if (job.result_size <= params->dst_size)
++        {
++            memcpy( params->dst, job.result, job.result_size );
++            status = STATUS_SUCCESS;
++        }
++        else status = STATUS_BUFFER_TOO_SMALL;
++        free( job.result );
++    }
++    return status;
++}
++
++const unixlib_entry_t __wine_unix_call_funcs[] =
++{
++    js_init,
++    js_convert,
++};
++
++C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count );
++
++#ifdef _WIN64
++
++typedef ULONG PTR32;
++
++static NTSTATUS wow64_js_init( void *args )
++{
++    struct { PTR32 compiler; UINT32 compiler_size; } const *params32 = args;
++    struct js_init_params params = { ULongToPtr( params32->compiler ), params32->compiler_size };
++    return js_init( &params );
++}
++
++static NTSTATUS wow64_js_convert( void *args )
++{
++    struct { PTR32 src; UINT32 src_size; PTR32 dst; UINT32 dst_size; PTR32 needed; } const *params32 = args;
++    struct js_convert_params params =
++    {
++        ULongToPtr( params32->src ), params32->src_size, ULongToPtr( params32->dst ), params32->dst_size,
++        ULongToPtr( params32->needed )
++    };
++    return js_convert( &params );
++}
++
++const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
++{
++    wow64_js_init,
++    wow64_js_convert,
++};
++
++C_ASSERT( ARRAYSIZE(__wine_unix_call_wow64_funcs) == unix_funcs_count );
++
++#endif /* _WIN64 */
+diff --git a/dlls/uwpweb/unixlib.h b/dlls/uwpweb/unixlib.h
+new file mode 100644
+index 0000000..754f76f
+--- /dev/null
++++ b/dlls/uwpweb/unixlib.h
+@@ -0,0 +1,44 @@
++/*
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "wine/unixlib.h"
++
++/* the compiler: Babel, given as source once */
++struct js_init_params
++{
++    const char *compiler;
++    UINT32 compiler_size;
++};
++
++/* a script made into ES5; STATUS_BUFFER_TOO_SMALL with *needed set when dst is too small (the result is cached, so
++ * asking again is cheap), STATUS_UNSUCCESSFUL when it can't be (it is then served as it is) */
++struct js_convert_params
++{
++    const char *src;
++    UINT32 src_size;
++    char *dst;
++    UINT32 dst_size;
++    UINT32 *needed;
++};
++
++enum uwpweb_funcs
++{
++    unix_js_init,
++    unix_js_convert,
++    unix_funcs_count,
++};
