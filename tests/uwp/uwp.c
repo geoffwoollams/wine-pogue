@@ -3211,6 +3211,64 @@ static void test_video_ad(void)
     }
 }
 
+/* ItemsControl: a CollectionViewSource as ItemsSource gives its View; a GridView's template parts; LayoutUpdated */
+static HRESULT WINAPI layout_handler_QueryInterface( IUnknown *iface, REFIID iid, void **out ) { *out = iface; return S_OK; }
+static ULONG WINAPI layout_handler_AddRef( IUnknown *iface ) { return 2; }
+static ULONG WINAPI layout_handler_Release( IUnknown *iface ) { return 1; }
+static HRESULT WINAPI layout_handler_Invoke( IUnknown *iface, IInspectable *sender, IInspectable *args ) { return S_OK; }
+static const void *layout_handler_vtbl[] = { layout_handler_QueryInterface, layout_handler_AddRef, layout_handler_Release, layout_handler_Invoke };
+static struct { const void **vtbl; } layout_handler = { layout_handler_vtbl };
+
+static void test_items_control_parts(void)
+{
+    static const GUID IID_ICollectionViewSource_ = {0xa66a1146,0xd2fb,0x4ead,{0xbe,0x9f,0x35,0x78,0xa4,0x66,0xdc,0xfe}};
+    static const GUID IID_ICollectionView_ = {0x8be8bfe4,0xdbef,0x44df,{0x81,0x26,0xa3,0x1a,0x89,0x12,0x1d,0xdc}};
+    typedef HRESULT (WINAPI *put_obj_fn)( void *iface, IInspectable *value );
+    IItemsControl *control;
+    IControlProtected *protected;
+    IFrameworkElement *fe;
+    IDependencyObject *part = NULL;
+    IInspectable *cvs, *list, *source = NULL;
+    EventRegistrationToken token = {0};
+    void *view;
+
+    control = activate( L"Windows.UI.Xaml.Controls.GridView", &IID_IItemsControl );
+    cvs = activate( L"Windows.UI.Xaml.Data.CollectionViewSource", &IID_ICollectionViewSource_ );
+    if (!control || !cvs) return;
+    list = new_list();
+    OK( ((put_obj_fn)(*(void ***)cvs)[7])( cvs, list ) );   /* Source */
+    OK( IItemsControl_put_ItemsSource( control, cvs ) );
+    OK( IItemsControl_get_ItemsSource( control, &source ) );
+    CHECK( source != NULL && source != cvs );
+    if (source && SUCCEEDED(IInspectable_QueryInterface( source, &IID_ICollectionView_, &view )))
+    {
+        CHECK( TRUE );
+        IUnknown_Release( (IUnknown *)view );
+    }
+    else CHECK( !"the ItemsSource is the View" );
+    if (source) IInspectable_Release( source );
+
+    OK( IItemsControl_QueryInterface( control, &IID_IControlProtected, (void **)&protected ) );
+    if (protected)
+    {
+        OK( IControlProtected_GetTemplateChild( protected, hs( L"ScrollViewer" ), &part ) );
+        CHECK( part != NULL );
+        if (part) IDependencyObject_Release( part );
+        part = (IDependencyObject *)1;
+        OK( IControlProtected_GetTemplateChild( protected, hs( L"NoSuchPart" ), &part ) );
+        CHECK( !part );
+        IControlProtected_Release( protected );
+    }
+    OK( IItemsControl_QueryInterface( control, &IID_IFrameworkElement, (void **)&fe ) );
+    OK( IFrameworkElement_add_LayoutUpdated( fe, (void *)&layout_handler, &token ) );
+    CHECK( token.value != 0 );
+    OK( IFrameworkElement_remove_LayoutUpdated( fe, token ) );
+    IFrameworkElement_Release( fe );
+    IInspectable_Release( list );
+    IInspectable_Release( cvs );
+    IItemsControl_Release( control );
+}
+
 int main( int argc, char **argv )
 {
     int port = argc > 1 ? atoi( argv[1] ) : 0;
@@ -3245,6 +3303,7 @@ int main( int argc, char **argv )
         printf( "keyboard accelerators\n" ); test_keyboard_accelerators();
         printf( "connected animation\n" ); test_connected_animation();
         printf( "video ad\n" ); test_video_ad();
+        printf( "items control parts\n" ); test_items_control_parts();
         printf( "%d checks, %d failures\n", checks, failures );
         return failures != 0;
     }

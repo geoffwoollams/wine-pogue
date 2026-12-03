@@ -1,0 +1,896 @@
+Subject: windows.ui.xaml: ItemsControl template parts, selectors and implicit presenter content; persistent fake title storage.
+
+ItemsControl takes a CollectionViewSource's View as its ItemsSource, uses ItemTemplateSelector (with the container) and ItemContainerStyle (also from markup), answers IControlProtected (GetTemplateChild ScrollViewer and ItemsPresenter) and runs an app class's OnApplyTemplate on the first layout, before Loaded. A ContentPresenter in a ContentControl's template without content of its own shows the control's Content and ContentTemplate (an implicit TemplateBinding). FrameworkElement.LayoutUpdated is raised after layout passes that changed something. ResourceMap.GetSubtree accepts a trailing slash. The fake Xbox Live title storage keeps the player's blobs in the prefix: uploads are saved, downloads and listings read them back. +xamltree dumps the visual tree 25 seconds after the first paint; +pri lists the names in resources.pri.
+
+diff --git a/dlls/msxml3/httprequest2.c b/dlls/msxml3/httprequest2.c
+--- a/dlls/msxml3/httprequest2.c
++++ b/dlls/msxml3/httprequest2.c
+@@ -34,7 +34,8 @@ struct httprequest2
+     size_t response_len;
+ };
+ 
+-extern BOOL xbl_fake_response( const WCHAR *method, const WCHAR *url, const char *req, DWORD *status, char **body, size_t *body_len );
++extern BOOL xbl_fake_response( const WCHAR *method, const WCHAR *url, const char *req, size_t req_len, DWORD *status,
++                               char **body, size_t *body_len );
+ 
+ static inline struct httprequest2 *impl_from_IXMLHTTPRequest2( IXMLHTTPRequest2 *iface )
+ {
+@@ -115,7 +116,16 @@ static DWORD CALLBACK report_error( void *arg )
+     return 0;
+ }
+ 
+-static const WCHAR *status_text( DWORD status ) { return status == 404 ? L"Not Found" : L"OK"; }
++static const WCHAR *status_text( DWORD status )
++{
++    switch (status)
++    {
++    case 404: return L"Not Found";
++    case 201: return L"Created";
++    case 204: return L"No Content";
++    default: return L"OK";
++    }
++}
+ 
+ /* a fake Xbox Live answer: headers, then the body (once through OnDataAvailable and again as the whole response) */
+ static DWORD CALLBACK deliver_response( void *arg )
+@@ -168,7 +178,8 @@ static HRESULT WINAPI httprequest2_Send( IXMLHTTPRequest2 *iface, ISequentialStr
+     free( request->response );
+     request->response = NULL;
+     if (request->callback && request->url && request->method &&
+-        xbl_fake_response( request->method, request->url, data, &request->status, &request->response, &request->response_len ))
++        xbl_fake_response( request->method, request->url, data, size, &request->status, &request->response,
++                           &request->response_len ))
+     {
+         free( data );
+         IXMLHTTPRequest2_AddRef( iface );
+diff --git a/dlls/msxml3/xbl_fake.c b/dlls/msxml3/xbl_fake.c
+--- a/dlls/msxml3/xbl_fake.c
++++ b/dlls/msxml3/xbl_fake.c
+@@ -11,6 +11,7 @@
+  * online services at all.  WINE_UWP_XBL_LOG=1 lists every request to stderr, with what it was answered with.
+  */
+ 
++#include <ctype.h>
+ #include <stdarg.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -190,7 +191,231 @@ static void time_string( char *buf, size_t size, int add_days )
+ 
+ /* Answers a request to an Xbox Live host: TRUE with the status and body (malloc'd; may be empty), or FALSE if it is not
+  * one (or the fake is off), when the caller reports no network as before.  req is the request body (NUL terminated). */
+-BOOL xbl_fake_response( const WCHAR *method_w, const WCHAR *url_w, const char *req, DWORD *status, char **body, size_t *body_len )
++/* ---- title storage: the player's cloud saves, kept in the prefix ----
++ *
++ * A blob is stored as a file named after its path (percent-encoded, as in the URL) and type, "synceddata.json,binary",
++ * in %LOCALAPPDATA%\wine-uwp\titlestorage\<the URL's users/xuid(...)/scids/<scid> part>, with its display name beside
++ * it in a ".name" file.  Uploads (PUT .../data/<path>,<type>) write it, downloads (GET .../data/<path>,<type>) read it
++ * back, a listing (GET .../data/<prefix>?maxItems=) gives the blobs whose path starts with the prefix, or 404 when
++ * there are none, as the service does, and DELETE removes it. */
++
++static void url_decode( const char *in, char *out, size_t size )
++{
++    size_t n = 0;
++    while (*in && n < size - 1)
++    {
++        if (in[0] == '%' && isxdigit( (unsigned char)in[1] ) && isxdigit( (unsigned char)in[2] ))
++        {
++            char hex[3] = { in[1], in[2], 0 };
++            out[n++] = (char)strtol( hex, NULL, 16 );
++            in += 3;
++        }
++        else out[n++] = *in++;
++    }
++    out[n] = 0;
++}
++
++static void query_value( const char *url, const char *key, char *out, size_t size )
++{
++    const char *p = strchr( url, '?' );
++    size_t klen = strlen( key ), n = 0;
++
++    out[0] = 0;
++    while (p)
++    {
++        p++;
++        if (!_strnicmp( p, key, klen ) && p[klen] == '=')
++        {
++            p += klen + 1;
++            while (*p && *p != '&' && n < size - 1) out[n++] = *p++;
++            out[n] = 0;
++            url_decode( out, out, size );
++            return;
++        }
++        p = strchr( p, '&' );
++    }
++}
++
++/* the folder of the blobs of the URL's user (or global) and service configuration; FALSE if it isn't a data URL */
++static BOOL storage_folder( const char *url, char *dir, size_t size, const char **blob )
++{
++    const char *start = strstr( url, "://" ), *data;
++    char base[MAX_PATH], *p;
++    size_t n;
++
++    if (!start || !(start = strchr( start + 3, '/' )) || !(data = strstr( start, "/data" ))) return FALSE;
++    if (!ExpandEnvironmentStringsA( "%LOCALAPPDATA%\\wine-uwp\\titlestorage\\", base, sizeof(base) ) ||
++        !strncmp( base, "%LOCALAPPDATA%", 14 ))
++        return FALSE;
++    n = snprintf( dir, size, "%s%.*s", base, (int)(data - start - 1), start + 1 );
++    if (n >= size) return FALSE;
++    for (p = dir + strlen( base ); *p; p++)
++        if (*p == '/') *p = '\\';
++        else if (strchr( "<>:\"|?*()", *p )) *p = '_';
++    *blob = data[5] == '/' ? data + 6 : data + 5;
++    return TRUE;
++}
++
++static void make_folders( char *dir )
++{
++    char *p;
++    for (p = strchr( dir + 3, '\\' ); p; p = strchr( p + 1, '\\' ))
++    {
++        *p = 0;
++        CreateDirectoryA( dir, NULL );
++        *p = '\\';
++    }
++    CreateDirectoryA( dir, NULL );
++}
++
++static char *read_file( const char *path, size_t *len )
++{
++    HANDLE file = CreateFileA( path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
++    DWORD size, read = 0;
++    char *data;
++
++    if (file == INVALID_HANDLE_VALUE) return NULL;
++    size = GetFileSize( file, NULL );
++    if ((data = malloc( size + 1 )) && !ReadFile( file, data, size, &read, NULL )) read = 0;
++    CloseHandle( file );
++    if (data) data[read] = 0;
++    *len = read;
++    return data;
++}
++
++static BOOL write_file( const char *path, const char *data, size_t len )
++{
++    HANDLE file = CreateFileA( path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL );
++    DWORD written = 0;
++    BOOL ret;
++
++    if (file == INVALID_HANDLE_VALUE) return FALSE;
++    ret = !len || WriteFile( file, data, len, &written, NULL );
++    CloseHandle( file );
++    return ret;
++}
++
++static void json_escape( struct sbuf *sb, const char *str )
++{
++    for (; *str; str++)
++    {
++        if (*str == '"' || *str == '\\') sb_add( sb, "\\%c", *str );
++        else if ((unsigned char)*str < 0x20) sb_add( sb, "\\u%04x", *str );
++        else sb_add( sb, "%c", *str );
++    }
++}
++
++static BOOL title_storage( const char *method, const char *url, const char *req, size_t req_len, DWORD *status,
++                           struct sbuf *sb )
++{
++    char dir[MAX_PATH], file[MAX_PATH * 2], name[MAX_PATH], decoded[MAX_PATH], display[MAX_PATH], *data;
++    const char *blob, *end;
++    WIN32_FIND_DATAA find;
++    unsigned int count = 0;
++    HANDLE handle;
++    size_t len, n;
++
++    if (!storage_folder( url, dir, sizeof(dir), &blob )) return FALSE;
++    end = strchr( blob, '?' );
++    n = end ? end - blob : strlen( blob );
++    if (n >= sizeof(name)) return FALSE;
++    for (len = 0; len < n; len++) name[len] = tolower( (unsigned char)blob[len] );
++    name[n] = 0;
++    for (len = 0; name[len]; len++) if (strchr( "/\\:*?\"<>|", name[len] )) name[len] = '~';
++    snprintf( file, sizeof(file), "%s\\%s", dir, name );
++
++    if (!strcmp( method, "GET" ) && strchr( name, ',' ))   /* a download */
++    {
++        if (!(data = read_file( file, &len )))
++        {
++            *status = 404;
++            sb_add( sb, "{\"code\":404,\"message\":\"Not found\"}" );
++            return TRUE;
++        }
++        free( sb->data );
++        sb->data = data;
++        sb->len = sb->size = len;
++        return TRUE;
++    }
++    if (!strcmp( method, "GET" ))   /* a listing of the blobs whose path starts with the name */
++    {
++        url_decode( name, decoded, sizeof(decoded) );
++        snprintf( file, sizeof(file), "%s\\*", dir );
++        sb_add( sb, "{\"blobs\":[" );
++        if ((handle = FindFirstFileA( file, &find )) != INVALID_HANDLE_VALUE)
++        {
++            do
++            {
++                char path[MAX_PATH], *comma;
++                if (find.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
++                if (!(comma = strrchr( find.cFileName, ',' )) || strchr( comma, '.' )) continue;   /* the .name files */
++                url_decode( find.cFileName, path, sizeof(path) );
++                for (len = 0; path[len]; len++) if (path[len] == '~') path[len] = '\\';
++                if (_strnicmp( path, decoded, strlen( decoded ) )) continue;
++                snprintf( file, sizeof(file), "%s\\%s.name", dir, find.cFileName );
++                if (!(data = read_file( file, &len ))) display[0] = 0;
++                else
++                {
++                    lstrcpynA( display, data, sizeof(display) );
++                    free( data );
++                }
++                sb_add( sb, "%s{\"fileName\":\"", count ? "," : "" );
++                json_escape( sb, path );
++                sb_add( sb, "\",\"displayName\":\"" );
++                json_escape( sb, display );
++                sb_add( sb, "\",\"etag\":\"\\\"%lu\\\"\",\"size\":%lu,\"clientFileTime\":\"2026-01-01T00:00:00Z\"}",
++                        find.ftLastWriteTime.dwLowDateTime, find.nFileSizeLow );
++                count++;
++            } while (FindNextFileA( handle, &find ));
++            FindClose( handle );
++        }
++        sb_add( sb, "],\"pagingInfo\":{\"continuationToken\":null,\"totalItems\":%u}}", count );
++        if (!count)
++        {
++            *status = 404;   /* the service has no listing to give */
++            sb->len = 0;
++            sb_add( sb, "{\"code\":404,\"message\":\"Not found\"}" );
++        }
++        return TRUE;
++    }
++    if (!strcmp( method, "PUT" ))   /* an upload, in one block (finalBlock=true) or the next block of one */
++    {
++        char block[16];
++        make_folders( dir );
++        query_value( url, "blockNum", block, sizeof(block) );
++        if (block[0] && atoi( block ) > 0)
++        {
++            HANDLE out = CreateFileA( file, FILE_APPEND_DATA, 0, NULL, OPEN_ALWAYS, 0, NULL );
++            DWORD written;
++            if (out != INVALID_HANDLE_VALUE)
++            {
++                if (req_len) WriteFile( out, req, req_len, &written, NULL );
++                CloseHandle( out );
++            }
++        }
++        else write_file( file, req, req_len );
++        query_value( url, "displayName", display, sizeof(display) );
++        if (display[0])
++        {
++            snprintf( file, sizeof(file), "%s\\%s.name", dir, name );
++            write_file( file, display, strlen( display ) );
++        }
++        *status = 201;
++        return TRUE;
++    }
++    if (!strcmp( method, "DELETE" ))
++    {
++        DeleteFileA( file );
++        snprintf( file, sizeof(file), "%s\\%s.name", dir, name );
++        DeleteFileA( file );
++        *status = 204;
++        return TRUE;
++    }
++    return FALSE;
++}
++
++BOOL xbl_fake_response( const WCHAR *method_w, const WCHAR *url_w, const char *req, size_t req_len, DWORD *status,
++                        char **body, size_t *body_len )
+ {
+     char host[128], name[64], xuid[32], issued[40], expires[40], url[1024], path[1024], method[16];
+     char ids[24][64], settings[48][64];
+@@ -301,11 +526,7 @@ BOOL xbl_fake_response( const WCHAR *method_w, const WCHAR *url_w, const char *r
+     else if (!strncmp( host, "titlestorage.", 13 ))
+     {
+         route = "titlestorage";
+-        if (!strcmp( method, "GET" ))
+-        {
+-            *status = 404;   /* nothing stored in the cloud yet */
+-            sb_add( &sb, "{\"code\":404,\"message\":\"Not found\"}" );
+-        }
++        if (title_storage( method, url, req, req_len, status, &sb )) goto done;
+     }
+     else if (!strncmp( host, "user.auth.", 10 ) || !strncmp( host, "xsts.auth.", 10 ) || !strncmp( host, "device.auth.", 12 ) ||
+              !strncmp( host, "title.auth.", 11 ))
+@@ -331,6 +552,7 @@ BOOL xbl_fake_response( const WCHAR *method_w, const WCHAR *url_w, const char *r
+     else if (!strcmp( method, "GET"))
+         sb_add( &sb, "{}" );
+ 
++done:
+     if (env_set( "WINE_UWP_XBL_LOG" ))
+         fprintf( stderr, "xbl_fake: %s %s -> %lu %s (%lu bytes)\n", method, url, (unsigned long)*status, route, (unsigned long)sb.len );
+     TRACE( "%s %s -> %lu (%s), %lu bytes\n", method, debugstr_a(url), (unsigned long)*status, route, (unsigned long)sb.len );
+diff --git a/dlls/twinapi.appcore/resource_manager.c b/dlls/twinapi.appcore/resource_manager.c
+--- a/dlls/twinapi.appcore/resource_manager.c
++++ b/dlls/twinapi.appcore/resource_manager.c
+@@ -31,6 +31,7 @@
+ #include "wine/iid_once.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
++WINE_DECLARE_DEBUG_CHANNEL(pri);   /* +pri lists the resource names of the package's resources.pri */
+ 
+ /* ---- resources.pri ---- */
+ 
+@@ -560,6 +561,7 @@ static BOOL CALLBACK pri_load( INIT_ONCE *once, void *param, void **context )
+         memcmp( file->ids[file->decisions], "[mrm_decn_info]", 15 ))
+         file->decisions = find_section( file, "[mrm_decn_info]" );
+     if (!schema_read( file, &file->sections[schema], !memcmp( file->ids[schema], "[mrm_hschemaex]", 15 ) )) goto fail;
++    if (TRACE_ON(pri)) for (i = 0; i < file->name_count; i++) TRACE_(pri)( "%s\n", debugstr_w(file->names[i].path) );
+     TRACE( "%s: package %s, %u resources.\n", debugstr_w(path), debugstr_w(file->package), file->name_count );
+     pri = file;
+     return TRUE;
+@@ -1453,6 +1455,8 @@ static HRESULT WINAPI map_GetSubtree( IResourceMap *iface, HSTRING reference, IR
+ 
+     if (!value) return E_POINTER;
+     if (!(path = resource_path( impl->prefix, WindowsGetStringRawBuffer( reference, NULL ) ))) return E_OUTOFMEMORY;
++    /* "Common/Resources/" is the subtree "Common/Resources" */
++    while (path[0] && path[wcslen( path ) - 1] == '/') path[wcslen( path ) - 1] = 0;
+     if (!pri_count( pri_get(), path ))
+     {
+         WARN( "no resources under %s.\n", debugstr_w(path) );
+diff --git a/dlls/windows.ui.xaml/element.c b/dlls/windows.ui.xaml/element.c
+--- a/dlls/windows.ui.xaml/element.c
++++ b/dlls/windows.ui.xaml/element.c
+@@ -1541,19 +1541,72 @@ static HRESULT WINAPI framework_element_remove_SizeChanged( IFrameworkElement *i
+     return event_list_remove( &impl_from_IFrameworkElement( iface )->size_changed, token );
+ }
+ 
++/* LayoutUpdated: raised, with no sender, after a layout pass that changed something, to every element's handlers */
++struct layout_updated_handler
++{
++    __FIEventHandler_1_IInspectable *handler;
++    INT64 token;
++    BOOL fresh;         /* not raised yet */
++};
++
++static struct layout_updated_handler *layout_updated;
++static UINT32 layout_updated_count;
++static INT64 layout_updated_token;
++
+ static HRESULT WINAPI framework_element_add_LayoutUpdated(IFrameworkElement *iface, __FIEventHandler_1_IInspectable *handler, EventRegistrationToken *value)
+ {
+-    FIXME( "iface %p: handler kept but never raised.\n", iface );
+-    if (!value) return E_POINTER;
+-    value->value = 0x6576;
++    struct layout_updated_handler *grow;
++
++    TRACE( "iface %p, handler %p.\n", iface, handler );
++    if (!value || !handler) return E_POINTER;
++    if (!(grow = realloc( layout_updated, (layout_updated_count + 1) * sizeof(*grow) ))) return E_OUTOFMEMORY;
++    layout_updated = grow;
++    grow += layout_updated_count++;
++    __FIEventHandler_1_IInspectable_AddRef( (grow->handler = handler) );
++    grow->token = value->value = ++layout_updated_token;
++    grow->fresh = TRUE;
++    window_invalidate();
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI framework_element_remove_LayoutUpdated(IFrameworkElement *iface, EventRegistrationToken token)
+ {
++    UINT32 i;
++
++    TRACE( "iface %p, token %#I64x.\n", iface, token.value );
++    for (i = 0; i < layout_updated_count; i++)
++    {
++        if (layout_updated[i].token != token.value) continue;
++        __FIEventHandler_1_IInspectable_Release( layout_updated[i].handler );
++        memmove( &layout_updated[i], &layout_updated[i + 1], (layout_updated_count - i - 1) * sizeof(*layout_updated) );
++        layout_updated_count--;
++        break;
++    }
+     return S_OK;
+ }
+ 
++static void raise_layout_updated( BOOL changed )
++{
++    __FIEventHandler_1_IInspectable **handlers;
++    UINT32 i, count = 0;
++
++    if (!layout_updated_count) return;
++    if (!(handlers = malloc( layout_updated_count * sizeof(*handlers) ))) return;
++    for (i = 0; i < layout_updated_count; i++)
++    {
++        if (!changed && !layout_updated[i].fresh) continue;
++        layout_updated[i].fresh = FALSE;
++        __FIEventHandler_1_IInspectable_AddRef( (handlers[count++] = layout_updated[i].handler) );
++    }
++    /* handlers may remove themselves (or others) */
++    for (i = 0; i < count; i++)
++    {
++        __FIEventHandler_1_IInspectable_Invoke( handlers[i], NULL, NULL );
++        __FIEventHandler_1_IInspectable_Release( handlers[i] );
++    }
++    free( handlers );
++}
++
+ static struct xaml_element *find_name( struct xaml_element *element, HSTRING name )
+ {
+     struct xaml_element *found;
+@@ -2229,6 +2282,7 @@ static void raise_layout_event( struct xaml_element *element, enum layout_event
+ void element_raise_layout_events(void)
+ {
+     struct pending_layout_event *events;
++    BOOL changed = pending_count != 0;
+     UINT32 i, count;
+ 
+     /* handlers may change the tree, so a later layout may queue more */
+@@ -2246,6 +2300,7 @@ void element_raise_layout_events(void)
+         free( events );
+         break;   /* what they queue waits for the next layout */
+     }
++    raise_layout_updated( changed );
+ }
+ 
+ void element_arrange( struct xaml_element *element, struct layout_context *ctx, float x, float y, float width, float height )
+diff --git a/dlls/windows.ui.xaml/items.c b/dlls/windows.ui.xaml/items.c
+--- a/dlls/windows.ui.xaml/items.c
++++ b/dlls/windows.ui.xaml/items.c
+@@ -63,6 +63,8 @@ struct items_control
+     IItemsControl IItemsControl_iface;
+     IItemsControl2 IItemsControl2_iface;
+     IItemContainerMapping IItemContainerMapping_iface;
++    IControlProtected IControlProtected_iface;
++    BOOL template_applied;              /* the app class's OnApplyTemplate ran */
+     IVectorChangedEventHandler_IInspectable IVectorChangedEventHandler_iface;
+     IInspectable *items;              /* our IVector<Object> */
+     IInspectable *items_source;
+@@ -168,6 +170,7 @@ static HRESULT items_control_query_interface( struct xaml_element *element, REFI
+     if (IsEqualGUID( iid, &IID_IItemsControl )) *out = &impl->IItemsControl_iface;
+     else if (IsEqualGUID( iid, &IID_IItemsControl2 )) *out = &impl->IItemsControl2_iface;
+     else if (IsEqualGUID( iid, &IID_IItemContainerMapping )) *out = &impl->IItemContainerMapping_iface;
++    else if (IsEqualGUID( iid, &IID_IControlProtected )) *out = &impl->IControlProtected_iface;
+     else if (impl->kind != ITEMS_CONTROL && IsEqualGUID( iid, &IID_ISelector )) *out = &impl->ISelector_iface;
+     else if ((impl->kind == ITEMS_LIST_VIEW || impl->kind == ITEMS_GRID_VIEW) && IsEqualGUID( iid, &IID_IListViewBase ))
+         *out = &impl->IListViewBase_iface;
+@@ -180,22 +183,49 @@ static HRESULT items_control_query_interface( struct xaml_element *element, REFI
+     return S_OK;
+ }
+ 
+-/* the item's visual: itself, its ItemTemplate's content, or its text */
+-static IUIElement *container_for( struct items_control *impl, IInspectable *item )
++/* ItemTemplate, or what ItemTemplateSelector picks for the item (referenced), or NULL */
++static IDataTemplate *template_for( struct items_control *impl, IInspectable *item, IInspectable *container )
++{
++    struct bag_entry *e = element_bag_find( &impl->element, 116 );
++    IDataTemplateSelector *selector;
++    IDependencyObject *dobj = NULL;
++    IDataTemplate *template = NULL;
++
++    if (impl->item_template)
++    {
++        IDataTemplate_AddRef( impl->item_template );
++        return impl->item_template;
++    }
++    if (!e || !e->p || FAILED(IUnknown_QueryInterface( (IUnknown *)e->p, &IID_IDataTemplateSelector, (void **)&selector )))
++        return NULL;
++    if (container) IInspectable_QueryInterface( container, &IID_IDependencyObject, (void **)&dobj );
++    if (FAILED(IDataTemplateSelector_SelectTemplate( selector, item, dobj, &template ))) template = NULL;
++    TRACE( "selector %p chose %p for %p.\n", selector, template, item );
++    if (dobj) IDependencyObject_Release( dobj );
++    IDataTemplateSelector_Release( selector );
++    return template;
++}
++
++/* the item's visual: itself, its ItemTemplate's (or ItemTemplateSelector's) content, or its text */
++static IUIElement *container_for( struct items_control *impl, IInspectable *item, IInspectable *container )
+ {
+     struct xaml_element *element = item ? element_from_object( item ) : NULL;
++    IDataTemplate *template;
+     IFrameworkElement *fe;
+     IUIElement *ui = NULL;
+     IInspectable *root;
+     ITextBlock *tb;
+     HSTRING text;
+ 
+-    if (element && !impl->item_template && !element->parent)
++    template = element && !element->parent ? NULL : template_for( impl, item, container );
++    if (element && !template && !element->parent)
+     {
+         IInspectable_QueryInterface( item, &IID_IUIElement, (void **)&ui );
+         return ui;
+     }
+-    if (impl->item_template && (root = template_load_content( (IInspectable *)impl->item_template )))
++    root = template ? template_load_content( (IInspectable *)template ) : NULL;
++    if (template) IDataTemplate_Release( template );
++    if (root)
+     {
+         if (SUCCEEDED(IInspectable_QueryInterface( root, &IID_IFrameworkElement, (void **)&fe )))
+         {
+@@ -240,7 +270,7 @@ static void add_item( struct items_control *impl, IVector_UIElement *children, I
+         list_add_item( impl, children, item );
+         return;
+     }
+-    ui = container_for( impl, item );
++    ui = container_for( impl, item, NULL );
+     if (!ui) return;
+     IVector_UIElement_Append( children, ui );
+     /* remembered for IItemContainerMapping: an ItemsControl's container is the item's visual itself */
+@@ -318,6 +348,8 @@ static struct xaml_element *top_child( struct items_control *impl )
+     return impl->scroll ? impl->scroll : impl->panel;
+ }
+ 
++static void ensure_parts( struct items_control *impl );
++
+ static void generate( struct items_control *impl )
+ {
+     IVector_UIElement *children;
+@@ -331,13 +363,8 @@ static void generate( struct items_control *impl )
+     UINT32 i;
+ 
+     impl->dirty = FALSE;
+-    if (!impl->panel)
+-    {
+-        if (impl->items_panel) impl->panel_object = template_load_content( (IInspectable *)impl->items_panel );
+-        if (!impl->panel_object) create_default_panel( impl );
+-        if (!impl->panel_object || !(impl->panel = element_from_object( impl->panel_object ))) return;
+-        attach_panel( impl );
+-    }
++    ensure_parts( impl );
++    if (!impl->panel) return;
+     list_free_data( impl );
+     if (FAILED(IInspectable_QueryInterface( impl->panel_object, &IID_IPanel, (void **)&panel ))) return;
+     IPanel_get_Children( panel, &children );
+@@ -378,7 +405,20 @@ static void generate( struct items_control *impl )
+         }
+         IBindableIterable_Release( bindable );
+     }
+-    else FIXME( "ItemsSource %p is not an IIterable<Object> or IBindableIterable.\n", impl->items_source );
++    else
++    {
++        HSTRING name = NULL;
++        ULONG count = 0, j;
++        IID *iids = NULL;
++
++        IInspectable_GetRuntimeClassName( impl->items_source, &name );
++        IInspectable_GetIids( impl->items_source, &count, &iids );
++        FIXME( "ItemsSource %p (%s) is not an IIterable<Object> or IBindableIterable.\n", impl->items_source,
++               debugstr_hstring( name ) );
++        for (j = 0; j < count; j++) FIXME( "  has %s\n", debugstr_guid( &iids[j] ) );
++        CoTaskMemFree( iids );
++        WindowsDeleteString( name );
++    }
+     IVector_UIElement_Release( children );
+     if (impl->kind != ITEMS_CONTROL) list_generated( impl );
+ }
+@@ -386,6 +426,75 @@ static void generate( struct items_control *impl )
+ static void combo_measure( struct items_control *impl, struct layout_context *ctx, float *width, float *height );
+ static void combo_render( struct items_control *impl, struct layout_context *ctx );
+ 
++/* the control's parts as its template would make them: the ScrollViewer (a ListView's or GridView's) and the panel */
++static void ensure_parts( struct items_control *impl )
++{
++    if (!impl->panel)
++    {
++        if (impl->items_panel) impl->panel_object = template_load_content( (IInspectable *)impl->items_panel );
++        if (!impl->panel_object) create_default_panel( impl );
++        if (!impl->panel_object || !(impl->panel = element_from_object( impl->panel_object ))) return;
++        attach_panel( impl );
++    }
++}
++
++/* the template is applied on the first layout, before Loaded: an app class's OnApplyTemplate, which looks the
++ * parts up (GetTemplateChild "ScrollViewer") */
++static void apply_template( struct items_control *impl )
++{
++    impl->template_applied = TRUE;
++    ensure_parts( impl );
++    element_apply_template_override( &impl->element );
++}
++
++DEFINE_IINSPECTABLE_( items_protected, IControlProtected, struct items_control, impl_from_IControlProtected,
++                      IControlProtected_iface, impl->element.outer )
++
++static HRESULT WINAPI items_protected_get_DefaultStyleKey( IControlProtected *iface, IInspectable **value )
++{
++    struct items_control *impl = impl_from_IControlProtected( iface );
++    if ((*value = impl->element.default_style_key)) IInspectable_AddRef( *value );
++    return S_OK;
++}
++
++static HRESULT WINAPI items_protected_put_DefaultStyleKey( IControlProtected *iface, IInspectable *value )
++{
++    struct items_control *impl = impl_from_IControlProtected( iface );
++    if (value) IInspectable_AddRef( value );
++    if (impl->element.default_style_key) IInspectable_Release( impl->element.default_style_key );
++    impl->element.default_style_key = value;
++    return S_OK;
++}
++
++/* the parts of ListView's and GridView's templates: "ScrollViewer", "ItemsPresenter" (the panel stands in) */
++static HRESULT WINAPI items_protected_GetTemplateChild( IControlProtected *iface, HSTRING name, IDependencyObject **value )
++{
++    struct items_control *impl = impl_from_IControlProtected( iface );
++    const WCHAR *str = WindowsGetStringRawBuffer( name, NULL );
++    IInspectable *found = NULL;
++
++    TRACE( "iface %p, name %s.\n", iface, debugstr_hstring( name ) );
++    *value = NULL;
++    ensure_parts( impl );
++    if (!wcscmp( str, L"ScrollViewer" )) found = impl->scroll_object;
++    else if (!wcscmp( str, L"ItemsPresenter" )) found = impl->panel_object;
++    if (found) IInspectable_QueryInterface( found, &IID_IDependencyObject, (void **)value );
++    return S_OK;
++}
++
++static const struct IControlProtectedVtbl items_protected_vtbl =
++{
++    items_protected_QueryInterface,
++    items_protected_AddRef,
++    items_protected_Release,
++    items_protected_GetIids,
++    items_protected_GetRuntimeClassName,
++    items_protected_GetTrustLevel,
++    items_protected_get_DefaultStyleKey,
++    items_protected_put_DefaultStyleKey,
++    items_protected_GetTemplateChild,
++};
++
+ static void items_control_measure( struct xaml_element *element, struct layout_context *ctx, float avail_width,
+                                    float avail_height, float *width, float *height )
+ {
+@@ -393,6 +502,7 @@ static void items_control_measure( struct xaml_element *element, struct layout_c
+ 
+     struct xaml_element *top;
+ 
++    if (!impl->template_applied) apply_template( impl );
+     if (impl->dirty) generate( impl );
+     if (impl->kind == ITEMS_COMBO_BOX)
+     {
+@@ -559,7 +669,19 @@ static HRESULT WINAPI items_control_put_ItemsSource( IItemsControl *iface, IInsp
+ {
+     struct items_control *impl = impl_from_IItemsControl( iface );
+ 
++    static const GUID IID_ICollectionViewSource_ = {0xa66a1146,0xd2fb,0x4ead,{0xbe,0x9f,0x35,0x78,0xa4,0x66,0xdc,0xfe}};
++    typedef HRESULT (WINAPI *get_view_fn)( void *iface, IInspectable **value );
++    IInspectable *view = NULL;
++    void *cvs;
++
+     TRACE( "iface %p, value %p.\n", iface, value );
++    /* a CollectionViewSource ({Binding Source={StaticResource Items}}) gives its View, as a binding to it does */
++    if (value && SUCCEEDED(IInspectable_QueryInterface( value, &IID_ICollectionViewSource_, &cvs )))
++    {
++        ((get_view_fn)(*(void ***)cvs)[8])( cvs, &view );
++        IUnknown_Release( (IUnknown *)cvs );
++        if (view) value = view;
++    }
+     stop_observing( impl );
+     if (value) IInspectable_AddRef( value );
+     if (impl->items_source) IInspectable_Release( impl->items_source );
+@@ -570,6 +692,7 @@ static HRESULT WINAPI items_control_put_ItemsSource( IItemsControl *iface, IInsp
+         IObservableVector_IInspectable_Release( impl->observed );
+         impl->observed = NULL;
+     }
++    if (view) IInspectable_Release( view );
+     items_changed( impl );
+     return S_OK;
+ }
+@@ -634,6 +757,7 @@ static HRESULT WINAPI items_control_get_ItemTemplateSelector(IItemsControl *ifac
+ static HRESULT WINAPI items_control_put_ItemTemplateSelector(IItemsControl *iface, __x_ABI_CWindows_CUI_CXaml_CControls_CIDataTemplateSelector *value)
+ {
+     element_bag_put_object( &impl_from_IItemsControl( iface )->element, 116, (IUnknown *)value );
++    items_changed( impl_from_IItemsControl( iface ) );
+     return S_OK;
+ }
+ 
+@@ -658,6 +782,7 @@ static HRESULT WINAPI items_control_get_ItemContainerStyle(IItemsControl *iface,
+ static HRESULT WINAPI items_control_put_ItemContainerStyle(IItemsControl *iface, __x_ABI_CWindows_CUI_CXaml_CIStyle *value)
+ {
+     element_bag_put_object( &impl_from_IItemsControl( iface )->element, 117, (IUnknown *)value );
++    items_changed( impl_from_IItemsControl( iface ) );
+     return S_OK;
+ }
+ 
+@@ -999,7 +1124,8 @@ static void list_free_data( struct items_control *impl )
+ 
+ static void list_add_item( struct items_control *impl, IVector_UIElement *children, IInspectable *item )
+ {
+-    struct xaml_element *container = impl->item_template ? NULL : selector_item_from_object( item );
++    struct xaml_element *container = impl->item_template || element_bag_find( &impl->element, 116 ) ? NULL :
++                                     selector_item_from_object( item );
+     IInspectable *object = NULL;
+     IContentControl *cc;
+     IUIElement *ui = NULL, *content;
+@@ -1011,8 +1137,17 @@ static void list_add_item( struct items_control *impl, IVector_UIElement *childr
+     {
+         IActivationFactory *factory = impl->kind == ITEMS_GRID_VIEW ? grid_view_item_factory :
+                                       impl->kind == ITEMS_COMBO_BOX ? combo_box_item_factory : list_view_item_factory;
++        struct bag_entry *style = element_bag_find( &impl->element, 117 );
++        IFrameworkElement *fe;
++
+         if (FAILED(IActivationFactory_ActivateInstance( factory, &object ))) return;
+-        if ((content = container_for( impl, item )))
++        /* ItemContainerStyle */
++        if (style && style->p && SUCCEEDED(IInspectable_QueryInterface( object, &IID_IFrameworkElement, (void **)&fe )))
++        {
++            IFrameworkElement_put_Style( fe, (IStyle *)style->p );
++            IFrameworkElement_Release( fe );
++        }
++        if ((content = container_for( impl, item, object )))
+         {
+             if (SUCCEEDED(IInspectable_QueryInterface( object, &IID_IContentControl, (void **)&cc )))
+             {
+@@ -2850,6 +2985,7 @@ static HRESULT items_control_create( enum items_kind kind, IInspectable *outer,
+     impl->IItemsControl_iface.lpVtbl = &items_control_vtbl;
+     impl->IItemsControl2_iface.lpVtbl = &items_control2_vtbl;
+     impl->IItemContainerMapping_iface.lpVtbl = &mapping_vtbl;
++    impl->IControlProtected_iface.lpVtbl = &items_protected_vtbl;
+     impl->IVectorChangedEventHandler_iface.lpVtbl = &source_changed_vtbl;
+     if (FAILED(hr = vector_create( &item_collection_iids, &items_callbacks, impl, &impl->items )))
+     {
+diff --git a/dlls/windows.ui.xaml/window.c b/dlls/windows.ui.xaml/window.c
+--- a/dlls/windows.ui.xaml/window.c
++++ b/dlls/windows.ui.xaml/window.c
+@@ -193,6 +193,72 @@ static void window_layout( struct xaml_window *window, struct layout_context *ct
+     }
+ }
+ 
++WINE_DECLARE_DEBUG_CHANNEL(xamltree);
++
++/* +xamltree: the visual tree, once, 25 seconds after the window first paints (what an app shows when it seems stuck) */
++static void dump_tree( struct xaml_element *element, int depth )
++{
++    UINT32 i, count;
++    ITextBlock *tb;
++    HSTRING text = NULL;
++
++    if (!element || depth > 60) return;
++    if (SUCCEEDED(IInspectable_QueryInterface( element->outer, &IID_ITextBlock, (void **)&tb )))
++    {
++        ITextBlock_get_Text( tb, &text );
++        ITextBlock_Release( tb );
++    }
++    TRACE_(xamltree)( "%*s%s %s %.0f,%.0f %.0fx%.0f%s%s%s %s\n", depth * 2, "", debugstr_w(element->class_name),
++                      debugstr_hstring( element->name ), element->bounds.x, element->bounds.y, element->bounds.width,
++                      element->bounds.height, element->visibility != Visibility_Visible ? " collapsed" : "",
++                      element->opacity < 1.0 ? " translucent" : "", element->opacity <= 0.0 ? " invisible" : "",
++                      text ? debugstr_hstring( text ) : "" );
++    WindowsDeleteString( text );
++    {
++        IItemsControl *items;
++        IInspectable *source = NULL;
++        HSTRING name = NULL;
++
++        if (SUCCEEDED(IInspectable_QueryInterface( element->outer, &IID_IItemsControl, (void **)&items )))
++        {
++            IItemsControl_get_ItemsSource( items, &source );
++            if (source) IInspectable_GetRuntimeClassName( source, &name );
++            TRACE_(xamltree)( "%*s  ItemsSource %p %s\n", depth * 2, "", source, debugstr_hstring( name ) );
++            WindowsDeleteString( name );
++            if (source) IInspectable_Release( source );
++            IItemsControl_Release( items );
++        }
++        name = NULL;
++        if (element->data_context_set && element->data_context &&
++            SUCCEEDED(IInspectable_GetRuntimeClassName( element->data_context, &name )))
++        {
++            TRACE_(xamltree)( "%*s  DataContext %s\n", depth * 2, "", debugstr_hstring( name ) );
++            WindowsDeleteString( name );
++        }
++    }
++    count = element->ops->child_count ? element->ops->child_count( element ) : 0;
++    for (i = 0; i < count; i++) dump_tree( element->ops->child_at( element, i ), depth + 1 );
++}
++
++static void maybe_dump_tree( struct xaml_window *window )
++{
++    static ULONGLONG first;
++    static BOOL dumped;
++    struct xaml_element *element;
++    UINT32 i;
++
++    if (dumped || !TRACE_ON(xamltree)) return;
++    if (!first) first = GetTickCount64();
++    if (GetTickCount64() - first < 25000) return;
++    dumped = TRUE;
++    if (window->content && (element = element_from_iinspectable( (IInspectable *)window->content ))) dump_tree( element, 0 );
++    for (i = 0; i < window->popup_count; i++)
++    {
++        TRACE_(xamltree)( "popup %u:\n", i );
++        dump_tree( window->popups[i], 1 );
++    }
++}
++
+ static void window_paint( struct xaml_window *window )
+ {
+     struct xaml_element *element;
+@@ -231,6 +297,7 @@ static void window_paint( struct xaml_window *window )
+     memset( &ctx, 0, sizeof(ctx) );
+     window_layout( window, &ctx, mem );
+     if (window->content) element_raise_layout_events();   /* may run app code, which may change the tree */
++    maybe_dump_tree( window );
+     background = CreateSolidBrush( ctx.dark ? RGB(0, 0, 0) : RGB(255, 255, 255) );
+     FillRect( mem, &client, background );
+     DeleteObject( background );
+diff --git a/dlls/windows.ui.xaml/xbf.c b/dlls/windows.ui.xaml/xbf.c
+--- a/dlls/windows.ui.xaml/xbf.c
++++ b/dlls/windows.ui.xaml/xbf.c
+@@ -3444,6 +3444,24 @@ static HRESULT set_property( struct writer *w, IInspectable *target, const struc
+         IItemsControl_Release( items );
+         done = TRUE;
+     }
++    else if ((prop_is( prop, L"ItemTemplateSelector" ) || prop_is( prop, L"ItemContainerStyle" )) &&
++             value->kind == XV_OBJECT && QI( target, IItemsControl, &items ))
++    {
++        IDataTemplateSelector *selector;
++        IStyle *style;
++        if (prop_is( prop, L"ItemTemplateSelector" ) && value->object && QI( value->object, IDataTemplateSelector, &selector ))
++        {
++            IItemsControl_put_ItemTemplateSelector( items, selector );
++            IDataTemplateSelector_Release( selector );
++        }
++        else if (prop_is( prop, L"ItemContainerStyle" ) && value->object && QI( value->object, IStyle, &style ))
++        {
++            IItemsControl_put_ItemContainerStyle( items, style );
++            IStyle_Release( style );
++        }
++        IItemsControl_Release( items );
++        done = TRUE;
++    }
+     else if ((prop_is( prop, L"ItemTemplate" ) || prop_is( prop, L"ItemsPanel" )) && value->kind == XV_OBJECT &&
+              QI( target, IItemsControl, &items ))
+     {
+@@ -4185,12 +4203,55 @@ static void run_custom_data( struct writer *w, UINT32 stream, struct custom_data
+ }
+ 
+ /* at the end of an element's initialization: its implicit style, if it has no Style and one is in scope */
++static BOOL has_template_binding( struct writer *w, IInspectable *target, const WCHAR *prop )
++{
++    UINT32 i;
++    for (i = 0; i < w->binding_count; i++)
++        if (w->bindings[i].target == target && !wcscmp( w->bindings[i].prop.name, prop )) return TRUE;
++    return FALSE;
++}
++
++/* a ContentPresenter in a ContentControl's template shows the control's Content with its ContentTemplate unless it
++ * is given content of its own: an implicit {TemplateBinding Content} (and ContentTemplate) */
++static void text_prop( struct xprop *prop, const WCHAR *owner, const WCHAR *name );
++
++static void presenter_implicit_bindings( struct writer *w, IInspectable *object )
++{
++    IContentControl *control;
++    IContentPresenter *presenter;
++    IInspectable *content = NULL;
++    IDataTemplate *template = NULL;
++    struct xprop prop;
++
++    if (!w->templated_parent || !object) return;
++    if (FAILED(IInspectable_QueryInterface( object, &IID_IContentPresenter, (void **)&presenter ))) return;
++    if (SUCCEEDED(IInspectable_QueryInterface( w->templated_parent, &IID_IContentControl, (void **)&control )))
++    {
++        IContentPresenter_get_Content( presenter, &content );
++        IContentPresenter_get_ContentTemplate( presenter, &template );
++        if (!content && !has_template_binding( w, object, L"Content" ))
++        {
++            TRACE( "%p: implicit TemplateBinding Content.\n", object );
++            text_prop( &prop, L"ContentPresenter", L"ContentTemplate" );
++            if (!template && !has_template_binding( w, object, L"ContentTemplate" ))
++                template_bind( w, object, &prop, L"ContentTemplate" );
++            text_prop( &prop, L"ContentPresenter", L"Content" );
++            template_bind( w, object, &prop, L"Content" );
++        }
++        if (content) IInspectable_Release( content );
++        if (template) IDataTemplate_Release( template );
++        IContentControl_Release( control );
++    }
++    IContentPresenter_Release( presenter );
++}
++
+ static void finish_object( struct writer *w, IInspectable *object )
+ {
+     struct xaml_element *element = element_from_object( object );
+     IInspectable *style;
+     WCHAR key[100];
+ 
++    presenter_implicit_bindings( w, object );
+     if (!element || element->style || element->implicit_style_done) return;
+     element->implicit_style_done = TRUE;
+     implicit_key( element->class_name, key, ARRAY_SIZE(key) );
