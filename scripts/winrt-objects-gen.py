@@ -24,6 +24,13 @@ MARKER = '/* plain property holders, objects_gen.c */'
 MAX_VALUE = 32   # bytes of the largest value type a property can hold
 
 
+MAX_OTHER = 6   # methods besides properties and events a class may have, as stubs
+
+
+def is_property(m):
+    return bool(m['flags'] & 0x0800 and re.match(r'^(get|put|add|remove)_', m['name']))
+
+
 class ObjGen(xgen.Gen):
     def __init__(self, winmd, tree, reg=None):
         own = os.path.join(tree, OWN)
@@ -98,11 +105,12 @@ class ObjGen(xgen.Gen):
                     ok = False
                     break
                 ms = self.w.methods(self.w.types[t.name])
-                if any(not (m['flags'] & 0x0800 and re.match(r'^(get|put|add|remove)_', m['name'])) for m in ms):
-                    ok = False
-                    break
                 ifaces.append((t.name, bool(self.w.attr(ii, 'DefaultAttribute')), ms))
             if not ok or not ifaces: continue
+            # mostly properties: a few other methods (Show, CreateDownload, ...) are stubs
+            props = sum(1 for _, _, ms in ifaces for m in ms if is_property(m))
+            other = sum(1 for _, _, ms in ifaces for m in ms if not is_property(m))
+            if other and (other > MAX_OTHER or props < 2 * other): continue
             ifaces.sort(key=lambda x: not x[1])   # the default interface first
             out.append((full, ifaces, factories, self.default_constructible(idx)))
         return out
@@ -122,11 +130,17 @@ class ObjGen(xgen.Gen):
                     setters |= {m['name'][4:] for m in oms[2] if m['name'].startswith('put_')}
                 fns = []
                 for m in ms:
-                    op, prop = re.match(r'^(get|put|add|remove)_(\w+)$', m['name']).groups()
-                    fn = 'gen_%s_%s_%s' % (cname, iname, m['name'])
+                    name = m['name']
+                    if 'OverloadAttribute' in m['attrs']: name = attr_string(m['attrs']['OverloadAttribute'], 2)[0]
+                    fn = 'gen_%s_%s_%s' % (cname, iname, name)
                     fns.append(fn)
                     sig = 'static HRESULT WINAPI %s( void *iface%s )' % (fn, ''.join(', ' + p for p in self.params(m)))
                     stub = '%s\n{\n    FIXME( "iface %%p stub!\\n", iface );\n    return E_NOTIMPL;\n}\n' % sig
+                    if not is_property(m):
+                        class_bodies.append(stub)
+                        stubs += 1
+                        continue
+                    op, prop = re.match(r'^(get|put|add|remove)_(\w+)$', m['name']).groups()
                     if op in ('add', 'remove'):
                         key = 'event:' + prop
                         if key not in props: props[key] = (len(props), 'EVENT', None)
