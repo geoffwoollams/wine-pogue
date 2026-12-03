@@ -1,0 +1,596 @@
+Subject: The casual games' ad page talks to the game: script files converted, window.crypto, newer WebView2 event arguments, safe closing.
+
+With WINE_UWP_WEBVIEW2=wine, Mahjong's ad page (Bing's ad SDK) now loads, answers the game's INIT with INIT_SUCCESS and requests ads from the exchange:
+- Script files from the web (.js) are fetched by uwpweb itself (WinINet: the browser's cookies and cache), converted and served: mshtml ran the download's own copy, which the filters never saw. Filtered data is told on only when complete, with its own size.
+- window.crypto: getRandomValues from the system's generator (RtlGenRandom) and randomUUID; the ad SDK's UUIDs need them.
+- WebView2 event arguments: NavigationCompletedEventArgs2 (HttpStatusCode: the game asked for it before posting INIT), NavigationStartingEventArgs2/3, NewWindowRequestedEventArgs2.
+- A web view closed from one of its own events (an ad failing) is destroyed once its scripts are done, on the browser thread, instead of under the running script (a crash in jscript).
+- jscript: Function.prototype.apply takes null or undefined as no arguments in ES5 mode, as ES5 says.
+- WINE_UWP_WEB_DEBUG=1 (with warn+uwpweb) puts pages' errors, unhandled rejections, console output and frame state in Wine's log; mshtml doesn't report script errors to window.onerror.
+
+diff --git a/dlls/jscript/function.c b/dlls/jscript/function.c
+index 86791a4..2dd552e 100644
+--- a/dlls/jscript/function.c
++++ b/dlls/jscript/function.c
+@@ -503,7 +503,11 @@ static HRESULT Function_apply(script_ctx_t *ctx, jsval_t vthis, WORD flags, unsi
+             }
+         }
+ 
+-        hres = obj ? array_to_args(ctx, obj, &cnt, &args) : ctx->html_mode ? JS_E_ARRAY_OR_ARGS_EXPECTED : JS_E_JSCRIPT_EXPECTED;
++        /* ES5: null or undefined is no arguments */
++        if(!obj && ctx->version >= SCRIPTLANGUAGEVERSION_ES5 && (is_undefined(argv[1]) || is_null(argv[1]) || is_null_disp(argv[1])))
++            hres = S_OK;
++        else
++            hres = obj ? array_to_args(ctx, obj, &cnt, &args) : ctx->html_mode ? JS_E_ARRAY_OR_ARGS_EXPECTED : JS_E_JSCRIPT_EXPECTED;
+     }
+ 
+     if(SUCCEEDED(hres)) {
+diff --git a/dlls/uwpweb/host.c b/dlls/uwpweb/host.c
+index b8a0291..003ed5c 100644
+--- a/dlls/uwpweb/host.c
++++ b/dlls/uwpweb/host.c
+@@ -26,6 +26,7 @@
+ #include "mshtmdid.h"
+ #include "shellapi.h"
+ #include "wincodec.h"
++#include "ntsecapi.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(uwpweb);
+ 
+@@ -91,6 +92,8 @@ struct uwpweb
+     IUnknown *init_doc;         /* the page document the scripts last ran in (not referenced: compared only) */
+     HWND notify_hwnd;           /* on the creating thread, when the browser runs on browser_thread: events go there */
+     DWORD app_thread;
++    LONG busy;                  /* in a script or an event of its page: not to be destroyed under it */
++    BOOL destroy_pending;
+ };
+ 
+ static CRITICAL_SECTION web_cs;
+@@ -112,6 +115,7 @@ static HINSTANCE instance;
+ #define WM_UWPWEB_CALL     (WM_USER + 0x100)
+ #define WM_UWPWEB_EVENT    (WM_USER + 0x101)
+ #define WM_UWPWEB_RESOURCE (WM_USER + 0x102)
++#define WM_UWPWEB_DESTROY  (WM_USER + 0x103)
+ 
+ static DWORD browser_tid;
+ static HWND browser_hwnd;
+@@ -154,6 +158,8 @@ static UINT_PTR call_browser( int count, void *func, UINT_PTR a0, UINT_PTR a1, U
+ #define REMOTE(web) ((web) && (web)->notify_hwnd && GetCurrentThreadId() != browser_tid)
+ #define U(x) ((UINT_PTR)(x))
+ 
++static void WINAPI destroy_here( struct uwpweb *web );
++
+ static LRESULT CALLBACK browser_wndproc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
+ {
+     if (msg == WM_UWPWEB_CALL)
+@@ -161,6 +167,11 @@ static LRESULT CALLBACK browser_wndproc( HWND hwnd, UINT msg, WPARAM wparam, LPA
+         run_call( (struct call *)lparam );
+         return 0;
+     }
++    if (msg == WM_UWPWEB_DESTROY)
++    {
++        destroy_here( (struct uwpweb *)lparam );
++        return 0;
++    }
+     return DefWindowProcW( hwnd, msg, wparam, lparam );
+ }
+ 
+@@ -414,6 +425,18 @@ static HRESULT run_script_in( IHTMLWindow2 *window, const WCHAR *code )
+     return hr;
+ }
+ 
++static void web_enter( struct uwpweb *web )
++{
++    web->busy++;
++}
++
++static void web_leave( struct uwpweb *web )
++{
++    if (--web->busy || !web->destroy_pending) return;
++    web->destroy_pending = FALSE;
++    PostMessageW( browser_hwnd, WM_UWPWEB_DESTROY, 0, (LPARAM)web );
++}
++
+ static HRESULT run_script( struct uwpweb *web, const WCHAR *code )
+ {
+     IHTMLWindow2 *window;
+@@ -421,7 +444,9 @@ static HRESULT run_script( struct uwpweb *web, const WCHAR *code )
+ 
+     if (!code) return E_OUTOFMEMORY;
+     if (!(window = get_window( web ))) return E_FAIL;
++    web_enter( web );
+     hr = run_script_in( window, code );
++    web_leave( web );
+     IHTMLWindow2_Release( window );
+     return hr;
+ }
+@@ -516,12 +541,49 @@ static const WCHAR bootstrap_script[] =
+     L"addEventListener:function(t,f){if(t==='message'&&typeof f==='function')l.push(f);},"
+     L"removeEventListener:function(t,f){for(var i=0;i<l.length;i++)if(l[i]===f){l.splice(i,1);break;}},"
+     L"__dispatch:function(d){var e={data:d,source:v,type:'message'},c=l.slice();"
+-    L"for(var i=0;i<c.length;i++){try{c[i].call(v,e);}catch(r){}}},"
+-    L"releaseBuffer:function(){},hostObjects:{}};"
++    L"for(var i=0;i<c.length;i++){try{c[i].call(v,e);}catch(r){try{x.__uwpwebLog('message listener: '+(r&&(r.stack||r.message)||r));}catch(q){}}}},"
++    L"releaseBuffer:function(){},hostObjects:{},__listeners:l};"
+     L"v.hostObjects.sync=v.hostObjects;v.hostObjects.options={};"
+     L"v.hostObjects.cleanupSome=function(){};"
+     L"if(!w.chrome)w.chrome={};w.chrome.webview=v;})();";
+ 
++/* window.crypto, which mshtml lacks: getRandomValues from the system's generator (RtlGenRandom), randomUUID */
++static const WCHAR crypto_script[] =
++    L"(function(){var w=window,x=w.external;if(w.crypto&&w.crypto.getRandomValues)return;"
++    L"var c=w.crypto||w.msCrypto||{};"
++    L"c.getRandomValues=function(a){if(!a||typeof a.length!=='number')throw new TypeError('getRandomValues: not a typed array');"
++    L"var n=a.byteLength!==undefined?a.byteLength:a.length;if(n>65536)throw new Error('QuotaExceededError');"
++    L"var h=String(x.__uwpwebRandom(n)),b=a.buffer?new Uint8Array(a.buffer,a.byteOffset||0,n):a;"
++    L"for(var i=0;i<n;i++)b[i]=parseInt(h.substr(i*2,2),16);return a;};"
++    L"c.randomUUID=function(){var b=c.getRandomValues(new Uint8Array(16)),s='';b[6]=b[6]&15|64;b[8]=b[8]&63|128;"
++    L"for(var i=0;i<16;i++){s+=(b[i]+256).toString(16).substr(1);if(i==3||i==5||i==7||i==9)s+='-';}return s;};"
++    L"try{w.crypto=c;}catch(e){}if(w.crypto!==c)try{Object.defineProperty(w,'crypto',{value:c,configurable:true});}catch(e){}"
++    L"})();";
++
++/* WINE_UWP_WEB_DEBUG=1 (with warn+uwpweb): the pages' script errors, unhandled rejections and console output in
++ * Wine's log */
++static const WCHAR debug_script[] =
++    L"(function(){var w=window,x=w.external;function s(v){try{return typeof v==='object'&&v!==null?"
++    L"(v.stack||v.message||JSON.stringify(v)):String(v);}catch(e){return String(v);}}"
++    L"function log(k,a){var r=[];for(var i=0;i<a.length;i++)r.push(s(a[i]));try{x.__uwpwebLog(k+': '+r.join(' '));}catch(e){}}"
++    L"w.onerror=function(m,u,l,c,e){log('error',[m+' at '+u+':'+l+':'+c+(e&&e.stack?' '+e.stack:'')]);};"
++    L"try{w.addEventListener('error',function(e){log('error event',[e.message+' at '+e.filename+':'+e.lineno+':'+e.colno]);});}catch(e){}"
++    L"w.onunhandledrejection=function(e){log('unhandled rejection',[e&&e.reason]);};"
++    L"try{w.addEventListener('unhandledrejection',function(e){log('unhandled rejection',[e.reason]);});}catch(e){}"
++    L"var c=w.console||(w.console={});['log','info','warn','error','debug'].forEach(function(k){c[k]=function(){log(k,arguments);};});"
++    L"if(w===w.top)w.setInterval(function(){var f=w.document.getElementsByTagName('iframe'),r=[];"
++    L"for(var i=0;i<f.length;i++){var d=null;try{d=f[i].contentWindow.document;}catch(e){}"
++    L"r.push((f[i].id||f[i].name||'#'+i)+' '+(f[i].src||'')+' '+f[i].offsetWidth+'x'+f[i].offsetHeight+' '+"
++    L"(d?('body '+(d.body?d.body.innerHTML.length:-1)+' scripts '+d.getElementsByTagName('script').length+' P '+typeof f[i].contentWindow.Promise+' '+(d.body?d.body.innerHTML.substr(0,200):'')):'no access'));}"
++    L"log('state',['body '+w.document.body.innerHTML.length+', iframes '+f.length+(r.length?': '+r.join(' || '):'')]);},5000);"
++    L"})();";
++
++static BOOL debug_pages(void)
++{
++    WCHAR buf[8];
++    return GetEnvironmentVariableW( L"WINE_UWP_WEB_DEBUG", buf, ARRAY_SIZE(buf ) ) && buf[0] == '1';
++}
++
+ static void add_host_object_script( struct uwpweb *web, IHTMLWindow2 *window, struct host_object *obj )
+ {
+     WCHAR *q = js_quote( obj->name );
+@@ -575,6 +637,8 @@ static void run_document_scripts( struct uwpweb *web, IHTMLWindow2 *window, BOOL
+         if (web->result_set) WARN( "%s\n", debugstr_w(web->result) );
+         free( code );
+     }
++    run_script_in( window, crypto_script );
++    if (WARN_ON(uwpweb) && debug_pages()) run_script_in( window, debug_script );
+     run_script_in( window, bootstrap_script );
+     LIST_FOR_EACH_ENTRY( obj, &web->host_objects, struct host_object, entry ) add_host_object_script( web, window, obj );
+     LIST_FOR_EACH_ENTRY( script, &web->scripts, struct document_script, entry )
+@@ -646,6 +710,11 @@ static HRESULT WINAPI web_post_message_here( struct uwpweb *web, const WCHAR *me
+     HRESULT hr;
+ 
+     TRACE( "%p, %s.\n", web, debugstr_w(message) );
++    if (WARN_ON(uwpweb) && debug_pages() && message)
++    {
++        size_t i, len = wcslen( message );
++        for (i = 0; i < len; i += 200) WARN( "message to the page [%Iu]: %s\n", i, debugstr_wn( message + i, min( 200, len - i ) ) );
++    }
+     code = concat( L"if(window.chrome&&window.chrome.webview&&window.chrome.webview.__dispatch)"
+                           L"window.chrome.webview.__dispatch(", as_string ? q : (message && *message ? message : L"null"),
+                           L");", NULL );
+@@ -708,7 +777,7 @@ void WINAPI uwpweb_remove_host_object( struct uwpweb *web, const WCHAR *name )
+ 
+ /* ---- window.external ---- */
+ 
+-enum { EXT_NOTIFY = 1, EXT_POST, EXT_RESULT, EXT_HOST, EXT_INIT };
++enum { EXT_NOTIFY = 1, EXT_POST, EXT_RESULT, EXT_HOST, EXT_INIT, EXT_LOG, EXT_RANDOM };
+ 
+ static inline struct uwpweb *impl_from_external( IDispatch *iface )
+ {
+@@ -753,7 +822,7 @@ static HRESULT WINAPI external_GetIDsOfNames( IDispatch *iface, REFIID iid, LPOL
+     static const struct { const WCHAR *name; DISPID id; } members[] =
+     {
+         { L"notify", EXT_NOTIFY }, { L"__uwpwebPost", EXT_POST }, { L"__uwpwebResult", EXT_RESULT },
+-        { L"__uwpwebHost", EXT_HOST }, { L"__uwpwebInit", EXT_INIT },
++        { L"__uwpwebHost", EXT_HOST }, { L"__uwpwebInit", EXT_INIT }, { L"__uwpwebLog", EXT_LOG }, { L"__uwpwebRandom", EXT_RANDOM },
+     };
+     HRESULT hr = S_OK;
+     UINT i, j;
+@@ -782,7 +851,7 @@ static BSTR arg_string( DISPPARAMS *params, UINT index )   /* index counts from
+     return ret;
+ }
+ 
+-static HRESULT WINAPI external_Invoke( IDispatch *iface, DISPID id, REFIID iid, LCID lcid, WORD flags,
++static HRESULT external_Invoke_impl( IDispatch *iface, DISPID id, REFIID iid, LCID lcid, WORD flags,
+                                        DISPPARAMS *params, VARIANT *result, EXCEPINFO *excep, UINT *arg_err )
+ {
+     struct uwpweb *web = impl_from_external( iface );
+@@ -827,6 +896,31 @@ static HRESULT WINAPI external_Invoke( IDispatch *iface, DISPID id, REFIID iid,
+         if (v && SUCCEEDED(VariantChangeType( &num, v, 0, VT_I4 ))) web->result_failed = V_I4(&num) != 0;
+         return S_OK;
+     }
++    case EXT_RANDOM:   /* n random bytes, as hex */
++    {
++        VARIANT *v = params->cArgs ? &params->rgvarg[params->cArgs - 1] : NULL, num;
++        BYTE bytes[65536];
++        WCHAR *hex;
++        ULONG n = 0, i;
++
++        VariantInit( &num );
++        if (v && SUCCEEDED(VariantChangeType( &num, v, 0, VT_UI4 ))) n = min( V_UI4(&num), sizeof(bytes) );
++        if (!RtlGenRandom( bytes, n ) || !(hex = malloc( (n * 2 + 1) * sizeof(WCHAR) ))) return E_FAIL;
++        for (i = 0; i < n; i++) swprintf( hex + i * 2, 3, L"%02x", bytes[i] );
++        hex[n * 2] = 0;
++        if (result)
++        {
++            V_VT(result) = VT_BSTR;
++            V_BSTR(result) = SysAllocString( hex );
++        }
++        free( hex );
++        return S_OK;
++    }
++    case EXT_LOG:
++        a = arg_string( params, 0 );
++        WARN( "page: %s\n", debugstr_w(a) );
++        SysFreeString( a );
++        return S_OK;
+     case EXT_INIT:
+     {
+         VARIANT *v = params->cArgs ? &params->rgvarg[params->cArgs - 1] : NULL;
+@@ -857,6 +951,20 @@ static HRESULT WINAPI external_Invoke( IDispatch *iface, DISPID id, REFIID iid,
+     return DISP_E_MEMBERNOTFOUND;
+ }
+ 
++static HRESULT WINAPI external_Invoke( IDispatch *iface, DISPID id, REFIID iid, LCID lcid, WORD flags,
++                                     DISPPARAMS *params, VARIANT *result, EXCEPINFO *excep, UINT *arg_err )
++{
++    struct uwpweb *web = impl_from_external( iface );
++    HRESULT hr;
++
++    IOleClientSite_AddRef( &web->IOleClientSite_iface );
++    web_enter( web );
++    hr = external_Invoke_impl( iface, id, iid, lcid, flags, params, result, excep, arg_err );
++    web_leave( web );
++    IOleClientSite_Release( &web->IOleClientSite_iface );
++    return hr;
++}
++
+ static const IDispatchVtbl external_vtbl =
+ {
+     external_QueryInterface, external_AddRef, external_Release, external_GetTypeInfoCount, external_GetTypeInfo,
+@@ -979,7 +1087,7 @@ static HRESULT WINAPI events_GetIDsOfNames( IDispatch *iface, REFIID iid, LPOLES
+     return E_NOTIMPL;
+ }
+ 
+-static HRESULT WINAPI events_Invoke( IDispatch *iface, DISPID id, REFIID iid, LCID lcid, WORD flags,
++static HRESULT events_Invoke_impl( IDispatch *iface, DISPID id, REFIID iid, LCID lcid, WORD flags,
+                                      DISPPARAMS *params, VARIANT *result, EXCEPINFO *excep, UINT *arg_err )
+ {
+     struct uwpweb *web = impl_from_events( iface );
+@@ -1092,6 +1200,20 @@ static HRESULT WINAPI events_Invoke( IDispatch *iface, DISPID id, REFIID iid, LC
+     return S_OK;
+ }
+ 
++static HRESULT WINAPI events_Invoke( IDispatch *iface, DISPID id, REFIID iid, LCID lcid, WORD flags,
++                                     DISPPARAMS *params, VARIANT *result, EXCEPINFO *excep, UINT *arg_err )
++{
++    struct uwpweb *web = impl_from_events( iface );
++    HRESULT hr;
++
++    IOleClientSite_AddRef( &web->IOleClientSite_iface );
++    web_enter( web );
++    hr = events_Invoke_impl( iface, id, iid, lcid, flags, params, result, excep, arg_err );
++    web_leave( web );
++    IOleClientSite_Release( &web->IOleClientSite_iface );
++    return hr;
++}
++
+ static const IDispatchVtbl events_vtbl =
+ {
+     events_QueryInterface, events_AddRef, events_Release, events_GetTypeInfoCount, events_GetTypeInfo,
+@@ -1518,6 +1640,14 @@ static void WINAPI destroy_here( struct uwpweb *web )
+     struct folder_mapping *map, *next_map;
+ 
+     if (!web) return;
++    web->callback = NULL;
++    if (web->hwnd) ShowWindow( web->hwnd, SW_HIDE );
++    if (web->busy)
++    {
++        /* a script of its page is running (the app closed it from an event): when that is done */
++        web->destroy_pending = TRUE;
++        return;
++    }
+     TRACE( "%p.\n", web );
+     protocol_remove_web( web );
+     web->callback = NULL;
+@@ -1612,7 +1742,10 @@ void WINAPI uwpweb_destroy( struct uwpweb *web )
+         destroy_here( web );
+         return;
+     }
+-    call_browser( 1, destroy_here, U(web), 0, 0, 0, 0, 0 );
++    /* posted, not sent: the browser thread may be in a script waiting on this thread (an event the app closes
++     * the web view from) */
++    if (web->hwnd) ShowWindowAsync( web->hwnd, SW_HIDE );
++    PostMessageW( browser_hwnd, WM_UWPWEB_DESTROY, 0, (LPARAM)web );
+     DestroyWindow( notify );
+ }
+ 
+diff --git a/dlls/uwpweb/Makefile.in b/dlls/uwpweb/Makefile.in
+index 869d00d..e1c356f 100644
+--- a/dlls/uwpweb/Makefile.in
++++ b/dlls/uwpweb/Makefile.in
+@@ -1,7 +1,7 @@
+ MODULE    = uwpweb.dll
+ UNIXLIB   = uwpweb.so
+ IMPORTLIB = uwpweb
+-IMPORTS   = uuid ole32 oleaut32 urlmon shell32 shlwapi user32 gdi32 advapi32 kernelbase
++IMPORTS   = uuid ole32 oleaut32 urlmon wininet shell32 shlwapi user32 gdi32 advapi32 kernelbase
+ UNIX_CFLAGS = $(QUICKJS_CFLAGS)
+ UNIX_LIBS   = $(QUICKJS_LIBS) -lm $(PTHREAD_LIBS)
+ 
+diff --git a/dlls/uwpweb/protocol.c b/dlls/uwpweb/protocol.c
+index b1e8906..c435ad4 100644
+--- a/dlls/uwpweb/protocol.c
++++ b/dlls/uwpweb/protocol.c
+@@ -319,6 +319,59 @@ static const WCHAR *mime_from_extension( const WCHAR *path )
+     return NULL;
+ }
+ 
++/* an address whose path ends in .js */
++static BOOL is_script_url( const WCHAR *url )
++{
++    const WCHAR *end = url + wcscspn( url, L"?#" );
++    return end - url > 3 && !wcsnicmp( end - 3, L".js", 3 );
++}
++
++static HINTERNET internet;
++
++static BOOL CALLBACK open_internet( INIT_ONCE *once, void *param, void **context )
++{
++    internet = InternetOpenW( uwpweb_get_user_agent(), INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0 );
++    return TRUE;
++}
++
++/* the script from the web (WinINet, so the browser's cookies and cache), made into ES5: S_OK with impl->data
++ * set, S_FALSE to leave it to the scheme's own handler (not converted, or not fetched) */
++static HRESULT fetch_script( struct protocol *impl, const WCHAR *url )
++{
++    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
++    DWORD read, status = 0, size = sizeof(status);
++    char *data = NULL, *p, *converted;
++    size_t len = 0, capacity = 0, converted_size;
++    HINTERNET request;
++
++    InitOnceExecuteOnce( &once, open_internet, NULL, NULL );
++    if (!internet) return S_FALSE;
++    if (!(request = InternetOpenUrlW( internet, url, NULL, 0, INTERNET_FLAG_NO_UI, 0 ))) return S_FALSE;
++    HttpQueryInfoW( request, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &status, &size, NULL );
++    for (;;)
++    {
++        if (capacity - len < 65536)
++        {
++            capacity = max( capacity * 2, 262144 );
++            if (!(p = realloc( data, capacity ))) break;
++            data = p;
++        }
++        if (!InternetReadFile( request, data + len, capacity - len, &read ) || !read) break;
++        len += read;
++    }
++    InternetCloseHandle( request );
++    TRACE( "%s: status %lu, %Iu bytes.\n", debugstr_w(url), status, len );
++    if (status != 200 || !data || !(converted = script_convert( data, len, &converted_size )))
++    {
++        free( data );
++        return S_FALSE;
++    }
++    free( data );
++    impl->data = (BYTE *)converted;
++    impl->size = converted_size;
++    return S_OK;
++}
++
+ static HRESULT WINAPI protocol_Start( IInternetProtocol *iface, const WCHAR *url, IInternetProtocolSink *sink,
+                                       IInternetBindInfo *bind_info, DWORD flags, HANDLE_PTR reserved )
+ {
+@@ -346,7 +399,15 @@ static HRESULT WINAPI protocol_Start( IInternetProtocol *iface, const WCHAR *url
+         else
+         {
+             hr = answered( url, L"GET", &body, &type, &status );
+-            if (hr == S_FALSE) return INET_E_USE_DEFAULT_PROTOCOLHANDLER;
++            if (hr == S_FALSE && is_script_url( url ))
++            {
++                /* a script file: fetched here and made into ES5 (mshtml runs the download's own copy, which the
++                 * filter doesn't see) */
++                hr = fetch_script( impl, url );
++                if (hr == S_FALSE) return INET_E_USE_DEFAULT_PROTOCOLHANDLER;
++                mime = L"application/javascript";
++            }
++            else if (hr == S_FALSE) return INET_E_USE_DEFAULT_PROTOCOLHANDLER;
+         }
+     }
+     else if (!wcsnicmp( url, L"ms-appx-web:", 12 ) || !wcsnicmp( url, L"ms-appx:", 8 ))
+@@ -516,6 +577,7 @@ struct filter
+     BYTE *data;                     /* what was read, then what is given */
+     size_t size, capacity, pos;
+     BOOL done;                      /* all read and made ready */
++    BOOL reported;                  /* the data was told on */
+ };
+ 
+ static inline struct filter *impl_from_filter_protocol( IInternetProtocol *iface )
+@@ -715,13 +777,12 @@ static void process_script( struct filter *impl )
+     impl->size = impl->capacity = size;
+ }
+ 
+-static HRESULT WINAPI filter_Read( IInternetProtocol *iface, void *buf, ULONG size, ULONG *read )
++/* reads what the source has; S_OK once all of it is read and made ready, E_PENDING while more is to come */
++static HRESULT filter_pull( struct filter *impl )
+ {
+-    struct filter *impl = impl_from_filter_protocol( iface );
+-    ULONG len, got;
++    ULONG got;
+     HRESULT hr;
+ 
+-    *read = 0;
+     while (!impl->done)
+     {
+         if (impl->capacity - impl->size < 16384)
+@@ -743,6 +804,17 @@ static HRESULT WINAPI filter_Read( IInternetProtocol *iface, void *buf, ULONG si
+         else process_script( impl );
+         impl->done = TRUE;
+     }
++    return S_OK;
++}
++
++static HRESULT WINAPI filter_Read( IInternetProtocol *iface, void *buf, ULONG size, ULONG *read )
++{
++    struct filter *impl = impl_from_filter_protocol( iface );
++    ULONG len;
++    HRESULT hr;
++
++    *read = 0;
++    if ((hr = filter_pull( impl )) != S_OK) return hr;
+     len = min( size, impl->size - impl->pos );
+     memcpy( buf, impl->data + impl->pos, len );
+     impl->pos += len;
+@@ -804,7 +876,13 @@ static HRESULT WINAPI filter_sink_ReportProgress( IInternetProtocolSink *iface,
+ static HRESULT WINAPI filter_sink_ReportData( IInternetProtocolSink *iface, DWORD flags, ULONG progress, ULONG max )
+ {
+     struct filter *impl = impl_from_filter_sink( iface );
+-    return impl->sink ? IInternetProtocolSink_ReportData( impl->sink, flags, progress, max ) : E_UNEXPECTED;
++    /* The data is told on only when all of it is read and made ready, with its own size: the source's sizes
++     * (the server's Content-Length) aren't this data's, and a script cut to them doesn't run. */
++    if (!impl->sink) return E_UNEXPECTED;
++    if (impl->reported || filter_pull( impl ) != S_OK) return S_OK;
++    impl->reported = TRUE;
++    return IInternetProtocolSink_ReportData( impl->sink, BSCF_FIRSTDATANOTIFICATION | BSCF_LASTDATANOTIFICATION |
++                                             BSCF_DATAFULLYAVAILABLE, impl->size, impl->size );
+ }
+ 
+ static HRESULT WINAPI filter_sink_ReportResult( IInternetProtocolSink *iface, HRESULT result, DWORD error, const WCHAR *text )
+diff --git a/dlls/uwpwebview2/core.c b/dlls/uwpwebview2/core.c
+index 3467965..dd1dc5c 100644
+--- a/dlls/uwpwebview2/core.c
++++ b/dlls/uwpwebview2/core.c
+@@ -63,9 +63,17 @@ static HSTRING hstring( const WCHAR *str )
+ 
+ struct args_sub { const void *vtbl; struct args *args; };
+ 
++/* newer interfaces of the arguments, from newer WebView2 metadata than include/microsoft.web.webview2.core.idl's */
++static const GUID IID_completed2 = {0x6e4d3c33,0xa6e2,0x5896,{0x90,0xc5,0x68,0xb4,0xb5,0xe5,0x5b,0x40}};
++static const GUID IID_starting2 = {0xd7a3824e,0x7654,0x5c4b,{0xb0,0x69,0xe6,0x50,0x16,0x34,0xd8,0x4c}};
++static const GUID IID_starting3 = {0x17db72f6,0xe995,0x59f6,{0x91,0xba,0x44,0x11,0xe7,0x55,0xf3,0xab}};
++static const GUID IID_newwindow2 = {0xf4806259,0xe63a,0x5c0b,{0xa0,0x2c,0x5f,0x10,0xe1,0x10,0x94,0xf4}};
++
+ struct args
+ {
+     struct args_sub starting, loading, dom, completed, source, message, newwindow;
++    struct args_sub completed2, starting2, starting3, newwindow2;
++    int http_status;
+     LONG ref;
+     WCHAR *uri, *json, *string;
+     UINT64 navigation_id;
+@@ -87,8 +95,13 @@ static HRESULT WINAPI args_QueryInterface( IInspectable *iface, REFIID iid, void
+     else if (IsEqualGUID( iid, &IID_ICoreWebView2SourceChangedEventArgs )) *out = &args->source;
+     else if (IsEqualGUID( iid, &IID_ICoreWebView2WebMessageReceivedEventArgs )) *out = &args->message;
+     else if (IsEqualGUID( iid, &IID_ICoreWebView2NewWindowRequestedEventArgs )) *out = &args->newwindow;
++    else if (IsEqualGUID( iid, &IID_completed2 )) *out = &args->completed2;
++    else if (IsEqualGUID( iid, &IID_starting2 )) *out = &args->starting2;
++    else if (IsEqualGUID( iid, &IID_starting3 )) *out = &args->starting3;
++    else if (IsEqualGUID( iid, &IID_newwindow2 )) *out = &args->newwindow2;
+     else
+     {
++        WARN( "%s not implemented.\n", debugstr_guid( iid ) );
+         *out = NULL;
+         return E_NOINTERFACE;
+     }
+@@ -156,6 +169,11 @@ static HRESULT WINAPI args_get_Handled( IInspectable *iface, boolean *value ) {
+ static HRESULT WINAPI args_put_Handled( IInspectable *iface, boolean value ) { ARGS->handled = value; return S_OK; }
+ static HRESULT WINAPI args_get_WindowFeatures( IInspectable *iface, IInspectable **value ) { *value = NULL; return S_OK; }
+ static HRESULT WINAPI args_GetDeferral( IInspectable *iface, IInspectable **value );
++static HRESULT WINAPI args_get_HttpStatusCode( IInspectable *iface, INT32 *value ) { *value = ARGS->http_status; return S_OK; }
++static HRESULT WINAPI args_get_AdditionalAllowedFrameAncestors( IInspectable *iface, HSTRING *value ) { *value = NULL; return S_OK; }
++static HRESULT WINAPI args_put_AdditionalAllowedFrameAncestors( IInspectable *iface, HSTRING value ) { return S_OK; }
++static HRESULT WINAPI args_get_NavigationKind( IInspectable *iface, INT32 *value ) { *value = 2; /* NewDocument */ return S_OK; }
++static HRESULT WINAPI args_get_Name( IInspectable *iface, HSTRING *value ) { *value = NULL; return S_OK; }
+ #undef ARGS
+ 
+ #define ARGS_HEAD (void *)args_QueryInterface, (void *)args_AddRef, (void *)args_Release, (void *)args_GetIids, \
+@@ -176,6 +194,11 @@ static const void *newwindow_vtbl[] =
+     args_get_IsUserInitiated, args_get_WindowFeatures, args_GetDeferral,
+ };
+ 
++static const void *completed2_vtbl[] = { ARGS_HEAD, args_get_HttpStatusCode };
++static const void *starting2_vtbl[] = { ARGS_HEAD, args_get_AdditionalAllowedFrameAncestors, args_put_AdditionalAllowedFrameAncestors };
++static const void *starting3_vtbl[] = { ARGS_HEAD, args_get_NavigationKind };
++static const void *newwindow2_vtbl[] = { ARGS_HEAD, args_get_Name };
++
+ static struct args *args_create( const WCHAR *uri, UINT64 navigation_id )
+ {
+     struct args *args = calloc( 1, sizeof(*args) );
+@@ -190,6 +213,11 @@ static struct args *args_create( const WCHAR *uri, UINT64 navigation_id )
+     args->newwindow.vtbl = newwindow_vtbl;
+     args->starting.args = args->loading.args = args->dom.args = args->completed.args = args;
+     args->source.args = args->message.args = args->newwindow.args = args;
++    args->completed2.vtbl = completed2_vtbl;
++    args->starting2.vtbl = starting2_vtbl;
++    args->starting3.vtbl = starting3_vtbl;
++    args->newwindow2.vtbl = newwindow2_vtbl;
++    args->completed2.args = args->starting2.args = args->starting3.args = args->newwindow2.args = args;
+     args->ref = 1;
+     args->uri = wcsdup( uri ? uri : L"" );
+     args->navigation_id = navigation_id;
+@@ -325,6 +353,7 @@ static void web_callback( void *context, enum uwpweb_event event, struct uwpweb_
+         if (!(args = args_create( a->url, a->navigation_id ))) break;
+         args->success = a->success;
+         args->status = a->success ? CoreWebView2WebErrorStatus_Unknown : error_status( a->status );
++        args->http_status = a->success ? 200 : (a->status >= 100 && a->status < 600 ? a->status : 0);
+         TRACE( "%p: %s %s.\n", core, debugstr_w(a->url), a->success ? "loaded" : "failed" );
+         core_raise( core, a->is_frame ? EV_FRAME_COMPLETED : EV_COMPLETED, (IInspectable *)&args->completed );
+         IInspectable_Release( (IInspectable *)&args->completed );
+diff --git a/dlls/uwpwebview2/main.c b/dlls/uwpwebview2/main.c
+index 6eff1f1..65130ef 100644
+--- a/dlls/uwpwebview2/main.c
++++ b/dlls/uwpwebview2/main.c
+@@ -46,6 +46,7 @@ HRESULT events_add( struct events *events, IUnknown *handler, EventRegistrationT
+         events->size = size;
+     }
+     token->value = InterlockedIncrement( &next );
++    TRACE( "events %p: handler %p, token %#I64x.\n", events, handler, token->value );
+     events->entries[events->count].token = *token;
+     events->entries[events->count].handler = handler;
+     IUnknown_AddRef( handler );
+diff --git a/dlls/windows.ui.xaml/muxwebview2.c b/dlls/windows.ui.xaml/muxwebview2.c
+index 91c4257..f446080 100644
+--- a/dlls/windows.ui.xaml/muxwebview2.c
++++ b/dlls/windows.ui.xaml/muxwebview2.c
+@@ -133,6 +133,7 @@ static HRESULT WINAPI forwarder_Invoke( void *iface, IInspectable *sender, IInsp
+     HSTRING source = NULL;
+     IUriRuntimeClass *uri;
+ 
++    TRACE( "%p, kind %d, owner %p, args %p.\n", iface, impl->kind, owner, args );
+     if (!owner) return S_OK;
+     switch (impl->kind)
+     {
+@@ -474,6 +475,7 @@ DEFINE_IINSPECTABLE_( mux, IMuxWebView2, struct mux_webview2, impl_from_IMuxWebV
+ 
+ static HRESULT WINAPI mux_get_CoreWebView2( IMuxWebView2 *iface, ICoreWebView2 **value )
+ {
++    TRACE( "%p.\n", iface );
+     struct mux_webview2 *impl = impl_from_IMuxWebView2( iface );
+     if ((*value = impl->core)) ICoreWebView2_AddRef( *value );
+     return S_OK;
+@@ -575,6 +577,7 @@ static HRESULT WINAPI mux_Close( IMuxWebView2 *iface )
+ #define MUX_EVENT( name, ev )                                                                              \
+     static HRESULT WINAPI mux_add_##name( IMuxWebView2 *iface, IUnknown *handler, EventRegistrationToken *token ) \
+     {                                                                                                      \
++        TRACE( "%p, " #name " handler %p.\n", iface, handler );                                              \
+         if (!handler || !token) return E_POINTER;                                                          \
+         return event_list_add( &impl_from_IMuxWebView2( iface )->events[ev], handler, token );             \
+     }                                                                                                      \
+@@ -591,6 +594,7 @@ MUX_EVENT( CoreProcessFailed, MEV_PROCESS_FAILED )
+ /* a handler added after the CoreWebView2 is there still hears of it */
+ static HRESULT WINAPI mux_add_CoreWebView2Initialized( IMuxWebView2 *iface, IUnknown *handler, EventRegistrationToken *token )
+ {
++    TRACE( "%p, handler %p.\n", iface, handler );
+     return event_list_add( &impl_from_IMuxWebView2( iface )->events[MEV_INITIALIZED], handler, token );
+ }
+ 

@@ -17,6 +17,8 @@ cd "$WINEPREFIX/drive_c" || exit 1
 if [ -n "${UWPWEB_PAGE:-}" ]; then   # UWPWEB_PAGE=/path/page.html [UWPWEB_SECONDS=10]: run one page, print its messages and errors
     cp "$UWPWEB_PAGE" "$WINEPREFIX/drive_c/page.html"
     for f in ${UWPWEB_FILES:-}; do cp "$f" "$WINEPREFIX/drive_c/"; done
+    [ -n "${UWPWEB_MESSAGE:-}" ] && cp "$UWPWEB_MESSAGE" "$WINEPREFIX/drive_c/message.json" && export UWPWEB_MESSAGE='C:\message.json'
+    [ -n "${UWPWEB_MESSAGE2:-}" ] && cp "$UWPWEB_MESSAGE2" "$WINEPREFIX/drive_c/message2.json" && export UWPWEB_MESSAGE2='C:\message2.json'
     timeout 180 wine uwpweb.exe 'C:\page.html' "${UWPWEB_SECONDS:-10}"; RC=$?
 else
     timeout 180 wine uwpweb.exe; RC=$?
