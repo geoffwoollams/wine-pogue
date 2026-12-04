@@ -1,0 +1,303 @@
+Subject: Xbox Live's real-time activity service answered in the process: Forza Horizon 3's menu no longer freezes.
+
+MessageWebSocket never connects to Microsoft's services, so Xbox Live games found wss://rta.xboxlive.com/connect
+unreachable. Forza Horizon 3, signed in to the fake Xbox Live, retried it from its main menu, which stopped drawing and
+answering while its music played on. A connection to rta.xboxlive.com is now answered in the process, as the fake Xbox
+Live answers its HTTP services: subscriptions ([1, seq, uri]) succeed, the connections subscription gives a connection
+id for multiplayer sessions, unsubscriptions ([2, seq, id]) succeed, and closing raises Closed. WINE_UWP_XBL_FAKE=0,
+WINE_UWP_OFFLINE and WINE_UWP_BLOCK_NET turn it off with the rest; WINE_UWP_XBL_LOG=1 lists the messages.
+
+diff --git a/dlls/windows.networking/websocket.c b/dlls/windows.networking/websocket.c
+index a13cc13..b68239b 100644
+--- a/dlls/windows.networking/websocket.c
++++ b/dlls/windows.networking/websocket.c
+@@ -23,11 +23,19 @@
+  * and redirects are not followed, so no server can send a connection there. WINE_UWP_OFFLINE leaves only this
+  * computer reachable (WINE_UWP_BLOCK_NET does too, in ws2_32).
+  *
++ * Xbox Live's real-time activity service (wss://rta.xboxlive.com) is answered in the process instead, as the fake Xbox
++ * Live answers its HTTP services (msxml3's xbl_fake.c): subscriptions succeed, the connections subscription gives a
++ * connection id, so games find Xbox Live connected. WINE_UWP_XBL_FAKE=0, WINE_UWP_OFFLINE and WINE_UWP_BLOCK_NET turn
++ * it off, as they do the rest.
++ *
+  * One object serves as the socket, its Control, Information and OutputStream. A thread receives while the
+  * connection is open and holds a reference. The winhttp handles are closed only when the object is destroyed, so
+  * no call can reach a handle that has been closed and given to someone else.
+  */
+ 
++#include <stdio.h>
++#include <stdlib.h>
++
+ #include "private.h"
+ #include "winhttp.h"
+ 
+@@ -126,6 +134,20 @@ struct websocket
+     UINT32 max_message_size;
+     UINT32 outbound_buffer_size;
+     SocketMessageType message_type;
++
++    BOOL fake;                 /* the in-process real-time activity service */
++    HANDLE fake_event;         /* set when an answer is queued or the app closes */
++    struct fake_message *fake_head, **fake_tail;
++    char *fake_partial;        /* the frames of a message being sent */
++    UINT32 fake_partial_len;
++    UINT32 fake_next_subscription;
++};
++
++struct fake_message
++{
++    struct fake_message *next;
++    UINT32 len;
++    char data[];
+ };
+ 
+ /* ===== the received message: its event args, with a DataReader or an input stream over a copy of it ===== */
+@@ -503,6 +525,198 @@ static BOOL host_refused( const WCHAR *host )
+     return FALSE;
+ }
+ 
++/* ===== Xbox Live real-time activity, answered in the process ===== */
++
++static BOOL fake_env_set( const WCHAR *name )
++{
++    WCHAR value[8];
++    return GetEnvironmentVariableW( name, value, ARRAY_SIZE(value) ) && value[0] && value[0] != '0';
++}
++
++static BOOL fake_rta_wanted( const WCHAR *uri )
++{
++    WCHAR host[256], value[8];
++    const WCHAR *start, *end;
++
++    if (!wcsnicmp( uri, L"wss://", 6 )) start = uri + 6;
++    else if (!wcsnicmp( uri, L"ws://", 5 )) start = uri + 5;
++    else return FALSE;
++    for (end = start; *end && *end != '/' && *end != ':' && *end != '?' && *end != '#'; end++);
++    if (end == start || end - start >= ARRAY_SIZE(host)) return FALSE;
++    lstrcpynW( host, start, end - start + 1 );
++    if (!is_domain( host, L"rta.xboxlive.com" )) return FALSE;
++    if (GetEnvironmentVariableW( L"WINE_UWP_XBL_FAKE", value, ARRAY_SIZE(value) ) && value[0] == '0') return FALSE;
++    return !fake_env_set( L"WINE_UWP_OFFLINE" ) && !fake_env_set( L"WINE_UWP_BLOCK_NET" );
++}
++
++static void fake_queue( struct websocket *impl, const char *text )
++{
++    UINT32 len = strlen( text );
++    struct fake_message *message;
++
++    if (fake_env_set( L"WINE_UWP_XBL_LOG" )) fprintf( stderr, "xbl_fake: rta <- %s\n", text );
++    if (!(message = malloc( offsetof( struct fake_message, data[len] ) ))) return;
++    message->next = NULL;
++    message->len = len;
++    memcpy( message->data, text, len );
++    EnterCriticalSection( &impl->cs );
++    *impl->fake_tail = message;
++    impl->fake_tail = &message->next;
++    LeaveCriticalSection( &impl->cs );
++    SetEvent( impl->fake_event );
++}
++
++static const char *fake_skip( const char *p )
++{
++    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
++    return p;
++}
++
++/* a message from the app: [1, seq, "uri"] subscribes, [2, seq, subscription] unsubscribes */
++static void fake_answer( struct websocket *impl, const char *text )
++{
++    char uri[1024], reply[1200];
++    const char *p = fake_skip( text );
++    long type, seq, id;
++    char *end;
++    UINT32 i = 0;
++
++    if (fake_env_set( L"WINE_UWP_XBL_LOG" )) fprintf( stderr, "xbl_fake: rta -> %s\n", text );
++    if (*p++ != '[') return;
++    type = strtol( fake_skip( p ), &end, 10 );
++    p = fake_skip( end );
++    if (*p++ != ',') return;
++    seq = strtol( fake_skip( p ), &end, 10 );
++    p = fake_skip( end );
++    if (*p++ != ',') return;
++    p = fake_skip( p );
++
++    if (type == 1 && *p == '"')
++    {
++        UINT32 subscription;
++
++        for (p++; *p && *p != '"' && i < sizeof(uri) - 1; p++)
++        {
++            if (*p == '\\' && p[1]) p++;
++            uri[i++] = *p;
++        }
++        uri[i] = 0;
++        subscription = InterlockedIncrement( (LONG *)&impl->fake_next_subscription );
++        if (strstr( uri, "rta.xboxlive.com/connections" ))
++        {
++            GUID guid;
++            CoCreateGuid( &guid );
++            snprintf( reply, sizeof(reply), "[1,%ld,0,%u,\"%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x\"]", seq, subscription,
++                      (unsigned int)guid.Data1, guid.Data2, guid.Data3, guid.Data4[0], guid.Data4[1], guid.Data4[2], guid.Data4[3],
++                      guid.Data4[4], guid.Data4[5], guid.Data4[6], guid.Data4[7] );
++        }
++        else snprintf( reply, sizeof(reply), "[1,%ld,0,%u,null]", seq, subscription );
++        fake_queue( impl, reply );
++    }
++    else if (type == 2)
++    {
++        id = strtol( p, &end, 10 );
++        TRACE( "unsubscribing %ld\n", id );
++        snprintf( reply, sizeof(reply), "[2,%ld,0]", seq );
++        fake_queue( impl, reply );
++    }
++}
++
++/* delivers the answers, until the app closes the socket */
++static DWORD WINAPI fake_thread( void *arg )
++{
++    struct websocket *impl = arg;
++    struct fake_message *message;
++    struct closed_args *closed;
++    BOOL closing;
++
++    SetThreadDescription( GetCurrentThread(), L"wine_uwp_xbl_rta" );
++    RoInitialize( RO_INIT_MULTITHREADED );
++    for (;;)
++    {
++        WaitForSingleObject( impl->fake_event, INFINITE );
++        for (;;)
++        {
++            IMessageWebSocketMessageReceivedEventArgs *args;
++
++            EnterCriticalSection( &impl->cs );
++            if ((message = impl->fake_head) && !(impl->fake_head = message->next)) impl->fake_tail = &impl->fake_head;
++            closing = impl->close_requested;
++            LeaveCriticalSection( &impl->cs );
++            if (!message) break;
++            if (!closing && SUCCEEDED(args_create( SocketMessageType_Utf8, (BYTE *)message->data, message->len, &args )))
++            {
++                raise_event( impl, impl->message_handlers, &impl->IMessageWebSocket_iface, args );
++                IMessageWebSocketMessageReceivedEventArgs_Release( args );
++            }
++            free( message );
++        }
++        if (closing) break;
++    }
++
++    EnterCriticalSection( &impl->cs );
++    impl->state = WS_CLOSED;
++    LeaveCriticalSection( &impl->cs );
++    if ((closed = calloc( 1, sizeof(*closed) )))
++    {
++        closed->IWebSocketClosedEventArgs_iface.lpVtbl = &closed_vtbl;
++        closed->ref = 1;
++        closed->code = 1000;
++        raise_event( impl, impl->closed_handlers, &impl->IWebSocket_iface, &closed->IWebSocketClosedEventArgs_iface );
++        IWebSocketClosedEventArgs_Release( &closed->IWebSocketClosedEventArgs_iface );
++    }
++    release_handlers( impl );
++    IWebSocket_Release( &impl->IWebSocket_iface );
++    RoUninitialize();
++    return 0;
++}
++
++static HRESULT fake_connect( struct websocket *impl )
++{
++    HANDLE thread;
++    HRESULT hr = S_OK;
++
++    TRACE( "answering Xbox Live real-time activity in the process\n" );
++    EnterCriticalSection( &impl->cs );
++    if (impl->close_requested) hr = E_ABORT;
++    else if (!(impl->fake_event = CreateEventW( NULL, FALSE, FALSE, NULL ))) hr = E_OUTOFMEMORY;
++    else
++    {
++        impl->fake = TRUE;
++        impl->fake_tail = &impl->fake_head;
++        IWebSocket_AddRef( &impl->IWebSocket_iface );   /* the thread's */
++        impl->state = WS_OPEN;
++        if ((thread = CreateThread( NULL, 0, fake_thread, impl, 0, NULL ))) CloseHandle( thread );
++        else
++        {
++            hr = HRESULT_FROM_WIN32( GetLastError() );
++            impl->state = WS_CLOSED;
++            IWebSocket_Release( &impl->IWebSocket_iface );
++        }
++    }
++    if (FAILED(hr)) impl->state = WS_CLOSED;
++    LeaveCriticalSection( &impl->cs );
++    if (FAILED(hr)) release_handlers( impl );
++    return hr;
++}
++
++static HRESULT fake_send( struct websocket *impl, const BYTE *data, UINT32 len, BOOL final )
++{
++    char *text;
++
++    if (!(text = realloc( impl->fake_partial, impl->fake_partial_len + len + 1 ))) return E_OUTOFMEMORY;
++    memcpy( text + impl->fake_partial_len, data, len );
++    impl->fake_partial = text;
++    impl->fake_partial_len += len;
++    if (!final) return S_OK;
++    text[impl->fake_partial_len] = 0;
++    fake_answer( impl, text );
++    free( text );
++    impl->fake_partial = NULL;
++    impl->fake_partial_len = 0;
++    return S_OK;
++}
++
+ static HRESULT last_error(void)
+ {
+     DWORD error = GetLastError();
+@@ -634,6 +848,7 @@ static HRESULT connect_work( void *context, union async_result *result )
+     HANDLE thread;
+     HRESULT hr;
+ 
++    if (fake_rta_wanted( connect->uri )) return fake_connect( impl );
+     hr = websocket_handshake( impl, connect->uri, &socket );
+ 
+     EnterCriticalSection( &impl->cs );
+@@ -782,7 +997,8 @@ static HRESULT websocket_close( struct websocket *impl, UINT16 code, HSTRING rea
+     if (impl->state == WS_IDLE) impl->state = WS_CLOSED;
+     LeaveCriticalSection( &impl->cs );
+ 
+-    if (open) send_close( impl, code, utf8, len );
++    if (impl->fake) SetEvent( impl->fake_event );   /* the fake service's thread raises Closed */
++    else if (open) send_close( impl, code, utf8, len );
+     release_handlers( impl );
+     return S_OK;
+ }
+@@ -807,6 +1023,16 @@ static HRESULT websocket_send( struct websocket *impl, IBuffer *buffer, BOOL fin
+     LeaveCriticalSection( &impl->cs );
+     if (!open) return HRESULT_FROM_WIN32( ERROR_WINHTTP_CONNECTION_ERROR );
+ 
++    if (impl->fake)
++    {
++        HRESULT hr;
++        EnterCriticalSection( &impl->send_cs );
++        hr = fake_send( impl, data, len, final );
++        LeaveCriticalSection( &impl->send_cs );
++        if (SUCCEEDED(hr)) *sent = len;
++        return hr;
++    }
++
+     if (impl->message_type == SocketMessageType_Utf8)
+         type = final ? WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE : WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE;
+     else
+@@ -890,6 +1116,14 @@ static ULONG WINAPI socket_Release( IMessageWebSocket *iface )
+         if (impl->socket) WinHttpCloseHandle( impl->socket );
+         if (impl->connection) WinHttpCloseHandle( impl->connection );
+         if (impl->session) WinHttpCloseHandle( impl->session );
++        if (impl->fake_event) CloseHandle( impl->fake_event );
++        while (impl->fake_head)
++        {
++            struct fake_message *next = impl->fake_head->next;
++            free( impl->fake_head );
++            impl->fake_head = next;
++        }
++        free( impl->fake_partial );
+         IVector_HSTRING_Release( &impl->protocols->IVector_HSTRING_iface );
+         WindowsDeleteString( impl->protocol );
+         free( impl->headers );
