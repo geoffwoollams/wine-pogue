@@ -106,6 +106,8 @@ IFS=$'\t' read -r PKG_NAME PKG_EXE < <(python3 -I "$REPO/scripts/uwptool.py" inf
 python3 -I "$REPO/scripts/uwptool.py" resolve "$PKG_DIR" "$PKG_EXE" >/dev/null || die "$PKG_EXE (from AppxManifest.xml) not found in $PKG_DIR"
 read -r VKD3D_DIR WINEDLL_DIR < <(find_components) || die "d3d12/wintypes DLLs not found: run scripts/fetch-release.sh, or install $GE_PROTON_VERSION (see README) or set GE_PROTON=/path/to/$GE_PROTON_VERSION"
 info "Package $PKG_NAME ($PKG_EXE); components from $VKD3D_DIR"
+MSIL_NOTE="$(python3 -I "$REPO/scripts/uwptool.py" msil-check "$PKG_DIR")"
+[ -n "$MSIL_NOTE" ] && echo "warning: $MSIL_NOTE" >&2
 
 # its own prefix: the one given now, or the one recorded when it was set up before
 [ -z "$OWN_PREFIX" ] && [ -f "$SOURCES/$PKG_NAME.source" ] && OWN_PREFIX="$(sed -n 3p "$SOURCES/$PKG_NAME.source")"
