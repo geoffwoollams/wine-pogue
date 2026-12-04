@@ -1,0 +1,123 @@
+Subject: XAML text measurements are cached: Jigsaw's hub appears in about 11 seconds instead of 30.
+
+Layout passes measure every TextBlock again and again, and each measurement made a new DirectWrite text format and
+layout. Jigsaw's hub spent 17 seconds of its UI thread measuring the same few hundred texts before its game types
+appeared. dwrite_measure now keeps 4096 measurements keyed by the whole format (family, size, weight, style,
+wrapping, alignment), the available width and the whole text, so a cached result is always the same measurement.
+
+diff --git a/dlls/windows.ui.xaml/render.c b/dlls/windows.ui.xaml/render.c
+index 7879ad7..dd4e76a 100644
+--- a/dlls/windows.ui.xaml/render.c
++++ b/dlls/windows.ui.xaml/render.c
+@@ -701,20 +701,109 @@ static IDWriteTextLayout *text_layout( const struct text_format *format, HSTRING
+     return layout;
+ }
+ 
++/* Measurements by everything they depend on: layout passes measure each TextBlock again and again (Jigsaw's hub
++ * measured the same few hundred texts for 17 seconds), and every DirectWrite layout is costly to make. The key is
++ * the format, the width and the whole text, so a hit is always the same measurement. */
++struct measure_key
++{
++    double font_size;
++    float avail_width;
++    UINT32 weight, italic, wrap, alignment, family_len, text_len;
++};
++
++struct measure_entry
++{
++    BYTE *key;
++    SIZE_T key_size;
++    float width, height;
++};
++
++static struct measure_entry measure_cache[4096];
++static CRITICAL_SECTION measure_cs;
++static CRITICAL_SECTION_DEBUG measure_cs_debug =
++{
++    0, 0, &measure_cs,
++    { &measure_cs_debug.ProcessLocksList, &measure_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": measure_cs") }
++};
++static CRITICAL_SECTION measure_cs = { &measure_cs_debug, -1, 0, 0, 0, 0 };
++
++static BYTE *measure_key( const struct text_format *format, HSTRING text, float avail_width, SIZE_T *size, UINT32 *slot )
++{
++    struct measure_key head = {0};
++    const WCHAR *str;
++    UINT32 len, i;
++    UINT64 h = 0xcbf29ce484222325ull;
++    BYTE *key;
++
++    str = WindowsGetStringRawBuffer( text, &len );
++    head.font_size = format->font_size;
++    head.avail_width = avail_width;
++    head.weight = format->weight;
++    head.italic = !!format->italic;
++    head.wrap = !!format->wrap;
++    head.alignment = format->alignment;
++    head.family_len = format->family ? wcslen( format->family ) : 0;
++    head.text_len = len;
++    *size = sizeof(head) + (head.family_len + len) * sizeof(WCHAR);
++    if (!(key = malloc( *size ))) return NULL;
++    memcpy( key, &head, sizeof(head) );
++    if (head.family_len) memcpy( key + sizeof(head), format->family, head.family_len * sizeof(WCHAR) );
++    if (len) memcpy( key + sizeof(head) + head.family_len * sizeof(WCHAR), str, len * sizeof(WCHAR) );
++    for (i = 0; i < *size; i++) h = (h ^ key[i]) * 0x100000001b3ull;
++    *slot = (UINT32)(h ^ (h >> 32)) % ARRAY_SIZE(measure_cache);
++    return key;
++}
++
+ BOOL dwrite_measure( const struct text_format *format, HSTRING text, float avail_width, float *width, float *height )
+ {
+-    IDWriteTextLayout *layout = text_layout( format, text, min( avail_width, 1e6f ), 1e6f );
++    IDWriteTextLayout *layout;
+     DWRITE_TEXT_METRICS metrics;
++    struct measure_entry *entry = NULL;
++    SIZE_T key_size = 0;
++    UINT32 slot = 0;
++    BYTE *key;
+ 
+-    if (!layout) return FALSE;
++    if ((key = measure_key( format, text, avail_width, &key_size, &slot )))
++    {
++        entry = &measure_cache[slot];
++        EnterCriticalSection( &measure_cs );
++        if (entry->key && entry->key_size == key_size && !memcmp( entry->key, key, key_size ))
++        {
++            *width = entry->width;
++            *height = entry->height;
++            LeaveCriticalSection( &measure_cs );
++            free( key );
++            return TRUE;
++        }
++        LeaveCriticalSection( &measure_cs );
++    }
++
++    if (!(layout = text_layout( format, text, min( avail_width, 1e6f ), 1e6f )))
++    {
++        free( key );
++        return FALSE;
++    }
+     if (FAILED(IDWriteTextLayout_GetMetrics( layout, &metrics )))
+     {
+         IDWriteTextLayout_Release( layout );
++        free( key );
+         return FALSE;
+     }
+     *width = ceilf( metrics.widthIncludingTrailingWhitespace );
+     *height = ceilf( metrics.height );
+     IDWriteTextLayout_Release( layout );
++
++    if (key)
++    {
++        EnterCriticalSection( &measure_cs );
++        free( entry->key );
++        entry->key = key;
++        entry->key_size = key_size;
++        entry->width = *width;
++        entry->height = *height;
++        LeaveCriticalSection( &measure_cs );
++    }
+     return TRUE;
+ }
+ 
