@@ -98,17 +98,17 @@ WINEPREFIX=~/Games/prefixes/my-game ~/path/to/wine-<version>/bin/wine /path/to/G
 
 Notes:
 
-- Apps must be unpacked folders. A packed `.appx`/`.msix` (or bundle) is a zip file: unpack it with UWP Launcher, `scripts/setup-prefix.sh`, or `unzip` (then use the folder with `AppxManifest.xml`).
+- Apps must be unpacked folders. A packed `.appx`/`.msix` (or bundle) is a zip file: unpack it with Pogue, `scripts/setup-prefix.sh`, or `unzip` (then use the folder with `AppxManifest.xml`).
 - The [requirements](#scripts-prebuilt-release) are the same as for the release: Vulkan, GStreamer for music and video, and `python3`.
-- **Framework packages** an app depends on (`Microsoft.VCLibs`, .NET Native, WinUI) are not in the archive. Wine looks for them in `~/.local/share/wine-uwp/frameworks` (shared with UWP Launcher and the scripts, so apps set up there once are ready) and the prefix's `C:\Program Files\WindowsApps`. The first time one is missing, Wine takes it from the game's `redist` folder or downloads Microsoft's public copy into that folder (with `python3`); the launcher's log says so. `mrt100.dll`, the system part of .NET Native that Windows keeps in `System32`, is built into wine-uwp's Wine.
-- The first time an app starts (and after it is updated), Wine also links any file names a plain `unzip` left percent-encoded (`edit%400.5x.png`) under their real names, and checks the app's executables and DLLs against the package's own list (`AppxBlockMap.xml`): ones changed or added after install are named in the launcher's log. The VC++ runtime always comes from the `Microsoft.VCLibs` framework, as with UWP Launcher, so a replaced `vcruntime140_app.dll` in the game's folder isn't used.
+- **Framework packages** an app depends on (`Microsoft.VCLibs`, .NET Native, WinUI) are not in the archive. Wine looks for them in `~/.local/share/wine-uwp/frameworks` (shared with Pogue and the scripts, so apps set up there once are ready) and the prefix's `C:\Program Files\WindowsApps`. The first time one is missing, Wine takes it from the game's `redist` folder or downloads Microsoft's public copy into that folder (with `python3`); the launcher's log says so. `mrt100.dll`, the system part of .NET Native that Windows keeps in `System32`, is built into wine-uwp's Wine.
+- The first time an app starts (and after it is updated), Wine also links any file names a plain `unzip` left percent-encoded (`edit%400.5x.png`) under their real names, and checks the app's executables and DLLs against the package's own list (`AppxBlockMap.xml`): ones changed or added after install are named in the launcher's log. The VC++ runtime always comes from the `Microsoft.VCLibs` framework, as with Pogue, so a replaced `vcruntime140_app.dll` in the game's folder isn't used.
 - If the launcher points at the wrong executable (some packages carry more than one, such as Solitaire's small `Microsoft.MicrosoftSolitaireCollection.exe` beside `Solitaire.exe`), the log names the right one.
 - Wine also registers the app's WinRT classes from its manifest and applies its settings from [`apps/`](apps) (the runner carries a copy); variables you set in the launcher's options win.
-- Version slots, menu shortcuts and the per-user `apps/<package>.env` files belong to UWP Launcher and the scripts.
+- Version slots, menu shortcuts and the per-user `apps/<package>.env` files belong to Pogue and the scripts.
 
-## UWP Launcher: everything in one app
+## Pogue: everything in one app
 
-For more than a runner can do, use **[UWP Launcher](https://github.com/geoffwoollams/wine-uwp-gui)**, wine-uwp's own launcher: it installs apps from `.appx`/`.msix` packages, bundles, folders or install discs, imports their framework packages, opens the files and links an app registers for (file associations and protocols such as `minecraft://`), manages add-ons and DLC, keeps several versions of an app side by side, and shows your library with artwork and play time. It is one file: download `wine-uwp-gui-x86_64` from its [releases](https://github.com/geoffwoollams/wine-uwp-gui/releases) and run it.
+For more than a runner can do, use **[Pogue](https://github.com/geoffwoollams/wine-uwp-gui)** (formerly UWP Launcher), wine-uwp's own launcher: it installs apps from `.appx`/`.msix` packages, bundles, folders or install discs, imports their framework packages, opens the files and links an app registers for (file associations and protocols such as `minecraft://`), manages add-ons and DLC, keeps several versions of an app side by side, and shows your library with artwork and play time. It is one file: download `wine-uwp-gui-x86_64` from its [releases](https://github.com/geoffwoollams/wine-uwp-gui/releases) and run it.
 
 ```bash
 chmod +x wine-uwp-gui-x86_64 && ./wine-uwp-gui-x86_64
@@ -116,7 +116,7 @@ chmod +x wine-uwp-gui-x86_64 && ./wine-uwp-gui-x86_64
 
 It offers to add itself to your applications menu under Games, then downloads wine-uwp's latest release and keeps it up to date (no git needed). From there you install apps from package files, folders or install discs (ISOs), or add the ones already on this PC, and play them from a library with their artwork, play time, logs, per-app options, versions kept side by side, and Steam shortcuts. It uses the same data folder as the scripts below, so you can use both.
 
-The rest of this README covers the scripts themselves, which UWP Launcher runs for you.
+The rest of this README covers the scripts themselves, which Pogue runs for you.
 
 ## Scripts: prebuilt release
 
@@ -186,7 +186,7 @@ Given a package folder or package file, `run-app.sh` runs `setup-prefix.sh` on i
 
 The game window shows the app's icon in the taskbar, in Alt-Tab and in its title bar, and the desktop groups it under the launcher's icon. This works under X11 and under Wayland through XWayland, which is how Wine runs on a Wayland desktop by default. With Wine's own Wayland driver it needs a compositor that supports the `xdg-toplevel-icon` protocol (KDE Plasma 6.1 or later, for example). Elsewhere the launcher's icon still shows.
 
-`scripts/list-apps.sh` lists the apps set up, with their names, versions and version slots; `--json` prints the details (names, images, folders, versions) for front ends such as [UWP Launcher](https://github.com/geoffwoollams/wine-uwp-gui).
+`scripts/list-apps.sh` lists the apps set up, with their names, versions and version slots; `--json` prints the details (names, images, folders, versions) for front ends such as [Pogue](https://github.com/geoffwoollams/wine-uwp-gui).
 
 **Several versions of one app.** Only one version of a package name is set up at a time, but versions can be kept side by side, each with its own saves, settings and logs. Set each one up with `--data-slot NAME` (usually its version), and switch between them with `--switch`:
 
@@ -275,7 +275,7 @@ tests/xaml/run.sh
 | `WINEDEBUG=-all` | Turn off logging (a release logs errors only; a build from source also logs fixmes and the WinRT channel; `WINEDEBUG=err+all,fixme+all,+twinapi` gives a release the full log) |
 | `UWP_WRAPPER="mangohud gamemoderun"` | A command to start the app's Wine through, such as MangoHud or GameMode |
 | `UWP_OPEN_FILE=/path/to/file` | Start the app to open that file (file activation: `Activated` with `ActivationKind.File` and the file as a `StorageFile`), as a file type association does on Windows. A link (`minecraft://...`) starts the app with protocol activation instead (`ActivationKind.Protocol`, with the `Uri`) |
-| `UWP_LAUNCHER_EXEC=...` | The command launchers made by `setup-prefix.sh` run, followed by the package name (default: this repo's `run-app.sh`); UWP Launcher sets it to its own `--run` |
+| `UWP_LAUNCHER_EXEC=...` | The command launchers made by `setup-prefix.sh` run, followed by the package name (default: this repo's `run-app.sh`); Pogue sets it to its own `--run` |
 | `UWP_PREFIX`, `UWP_DATA_DIR`, `UWP_LOGS`, `UWP_BUILD_DIR` | Move the shared prefix, data, logs or build folders |
 | `UWP_RELEASE_REPO` | GitHub `owner/repo` that `fetch-release.sh` downloads from (default: this project) |
 | `GE_PROTON` | Path to GE-Proton 11-15 when building from source, if it isn't found automatically |

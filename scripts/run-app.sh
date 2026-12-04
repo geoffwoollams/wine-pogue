@@ -10,7 +10,7 @@
 # UWP_WRAPPER is a command to start Wine through ("mangohud", "gamemoderun", "mangohud gamemoderun").
 # UWP_OPEN_FILE=/path/to/file starts the app to open that file, as a file type association does on Windows: the app's
 # Activated event gets Kind File with the file as a StorageFile, or Kind Protocol with a Uri when it is a link such as
-# minecraft://?addExternalServer=... (patches 0141, 0142). UWP Launcher sets it for the file types
+# minecraft://?addExternalServer=... (patches 0141, 0142). Pogue sets it for the file types
 # an app's manifest declares.
 # Per-user settings: ~/.local/share/wine-uwp/apps/<package>.env (or <package>@<slot>.env for a version kept apart with
 # setup-prefix.sh --data-slot) is sourced after the repository's apps/<package>.conf, so what it sets wins.
