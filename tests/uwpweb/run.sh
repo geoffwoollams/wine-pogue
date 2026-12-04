@@ -9,6 +9,8 @@ source "$(dirname "$0")/../../scripts/common.sh"
 [ -f "$BUILD/tests/uwpweb/uwpweb.exe" ] || die "build the test first: tests/uwpweb/build.sh"
 TMP="${1:-$(mktemp -d)}"
 mkdir -p "$TMP"
+# a prefix of our own is removed however the test ends (it is 1.8 GB)
+[ -z "${1:-}" ] && trap 'wineserver -k >/dev/null 2>&1; cd / && rm -rf "${TMP:?}"' EXIT
 export WINEPREFIX="$TMP/prefix" WINEARCH=win64 PATH="$WINE_ROOT/bin:$PATH"
 export WINEDLLOVERRIDES="mscoree=d" WINEDEBUG="${WINEDEBUG:-err+all}"
 [ -d "$WINEPREFIX" ] || { info "Creating a test prefix in $WINEPREFIX"; WINEDLLOVERRIDES="mscoree=d" wineboot -i >/dev/null 2>&1; wineserver -w; }
@@ -21,9 +23,9 @@ if [ -n "${UWPWEB_PAGE:-}" ]; then   # UWPWEB_PAGE=/path/page.html [UWPWEB_SECON
     [ -n "${UWPWEB_MESSAGE2:-}" ] && cp "$UWPWEB_MESSAGE2" "$WINEPREFIX/drive_c/message2.json" && export UWPWEB_MESSAGE2='C:\message2.json'
     [ -n "${UWPWEB_SITE:-}" ] && cp -r "$UWPWEB_SITE"/. "$WINEPREFIX/drive_c/"   # UWPWEB_SITE=folder: its files, for UWPWEB_URL's path
     timeout 180 wine uwpweb.exe 'C:\page.html' "${UWPWEB_SECONDS:-10}"; RC=$?
+    [ -f "$WINEPREFIX/drive_c/capture.png" ] && cp "$WINEPREFIX/drive_c/capture.png" "${UWPWEB_CAPTURE:-$BUILD/tests/uwpweb/capture.png}"
 else
     timeout 180 wine uwpweb.exe; RC=$?
 fi
 wineserver -w
-[ -z "${1:-}" ] && { cd / && rm -rf "${TMP:?}"; }
 exit $RC

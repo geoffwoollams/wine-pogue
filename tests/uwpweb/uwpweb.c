@@ -165,6 +165,23 @@ static int run_page( const char *file, int seconds )
     }
     pump( seconds * 500 );
     {
+        /* UWPWEB_SHOW=WxH: shown at that size at the end (after loading hidden), and captured to C:\\capture.png */
+        static char size[64];
+        int w, h;
+        if (GetEnvironmentVariableA( "UWPWEB_SHOW", size, sizeof(size) ) && sscanf( size, "%dx%d", &w, &h ) == 2)
+        {
+            RECT shown = { 0, 0, w, h };
+            IStream *stream;
+            uwpweb_set_bounds( web, &shown, TRUE );
+            pump( 3000 );
+            if (SUCCEEDED(SHCreateStreamOnFileEx( L"C:\\capture.png", STGM_CREATE | STGM_WRITE, FILE_ATTRIBUTE_NORMAL, TRUE, NULL, &stream )))
+            {
+                uwpweb_capture( web, stream, FALSE );
+                IStream_Release( stream );
+            }
+        }
+    }
+    {
         /* UWPWEB_EVAL=expression: its value in the page at the end */
         static char expr[4096];
         static WCHAR wexpr[4096];
