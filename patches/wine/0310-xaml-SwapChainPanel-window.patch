@@ -1,0 +1,236 @@
+Subject: windows.ui.xaml: a SwapChainPanel's frames in a window of its own, with XAML drawn around it.
+
+XAML stopped drawing the window while a SwapChainPanel held a swap chain, as the patched DXVK presented composition
+swap chains to the whole core window: right for a game's panel filling the window, but Paint 3D's toolbars, menus
+and side panels around its 3D canvas weren't shown, only the canvas. Each panel now has a child window of the core
+window at its place, which mouse input passes through, and the core window names the first one in its
+WineUwpSwapChainPanel property, where DXVK (patches/dxvk/0005) presents a composition swap chain made while it exists.
+The window follows the panel after each layout and is shown while the panel has a swap chain; XAML draws the rest of
+the window. A panel's window covering the whole window (a game's) still leaves the drawing to the swap chain alone,
+and a swap chain on the core window (made before there was a window) still takes the window as before.
+
+diff --git a/dlls/windows.ui.xaml/private.h b/dlls/windows.ui.xaml/private.h
+--- a/dlls/windows.ui.xaml/private.h
++++ b/dlls/windows.ui.xaml/private.h
+@@ -988,6 +988,7 @@
+ HRESULT xaml_read_stream( __x_ABI_CWindows_CStorage_CStreams_CIRandomAccessStream *stream, BYTE **data, UINT32 *size );   /* image.c */
+ BOOL window_root_shown( struct xaml_element *root );
+ void webview_update_windows( float scale );   /* webview.c: the web views' windows follow their elements */
++void swapchain_update_windows( float scale );   /* swapchain.c: the panels' windows follow their elements */
+ extern IActivationFactory *webview_factory;
+ extern IActivationFactory *mux_webview2_factory;   /* muxwebview2.c: WinUI 2's WebView2 */
+ void mux_webview2_update_windows( float scale );
+diff --git a/dlls/windows.ui.xaml/surface_d3d.c b/dlls/windows.ui.xaml/surface_d3d.c
+--- a/dlls/windows.ui.xaml/surface_d3d.c
++++ b/dlls/windows.ui.xaml/surface_d3d.c
+@@ -24,6 +24,7 @@
+ #include "windef.h"
+ #include "winbase.h"
+ #include "d3d11.h"
++#include "dxgi1_2.h"
+ 
+ static const GUID IID_ID3D11Device_ = {0xdb6f6ddb,0xac77,0x4e88,{0x82,0x53,0x81,0x9d,0xf9,0xbb,0xf1,0x40}};
+ static const GUID IID_IDXGISurface_ = {0xcafcb56c,0x6ac3,0x4889,{0xbf,0x47,0x9e,0x23,0xbb,0xd2,0x60,0xec}};
+@@ -91,3 +92,16 @@
+     ID3D11Texture2D_Release( staging );
+     return hr;
+ }
++
++/* the window a swap chain presents to, or NULL (swapchain.c) */
++HWND surface_d3d_swapchain_hwnd( IUnknown *swapchain )
++{
++    static const GUID IID_IDXGISwapChain1_ = {0x790a45f7,0x0d42,0x4876,{0x98,0x3a,0x0a,0x55,0xcf,0xe6,0xf4,0xaa}};
++    IDXGISwapChain1 *chain;
++    HWND hwnd = NULL;
++
++    if (!swapchain || FAILED(IUnknown_QueryInterface( swapchain, &IID_IDXGISwapChain1_, (void **)&chain ))) return NULL;
++    if (FAILED(IDXGISwapChain1_GetHwnd( chain, &hwnd ))) hwnd = NULL;
++    IDXGISwapChain1_Release( chain );
++    return hwnd;
++}
+diff --git a/dlls/windows.ui.xaml/swapchain.c b/dlls/windows.ui.xaml/swapchain.c
+--- a/dlls/windows.ui.xaml/swapchain.c
++++ b/dlls/windows.ui.xaml/swapchain.c
+@@ -17,6 +17,8 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
++#include <math.h>
++#include "wine/list.h"
+ #include "private.h"
+ #include "initguid.h"
+ #include "wine/iid_once.h"
+@@ -25,10 +27,12 @@
+ 
+ /* A SwapChainPanel is a Grid (panel.c, PANEL_SWAPCHAIN) that shows a DirectX composition swap chain: games (Unity
+  * among them) draw into it and give it to the panel with ISwapChainPanelNative::SetSwapChain. Wine has no XAML
+- * compositor, so the patched DXVK dxgi presents composition swap chains straight to the core window, and while a
+- * panel holds a swap chain XAML stops drawing the window (window_swapchain_active): the game's frames fill it, and
+- * XAML content over the panel (a splash screen, say) isn't shown. That is right for the usual case of a panel
+- * filling the window.
++ * compositor. Each panel has a child window of the core window at its place, which mouse input passes through
++ * (HTTRANSPARENT), and the core window names the first one in its WineUwpSwapChainPanel property: the patched DXVK
++ * dxgi presents a composition swap chain made while it exists to it, so the frames fill the panel and XAML draws the
++ * rest of the window around it (Paint 3D's toolbars around its 3D canvas). XAML content over the panel isn't shown.
++ * A swap chain made before there was a window presents to the core window, and while a panel holds one of those XAML
++ * stops drawing the window (window_swapchain_active): right for the usual case of a panel filling the window.
+  *
+  * CreateCoreIndependentInputSource gives games pointer input off the UI thread: here a source that passes on the
+  * CoreWindow's pointer events (raised on the UI thread), with the CoreWindow's dispatcher. */
+@@ -58,6 +62,8 @@
+     ISwapChainPanelNative2 ISwapChainPanelNative2_iface;
+     struct xaml_element *element;
+     IUnknown *swapchain;
++    HWND hwnd;              /* the panel's own window, which its swap chain may present to */
++    struct list entry;      /* in panels */
+     struct event_list scale_changed;
+     BOOL scale_pending;   /* CompositionScaleChanged is raised after the next layout */
+ };
+@@ -65,11 +71,91 @@
+ static struct swapchain_panel **scale_pending;
+ static UINT32 scale_pending_count, scale_pending_capacity;
+ 
+-static struct swapchain_panel *active_panel;   /* the panel whose swap chain is on the window */
++static struct swapchain_panel *active_panel;   /* the panel whose swap chain is on the core window */
++static struct list panels = LIST_INIT( panels );
+ 
++HWND surface_d3d_swapchain_hwnd( IUnknown *swapchain );   /* surface_d3d.c */
++
++/* whether XAML leaves the window's drawing to a swap chain: one presenting to the core window, or a panel's window
++ * covering all of it (a game's), under which XAML's frame would never be seen */
+ BOOL window_swapchain_active(void)
+ {
+-    return active_panel && active_panel->element->visibility == Visibility_Visible;
++    struct swapchain_panel *impl;
++    RECT client, rect;
++
++    if (active_panel && active_panel->element->visibility == Visibility_Visible) return TRUE;
++    LIST_FOR_EACH_ENTRY( impl, &panels, struct swapchain_panel, entry )
++    {
++        if (!impl->swapchain || !impl->hwnd || !IsWindowVisible( impl->hwnd )) continue;
++        GetClientRect( GetParent( impl->hwnd ), &client );
++        GetWindowRect( impl->hwnd, &rect );
++        MapWindowPoints( HWND_DESKTOP, GetParent( impl->hwnd ), (POINT *)&rect, 2 );
++        if (rect.left <= 0 && rect.top <= 0 && rect.right >= client.right && rect.bottom >= client.bottom) return TRUE;
++    }
++    return FALSE;
++}
++
++static LRESULT CALLBACK panel_wndproc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
++{
++    switch (msg)
++    {
++    case WM_NCHITTEST: return HTTRANSPARENT;   /* the core window gets the mouse */
++    case WM_ERASEBKGND: return 1;
++    case WM_PAINT: ValidateRect( hwnd, NULL ); return 0;
++    }
++    return DefWindowProcW( hwnd, msg, wparam, lparam );
++}
++
++/* the panel's window, made hidden when there is a core window; the first one is named for DXVK */
++static void panel_ensure_window( struct swapchain_panel *impl )
++{
++    static ATOM class;
++    HWND parent = window_current_hwnd();
++
++    if (impl->hwnd || !parent) return;
++    if (!class)
++    {
++        WNDCLASSW wc = {0};
++
++        wc.lpfnWndProc = panel_wndproc;
++        wc.hInstance = GetModuleHandleW( NULL );
++        wc.lpszClassName = L"WineUwpSwapChainPanel";
++        class = RegisterClassW( &wc );
++    }
++    impl->hwnd = CreateWindowExW( WS_EX_NOPARENTNOTIFY | WS_EX_TRANSPARENT, L"WineUwpSwapChainPanel", NULL,
++                                  WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 1, 1, parent, NULL, GetModuleHandleW( NULL ), NULL );
++    if (!impl->hwnd) return;
++    SetWindowLongW( parent, GWL_STYLE, GetWindowLongW( parent, GWL_STYLE ) | WS_CLIPCHILDREN );
++    if (!IsWindow( GetPropW( parent, L"WineUwpSwapChainPanel" ) )) SetPropW( parent, L"WineUwpSwapChainPanel", impl->hwnd );
++    TRACE( "panel %p: window %p.\n", impl, impl->hwnd );
++}
++
++/* after each layout: each panel's window over its element, shown while it has a swap chain presenting to it */
++void swapchain_update_windows( float scale )
++{
++    struct swapchain_panel *impl;
++
++    LIST_FOR_EACH_ENTRY( impl, &panels, struct swapchain_panel, entry )
++    {
++        struct xaml_element *e, *root = impl->element;
++        struct layout_rect *b = &impl->element->bounds;
++        BOOL shown = !!impl->swapchain && impl != active_panel;
++
++        panel_ensure_window( impl );
++        if (!impl->hwnd) continue;
++        for (e = impl->element; e; e = e->parent)
++        {
++            if (e->visibility != Visibility_Visible || e->opacity <= 0) shown = FALSE;
++            root = e;
++        }
++        shown = shown && window_root_shown( root ) && b->width > 0 && b->height > 0;
++        if (shown)
++            SetWindowPos( impl->hwnd, HWND_TOP, lroundf( b->x * scale ), lroundf( b->y * scale ),
++                          max( 1, lroundf( b->width * scale ) ), max( 1, lroundf( b->height * scale ) ),
++                          SWP_NOACTIVATE | SWP_SHOWWINDOW );
++        else if (IsWindowVisible( impl->hwnd ))
++            ShowWindow( impl->hwnd, SW_HIDE );
++    }
+ }
+ 
+ /* ---- ISwapChainPanel ---- */
+@@ -232,8 +318,10 @@
+     if (swapchain) IUnknown_AddRef( swapchain );
+     if (impl->swapchain) IUnknown_Release( impl->swapchain );
+     impl->swapchain = swapchain;
+-    if (swapchain) active_panel = impl;
++    /* a swap chain on the panel's own window leaves the rest of the window to XAML; one on the core window takes it */
++    if (swapchain && (!impl->hwnd || surface_d3d_swapchain_hwnd( swapchain ) != impl->hwnd)) active_panel = impl;
+     else if (active_panel == impl) active_panel = NULL;
++    TRACE( "panel %p presents %s.\n", impl, !swapchain ? "nothing" : active_panel == impl ? "to the core window" : "to its window" );
+     window_invalidate();
+     return S_OK;
+ }
+@@ -265,6 +353,8 @@
+     impl->ISwapChainPanelNative2_iface.lpVtbl = &native_vtbl;
+     impl->background = background;
+     impl->element = element;
++    list_add_tail( &panels, &impl->entry );
++    panel_ensure_window( impl );   /* before the app makes its swap chain, which DXVK presents to the window */
+     return impl;
+ }
+ 
+@@ -293,6 +383,13 @@
+ {
+     if (!impl) return;
+     if (active_panel == impl) active_panel = NULL;
++    list_remove( &impl->entry );
++    if (impl->hwnd)
++    {
++        HWND parent = GetParent( impl->hwnd );
++        if (parent && GetPropW( parent, L"WineUwpSwapChainPanel" ) == impl->hwnd) RemovePropW( parent, L"WineUwpSwapChainPanel" );
++        DestroyWindow( impl->hwnd );
++    }
+     if (impl->swapchain) IUnknown_Release( impl->swapchain );
+     if (impl->scale_pending)
+     {
+diff --git a/dlls/windows.ui.xaml/window.c b/dlls/windows.ui.xaml/window.c
+--- a/dlls/windows.ui.xaml/window.c
++++ b/dlls/windows.ui.xaml/window.c
+@@ -311,6 +311,7 @@
+         DeleteDC( mem );
+         EndPaint( window->hwnd, &ps );
+         webview_update_windows( ctx.scale );
++        swapchain_update_windows( ctx.scale );
+         if (window->content) element_raise_layout_events();   /* may run app code, which may change the tree */
+         return;
+     }
+@@ -337,6 +338,7 @@
+ 
+     BitBlt( hdc, 0, 0, client.right, client.bottom, mem, 0, 0, SRCCOPY );
+     webview_update_windows( ctx.scale );
++    swapchain_update_windows( ctx.scale );
+     TRACE_(xamlframe)( "frame of %ldx%ld in %I64u ms.\n", client.right, client.bottom, GetTickCount64() - start );
+     SelectObject( mem, old );
+     DeleteObject( bitmap );
