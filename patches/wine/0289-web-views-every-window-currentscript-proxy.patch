@@ -1,0 +1,293 @@
+Subject: Web views: every window and written document gets the polyfills, document.currentScript, Proxy, a larger stack.
+
+Ads draw their creative in frames whose documents are written by script (document.write), which never went through uwpweb's HTML filter: they had no Promise, crypto or chrome.webview, and their inline scripts weren't made into ES5. mshtml now calls window.external.__uwpwebInit when a window's first JScript host starts (frames and written documents included), and hands every script's text to uwpweb (__wine_uwpweb_convert_script) before it runs; both only when uwpweb.dll is loaded, so other hosts are unaffected. The HTML filter no longer inserts its own init script.
+
+document.currentScript (which IE never had) is the script element running, else null, in uwpweb's web views: Microsoft's native-to-display ad renderer finds its tag and data-ms-ad-id with it, and gave up without it.
+
+Proxy, which jscript lacks and no compiler can make, is given to every window: the properties the target has when the proxy is made go through the handler's traps (the ad renderer's flag lookups).
+
+The browser thread has a 32 MB stack (Gecko's maximum): jscript runs getters, callbacks from native code and deep page scripts on the native stack, and the ad renderer overflowed the default 2 MB.
+
+With WINE_UWP_WEB_DEBUG=1, pages' XMLHttpRequest and sendBeacon calls are logged too.
+
+The ad renderer now runs to its end in the test harness; Mahjong's banner still shows only its "Ad" label, and converting a large script for the first time takes seconds (Babel in QuickJS). WebView2 stays opt-in (WINE_UWP_WEBVIEW2=wine).
+
+diff --git a/dlls/mshtml/script.c b/dlls/mshtml/script.c
+index 4649461..b948531 100644
+--- a/dlls/mshtml/script.c
++++ b/dlls/mshtml/script.c
+@@ -822,6 +822,42 @@ static const IOleCommandTargetVtbl OleCommandTargetVtbl = {
+     OleCommandTarget_Exec
+ };
+ 
++/* wine-uwp: in web views hosted by uwpweb.dll (WebView, WebView2), every window gets uwpweb's set-up (polyfills,
++ * window.crypto, chrome.webview, the app's document scripts) when its first JScript host starts, documents written
++ * by script and frames included, and scripts written for current browsers are made into ES5 before they run. Other
++ * hosts are unaffected: both need uwpweb.dll loaded. */
++static BSTR (WINAPI *uwpweb_convert)(const WCHAR *text);
++
++static BOOL uwpweb_loaded(void)
++{
++    HMODULE module;
++
++    if(uwpweb_convert)
++        return TRUE;
++    if(!(module = GetModuleHandleW(L"uwpweb.dll")))
++        return FALSE;
++    uwpweb_convert = (void *)GetProcAddress(module, "__wine_uwpweb_convert_script");
++    return uwpweb_convert != NULL;
++}
++
++static void uwpweb_init_window(ScriptHost *script_host)
++{
++    EXCEPINFO excepinfo;
++    VARIANT var;
++    HRESULT hres;
++
++    if(!script_host->parse || !uwpweb_loaded())
++        return;
++    VariantInit(&var);
++    memset(&excepinfo, 0, sizeof(excepinfo));
++    hres = IActiveScriptParse_ParseScriptText(script_host->parse,
++            L"try{window.external.__uwpwebInit(window)}catch(e){}", L"window", NULL, L"</SCRIPT>", 0, 0,
++            SCRIPTTEXT_ISVISIBLE|SCRIPTTEXT_HOSTMANAGESSOURCE, &var, &excepinfo);
++    if(FAILED(hres))
++        WARN("uwpweb set-up failed: %08lx\n", hres);
++    VariantClear(&var);
++}
++
+ static ScriptHost *create_script_host(HTMLInnerWindow *window, const GUID *guid)
+ {
+     IActiveScript *script;
+@@ -855,6 +891,8 @@ static ScriptHost *create_script_host(HTMLInnerWindow *window, const GUID *guid)
+         ret->script = script;
+         if(!succeeded)
+             release_script_engine(ret);
++        else if(IsEqualGUID(guid, &CLSID_JScript))
++            uwpweb_init_window(ret);
+     }
+ 
+     return ret;
+@@ -940,14 +978,44 @@ static void set_script_elem_readystate(HTMLScriptElement *script_elem, READYSTAT
+     }
+ }
+ 
++/* wine-uwp: document.currentScript (which IE never had) in uwpweb's web views: the script element running, else null.
++ * Scripts for current browsers find their own tag (and its data- attributes) with it. */
++static BOOL set_current_script(HTMLScriptElement *script_elem, VARIANT *value, VARIANT *prev)
++{
++    HTMLDocumentNode *doc = script_elem->element.node.doc;
++    VARIANT *ref;
++
++    if(!doc || FAILED(dispex_get_dprop_ref(&doc->node.event_target.dispex, L"currentScript", TRUE, &ref)))
++        return FALSE;
++    if(prev)
++        *prev = *ref;
++    else
++        VariantClear(ref);
++    *ref = *value;
++    return TRUE;
++}
++
+ static void parse_elem_text(ScriptHost *script_host, HTMLScriptElement *script_elem, LPCWSTR text)
+ {
++    VARIANT current, prev;
++    BOOL current_set = FALSE;
+     EXCEPINFO excepinfo;
++    BSTR converted = NULL;
+     VARIANT var;
+     HRESULT hres;
+ 
+     TRACE("%s\n", debugstr_w(text));
+ 
++    if(uwpweb_loaded() && IsEqualGUID(&script_host->guid, &CLSID_JScript)) {
++        if((converted = uwpweb_convert(text)))
++            text = converted;
++        V_VT(&current) = VT_DISPATCH;
++        V_DISPATCH(&current) = (IDispatch*)&script_elem->IHTMLScriptElement_iface;
++        IDispatch_AddRef(V_DISPATCH(&current));
++        if(!(current_set = set_current_script(script_elem, &current, &prev)))
++            VariantClear(&current);
++    }
++
+     VariantInit(&var);
+     memset(&excepinfo, 0, sizeof(excepinfo));
+     TRACE(">>>\n");
+@@ -958,6 +1026,12 @@ static void parse_elem_text(ScriptHost *script_host, HTMLScriptElement *script_e
+         TRACE("<<<\n");
+     else
+         WARN("<<< %08lx\n", hres);
++    if(current_set) {
++        if(V_VT(&prev) == VT_EMPTY)
++            V_VT(&prev) = VT_NULL;
++        set_current_script(script_elem, &prev, NULL);
++    }
++    SysFreeString(converted);
+ }
+ 
+ typedef struct {
+diff --git a/dlls/uwpweb/host.c b/dlls/uwpweb/host.c
+index 53372f0..8c5181a 100644
+--- a/dlls/uwpweb/host.c
++++ b/dlls/uwpweb/host.c
+@@ -248,7 +248,10 @@ static BOOL CALLBACK start_browser_thread( INIT_ONCE *once, void *param, void **
+ {
+     HANDLE ready = CreateEventW( NULL, TRUE, FALSE, NULL ), thread;
+ 
+-    if (!(thread = CreateThread( NULL, 0, browser_thread, ready, 0, NULL ))) return FALSE;
++    /* jscript runs getters, callbacks from native code and deep page scripts (ad renderers, frameworks) on the
++     * native stack: much more of it than a thread's default (Gecko allows up to 32 MB) */
++    if (!(thread = CreateThread( NULL, 32 * 1024 * 1024, browser_thread, ready, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL )))
++        return FALSE;
+     WaitForSingleObject( ready, INFINITE );
+     CloseHandle( ready );
+     CloseHandle( thread );
+@@ -609,6 +612,29 @@ static const WCHAR crypto_script[] =
+     L"try{w.crypto=c;}catch(e){}if(w.crypto!==c)try{Object.defineProperty(w,'crypto',{value:c,configurable:true});}catch(e){}"
+     L"})();";
+ 
++/* Proxy, which jscript lacks and no compiler can make: the properties the target has when it is made (own and
++ * inherited, functions' calls and construction too) go through the handler's traps. Enough for the usual uses (a
++ * get trap over a known object, logging wrappers); properties added later aren't seen. */
++static const WCHAR proxy_script[] =
++    L"(function(){var w=window;if(typeof w.Proxy==='function')return;"
++    L"function P(t,h){if(!(this instanceof P))throw new TypeError(\"Constructor Proxy requires 'new'\");"
++    L"if(t===null||(typeof t!=='object'&&typeof t!=='function')||h===null||typeof h!=='object')"
++    L"throw new TypeError('Cannot create proxy with a non-object as target or handler');"
++    L"var p,seen={},o;"
++    L"if(typeof t==='function'){p=function(){var a=Array.prototype.slice.call(arguments);"
++    L"if(this instanceof p)return h.construct?h.construct(t,a,p):new(Function.prototype.bind.apply(t,[null].concat(a)))();"
++    L"return h.apply?h.apply(t,this,a):t.apply(this,a);};}"
++    L"else p=Object.create(Object.getPrototypeOf(t));"
++    L"function def(k){if(seen[k]||k==='prototype'&&typeof t==='function')return;seen[k]=1;"
++    L"try{Object.defineProperty(p,k,{configurable:true,enumerable:Object.prototype.propertyIsEnumerable.call(t,k),"
++    L"get:function(){return h.get?h.get(t,k,p):t[k];},"
++    L"set:function(v){if(h.set)h.set(t,k,v,p);else t[k]=v;}});}catch(e){}}"
++    L"for(o=t;o&&o!==Object.prototype&&o!==Function.prototype;o=Object.getPrototypeOf(o)){"
++    L"var n=Object.getOwnPropertyNames(o);for(var i=0;i<n.length;i++)def(n[i]);}"
++    L"if(Object.isSealed(t))Object.seal(p);if(Object.isFrozen(t))Object.freeze(p);return p;}"
++    L"P.revocable=function(t,h){return{proxy:new P(t,h),revoke:function(){}};};"
++    L"try{w.Proxy=P;}catch(e){}})();";
++
+ /* WINE_UWP_WEB_DEBUG=1 (with warn+uwpweb): the pages' script errors, unhandled rejections and console output in
+  * Wine's log */
+ static const WCHAR debug_script[] =
+@@ -619,6 +645,9 @@ static const WCHAR debug_script[] =
+     L"try{w.addEventListener('error',function(e){log('error event',[e.message+' at '+e.filename+':'+e.lineno+':'+e.colno]);});}catch(e){}"
+     L"w.onunhandledrejection=function(e){log('unhandled rejection',[e&&e.reason]);};"
+     L"try{w.addEventListener('unhandledrejection',function(e){log('unhandled rejection',[e.reason]);});}catch(e){}"
++    L"try{var X=w.XMLHttpRequest&&w.XMLHttpRequest.prototype,o=X.open,sd=X.send;X.open=function(m,u){this.__u=m+' '+u;return o.apply(this,arguments);};"
++    L"X.send=function(b){log('request',[this.__u+(b?' '+String(b).substr(0,800):'')]);return sd.apply(this,arguments);};}catch(e){}"
++    L"try{var n=w.navigator,sb=n.sendBeacon;n.sendBeacon=function(u,b){log('beacon',[u+(b?' '+String(b).substr(0,800):'')]);return sb?sb.apply(n,arguments):true;};}catch(e){}"
+     L"var c=w.console||(w.console={});['log','info','warn','error','debug'].forEach(function(k){c[k]=function(){log(k,arguments);};});"
+     L"if(w===w.top)w.setInterval(function(){var f=w.document.getElementsByTagName('iframe'),r=[];"
+     L"for(var i=0;i<f.length;i++){var d=null;try{d=f[i].contentWindow.document;}catch(e){}"
+@@ -687,6 +716,7 @@ static void run_document_scripts( struct uwpweb *web, IHTMLWindow2 *window, BOOL
+         free( code );
+     }
+     run_script_in( window, crypto_script );
++    run_script_in( window, proxy_script );
+     if (WARN_ON(uwpweb) && debug_pages()) run_script_in( window, debug_script );
+     run_script_in( window, bootstrap_script );
+     LIST_FOR_EACH_ENTRY( obj, &web->host_objects, struct host_object, entry ) add_host_object_script( web, window, obj );
+diff --git a/dlls/uwpweb/protocol.c b/dlls/uwpweb/protocol.c
+index 5bfe769..9286f8c 100644
+--- a/dlls/uwpweb/protocol.c
++++ b/dlls/uwpweb/protocol.c
+@@ -733,12 +733,10 @@ static const IClassFactoryVtbl factory_vtbl =
+ static IClassFactory protocol_factory = { &factory_vtbl };
+ 
+ 
+-/* ---- the filters for HTML and JavaScript. A page gets a call to window.external.__uwpwebInit at its top, after its
+- * doctype, so chrome.webview, the polyfills and the app's document scripts are there before the page's own scripts;
+- * scripts written for current browsers, in the page or in their own files, are made into ES5 (script.c). The whole
+- * response is read first, then given on. ---- */
+-
+-static const char init_script[] = "<script>try{window.external.__uwpwebInit(window)}catch(e){}</script>";
++/* ---- the filters for HTML and JavaScript: scripts written for current browsers, in the page or in their own files,
++ * are made into ES5 (script.c) as they load. The whole response is read first, then given on. (chrome.webview, the
++ * polyfills and the app's document scripts come from mshtml, which calls window.external.__uwpwebInit when a
++ * window's first script host starts, frames and written documents included.) ---- */
+ 
+ struct filter
+ {
+@@ -838,22 +836,6 @@ static HRESULT WINAPI filter_Terminate( IInternetProtocol *iface, DWORD options
+ static HRESULT WINAPI filter_Suspend( IInternetProtocol *iface ) { return E_NOTIMPL; }
+ static HRESULT WINAPI filter_Resume( IInternetProtocol *iface ) { return E_NOTIMPL; }
+ 
+-/* where the init script goes: after a byte order mark, white space, a doctype and comments before the markup */
+-static size_t insert_point( const BYTE *data, size_t size )
+-{
+-    size_t i = 0, end;
+-
+-    if (size >= 3 && !memcmp( data, "\xef\xbb\xbf", 3 )) i = 3;
+-    for (;;)
+-    {
+-        while (i < size && (data[i] == ' ' || data[i] == '\t' || data[i] == '\r' || data[i] == '\n')) i++;
+-        if (i + 1 >= size || data[i] != '<' || (data[i + 1] != '!' && data[i + 1] != '?')) return i;
+-        for (end = i; end < size && data[end] != '>'; end++);
+-        if (end >= size) return i;
+-        i = end + 1;
+-    }
+-}
+-
+ struct buffer
+ {
+     BYTE *data;
+@@ -905,14 +887,11 @@ static void process_html( struct filter *impl )
+ {
+     const BYTE *p = impl->data, *end = impl->data + impl->size, *tag, *tag_end, *close;
+     struct buffer out = { 0 };
+-    size_t at, converted_size;
++    size_t converted_size;
+     char *converted;
+ 
+     TRACE( "page of %Iu bytes.\n", impl->size );
+     if (impl->size >= 2 && (impl->data[0] == 0xff || impl->data[0] == 0xfe)) return;   /* UTF-16: left as it is */
+-    at = insert_point( impl->data, impl->size );
+-    if (!buffer_add( &out, p, at ) || !buffer_add( &out, init_script, sizeof(init_script) - 1 )) goto failed;
+-    p += at;
+     while ((tag = find_nocase( p, end, "<script" )))
+     {
+         if (!(tag_end = memchr( tag, '>', end - tag ))) break;
+diff --git a/dlls/uwpweb/script.c b/dlls/uwpweb/script.c
+index 0f4c9c7..930b173 100644
+--- a/dlls/uwpweb/script.c
++++ b/dlls/uwpweb/script.c
+@@ -176,3 +176,27 @@ char *script_convert( const char *src, size_t size, size_t *out_size )
+     *out_size = needed;
+     return out;
+ }
++
++/* mshtml's hook (dlls/mshtml/script.c): a script about to run, as ES5, or NULL to run it as it is */
++BSTR WINAPI __wine_uwpweb_convert_script( const WCHAR *text )
++{
++    size_t len, size, out_size;
++    char *src, *out;
++    BSTR ret = NULL;
++    int wlen;
++
++    if (!text || !(len = wcslen( text ))) return NULL;
++    ensure_init();
++    if (disabled || !unix_ready) return NULL;
++    if (!(size = WideCharToMultiByte( CP_UTF8, 0, text, len, NULL, 0, NULL, NULL ))) return NULL;
++    if (!(src = malloc( size ))) return NULL;
++    WideCharToMultiByte( CP_UTF8, 0, text, len, src, size, NULL, NULL );
++    if ((out = script_convert( src, size, &out_size )))
++    {
++        wlen = MultiByteToWideChar( CP_UTF8, 0, out, out_size, NULL, 0 );
++        if ((ret = SysAllocStringLen( NULL, wlen ))) MultiByteToWideChar( CP_UTF8, 0, out, out_size, ret, wlen );
++        free( out );
++    }
++    free( src );
++    return ret;
++}
+diff --git a/dlls/uwpweb/uwpweb.spec b/dlls/uwpweb/uwpweb.spec
+index 99650a1..1051089 100644
+--- a/dlls/uwpweb/uwpweb.spec
++++ b/dlls/uwpweb/uwpweb.spec
+@@ -31,3 +31,4 @@
+ @ stdcall uwpweb_get_user_agent()
+ @ stdcall uwpweb_gamepad(ptr long long long long long)
+ @ stdcall uwpweb_is_blocked(wstr)
++@ stdcall __wine_uwpweb_convert_script(wstr)
