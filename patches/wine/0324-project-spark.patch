@@ -1,0 +1,3035 @@
+Subject: Project Spark: EdgeGesture, ContentRestrictions, asymmetric crypto, gamercard, process package names.
+
+Project Spark (and the Xbox Live library of its time) needed:
+- Windows.UI.Input.EdgeGesture (twinapi.appcore edge_gesture.c): the Windows 8 app bar gesture's Starting, Completed
+  and Canceled events, raised for Win+Z with Kind Keyboard. A right click is left to the app as pointer input.
+- Windows.Media.ContentRestrictions (content_restrictions.c, new windows.media.contentrestrictions.idl):
+  RatedContentRestrictions and RatedContentDescription. Without a family account nothing is restricted: every
+  rating is allowed, content access is granted and the browse policy has no age limit unless the app sets one.
+- Windows.Security.Cryptography.Core.AsymmetricKeyAlgorithmProvider and AsymmetricAlgorithmNames (cryptowinrt):
+  RSA (PKCS #1 and OAEP encryption, PKCS #1 and PSS signatures), ECDSA on P-256, P-384 and P-521 and DSA over
+  bcrypt; key pairs created, imported and exported as bcrypt blobs, CryptoAPI blobs, PKCS #1, PKCS #8 (RSA) and
+  SubjectPublicKeyInfo; CryptographicEngine Sign, VerifySignature, SignHashedData and VerifySignatureWithHashInput,
+  and Encrypt and Decrypt with RSA keys. The Xbox Live library signs its requests with an ECDSA key. The engine's
+  second statics interface also forwarded QueryInterface from the wrong place.
+- The fake Xbox Live answers the users/xuid(X)/gamercard request with the player's gamertag and gamer pictures.
+- GetPackageFamilyName and GetPackageFullName for any process, from the AppxManifest.xml by its executable: tools
+  that find an app's process by its package (as Project Spark's community launcher does) see it.
+
+diff --git a/dlls/cryptowinrt/classes.idl b/dlls/cryptowinrt/classes.idl
+--- a/dlls/cryptowinrt/classes.idl
++++ b/dlls/cryptowinrt/classes.idl
+@@ -33,6 +33,8 @@
+     runtimeclass SymmetricAlgorithmNames;
+     runtimeclass SymmetricKeyAlgorithmProvider;
+     runtimeclass CryptographicEngine;
++    runtimeclass AsymmetricAlgorithmNames;
++    runtimeclass AsymmetricKeyAlgorithmProvider;
+ }
+ namespace Windows.Security.Credentials {
+     runtimeclass KeyCredentialManager;
+diff --git a/dlls/cryptowinrt/main.c b/dlls/cryptowinrt/main.c
+--- a/dlls/cryptowinrt/main.c
++++ b/dlls/cryptowinrt/main.c
+@@ -523,6 +523,10 @@
+         IActivationFactory_QueryInterface(symmetric_names_factory, &IID_IActivationFactory, (void **)factory);
+     if (!wcscmp(name, L"Windows.Security.Cryptography.Core.SymmetricKeyAlgorithmProvider"))
+         IActivationFactory_QueryInterface(symmetric_provider_factory, &IID_IActivationFactory, (void **)factory);
++    if (!wcscmp(name, L"Windows.Security.Cryptography.Core.AsymmetricAlgorithmNames"))
++        IActivationFactory_QueryInterface(asymmetric_names_factory, &IID_IActivationFactory, (void **)factory);
++    if (!wcscmp(name, L"Windows.Security.Cryptography.Core.AsymmetricKeyAlgorithmProvider"))
++        IActivationFactory_QueryInterface(asymmetric_provider_factory, &IID_IActivationFactory, (void **)factory);
+     if (!wcscmp(name, L"Windows.Security.Cryptography.Core.CryptographicEngine"))
+         IActivationFactory_QueryInterface(symmetric_engine_factory, &IID_IActivationFactory, (void **)factory);
+     if (!wcscmp(name, RuntimeClass_Windows_Security_Credentials_KeyCredentialManager))
+diff --git a/dlls/cryptowinrt/private.h b/dlls/cryptowinrt/private.h
+--- a/dlls/cryptowinrt/private.h
++++ b/dlls/cryptowinrt/private.h
+@@ -41,6 +41,7 @@
+ 
+ extern IActivationFactory *credentials_activation_factory;
+ extern IActivationFactory *symmetric_names_factory, *symmetric_provider_factory, *symmetric_engine_factory;
++extern IActivationFactory *asymmetric_names_factory, *asymmetric_provider_factory;
+ 
+ extern HRESULT async_operation_boolean_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
+                                                IAsyncOperation_boolean **out );
+diff --git a/dlls/cryptowinrt/symmetric.c b/dlls/cryptowinrt/symmetric.c
+--- a/dlls/cryptowinrt/symmetric.c
++++ b/dlls/cryptowinrt/symmetric.c
+@@ -22,6 +22,7 @@
+ #include "private.h"
+ 
+ #include "bcrypt.h"
++#include "wincrypt.h"
+ #include "initguid.h"
+ #include "symmetric.h"
+ 
+@@ -82,8 +83,13 @@
+     BCRYPT_KEY_HANDLE handle;
+     BOOL pkcs7, stream;
+     UINT32 bits;
++    UINT32 asym;          /* asymmetric keys: index in asym_algorithms + 1 */
++    BOOL has_private;     /* an asymmetric key pair, not only its public key */
+ };
+ 
++static HRESULT asym_export( struct key *key, BOOL private, INT32 type, IBuffer **value );
++static HRESULT asym_crypt( BOOL encrypt, struct key *key, IBuffer *data, IBuffer **value );
++
+ static inline struct key *impl_from_ICryptographicKey( ICryptographicKey *iface )
+ {
+     return CONTAINING_RECORD( iface, struct key, ICryptographicKey_iface );
+@@ -111,7 +117,7 @@
+ 
+     if (!ref)
+     {
+-        BCryptDestroyKey( impl->handle );
++        if (impl->handle) BCryptDestroyKey( impl->handle );
+         BCryptCloseAlgorithmProvider( impl->alg, 0 );
+         free( impl );
+     }
+@@ -131,22 +137,44 @@
+     return S_OK;
+ }
+ 
++static HRESULT WINAPI key_export_private( ICryptographicKey *iface, CryptographicPrivateKeyBlobType type, IBuffer **value )
++{
++    struct key *key = impl_from_ICryptographicKey( iface );
++
++    TRACE( "iface %p, type %d, value %p.\n", iface, type, value );
++    *value = NULL;
++    if (!key->asym)
++    {
++        FIXME( "iface %p: exporting a symmetric key is not supported.\n", iface );
++        return E_NOTIMPL;
++    }
++    return asym_export( key, TRUE, type, value );
++}
++
+ static HRESULT WINAPI key_export_default( ICryptographicKey *iface, IBuffer **value )
+ {
+-    FIXME( "iface %p: exporting a symmetric key is not supported.\n", iface );
++    return key_export_private( iface, CryptographicPrivateKeyBlobType_Pkcs8RawPrivateKeyInfo, value );
++}
++
++static HRESULT WINAPI key_export_public( ICryptographicKey *iface, CryptographicPublicKeyBlobType type, IBuffer **value )
++{
++    struct key *key = impl_from_ICryptographicKey( iface );
++
++    TRACE( "iface %p, type %d, value %p.\n", iface, type, value );
+     *value = NULL;
+-    return E_NOTIMPL;
++    if (!key->asym) return E_NOTIMPL;   /* a symmetric key has no public part */
++    return asym_export( key, FALSE, type, value );
+ }
+ 
+-static HRESULT WINAPI key_export_blob_type( ICryptographicKey *iface, UINT32 type, IBuffer **value )
++static HRESULT WINAPI key_export_public_default( ICryptographicKey *iface, IBuffer **value )
+ {
+-    return key_export_default( iface, value );
++    return key_export_public( iface, CryptographicPublicKeyBlobType_X509SubjectPublicKeyInfo, value );
+ }
+ 
+ static const ICryptographicKeyVtbl key_vtbl =
+ {
+     key_QueryInterface, key_AddRef, key_Release, key_GetIids, key_GetRuntimeClassName, key_GetTrustLevel,
+-    key_get_KeySize, key_export_default, (void *)key_export_blob_type, key_export_default, (void *)key_export_blob_type,
++    key_get_KeySize, key_export_default, key_export_private, key_export_public_default, key_export_public,
+ };
+ 
+ /* ---- SymmetricKeyAlgorithmProvider ---- */
+@@ -380,6 +408,7 @@
+     *value = NULL;
+     if (!key_iface || key_iface->lpVtbl != &key_vtbl) return E_INVALIDARG;
+     key = impl_from_ICryptographicKey( key_iface );
++    if (key->asym) return asym_crypt( encrypt, key, data, value );
+     if (FAILED(hr = buffer_bytes( data, &input, &input_len ))) return hr;
+     if (iv && FAILED(hr = buffer_bytes( iv, &iv_bytes, &iv_len ))) return hr;
+     if (iv_len && !(iv_copy = malloc( iv_len ))) return E_OUTOFMEMORY;
+@@ -435,6 +464,18 @@
+     return sym_factory_QueryInterface( &CONTAINING_RECORD( (const void *const **)iface, struct sym_factory, statics[0] )->IActivationFactory_iface, iid, out );
+ }
+ 
++/* the second statics interface of a factory */
++static HRESULT WINAPI sym_static2_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    return sym_factory_QueryInterface( &CONTAINING_RECORD( (const void *const **)iface, struct sym_factory, statics[1] )->IActivationFactory_iface, iid, out );
++}
++
++static HRESULT WINAPI engine_Sign( void *iface, ICryptographicKey *key, IBuffer *data, IBuffer **value );
++static HRESULT WINAPI engine_VerifySignature( void *iface, ICryptographicKey *key, IBuffer *data, IBuffer *signature, boolean *value );
++static HRESULT WINAPI engine_SignHashedData( void *iface, ICryptographicKey *key, IBuffer *data, IBuffer **value );
++static HRESULT WINAPI engine_VerifySignatureWithHashInput( void *iface, ICryptographicKey *key, IBuffer *data, IBuffer *signature,
++                                                           boolean *value );
++
+ /* implements Windows.Security.Cryptography.Core.ICryptographicEngineStatics */
+ static const void *const engine_vtbl[] =
+ {
+@@ -442,17 +483,17 @@
+     engine_Encrypt, engine_Decrypt,
+     engine_unsupported4,    /* EncryptAndAuthenticate(key, data, nonce, authenticatedData, value) */
+     engine_unsupported5,    /* DecryptAndAuthenticate(key, data, nonce, tag, authenticatedData, value) */
+-    engine_unsupported3,    /* Sign(key, data, value) */
+-    engine_unsupported4,    /* VerifySignature(key, data, signature, value) */
++    engine_Sign,
++    engine_VerifySignature,
+     engine_unsupported4,    /* DeriveKeyMaterial(key, parameters, desiredKeySize, value) */
+ };
+ 
+ /* implements Windows.Security.Cryptography.Core.ICryptographicEngineStatics2 */
+ static const void *const engine2_vtbl[] =
+ {
+-    sym_engine_QueryInterface, sym_static_AddRef, sym_static_Release, sym_GetIids, sym_static_GetRuntimeClassName, sym_GetTrustLevel,
+-    engine_unsupported3,    /* SignHashedData(key, data, value) */
+-    engine_unsupported4,    /* VerifySignatureWithHashInput(key, data, signature, value) */
++    sym_static2_QueryInterface, sym_static_AddRef, sym_static_Release, sym_GetIids, sym_static_GetRuntimeClassName, sym_GetTrustLevel,
++    engine_SignHashedData,
++    engine_VerifySignatureWithHashInput,
+     engine_unsupported4,    /* DecryptAsync(key, data, iv, value) */
+     engine_unsupported3,    /* SignAsync(key, data, value) */
+     engine_unsupported3,    /* SignHashedDataAsync(key, data, value) */
+@@ -464,3 +505,1044 @@
+     { &IID_ICryptographicEngineStatics, &IID_ICryptographicEngineStatics2 },
+ };
+ IActivationFactory *symmetric_engine_factory = &engine_factory.IActivationFactory_iface;
++
++/* ---- asymmetric keys: AsymmetricAlgorithmNames, AsymmetricKeyAlgorithmProvider and the engine's signatures ---- */
++
++enum asym_kind { ASYM_RSA_PKCS1, ASYM_RSA_OAEP, ASYM_RSASIGN_PKCS1, ASYM_RSASIGN_PSS, ASYM_ECDSA, ASYM_DSA };
++
++/* in the order of the IAsymmetricAlgorithmNamesStatics and IAsymmetricAlgorithmNamesStatics2 properties */
++static const struct
++{
++    const WCHAR *name;
++    const WCHAR *bcrypt;   /* NULL: ECDSA on the curve the key size or curve name picks */
++    const WCHAR *hash;
++    enum asym_kind kind;
++}
++asym_algorithms[] =
++{
++    { L"RSA_PKCS1", BCRYPT_RSA_ALGORITHM, NULL, ASYM_RSA_PKCS1 },
++    { L"RSA_OAEP_SHA1", BCRYPT_RSA_ALGORITHM, BCRYPT_SHA1_ALGORITHM, ASYM_RSA_OAEP },
++    { L"RSA_OAEP_SHA256", BCRYPT_RSA_ALGORITHM, BCRYPT_SHA256_ALGORITHM, ASYM_RSA_OAEP },
++    { L"RSA_OAEP_SHA384", BCRYPT_RSA_ALGORITHM, BCRYPT_SHA384_ALGORITHM, ASYM_RSA_OAEP },
++    { L"RSA_OAEP_SHA512", BCRYPT_RSA_ALGORITHM, BCRYPT_SHA512_ALGORITHM, ASYM_RSA_OAEP },
++    { L"ECDSA_P256_SHA256", BCRYPT_ECDSA_P256_ALGORITHM, BCRYPT_SHA256_ALGORITHM, ASYM_ECDSA },
++    { L"ECDSA_P384_SHA384", BCRYPT_ECDSA_P384_ALGORITHM, BCRYPT_SHA384_ALGORITHM, ASYM_ECDSA },
++    { L"ECDSA_P521_SHA512", BCRYPT_ECDSA_P521_ALGORITHM, BCRYPT_SHA512_ALGORITHM, ASYM_ECDSA },
++    { L"DSA_SHA1", BCRYPT_DSA_ALGORITHM, BCRYPT_SHA1_ALGORITHM, ASYM_DSA },
++    { L"DSA_SHA256", BCRYPT_DSA_ALGORITHM, BCRYPT_SHA256_ALGORITHM, ASYM_DSA },
++    { L"RSASIGN_PKCS1_SHA1", BCRYPT_RSA_ALGORITHM, BCRYPT_SHA1_ALGORITHM, ASYM_RSASIGN_PKCS1 },
++    { L"RSASIGN_PKCS1_SHA256", BCRYPT_RSA_ALGORITHM, BCRYPT_SHA256_ALGORITHM, ASYM_RSASIGN_PKCS1 },
++    { L"RSASIGN_PKCS1_SHA384", BCRYPT_RSA_ALGORITHM, BCRYPT_SHA384_ALGORITHM, ASYM_RSASIGN_PKCS1 },
++    { L"RSASIGN_PKCS1_SHA512", BCRYPT_RSA_ALGORITHM, BCRYPT_SHA512_ALGORITHM, ASYM_RSASIGN_PKCS1 },
++    { L"RSASIGN_PSS_SHA1", BCRYPT_RSA_ALGORITHM, BCRYPT_SHA1_ALGORITHM, ASYM_RSASIGN_PSS },
++    { L"RSASIGN_PSS_SHA256", BCRYPT_RSA_ALGORITHM, BCRYPT_SHA256_ALGORITHM, ASYM_RSASIGN_PSS },
++    { L"RSASIGN_PSS_SHA384", BCRYPT_RSA_ALGORITHM, BCRYPT_SHA384_ALGORITHM, ASYM_RSASIGN_PSS },
++    { L"RSASIGN_PSS_SHA512", BCRYPT_RSA_ALGORITHM, BCRYPT_SHA512_ALGORITHM, ASYM_RSASIGN_PSS },
++    { L"ECDSA_SHA256", NULL, BCRYPT_SHA256_ALGORITHM, ASYM_ECDSA },
++    { L"ECDSA_SHA384", NULL, BCRYPT_SHA384_ALGORITHM, ASYM_ECDSA },
++    { L"ECDSA_SHA512", NULL, BCRYPT_SHA512_ALGORITHM, ASYM_ECDSA },
++};
++
++static BOOL asym_is_rsa( UINT32 index ) { return asym_algorithms[index].kind <= ASYM_RSASIGN_PSS; }
++
++static HRESULT status_to_hr( NTSTATUS status )
++{
++    if (status == STATUS_INVALID_PARAMETER || status == STATUS_BUFFER_TOO_SMALL) return E_INVALIDARG;
++    return HRESULT_FROM_NT( status );
++}
++
++static const WCHAR *ecdsa_algorithm( UINT32 bits )
++{
++    switch (bits)
++    {
++    case 256: return BCRYPT_ECDSA_P256_ALGORITHM;
++    case 384: return BCRYPT_ECDSA_P384_ALGORITHM;
++    case 521: return BCRYPT_ECDSA_P521_ALGORITHM;
++    }
++    return NULL;
++}
++
++/* a key object for the algorithm, its bcrypt provider open for alg_name */
++static HRESULT asym_key_create( UINT32 index, const WCHAR *alg_name, struct key **out )
++{
++    struct key *key;
++    NTSTATUS status;
++
++    if (!alg_name) return E_INVALIDARG;
++    if (!(key = calloc( 1, sizeof(*key) ))) return E_OUTOFMEMORY;
++    key->ICryptographicKey_iface.lpVtbl = &key_vtbl;
++    key->ref = 1;
++    key->asym = index + 1;
++    if ((status = BCryptOpenAlgorithmProvider( &key->alg, alg_name, NULL, 0 )))
++    {
++        WARN( "opening %s failed, status %#lx.\n", debugstr_w( alg_name ), status );
++        free( key );
++        return status_to_hr( status );
++    }
++    *out = key;
++    return S_OK;
++}
++
++static void asym_key_free( struct key *key )
++{
++    if (key->handle) BCryptDestroyKey( key->handle );
++    BCryptCloseAlgorithmProvider( key->alg, 0 );
++    free( key );
++}
++
++static void asym_key_size( struct key *key )
++{
++    ULONG size = 0, len;
++    if (!BCryptGetProperty( key->handle, BCRYPT_KEY_STRENGTH, (UCHAR *)&size, sizeof(size), &len, 0 )) key->bits = size;
++}
++
++/* ---- blob conversions ---- */
++
++static void reverse_copy( BYTE *dst, const BYTE *src, ULONG len )
++{
++    ULONG i;
++    for (i = 0; i < len; i++) dst[i] = src[len - 1 - i];
++}
++
++/* a big-endian number of src_len bytes as a little-endian field of len bytes */
++static void be_to_le( BYTE *dst, ULONG len, const BYTE *src, ULONG src_len )
++{
++    memset( dst, 0, len );
++    while (src_len > len && !*src) { src++; src_len--; }
++    if (src_len > len) src_len = len;
++    reverse_copy( dst, src, src_len );
++}
++
++/* BCRYPT_RSAPUBLIC_BLOB or BCRYPT_RSAFULLPRIVATE_BLOB to a CryptoAPI PUBLICKEYBLOB or PRIVATEKEYBLOB */
++static HRESULT rsa_bcrypt_to_capi( const BYTE *blob, ULONG blob_len, BOOL private, BYTE **out, ULONG *out_len )
++{
++    const BCRYPT_RSAKEY_BLOB *rsa = (const BCRYPT_RSAKEY_BLOB *)blob;
++    const BYTE *exp = blob + sizeof(*rsa), *mod = exp + rsa->cbPublicExp, *p;
++    ULONG bits = rsa->BitLength, len = (bits + 7) / 8, half = (bits + 15) / 16, size, i;
++    BLOBHEADER *header;
++    RSAPUBKEY *pub;
++    BYTE *data, *q;
++
++    if (blob_len < sizeof(*rsa) || rsa->cbPublicExp > 4) return E_INVALIDARG;
++    size = sizeof(*header) + sizeof(*pub) + len + (private ? 5 * half + len : 0);
++    if (!(data = calloc( 1, size ))) return E_OUTOFMEMORY;
++    header = (BLOBHEADER *)data;
++    header->bType = private ? PRIVATEKEYBLOB : PUBLICKEYBLOB;
++    header->bVersion = CUR_BLOB_VERSION;
++    header->aiKeyAlg = CALG_RSA_KEYX;
++    pub = (RSAPUBKEY *)(header + 1);
++    pub->magic = private ? 0x32415352 : 0x31415352;   /* RSA2, RSA1 */
++    pub->bitlen = bits;
++    for (i = 0; i < rsa->cbPublicExp; i++) pub->pubexp = (pub->pubexp << 8) | exp[i];
++    q = (BYTE *)(pub + 1);
++    be_to_le( q, len, mod, rsa->cbModulus );
++    if (private)
++    {
++        /* prime1, prime2, exponent1, exponent2, coefficient, private exponent */
++        ULONG sizes[6] = { rsa->cbPrime1, rsa->cbPrime2, rsa->cbPrime1, rsa->cbPrime2, rsa->cbPrime1, rsa->cbModulus };
++        p = mod + rsa->cbModulus;
++        q += len;
++        if (rsa->Magic != BCRYPT_RSAFULLPRIVATE_MAGIC ||
++            blob_len < sizeof(*rsa) + rsa->cbPublicExp + 2 * rsa->cbModulus + 3 * rsa->cbPrime1 + 2 * rsa->cbPrime2)
++        {
++            free( data );
++            return E_INVALIDARG;
++        }
++        for (i = 0; i < 6; i++)
++        {
++            be_to_le( q, i < 5 ? half : len, p, sizes[i] );
++            p += sizes[i];
++            q += i < 5 ? half : len;
++        }
++    }
++    *out = data;
++    *out_len = size;
++    return S_OK;
++}
++
++/* a CryptoAPI PUBLICKEYBLOB to BCRYPT_RSAPUBLIC_BLOB */
++static HRESULT rsa_capi_public_to_bcrypt( const BYTE *blob, ULONG blob_len, BYTE **out, ULONG *out_len )
++{
++    const BLOBHEADER *header = (const BLOBHEADER *)blob;
++    const RSAPUBKEY *pub = (const RSAPUBKEY *)(header + 1);
++    BCRYPT_RSAKEY_BLOB *rsa;
++    ULONG len, exp_len = 0, i;
++    BYTE exp[4], *data;
++
++    if (blob_len < sizeof(*header) + sizeof(*pub)) return E_INVALIDARG;
++    len = (pub->bitlen + 7) / 8;
++    if (blob_len < sizeof(*header) + sizeof(*pub) + len) return E_INVALIDARG;
++    for (i = 0; i < 4; i++)
++    {
++        BYTE b = pub->pubexp >> (8 * (3 - i));
++        if (b || exp_len) exp[exp_len++] = b;
++    }
++    if (!exp_len) exp[exp_len++] = 0;
++    if (!(data = calloc( 1, sizeof(*rsa) + exp_len + len ))) return E_OUTOFMEMORY;
++    rsa = (BCRYPT_RSAKEY_BLOB *)data;
++    rsa->Magic = BCRYPT_RSAPUBLIC_MAGIC;
++    rsa->BitLength = pub->bitlen;
++    rsa->cbPublicExp = exp_len;
++    rsa->cbModulus = len;
++    memcpy( data + sizeof(*rsa), exp, exp_len );
++    reverse_copy( data + sizeof(*rsa) + exp_len, (const BYTE *)(pub + 1), len );
++    *out = data;
++    *out_len = sizeof(*rsa) + exp_len + len;
++    return S_OK;
++}
++
++/* minimal DER, for PKCS #1 and PKCS #8 private keys (crypt32 does not encode those) */
++struct der
++{
++    BYTE *data;
++    ULONG len, size;
++};
++
++static BOOL der_put( struct der *der, const void *data, ULONG len )
++{
++    if (der->len + len > der->size)
++    {
++        ULONG size = max( der->size * 2, der->len + len + 64 );
++        BYTE *new = realloc( der->data, size );
++        if (!new) return FALSE;
++        der->data = new;
++        der->size = size;
++    }
++    memcpy( der->data + der->len, data, len );
++    der->len += len;
++    return TRUE;
++}
++
++static BOOL der_header( struct der *der, BYTE tag, ULONG len )
++{
++    BYTE buf[6];
++    ULONG n = 0;
++
++    buf[n++] = tag;
++    if (len < 0x80) buf[n++] = len;
++    else if (len < 0x100) { buf[n++] = 0x81; buf[n++] = len; }
++    else if (len < 0x10000) { buf[n++] = 0x82; buf[n++] = len >> 8; buf[n++] = len; }
++    else { buf[n++] = 0x83; buf[n++] = len >> 16; buf[n++] = len >> 8; buf[n++] = len; }
++    return der_put( der, buf, n );
++}
++
++/* an INTEGER from a big-endian unsigned number */
++static BOOL der_integer( struct der *der, const BYTE *value, ULONG len )
++{
++    static const BYTE zero = 0;
++    while (len > 1 && !*value) { value++; len--; }
++    if (!len) { value = &zero; len = 1; }
++    if (*value & 0x80) return der_header( der, 0x02, len + 1 ) && der_put( der, &zero, 1 ) && der_put( der, value, len );
++    return der_header( der, 0x02, len ) && der_put( der, value, len );
++}
++
++/* wraps everything from offset start in a header */
++static BOOL der_wrap( struct der *der, ULONG start, BYTE tag )
++{
++    ULONG len = der->len - start;
++    BYTE *copy;
++    BOOL ret;
++
++    if (!(copy = malloc( max( len, 1 ) ))) return FALSE;
++    memcpy( copy, der->data + start, len );
++    der->len = start;
++    ret = der_header( der, tag, len ) && der_put( der, copy, len );
++    free( copy );
++    return ret;
++}
++
++/* RSAPrivateKey (PKCS #1) from BCRYPT_RSAFULLPRIVATE_BLOB */
++static BOOL rsa_pkcs1_private( struct der *der, const BYTE *blob, ULONG blob_len )
++{
++    const BCRYPT_RSAKEY_BLOB *rsa = (const BCRYPT_RSAKEY_BLOB *)blob;
++    const BYTE *p = blob + sizeof(*rsa);
++    static const BYTE version = 0;
++    ULONG start = der->len;
++
++    if (blob_len < sizeof(*rsa) + rsa->cbPublicExp + 2 * rsa->cbModulus + 3 * rsa->cbPrime1 + 2 * rsa->cbPrime2)
++        return FALSE;
++    /* version, modulus, publicExponent, privateExponent, prime1, prime2, exponent1, exponent2, coefficient */
++    if (!der_integer( der, &version, 1 )) return FALSE;
++    if (!der_integer( der, p + rsa->cbPublicExp, rsa->cbModulus )) return FALSE;
++    if (!der_integer( der, p, rsa->cbPublicExp )) return FALSE;
++    p += rsa->cbPublicExp + rsa->cbModulus;
++    if (!der_integer( der, p + 3 * rsa->cbPrime1 + 2 * rsa->cbPrime2, rsa->cbModulus )) return FALSE;
++    if (!der_integer( der, p, rsa->cbPrime1 )) return FALSE;
++    p += rsa->cbPrime1;
++    if (!der_integer( der, p, rsa->cbPrime2 )) return FALSE;
++    p += rsa->cbPrime2;
++    if (!der_integer( der, p, rsa->cbPrime1 )) return FALSE;
++    p += rsa->cbPrime1;
++    if (!der_integer( der, p, rsa->cbPrime2 )) return FALSE;
++    p += rsa->cbPrime2;
++    if (!der_integer( der, p, rsa->cbPrime1 )) return FALSE;
++    return der_wrap( der, start, 0x30 );
++}
++
++static const BYTE rsa_algorithm_id[] =   /* SEQUENCE { rsaEncryption, NULL } */
++    { 0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00 };
++
++/* reads a DER header; returns the content */
++static const BYTE *der_read( const BYTE *p, const BYTE *end, BYTE tag, ULONG *len )
++{
++    ULONG n, i;
++
++    if (end - p < 2 || p[0] != tag) return NULL;
++    p++;
++    if (*p < 0x80) n = *p++;
++    else
++    {
++        ULONG count = *p++ & 0x7f;
++        if (count > 3 || end - p < count) return NULL;
++        for (n = 0, i = 0; i < count; i++) n = (n << 8) | *p++;
++    }
++    if (end - p < n) return NULL;
++    *len = n;
++    return p;
++}
++
++/* the RSAPrivateKey inside a PKCS #8 PrivateKeyInfo */
++static BOOL pkcs8_rsa_key( const BYTE *data, ULONG len, const BYTE **key, ULONG *key_len )
++{
++    const BYTE *end = data + len, *p, *alg;
++    ULONG n, alg_len;
++
++    if (!(p = der_read( data, end, 0x30, &n ))) return FALSE;
++    end = p + n;
++    if (!(p = der_read( p, end, 0x02, &n ))) return FALSE;   /* version */
++    p += n;
++    if (!(alg = der_read( p, end, 0x30, &alg_len ))) return FALSE;
++    if (alg_len < 11 || memcmp( alg, rsa_algorithm_id + 2, 11 ))
++    {
++        FIXME( "only RSA keys in PKCS #8 are supported.\n" );
++        return FALSE;
++    }
++    p = alg + alg_len;
++    if (!(p = der_read( p, end, 0x04, key_len ))) return FALSE;
++    *key = p;
++    return TRUE;
++}
++
++/* the DER parameters of the named curves, for SubjectPublicKeyInfo */
++static const struct
++{
++    UINT32 bits;
++    ULONG magic;
++    BYTE oid[10];
++    ULONG oid_len;
++}
++curves[] =
++{
++    { 256, BCRYPT_ECDSA_PUBLIC_P256_MAGIC, { 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07 }, 10 },
++    { 384, BCRYPT_ECDSA_PUBLIC_P384_MAGIC, { 0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22 }, 7 },
++    { 521, BCRYPT_ECDSA_PUBLIC_P521_MAGIC, { 0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x23 }, 7 },
++};
++
++static HRESULT export_blob( struct key *key, const WCHAR *type, BYTE **out, ULONG *out_len )
++{
++    NTSTATUS status;
++    ULONG len = 0;
++    BYTE *data;
++
++    if ((status = BCryptExportKey( key->handle, NULL, type, NULL, 0, &len, 0 ))) return status_to_hr( status );
++    if (!(data = malloc( len ))) return E_OUTOFMEMORY;
++    if ((status = BCryptExportKey( key->handle, NULL, type, data, len, &len, 0 )))
++    {
++        free( data );
++        return status_to_hr( status );
++    }
++    *out = data;
++    *out_len = len;
++    return S_OK;
++}
++
++static HRESULT encode_object( const char *type, const void *info, BYTE **out, ULONG *out_len )
++{
++    if (!CryptEncodeObjectEx( X509_ASN_ENCODING, type, info, CRYPT_ENCODE_ALLOC_FLAG, NULL, out, out_len ))
++        return HRESULT_FROM_WIN32( GetLastError() );
++    return S_OK;
++}
++
++static HRESULT asym_export( struct key *key, BOOL private, INT32 type, IBuffer **value )
++{
++    UINT32 index = key->asym - 1;
++    BOOL rsa = asym_is_rsa( index ), ecc = asym_algorithms[index].kind == ASYM_ECDSA;
++    BYTE *blob = NULL, *capi = NULL, *encoded = NULL;
++    ULONG blob_len, capi_len, encoded_len = 0;
++    const BYTE *result;
++    ULONG result_len;
++    struct der der = { 0 };
++    HRESULT hr;
++
++    if (private && !key->has_private) return E_INVALIDARG;
++
++    if (private)
++    {
++        const WCHAR *blob_type = rsa ? BCRYPT_RSAFULLPRIVATE_BLOB : ecc ? BCRYPT_ECCPRIVATE_BLOB : BCRYPT_DSA_PRIVATE_BLOB;
++        if (FAILED(hr = export_blob( key, blob_type, &blob, &blob_len ))) return hr;
++        result = blob;
++        result_len = blob_len;
++        switch (type)
++        {
++        case CryptographicPrivateKeyBlobType_BCryptPrivateKey:
++        case CryptographicPrivateKeyBlobType_BCryptEccFullPrivateKey:
++            break;
++        case CryptographicPrivateKeyBlobType_Capi1PrivateKey:
++            if (!rsa) { hr = E_INVALIDARG; goto done; }
++            if (FAILED(hr = rsa_bcrypt_to_capi( blob, blob_len, TRUE, &capi, &capi_len ))) goto done;
++            result = capi;
++            result_len = capi_len;
++            break;
++        case CryptographicPrivateKeyBlobType_Pkcs1RsaPrivateKey:
++        case CryptographicPrivateKeyBlobType_Pkcs8RawPrivateKeyInfo:
++        {
++            static const BYTE version = 0;
++            ULONG start;
++
++            if (!rsa)
++            {
++                FIXME( "PKCS private keys are only supported for RSA.\n" );
++                hr = E_NOTIMPL;
++                goto done;
++            }
++            if (type == CryptographicPrivateKeyBlobType_Pkcs8RawPrivateKeyInfo)
++            {
++                if (!der_integer( &der, &version, 1 ) || !der_put( &der, rsa_algorithm_id, sizeof(rsa_algorithm_id) ))
++                    { hr = E_OUTOFMEMORY; goto done; }
++                start = der.len;
++                if (!rsa_pkcs1_private( &der, blob, blob_len ) || !der_wrap( &der, start, 0x04 ) || !der_wrap( &der, 0, 0x30 ))
++                    { hr = E_FAIL; goto done; }
++            }
++            else if (!rsa_pkcs1_private( &der, blob, blob_len )) { hr = E_FAIL; goto done; }
++            result = der.data;
++            result_len = der.len;
++            break;
++        }
++        default:
++            hr = E_INVALIDARG;
++            goto done;
++        }
++    }
++    else
++    {
++        const WCHAR *blob_type = rsa ? BCRYPT_RSAPUBLIC_BLOB : ecc ? BCRYPT_ECCPUBLIC_BLOB : BCRYPT_DSA_PUBLIC_BLOB;
++        if (FAILED(hr = export_blob( key, blob_type, &blob, &blob_len ))) return hr;
++        result = blob;
++        result_len = blob_len;
++        switch (type)
++        {
++        case CryptographicPublicKeyBlobType_BCryptPublicKey:
++        case CryptographicPublicKeyBlobType_BCryptEccFullPublicKey:
++            break;
++        case CryptographicPublicKeyBlobType_Capi1PublicKey:
++        case CryptographicPublicKeyBlobType_Pkcs1RsaPublicKey:
++            if (!rsa) { hr = E_INVALIDARG; goto done; }
++            if (FAILED(hr = rsa_bcrypt_to_capi( blob, blob_len, FALSE, &capi, &capi_len ))) goto done;
++            result = capi;
++            result_len = capi_len;
++            if (type == CryptographicPublicKeyBlobType_Pkcs1RsaPublicKey)
++            {
++                if (FAILED(hr = encode_object( RSA_CSP_PUBLICKEYBLOB, capi, &encoded, &encoded_len ))) goto done;
++                result = encoded;
++                result_len = encoded_len;
++            }
++            break;
++        case CryptographicPublicKeyBlobType_X509SubjectPublicKeyInfo:
++        {
++            CERT_PUBLIC_KEY_INFO info = { { 0 } };
++            static const BYTE null_param[] = { 0x05, 0x00 };
++            BYTE *point = NULL, *pkcs1 = NULL;
++            ULONG pkcs1_len, i;
++
++            if (rsa)
++            {
++                if (FAILED(hr = rsa_bcrypt_to_capi( blob, blob_len, FALSE, &capi, &capi_len ))) goto done;
++                if (FAILED(hr = encode_object( RSA_CSP_PUBLICKEYBLOB, capi, &pkcs1, &pkcs1_len ))) goto done;
++                info.Algorithm.pszObjId = (char *)szOID_RSA_RSA;
++                info.Algorithm.Parameters.cbData = sizeof(null_param);
++                info.Algorithm.Parameters.pbData = (BYTE *)null_param;
++                info.PublicKey.cbData = pkcs1_len;
++                info.PublicKey.pbData = pkcs1;
++            }
++            else if (ecc)
++            {
++                const BCRYPT_ECCKEY_BLOB *ecc_blob = (const BCRYPT_ECCKEY_BLOB *)blob;
++                for (i = 0; i < ARRAY_SIZE(curves); i++) if ((curves[i].bits + 7) / 8 == ecc_blob->cbKey) break;
++                if (i == ARRAY_SIZE(curves) || !(point = malloc( 1 + 2 * ecc_blob->cbKey ))) { hr = E_FAIL; goto done; }
++                point[0] = 0x04;   /* uncompressed */
++                memcpy( point + 1, ecc_blob + 1, 2 * ecc_blob->cbKey );
++                info.Algorithm.pszObjId = (char *)szOID_ECC_PUBLIC_KEY;
++                info.Algorithm.Parameters.cbData = curves[i].oid_len;
++                info.Algorithm.Parameters.pbData = (BYTE *)curves[i].oid;
++                info.PublicKey.cbData = 1 + 2 * ecc_blob->cbKey;
++                info.PublicKey.pbData = point;
++            }
++            else
++            {
++                FIXME( "SubjectPublicKeyInfo is not supported for DSA keys.\n" );
++                hr = E_NOTIMPL;
++                goto done;
++            }
++            hr = encode_object( X509_PUBLIC_KEY_INFO, &info, &encoded, &encoded_len );
++            LocalFree( pkcs1 );
++            free( point );
++            if (FAILED(hr)) goto done;
++            result = encoded;
++            result_len = encoded_len;
++            break;
++        }
++        default:
++            hr = E_INVALIDARG;
++            goto done;
++        }
++    }
++    hr = create_buffer( result, result_len, value );
++
++done:
++    if (blob) SecureZeroMemory( blob, blob_len );
++    if (capi) SecureZeroMemory( capi, capi_len );
++    if (der.data) SecureZeroMemory( der.data, der.len );
++    free( blob );
++    free( capi );
++    free( der.data );
++    LocalFree( encoded );
++    return hr;
++}
++
++/* RSA encryption: PKCS #1 v1.5 or OAEP padding */
++static HRESULT asym_crypt( BOOL encrypt, struct key *key, IBuffer *data, IBuffer **value )
++{
++    UINT32 index = key->asym - 1, input_len;
++    BCRYPT_OAEP_PADDING_INFO oaep = { asym_algorithms[index].hash, NULL, 0 };
++    void *padding = NULL;
++    ULONG flags, output_len = 0;
++    BYTE *input, *output;
++    NTSTATUS status;
++    HRESULT hr;
++
++    if (asym_algorithms[index].kind == ASYM_RSA_PKCS1) flags = BCRYPT_PAD_PKCS1;
++    else if (asym_algorithms[index].kind == ASYM_RSA_OAEP) { flags = BCRYPT_PAD_OAEP; padding = &oaep; }
++    else return E_INVALIDARG;   /* a signing algorithm */
++    if (!encrypt && !key->has_private) return E_INVALIDARG;
++    if (FAILED(hr = buffer_bytes( data, &input, &input_len ))) return hr;
++
++    status = (encrypt ? BCryptEncrypt : BCryptDecrypt)( key->handle, input, input_len, padding, NULL, 0, NULL, 0,
++                                                        &output_len, flags );
++    if (status) return status_to_hr( status );
++    if (!(output = malloc( max( output_len, 1 ) ))) return E_OUTOFMEMORY;
++    status = (encrypt ? BCryptEncrypt : BCryptDecrypt)( key->handle, input, input_len, padding, NULL, 0, output,
++                                                        output_len, &output_len, flags );
++    if (!status) hr = create_buffer( output, output_len, value );
++    else hr = status_to_hr( status );
++    free( output );
++    return hr;
++}
++
++static HRESULT hash_data( const WCHAR *hash, IBuffer *data, BYTE *out, ULONG *out_len )
++{
++    BCRYPT_ALG_HANDLE alg;
++    ULONG len, size;
++    UINT32 input_len;
++    NTSTATUS status;
++    BYTE *input;
++    HRESULT hr;
++
++    if (FAILED(hr = buffer_bytes( data, &input, &input_len ))) return hr;
++    if ((status = BCryptOpenAlgorithmProvider( &alg, hash, NULL, 0 ))) return status_to_hr( status );
++    if (!(status = BCryptGetProperty( alg, BCRYPT_HASH_LENGTH, (UCHAR *)&len, sizeof(len), &size, 0 )))
++        status = BCryptHash( alg, NULL, 0, input, input_len, out, len );
++    BCryptCloseAlgorithmProvider( alg, 0 );
++    if (status) return status_to_hr( status );
++    *out_len = len;
++    return S_OK;
++}
++
++/* signs or verifies a hash; signature is NULL to sign */
++static HRESULT asym_signature( struct key *key, const BYTE *hash, ULONG hash_len, IBuffer *signature, IBuffer **value,
++                               boolean *valid )
++{
++    UINT32 index = key->asym - 1;
++    BCRYPT_PKCS1_PADDING_INFO pkcs1 = { asym_algorithms[index].hash };
++    BCRYPT_PSS_PADDING_INFO pss = { asym_algorithms[index].hash, hash_len };
++    void *padding = NULL;
++    ULONG flags = 0, len = 0;
++    UINT32 sig_len;
++    BYTE *sig;
++    NTSTATUS status;
++    HRESULT hr;
++
++    switch (asym_algorithms[index].kind)
++    {
++    case ASYM_RSASIGN_PKCS1: padding = &pkcs1; flags = BCRYPT_PAD_PKCS1; break;
++    case ASYM_RSASIGN_PSS: padding = &pss; flags = BCRYPT_PAD_PSS; break;
++    case ASYM_ECDSA: case ASYM_DSA: break;
++    default: return E_INVALIDARG;   /* an encryption algorithm */
++    }
++
++    if (signature)
++    {
++        if (FAILED(hr = buffer_bytes( signature, &sig, &sig_len ))) return hr;
++        status = BCryptVerifySignature( key->handle, padding, (BYTE *)hash, hash_len, sig, sig_len, flags );
++        *valid = !status;
++        if (status) TRACE( "signature not verified, status %#lx.\n", status );
++        return S_OK;
++    }
++
++    if (!key->has_private) return E_INVALIDARG;
++    if ((status = BCryptSignHash( key->handle, padding, (BYTE *)hash, hash_len, NULL, 0, &len, flags )))
++        return status_to_hr( status );
++    if (!(sig = malloc( len ))) return E_OUTOFMEMORY;
++    if (!(status = BCryptSignHash( key->handle, padding, (BYTE *)hash, hash_len, sig, len, &len, flags )))
++        hr = create_buffer( sig, len, value );
++    else
++        hr = status_to_hr( status );
++    free( sig );
++    return hr;
++}
++
++static struct key *asym_key( ICryptographicKey *iface )
++{
++    struct key *key;
++    if (!iface || iface->lpVtbl != &key_vtbl) return NULL;
++    key = impl_from_ICryptographicKey( iface );
++    return key->asym ? key : NULL;
++}
++
++static HRESULT WINAPI engine_Sign( void *iface, ICryptographicKey *key_iface, IBuffer *data, IBuffer **value )
++{
++    struct key *key = asym_key( key_iface );
++    BYTE hash[64];
++    ULONG len;
++    HRESULT hr;
++
++    TRACE( "iface %p, key %p, data %p, value %p.\n", iface, key_iface, data, value );
++    *value = NULL;
++    if (!key)
++    {
++        FIXME( "signing with a symmetric key (MAC) is not supported.\n" );
++        return E_NOTIMPL;
++    }
++    if (!asym_algorithms[key->asym - 1].hash) return E_INVALIDARG;
++    if (FAILED(hr = hash_data( asym_algorithms[key->asym - 1].hash, data, hash, &len ))) return hr;
++    return asym_signature( key, hash, len, NULL, value, NULL );
++}
++
++static HRESULT WINAPI engine_VerifySignature( void *iface, ICryptographicKey *key_iface, IBuffer *data, IBuffer *signature,
++                                              boolean *value )
++{
++    struct key *key = asym_key( key_iface );
++    BYTE hash[64];
++    ULONG len;
++    HRESULT hr;
++
++    TRACE( "iface %p, key %p, data %p, signature %p, value %p.\n", iface, key_iface, data, signature, value );
++    *value = FALSE;
++    if (!key)
++    {
++        FIXME( "verifying with a symmetric key (MAC) is not supported.\n" );
++        return E_NOTIMPL;
++    }
++    if (!signature || !asym_algorithms[key->asym - 1].hash) return E_INVALIDARG;
++    if (FAILED(hr = hash_data( asym_algorithms[key->asym - 1].hash, data, hash, &len ))) return hr;
++    return asym_signature( key, hash, len, signature, NULL, value );
++}
++
++static HRESULT WINAPI engine_SignHashedData( void *iface, ICryptographicKey *key_iface, IBuffer *data, IBuffer **value )
++{
++    struct key *key = asym_key( key_iface );
++    UINT32 len;
++    BYTE *hash;
++    HRESULT hr;
++
++    TRACE( "iface %p, key %p, data %p, value %p.\n", iface, key_iface, data, value );
++    *value = NULL;
++    if (!key) return E_INVALIDARG;
++    if (FAILED(hr = buffer_bytes( data, &hash, &len ))) return hr;
++    return asym_signature( key, hash, len, NULL, value, NULL );
++}
++
++static HRESULT WINAPI engine_VerifySignatureWithHashInput( void *iface, ICryptographicKey *key_iface, IBuffer *data,
++                                                           IBuffer *signature, boolean *value )
++{
++    struct key *key = asym_key( key_iface );
++    UINT32 len;
++    BYTE *hash;
++    HRESULT hr;
++
++    TRACE( "iface %p, key %p, data %p, signature %p, value %p.\n", iface, key_iface, data, signature, value );
++    *value = FALSE;
++    if (!key || !signature) return E_INVALIDARG;
++    if (FAILED(hr = buffer_bytes( data, &hash, &len ))) return hr;
++    return asym_signature( key, hash, len, signature, NULL, value );
++}
++
++/* ---- AsymmetricKeyAlgorithmProvider ---- */
++
++struct asym_provider
++{
++    IAsymmetricKeyAlgorithmProvider IAsymmetricKeyAlgorithmProvider_iface;
++    IAsymmetricKeyAlgorithmProvider2 IAsymmetricKeyAlgorithmProvider2_iface;
++    LONG ref;
++    UINT32 index;
++};
++
++static inline struct asym_provider *impl_from_IAsymmetricKeyAlgorithmProvider( IAsymmetricKeyAlgorithmProvider *iface )
++{
++    return CONTAINING_RECORD( iface, struct asym_provider, IAsymmetricKeyAlgorithmProvider_iface );
++}
++
++static HRESULT WINAPI asym_provider_QueryInterface( IAsymmetricKeyAlgorithmProvider *iface, REFIID iid, void **out )
++{
++    struct asym_provider *impl = impl_from_IAsymmetricKeyAlgorithmProvider( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IAsymmetricKeyAlgorithmProvider ))
++        *out = &impl->IAsymmetricKeyAlgorithmProvider_iface;
++    else if (IsEqualGUID( iid, &IID_IAsymmetricKeyAlgorithmProvider2 ))
++        *out = &impl->IAsymmetricKeyAlgorithmProvider2_iface;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IInspectable_AddRef( (IInspectable *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI asym_provider_AddRef( IAsymmetricKeyAlgorithmProvider *iface )
++{
++    return InterlockedIncrement( &impl_from_IAsymmetricKeyAlgorithmProvider( iface )->ref );
++}
++
++static ULONG WINAPI asym_provider_Release( IAsymmetricKeyAlgorithmProvider *iface )
++{
++    struct asym_provider *impl = impl_from_IAsymmetricKeyAlgorithmProvider( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref) free( impl );
++    return ref;
++}
++
++static HRESULT WINAPI asym_provider_GetIids( IAsymmetricKeyAlgorithmProvider *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI asym_provider_GetRuntimeClassName( IAsymmetricKeyAlgorithmProvider *iface, HSTRING *name )
++{
++    return WindowsCreateString( L"Windows.Security.Cryptography.Core.AsymmetricKeyAlgorithmProvider", 64, name );
++}
++static HRESULT WINAPI asym_provider_GetTrustLevel( IAsymmetricKeyAlgorithmProvider *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI asym_provider_get_AlgorithmName( IAsymmetricKeyAlgorithmProvider *iface, HSTRING *value )
++{
++    const WCHAR *name = asym_algorithms[impl_from_IAsymmetricKeyAlgorithmProvider( iface )->index].name;
++    return WindowsCreateString( name, wcslen( name ), value );
++}
++
++static HRESULT create_key_pair( UINT32 index, UINT32 bits, ICryptographicKey **value )
++{
++    const WCHAR *alg = asym_algorithms[index].bcrypt ? asym_algorithms[index].bcrypt : ecdsa_algorithm( bits );
++    struct key *key;
++    NTSTATUS status;
++    HRESULT hr;
++
++    *value = NULL;
++    if (FAILED(hr = asym_key_create( index, alg, &key ))) return hr;
++    if ((status = BCryptGenerateKeyPair( key->alg, &key->handle, bits, 0 )) ||
++        (status = BCryptFinalizeKeyPair( key->handle, 0 )))
++    {
++        WARN( "generating a %u bit %s key failed, status %#lx.\n", bits, debugstr_w( alg ), status );
++        asym_key_free( key );
++        return status_to_hr( status );
++    }
++    key->has_private = TRUE;
++    key->bits = bits;
++    *value = &key->ICryptographicKey_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI asym_provider_CreateKeyPair( IAsymmetricKeyAlgorithmProvider *iface, UINT32 bits, ICryptographicKey **value )
++{
++    TRACE( "iface %p, bits %u, value %p.\n", iface, bits, value );
++    return create_key_pair( impl_from_IAsymmetricKeyAlgorithmProvider( iface )->index, bits, value );
++}
++
++/* imports a bcrypt blob; alg_name NULL picks the ECDSA curve from the blob */
++static HRESULT import_blob( UINT32 index, const WCHAR *type, const BYTE *data, ULONG len, BOOL private, ICryptographicKey **value )
++{
++    const WCHAR *alg = asym_algorithms[index].bcrypt;
++    struct key *key;
++    NTSTATUS status;
++    HRESULT hr;
++
++    if (!alg)
++    {
++        const BCRYPT_ECCKEY_BLOB *ecc = (const BCRYPT_ECCKEY_BLOB *)data;
++        if (len < sizeof(*ecc)) return E_INVALIDARG;
++        alg = ecdsa_algorithm( ecc->cbKey == 66 ? 521 : ecc->cbKey * 8 );
++    }
++    if (FAILED(hr = asym_key_create( index, alg, &key ))) return hr;
++    if ((status = BCryptImportKeyPair( key->alg, NULL, type, &key->handle, (BYTE *)data, len, 0 )))
++    {
++        WARN( "importing %s failed, status %#lx.\n", debugstr_w( type ), status );
++        asym_key_free( key );
++        return status_to_hr( status );
++    }
++    key->has_private = private;
++    asym_key_size( key );
++    *value = &key->ICryptographicKey_iface;
++    return S_OK;
++}
++
++static HRESULT decode_object( const char *type, const BYTE *data, ULONG len, void *out, ULONG *out_len )
++{
++    if (!CryptDecodeObjectEx( X509_ASN_ENCODING, type, data, len, CRYPT_DECODE_ALLOC_FLAG, NULL, out, out_len ))
++        return E_INVALIDARG;
++    return S_OK;
++}
++
++static HRESULT import_rsa_capi_public( UINT32 index, const BYTE *capi, ULONG capi_len, ICryptographicKey **value )
++{
++    BYTE *blob;
++    ULONG len;
++    HRESULT hr;
++
++    if (FAILED(hr = rsa_capi_public_to_bcrypt( capi, capi_len, &blob, &len ))) return hr;
++    hr = import_blob( index, BCRYPT_RSAPUBLIC_BLOB, blob, len, FALSE, value );
++    free( blob );
++    return hr;
++}
++
++static HRESULT WINAPI asym_provider_ImportKeyPairWithBlobType( IAsymmetricKeyAlgorithmProvider *iface, IBuffer *buffer,
++                                                               CryptographicPrivateKeyBlobType type, ICryptographicKey **value )
++{
++    UINT32 index = impl_from_IAsymmetricKeyAlgorithmProvider( iface )->index, len;
++    BOOL rsa = asym_is_rsa( index );
++    const BYTE *pkcs1;
++    ULONG pkcs1_len, capi_len;
++    BYTE *data, *capi;
++    HRESULT hr;
++
++    TRACE( "iface %p, buffer %p, type %d, value %p.\n", iface, buffer, type, value );
++    *value = NULL;
++    if (FAILED(hr = buffer_bytes( buffer, &data, &len ))) return hr;
++
++    switch (type)
++    {
++    case CryptographicPrivateKeyBlobType_BCryptPrivateKey:
++    case CryptographicPrivateKeyBlobType_BCryptEccFullPrivateKey:
++        return import_blob( index, rsa ? BCRYPT_RSAPRIVATE_BLOB : asym_algorithms[index].kind == ASYM_ECDSA ?
++                            BCRYPT_ECCPRIVATE_BLOB : BCRYPT_DSA_PRIVATE_BLOB, data, len, TRUE, value );
++    case CryptographicPrivateKeyBlobType_Capi1PrivateKey:
++        if (!rsa) return E_INVALIDARG;
++        return import_blob( index, LEGACY_RSAPRIVATE_BLOB, data, len, TRUE, value );
++    case CryptographicPrivateKeyBlobType_Pkcs8RawPrivateKeyInfo:
++    case CryptographicPrivateKeyBlobType_Pkcs1RsaPrivateKey:
++        if (!rsa)
++        {
++            FIXME( "PKCS private keys are only supported for RSA.\n" );
++            return E_NOTIMPL;
++        }
++        pkcs1 = data;
++        pkcs1_len = len;
++        if (type == CryptographicPrivateKeyBlobType_Pkcs8RawPrivateKeyInfo && !pkcs8_rsa_key( data, len, &pkcs1, &pkcs1_len ))
++            return E_INVALIDARG;
++        if (FAILED(hr = decode_object( PKCS_RSA_PRIVATE_KEY, pkcs1, pkcs1_len, &capi, &capi_len ))) return hr;
++        hr = import_blob( index, LEGACY_RSAPRIVATE_BLOB, capi, capi_len, TRUE, value );
++        SecureZeroMemory( capi, capi_len );
++        LocalFree( capi );
++        return hr;
++    }
++    return E_INVALIDARG;
++}
++
++static HRESULT WINAPI asym_provider_ImportDefaultPrivateKeyBlob( IAsymmetricKeyAlgorithmProvider *iface, IBuffer *buffer,
++                                                                 ICryptographicKey **value )
++{
++    return asym_provider_ImportKeyPairWithBlobType( iface, buffer, CryptographicPrivateKeyBlobType_Pkcs8RawPrivateKeyInfo, value );
++}
++
++static HRESULT WINAPI asym_provider_ImportPublicKeyWithBlobType( IAsymmetricKeyAlgorithmProvider *iface, IBuffer *buffer,
++                                                                 CryptographicPublicKeyBlobType type, ICryptographicKey **value )
++{
++    UINT32 index = impl_from_IAsymmetricKeyAlgorithmProvider( iface )->index, len, i;
++    BOOL rsa = asym_is_rsa( index );
++    CERT_PUBLIC_KEY_INFO *info;
++    ULONG info_len, capi_len;
++    BYTE *data, *capi;
++    HRESULT hr;
++
++    TRACE( "iface %p, buffer %p, type %d, value %p.\n", iface, buffer, type, value );
++    *value = NULL;
++    if (FAILED(hr = buffer_bytes( buffer, &data, &len ))) return hr;
++
++    switch (type)
++    {
++    case CryptographicPublicKeyBlobType_BCryptPublicKey:
++    case CryptographicPublicKeyBlobType_BCryptEccFullPublicKey:
++        return import_blob( index, BCRYPT_PUBLIC_KEY_BLOB, data, len, FALSE, value );
++    case CryptographicPublicKeyBlobType_Capi1PublicKey:
++        if (!rsa) return E_INVALIDARG;
++        return import_rsa_capi_public( index, data, len, value );
++    case CryptographicPublicKeyBlobType_Pkcs1RsaPublicKey:
++        if (!rsa) return E_INVALIDARG;
++        if (FAILED(hr = decode_object( RSA_CSP_PUBLICKEYBLOB, data, len, &capi, &capi_len ))) return hr;
++        hr = import_rsa_capi_public( index, capi, capi_len, value );
++        LocalFree( capi );
++        return hr;
++    case CryptographicPublicKeyBlobType_X509SubjectPublicKeyInfo:
++        if (FAILED(hr = decode_object( X509_PUBLIC_KEY_INFO, data, len, &info, &info_len ))) return hr;
++        if (rsa && !strcmp( info->Algorithm.pszObjId, szOID_RSA_RSA ))
++        {
++            if (SUCCEEDED(hr = decode_object( RSA_CSP_PUBLICKEYBLOB, info->PublicKey.pbData, info->PublicKey.cbData,
++                                              &capi, &capi_len )))
++            {
++                hr = import_rsa_capi_public( index, capi, capi_len, value );
++                LocalFree( capi );
++            }
++        }
++        else if (asym_algorithms[index].kind == ASYM_ECDSA && !strcmp( info->Algorithm.pszObjId, szOID_ECC_PUBLIC_KEY ))
++        {
++            BCRYPT_ECCKEY_BLOB *ecc;
++            hr = E_INVALIDARG;
++            for (i = 0; i < ARRAY_SIZE(curves); i++)
++            {
++                ULONG size = (curves[i].bits + 7) / 8;
++                if (info->Algorithm.Parameters.cbData != curves[i].oid_len ||
++                    memcmp( info->Algorithm.Parameters.pbData, curves[i].oid, curves[i].oid_len )) continue;
++                if (info->PublicKey.cbData != 1 + 2 * size || info->PublicKey.pbData[0] != 0x04) break;
++                if (!(ecc = malloc( sizeof(*ecc) + 2 * size ))) { hr = E_OUTOFMEMORY; break; }
++                ecc->dwMagic = curves[i].magic;
++                ecc->cbKey = size;
++                memcpy( ecc + 1, info->PublicKey.pbData + 1, 2 * size );
++                hr = import_blob( index, BCRYPT_ECCPUBLIC_BLOB, (BYTE *)ecc, sizeof(*ecc) + 2 * size, FALSE, value );
++                free( ecc );
++                break;
++            }
++        }
++        else
++        {
++            FIXME( "SubjectPublicKeyInfo with %s is not supported for %s.\n", debugstr_a( info->Algorithm.pszObjId ),
++                   debugstr_w( asym_algorithms[index].name ) );
++            hr = E_INVALIDARG;
++        }
++        LocalFree( info );
++        return hr;
++    }
++    return E_INVALIDARG;
++}
++
++static HRESULT WINAPI asym_provider_ImportDefaultPublicKeyBlob( IAsymmetricKeyAlgorithmProvider *iface, IBuffer *buffer,
++                                                                ICryptographicKey **value )
++{
++    return asym_provider_ImportPublicKeyWithBlobType( iface, buffer, CryptographicPublicKeyBlobType_X509SubjectPublicKeyInfo, value );
++}
++
++static const IAsymmetricKeyAlgorithmProviderVtbl asym_provider_vtbl =
++{
++    asym_provider_QueryInterface, asym_provider_AddRef, asym_provider_Release, asym_provider_GetIids,
++    asym_provider_GetRuntimeClassName, asym_provider_GetTrustLevel,
++    asym_provider_get_AlgorithmName, asym_provider_CreateKeyPair, asym_provider_ImportDefaultPrivateKeyBlob,
++    asym_provider_ImportKeyPairWithBlobType, asym_provider_ImportDefaultPublicKeyBlob, asym_provider_ImportPublicKeyWithBlobType,
++};
++
++DEFINE_IINSPECTABLE( asym_provider2, IAsymmetricKeyAlgorithmProvider2, struct asym_provider, IAsymmetricKeyAlgorithmProvider_iface )
++
++static HRESULT WINAPI asym_provider2_CreateKeyPairWithCurveName( IAsymmetricKeyAlgorithmProvider2 *iface, HSTRING curve,
++                                                                 ICryptographicKey **value )
++{
++    static const struct { const WCHAR *name; UINT32 bits; } names[] =
++    {
++        { L"NIST_P256", 256 }, { L"SECP256R1", 256 }, { L"NIST_P384", 384 }, { L"SECP384R1", 384 },
++        { L"NIST_P521", 521 }, { L"SECP521R1", 521 },
++    };
++    struct asym_provider *impl = impl_from_IAsymmetricKeyAlgorithmProvider2( iface );
++    const WCHAR *name = WindowsGetStringRawBuffer( curve, NULL );
++    UINT32 i;
++
++    TRACE( "iface %p, curve %s, value %p.\n", iface, debugstr_hstring( curve ), value );
++    *value = NULL;
++    if (asym_algorithms[impl->index].kind != ASYM_ECDSA) return E_INVALIDARG;
++    for (i = 0; i < ARRAY_SIZE(names); i++)
++        if (!wcsicmp( name, names[i].name )) return create_key_pair( impl->index, names[i].bits, value );
++    FIXME( "curve %s is not supported.\n", debugstr_w( name ) );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI asym_provider2_CreateKeyPairWithCurveParameters( IAsymmetricKeyAlgorithmProvider2 *iface, UINT32 size,
++                                                                       BYTE *parameters, ICryptographicKey **value )
++{
++    FIXME( "iface %p, size %u, parameters %p, value %p: custom curves are not supported.\n", iface, size, parameters, value );
++    *value = NULL;
++    return E_NOTIMPL;
++}
++
++static const IAsymmetricKeyAlgorithmProvider2Vtbl asym_provider2_vtbl =
++{
++    asym_provider2_QueryInterface, asym_provider2_AddRef, asym_provider2_Release, asym_provider2_GetIids,
++    asym_provider2_GetRuntimeClassName, asym_provider2_GetTrustLevel,
++    asym_provider2_CreateKeyPairWithCurveName, asym_provider2_CreateKeyPairWithCurveParameters,
++};
++
++static HRESULT WINAPI asym_statics_OpenAlgorithm( void *iface, HSTRING algorithm, IAsymmetricKeyAlgorithmProvider **value )
++{
++    const WCHAR *name = WindowsGetStringRawBuffer( algorithm, NULL );
++    struct asym_provider *provider;
++    UINT32 i;
++
++    TRACE( "iface %p, algorithm %s, value %p.\n", iface, debugstr_hstring( algorithm ), value );
++
++    *value = NULL;
++    for (i = 0; i < ARRAY_SIZE(asym_algorithms); i++) if (!wcscmp( name, asym_algorithms[i].name )) break;
++    if (i == ARRAY_SIZE(asym_algorithms)) return E_INVALIDARG;
++    if (!(provider = calloc( 1, sizeof(*provider) ))) return E_OUTOFMEMORY;
++    provider->IAsymmetricKeyAlgorithmProvider_iface.lpVtbl = &asym_provider_vtbl;
++    provider->IAsymmetricKeyAlgorithmProvider2_iface.lpVtbl = &asym_provider2_vtbl;
++    provider->ref = 1;
++    provider->index = i;
++    *value = &provider->IAsymmetricKeyAlgorithmProvider_iface;
++    return S_OK;
++}
++
++static const void *const asym_statics_vtbl[] =
++{
++    sym_provider_QueryInterface, sym_static_AddRef, sym_static_Release, sym_GetIids, sym_static_GetRuntimeClassName, sym_GetTrustLevel,
++    asym_statics_OpenAlgorithm,
++};
++
++static struct sym_factory asym_provider_factory =
++{
++    { &sym_factory_vtbl }, { asym_statics_vtbl }, { &IID_IAsymmetricKeyAlgorithmProviderStatics },
++};
++IActivationFactory *asymmetric_provider_factory = &asym_provider_factory.IActivationFactory_iface;
++
++/* AsymmetricAlgorithmNames: one string property each, in the order of the asym_algorithms table */
++static HRESULT asym_name_property( UINT32 index, HSTRING *value )
++{
++    if (!value) return E_POINTER;
++    return WindowsCreateString( asym_algorithms[index].name, wcslen( asym_algorithms[index].name ), value );
++}
++
++#define ASYM_NAME_PROPERTY( n ) static HRESULT WINAPI asym_names_get_##n( void *iface, HSTRING *value ) { return asym_name_property( n, value ); }
++ASYM_NAME_PROPERTY( 0 ) ASYM_NAME_PROPERTY( 1 ) ASYM_NAME_PROPERTY( 2 ) ASYM_NAME_PROPERTY( 3 ) ASYM_NAME_PROPERTY( 4 )
++ASYM_NAME_PROPERTY( 5 ) ASYM_NAME_PROPERTY( 6 ) ASYM_NAME_PROPERTY( 7 ) ASYM_NAME_PROPERTY( 8 ) ASYM_NAME_PROPERTY( 9 )
++ASYM_NAME_PROPERTY( 10 ) ASYM_NAME_PROPERTY( 11 ) ASYM_NAME_PROPERTY( 12 ) ASYM_NAME_PROPERTY( 13 ) ASYM_NAME_PROPERTY( 14 )
++ASYM_NAME_PROPERTY( 15 ) ASYM_NAME_PROPERTY( 16 ) ASYM_NAME_PROPERTY( 17 ) ASYM_NAME_PROPERTY( 18 ) ASYM_NAME_PROPERTY( 19 )
++ASYM_NAME_PROPERTY( 20 )
++
++static const void *const asym_names_vtbl[] =
++{
++    sym_names_QueryInterface, sym_static_AddRef, sym_static_Release, sym_GetIids, sym_static_GetRuntimeClassName, sym_GetTrustLevel,
++    asym_names_get_0, asym_names_get_1, asym_names_get_2, asym_names_get_3, asym_names_get_4, asym_names_get_5,
++    asym_names_get_6, asym_names_get_7, asym_names_get_8, asym_names_get_9, asym_names_get_10, asym_names_get_11,
++    asym_names_get_12, asym_names_get_13, asym_names_get_14, asym_names_get_15, asym_names_get_16, asym_names_get_17,
++};
++
++static const void *const asym_names2_vtbl[] =
++{
++    sym_static2_QueryInterface, sym_static_AddRef, sym_static_Release, sym_GetIids, sym_static_GetRuntimeClassName, sym_GetTrustLevel,
++    asym_names_get_18, asym_names_get_19, asym_names_get_20,
++};
++
++static struct sym_factory asym_names_factory =
++{
++    { &sym_factory_vtbl }, { asym_names_vtbl, asym_names2_vtbl },
++    { &IID_IAsymmetricAlgorithmNamesStatics, &IID_IAsymmetricAlgorithmNamesStatics2 },
++};
++IActivationFactory *asymmetric_names_factory = &asym_names_factory.IActivationFactory_iface;
+diff --git a/dlls/cryptowinrt/symmetric.idl b/dlls/cryptowinrt/symmetric.idl
+--- a/dlls/cryptowinrt/symmetric.idl
++++ b/dlls/cryptowinrt/symmetric.idl
+@@ -239,3 +239,118 @@
+ 
+ }
+ 
++
++/* generated by scripts/winmd2idl.py: Windows.Security.Cryptography.Core.AsymmetricKeyAlgorithmProvider and AsymmetricAlgorithmNames */
++
++namespace Windows.Security.Cryptography.Core {
++    runtimeclass AsymmetricAlgorithmNames;
++    runtimeclass AsymmetricKeyAlgorithmProvider;
++    interface IAsymmetricAlgorithmNamesStatics;
++    interface IAsymmetricAlgorithmNamesStatics2;
++    interface IAsymmetricKeyAlgorithmProvider;
++    interface IAsymmetricKeyAlgorithmProvider2;
++    interface IAsymmetricKeyAlgorithmProviderStatics;
++}
++
++namespace Windows.Security.Cryptography.Core {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Security.Cryptography.Core.AsymmetricAlgorithmNames),
++        uuid(caf6fce4-67c0-46aa-84f9-752e77449f9b)
++    ]
++    interface IAsymmetricAlgorithmNamesStatics : IInspectable
++    {
++        [propget] HRESULT RsaPkcs1([out, retval] HSTRING *value);
++        [propget] HRESULT RsaOaepSha1([out, retval] HSTRING *value);
++        [propget] HRESULT RsaOaepSha256([out, retval] HSTRING *value);
++        [propget] HRESULT RsaOaepSha384([out, retval] HSTRING *value);
++        [propget] HRESULT RsaOaepSha512([out, retval] HSTRING *value);
++        [propget] HRESULT EcdsaP256Sha256([out, retval] HSTRING *value);
++        [propget] HRESULT EcdsaP384Sha384([out, retval] HSTRING *value);
++        [propget] HRESULT EcdsaP521Sha512([out, retval] HSTRING *value);
++        [propget] HRESULT DsaSha1([out, retval] HSTRING *value);
++        [propget] HRESULT DsaSha256([out, retval] HSTRING *value);
++        [propget] HRESULT RsaSignPkcs1Sha1([out, retval] HSTRING *value);
++        [propget] HRESULT RsaSignPkcs1Sha256([out, retval] HSTRING *value);
++        [propget] HRESULT RsaSignPkcs1Sha384([out, retval] HSTRING *value);
++        [propget] HRESULT RsaSignPkcs1Sha512([out, retval] HSTRING *value);
++        [propget] HRESULT RsaSignPssSha1([out, retval] HSTRING *value);
++        [propget] HRESULT RsaSignPssSha256([out, retval] HSTRING *value);
++        [propget] HRESULT RsaSignPssSha384([out, retval] HSTRING *value);
++        [propget] HRESULT RsaSignPssSha512([out, retval] HSTRING *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Security.Cryptography.Core.AsymmetricAlgorithmNames),
++        uuid(f141c0d6-4bff-4f23-ba66-6045b137d5df)
++    ]
++    interface IAsymmetricAlgorithmNamesStatics2 : IInspectable
++    {
++        [propget] HRESULT EcdsaSha256([out, retval] HSTRING *value);
++        [propget] HRESULT EcdsaSha384([out, retval] HSTRING *value);
++        [propget] HRESULT EcdsaSha512([out, retval] HSTRING *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Security.Cryptography.Core.AsymmetricKeyAlgorithmProvider),
++        uuid(e8d2ff37-6259-4e88-b7e0-94191fde699e)
++    ]
++    interface IAsymmetricKeyAlgorithmProvider : IInspectable
++    {
++        [propget] HRESULT AlgorithmName([out, retval] HSTRING *value);
++        HRESULT CreateKeyPair([in] UINT32 keySize, [out, retval] Windows.Security.Cryptography.Core.CryptographicKey * *value);
++        [overload("ImportKeyPair")] HRESULT ImportDefaultPrivateKeyBlob([in] Windows.Storage.Streams.IBuffer * keyBlob, [out, retval] Windows.Security.Cryptography.Core.CryptographicKey * *value);
++        [overload("ImportKeyPair")] HRESULT ImportKeyPairWithBlobType([in] Windows.Storage.Streams.IBuffer * keyBlob, [in] Windows.Security.Cryptography.Core.CryptographicPrivateKeyBlobType BlobType, [out, retval] Windows.Security.Cryptography.Core.CryptographicKey * *value);
++        [overload("ImportPublicKey")] HRESULT ImportDefaultPublicKeyBlob([in] Windows.Storage.Streams.IBuffer * keyBlob, [out, retval] Windows.Security.Cryptography.Core.CryptographicKey * *value);
++        [overload("ImportPublicKey")] HRESULT ImportPublicKeyWithBlobType([in] Windows.Storage.Streams.IBuffer * keyBlob, [in] Windows.Security.Cryptography.Core.CryptographicPublicKeyBlobType BlobType, [out, retval] Windows.Security.Cryptography.Core.CryptographicKey * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Security.Cryptography.Core.AsymmetricKeyAlgorithmProvider),
++        uuid(4e322a7e-7c4d-4997-ac4f-1b848b36306e)
++    ]
++    interface IAsymmetricKeyAlgorithmProvider2 : IInspectable
++    {
++        HRESULT CreateKeyPairWithCurveName([in] HSTRING curveName, [out, retval] Windows.Security.Cryptography.Core.CryptographicKey * *value);
++        HRESULT CreateKeyPairWithCurveParameters([in] UINT32 __parametersSize, [in, size_is(__parametersSize)] BYTE *parameters, [out, retval] Windows.Security.Cryptography.Core.CryptographicKey * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Security.Cryptography.Core.AsymmetricKeyAlgorithmProvider),
++        uuid(425bde18-a7f3-47a6-a8d2-c48d6033a65c)
++    ]
++    interface IAsymmetricKeyAlgorithmProviderStatics : IInspectable
++    {
++        HRESULT OpenAlgorithm([in] HSTRING algorithm, [out, retval] Windows.Security.Cryptography.Core.AsymmetricKeyAlgorithmProvider * *value);
++    }
++
++}
++
++namespace Windows.Security.Cryptography.Core {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        static(Windows.Security.Cryptography.Core.IAsymmetricAlgorithmNamesStatics, Windows.Foundation.UniversalApiContract, 1.0),
++        static(Windows.Security.Cryptography.Core.IAsymmetricAlgorithmNamesStatics2, Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass AsymmetricAlgorithmNames
++    {
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        static(Windows.Security.Cryptography.Core.IAsymmetricKeyAlgorithmProviderStatics, Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass AsymmetricKeyAlgorithmProvider
++    {
++        [default] interface Windows.Security.Cryptography.Core.IAsymmetricKeyAlgorithmProvider;
++        [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Security.Cryptography.Core.IAsymmetricKeyAlgorithmProvider2;
++    }
++
++}
++
+diff --git a/dlls/kernelbase/version.c b/dlls/kernelbase/version.c
+--- a/dlls/kernelbase/version.c
++++ b/dlls/kernelbase/version.c
+@@ -1561,7 +1561,7 @@
+ }
+ WINE_PACKAGE_INFO;
+ 
+-static struct
++struct package
+ {
+     INIT_ONCE once;
+     BOOL valid;
+@@ -1575,8 +1575,9 @@
+     UINT32 arch;
+     PACKAGE_VERSION version;
+     BOOL full_trust;   /* a desktop app in a package (EntryPoint Windows.FullTrustApplication) */
+-}
+-current_package = { INIT_ONCE_STATIC_INIT };
++};
++
++static struct package current_package = { INIT_ONCE_STATIC_INIT };
+ 
+ static BOOL manifest_attr( const char *tag, const char *attr, WCHAR *out, UINT32 out_len )
+ {
+@@ -1671,7 +1672,8 @@
+     out[13] = 0;
+ }
+ 
+-static BOOL CALLBACK init_current_package( INIT_ONCE *once, void *param, void **context )
++/* the package of an executable: its manifest is in the executable's directory or one above it */
++static void load_package( const WCHAR *exe, struct package *pkg )
+ {
+     WCHAR manifest_path[MAX_PATH], arch_str[32], version_str[64], app_id[64] = L"App", *p;
+     char *data = NULL, *identity, *tag_end, *app;
+@@ -1680,8 +1682,8 @@
+     DWORD len;
+     UINT32 i;
+ 
+-    len = GetModuleFileNameW( NULL, manifest_path, MAX_PATH );
+-    if (!len || len >= MAX_PATH) return TRUE;
++    if (wcslen( exe ) >= MAX_PATH) return;
++    wcscpy( manifest_path, exe );
+     /* the package root is the nearest directory above the executable with the manifest: the executable can be in
+      * a subfolder (Gears of War 4's GearGame\Binaries\UWP64\GearGame.exe) */
+     file = INVALID_HANDLE_VALUE;
+@@ -1689,18 +1691,18 @@
+     {
+         p[0] = 0; /* the directory, without its trailing separator */
+         if (wcslen( manifest_path ) + 18 >= MAX_PATH) break;
+-        wcscpy( current_package.path, manifest_path );
++        wcscpy( pkg->path, manifest_path );
+         wcscat( manifest_path, L"\\AppxManifest.xml" );
+         file = CreateFileW( manifest_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
+         if ((p = wcsrchr( manifest_path, '\\' ))) p[0] = 0;   /* back to the directory */
+         if (file == INVALID_HANDLE_VALUE) continue;
+-        TRACE( "package manifest in %s.\n", debugstr_w(current_package.path) );
++        TRACE( "package manifest in %s.\n", debugstr_w(pkg->path) );
+     }
+-    if (file == INVALID_HANDLE_VALUE) return TRUE;
++    if (file == INVALID_HANDLE_VALUE) return;
+     if (!GetFileSizeEx( file, &size ) || size.QuadPart > 1024 * 1024 || !(data = HeapAlloc( GetProcessHeap(), 0, size.QuadPart + 1 )))
+     {
+         CloseHandle( file );
+-        return TRUE;
++        return;
+     }
+     if (!ReadFile( file, data, size.QuadPart, &len, NULL )) len = 0;
+     CloseHandle( file );
+@@ -1710,28 +1712,28 @@
+     if (!(tag_end = strchr( identity, '>' ))) goto done;
+     *tag_end = 0;
+ 
+-    if (!manifest_attr( identity, "Name", current_package.name, ARRAY_SIZE(current_package.name) )) goto done;
+-    if (!manifest_attr( identity, "Publisher", current_package.publisher, ARRAY_SIZE(current_package.publisher) )) goto done;
++    if (!manifest_attr( identity, "Name", pkg->name, ARRAY_SIZE(pkg->name) )) goto done;
++    if (!manifest_attr( identity, "Publisher", pkg->publisher, ARRAY_SIZE(pkg->publisher) )) goto done;
+     if (!manifest_attr( identity, "Version", version_str, ARRAY_SIZE(version_str) )) goto done;
+     if (!manifest_attr( identity, "ProcessorArchitecture", arch_str, ARRAY_SIZE(arch_str) )) wcscpy( arch_str, L"neutral" );
+ 
+     {
+         WCHAR *q = version_str;
+-        current_package.version.Major = wcstoul( q, &q, 10 );
+-        if (*q == '.') current_package.version.Minor = wcstoul( q + 1, &q, 10 );
+-        if (*q == '.') current_package.version.Build = wcstoul( q + 1, &q, 10 );
+-        if (*q == '.') current_package.version.Revision = wcstoul( q + 1, &q, 10 );
++        pkg->version.Major = wcstoul( q, &q, 10 );
++        if (*q == '.') pkg->version.Minor = wcstoul( q + 1, &q, 10 );
++        if (*q == '.') pkg->version.Build = wcstoul( q + 1, &q, 10 );
++        if (*q == '.') pkg->version.Revision = wcstoul( q + 1, &q, 10 );
+     }
+-    current_package.arch = !wcsicmp( arch_str, L"x64" ) ? PROCESSOR_ARCHITECTURE_AMD64 :
++    pkg->arch = !wcsicmp( arch_str, L"x64" ) ? PROCESSOR_ARCHITECTURE_AMD64 :
+                            !wcsicmp( arch_str, L"x86" ) ? PROCESSOR_ARCHITECTURE_INTEL :
+                            !wcsicmp( arch_str, L"arm" ) ? PROCESSOR_ARCHITECTURE_ARM :
+                            !wcsicmp( arch_str, L"arm64" ) ? PROCESSOR_ARCHITECTURE_ARM64 : PROCESSOR_ARCHITECTURE_NEUTRAL;
+ 
+-    compute_publisher_id( current_package.publisher, current_package.publisher_id );
++    compute_publisher_id( pkg->publisher, pkg->publisher_id );
+ 
+-    swprintf( current_package.family, ARRAY_SIZE(current_package.family), L"%s_%s", current_package.name, current_package.publisher_id );
+-    swprintf( current_package.full, ARRAY_SIZE(current_package.full), L"%s_%s_%s__%s", current_package.name, version_str,
+-              arch_str, current_package.publisher_id );
++    swprintf( pkg->family, ARRAY_SIZE(pkg->family), L"%s_%s", pkg->name, pkg->publisher_id );
++    swprintf( pkg->full, ARRAY_SIZE(pkg->full), L"%s_%s_%s__%s", pkg->name, version_str,
++              arch_str, pkg->publisher_id );
+ 
+     if ((app = strstr( tag_end + 1, "<Application " )) && (tag_end = strchr( app, '>' )))
+     {
+@@ -1741,18 +1743,46 @@
+         manifest_attr( app, "Id", app_id, ARRAY_SIZE(app_id) );
+         if (manifest_attr( app, "EntryPoint", entry_point, ARRAY_SIZE(entry_point) ) &&
+             !wcsicmp( entry_point, L"Windows.FullTrustApplication" ))
+-            current_package.full_trust = TRUE;
++            pkg->full_trust = TRUE;
+     }
+-    swprintf( current_package.app_user_model_id, ARRAY_SIZE(current_package.app_user_model_id), L"%s!%s",
+-              current_package.family, app_id );
+-    current_package.valid = TRUE;
+-    TRACE( "package %s, family %s, path %s\n", debugstr_w(current_package.full), debugstr_w(current_package.family),
+-           debugstr_w(current_package.path) );
++    swprintf( pkg->app_user_model_id, ARRAY_SIZE(pkg->app_user_model_id), L"%s!%s",
++              pkg->family, app_id );
++    pkg->valid = TRUE;
++    TRACE( "package %s, family %s, path %s\n", debugstr_w(pkg->full), debugstr_w(pkg->family),
++           debugstr_w(pkg->path) );
+ done:
+     HeapFree( GetProcessHeap(), 0, data );
++}
++
++static BOOL CALLBACK init_current_package( INIT_ONCE *once, void *param, void **context )
++{
++    WCHAR exe[MAX_PATH];
++    DWORD len = GetModuleFileNameW( NULL, exe, MAX_PATH );
++
++    if (len && len < MAX_PATH) load_package( exe, &current_package );
+     return TRUE;
+ }
+ 
++static BOOL get_current_package(void);
++
++/* the package of another process, from its executable's path */
++static BOOL get_process_package( HANDLE process, struct package *pkg )
++{
++    WCHAR exe[MAX_PATH];
++    DWORD len = ARRAY_SIZE(exe);
++
++    if (!process || process == GetCurrentProcess() || GetProcessId( process ) == GetCurrentProcessId())
++    {
++        if (!get_current_package()) return FALSE;
++        *pkg = current_package;
++        return TRUE;
++    }
++    memset( pkg, 0, sizeof(*pkg) );
++    if (!QueryFullProcessImageNameW( process, 0, exe, &len )) return FALSE;
++    load_package( exe, pkg );
++    return pkg->valid;
++}
++
+ static BOOL get_current_package(void)
+ {
+     InitOnceExecuteOnce( &current_package.once, init_current_package, NULL, NULL );
+@@ -2013,8 +2043,15 @@
+  */
+ LONG WINAPI /* DECLSPEC_HOTPATCH */ GetPackageFullName( HANDLE process, UINT32 *length, WCHAR *name )
+ {
+-    FIXME( "(%p %p %p): stub\n", process, length, name );
+-    return APPMODEL_ERROR_NO_PACKAGE;
++    struct package *pkg;
++    LONG ret;
++
++    TRACE( "(%p %p %p)\n", process, length, name );
++    if (!length) return ERROR_INVALID_PARAMETER;
++    if (!(pkg = HeapAlloc( GetProcessHeap(), 0, sizeof(*pkg) ))) return ERROR_OUTOFMEMORY;
++    ret = get_process_package( process, pkg ) ? return_package_string( pkg->full, length, name ) : APPMODEL_ERROR_NO_PACKAGE;
++    HeapFree( GetProcessHeap(), 0, pkg );
++    return ret;
+ }
+ 
+ 
+@@ -2023,8 +2060,15 @@
+  */
+ LONG WINAPI /* DECLSPEC_HOTPATCH */ GetPackageFamilyName( HANDLE process, UINT32 *length, WCHAR *name )
+ {
+-    FIXME( "(%p %p %p): stub\n", process, length, name );
+-    return APPMODEL_ERROR_NO_PACKAGE;
++    struct package *pkg;
++    LONG ret;
++
++    TRACE( "(%p %p %p)\n", process, length, name );
++    if (!length) return ERROR_INVALID_PARAMETER;
++    if (!(pkg = HeapAlloc( GetProcessHeap(), 0, sizeof(*pkg) ))) return ERROR_OUTOFMEMORY;
++    ret = get_process_package( process, pkg ) ? return_package_string( pkg->family, length, name ) : APPMODEL_ERROR_NO_PACKAGE;
++    HeapFree( GetProcessHeap(), 0, pkg );
++    return ret;
+ }
+ 
+ /***********************************************************************
+diff --git a/dlls/msxml3/xbl_fake.c b/dlls/msxml3/xbl_fake.c
+--- a/dlls/msxml3/xbl_fake.c
++++ b/dlls/msxml3/xbl_fake.c
+@@ -469,6 +469,22 @@
+         memcpy( sb.data, png, sizeof(png) );
+         sb.len = sizeof(png);
+     }
++    else if (strstr( path, "/gamercard" ))
++    {
++        /* the Windows 8 era gamercard (users/xuid(X)/gamercard): the player's name and gamer picture */
++        static const char pic[] = "https://images-eds-ssl.xboxlive.com/image?url=gamerpic";
++        const char *start = strstr( path, "/users/xuid(" ), *gamertag = name;
++        char who[32];
++
++        route = "gamercard";
++        if (start && sscanf( start, "/users/xuid(%31[0-9])", who ) == 1 && strcmp( who, xuid )) gamertag = "Player";
++        sb_add( &sb, "{\"gamertag\":\"" );
++        json_escape( &sb, gamertag );
++        sb_add( &sb, "\",\"name\":\"\",\"location\":\"\",\"bio\":\"\",\"gamerscore\":0,\"tier\":\"Gold\",\"motto\":\"\","
++                     "\"avatarBodyImagePath\":\"%s&format=png&w=424&h=424\",\"gamerpicSmallImagePath\":\"%s&format=png&w=64&h=64\","
++                     "\"gamerpicLargeImagePath\":\"%s&format=png&w=208&h=208\",\"gamerpicSmallSslImagePath\":\"%s&format=png&w=64&h=64\","
++                     "\"gamerpicLargeSslImagePath\":\"%s&format=png&w=208&h=208\",\"avatarManifest\":\"\"}", pic, pic, pic, pic, pic );
++    }
+     else if (!strncmp( host, "profile.", 8 ))
+     {
+         route = "profile";
+diff --git a/dlls/twinapi.appcore/content_restrictions.c b/dlls/twinapi.appcore/content_restrictions.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/twinapi.appcore/content_restrictions.c
+@@ -0,0 +1,700 @@
++/* WinRT Windows.Media.ContentRestrictions implementation
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++#include "winnls.h"
++#include "roapi.h"
++#define WIDL_using_Windows_Foundation
++#define WIDL_using_Windows_Foundation_Collections
++#define WIDL_using_Windows_Storage_Streams
++#define WIDL_using_Windows_Media_ContentRestrictions
++#include "windows.foundation.h"
++#include "windows.storage.streams.h"
++#include "initguid.h"
++#include "windows.media.contentrestrictions.h"
++#include "wine/iid_once.h"
++#include "wine/winrt_stringvector.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
++
++/* Parental controls (Microsoft family settings). Wine has no family account, so nothing is restricted: every rating
++ * is allowed, content access is granted, and the browse policy has no age limit (or the one the app asked for). */
++
++extern HRESULT completed_object_operation( IUnknown *obj, void **out );   /* extended_execution.c */
++extern HRESULT completed_int_operation( INT32 result, void **out );   /* extended_execution.c */
++
++/* ---- ContentRestrictionsBrowsePolicy ---- */
++
++struct policy
++{
++    IContentRestrictionsBrowsePolicy IContentRestrictionsBrowsePolicy_iface;
++    LONG ref;
++    UINT32 max_age;   /* 0: none */
++};
++
++static inline struct policy *impl_from_IContentRestrictionsBrowsePolicy( IContentRestrictionsBrowsePolicy *iface )
++{
++    return CONTAINING_RECORD( iface, struct policy, IContentRestrictionsBrowsePolicy_iface );
++}
++
++static HRESULT WINAPI policy_QueryInterface( IContentRestrictionsBrowsePolicy *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IContentRestrictionsBrowsePolicy ))
++    {
++        IContentRestrictionsBrowsePolicy_AddRef( (*out = iface) );
++        return S_OK;
++    }
++    if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI policy_AddRef( IContentRestrictionsBrowsePolicy *iface )
++{
++    return InterlockedIncrement( &impl_from_IContentRestrictionsBrowsePolicy( iface )->ref );
++}
++
++static ULONG WINAPI policy_Release( IContentRestrictionsBrowsePolicy *iface )
++{
++    struct policy *impl = impl_from_IContentRestrictionsBrowsePolicy( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref) free( impl );
++    return ref;
++}
++
++static HRESULT WINAPI policy_GetIids( IContentRestrictionsBrowsePolicy *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI policy_GetRuntimeClassName( IContentRestrictionsBrowsePolicy *iface, HSTRING *name )
++{
++    return WindowsCreateString( L"Windows.Media.ContentRestrictions.ContentRestrictionsBrowsePolicy", 65, name );
++}
++
++static HRESULT WINAPI policy_GetTrustLevel( IContentRestrictionsBrowsePolicy *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI policy_get_GeographicRegion( IContentRestrictionsBrowsePolicy *iface, HSTRING *value )
++{
++    WCHAR region[16];
++    int len = GetUserDefaultGeoName( region, ARRAY_SIZE(region) );
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (len <= 1) return WindowsCreateString( L"US", 2, value );
++    return WindowsCreateString( region, len - 1, value );
++}
++
++static HRESULT age_reference( UINT32 age, IReference_UINT32 **value )
++{
++    IPropertyValueStatics *statics;
++    IInspectable *boxed;
++    HSTRING_HEADER header;
++    HSTRING name;
++    HRESULT hr;
++
++    *value = NULL;
++    if (!age) return S_OK;   /* no limit */
++    WindowsCreateStringReference( L"Windows.Foundation.PropertyValue", 32, &header, &name );
++    if (FAILED(hr = RoGetActivationFactory( name, &IID_IPropertyValueStatics, (void **)&statics ))) return hr;
++    hr = IPropertyValueStatics_CreateUInt32( statics, age, &boxed );
++    IPropertyValueStatics_Release( statics );
++    if (FAILED(hr)) return hr;
++    hr = IInspectable_QueryInterface( boxed, &IID_IReference_UINT32, (void **)value );
++    IInspectable_Release( boxed );
++    return hr;
++}
++
++static HRESULT WINAPI policy_get_MaxBrowsableAgeRating( IContentRestrictionsBrowsePolicy *iface, IReference_UINT32 **value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    return age_reference( impl_from_IContentRestrictionsBrowsePolicy( iface )->max_age, value );
++}
++
++static HRESULT WINAPI policy_get_PreferredAgeRating( IContentRestrictionsBrowsePolicy *iface, IReference_UINT32 **value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    return age_reference( impl_from_IContentRestrictionsBrowsePolicy( iface )->max_age, value );
++}
++
++static const struct IContentRestrictionsBrowsePolicyVtbl policy_vtbl =
++{
++    policy_QueryInterface,
++    policy_AddRef,
++    policy_Release,
++    /* IInspectable methods */
++    policy_GetIids,
++    policy_GetRuntimeClassName,
++    policy_GetTrustLevel,
++    /* IContentRestrictionsBrowsePolicy methods */
++    policy_get_GeographicRegion,
++    policy_get_MaxBrowsableAgeRating,
++    policy_get_PreferredAgeRating,
++};
++
++/* ---- RatedContentDescription ---- */
++
++struct description
++{
++    IRatedContentDescription IRatedContentDescription_iface;
++    LONG ref;
++    CRITICAL_SECTION cs;
++    HSTRING id, title;
++    __x_ABI_CWindows_CStorage_CStreams_CIRandomAccessStreamReference *image;
++    RatedContentCategory category;
++    IVector_HSTRING *ratings;
++};
++
++static inline struct description *impl_from_IRatedContentDescription( IRatedContentDescription *iface )
++{
++    return CONTAINING_RECORD( iface, struct description, IRatedContentDescription_iface );
++}
++
++static HRESULT WINAPI description_QueryInterface( IRatedContentDescription *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IRatedContentDescription ))
++    {
++        IRatedContentDescription_AddRef( (*out = iface) );
++        return S_OK;
++    }
++    if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI description_AddRef( IRatedContentDescription *iface )
++{
++    return InterlockedIncrement( &impl_from_IRatedContentDescription( iface )->ref );
++}
++
++static ULONG WINAPI description_Release( IRatedContentDescription *iface )
++{
++    struct description *impl = impl_from_IRatedContentDescription( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        WindowsDeleteString( impl->id );
++        WindowsDeleteString( impl->title );
++        if (impl->image) __x_ABI_CWindows_CStorage_CStreams_CIRandomAccessStreamReference_Release( impl->image );
++        if (impl->ratings) IVector_HSTRING_Release( impl->ratings );
++        impl->cs.DebugInfo->Spare[0] = 0;
++        DeleteCriticalSection( &impl->cs );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI description_GetIids( IRatedContentDescription *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI description_GetRuntimeClassName( IRatedContentDescription *iface, HSTRING *name )
++{
++    return WindowsCreateString( L"Windows.Media.ContentRestrictions.RatedContentDescription", 57, name );
++}
++
++static HRESULT WINAPI description_GetTrustLevel( IRatedContentDescription *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT get_string( struct description *impl, HSTRING *field, HSTRING *value )
++{
++    HRESULT hr;
++    EnterCriticalSection( &impl->cs );
++    hr = WindowsDuplicateString( *field, value );
++    LeaveCriticalSection( &impl->cs );
++    return hr;
++}
++
++static HRESULT put_string( struct description *impl, HSTRING *field, HSTRING value )
++{
++    HSTRING copy, old;
++    HRESULT hr;
++
++    if (FAILED(hr = WindowsDuplicateString( value, &copy ))) return hr;
++    EnterCriticalSection( &impl->cs );
++    old = *field;
++    *field = copy;
++    LeaveCriticalSection( &impl->cs );
++    WindowsDeleteString( old );
++    return S_OK;
++}
++
++static HRESULT WINAPI description_get_Id( IRatedContentDescription *iface, HSTRING *value )
++{
++    struct description *impl = impl_from_IRatedContentDescription( iface );
++    return get_string( impl, &impl->id, value );
++}
++
++static HRESULT WINAPI description_put_Id( IRatedContentDescription *iface, HSTRING value )
++{
++    struct description *impl = impl_from_IRatedContentDescription( iface );
++    TRACE( "iface %p, value %s.\n", iface, debugstr_hstring(value) );
++    return put_string( impl, &impl->id, value );
++}
++
++static HRESULT WINAPI description_get_Title( IRatedContentDescription *iface, HSTRING *value )
++{
++    struct description *impl = impl_from_IRatedContentDescription( iface );
++    return get_string( impl, &impl->title, value );
++}
++
++static HRESULT WINAPI description_put_Title( IRatedContentDescription *iface, HSTRING value )
++{
++    struct description *impl = impl_from_IRatedContentDescription( iface );
++    TRACE( "iface %p, value %s.\n", iface, debugstr_hstring(value) );
++    return put_string( impl, &impl->title, value );
++}
++
++static HRESULT WINAPI description_get_Image( IRatedContentDescription *iface, __x_ABI_CWindows_CStorage_CStreams_CIRandomAccessStreamReference **value )
++{
++    struct description *impl = impl_from_IRatedContentDescription( iface );
++
++    EnterCriticalSection( &impl->cs );
++    if ((*value = impl->image)) __x_ABI_CWindows_CStorage_CStreams_CIRandomAccessStreamReference_AddRef( *value );
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI description_put_Image( IRatedContentDescription *iface, __x_ABI_CWindows_CStorage_CStreams_CIRandomAccessStreamReference *value )
++{
++    struct description *impl = impl_from_IRatedContentDescription( iface );
++    __x_ABI_CWindows_CStorage_CStreams_CIRandomAccessStreamReference *old;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (value) __x_ABI_CWindows_CStorage_CStreams_CIRandomAccessStreamReference_AddRef( value );
++    EnterCriticalSection( &impl->cs );
++    old = impl->image;
++    impl->image = value;
++    LeaveCriticalSection( &impl->cs );
++    if (old) __x_ABI_CWindows_CStorage_CStreams_CIRandomAccessStreamReference_Release( old );
++    return S_OK;
++}
++
++static HRESULT WINAPI description_get_Category( IRatedContentDescription *iface, RatedContentCategory *value )
++{
++    *value = impl_from_IRatedContentDescription( iface )->category;
++    return S_OK;
++}
++
++static HRESULT WINAPI description_put_Category( IRatedContentDescription *iface, RatedContentCategory value )
++{
++    TRACE( "iface %p, value %d.\n", iface, value );
++    impl_from_IRatedContentDescription( iface )->category = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI description_get_Ratings( IRatedContentDescription *iface, IVector_HSTRING **value )
++{
++    struct description *impl = impl_from_IRatedContentDescription( iface );
++
++    EnterCriticalSection( &impl->cs );
++    if ((*value = impl->ratings)) IVector_HSTRING_AddRef( *value );
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI description_put_Ratings( IRatedContentDescription *iface, IVector_HSTRING *value )
++{
++    struct description *impl = impl_from_IRatedContentDescription( iface );
++    IVector_HSTRING *old;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (value) IVector_HSTRING_AddRef( value );
++    EnterCriticalSection( &impl->cs );
++    old = impl->ratings;
++    impl->ratings = value;
++    LeaveCriticalSection( &impl->cs );
++    if (old) IVector_HSTRING_Release( old );
++    return S_OK;
++}
++
++static const struct IRatedContentDescriptionVtbl description_vtbl =
++{
++    description_QueryInterface,
++    description_AddRef,
++    description_Release,
++    /* IInspectable methods */
++    description_GetIids,
++    description_GetRuntimeClassName,
++    description_GetTrustLevel,
++    /* IRatedContentDescription methods */
++    description_get_Id,
++    description_put_Id,
++    description_get_Title,
++    description_put_Title,
++    description_get_Image,
++    description_put_Image,
++    description_get_Category,
++    description_put_Category,
++    description_get_Ratings,
++    description_put_Ratings,
++};
++
++/* ---- RatedContentRestrictions ---- */
++
++#define MAX_HANDLERS 16
++
++struct restrictions
++{
++    IRatedContentRestrictions IRatedContentRestrictions_iface;
++    LONG ref;
++    UINT32 max_age;
++    CRITICAL_SECTION cs;
++    IEventHandler_IInspectable *handlers[MAX_HANDLERS];
++};
++
++static inline struct restrictions *impl_from_IRatedContentRestrictions( IRatedContentRestrictions *iface )
++{
++    return CONTAINING_RECORD( iface, struct restrictions, IRatedContentRestrictions_iface );
++}
++
++static HRESULT WINAPI restrictions_QueryInterface( IRatedContentRestrictions *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IRatedContentRestrictions ))
++    {
++        IRatedContentRestrictions_AddRef( (*out = iface) );
++        return S_OK;
++    }
++    if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI restrictions_AddRef( IRatedContentRestrictions *iface )
++{
++    return InterlockedIncrement( &impl_from_IRatedContentRestrictions( iface )->ref );
++}
++
++static ULONG WINAPI restrictions_Release( IRatedContentRestrictions *iface )
++{
++    struct restrictions *impl = impl_from_IRatedContentRestrictions( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    UINT i;
++
++    if (!ref)
++    {
++        for (i = 0; i < MAX_HANDLERS; i++) if (impl->handlers[i]) IEventHandler_IInspectable_Release( impl->handlers[i] );
++        impl->cs.DebugInfo->Spare[0] = 0;
++        DeleteCriticalSection( &impl->cs );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI restrictions_GetIids( IRatedContentRestrictions *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI restrictions_GetRuntimeClassName( IRatedContentRestrictions *iface, HSTRING *name )
++{
++    return WindowsCreateString( L"Windows.Media.ContentRestrictions.RatedContentRestrictions", 58, name );
++}
++
++static HRESULT WINAPI restrictions_GetTrustLevel( IRatedContentRestrictions *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI restrictions_GetBrowsePolicyAsync( IRatedContentRestrictions *iface,
++                                                         IAsyncOperation_ContentRestrictionsBrowsePolicy **value )
++{
++    struct restrictions *impl = impl_from_IRatedContentRestrictions( iface );
++    struct policy *policy;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!(policy = calloc( 1, sizeof(*policy) ))) return E_OUTOFMEMORY;
++    policy->IContentRestrictionsBrowsePolicy_iface.lpVtbl = &policy_vtbl;
++    policy->ref = 1;
++    policy->max_age = impl->max_age;
++    return completed_object_operation( (IUnknown *)&policy->IContentRestrictionsBrowsePolicy_iface, (void **)value );
++}
++
++static HRESULT WINAPI restrictions_GetRestrictionLevelAsync( IRatedContentRestrictions *iface, IRatedContentDescription *description,
++                                                             IAsyncOperation_ContentAccessRestrictionLevel **value )
++{
++    TRACE( "iface %p, description %p, value %p.\n", iface, description, value );
++    return completed_int_operation( ContentAccessRestrictionLevel_Allow, (void **)value );
++}
++
++static HRESULT WINAPI restrictions_RequestContentAccessAsync( IRatedContentRestrictions *iface, IRatedContentDescription *description,
++                                                              IAsyncOperation_boolean **value )
++{
++    TRACE( "iface %p, description %p, value %p.\n", iface, description, value );
++    return completed_bool_operation( TRUE, (void **)value );
++}
++
++static HRESULT WINAPI restrictions_add_RestrictionsChanged( IRatedContentRestrictions *iface, IEventHandler_IInspectable *handler,
++                                                            EventRegistrationToken *token )
++{
++    struct restrictions *impl = impl_from_IRatedContentRestrictions( iface );
++    UINT i;
++
++    TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token );
++    if (!handler) return E_INVALIDARG;
++    token->value = 0;
++    EnterCriticalSection( &impl->cs );
++    for (i = 0; i < MAX_HANDLERS; i++)
++    {
++        if (impl->handlers[i]) continue;
++        IEventHandler_IInspectable_AddRef( (impl->handlers[i] = handler) );
++        token->value = i + 1;
++        break;
++    }
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI restrictions_remove_RestrictionsChanged( IRatedContentRestrictions *iface, EventRegistrationToken token )
++{
++    struct restrictions *impl = impl_from_IRatedContentRestrictions( iface );
++    IEventHandler_IInspectable *handler;
++
++    TRACE( "iface %p, token %#I64x.\n", iface, token.value );
++    if (token.value < 1 || token.value > MAX_HANDLERS) return S_OK;
++    EnterCriticalSection( &impl->cs );
++    handler = impl->handlers[token.value - 1];
++    impl->handlers[token.value - 1] = NULL;
++    LeaveCriticalSection( &impl->cs );
++    if (handler) IEventHandler_IInspectable_Release( handler );
++    return S_OK;
++}
++
++static const struct IRatedContentRestrictionsVtbl restrictions_vtbl =
++{
++    restrictions_QueryInterface,
++    restrictions_AddRef,
++    restrictions_Release,
++    /* IInspectable methods */
++    restrictions_GetIids,
++    restrictions_GetRuntimeClassName,
++    restrictions_GetTrustLevel,
++    /* IRatedContentRestrictions methods */
++    restrictions_GetBrowsePolicyAsync,
++    restrictions_GetRestrictionLevelAsync,
++    restrictions_RequestContentAccessAsync,
++    restrictions_add_RestrictionsChanged,
++    restrictions_remove_RestrictionsChanged,
++};
++
++static HRESULT restrictions_create( UINT32 max_age, IRatedContentRestrictions **out )
++{
++    struct restrictions *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IRatedContentRestrictions_iface.lpVtbl = &restrictions_vtbl;
++    impl->ref = 1;
++    impl->max_age = max_age;
++    InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
++    impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": restrictions.cs");
++    *out = &impl->IRatedContentRestrictions_iface;
++    return S_OK;
++}
++
++/* ---- factories ---- */
++
++struct restrictions_statics
++{
++    IActivationFactory IActivationFactory_iface;
++    IRatedContentRestrictionsFactory IRatedContentRestrictionsFactory_iface;
++};
++
++static inline struct restrictions_statics *restrictions_from_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct restrictions_statics, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI rfactory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct restrictions_statics *impl = restrictions_from_IActivationFactory( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++        *out = &impl->IActivationFactory_iface;
++    else if (IsEqualGUID( iid, &IID_IRatedContentRestrictionsFactory ))
++        *out = &impl->IRatedContentRestrictionsFactory_iface;
++    else
++    {
++        if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    return S_OK;
++}
++
++static ULONG WINAPI rfactory_AddRef( IActivationFactory *iface ) { return 2; }
++static ULONG WINAPI rfactory_Release( IActivationFactory *iface ) { return 1; }
++static HRESULT WINAPI rfactory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI rfactory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI rfactory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI rfactory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    TRACE( "iface %p, instance %p.\n", iface, instance );
++    return restrictions_create( 0, (IRatedContentRestrictions **)instance );
++}
++
++static const struct IActivationFactoryVtbl rfactory_vtbl =
++{
++    rfactory_QueryInterface,
++    rfactory_AddRef,
++    rfactory_Release,
++    /* IInspectable methods */
++    rfactory_GetIids,
++    rfactory_GetRuntimeClassName,
++    rfactory_GetTrustLevel,
++    /* IActivationFactory methods */
++    rfactory_ActivateInstance,
++};
++
++DEFINE_IINSPECTABLE( restrictions_factory, IRatedContentRestrictionsFactory, struct restrictions_statics, IActivationFactory_iface )
++
++static HRESULT WINAPI restrictions_factory_CreateWithMaxAgeRating( IRatedContentRestrictionsFactory *iface, UINT32 max_age,
++                                                                   IRatedContentRestrictions **value )
++{
++    TRACE( "iface %p, max_age %u, value %p.\n", iface, max_age, value );
++    return restrictions_create( max_age, value );
++}
++
++static const struct IRatedContentRestrictionsFactoryVtbl restrictions_factory_vtbl =
++{
++    restrictions_factory_QueryInterface,
++    restrictions_factory_AddRef,
++    restrictions_factory_Release,
++    /* IInspectable methods */
++    restrictions_factory_GetIids,
++    restrictions_factory_GetRuntimeClassName,
++    restrictions_factory_GetTrustLevel,
++    /* IRatedContentRestrictionsFactory methods */
++    restrictions_factory_CreateWithMaxAgeRating,
++};
++
++static struct restrictions_statics restrictions_statics = { {&rfactory_vtbl}, {&restrictions_factory_vtbl} };
++IActivationFactory *rated_content_restrictions_factory(void) { return &restrictions_statics.IActivationFactory_iface; }
++
++struct description_statics
++{
++    IActivationFactory IActivationFactory_iface;
++    IRatedContentDescriptionFactory IRatedContentDescriptionFactory_iface;
++};
++
++static inline struct description_statics *description_from_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct description_statics, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI dfactory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct description_statics *impl = description_from_IActivationFactory( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++        *out = &impl->IActivationFactory_iface;
++    else if (IsEqualGUID( iid, &IID_IRatedContentDescriptionFactory ))
++        *out = &impl->IRatedContentDescriptionFactory_iface;
++    else
++    {
++        if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    return S_OK;
++}
++
++static ULONG WINAPI dfactory_AddRef( IActivationFactory *iface ) { return 2; }
++static ULONG WINAPI dfactory_Release( IActivationFactory *iface ) { return 1; }
++static HRESULT WINAPI dfactory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI dfactory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI dfactory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI dfactory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    return E_NOTIMPL;
++}
++
++static const struct IActivationFactoryVtbl dfactory_vtbl =
++{
++    dfactory_QueryInterface,
++    dfactory_AddRef,
++    dfactory_Release,
++    /* IInspectable methods */
++    dfactory_GetIids,
++    dfactory_GetRuntimeClassName,
++    dfactory_GetTrustLevel,
++    /* IActivationFactory methods */
++    dfactory_ActivateInstance,
++};
++
++DEFINE_IINSPECTABLE( description_factory, IRatedContentDescriptionFactory, struct description_statics, IActivationFactory_iface )
++
++static HRESULT WINAPI description_factory_Create( IRatedContentDescriptionFactory *iface, HSTRING id, HSTRING title,
++                                                  RatedContentCategory category, IRatedContentDescription **value )
++{
++    struct string_vector *ratings;
++    struct description *impl;
++    HRESULT hr;
++
++    TRACE( "iface %p, id %s, title %s, category %d, value %p.\n", iface, debugstr_hstring(id), debugstr_hstring(title),
++           category, value );
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IRatedContentDescription_iface.lpVtbl = &description_vtbl;
++    impl->ref = 1;
++    impl->category = category;
++    InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
++    impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": description.cs");
++    if (FAILED(hr = WindowsDuplicateString( id, &impl->id )) || FAILED(hr = WindowsDuplicateString( title, &impl->title )) ||
++        FAILED(hr = string_vector_create( &ratings )))
++    {
++        IRatedContentDescription_Release( &impl->IRatedContentDescription_iface );
++        return hr;
++    }
++    impl->ratings = &ratings->IVector_HSTRING_iface;
++    *value = &impl->IRatedContentDescription_iface;
++    return S_OK;
++}
++
++static const struct IRatedContentDescriptionFactoryVtbl description_factory_vtbl =
++{
++    description_factory_QueryInterface,
++    description_factory_AddRef,
++    description_factory_Release,
++    /* IInspectable methods */
++    description_factory_GetIids,
++    description_factory_GetRuntimeClassName,
++    description_factory_GetTrustLevel,
++    /* IRatedContentDescriptionFactory methods */
++    description_factory_Create,
++};
++
++static struct description_statics description_statics = { {&dfactory_vtbl}, {&description_factory_vtbl} };
++IActivationFactory *rated_content_description_factory(void) { return &description_statics.IActivationFactory_iface; }
+diff --git a/dlls/twinapi.appcore/core_input_gen.c b/dlls/twinapi.appcore/core_input_gen.c
+--- a/dlls/twinapi.appcore/core_input_gen.c
++++ b/dlls/twinapi.appcore/core_input_gen.c
+@@ -1758,6 +1758,9 @@
+                                            CoreAcceleratorKeyEventType_SystemKeyUp;
+ 
+         if (raise_accelerator(sender, type, wparam, lparam)) return TRUE;
++        /* Win+Z: the Windows 8 app bar gesture */
++        if (msg == WM_KEYDOWN && wparam == 'Z' && (GetKeyState(VK_LWIN) < 0 || GetKeyState(VK_RWIN) < 0))
++            edge_gesture_raise_keyboard();
+         count = handler_list(ev, &list);
+         for (i = 0; i < count; i++)
+         {
+diff --git a/dlls/twinapi.appcore/edge_gesture.c b/dlls/twinapi.appcore/edge_gesture.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/twinapi.appcore/edge_gesture.c
+@@ -0,0 +1,359 @@
++/* WinRT Windows.UI.Input.EdgeGesture implementation
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++#define WIDL_using_Windows_UI_Input
++#include "windows.ui.input.h"
++#include "wine/iid_once.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
++
++/* EdgeGesture.GetForCurrentView(): the Windows 8 swipe from the top or bottom edge (or Win+Z, or a right click) that
++ * shows an app's bars. Apps of that time open their menus from its Completed event. Win+Z raises Starting and
++ * Completed with Kind Keyboard; a right click is left to the app as pointer input (games use it for the camera). */
++
++#define MAX_HANDLERS 16
++
++struct edge_args
++{
++    IEdgeGestureEventArgs IEdgeGestureEventArgs_iface;
++    LONG ref;
++    EdgeGestureKind kind;
++};
++
++static inline struct edge_args *impl_from_IEdgeGestureEventArgs( IEdgeGestureEventArgs *iface )
++{
++    return CONTAINING_RECORD( iface, struct edge_args, IEdgeGestureEventArgs_iface );
++}
++
++static HRESULT WINAPI args_QueryInterface( IEdgeGestureEventArgs *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IEdgeGestureEventArgs ))
++    {
++        IEdgeGestureEventArgs_AddRef( (*out = iface) );
++        return S_OK;
++    }
++    if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI args_AddRef( IEdgeGestureEventArgs *iface )
++{
++    return InterlockedIncrement( &impl_from_IEdgeGestureEventArgs( iface )->ref );
++}
++
++static ULONG WINAPI args_Release( IEdgeGestureEventArgs *iface )
++{
++    struct edge_args *impl = impl_from_IEdgeGestureEventArgs( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref) free( impl );
++    return ref;
++}
++
++static HRESULT WINAPI args_GetIids( IEdgeGestureEventArgs *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI args_GetRuntimeClassName( IEdgeGestureEventArgs *iface, HSTRING *name )
++{
++    return WindowsCreateString( L"Windows.UI.Input.EdgeGestureEventArgs", 37, name );
++}
++
++static HRESULT WINAPI args_GetTrustLevel( IEdgeGestureEventArgs *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI args_get_Kind( IEdgeGestureEventArgs *iface, EdgeGestureKind *value )
++{
++    *value = impl_from_IEdgeGestureEventArgs( iface )->kind;
++    return S_OK;
++}
++
++static const struct IEdgeGestureEventArgsVtbl args_vtbl =
++{
++    args_QueryInterface,
++    args_AddRef,
++    args_Release,
++    /* IInspectable methods */
++    args_GetIids,
++    args_GetRuntimeClassName,
++    args_GetTrustLevel,
++    /* IEdgeGestureEventArgs methods */
++    args_get_Kind,
++};
++
++enum edge_event { EDGE_STARTING, EDGE_COMPLETED, EDGE_CANCELED, EDGE_EVENT_COUNT };
++
++struct edge_gesture
++{
++    IEdgeGesture IEdgeGesture_iface;
++    CRITICAL_SECTION cs;
++    ITypedEventHandler_EdgeGesture_EdgeGestureEventArgs *handlers[EDGE_EVENT_COUNT][MAX_HANDLERS];
++};
++
++static inline struct edge_gesture *impl_from_IEdgeGesture( IEdgeGesture *iface )
++{
++    return CONTAINING_RECORD( iface, struct edge_gesture, IEdgeGesture_iface );
++}
++
++static HRESULT WINAPI gesture_QueryInterface( IEdgeGesture *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IEdgeGesture ))
++    {
++        *out = iface;
++        return S_OK;
++    }
++    if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI gesture_AddRef( IEdgeGesture *iface ) { return 2; }
++static ULONG WINAPI gesture_Release( IEdgeGesture *iface ) { return 1; }
++static HRESULT WINAPI gesture_GetIids( IEdgeGesture *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI gesture_GetRuntimeClassName( IEdgeGesture *iface, HSTRING *name )
++{
++    return WindowsCreateString( L"Windows.UI.Input.EdgeGesture", 28, name );
++}
++
++static HRESULT WINAPI gesture_GetTrustLevel( IEdgeGesture *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT add_handler( IEdgeGesture *iface, enum edge_event event,
++                            ITypedEventHandler_EdgeGesture_EdgeGestureEventArgs *handler, EventRegistrationToken *token )
++{
++    struct edge_gesture *impl = impl_from_IEdgeGesture( iface );
++    UINT i;
++
++    TRACE( "iface %p, event %u, handler %p, token %p.\n", iface, event, handler, token );
++    if (!handler) return E_INVALIDARG;
++    EnterCriticalSection( &impl->cs );
++    for (i = 0; i < MAX_HANDLERS; i++)
++    {
++        if (impl->handlers[event][i]) continue;
++        ITypedEventHandler_EdgeGesture_EdgeGestureEventArgs_AddRef( (impl->handlers[event][i] = handler) );
++        token->value = event * MAX_HANDLERS + i + 1;
++        LeaveCriticalSection( &impl->cs );
++        return S_OK;
++    }
++    LeaveCriticalSection( &impl->cs );
++    token->value = 0;
++    return S_OK;
++}
++
++static HRESULT remove_handler( IEdgeGesture *iface, enum edge_event event, EventRegistrationToken token )
++{
++    struct edge_gesture *impl = impl_from_IEdgeGesture( iface );
++    ITypedEventHandler_EdgeGesture_EdgeGestureEventArgs *handler = NULL;
++    INT64 i = token.value - 1 - event * MAX_HANDLERS;
++
++    TRACE( "iface %p, event %u, token %#I64x.\n", iface, event, token.value );
++    if (i < 0 || i >= MAX_HANDLERS) return S_OK;
++    EnterCriticalSection( &impl->cs );
++    handler = impl->handlers[event][i];
++    impl->handlers[event][i] = NULL;
++    LeaveCriticalSection( &impl->cs );
++    if (handler) ITypedEventHandler_EdgeGesture_EdgeGestureEventArgs_Release( handler );
++    return S_OK;
++}
++
++static HRESULT WINAPI gesture_add_Starting( IEdgeGesture *iface, ITypedEventHandler_EdgeGesture_EdgeGestureEventArgs *handler,
++                                            EventRegistrationToken *token )
++{
++    return add_handler( iface, EDGE_STARTING, handler, token );
++}
++
++static HRESULT WINAPI gesture_remove_Starting( IEdgeGesture *iface, EventRegistrationToken token )
++{
++    return remove_handler( iface, EDGE_STARTING, token );
++}
++
++static HRESULT WINAPI gesture_add_Completed( IEdgeGesture *iface, ITypedEventHandler_EdgeGesture_EdgeGestureEventArgs *handler,
++                                             EventRegistrationToken *token )
++{
++    return add_handler( iface, EDGE_COMPLETED, handler, token );
++}
++
++static HRESULT WINAPI gesture_remove_Completed( IEdgeGesture *iface, EventRegistrationToken token )
++{
++    return remove_handler( iface, EDGE_COMPLETED, token );
++}
++
++static HRESULT WINAPI gesture_add_Canceled( IEdgeGesture *iface, ITypedEventHandler_EdgeGesture_EdgeGestureEventArgs *handler,
++                                            EventRegistrationToken *token )
++{
++    return add_handler( iface, EDGE_CANCELED, handler, token );
++}
++
++static HRESULT WINAPI gesture_remove_Canceled( IEdgeGesture *iface, EventRegistrationToken token )
++{
++    return remove_handler( iface, EDGE_CANCELED, token );
++}
++
++static const struct IEdgeGestureVtbl gesture_vtbl =
++{
++    gesture_QueryInterface,
++    gesture_AddRef,
++    gesture_Release,
++    /* IInspectable methods */
++    gesture_GetIids,
++    gesture_GetRuntimeClassName,
++    gesture_GetTrustLevel,
++    /* IEdgeGesture methods */
++    gesture_add_Starting,
++    gesture_remove_Starting,
++    gesture_add_Completed,
++    gesture_remove_Completed,
++    gesture_add_Canceled,
++    gesture_remove_Canceled,
++};
++
++static struct edge_gesture edge_gesture;
++static CRITICAL_SECTION_DEBUG edge_cs_debug =
++{
++    0, 0, &edge_gesture.cs,
++    { &edge_cs_debug.ProcessLocksList, &edge_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": edge_gesture.cs") }
++};
++static struct edge_gesture edge_gesture = { {&gesture_vtbl}, { &edge_cs_debug, -1, 0, 0, 0, 0 } };
++
++static void raise_event( enum edge_event event, EdgeGestureKind kind )
++{
++    ITypedEventHandler_EdgeGesture_EdgeGestureEventArgs *handlers[MAX_HANDLERS];
++    struct edge_args *args;
++    UINT i, count = 0;
++
++    EnterCriticalSection( &edge_gesture.cs );
++    for (i = 0; i < MAX_HANDLERS; i++)
++    {
++        if (!edge_gesture.handlers[event][i]) continue;
++        ITypedEventHandler_EdgeGesture_EdgeGestureEventArgs_AddRef( (handlers[count++] = edge_gesture.handlers[event][i]) );
++    }
++    LeaveCriticalSection( &edge_gesture.cs );
++    if (!count) return;
++
++    if (!(args = calloc( 1, sizeof(*args) ))) goto done;
++    args->IEdgeGestureEventArgs_iface.lpVtbl = &args_vtbl;
++    args->ref = 1;
++    args->kind = kind;
++    for (i = 0; i < count; i++)
++        ITypedEventHandler_EdgeGesture_EdgeGestureEventArgs_Invoke( handlers[i], &edge_gesture.IEdgeGesture_iface,
++                                                                    &args->IEdgeGestureEventArgs_iface );
++    IEdgeGestureEventArgs_Release( &args->IEdgeGestureEventArgs_iface );
++done:
++    for (i = 0; i < count; i++) ITypedEventHandler_EdgeGesture_EdgeGestureEventArgs_Release( handlers[i] );
++}
++
++/* Called by the core window for Win+Z. */
++void edge_gesture_raise_keyboard(void)
++{
++    TRACE( "\n" );
++    raise_event( EDGE_STARTING, EdgeGestureKind_Keyboard );
++    raise_event( EDGE_COMPLETED, EdgeGestureKind_Keyboard );
++}
++
++struct statics
++{
++    IActivationFactory IActivationFactory_iface;
++    IEdgeGestureStatics IEdgeGestureStatics_iface;
++};
++
++static inline struct statics *impl_from_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct statics, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct statics *impl = impl_from_IActivationFactory( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++        *out = &impl->IActivationFactory_iface;
++    else if (IsEqualGUID( iid, &IID_IEdgeGestureStatics ))
++        *out = &impl->IEdgeGestureStatics_iface;
++    else
++    {
++        if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    return S_OK;
++}
++
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface ) { return 2; }
++static ULONG WINAPI factory_Release( IActivationFactory *iface ) { return 1; }
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    return E_NOTIMPL;
++}
++
++static const struct IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface,
++    factory_AddRef,
++    factory_Release,
++    /* IInspectable methods */
++    factory_GetIids,
++    factory_GetRuntimeClassName,
++    factory_GetTrustLevel,
++    /* IActivationFactory methods */
++    factory_ActivateInstance,
++};
++
++DEFINE_IINSPECTABLE( edge_statics, IEdgeGestureStatics, struct statics, IActivationFactory_iface )
++
++static HRESULT WINAPI edge_statics_GetForCurrentView( IEdgeGestureStatics *iface, IEdgeGesture **value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    *value = &edge_gesture.IEdgeGesture_iface;
++    return S_OK;
++}
++
++static const struct IEdgeGestureStaticsVtbl edge_statics_vtbl =
++{
++    edge_statics_QueryInterface,
++    edge_statics_AddRef,
++    edge_statics_Release,
++    /* IInspectable methods */
++    edge_statics_GetIids,
++    edge_statics_GetRuntimeClassName,
++    edge_statics_GetTrustLevel,
++    /* IEdgeGestureStatics methods */
++    edge_statics_GetForCurrentView,
++};
++
++static struct statics statics = { {&factory_vtbl}, {&edge_statics_vtbl} };
++IActivationFactory *edge_gesture_factory(void) { return &statics.IActivationFactory_iface; }
+diff --git a/dlls/twinapi.appcore/main.c b/dlls/twinapi.appcore/main.c
+--- a/dlls/twinapi.appcore/main.c
++++ b/dlls/twinapi.appcore/main.c
+@@ -129,6 +129,15 @@
+     else if (!wcscmp( buffer, L"Windows.UI.ViewManagement.ApplicationViewScaling" ))
+         IActivationFactory_QueryInterface( view_scaling_factory_get(), &IID_IActivationFactory, (void **)factory );
+ 
++    else if (!wcscmp( buffer, L"Windows.UI.Input.EdgeGesture" ))
++        IActivationFactory_QueryInterface( edge_gesture_factory(), &IID_IActivationFactory, (void **)factory );
++
++    else if (!wcscmp( buffer, L"Windows.Media.ContentRestrictions.RatedContentRestrictions" ))
++        IActivationFactory_QueryInterface( rated_content_restrictions_factory(), &IID_IActivationFactory, (void **)factory );
++
++    else if (!wcscmp( buffer, L"Windows.Media.ContentRestrictions.RatedContentDescription" ))
++        IActivationFactory_QueryInterface( rated_content_description_factory(), &IID_IActivationFactory, (void **)factory );
++
+     else if (!wcscmp( buffer, L"Windows.System.MemoryManager" ))
+         IActivationFactory_QueryInterface( memory_manager_factory, &IID_IActivationFactory, (void **)factory );
+ 
+diff --git a/dlls/twinapi.appcore/Makefile.in b/dlls/twinapi.appcore/Makefile.in
+--- a/dlls/twinapi.appcore/Makefile.in
++++ b/dlls/twinapi.appcore/Makefile.in
+@@ -18,8 +18,10 @@
+ 	classes.idl \
+ 	client_device_information.c \
+ 	clipboard.c \
++	content_restrictions.c \
+ 	core_gen.c \
+ 	core_input_gen.c \
++	edge_gesture.c \
+ 	launcher.c \
+ 	suspending.c \
+ 	current_app.c \
+diff --git a/dlls/twinapi.appcore/private.h b/dlls/twinapi.appcore/private.h
+--- a/dlls/twinapi.appcore/private.h
++++ b/dlls/twinapi.appcore/private.h
+@@ -106,6 +106,10 @@
+ extern IActivationFactory *resize_manager_factory_get(void);   /* resize_manager.c */
+ extern IActivationFactory *search_pane_factory_get(void);   /* search_pane.c */   /* core_input_gen.c, gesture.c */
+ extern IActivationFactory *memory_manager_factory;   /* memory_manager.c */
++extern IActivationFactory *rated_content_description_factory(void);   /* content_restrictions.c */
++extern IActivationFactory *rated_content_restrictions_factory(void);   /* content_restrictions.c */
++extern IActivationFactory *edge_gesture_factory(void);   /* edge_gesture.c */
++extern void edge_gesture_raise_keyboard(void);   /* edge_gesture.c */
+ extern IActivationFactory *view_scaling_factory_get(void);   /* view_scaling.c */
+ extern IActivationFactory *accounts_pane_factory_get(void);   /* accounts_pane.c */
+ extern IActivationFactory *app_instance_factory_get(void);   /* app_instance.c */
+diff --git a/dlls/twinapi.appcore/twinapi.appcore.rgs b/dlls/twinapi.appcore/twinapi.appcore.rgs
+--- a/dlls/twinapi.appcore/twinapi.appcore.rgs
++++ b/dlls/twinapi.appcore/twinapi.appcore.rgs
+@@ -156,6 +156,18 @@
+                     {
+                         val 'DllPath' = s '%MODULE%'
+                     }
++                    ForceRemove Windows.UI.Input.EdgeGesture
++                    {
++                        val 'DllPath' = s '%MODULE%'
++                    }
++                    ForceRemove Windows.Media.ContentRestrictions.RatedContentRestrictions
++                    {
++                        val 'DllPath' = s '%MODULE%'
++                    }
++                    ForceRemove Windows.Media.ContentRestrictions.RatedContentDescription
++                    {
++                        val 'DllPath' = s '%MODULE%'
++                    }
+                     ForceRemove Windows.System.MemoryManager
+                     {
+                         val 'DllPath' = s '%MODULE%'
+diff --git a/include/Makefile.in b/include/Makefile.in
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -1072,6 +1072,7 @@
+ 	windows.media.audio.idl \
+ 	windows.media.capture.idl \
+ 	windows.media.closedcaptioning.idl \
++	windows.media.contentrestrictions.idl \
+ 	windows.media.core.idl \
+ 	windows.media.devices.idl \
+ 	windows.media.effects.idl \
+diff --git a/include/windows.media.contentrestrictions.idl b/include/windows.media.contentrestrictions.idl
+new file mode 100644
+--- /dev/null
++++ b/include/windows.media.contentrestrictions.idl
+@@ -0,0 +1,189 @@
++/*
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifdef __WIDL__
++#pragma makedep header install
++#pragma winrt ns_prefix
++#endif
++
++import "inspectable.idl";
++import "asyncinfo.idl";
++import "eventtoken.idl";
++import "windowscontracts.idl";
++import "windows.foundation.idl";
++import "windows.storage.streams.idl";
++
++/* generated by scripts/winmd2idl.py: Windows.Media.ContentRestrictions */
++
++namespace Windows.Media.ContentRestrictions {
++    typedef enum ContentAccessRestrictionLevel ContentAccessRestrictionLevel;
++    runtimeclass ContentRestrictionsBrowsePolicy;
++    interface IContentRestrictionsBrowsePolicy;
++    interface IRatedContentDescription;
++    interface IRatedContentDescriptionFactory;
++    interface IRatedContentRestrictions;
++    interface IRatedContentRestrictionsFactory;
++    typedef enum RatedContentCategory RatedContentCategory;
++    runtimeclass RatedContentDescription;
++    runtimeclass RatedContentRestrictions;
++}
++
++namespace Windows.Media.ContentRestrictions {
++    declare {
++        interface Windows.Foundation.IReference<UINT32>;
++        interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Media.ContentRestrictions.ContentRestrictionsBrowsePolicy *>;
++        interface Windows.Foundation.IAsyncOperation<Windows.Media.ContentRestrictions.ContentRestrictionsBrowsePolicy *>;
++        interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Media.ContentRestrictions.ContentAccessRestrictionLevel>;
++        interface Windows.Foundation.IAsyncOperation<Windows.Media.ContentRestrictions.ContentAccessRestrictionLevel>;
++        interface Windows.Foundation.Collections.IIterator<HSTRING>;
++        interface Windows.Foundation.Collections.IIterable<HSTRING>;
++        interface Windows.Foundation.Collections.IVectorView<HSTRING>;
++        interface Windows.Foundation.Collections.IVector<HSTRING>;
++        interface Windows.Foundation.IAsyncOperation<boolean>;
++        interface Windows.Foundation.EventHandler<IInspectable *>;
++    }
++}
++
++namespace Windows.Media.ContentRestrictions {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum ContentAccessRestrictionLevel
++    {
++        Allow = 0,
++        Warn = 1,
++        Block = 2,
++        Hide = 3
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum RatedContentCategory
++    {
++        General = 0,
++        Application = 1,
++        Game = 2,
++        Movie = 3,
++        Television = 4,
++        Music = 5
++    };
++
++}
++
++namespace Windows.Media.ContentRestrictions {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Media.ContentRestrictions.ContentRestrictionsBrowsePolicy),
++        uuid(8c0133a4-442e-461a-8757-fad2f5bd37e4)
++    ]
++    interface IContentRestrictionsBrowsePolicy : IInspectable
++    {
++        [propget] HRESULT GeographicRegion([out, retval] HSTRING *value);
++        [propget] HRESULT MaxBrowsableAgeRating([out, retval] Windows.Foundation.IReference<UINT32> * *value);
++        [propget] HRESULT PreferredAgeRating([out, retval] Windows.Foundation.IReference<UINT32> * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Media.ContentRestrictions.RatedContentDescription),
++        uuid(694866df-66b2-4dc3-96b1-f090eedee255)
++    ]
++    interface IRatedContentDescription : IInspectable
++    {
++        [propget] HRESULT Id([out, retval] HSTRING *value);
++        [propput] HRESULT Id([in] HSTRING value);
++        [propget] HRESULT Title([out, retval] HSTRING *value);
++        [propput] HRESULT Title([in] HSTRING value);
++        [propget] HRESULT Image([out, retval] Windows.Storage.Streams.IRandomAccessStreamReference * *value);
++        [propput] HRESULT Image([in] Windows.Storage.Streams.IRandomAccessStreamReference * value);
++        [propget] HRESULT Category([out, retval] Windows.Media.ContentRestrictions.RatedContentCategory *value);
++        [propput] HRESULT Category([in] Windows.Media.ContentRestrictions.RatedContentCategory value);
++        [propget] HRESULT Ratings([out, retval] Windows.Foundation.Collections.IVector<HSTRING> * *value);
++        [propput] HRESULT Ratings([in] Windows.Foundation.Collections.IVector<HSTRING> * value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Media.ContentRestrictions.RatedContentDescription),
++        uuid(2e38df62-9b90-4fa6-89c1-4b8d2ffb3573)
++    ]
++    interface IRatedContentDescriptionFactory : IInspectable
++    {
++        HRESULT Create([in] HSTRING id, [in] HSTRING title, [in] Windows.Media.ContentRestrictions.RatedContentCategory category, [out, retval] Windows.Media.ContentRestrictions.RatedContentDescription * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Media.ContentRestrictions.RatedContentRestrictions),
++        uuid(3f7f23cb-ba07-4401-a49d-8b9222205723)
++    ]
++    interface IRatedContentRestrictions : IInspectable
++    {
++        HRESULT GetBrowsePolicyAsync([out, retval] Windows.Foundation.IAsyncOperation<Windows.Media.ContentRestrictions.ContentRestrictionsBrowsePolicy *> * *value);
++        HRESULT GetRestrictionLevelAsync([in] Windows.Media.ContentRestrictions.RatedContentDescription * RatedContentDescription, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Media.ContentRestrictions.ContentAccessRestrictionLevel> * *value);
++        HRESULT RequestContentAccessAsync([in] Windows.Media.ContentRestrictions.RatedContentDescription * RatedContentDescription, [out, retval] Windows.Foundation.IAsyncOperation<boolean> * *value);
++        [eventadd] HRESULT RestrictionsChanged([in] Windows.Foundation.EventHandler<IInspectable *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT RestrictionsChanged([in] Windows.Foundation.EventRegistrationToken token);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.Media.ContentRestrictions.RatedContentRestrictions),
++        uuid(fb4b2996-c3bd-4910-9619-97cfd0694d56)
++    ]
++    interface IRatedContentRestrictionsFactory : IInspectable
++    {
++        HRESULT CreateWithMaxAgeRating([in] UINT32 maxAgeRating, [out, retval] Windows.Media.ContentRestrictions.RatedContentRestrictions * *value);
++    }
++
++}
++
++namespace Windows.Media.ContentRestrictions {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass ContentRestrictionsBrowsePolicy
++    {
++        [default] interface Windows.Media.ContentRestrictions.IContentRestrictionsBrowsePolicy;
++    }
++
++    [
++        activatable(Windows.Media.ContentRestrictions.IRatedContentDescriptionFactory, Windows.Foundation.UniversalApiContract, 1.0),
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass RatedContentDescription
++    {
++        [default] interface Windows.Media.ContentRestrictions.IRatedContentDescription;
++    }
++
++    [
++        activatable(Windows.Foundation.UniversalApiContract, 1.0),
++        activatable(Windows.Media.ContentRestrictions.IRatedContentRestrictionsFactory, Windows.Foundation.UniversalApiContract, 1.0),
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass RatedContentRestrictions
++    {
++        [default] interface Windows.Media.ContentRestrictions.IRatedContentRestrictions;
++    }
++
++}
++
+diff --git a/include/windows.ui.input.idl b/include/windows.ui.input.idl
+--- a/include/windows.ui.input.idl
++++ b/include/windows.ui.input.idl
+@@ -802,3 +802,96 @@
+ 
+ }
+ 
++
++/* generated by scripts/winmd2idl.py: Windows.UI.Input.EdgeGesture */
++
++namespace Windows.UI.Input {
++    runtimeclass EdgeGesture;
++    runtimeclass EdgeGestureEventArgs;
++    typedef enum EdgeGestureKind EdgeGestureKind;
++    interface IEdgeGesture;
++    interface IEdgeGestureEventArgs;
++    interface IEdgeGestureStatics;
++}
++
++namespace Windows.UI.Input {
++    declare {
++        interface Windows.Foundation.TypedEventHandler<Windows.UI.Input.EdgeGesture *, Windows.UI.Input.EdgeGestureEventArgs *>;
++    }
++}
++
++namespace Windows.UI.Input {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum EdgeGestureKind
++    {
++        Touch = 0,
++        Keyboard = 1,
++        Mouse = 2
++    };
++
++}
++
++namespace Windows.UI.Input {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Input.EdgeGesture),
++        uuid(580d5292-2ab1-49aa-a7f0-33bd3f8df9f1)
++    ]
++    interface IEdgeGesture : IInspectable
++    {
++        [eventadd] HRESULT Starting([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.EdgeGesture *, Windows.UI.Input.EdgeGestureEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT Starting([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT Completed([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.EdgeGesture *, Windows.UI.Input.EdgeGestureEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT Completed([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT Canceled([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.EdgeGesture *, Windows.UI.Input.EdgeGestureEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT Canceled([in] Windows.Foundation.EventRegistrationToken token);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Input.EdgeGestureEventArgs),
++        uuid(44fa4a24-2d09-42e1-8b5e-368208796a4c)
++    ]
++    interface IEdgeGestureEventArgs : IInspectable
++    {
++        [propget] HRESULT Kind([out, retval] Windows.UI.Input.EdgeGestureKind *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Input.EdgeGesture),
++        uuid(bc6a8519-18ee-4043-9839-4fc584d60a14)
++    ]
++    interface IEdgeGestureStatics : IInspectable
++    {
++        HRESULT GetForCurrentView([out, retval] Windows.UI.Input.EdgeGesture * *value);
++    }
++
++}
++
++namespace Windows.UI.Input {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(standard),
++        static(Windows.UI.Input.IEdgeGestureStatics, Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass EdgeGesture
++    {
++        [default] interface Windows.UI.Input.IEdgeGesture;
++    }
++
++}
++
++namespace Windows.UI.Input {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass EdgeGestureEventArgs
++    {
++        [default] interface Windows.UI.Input.IEdgeGestureEventArgs;
++    }
++
++}
++
