@@ -1999,6 +1999,70 @@ static IRandomAccessStream *open_file_stream( const WCHAR *path )
     return stream;
 }
 
+/* WINE_UWP_GAMERPIC and WINE_UWP_XBL_DENY: the fake Xbox Live gives the player's picture and takes privileges away;
+ * a XAML BitmapImage of an Xbox Live picture URL shows it */
+static void test_xbl_gamerpic( const WCHAR *dir )
+{
+    typedef BOOL (CDECL *fake_fn)( const WCHAR *, const WCHAR *, const char *, size_t, DWORD *, char **, size_t * );
+    typedef void (CDECL *free_fn)( void * );
+    HMODULE msxml = LoadLibraryW( L"msxml3.dll" );
+    fake_fn fake = msxml ? (fake_fn)GetProcAddress( msxml, "__wine_xbl_fake_response" ) : NULL;
+    free_fn fake_free = msxml ? (free_fn)GetProcAddress( msxml, "__wine_xbl_fake_free" ) : NULL;
+    IUriRuntimeClassFactory *uris = factory( L"Windows.Foundation.Uri", &IID_IUriRuntimeClassFactory );
+    const WCHAR *png = write_png( dir );
+    IBitmapSource *source = NULL;
+    IUriRuntimeClass *uri = NULL;
+    IBitmapImage *image;
+    char *body = NULL, file_bytes[512];
+    size_t len = 0;
+    DWORD status = 0, got = 0;
+    INT32 width = 0;
+    HANDLE f;
+
+    CHECK( fake && fake_free );
+    if (!fake || !fake_free) return;
+    f = CreateFileW( png, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
+    ReadFile( f, file_bytes, sizeof(file_bytes), &got, NULL );
+    CloseHandle( f );
+
+    /* no picture set: a 1x1 transparent PNG */
+    SetEnvironmentVariableW( L"WINE_UWP_GAMERPIC", NULL );
+    CHECK( fake( L"GET", L"https://images-eds-ssl.xboxlive.com/image?url=gamerpic&format=png&w=64&h=64", NULL, 0, &status, &body, &len ) );
+    CHECK( status == 200 && len > 0 && len < 100 );   /* the 1x1 PNG */
+    fake_free( body );
+    /* the player's picture, for the gamer picture URLs only */
+    SetEnvironmentVariableW( L"WINE_UWP_GAMERPIC", png );
+    CHECK( fake( L"GET", L"https://images-eds-ssl.xboxlive.com/image?url=gamerpic&format=png&w=64&h=64", NULL, 0, &status, &body, &len ) );
+    CHECK( status == 200 && len == got && !memcmp( body, file_bytes, got ) );
+    fake_free( body );
+    CHECK( fake( L"GET", L"https://images-eds-ssl.xboxlive.com/image?url=achievement123", NULL, 0, &status, &body, &len ) );
+    CHECK( len > 0 && len < 100 );
+    fake_free( body );
+
+    /* a XAML image of the picture's URL */
+    image = activate( L"Windows.UI.Xaml.Media.Imaging.BitmapImage", &IID_IBitmapImage );
+    OK( IUriRuntimeClassFactory_CreateUri( uris, hs( L"https://images-eds-ssl.xboxlive.com/image?url=default&format=png" ), &uri ) );
+    OK( IBitmapImage_put_UriSource( image, uri ) );
+    OK( IBitmapImage_QueryInterface( image, &IID_IBitmapSource, (void **)&source ) );
+    OK( IBitmapSource_get_PixelWidth( source, &width ) );
+    CHECK( width == 2 );
+    SetEnvironmentVariableW( L"WINE_UWP_GAMERPIC", NULL );
+
+    /* privileges taken away: multiplayer sessions (254) and communications (252) */
+    SetEnvironmentVariableW( L"WINE_UWP_XBL_DENY", L"254 252" );
+    CHECK( fake( L"POST", L"https://xsts.auth.xboxlive.com/xsts/authorize", "{}", 2, &status, &body, &len ) );
+    CHECK( body && strstr( body, "\"prv\":\"185 " ) && !strstr( body, " 254" ) && !strstr( body, " 252 " ) && strstr( body, " 255\"" ) );
+    fake_free( body );
+    SetEnvironmentVariableW( L"WINE_UWP_XBL_DENY", NULL );
+    CHECK( fake( L"POST", L"https://xsts.auth.xboxlive.com/xsts/authorize", "{}", 2, &status, &body, &len ) );
+    CHECK( body && strstr( body, " 252 254 255\"" ) );
+    fake_free( body );
+    IBitmapSource_Release( source );
+    IUriRuntimeClass_Release( uri );
+    IBitmapImage_Release( image );
+    IUriRuntimeClassFactory_Release( uris );
+}
+
 static void test_bitmaps( const WCHAR *dir )
 {
     IWriteableBitmapFactory *bitmaps = factory( L"Windows.UI.Xaml.Media.Imaging.WriteableBitmap", &IID_IWriteableBitmapFactory );
@@ -3534,6 +3598,7 @@ int main( int argc, char **argv )
     printf( "element events\n" ); test_element_events();
     printf( "scheduled toasts\n" ); test_scheduled_toasts();
     printf( "bitmaps\n" ); test_bitmaps( dir );
+    printf( "xbox live gamer picture\n" ); test_xbl_gamerpic( dir );
     printf( "xaml statics\n" ); test_xaml_statics();
     printf( "character groupings\n" ); test_character_groupings();
     printf( "decimal formatter\n" ); test_decimal_formatter();
