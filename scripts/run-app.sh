@@ -66,6 +66,9 @@ if [ -f "$SRC_DIR/AppxManifest.xml" ] && { [ ! -f "$PREFIX/drive_c/uwp-$NAME.reg
     (PREFIX="$PREFIX"; wine_env; register_app "$NAME" "$SRC_DIR") || echo "warning: could not register $NAME again" >&2
 fi
 
+# frameworks installed since the app was set up (downloaded when it first started) are linked into its folder now
+[ -f "$SRC_DIR/AppxManifest.xml" ] && python3 -I "$REPO/scripts/uwptool.py" link-frameworks "$SRC_DIR" "$FRAMEWORKS" "$APP" >/dev/null 2>&1
+
 wine_env
 # A prefix set up by an older version has GE-Proton's wintypes as a native wintypes.dll: keep it for its DataReader only,
 # under the name setup-prefix.sh now uses, and put ours back (ours boxes values the way .NET apps need)

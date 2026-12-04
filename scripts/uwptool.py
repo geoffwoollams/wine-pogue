@@ -38,6 +38,7 @@
                                            ROOT/<package name> unless that version is already there; print the folder
 """
 import base64
+import contextlib
 import hashlib
 import html
 import io
@@ -520,6 +521,11 @@ def runner_prepare(package_dir, store, drive_c):
                 continue
             print("downloading the framework package %s (%s or newer)" % (name_, minimum), flush=True)
         download_frameworks(package_dir, store)
+        # an app set up in C:\UWP\<package> before the frameworks it needs were there: link them into its folder now
+        app_dir = os.path.join(drive_c, "UWP", name) if name else ""
+        if app_dir and os.path.isdir(app_dir):
+            with contextlib.redirect_stdout(io.StringIO()):
+                link_frameworks(package_dir, store, app_dir)
     text = components(package_dir)
     if text and name and os.path.isdir(drive_c):
         with open(os.path.join(drive_c, "uwp-%s.components" % name), "w") as f:
