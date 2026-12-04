@@ -1,0 +1,452 @@
+Subject: msxml3: IXMLHTTPRequest2 sends requests over WinHTTP.
+
+IXMLHTTPRequest2 answered Xbox Live hosts with the fake Xbox Live and failed every other request as if offline, so
+apps couldn't reach their own servers: Project Spark's community server emulator, which answers on 127.0.0.1, got
+nothing. Requests now go over WinHTTP from a worker thread, with the request headers, the body, XHR_PROP_TIMEOUT and
+Abort(); the callback gets the server's status, headers (GetAllResponseHeaders, GetResponseHeader) and body, or
+OnError when it can't be reached. As for MessageWebSocket, Microsoft's own services (Xbox Live, PlayFab, live.com,
+microsoft.com, msn.com) are never contacted, and with WINE_UWP_OFFLINE only this computer is.
+
+diff --git a/dlls/msxml3/httprequest2.c b/dlls/msxml3/httprequest2.c
+--- a/dlls/msxml3/httprequest2.c
++++ b/dlls/msxml3/httprequest2.c
+@@ -1,10 +1,10 @@
+ /*
+  * IXMLHTTPRequest2 (FreeThreadedXMLHTTP60 / XMLHTTP60 request object).
+  *
+- * Prototype: this implementation performs no network access. Open() records the callback; Send() reports a
+- * network error through IXMLHTTPRequest2Callback::OnError() from a worker thread, as an unreachable server would.
+- * It lets applications that use IXMLHTTPRequest2 for optional online services run in an offline mode.
+- * Requests to Xbox Live hosts are answered by a fake Xbox Live instead (xbl_fake.c).
++ * Requests go over WinHTTP from a worker thread: the callback gets the headers, the body (through OnDataAvailable)
++ * and OnResponseReceived, or OnError when the server can't be reached. Requests to Xbox Live hosts are answered by a
++ * fake Xbox Live instead (xbl_fake.c) and never leave the machine; Microsoft's other services look unreachable,
++ * and with WINE_UWP_OFFLINE=1 everything but this computer does.
+  */
+ 
+ #define COBJMACROS
+@@ -13,7 +13,7 @@
+ #include "windef.h"
+ #include "winbase.h"
+ #include "ole2.h"
+-#include "wininet.h"
++#include "winhttp.h"
+ #include "msxml6.h"
+ #include "wine/debug.h"
+ 
+@@ -29,9 +29,18 @@
+     IXMLHTTPRequest2Callback *callback;
+     WCHAR *url, *method;
+     ISequentialStream *custom_stream;
+-    DWORD status;       /* a fake Xbox Live answer, if the request got one */
++    DWORD status;       /* the answer: a fake Xbox Live one, or the server's */
+     char *response;
+     size_t response_len;
++    WCHAR *headers;             /* the request headers, "Name: value\r\n" each */
++    WCHAR *response_headers;    /* the server's, without the status line; NULL for a fake answer */
++    WCHAR status_text[64];
++    DWORD timeout;              /* XHR_PROP_TIMEOUT, ms; 0: WinHTTP's defaults */
++    char *body;                 /* what Send() sends */
++    size_t body_len;
++    CRITICAL_SECTION cs;        /* guards the request handle, for Abort() */
++    HINTERNET handle;
++    BOOL aborted;
+ };
+ 
+ extern BOOL xbl_fake_response( const WCHAR *method, const WCHAR *url, const char *req, size_t req_len, DWORD *status,
+@@ -77,6 +86,11 @@
+         free( request->url );
+         free( request->method );
+         free( request->response );
++        free( request->headers );
++        free( request->response_headers );
++        free( request->body );
++        request->cs.DebugInfo->Spare[0] = 0;
++        DeleteCriticalSection( &request->cs );
+         free( request );
+     }
+     return ref;
+@@ -97,21 +111,27 @@
+     request->url = wcsdup( url );
+     free( request->method );
+     request->method = wcsdup( method );
++    free( request->headers );
++    request->headers = NULL;
++    request->aborted = FALSE;
+     return S_OK;
+ }
+ 
++static void call_on_error( struct httprequest2 *request, HRESULT hr )
++{
++    IXMLHTTPRequest2Callback *callback = request->callback;
++
++    if (!callback) return;
++    IXMLHTTPRequest2Callback_AddRef( callback );
++    IXMLHTTPRequest2Callback_OnError( callback, &request->IXMLHTTPRequest2_iface, hr );
++    IXMLHTTPRequest2Callback_Release( callback );
++}
++
+ static DWORD CALLBACK report_error( void *arg )
+ {
+     struct httprequest2 *request = arg;
+-    IXMLHTTPRequest2Callback *callback = request->callback;
+ 
+-    if (callback)
+-    {
+-        IXMLHTTPRequest2Callback_AddRef( callback );
+-        IXMLHTTPRequest2Callback_OnError( callback, &request->IXMLHTTPRequest2_iface,
+-                                          WININET_E_NAME_NOT_RESOLVED );
+-        IXMLHTTPRequest2Callback_Release( callback );
+-    }
++    call_on_error( request, WININET_E_NAME_NOT_RESOLVED );
+     IXMLHTTPRequest2_Release( &request->IXMLHTTPRequest2_iface );
+     return 0;
+ }
+@@ -236,7 +256,7 @@
+             stream = &own->ISequentialStream_iface;
+         IXMLHTTPRequest2Callback_AddRef( callback );
+         IXMLHTTPRequest2Callback_OnHeadersAvailable( callback, &request->IXMLHTTPRequest2_iface, request->status,
+-                                                     status_text( request->status ) );
++                                                     request->status_text[0] ? request->status_text : status_text( request->status ) );
+         if (stream && request->response_len)
+         {
+             IXMLHTTPRequest2Callback_OnDataAvailable( callback, &request->IXMLHTTPRequest2_iface, stream );
+@@ -250,22 +270,201 @@
+     return 0;
+ }
+ 
++static HRESULT winhttp_error( void )
++{
++    DWORD error = GetLastError();
++    switch (error)
++    {
++    case ERROR_WINHTTP_NAME_NOT_RESOLVED: return WININET_E_NAME_NOT_RESOLVED;
++    case ERROR_WINHTTP_CANNOT_CONNECT: return WININET_E_CANNOT_CONNECT;
++    case ERROR_WINHTTP_TIMEOUT: return WININET_E_TIMEOUT;
++    case ERROR_WINHTTP_OPERATION_CANCELLED: return E_ABORT;
++    }
++    return HRESULT_FROM_WIN32( error ? error : ERROR_WINHTTP_INTERNAL_ERROR );
++}
++
++static BOOL is_domain( const WCHAR *host, const WCHAR *domain )
++{
++    size_t len = wcslen( host ), domain_len = wcslen( domain );
++
++    if (len && host[len - 1] == '.') len--;
++    if (len < domain_len || wcsnicmp( host + len - domain_len, domain, domain_len )) return FALSE;
++    return len == domain_len || host[len - domain_len - 1] == '.';
++}
++
++static BOOL is_loopback( const WCHAR *host )
++{
++    return !wcsicmp( host, L"localhost" ) || !wcsncmp( host, L"127.", 4 ) || !wcscmp( host, L"[::1]" ) ||
++           !wcscmp( host, L"::1" );
++}
++
++static BOOL offline(void)
++{
++    char value[8];
++    DWORD len = GetEnvironmentVariableA( "WINE_UWP_OFFLINE", value, sizeof(value) );
++    return len && len < sizeof(value) && value[0] && value[0] != '0';
++}
++
++/* Microsoft's own services are never contacted (Xbox Live's are answered by the fake one before this); with
++ * WINE_UWP_OFFLINE only this computer is: a local server (a community server emulator) still answers */
++static BOOL host_refused( const WCHAR *host )
++{
++    static const WCHAR *const microsoft[] =
++    {
++        L"xboxlive.com", L"xbox.com", L"live.com", L"live.net", L"microsoft.com", L"microsoftonline.com",
++        L"playfabapi.com", L"playfab.com", L"msn.com",
++    };
++    UINT i;
++
++    for (i = 0; i < ARRAY_SIZE(microsoft); i++) if (is_domain( host, microsoft[i] )) return TRUE;
++    return offline() && !is_loopback( host );
++}
++
++/* the request over WinHTTP, on a worker thread */
++static DWORD CALLBACK network_request( void *arg )
++{
++    struct httprequest2 *request = arg;
++    URL_COMPONENTS url = { sizeof(url) };
++    HINTERNET session = NULL, connection = NULL, handle = NULL;
++    WCHAR host[256], *headers = NULL, *p;
++    DWORD status = 0, size, read, flags;
++    char *data = NULL, *new;
++    size_t len = 0, capacity = 0;
++    HRESULT hr = S_OK;
++    int timeout;
++
++    url.lpszHostName = host;
++    url.dwHostNameLength = ARRAY_SIZE(host);
++    url.dwUrlPathLength = url.dwExtraInfoLength = (DWORD)-1;
++    if (!WinHttpCrackUrl( request->url, 0, 0, &url ))
++    {
++        hr = E_INVALIDARG;
++        goto done;
++    }
++    if (host_refused( host ))
++    {
++        TRACE( "not contacting %s.\n", debugstr_w(host) );
++        hr = WININET_E_NAME_NOT_RESOLVED;
++        goto done;
++    }
++    if (!(session = WinHttpOpen( L"Mozilla/5.0 (Windows NT 10.0; Win64; x64)", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
++                                 WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0 ))) goto failed;
++    if (request->timeout)
++    {
++        timeout = min( request->timeout, INT_MAX );
++        WinHttpSetTimeouts( session, timeout, timeout, timeout, timeout );
++    }
++    if (!(connection = WinHttpConnect( session, host, url.nPort, 0 ))) goto failed;
++    flags = url.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0;
++    if (!(handle = WinHttpOpenRequest( connection, request->method, url.dwUrlPathLength ? url.lpszUrlPath : L"/", NULL,
++                                       WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags ))) goto failed;
++    EnterCriticalSection( &request->cs );
++    if (request->aborted)
++    {
++        LeaveCriticalSection( &request->cs );
++        hr = E_ABORT;
++        goto done;
++    }
++    request->handle = handle;
++    LeaveCriticalSection( &request->cs );
++
++    if (request->headers && *request->headers &&
++        !WinHttpAddRequestHeaders( handle, request->headers, -1, WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE ))
++        WARN( "adding the headers failed, error %lu.\n", GetLastError() );
++    if (!WinHttpSendRequest( handle, WINHTTP_NO_ADDITIONAL_HEADERS, 0, request->body, request->body_len,
++                             request->body_len, 0 )) goto failed;
++    if (!WinHttpReceiveResponse( handle, NULL )) goto failed;
++
++    size = sizeof(status);
++    WinHttpQueryHeaders( handle, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, NULL, &status, &size, NULL );
++    size = sizeof(request->status_text);
++    if (!WinHttpQueryHeaders( handle, WINHTTP_QUERY_STATUS_TEXT, NULL, request->status_text, &size, NULL ))
++        request->status_text[0] = 0;
++    size = 0;
++    WinHttpQueryHeaders( handle, WINHTTP_QUERY_RAW_HEADERS_CRLF, NULL, NULL, &size, NULL );
++    if (size && (headers = malloc( size + sizeof(WCHAR) )) &&
++        WinHttpQueryHeaders( handle, WINHTTP_QUERY_RAW_HEADERS_CRLF, NULL, headers, &size, NULL ))
++    {
++        /* without the status line */
++        if ((p = wcsstr( headers, L"\r\n" ))) memmove( headers, p + 2, (wcslen( p + 2 ) + 1) * sizeof(WCHAR) );
++    }
++    else
++    {
++        free( headers );
++        headers = NULL;
++    }
++
++    for (;;)
++    {
++        if (!WinHttpQueryDataAvailable( handle, &size )) goto failed;
++        if (!size) break;
++        if (len + size > capacity)
++        {
++            capacity = max( capacity * 2, len + size );
++            if (!(new = realloc( data, capacity )))
++            {
++                hr = E_OUTOFMEMORY;
++                goto done;
++            }
++            data = new;
++        }
++        if (!WinHttpReadData( handle, data + len, size, &read )) goto failed;
++        if (!read) break;
++        len += read;
++    }
++    TRACE( "%s %s -> %lu, %Iu bytes.\n", debugstr_w(request->method), debugstr_w(request->url), status, len );
++    goto done;
++
++failed:
++    hr = winhttp_error();
++done:
++    EnterCriticalSection( &request->cs );
++    request->handle = NULL;
++    if (request->aborted) hr = E_ABORT;
++    LeaveCriticalSection( &request->cs );
++    if (handle) WinHttpCloseHandle( handle );
++    if (connection) WinHttpCloseHandle( connection );
++    if (session) WinHttpCloseHandle( session );
++
++    if (FAILED(hr))
++    {
++        WARN( "%s %s failed, hr %#lx.\n", debugstr_w(request->method), debugstr_w(request->url), hr );
++        free( data );
++        free( headers );
++        call_on_error( request, hr );
++        IXMLHTTPRequest2_Release( &request->IXMLHTTPRequest2_iface );
++        return 0;
++    }
++    free( request->response );
++    request->response = data;
++    request->response_len = len;
++    free( request->response_headers );
++    request->response_headers = headers;
++    request->status = status;
++    return deliver_response( request );   /* releases the request */
++}
++
+ static HRESULT WINAPI httprequest2_Send( IXMLHTTPRequest2 *iface, ISequentialStream *body, ULONGLONG length )
+ {
+     struct httprequest2 *request = impl_from_IXMLHTTPRequest2( iface );
+     char *data = NULL;
+     size_t size = 0;
+ 
++    TRACE( "%p, %p, %I64u.\n", iface, body, length );
++
+     if (request->callback && body && length)
+     {
++        size_t max_len = min( length, (size_t)256 << 20 );
+         ULONG read;
+-        if ((data = calloc( 1, min( length, 1 << 20 ) + 1 )))
+-            while (size < min( length, 1 << 20 ) &&
+-                   SUCCEEDED(ISequentialStream_Read( body, data + size, min( length, 1 << 20 ) - size, &read )) && read)
++        if ((data = calloc( 1, max_len + 1 )))
++            while (size < max_len && SUCCEEDED(ISequentialStream_Read( body, data + size, min( max_len - size, 1 << 20 ), &read )) && read)
+                 size += read;
+     }
+     free( request->response );
+     request->response = NULL;
++    free( request->response_headers );
++    request->response_headers = NULL;
++    request->status_text[0] = 0;
+     if (request->callback && request->url && request->method &&
+         xbl_fake_response( request->method, request->url, data, size, &request->status, &request->response,
+                            &request->response_len ))
+@@ -279,9 +478,23 @@
+         }
+         return S_OK;
+     }
++
++    if (request->callback && request->url && request->method)
++    {
++        free( request->body );
++        request->body = data;
++        request->body_len = size;
++        IXMLHTTPRequest2_AddRef( iface );
++        if (!QueueUserWorkItem( network_request, request, WT_EXECUTELONGFUNCTION ))
++        {
++            IXMLHTTPRequest2_Release( iface );
++            return HRESULT_FROM_WIN32( GetLastError() );
++        }
++        return S_OK;
++    }
+     free( data );
+ 
+-    FIXME( "%p, %p, %I64u: no network access, reporting an error for %s.\n", iface, body, length, debugstr_w(request->url) );
++    TRACE( "%p: no callback or URL.\n", iface );
+ 
+     if (!request->callback) return E_FAIL;
+     IXMLHTTPRequest2_AddRef( iface );
+@@ -293,7 +506,19 @@
+     return S_OK;
+ }
+ 
+-static HRESULT WINAPI httprequest2_Abort( IXMLHTTPRequest2 *iface ) { return S_OK; }
++static HRESULT WINAPI httprequest2_Abort( IXMLHTTPRequest2 *iface )
++{
++    struct httprequest2 *request = impl_from_IXMLHTTPRequest2( iface );
++
++    TRACE( "%p.\n", iface );
++    EnterCriticalSection( &request->cs );
++    request->aborted = TRUE;
++    /* closing the handle ends a WinHTTP call that is waiting on the server */
++    if (request->handle) WinHttpCloseHandle( request->handle );
++    request->handle = NULL;
++    LeaveCriticalSection( &request->cs );
++    return S_OK;
++}
+ 
+ static HRESULT WINAPI httprequest2_SetCookie( IXMLHTTPRequest2 *iface, const XHR_COOKIE *cookie, DWORD *state )
+ {
+@@ -313,13 +538,28 @@
+ 
+ static HRESULT WINAPI httprequest2_SetProperty( IXMLHTTPRequest2 *iface, XHR_PROPERTY property, ULONGLONG value )
+ {
++    struct httprequest2 *request = impl_from_IXMLHTTPRequest2( iface );
++
+     TRACE( "%p, %d, %I64u.\n", iface, property, value );
++    if (property == XHR_PROP_TIMEOUT) request->timeout = min( value, MAXDWORD );
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI httprequest2_SetRequestHeader( IXMLHTTPRequest2 *iface, const WCHAR *header, const WCHAR *value )
+ {
++    struct httprequest2 *request = impl_from_IXMLHTTPRequest2( iface );
++    size_t len = request->headers ? wcslen( request->headers ) : 0;
++    WCHAR *headers;
++
+     TRACE( "%p, %s, %s.\n", iface, debugstr_w(header), debugstr_w(value) );
++    if (!header || !*header) return E_INVALIDARG;
++    /* WinHTTP writes the length of what Send() sends itself */
++    if (!wcsicmp( header, L"Content-Length" )) return S_OK;
++    if (!value) value = L"";
++    if (!(headers = realloc( request->headers, (len + wcslen( header ) + wcslen( value ) + 5) * sizeof(WCHAR) )))
++        return E_OUTOFMEMORY;
++    swprintf( headers + len, wcslen( header ) + wcslen( value ) + 5, L"%s: %s\r\n", header, value );
++    request->headers = headers;
+     return S_OK;
+ }
+ 
+@@ -329,6 +569,12 @@
+     WCHAR text[128];
+ 
+     *headers = NULL;
++    if (request->response_headers)
++    {
++        if (!(*headers = CoTaskMemAlloc( (wcslen( request->response_headers ) + 1) * sizeof(WCHAR) ))) return E_OUTOFMEMORY;
++        wcscpy( *headers, request->response_headers );
++        return S_OK;
++    }
+     if (!request->response) return E_NOTIMPL;
+     /* an ETag too: the title storage calls of Xbox Live library read it from every answer and stop on a missing one */
+     swprintf( text, ARRAY_SIZE(text), L"Content-Type: application/json\r\nContent-Length: %Iu\r\nETag: \"offline\"\r\n", request->response_len );
+@@ -351,6 +597,26 @@
+     WCHAR text[32];
+ 
+     *value = NULL;
++    if (request->response_headers)
++    {
++        size_t len = wcslen( header );
++        const WCHAR *line = request->response_headers, *end, *start;
++
++        for (; *line; line = end + (*end ? 2 : 0))
++        {
++            if (!(end = wcsstr( line, L"\r\n" ))) end = line + wcslen( line );
++            if (end - line > len && line[len] == ':' && !wcsnicmp( line, header, len ))
++            {
++                for (start = line + len + 1; *start == ' ' || *start == '\t'; start++);
++                if (!(*value = CoTaskMemAlloc( (end - start + 1) * sizeof(WCHAR) ))) return E_OUTOFMEMORY;
++                memcpy( *value, start, (end - start) * sizeof(WCHAR) );
++                (*value)[end - start] = 0;
++                return S_OK;
++            }
++            if (!*end) break;
++        }
++        return HRESULT_FROM_WIN32( ERROR_WINHTTP_HEADER_NOT_FOUND );
++    }
+     if (!request->response) return E_NOTIMPL;
+     if (!wcsicmp( header, L"Content-Type" )) wcscpy( text, L"application/json" );
+     else if (!wcsicmp( header, L"Content-Length" )) swprintf( text, ARRAY_SIZE(text), L"%Iu", request->response_len );
+@@ -386,6 +652,8 @@
+     if (!(request = calloc( 1, sizeof(*request) ))) return E_OUTOFMEMORY;
+     request->IXMLHTTPRequest2_iface.lpVtbl = &httprequest2_vtbl;
+     request->ref = 1;
++    InitializeCriticalSectionEx( &request->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
++    request->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": httprequest2.cs");
+     *obj = &request->IXMLHTTPRequest2_iface;
+     return S_OK;
+ }
+diff --git a/dlls/msxml3/Makefile.in b/dlls/msxml3/Makefile.in
+--- a/dlls/msxml3/Makefile.in
++++ b/dlls/msxml3/Makefile.in
+@@ -1,5 +1,6 @@
+ MODULE    = msxml3.dll
+ IMPORTS   = $(XSLT_PE_LIBS) $(XML2_PE_LIBS) uuid urlmon shlwapi oleaut32 ole32 user32 advapi32
++DELAYIMPORTS = winhttp
+ EXTRAINCL = $(XSLT_PE_CFLAGS) $(XML2_PE_CFLAGS)
+ 
+ VER_FILEDESCRIPTION_STR = "Wine MSXML 3.0"
