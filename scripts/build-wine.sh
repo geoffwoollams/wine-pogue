@@ -72,6 +72,9 @@ docker run --rm -u "$(id -u):$(id -g)" -v "$BUILD:/build" -w /build/obj/wine win
     if [ ! -f Makefile ] || ! grep -q -- '--enable-archs=i386,x86_64' config.status || [ /build/src/wine/configure -nt config.status ] ||
        ! grep -q -- '--with-gstreamer --without-ffmpeg' config.status; then
         /build/src/wine/configure --enable-archs=i386,x86_64 --without-oss --with-gstreamer --without-ffmpeg > configure.log
+        # makedep expands uwpweb's UNIX_CFLAGS (\$(QUICKJS_CFLAGS)) when it writes the Makefile, and configure's run
+        # doesn't have them: have make write it again, with the QuickJS variables below
+        touch /build/src/wine/dlls/uwpweb/Makefile.in
     fi
     # QuickJS (uwpweb's Unix side) as a static library, built once per version
     Q=/build/obj/quickjs-$QUICKJS_VERSION
