@@ -108,6 +108,15 @@ Notes:
 - Wine also registers the app's WinRT classes from its manifest and applies its settings from [`apps/`](apps) (the runner carries a copy); variables you set in the launcher's options win.
 - Version slots, menu shortcuts and the per-user `apps/<package>.env` files belong to Pogue and the scripts.
 
+## How to exit games
+
+Many UWP games have no Exit or Quit in their menus: on Windows you close them with the window's own close button. They start full screen with no title bar, so to close one:
+
+- **Move the mouse to the very top of the screen** (or of the window, for a game in a window), or swipe down from the top on a touch screen. A title bar slides down with the game's name and minimise, full screen/restore and close (**✕**) buttons. Click **✕** to close the game.
+- In Pogue, a running game's **Play** button turns into **Stop** (also in the game's menu), which closes it too. A game that hasn't closed after 10 seconds is killed. From a terminal or a launcher, `wine-uwp-gui --stop <package name>` does the same.
+
+The bar hides again once the mouse leaves it. You can also drag its name to move a windowed game, or drag a full screen game down to put it in a window.
+
 ## Pogue: everything in one app
 
 For more than a runner can do, use **[Pogue](https://github.com/geoffwoollams/wine-uwp-gui)** (formerly UWP Launcher), wine-uwp's own launcher: it installs apps from `.appx`/`.msix` packages, bundles, folders or install discs, imports their framework packages, opens the files and links an app registers for (file associations and protocols such as `minecraft://`), manages add-ons and DLC, keeps several versions of an app side by side, and shows your library with artwork and play time. It is one file: download `wine-uwp-gui-x86_64` from its [releases](https://github.com/geoffwoollams/wine-uwp-gui/releases) and run it.
