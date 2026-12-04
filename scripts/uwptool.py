@@ -280,6 +280,14 @@ FRAMEWORK_DOWNLOADS = {
         "x86": ("14.0.33728.0", WINGET_DEPS, "x86/Microsoft.VCLibs.140.00.UWPDesktop_14.0.33728.0_x86.appx",
                 "596c7175c0b0fa27ed292a44f4681f687720a77e34e007bf6c403d1940e46005"),
     },
+    "Microsoft.UI.Xaml.2.0": {   # WinUI 2.0 (Paint 3D); each WinUI 2 minor version is a framework of its own
+        "x64": ("2.1810.18003.0", NUGET + "microsoft.ui.xaml/2.0.181018003/microsoft.ui.xaml.2.0.181018003.nupkg",
+                "tools/AppX/x64/Release/Microsoft.UI.Xaml.2.0.appx",
+                "37cd52ad7afd16c3d7a860fb280706a12e62124f30646474964c9713575093bb"),
+        "x86": ("2.1810.18003.0", NUGET + "microsoft.ui.xaml/2.0.181018003/microsoft.ui.xaml.2.0.181018003.nupkg",
+                "tools/AppX/x86/Release/Microsoft.UI.Xaml.2.0.appx",
+                "2b7873ca9788ab128a2fcda127e164c6aab302f6b624ad33947c3ddfef7c44da"),
+    },
     "Microsoft.UI.Xaml.2.8": {
         "x64": ("8.2501.31001.0", NUGET + "microsoft.ui.xaml/2.8.7/microsoft.ui.xaml.2.8.7.nupkg",
                 "tools/AppX/x64/Release/Microsoft.UI.Xaml.2.8.appx",
