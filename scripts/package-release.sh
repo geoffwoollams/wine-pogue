@@ -2,11 +2,13 @@
 # Packs a built tree (build-wine.sh, build-dxvk.sh and GE-Proton, or an unpacked release) into dist/ for a GitHub release:
 #   dist/wine-uwp-x86_64.tar.xz         patched Wine, dxgi.dll and the other DLLs (for 64-bit and 32-bit apps), licences, source information
 #   dist/wine-uwp-x86_64.tar.xz.sha256
-#   dist/wine-uwp-runner-x86_64.tar.xz  the same Wine as a runner for Lutris, Heroic and other launchers (scripts/make-runner.sh)
-#   dist/wine-uwp-runner-x86_64.tar.xz.sha256
+#   dist/wine-uwp-runner-x86_64.tar.xz         the same Wine as a runner for Lutris, Heroic and other launchers
+#                                              (scripts/make-runner.sh): the normal one, without Wine Gecko
+#   dist/wine-uwp-runner-gecko-x86_64.tar.xz   the runner with Wine Gecko (web views)
+#   dist/wine-uwp-runner-64only-x86_64.tar.xz  the runner for 64-bit apps only, without Wine Gecko
+#   and a .sha256 next to each archive, and dist/NOTES.md for the release notes
 # Usage: scripts/package-release.sh [version]     (default: RELEASE_VERSION from common.sh, e.g. 11.23-uwp9)
-# Then: gh release create <version> --title wine-<version> dist/wine-uwp-x86_64.tar.xz dist/wine-uwp-x86_64.tar.xz.sha256 \
-#         dist/wine-uwp-runner-x86_64.tar.xz dist/wine-uwp-runner-x86_64.tar.xz.sha256 --notes-file dist/NOTES.md
+# Then: gh release create <version> --title wine-<version> dist/*.tar.xz dist/*.tar.xz.sha256 --notes-file <notes>
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
 VERSION="${1:-$RELEASE_VERSION}"
@@ -87,17 +89,27 @@ OUT="$REPO/dist/$RELEASE_ASSET"
 info "Compressing (xz -T0)"
 tar -C "$STAGE" -cf - . | xz -T0 -6 > "$OUT"
 (cd "$REPO/dist" && sha256sum "$RELEASE_ASSET" > "$RELEASE_ASSET.sha256")
-info "Making the Lutris/Heroic runner"
 RUNNER_STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE" "$RUNNER_STAGE"' EXIT
-"$REPO/scripts/make-runner.sh" "$RUNNER_STAGE" "wine-$VERSION"
-cp "$STAGE/SOURCE.txt" "$RUNNER_STAGE/wine-$VERSION/"
-if find "$RUNNER_STAGE" -path '*-windows/*' -name '*.dll' -exec objdump -h {} + 2>/dev/null | grep -q '\.debug_'; then
-    die "the runner's PE DLLs still have debug sections after stripping"
-fi
-tar -C "$RUNNER_STAGE" -cf - "wine-$VERSION" | xz -T0 -6 > "$REPO/dist/$RUNNER_ASSET"
-(cd "$REPO/dist" && sha256sum "$RUNNER_ASSET" > "$RUNNER_ASSET.sha256")
-info "Wrote $REPO/dist/$RUNNER_ASSET ($(du -h "$REPO/dist/$RUNNER_ASSET" | cut -f1))"
+pack_runner() {   # pack_runner ASSET FOLDER [make-runner.sh options]
+    local asset="$1" folder="$2"
+    shift 2
+    info "Making the runner $asset ($folder)"
+    rm -rf "${RUNNER_STAGE:?}/$folder"
+    "$REPO/scripts/make-runner.sh" "$@" "$RUNNER_STAGE" "$folder"
+    cp "$STAGE/SOURCE.txt" "$RUNNER_STAGE/$folder/"
+    if find "$RUNNER_STAGE/$folder" -path '*-windows/*' -name '*.dll' -exec objdump -h {} + 2>/dev/null | grep -q '\.debug_'; then
+        die "the runner's PE DLLs still have debug sections after stripping"
+    fi
+    tar -C "$RUNNER_STAGE" -cf - "$folder" | xz -T0 -6 > "$REPO/dist/$asset"
+    (cd "$REPO/dist" && sha256sum "$asset" > "$asset.sha256")
+    rm -rf "${RUNNER_STAGE:?}/$folder"
+    info "Wrote $REPO/dist/$asset ($(du -h "$REPO/dist/$asset" | cut -f1))"
+}
+pack_runner "$RUNNER_ASSET" "wine-$VERSION" --no-gecko
+pack_runner "$RUNNER_GECKO_ASSET" "wine-$VERSION-gecko"
+pack_runner "$RUNNER_64_ASSET" "wine-$VERSION-64only" --64only
+size() { du -h "$REPO/dist/$1" | cut -f1; }
 
 # the versions of what the release contains, for the notes
 DXVK_VER="$(sed -n 's/^DXVK_COMMIT=.*# *DXVK \(v[^ ]*\).*/\1/p' "$REPO/scripts/common.sh")"
@@ -113,7 +125,15 @@ scripts/setup-prefix.sh /path/to/your/unpacked/uwp/app
 scripts/run-app.sh
 \`\`\`
 
-**Lutris, Heroic and other launchers:** \`wine-uwp-runner-x86_64.tar.xz\` is the same Wine as a runner. Unpack it into \`~/.local/share/lutris/runners/wine/\` (Lutris) or \`~/.config/heroic/tools/wine/\` (Heroic), choose \`wine-$VERSION\` as the game's Wine version, and point the game at the executable in the unpacked app folder. No set-up scripts are needed.
+**Lutris, Heroic and other launchers:** the same Wine as a runner, three ways. Unpack one into \`~/.local/share/lutris/runners/wine/\` (Lutris) or \`~/.config/heroic/tools/wine/\` (Heroic), choose its folder as the game's Wine version, and point the game at the executable in the unpacked app folder. No set-up scripts are needed.
+
+| Archive | Folder | For | Size |
+| --- | --- | --- | --- |
+| **\`$RUNNER_ASSET\`** (recommended) | \`wine-$VERSION\` | 64-bit and 32-bit apps; web views (WebView, WebView2, some games' ads) stay empty | $(size "$RUNNER_ASSET") |
+| \`$RUNNER_GECKO_ASSET\` | \`wine-$VERSION-gecko\` | the same with Wine Gecko, for apps that show web pages | $(size "$RUNNER_GECKO_ASSET") |
+| \`$RUNNER_64_ASSET\` | \`wine-$VERSION-64only\` | 64-bit apps only, no web views: the smallest | $(size "$RUNNER_64_ASSET") |
+
+\`wine-uwp-runner-x86_64.tar.xz\` is the one to choose unless an app needs web pages or you only play 64-bit games. \`$RELEASE_ASSET\` (everything, including Wine Gecko) is for wine-uwp's own scripts and UWP Launcher.
 
 **Included:**
 
@@ -121,7 +141,7 @@ scripts/run-app.sh
 * DXVK ${DXVK_VER:-$DXVK_COMMIT} (D3D10/11 over Vulkan, with CoreWindow swap chains), 64-bit and 32-bit
 * vkd3d-proton ${VKD3D_VER:-from $GE_PROTON_VERSION} (D3D12 over Vulkan), from $GE_PROTON_VERSION
 * wintypes and windows.storage from $GE_PROTON_VERSION's Wine
-* Wine Gecko $GECKO_VERSION (the HTML engine behind WebView and WebView2), 64-bit and 32-bit
+* Wine Gecko $GECKO_VERSION (the HTML engine behind WebView and WebView2), 64-bit and 32-bit (in \`$RELEASE_ASSET\` and \`$RUNNER_GECKO_ASSET\`)
 * QuickJS-ng $QUICKJS_VERSION with Babel 7.29.17, core-js 3.51.0, whatwg-fetch 3.6.20 and abortcontroller-polyfill 1.7.8 (current JavaScript for web views, made into what Wine's script engine runs)
 
 Licences and source information are in \`SOURCE.txt\` and \`licenses/\` inside the archive. It contains no Microsoft software and no app files.

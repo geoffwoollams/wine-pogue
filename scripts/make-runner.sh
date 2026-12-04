@@ -3,11 +3,25 @@
 # bin/wine, lib/wine/<arch>-windows (the patched Wine with DXVK's dxgi/d3d11/d3d10core and vkd3d-proton's d3d12/d3d12core
 # in place of Wine's own, for 64-bit and 32-bit apps) and share/wine (with share/wine/uwp: the apps' defaults and the
 # helper Wine runs to fetch frameworks). No set-up script is needed: Wine reads each app's AppxManifest.xml as it starts.
-# Usage: scripts/make-runner.sh OUTPUT_DIR [name]       (name: the folder made in OUTPUT_DIR, default RUNNER_NAME: wine-<version>)
-# package-release.sh packs it as dist/wine-uwp-<version>-runner-x86_64.tar.xz.
+# Usage: scripts/make-runner.sh [--no-gecko] [--64only] OUTPUT_DIR [name]
+#        name: the folder made in OUTPUT_DIR, default RUNNER_NAME (wine-<version>).
+#        --no-gecko leaves out Wine Gecko and the web views' JavaScript (share/wine/gecko, share/wine/uwp-web): web views
+#        (WebView, WebView2, casual games' ads) stay empty, and the runner is about 210 MB smaller.
+#        --64only also leaves out the 32-bit Windows DLLs (lib/wine/i386-windows): 64-bit apps only, half the size again.
+# package-release.sh packs it three ways: dist/wine-uwp-runner-x86_64.tar.xz (--no-gecko, the normal one),
+# dist/wine-uwp-runner-gecko-x86_64.tar.xz (everything) and dist/wine-uwp-runner-64only-x86_64.tar.xz (both options).
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
-[ $# -ge 1 ] || die "usage: $0 OUTPUT_DIR [name]"
+GECKO=1 WIN32=1
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --no-gecko) GECKO=0; shift ;;
+        --64only) WIN32=0 GECKO=0; shift ;;
+        -*) die "unknown option $1" ;;
+        *) break ;;
+    esac
+done
+[ $# -ge 1 ] || die "usage: $0 [--no-gecko] [--64only] OUTPUT_DIR [name]"
 OUT="$(realpath -m "$1")/${2:-$RUNNER_NAME}"
 [ -x "$WINE_ROOT/bin/wine" ] || die "no Wine build in $WINE_ROOT: run scripts/build-wine.sh"
 [ -f "$DXVK_DXGI" ] && [ -f "$DXVK_D3D11" ] && [ -f "$DXVK_D3D10CORE" ] || die "no DXVK in $BUILD/dxvk: run scripts/build-dxvk.sh"
@@ -23,6 +37,14 @@ cp -a "$WINE_ROOT/bin" "$WINE_ROOT/lib" "$WINE_ROOT/share" "$OUT/"
 rm -rf "$OUT/share/man" "$OUT/share/applications"
 rm -f "$OUT"/lib/*.a "$OUT"/lib/wine/*/*.a
 for tool in function_grep.pl widl winebuild winecpp winedump wineg++ winegcc winemaker wmc wrc; do rm -f "$OUT/bin/$tool"; done
+if [ "$GECKO" = 0 ]; then
+    info "Leaving out Wine Gecko and the web views' JavaScript"
+    rm -rf "$OUT/share/wine/gecko" "$OUT/share/wine/uwp-web"
+fi
+if [ "$WIN32" = 0 ]; then
+    info "Leaving out the 32-bit Windows DLLs"
+    rm -rf "$OUT/lib/wine/i386-windows"
+fi
 
 # the graphics DLLs in place of Wine's own: Wine loads them as its builtin ones, and uwp.c keeps a launcher's DXVK
 # or vkd3d (no CoreWindow swap chain) from replacing them for a UWP app
@@ -31,19 +53,29 @@ place() {   # place SRC DEST_DIR NAME
     chmod 644 "$2/$3"
 }
 W64="$OUT/lib/wine/x86_64-windows" W32="$OUT/lib/wine/i386-windows"
-for dll in dxgi d3d11 d3d10core; do place "$BUILD/dxvk/$dll.dll" "$W64" "$dll.dll"; place "$DXVK32/$dll.dll" "$W32" "$dll.dll"; done
-for dll in d3d12 d3d12core; do place "$VKD3D_DIR/$dll.dll" "$W64" "$dll.dll"; place "$VKD3D32_DIR/$dll.dll" "$W32" "$dll.dll"; done
+for dll in dxgi d3d11 d3d10core; do
+    place "$BUILD/dxvk/$dll.dll" "$W64" "$dll.dll"
+    if [ "$WIN32" = 1 ]; then place "$DXVK32/$dll.dll" "$W32" "$dll.dll"; fi
+done
+for dll in d3d12 d3d12core; do
+    place "$VKD3D_DIR/$dll.dll" "$W64" "$dll.dll"
+    if [ "$WIN32" = 1 ]; then place "$VKD3D32_DIR/$dll.dll" "$W32" "$dll.dll"; fi
+done
 # GE-Proton's windows.storage serves in place of ours; its wintypes only for its DataReader, under another name
 place "$WINEDLL_DIR/windows.storage.dll" "$W64" windows.storage.dll
-place "$WINEDLL32_DIR/windows.storage.dll" "$W32" windows.storage.dll
 place "$WINEDLL_DIR/wintypes.dll" "$W64" uwp-wintypes.dll
-place "$WINEDLL32_DIR/wintypes.dll" "$W32" uwp-wintypes.dll
+if [ "$WIN32" = 1 ]; then
+    place "$WINEDLL32_DIR/windows.storage.dll" "$W32" windows.storage.dll
+    place "$WINEDLL32_DIR/wintypes.dll" "$W32" uwp-wintypes.dll
+else
+    W32=""
+fi
 # DLLs without Wine's builtin marker (DXVK, vkd3d-proton) are loaded from Wine's folder only with it: add it, as
 # winebuild does, in the DOS stub (64 bytes in, which nothing reads)
 python3 -I - "$W64" "$W32" <<'PY'
 import sys, os
 MARK = b"Wine builtin DLL\0"
-for d in sys.argv[1:]:
+for d in [a for a in sys.argv[1:] if a]:
     for n in ("dxgi.dll", "d3d11.dll", "d3d10core.dll", "d3d12.dll", "d3d12core.dll"):
         p = os.path.join(d, n)
         with open(p, "r+b") as f:
@@ -71,6 +103,8 @@ cp "$REPO"/apps/*.defaults "$OUT/share/wine/uwp/apps/"
 cat > "$OUT/share/wine/uwp/runner" <<EOT
 wine-uwp $RELEASE_VERSION runner: Wine uses its own dxgi, d3d11, d3d10core, d3d12, d3d12core and windows.storage for UWP apps
 EOT
+[ "$GECKO" = 1 ] && WHAT="with Wine Gecko (web views)" || WHAT="without Wine Gecko (web views stay empty)"
+[ "$WIN32" = 1 ] && WHAT="$WHAT, for 64-bit and 32-bit apps" || WHAT="$WHAT, for 64-bit apps only"
 [ -f "$BUILD/src/wine/COPYING.LIB" ] && cp "$BUILD/src/wine/COPYING.LIB" "$OUT/licenses/LGPL-2.1.txt"
 [ -f "$BUILD/src/wine/LICENSE" ] && cp "$BUILD/src/wine/LICENSE" "$OUT/licenses/Wine-LICENSE.txt"
 [ -f "$BUILD/src/dxvk/LICENSE" ] && cp "$BUILD/src/dxvk/LICENSE" "$OUT/licenses/DXVK-zlib.txt"
@@ -78,7 +112,7 @@ cp "$REPO/NOTICE" "$OUT/licenses/wine-uwp-NOTICE.txt"
 cp "$REPO/LICENCE" "$OUT/licenses/LGPL-3.0.txt"
 cp "$REPO/COPYING" "$OUT/licenses/GPL-3.0.txt"
 cat > "$OUT/README.txt" <<EOT
-wine-uwp $RELEASE_VERSION as a Wine runner for Lutris, Heroic and other launchers
+wine-uwp $RELEASE_VERSION as a Wine runner for Lutris, Heroic and other launchers, $WHAT
 https://github.com/$RELEASE_REPO
 
 Lutris: unpack this folder into ~/.local/share/lutris/runners/wine/ and choose "$(basename "$OUT")" as the game's
