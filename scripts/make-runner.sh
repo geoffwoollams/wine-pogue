@@ -123,7 +123,7 @@ GearGame/Binaries/UWP64/GearGame.exe. Leave the launcher's DXVK and VKD3D option
 for UWP apps (theirs can't draw into a UWP window).
 
 Frameworks (Microsoft.VCLibs, .NET Native, WinUI) are not included: Wine looks for them in
-~/.local/share/wine-uwp/frameworks (shared with wine-uwp's scripts and UWP Launcher) and the prefix's
+~/.local/share/wine-uwp/frameworks (shared with wine-uwp's scripts and Pogue) and the prefix's
 C:\\Program Files\\WindowsApps, and fetches the public ones there itself the first time (with python3).
 
 Everything here is free software: Wine $WINE_TAG (LGPL 2.1 or later) with wine-uwp's patches (LGPL 3 or later, so the

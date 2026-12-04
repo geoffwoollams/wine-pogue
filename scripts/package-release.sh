@@ -133,7 +133,7 @@ scripts/run-app.sh
 | \`$RUNNER_GECKO_ASSET\` | \`wine-$VERSION-gecko\` | the same with Wine Gecko, for apps that show web pages | $(size "$RUNNER_GECKO_ASSET") |
 | \`$RUNNER_64_ASSET\` | \`wine-$VERSION-64only\` | 64-bit apps only, no web views: the smallest | $(size "$RUNNER_64_ASSET") |
 
-\`wine-uwp-runner-x86_64.tar.xz\` is the one to choose unless an app needs web pages or you only play 64-bit games. \`$RELEASE_ASSET\` (everything, including Wine Gecko) is for wine-uwp's own scripts and UWP Launcher.
+\`wine-uwp-runner-x86_64.tar.xz\` is the one to choose unless an app needs web pages or you only play 64-bit games. \`$RELEASE_ASSET\` (everything, including Wine Gecko) is for wine-uwp's own scripts and Pogue.
 
 **Included:**
 

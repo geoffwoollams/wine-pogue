@@ -302,7 +302,7 @@ if [ "$SHORTCUT" = yes ]; then
     # Exec: quoted per the desktop entry spec; settings that move the prefix or data are passed on
     quote() { local v="${1//\\/\\\\}"; v="${v//\"/\\\"}"; v="${v//\$/\\\$}"; v="${v//\`/\\\`}"; printf '"%s"' "$v"; }
     if [ -n "${UWP_LAUNCHER_EXEC:-}" ]; then
-        # a front end that starts apps itself (UWP Launcher: wine-uwp-gui --run): its command, then the package name
+        # a front end that starts apps itself (Pogue: wine-uwp-gui --run): its command, then the package name
         EXEC="$UWP_LAUNCHER_EXEC $(quote "$PKG_NAME")"
     else
         EXEC="$(quote "$REPO/scripts/run-app.sh") $(quote "$PKG_NAME")"
