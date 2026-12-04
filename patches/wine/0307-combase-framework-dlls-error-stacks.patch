@@ -1,0 +1,151 @@
+Subject: combase: framework classes load when the framework isn't linked into the app; WINE_UWP_ERROR_STACKS.
+
+- A framework package's class is registered with its DLL in the app's folder, where the framework is linked when
+  the app is set up. A framework installed later (Paint 3D's WinUI 2.0, downloaded after it was set up) isn't linked
+  there: when that path doesn't exist, the DLL is loaded by name, which the loader finds in the framework's folder.
+- C++/CX and C++/WinRT apps turn a failed call into an exception, which they often catch and report only as a failed
+  activation. With WINE_UWP_ERROR_STACKS=1, RoOriginateError and RoOriginateLanguageException log the stack (module+offset) of each error, which
+  tells which call returned it.
+  An exception a window procedure raises, which ntdll ignores, gets its stack logged too.
+
+diff --git a/dlls/combase/roapi.c b/dlls/combase/roapi.c
+--- a/dlls/combase/roapi.c
++++ b/dlls/combase/roapi.c
+@@ -505,7 +505,16 @@
+         return hr;
+     }
+ 
+-    if (!(module = LoadLibraryW(library)))
++    module = LoadLibraryW(library);
++    /* a framework's class registered in the app's folder, where the framework isn't linked (it was installed after
++     * the app was set up): by name, the loader finds it in the framework's own folder */
++    if (!module && GetLastError() == ERROR_MOD_NOT_FOUND && wcschr(library, '\\') &&
++        GetFileAttributesW(library) == INVALID_FILE_ATTRIBUTES)
++    {
++        TRACE("%s not found, loading %s by name\n", debugstr_w(library), debugstr_w(wcsrchr(library, '\\') + 1));
++        module = LoadLibraryW(wcsrchr(library, '\\') + 1);
++    }
++    if (!module)
+     {
+         ERR("Failed to load module %s\n", debugstr_w(library));
+         hr = HRESULT_FROM_WIN32(GetLastError());
+@@ -902,6 +911,8 @@
+ /***********************************************************************
+  *      RoOriginateLanguageException (combase.@)
+  */
++static void error_stack(HRESULT error);
++
+ BOOL WINAPI RoOriginateLanguageException(HRESULT error, HSTRING message, IUnknown *language_exception)
+ {
+     static const GUID IID_IStringable_local = {0x96369f54,0x8eb6,0x48f0,{0xab,0xce,0xc1,0xb2,0x11,0xe6,0x27,0xc3}};
+@@ -912,6 +923,7 @@
+     void *stringable;
+ 
+     FIXME("%#lx, %s, %p: stub\n", error, debugstr_hstring(message), language_exception);
++    error_stack(error);
+ 
+     /* the language's own exception says what went wrong, often more than the message (a .NET exception's text has its
+      * inner exceptions and stack): log it, as nothing else records it */
+@@ -942,9 +954,37 @@
+ /***********************************************************************
+  *      RoOriginateError (combase.@)
+  */
++/* WINE_UWP_ERROR_STACKS=1: the stack (module+offset) of each error an app originates, to find which call failed (an
++ * error C++/CX raises itself, such as a NullReferenceException, comes only through RoOriginateLanguageException) */
++static void error_stack(HRESULT error)
++{
++    static int enabled = -1;
++    void *frames[24];
++    USHORT count, i;
++
++    if (enabled < 0)
++    {
++        WCHAR value[4];
++        enabled = GetEnvironmentVariableW(L"WINE_UWP_ERROR_STACKS", value, ARRAY_SIZE(value)) && value[0] == '1';
++    }
++    if (!enabled) return;
++    count = RtlCaptureStackBackTrace(1, ARRAY_SIZE(frames), frames, NULL);
++    ERR("error %#lx originated at:\n", error);
++    for (i = 0; i < count; i++)
++    {
++        WCHAR name[MAX_PATH] = L"?", *p;
++        void *base = NULL;
++
++        if (RtlPcToFileHeader(frames[i], &base) && base) GetModuleFileNameW(base, name, ARRAY_SIZE(name));
++        p = wcsrchr(name, '\\') ? wcsrchr(name, '\\') + 1 : name;
++        ERR("  %2u: %s+%#Ix\n", i, debugstr_w(p), (ULONG_PTR)frames[i] - (ULONG_PTR)base);
++    }
++}
++
+ BOOL WINAPI RoOriginateError(HRESULT error, HSTRING message)
+ {
+     FIXME("%#lx, %s: stub\n", error, debugstr_hstring(message));
++    error_stack(error);
+     return FALSE;
+ }
+ 
+diff --git a/dlls/ntdll/exception.c b/dlls/ntdll/exception.c
+--- a/dlls/ntdll/exception.c
++++ b/dlls/ntdll/exception.c
+@@ -330,12 +330,61 @@
+  *
+  * Exception handler for KiUserCallbackDispatcher.
+  */
++#ifdef __x86_64__
++/* WINE_UWP_ERROR_STACKS=1: the stack of an exception a window procedure raised, which is ignored here and would
++ * otherwise go unseen */
++static void callback_exception_stack( const CONTEXT *context )
++{
++    static int enabled = -1;
++    UNICODE_STRING name = RTL_CONSTANT_STRING( L"WINE_UWP_ERROR_STACKS" ), value;
++    WCHAR buffer[4];
++    CONTEXT ctx = *context;
++    unsigned int i;
++
++    if (enabled < 0)
++    {
++        value.Buffer = buffer;
++        value.MaximumLength = sizeof(buffer);
++        enabled = !RtlQueryEnvironmentVariable_U( NULL, &name, &value ) && value.Length && buffer[0] == '1';
++    }
++    if (!enabled) return;
++    if (!ctx.Rip && ctx.Rsp)   /* a call through a null pointer (a missing vtable entry): start at its caller */
++    {
++        ERR( "  called a null pointer from:\n" );
++        ctx.Rip = *(ULONG_PTR *)ctx.Rsp;
++        ctx.Rsp += sizeof(ULONG_PTR);
++    }
++    for (i = 0; i < 24 && ctx.Rip; i++)
++    {
++        RUNTIME_FUNCTION *func;
++        ULONG_PTR base, frame;
++        void *handler_data;
++        LDR_DATA_TABLE_ENTRY *mod;
++
++        if (!LdrFindEntryForAddress( (void *)ctx.Rip, &mod ))
++            ERR( "  %2u: %s+%#Ix\n", i, debugstr_w(mod->BaseDllName.Buffer), ctx.Rip - (ULONG_PTR)mod->DllBase );
++        else
++            ERR( "  %2u: %#Ix\n", i, ctx.Rip );
++        if (!(func = RtlLookupFunctionEntry( ctx.Rip, &base, NULL )))
++        {
++            ctx.Rip = *(ULONG_PTR *)ctx.Rsp;   /* a leaf function */
++            ctx.Rsp += sizeof(ULONG_PTR);
++            continue;
++        }
++        RtlVirtualUnwind( UNW_FLAG_NHANDLER, base, ctx.Rip, func, &ctx, &handler_data, &frame, NULL );
++    }
++}
++#endif
++
+ EXCEPTION_DISPOSITION WINAPI user_callback_handler( EXCEPTION_RECORD *record, void *frame,
+                                                     CONTEXT *context, void *dispatch )
+ {
+     if (!(record->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)))
+     {
+         ERR( "ignoring exception %lx\n", record->ExceptionCode );
++#ifdef __x86_64__
++        callback_exception_stack( context );
++#endif
+         RtlUnwind( frame, KiUserCallbackDispatcherReturn, record, ULongToPtr(record->ExceptionCode) );
+     }
+     return ExceptionContinueSearch;
