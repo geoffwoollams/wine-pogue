@@ -5,6 +5,7 @@
   uwptool.py vclibs SOURCE DEST           copy the VC++ UWP runtime (*_app.dll) from a VCLibs .appx or folder
   uwptool.py registry PACKAGE_DIR APP_DIR print a REGEDIT4 file with the WinRT class registrations to import
   uwptool.py info PACKAGE_DIR              print the package name and the executable of its first application (name<TAB>exe)
+uwptool.py msil-check PACKAGE_DIR        print why the app can't start when its executable is .NET IL (nothing otherwise)
   uwptool.py native-copy SRC DEST         copy a Wine PE DLL so Wine loads it as a native DLL (clears the builtin marker)
   uwptool.py resolve PACKAGE_DIR PATH      print PATH inside the package with its real case (Windows ignores case), or fail
   uwptool.py appinfo PACKAGE_DIR           print the app's display name and its best icon file (name<TAB>icon path, or name<TAB>)
@@ -526,6 +527,9 @@ def runner_prepare(package_dir, store, drive_c):
         if app_dir and os.path.isdir(app_dir):
             with contextlib.redirect_stdout(io.StringIO()):
                 link_frameworks(package_dir, store, app_dir)
+    note = msil_note(package_dir)
+    if note:
+        print("warning: " + note, flush=True)
     text = components(package_dir)
     if text and name and os.path.isdir(drive_c):
         with open(os.path.join(drive_c, "uwp-%s.components" % name), "w") as f:
@@ -897,6 +901,38 @@ def info(package_dir):
     if not name or not exe:
         sys.exit("no package name or application executable in %s" % path)
     print("%s\t%s" % (name.group(1), exe.group(1)))
+
+
+def msil_note(package_dir):
+    """a note when the app's executable is .NET IL not compiled to native code (a Windows 8.x C# app, or a package
+    from outside the Store, which the Store compiles with .NET Native before installing it): those need the .NET
+    runtime with WinRT support, which Wine doesn't have; None otherwise"""
+    try:
+        manifest = open(os.path.join(package_dir, "AppxManifest.xml"), encoding="utf-8").read()
+    except OSError:
+        return None
+    exe = re.search(r"<Application\b[^>]*\bExecutable=\"([^\"]+)\"", manifest)
+    if not exe or "Microsoft.NET.Native" in manifest:
+        return None
+    path = find_case_insensitive(package_dir, exe.group(1).replace("\\", "/"))
+    try:
+        with open(path, "rb") as f:
+            data = f.read(1 << 20)
+        pe = struct.unpack_from("<I", data, 0x3c)[0]
+        if data[pe:pe + 4] != b"PE\0\0":
+            return None
+        magic = struct.unpack_from("<H", data, pe + 24)[0]
+        dirs = pe + 24 + (112 if magic == 0x20b else 96)
+        clr_rva, clr_size = struct.unpack_from("<II", data, dirs + 14 * 8)
+    except (OSError, struct.error, TypeError):
+        return None
+    if not clr_rva or not clr_size:
+        return None
+    return ("%s is a .NET program that was never compiled to native code (an IL-only package: a Windows 8.x C# app, or "
+            "a package taken from outside the Store, which compiles .NET apps with .NET Native before installing them). "
+            "Wine has no .NET runtime with WinRT support, so it can't start; the Store's own package of the app, "
+            "installed on Windows and copied from C:\\Program Files\\WindowsApps, is the one that runs."
+            % exe.group(1))
 
 
 def png_width(path):
@@ -1559,6 +1595,10 @@ if __name__ == "__main__":
         extract_package(sys.argv[2], sys.argv[3])
     elif len(sys.argv) == 3 and sys.argv[1] == "info":
         info(sys.argv[2])
+    elif len(sys.argv) == 3 and sys.argv[1] == "msil-check":
+        note = msil_note(sys.argv[2])
+        if note:
+            print(note)
     elif len(sys.argv) == 4 and sys.argv[1] == "vclibs":
         vclibs(sys.argv[2], sys.argv[3])
     elif len(sys.argv) == 4 and sys.argv[1] == "resolve":
