@@ -1,0 +1,507 @@
+Subject: windows.ui.xaml: SurfaceImageSource, drawn with Direct3D and shown by the software renderer.
+
+Paint 3D draws parts of its canvas into SurfaceImageSources. The app gives the source its D3D11 device
+(ISurfaceImageSourceNative::SetDevice); BeginDraw hands it a texture for the region to update, and EndDraw reads the
+texture back through a staging copy into the source's premultiplied BGRA pixels, which Images and ImageBrushes draw
+like a WriteableBitmap's. The class is composable, for apps that derive their own image sources from it.
+
+diff --git a/dlls/windows.ui.xaml/classes.idl b/dlls/windows.ui.xaml/classes.idl
+--- a/dlls/windows.ui.xaml/classes.idl
++++ b/dlls/windows.ui.xaml/classes.idl
+@@ -134,6 +134,12 @@
+ 
+ namespace Windows.UI.Xaml.Media.Imaging {
+     runtimeclass WriteableBitmap;
++    /* composable, not activatable: the attribute only gets it registered */
++    [activatable(Windows.Foundation.UniversalApiContract, 1.0), contract(Windows.Foundation.UniversalApiContract, 1.0)]
++    runtimeclass SurfaceImageSource
++    {
++        [default] interface IInspectable;
++    }
+     runtimeclass BitmapImage;
+     [activatable(Windows.Foundation.UniversalApiContract, 1.0), contract(Windows.Foundation.UniversalApiContract, 1.0)]
+     runtimeclass SoftwareBitmapSource
+diff --git a/dlls/windows.ui.xaml/image.c b/dlls/windows.ui.xaml/image.c
+--- a/dlls/windows.ui.xaml/image.c
++++ b/dlls/windows.ui.xaml/image.c
+@@ -952,7 +952,7 @@
+ {
+     struct bitmap_image *bitmap = bitmap_from_source( source );
+ 
+-    if (!bitmap) return writeable_bitmap_pixels( source, out );
++    if (!bitmap) return writeable_bitmap_pixels( source, out ) || surface_image_pixels( source, out );
+     if (bitmap->state != IMAGE_LOADED || !bitmap->pixels.bits) return FALSE;
+     *out = bitmap->pixels;
+     return TRUE;
+diff --git a/dlls/windows.ui.xaml/main.c b/dlls/windows.ui.xaml/main.c
+--- a/dlls/windows.ui.xaml/main.c
++++ b/dlls/windows.ui.xaml/main.c
+@@ -218,6 +218,8 @@
+         IActivationFactory_QueryInterface( flyout_base_factory, &IID_IActivationFactory, (void **)factory );
+     if (!wcscmp( buffer, RuntimeClass_Windows_UI_Xaml_Media_Imaging_WriteableBitmap ))
+         IActivationFactory_QueryInterface( writeable_bitmap_factory, &IID_IActivationFactory, (void **)factory );
++    if (!wcscmp( buffer, L"Windows.UI.Xaml.Media.Imaging.SurfaceImageSource" ))
++        IActivationFactory_QueryInterface( surface_image_factory, &IID_IActivationFactory, (void **)factory );
+     if (navigation_transition_factory( buffer ))
+         IActivationFactory_QueryInterface( navigation_transition_factory( buffer ), &IID_IActivationFactory, (void **)factory );
+     if (!wcscmp( buffer, RuntimeClass_Windows_UI_Xaml_Controls_Panel ))
+diff --git a/dlls/windows.ui.xaml/Makefile.in b/dlls/windows.ui.xaml/Makefile.in
+--- a/dlls/windows.ui.xaml/Makefile.in
++++ b/dlls/windows.ui.xaml/Makefile.in
+@@ -72,6 +72,8 @@
+ 	state_trigger.c \
+ 	statics_gen.c \
+ 	struct_helpers.c \
++	surface_d3d.c \
++	surface_image.c \
+ 	swapchain.c \
+ 	resources.c \
+ 	text_block.c \
+diff --git a/dlls/windows.ui.xaml/private.h b/dlls/windows.ui.xaml/private.h
+--- a/dlls/windows.ui.xaml/private.h
++++ b/dlls/windows.ui.xaml/private.h
+@@ -946,6 +946,8 @@
+ extern IActivationFactory *image_brush_factory;
+ extern IActivationFactory *bitmap_image_factory;
+ extern IActivationFactory *writeable_bitmap_factory;
++extern IActivationFactory *surface_image_factory;   /* surface_image.c */
++BOOL surface_image_pixels( IInspectable *source, struct image_pixels *out );
+ extern IActivationFactory *framework_element_factory;
+ extern IActivationFactory *flyout_base_factory;
+ extern IActivationFactory *binding_factory;
+diff --git a/dlls/windows.ui.xaml/surface_d3d.c b/dlls/windows.ui.xaml/surface_d3d.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.ui.xaml/surface_d3d.c
+@@ -0,0 +1,93 @@
++/* Direct3D 11 helpers for SurfaceImageSource (surface_image.c), apart from XAML's headers: d3d11.h brings in
++ * urlmon.h, whose IBinding clashes with Windows.UI.Xaml.Data.IBinding.
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#define COBJMACROS
++#include <stdarg.h>
++#include <string.h>
++#include "windef.h"
++#include "winbase.h"
++#include "d3d11.h"
++
++static const GUID IID_ID3D11Device_ = {0xdb6f6ddb,0xac77,0x4e88,{0x82,0x53,0x81,0x9d,0xf9,0xbb,0xf1,0x40}};
++static const GUID IID_IDXGISurface_ = {0xcafcb56c,0x6ac3,0x4889,{0xbf,0x47,0x9e,0x23,0xbb,0xd2,0x60,0xec}};
++
++/* the app's device as an ID3D11Device, holding a reference */
++HRESULT surface_d3d_device( IUnknown *device, IUnknown **out )
++{
++    return IUnknown_QueryInterface( device, &IID_ID3D11Device_, (void **)out );
++}
++
++/* a BGRA render target of width x height, and its IDXGISurface for the app */
++HRESULT surface_d3d_create( IUnknown *device, UINT width, UINT height, IUnknown **texture, IUnknown **surface )
++{
++    D3D11_TEXTURE2D_DESC desc = {0};
++    ID3D11Texture2D *tex;
++    HRESULT hr;
++
++    desc.Width = width;
++    desc.Height = height;
++    desc.MipLevels = 1;
++    desc.ArraySize = 1;
++    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
++    desc.SampleDesc.Count = 1;
++    desc.Usage = D3D11_USAGE_DEFAULT;
++    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
++    if (FAILED(hr = ID3D11Device_CreateTexture2D( (ID3D11Device *)device, &desc, NULL, &tex ))) return hr;
++    if (FAILED(hr = ID3D11Texture2D_QueryInterface( tex, &IID_IDXGISurface_, (void **)surface )))
++    {
++        ID3D11Texture2D_Release( tex );
++        return hr;
++    }
++    *texture = (IUnknown *)tex;
++    return S_OK;
++}
++
++/* copies the texture's pixels to dst (stride bytes a row), with full alpha when opaque */
++HRESULT surface_d3d_read( IUnknown *device, IUnknown *texture, BYTE *dst, UINT stride, BOOL opaque )
++{
++    D3D11_TEXTURE2D_DESC desc;
++    D3D11_MAPPED_SUBRESOURCE map;
++    ID3D11DeviceContext *context;
++    ID3D11Texture2D *staging;
++    UINT x, y;
++    HRESULT hr;
++
++    ID3D11Texture2D_GetDesc( (ID3D11Texture2D *)texture, &desc );
++    desc.Usage = D3D11_USAGE_STAGING;
++    desc.BindFlags = 0;
++    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
++    desc.MiscFlags = 0;
++    if (FAILED(hr = ID3D11Device_CreateTexture2D( (ID3D11Device *)device, &desc, NULL, &staging ))) return hr;
++    ID3D11Device_GetImmediateContext( (ID3D11Device *)device, &context );
++    ID3D11DeviceContext_CopyResource( context, (ID3D11Resource *)staging, (ID3D11Resource *)texture );
++    if (SUCCEEDED(hr = ID3D11DeviceContext_Map( context, (ID3D11Resource *)staging, 0, D3D11_MAP_READ, 0, &map )))
++    {
++        for (y = 0; y < desc.Height; y++)
++        {
++            BYTE *row = dst + y * stride;
++            memcpy( row, (BYTE *)map.pData + y * map.RowPitch, desc.Width * 4 );
++            if (opaque) for (x = 0; x < desc.Width; x++) row[x * 4 + 3] = 0xff;
++        }
++        ID3D11DeviceContext_Unmap( context, (ID3D11Resource *)staging, 0 );
++    }
++    ID3D11DeviceContext_Release( context );
++    ID3D11Texture2D_Release( staging );
++    return hr;
++}
+diff --git a/dlls/windows.ui.xaml/surface_image.c b/dlls/windows.ui.xaml/surface_image.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.ui.xaml/surface_image.c
+@@ -0,0 +1,333 @@
++/* WinRT Windows.UI.Xaml.Media.Imaging.SurfaceImageSource
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* An image source an app draws into with Direct3D (Paint 3D's thumbnails and canvas pieces): it gives the source its
++ * D3D device (ISurfaceImageSourceNative::SetDevice), and for each update BeginDraw hands it a texture for the region,
++ * EndDraw shows it. XAML draws in software here, so EndDraw reads the texture back (through a staging copy) into
++ * 32-bit premultiplied BGRA pixels, which Images and ImageBrushes draw like a WriteableBitmap's. The class is
++ * composable: apps derive their own image sources from it, so with an outer object the interfaces handed out pass
++ * calls to it. */
++
++#include "private.h"
++#include "wine/iid_once.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(xaml);
++
++static const GUID IID_ISurfaceImageSource_ = {0x62f7d416,0xc714,0x4c4c,{0x82,0x73,0xf8,0x39,0xbc,0x58,0x13,0x5c}};
++static const GUID IID_ISurfaceImageSourceFactory_ = {0x3ab2212a,0xef65,0x4a5f,{0xbf,0xac,0x73,0x99,0x3e,0x8c,0x12,0xc9}};
++/* windows.ui.xaml.media.dxinterop.h */
++static const GUID IID_ISurfaceImageSourceNative_ = {0xf2e9edc1,0xd307,0x4525,{0x98,0x86,0x0f,0xaf,0xaa,0x44,0x16,0x3c}};
++
++/* surface_d3d.c */
++HRESULT surface_d3d_device( IUnknown *device, IUnknown **out );
++HRESULT surface_d3d_create( IUnknown *device, UINT width, UINT height, IUnknown **texture, IUnknown **surface );
++HRESULT surface_d3d_read( IUnknown *device, IUnknown *texture, BYTE *dst, UINT stride, BOOL opaque );
++
++struct surface_image
++{
++    const void *const *inner_vtbl;    /* the non-delegating IInspectable */
++    const void *const *sis_vtbl;      /* ISurfaceImageSource */
++    const void *const *image_vtbl;    /* IImageSource */
++    const void *const *native_vtbl;   /* ISurfaceImageSourceNative */
++    IInspectable *outer;              /* the app's derived object, or our own inner IInspectable */
++    LONG ref;
++    BOOL opaque;
++    IUnknown *device;                 /* the app's ID3D11Device */
++    IUnknown *texture;                /* the ID3D11Texture2D handed out by BeginDraw, until EndDraw */
++    RECT draw_rect;
++    struct image_pixels pixels;       /* what EndDraw read back, at the image's size */
++    CRITICAL_SECTION cs;
++};
++
++#define INNER_FROM( iface ) CONTAINING_RECORD( iface, struct surface_image, inner_vtbl )
++
++static HRESULT WINAPI inner_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    struct surface_image *impl = INNER_FROM( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ))
++        *out = &impl->inner_vtbl;
++    else if (IsEqualGUID( iid, &IID_ISurfaceImageSource_ ))
++        *out = &impl->sis_vtbl;
++    else if (IsEqualGUID( iid, &IID_IImageSource ))
++        *out = &impl->image_vtbl;
++    else if (IsEqualGUID( iid, &IID_ISurfaceImageSourceNative_ ))
++        *out = &impl->native_vtbl;
++    else
++    {
++        if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI inner_AddRef( void *iface ) { return InterlockedIncrement( &INNER_FROM( iface )->ref ); }
++
++static ULONG WINAPI inner_Release( void *iface )
++{
++    struct surface_image *impl = INNER_FROM( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        if (impl->texture) IUnknown_Release( impl->texture );
++        if (impl->device) IUnknown_Release( impl->device );
++        free( impl->pixels.bits );
++        DeleteCriticalSection( &impl->cs );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI object_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI object_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    return WindowsCreateString( L"Windows.UI.Xaml.Media.Imaging.SurfaceImageSource", 48, name );
++}
++static HRESULT WINAPI object_GetTrustLevel( void *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static const void *const inner_vtbl[] =
++{
++    inner_QueryInterface, inner_AddRef, inner_Release, object_GetIids, object_GetRuntimeClassName, object_GetTrustLevel,
++};
++
++/* the interfaces handed out: IUnknown goes to the outer object */
++#define OUTER_FUNCS( name, member ) \
++static HRESULT WINAPI name##_QueryInterface( void *iface, REFIID iid, void **out ) \
++{ return IInspectable_QueryInterface( CONTAINING_RECORD( iface, struct surface_image, member )->outer, iid, out ); } \
++static ULONG WINAPI name##_AddRef( void *iface ) \
++{ return IInspectable_AddRef( CONTAINING_RECORD( iface, struct surface_image, member )->outer ); } \
++static ULONG WINAPI name##_Release( void *iface ) \
++{ return IInspectable_Release( CONTAINING_RECORD( iface, struct surface_image, member )->outer ); }
++
++OUTER_FUNCS( sis, sis_vtbl )
++OUTER_FUNCS( image, image_vtbl )
++OUTER_FUNCS( native, native_vtbl )
++
++/* implements Windows.UI.Xaml.Media.Imaging.ISurfaceImageSource (no methods of its own) */
++static const void *const sis_vtbl[] =
++{
++    sis_QueryInterface, sis_AddRef, sis_Release, object_GetIids, object_GetRuntimeClassName, object_GetTrustLevel,
++};
++
++/* implements Windows.UI.Xaml.Media.IImageSource */
++static const void *const image_vtbl[] =
++{
++    image_QueryInterface, image_AddRef, image_Release, object_GetIids, object_GetRuntimeClassName, object_GetTrustLevel,
++};
++
++#define NATIVE_FROM( iface ) CONTAINING_RECORD( iface, struct surface_image, native_vtbl )
++
++static HRESULT WINAPI native_SetDevice( void *iface, IUnknown *device )
++{
++    struct surface_image *impl = NATIVE_FROM( iface );
++    IUnknown *d3d = NULL;
++    HRESULT hr = S_OK;
++
++    TRACE( "iface %p, device %p.\n", iface, device );
++    if (device && FAILED(hr = surface_d3d_device( device, &d3d )))
++    {
++        FIXME( "device %p isn't a D3D11 device, hr %#lx.\n", device, hr );
++        return hr;
++    }
++    EnterCriticalSection( &impl->cs );
++    if (impl->texture)
++    {
++        IUnknown_Release( impl->texture );
++        impl->texture = NULL;
++    }
++    if (impl->device) IUnknown_Release( impl->device );
++    impl->device = d3d;
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI native_BeginDraw( void *iface, RECT rect, IUnknown **surface, POINT *offset )
++{
++    struct surface_image *impl = NATIVE_FROM( iface );
++    HRESULT hr;
++
++    TRACE( "iface %p, rect %s, surface %p, offset %p.\n", iface, wine_dbgstr_rect( &rect ), surface, offset );
++    if (!surface || !offset) return E_POINTER;
++    *surface = NULL;
++    EnterCriticalSection( &impl->cs );
++    if (!impl->device) hr = E_FAIL;   /* SetDevice first */
++    else if (impl->texture) hr = E_ILLEGAL_METHOD_CALL;   /* the last BeginDraw has no EndDraw yet */
++    else if (rect.left < 0 || rect.top < 0 || rect.right > (LONG)impl->pixels.width || rect.bottom > (LONG)impl->pixels.height ||
++             rect.left >= rect.right || rect.top >= rect.bottom) hr = E_INVALIDARG;
++    else if (SUCCEEDED(hr = surface_d3d_create( impl->device, rect.right - rect.left, rect.bottom - rect.top,
++                                                &impl->texture, surface )))
++    {
++        impl->draw_rect = rect;
++        offset->x = offset->y = 0;
++    }
++    LeaveCriticalSection( &impl->cs );
++    if (FAILED(hr)) WARN( "failed, hr %#lx.\n", hr );
++    return hr;
++}
++
++static HRESULT WINAPI native_EndDraw( void *iface )
++{
++    struct surface_image *impl = NATIVE_FROM( iface );
++    HRESULT hr;
++
++    TRACE( "iface %p.\n", iface );
++    EnterCriticalSection( &impl->cs );
++    if (!impl->texture) hr = E_ILLEGAL_METHOD_CALL;
++    else
++    {
++        hr = surface_d3d_read( impl->device, impl->texture, impl->pixels.bits + impl->draw_rect.top * impl->pixels.stride +
++                               impl->draw_rect.left * 4, impl->pixels.stride, impl->opaque );
++        IUnknown_Release( impl->texture );
++        impl->texture = NULL;
++    }
++    LeaveCriticalSection( &impl->cs );
++    if (SUCCEEDED(hr)) window_invalidate();
++    else WARN( "failed, hr %#lx.\n", hr );
++    return hr;
++}
++
++/* implements ISurfaceImageSourceNative (an IUnknown) */
++static const void *const native_vtbl[] =
++{
++    native_QueryInterface, native_AddRef, native_Release, native_SetDevice, native_BeginDraw, native_EndDraw,
++};
++
++static struct surface_image *surface_image_from_source( IInspectable *source )
++{
++    struct surface_image *impl = NULL;
++    void *sis;
++
++    if (!source || FAILED(IInspectable_QueryInterface( source, &IID_ISurfaceImageSource_, &sis ))) return NULL;
++    if (*(const void *const **)sis == sis_vtbl) impl = CONTAINING_RECORD( sis, struct surface_image, sis_vtbl );
++    IUnknown_Release( (IUnknown *)sis );
++    return impl;
++}
++
++/* image.c: the pixels drawn so far (transparent where nothing was) */
++BOOL surface_image_pixels( IInspectable *source, struct image_pixels *out )
++{
++    struct surface_image *impl = surface_image_from_source( source );
++
++    if (!impl || !impl->pixels.bits) return FALSE;
++    *out = impl->pixels;
++    return TRUE;
++}
++
++static HRESULT surface_image_create( INT32 width, INT32 height, BOOL opaque, IInspectable *outer,
++                                     IInspectable **inner, IInspectable **value )
++{
++    struct surface_image *impl;
++
++    TRACE( "%dx%d, opaque %d, outer %p.\n", width, height, opaque, outer );
++    if (!value) return E_POINTER;
++    *value = NULL;
++    if (inner) *inner = NULL;
++    if (width <= 0 || height <= 0 || width > 16384 || height > 16384) return E_INVALIDARG;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    if (!(impl->pixels.bits = calloc( (size_t)width * height, 4 )))
++    {
++        free( impl );
++        return E_OUTOFMEMORY;
++    }
++    impl->pixels.width = width;
++    impl->pixels.height = height;
++    impl->pixels.stride = width * 4;
++    impl->inner_vtbl = inner_vtbl;
++    impl->sis_vtbl = sis_vtbl;
++    impl->image_vtbl = image_vtbl;
++    impl->native_vtbl = native_vtbl;
++    impl->opaque = opaque;
++    impl->ref = 1;
++    InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
++    impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": surface_image.cs");
++    if (outer)
++    {
++        impl->outer = outer;
++        if (!inner)
++        {
++            inner_Release( &impl->inner_vtbl );
++            return E_INVALIDARG;
++        }
++        *inner = (IInspectable *)&impl->inner_vtbl;
++        *value = (IInspectable *)&impl->sis_vtbl;
++        IInspectable_AddRef( outer );   /* the reference *value holds goes to the outer object */
++    }
++    else
++    {
++        impl->outer = (IInspectable *)&impl->inner_vtbl;
++        *value = (IInspectable *)&impl->sis_vtbl;
++    }
++    return S_OK;
++}
++
++static HRESULT WINAPI factory_QueryInterface( void *iface, REFIID iid, void **out );
++static ULONG WINAPI factory_AddRef( void *iface ) { return 2; }
++static ULONG WINAPI factory_Release( void *iface ) { return 1; }
++static HRESULT WINAPI factory_ActivateInstance( void *iface, IInspectable **instance ) { return E_NOTIMPL; }
++
++static const void *const factory_vtbl[] =
++{
++    factory_QueryInterface, factory_AddRef, factory_Release, object_GetIids, object_GetRuntimeClassName,
++    object_GetTrustLevel, factory_ActivateInstance,
++};
++
++static HRESULT WINAPI create_CreateInstanceWithDimensions( void *iface, INT32 width, INT32 height, IInspectable *outer,
++                                                           IInspectable **inner, IInspectable **value )
++{
++    return surface_image_create( width, height, FALSE, outer, inner, value );
++}
++
++static HRESULT WINAPI create_CreateInstanceWithDimensionsAndOpacity( void *iface, INT32 width, INT32 height,
++        boolean opaque, IInspectable *outer, IInspectable **inner, IInspectable **value )
++{
++    return surface_image_create( width, height, opaque, outer, inner, value );
++}
++
++static const void *const create_vtbl[] =
++{
++    factory_QueryInterface, factory_AddRef, factory_Release, object_GetIids, object_GetRuntimeClassName,
++    object_GetTrustLevel, create_CreateInstanceWithDimensions, create_CreateInstanceWithDimensionsAndOpacity,
++};
++
++static struct
++{
++    const void *const *factory_vtbl;
++    const void *const *create_vtbl;
++} factory = { factory_vtbl, create_vtbl };
++
++static HRESULT WINAPI factory_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++        *out = &factory.factory_vtbl;
++    else if (IsEqualGUID( iid, &IID_ISurfaceImageSourceFactory_ ))
++        *out = &factory.create_vtbl;
++    else
++    {
++        if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    return S_OK;
++}
++
++IActivationFactory *surface_image_factory = (IActivationFactory *)&factory.factory_vtbl;
