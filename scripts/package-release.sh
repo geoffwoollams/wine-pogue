@@ -114,7 +114,7 @@ size() { du -h "$REPO/dist/$1" | cut -f1; }
 # the versions of what the release contains, for the notes
 DXVK_VER="$(sed -n 's/^DXVK_COMMIT=.*# *DXVK \(v[^ ]*\).*/\1/p' "$REPO/scripts/common.sh")"
 read -r VKD3D_DIR _ < <(find_components 2>/dev/null) || VKD3D_DIR=""
-VKD3D_VER="$( [ -n "$VKD3D_DIR" ] && strings "$VKD3D_DIR/d3d12core.dll" 2>/dev/null | grep -m1 -E '^[0-9]+\.[0-9]+\.[0-9]+$' )"
+VKD3D_VER="$( [ -n "$VKD3D_DIR" ] && strings "$VKD3D_DIR/d3d12core.dll" 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true )"
 cat > "$REPO/dist/NOTES.md" <<EOT
 Prebuilt Wine $WINE_TAG with UWP/WinRT support, a CoreWindow-capable DXVK (64-bit and 32-bit), and the D3D12/WinRT DLLs they need. Runs 64-bit (x64) apps and 32-bit (x86) Windows 8.1 apps.
 
