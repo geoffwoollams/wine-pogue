@@ -48,6 +48,14 @@ Other native C++ UWP apps may work; many will need WinRT classes this project do
 
 wine-uwp is a Wine runner: add it to Lutris or Heroic like any other Wine version, and run a UWP game the way you run any Windows game. Each [release](https://github.com/geoffwoollams/wine-uwp/releases) has **`wine-uwp-runner-x86_64.tar.xz`**, the patched Wine with DXVK and vkd3d-proton built in. No set-up scripts are needed: Wine reads the app's `AppxManifest.xml` itself as it starts.
 
+| Runner | For |
+| --- | --- |
+| **`wine-uwp-runner-x86_64.tar.xz`** (recommended) | 64-bit and 32-bit apps. Web views (WebView, WebView2, some games' ads) stay empty. |
+| `wine-uwp-runner-gecko-x86_64.tar.xz` | The same with Wine Gecko, for apps that show web pages (about 80 MB more to download). Its folder ends in `-gecko`. |
+| `wine-uwp-runner-64only-x86_64.tar.xz` | 64-bit apps only, without web views: the smallest. Its folder ends in `-64only`. |
+
+Wine doesn't offer to download Gecko or Mono when they're missing; `WINE_UWP_ADDON_DOWNLOAD=1` brings the dialog back.
+
 ```bash
 wget https://github.com/geoffwoollams/wine-uwp/releases/latest/download/wine-uwp-runner-x86_64.tar.xz
 mkdir -p ~/.local/share/lutris/runners/wine

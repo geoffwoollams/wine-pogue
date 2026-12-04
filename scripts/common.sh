@@ -39,8 +39,12 @@ whatwg-fetch@3.6.20@a5c77df8df7e140794763c4558954d50f04b5ff7fa80b0a0eec6b95f15b0
 abortcontroller-polyfill@1.7.8@c01bf67061e50dd968e578f3b63d11230e27fc727c89d64382819bd550380e2d"
 RELEASE_REPO="${UWP_RELEASE_REPO:-geoffwoollams/wine-uwp}"   # GitHub repository whose releases fetch-release.sh downloads
 RELEASE_ASSET="wine-uwp-x86_64.tar.xz"
-RUNNER_ASSET="wine-uwp-runner-x86_64.tar.xz"               # the same Wine as a Lutris/Heroic runner (make-runner.sh)
-RUNNER_NAME="wine-$RELEASE_VERSION"                          # the runner's folder: the name Lutris and Heroic list it under (wine-11.23-uwp12)
+# the same Wine as runners for Lutris, Heroic and other launchers (make-runner.sh), three ways; each archive has one
+# folder, the name launchers list it under (wine-11.23-uwp12, wine-11.23-uwp12-gecko, wine-11.23-uwp12-64only)
+RUNNER_ASSET="wine-uwp-runner-x86_64.tar.xz"                 # the normal one: 64-bit and 32-bit apps, no Wine Gecko
+RUNNER_GECKO_ASSET="wine-uwp-runner-gecko-x86_64.tar.xz"     # with Wine Gecko: web views (WebView, WebView2, ads)
+RUNNER_64_ASSET="wine-uwp-runner-64only-x86_64.tar.xz"       # 64-bit apps only, no Wine Gecko: the smallest
+RUNNER_NAME="wine-$RELEASE_VERSION"
 COMPONENT_DLLS="d3d12.dll d3d12core.dll wintypes.dll windows.storage.dll"
 
 # Wine Gecko for 64-bit and 32-bit apps, unpacked where Wine's mshtml looks first (<datadir>/gecko/wine-gecko-<ver>-<arch>),
