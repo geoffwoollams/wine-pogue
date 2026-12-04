@@ -18,7 +18,7 @@ VERSIONS="$DATA/versions"   # <package>/<version slot>/: versions kept apart (se
 APPLICATIONS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"   # where launchers go
 
 WINE_TAG="wine-11.23"
-UWP_VERSION="11"                                             # wine-uwp's own version, a whole number: raise it by one for each GitHub release
+UWP_VERSION="12"                                             # wine-uwp's own version, a whole number: raise it by one for each GitHub release
 RELEASE_VERSION="${WINE_TAG#wine-}-uwp$UWP_VERSION"          # e.g. 11.23-uwp9: the release tag, and Wine's version as wine-11.23-uwp9
 WINE_GIT="https://gitlab.winehq.org/wine/wine.git"
 DXVK_COMMIT="1011dd97474a1c8c2608f3466429e4df45b36b7c"     # DXVK v3.2
