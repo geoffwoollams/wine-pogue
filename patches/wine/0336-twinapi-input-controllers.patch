@@ -1,0 +1,1132 @@
+Subject: twinapi.appcore: Windows.UI.Input keyboard interceptor, system button, touchpad and key routing controllers.
+
+KeyboardDeliveryInterceptor, SystemButtonEventController, TouchpadGesturesController and
+GamepadKeyRoutingConfiguration weren't there. The interceptor (GetForCurrentView) gets the window's key presses
+before CoreWindow while IsInterceptionEnabledWhenInForeground is set, and a handled press goes no further.
+SystemButtonEventController (CreateForDispatcherQueue) is created and closed but no system button ever reports.
+TouchpadGesturesController says touchpad gestures aren't supported but can still be created, and gamepad key routing
+reports support and keeps the enabled flag apps set. The interfaces are appended to windows.ui.core.idl (it already
+imports windows.ui.input.idl) with their contract lowered to 14.0 so the default headers declare them.
+
+diff --git a/dlls/twinapi.appcore/core_input_gen.c b/dlls/twinapi.appcore/core_input_gen.c
+--- a/dlls/twinapi.appcore/core_input_gen.c
++++ b/dlls/twinapi.appcore/core_input_gen.c
+@@ -1494,6 +1494,19 @@
+     return s;
+ }
+ 
++/* new KeyEventArgs for a key message, for others that raise key events (input_controllers.c) */
++IKeyEventArgs *core_key_args_create(UINT vkey, LPARAM lparam)
++{
++    struct key_args *args = calloc(1, sizeof(*args));
++    if (!args) return NULL;
++    args->IKeyEventArgs_iface.lpVtbl = &kargs_vtbl;
++    args->ICoreWindowEventArgs_iface.lpVtbl = &kargs_cw_vtbl;
++    args->ref = 1;
++    args->vkey = vkey;
++    args->status = key_status(lparam);
++    return &args->IKeyEventArgs_iface;
++}
++
+ static __x_ABI_CWindows_CSystem_CVirtualKeyModifiers current_modifiers(void)
+ {
+     __x_ABI_CWindows_CSystem_CVirtualKeyModifiers m = 0;
+@@ -1758,6 +1771,7 @@
+                                            CoreAcceleratorKeyEventType_SystemKeyUp;
+ 
+         if (raise_accelerator(sender, type, wparam, lparam)) return TRUE;
++        if (keyboard_interceptor_raise(ev == EV_KEYDOWN, wparam, lparam)) return TRUE;
+         /* Win+Z: the Windows 8 app bar gesture */
+         if (msg == WM_KEYDOWN && wparam == 'Z' && (GetKeyState(VK_LWIN) < 0 || GetKeyState(VK_RWIN) < 0))
+             edge_gesture_raise_keyboard();
+diff --git a/dlls/twinapi.appcore/input_controllers.c b/dlls/twinapi.appcore/input_controllers.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/twinapi.appcore/input_controllers.c
+@@ -0,0 +1,670 @@
++/* WinRT Windows.UI.Input KeyboardDeliveryInterceptor, SystemButtonEventController, TouchpadGesturesController and
++ * GamepadKeyRoutingConfiguration
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#define WIDL_using_Windows_Foundation
++#define WIDL_using_Windows_UI_Core
++#define WIDL_using_Windows_UI_Input
++#include "private.h"
++#include "windows.ui.core.h"
++#include "windows.ui.input.h"
++#include "wine/iid_once.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
++
++#define MAX_HANDLERS 16
++
++struct handlers
++{
++    IUnknown *list[MAX_HANDLERS];
++};
++
++static CRITICAL_SECTION controllers_cs;
++static CRITICAL_SECTION_DEBUG controllers_cs_debug =
++{
++    0, 0, &controllers_cs,
++    { &controllers_cs_debug.ProcessLocksList, &controllers_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": controllers_cs") }
++};
++static CRITICAL_SECTION controllers_cs = { &controllers_cs_debug, -1, 0, 0, 0, 0 };
++
++static HRESULT handlers_add( struct handlers *h, UINT32 index, IUnknown *handler, EventRegistrationToken *token )
++{
++    UINT32 i;
++
++    if (!handler) return E_INVALIDARG;
++    token->value = 0;
++    EnterCriticalSection( &controllers_cs );
++    for (i = 0; i < MAX_HANDLERS; i++)
++    {
++        if (h->list[i]) continue;
++        IUnknown_AddRef( (h->list[i] = handler) );
++        token->value = (INT64)index * MAX_HANDLERS + i + 1;
++        break;
++    }
++    LeaveCriticalSection( &controllers_cs );
++    return S_OK;
++}
++
++static HRESULT handlers_remove( struct handlers *h, UINT32 index, EventRegistrationToken token )
++{
++    INT64 i = token.value - 1 - (INT64)index * MAX_HANDLERS;
++    IUnknown *handler;
++
++    if (i < 0 || i >= MAX_HANDLERS) return S_OK;
++    EnterCriticalSection( &controllers_cs );
++    handler = h->list[i];
++    h->list[i] = NULL;
++    LeaveCriticalSection( &controllers_cs );
++    if (handler) IUnknown_Release( handler );
++    return S_OK;
++}
++
++/* references to the handlers, so that one may remove itself while it runs */
++static UINT32 handlers_copy( struct handlers *h, IUnknown **out )
++{
++    UINT32 i, count = 0;
++
++    EnterCriticalSection( &controllers_cs );
++    for (i = 0; i < MAX_HANDLERS; i++) if (h->list[i]) IUnknown_AddRef( (out[count++] = h->list[i]) );
++    LeaveCriticalSection( &controllers_cs );
++    return count;
++}
++
++static void handlers_clear( struct handlers *h )
++{
++    UINT32 i;
++    for (i = 0; i < MAX_HANDLERS; i++) if (h->list[i]) IUnknown_Release( h->list[i] );
++}
++
++/* ---- KeyboardDeliveryInterceptor: the view's keys, raised while interception is on ---- */
++
++struct interceptor
++{
++    IKeyboardDeliveryInterceptor IKeyboardDeliveryInterceptor_iface;
++    boolean enabled;
++    struct handlers key_down, key_up;
++};
++
++static inline struct interceptor *impl_from_IKeyboardDeliveryInterceptor( IKeyboardDeliveryInterceptor *iface )
++{
++    return CONTAINING_RECORD( iface, struct interceptor, IKeyboardDeliveryInterceptor_iface );
++}
++
++static HRESULT WINAPI interceptor_QueryInterface( IKeyboardDeliveryInterceptor *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IKeyboardDeliveryInterceptor ))
++    {
++        *out = iface;
++        return S_OK;
++    }
++    if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI interceptor_AddRef( IKeyboardDeliveryInterceptor *iface ) { return 2; }
++static ULONG WINAPI interceptor_Release( IKeyboardDeliveryInterceptor *iface ) { return 1; }
++static HRESULT WINAPI interceptor_GetIids( IKeyboardDeliveryInterceptor *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI interceptor_GetRuntimeClassName( IKeyboardDeliveryInterceptor *iface, HSTRING *name )
++{
++    return WindowsCreateString( L"Windows.UI.Input.KeyboardDeliveryInterceptor", 44, name );
++}
++
++static HRESULT WINAPI interceptor_GetTrustLevel( IKeyboardDeliveryInterceptor *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI interceptor_get_IsInterceptionEnabledWhenInForeground( IKeyboardDeliveryInterceptor *iface, boolean *value )
++{
++    *value = impl_from_IKeyboardDeliveryInterceptor( iface )->enabled;
++    return S_OK;
++}
++
++static HRESULT WINAPI interceptor_put_IsInterceptionEnabledWhenInForeground( IKeyboardDeliveryInterceptor *iface, boolean value )
++{
++    TRACE( "iface %p, value %d.\n", iface, value );
++    impl_from_IKeyboardDeliveryInterceptor( iface )->enabled = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI interceptor_add_KeyDown( IKeyboardDeliveryInterceptor *iface,
++        ITypedEventHandler_KeyboardDeliveryInterceptor_KeyEventArgs *handler, EventRegistrationToken *token )
++{
++    return handlers_add( &impl_from_IKeyboardDeliveryInterceptor( iface )->key_down, 0, (IUnknown *)handler, token );
++}
++
++static HRESULT WINAPI interceptor_remove_KeyDown( IKeyboardDeliveryInterceptor *iface, EventRegistrationToken token )
++{
++    return handlers_remove( &impl_from_IKeyboardDeliveryInterceptor( iface )->key_down, 0, token );
++}
++
++static HRESULT WINAPI interceptor_add_KeyUp( IKeyboardDeliveryInterceptor *iface,
++        ITypedEventHandler_KeyboardDeliveryInterceptor_KeyEventArgs *handler, EventRegistrationToken *token )
++{
++    return handlers_add( &impl_from_IKeyboardDeliveryInterceptor( iface )->key_up, 1, (IUnknown *)handler, token );
++}
++
++static HRESULT WINAPI interceptor_remove_KeyUp( IKeyboardDeliveryInterceptor *iface, EventRegistrationToken token )
++{
++    return handlers_remove( &impl_from_IKeyboardDeliveryInterceptor( iface )->key_up, 1, token );
++}
++
++static const struct IKeyboardDeliveryInterceptorVtbl interceptor_vtbl =
++{
++    interceptor_QueryInterface,
++    interceptor_AddRef,
++    interceptor_Release,
++    /* IInspectable methods */
++    interceptor_GetIids,
++    interceptor_GetRuntimeClassName,
++    interceptor_GetTrustLevel,
++    /* IKeyboardDeliveryInterceptor methods */
++    interceptor_get_IsInterceptionEnabledWhenInForeground,
++    interceptor_put_IsInterceptionEnabledWhenInForeground,
++    interceptor_add_KeyDown,
++    interceptor_remove_KeyDown,
++    interceptor_add_KeyUp,
++    interceptor_remove_KeyUp,
++};
++
++static struct interceptor interceptor = { {&interceptor_vtbl} };
++
++/* the core window's key messages: the interceptor's handlers see them while interception is on. TRUE when one
++ * handled the key, which then goes no further. */
++BOOL keyboard_interceptor_raise( BOOL down, UINT vkey, LPARAM lparam )
++{
++    IUnknown *handlers[MAX_HANDLERS];
++    ICoreWindowEventArgs *core_args;
++    IKeyEventArgs *args;
++    boolean handled = FALSE;
++    UINT32 i, count;
++
++    if (!interceptor.enabled) return FALSE;
++    if (!(count = handlers_copy( down ? &interceptor.key_down : &interceptor.key_up, handlers ))) return FALSE;
++    if ((args = core_key_args_create( vkey, lparam )))
++    {
++        for (i = 0; i < count; i++)
++            ITypedEventHandler_KeyboardDeliveryInterceptor_KeyEventArgs_Invoke(
++                    (ITypedEventHandler_KeyboardDeliveryInterceptor_KeyEventArgs *)handlers[i],
++                    &interceptor.IKeyboardDeliveryInterceptor_iface, args );
++        if (SUCCEEDED(IKeyEventArgs_QueryInterface( args, &IID_ICoreWindowEventArgs, (void **)&core_args )))
++        {
++            ICoreWindowEventArgs_get_Handled( core_args, &handled );
++            ICoreWindowEventArgs_Release( core_args );
++        }
++        IKeyEventArgs_Release( args );
++    }
++    for (i = 0; i < count; i++) IUnknown_Release( handlers[i] );
++    return handled;
++}
++
++/* ---- SystemButtonEventController: the keyboard's Fn key, which no Linux keyboard reports ---- */
++
++enum system_button_event { SB_PRESSED, SB_RELEASED, SB_LOCK_CHANGED, SB_INDICATOR_CHANGED, SB_EVENT_COUNT };
++
++struct system_buttons
++{
++    ISystemButtonEventController ISystemButtonEventController_iface;
++    IAttachableInputObject IAttachableInputObject_iface;
++    IClosable IClosable_iface;
++    LONG ref;
++    struct handlers events[SB_EVENT_COUNT];
++};
++
++static inline struct system_buttons *impl_from_ISystemButtonEventController( ISystemButtonEventController *iface )
++{
++    return CONTAINING_RECORD( iface, struct system_buttons, ISystemButtonEventController_iface );
++}
++
++static HRESULT WINAPI system_buttons_QueryInterface( ISystemButtonEventController *iface, REFIID iid, void **out )
++{
++    struct system_buttons *impl = impl_from_ISystemButtonEventController( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_ISystemButtonEventController ))
++        *out = &impl->ISystemButtonEventController_iface;
++    else if (IsEqualGUID( iid, &IID_IAttachableInputObject ))
++        *out = &impl->IAttachableInputObject_iface;
++    else if (IsEqualGUID( iid, &IID_IClosable ))
++        *out = &impl->IClosable_iface;
++    else
++    {
++        if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IInspectable_AddRef( (IInspectable *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI system_buttons_AddRef( ISystemButtonEventController *iface )
++{
++    return InterlockedIncrement( &impl_from_ISystemButtonEventController( iface )->ref );
++}
++
++static ULONG WINAPI system_buttons_Release( ISystemButtonEventController *iface )
++{
++    struct system_buttons *impl = impl_from_ISystemButtonEventController( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    UINT32 i;
++
++    if (!ref)
++    {
++        for (i = 0; i < SB_EVENT_COUNT; i++) handlers_clear( &impl->events[i] );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI system_buttons_GetIids( ISystemButtonEventController *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI system_buttons_GetRuntimeClassName( ISystemButtonEventController *iface, HSTRING *name )
++{
++    return WindowsCreateString( L"Windows.UI.Input.SystemButtonEventController", 44, name );
++}
++
++static HRESULT WINAPI system_buttons_GetTrustLevel( ISystemButtonEventController *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++#define SYSTEM_BUTTON_EVENT( name, index, handler_type ) \
++    static HRESULT WINAPI system_buttons_add_##name( ISystemButtonEventController *iface, handler_type *handler, \
++                                                     EventRegistrationToken *token ) \
++    { \
++        TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token ); \
++        return handlers_add( &impl_from_ISystemButtonEventController( iface )->events[index], index, (IUnknown *)handler, token ); \
++    } \
++    static HRESULT WINAPI system_buttons_remove_##name( ISystemButtonEventController *iface, EventRegistrationToken token ) \
++    { \
++        return handlers_remove( &impl_from_ISystemButtonEventController( iface )->events[index], index, token ); \
++    }
++
++SYSTEM_BUTTON_EVENT( SystemFunctionButtonPressed, SB_PRESSED,
++                     ITypedEventHandler_SystemButtonEventController_SystemFunctionButtonEventArgs )
++SYSTEM_BUTTON_EVENT( SystemFunctionButtonReleased, SB_RELEASED,
++                     ITypedEventHandler_SystemButtonEventController_SystemFunctionButtonEventArgs )
++SYSTEM_BUTTON_EVENT( SystemFunctionLockChanged, SB_LOCK_CHANGED,
++                     ITypedEventHandler_SystemButtonEventController_SystemFunctionLockChangedEventArgs )
++SYSTEM_BUTTON_EVENT( SystemFunctionLockIndicatorChanged, SB_INDICATOR_CHANGED,
++                     ITypedEventHandler_SystemButtonEventController_SystemFunctionLockIndicatorChangedEventArgs )
++
++static const struct ISystemButtonEventControllerVtbl system_buttons_vtbl =
++{
++    system_buttons_QueryInterface,
++    system_buttons_AddRef,
++    system_buttons_Release,
++    /* IInspectable methods */
++    system_buttons_GetIids,
++    system_buttons_GetRuntimeClassName,
++    system_buttons_GetTrustLevel,
++    /* ISystemButtonEventController methods */
++    system_buttons_add_SystemFunctionButtonPressed,
++    system_buttons_remove_SystemFunctionButtonPressed,
++    system_buttons_add_SystemFunctionButtonReleased,
++    system_buttons_remove_SystemFunctionButtonReleased,
++    system_buttons_add_SystemFunctionLockChanged,
++    system_buttons_remove_SystemFunctionLockChanged,
++    system_buttons_add_SystemFunctionLockIndicatorChanged,
++    system_buttons_remove_SystemFunctionLockIndicatorChanged,
++};
++
++DEFINE_IINSPECTABLE( attachable, IAttachableInputObject, struct system_buttons, ISystemButtonEventController_iface )
++
++static const struct IAttachableInputObjectVtbl attachable_vtbl =
++{
++    attachable_QueryInterface,
++    attachable_AddRef,
++    attachable_Release,
++    /* IInspectable methods */
++    attachable_GetIids,
++    attachable_GetRuntimeClassName,
++    attachable_GetTrustLevel,
++};
++
++DEFINE_IINSPECTABLE( system_buttons_closable, IClosable, struct system_buttons, ISystemButtonEventController_iface )
++
++static HRESULT WINAPI system_buttons_closable_Close( IClosable *iface )
++{
++    struct system_buttons *impl = impl_from_IClosable( iface );
++    UINT32 i;
++
++    TRACE( "iface %p.\n", iface );
++    for (i = 0; i < SB_EVENT_COUNT; i++)
++    {
++        handlers_clear( &impl->events[i] );
++        memset( &impl->events[i], 0, sizeof(impl->events[i]) );
++    }
++    return S_OK;
++}
++
++static const struct IClosableVtbl system_buttons_closable_vtbl =
++{
++    system_buttons_closable_QueryInterface,
++    system_buttons_closable_AddRef,
++    system_buttons_closable_Release,
++    /* IInspectable methods */
++    system_buttons_closable_GetIids,
++    system_buttons_closable_GetRuntimeClassName,
++    system_buttons_closable_GetTrustLevel,
++    /* IClosable methods */
++    system_buttons_closable_Close,
++};
++
++/* ---- TouchpadGesturesController: the touchpad's three and four finger gestures, which Wine doesn't get ---- */
++
++enum touchpad_event { TP_PRESSED, TP_MOVED, TP_RELEASED, TP_GLOBAL_ACTION, TP_EVENT_COUNT };
++
++struct touchpad
++{
++    ITouchpadGesturesController ITouchpadGesturesController_iface;
++    LONG ref;
++    boolean enabled;
++    TouchpadGlobalGestureKinds gestures;
++    struct handlers events[TP_EVENT_COUNT];
++};
++
++static inline struct touchpad *impl_from_ITouchpadGesturesController( ITouchpadGesturesController *iface )
++{
++    return CONTAINING_RECORD( iface, struct touchpad, ITouchpadGesturesController_iface );
++}
++
++static HRESULT WINAPI touchpad_QueryInterface( ITouchpadGesturesController *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_ITouchpadGesturesController ))
++    {
++        ITouchpadGesturesController_AddRef( (*out = iface) );
++        return S_OK;
++    }
++    if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI touchpad_AddRef( ITouchpadGesturesController *iface )
++{
++    return InterlockedIncrement( &impl_from_ITouchpadGesturesController( iface )->ref );
++}
++
++static ULONG WINAPI touchpad_Release( ITouchpadGesturesController *iface )
++{
++    struct touchpad *impl = impl_from_ITouchpadGesturesController( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    UINT32 i;
++
++    if (!ref)
++    {
++        for (i = 0; i < TP_EVENT_COUNT; i++) handlers_clear( &impl->events[i] );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI touchpad_GetIids( ITouchpadGesturesController *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI touchpad_GetRuntimeClassName( ITouchpadGesturesController *iface, HSTRING *name )
++{
++    return WindowsCreateString( L"Windows.UI.Input.TouchpadGesturesController", 43, name );
++}
++
++static HRESULT WINAPI touchpad_GetTrustLevel( ITouchpadGesturesController *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI touchpad_get_Enabled( ITouchpadGesturesController *iface, boolean *value )
++{
++    *value = impl_from_ITouchpadGesturesController( iface )->enabled;
++    return S_OK;
++}
++
++static HRESULT WINAPI touchpad_put_Enabled( ITouchpadGesturesController *iface, boolean value )
++{
++    impl_from_ITouchpadGesturesController( iface )->enabled = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI touchpad_get_SupportedGestures( ITouchpadGesturesController *iface, TouchpadGlobalGestureKinds *value )
++{
++    *value = impl_from_ITouchpadGesturesController( iface )->gestures;
++    return S_OK;
++}
++
++static HRESULT WINAPI touchpad_put_SupportedGestures( ITouchpadGesturesController *iface, TouchpadGlobalGestureKinds value )
++{
++    impl_from_ITouchpadGesturesController( iface )->gestures = value;
++    return S_OK;
++}
++
++#define TOUCHPAD_EVENT( name, index, handler_type ) \
++    static HRESULT WINAPI touchpad_add_##name( ITouchpadGesturesController *iface, handler_type *handler, \
++                                               EventRegistrationToken *token ) \
++    { \
++        TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token ); \
++        return handlers_add( &impl_from_ITouchpadGesturesController( iface )->events[index], index, (IUnknown *)handler, token ); \
++    } \
++    static HRESULT WINAPI touchpad_remove_##name( ITouchpadGesturesController *iface, EventRegistrationToken token ) \
++    { \
++        return handlers_remove( &impl_from_ITouchpadGesturesController( iface )->events[index], index, token ); \
++    }
++
++TOUCHPAD_EVENT( PointerPressed, TP_PRESSED, ITypedEventHandler_TouchpadGesturesController_PointerEventArgs )
++TOUCHPAD_EVENT( PointerMoved, TP_MOVED, ITypedEventHandler_TouchpadGesturesController_PointerEventArgs )
++TOUCHPAD_EVENT( PointerReleased, TP_RELEASED, ITypedEventHandler_TouchpadGesturesController_PointerEventArgs )
++TOUCHPAD_EVENT( GlobalActionPerformed, TP_GLOBAL_ACTION,
++                ITypedEventHandler_TouchpadGesturesController_TouchpadGlobalActionEventArgs )
++
++static const struct ITouchpadGesturesControllerVtbl touchpad_vtbl =
++{
++    touchpad_QueryInterface,
++    touchpad_AddRef,
++    touchpad_Release,
++    /* IInspectable methods */
++    touchpad_GetIids,
++    touchpad_GetRuntimeClassName,
++    touchpad_GetTrustLevel,
++    /* ITouchpadGesturesController methods */
++    touchpad_get_Enabled,
++    touchpad_put_Enabled,
++    touchpad_get_SupportedGestures,
++    touchpad_put_SupportedGestures,
++    touchpad_add_PointerPressed,
++    touchpad_remove_PointerPressed,
++    touchpad_add_PointerMoved,
++    touchpad_remove_PointerMoved,
++    touchpad_add_PointerReleased,
++    touchpad_remove_PointerReleased,
++    touchpad_add_GlobalActionPerformed,
++    touchpad_remove_GlobalActionPerformed,
++};
++
++/* ---- the factories ---- */
++
++struct controller_statics
++{
++    IActivationFactory IActivationFactory_iface;
++    const void *statics;   /* the vtable of the class's statics interface */
++    const GUID *iid;
++};
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct controller_statics *impl = CONTAINING_RECORD( iface, struct controller_statics, IActivationFactory_iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++        *out = iface;
++    else if (IsEqualGUID( iid, impl->iid ))
++        *out = &impl->statics;
++    else
++    {
++        if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    return S_OK;
++}
++
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface ) { return 2; }
++static ULONG WINAPI factory_Release( IActivationFactory *iface ) { return 1; }
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance ) { return E_NOTIMPL; }
++
++static const IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface,
++    factory_AddRef,
++    factory_Release,
++    /* IInspectable methods */
++    factory_GetIids,
++    factory_GetRuntimeClassName,
++    factory_GetTrustLevel,
++    /* IActivationFactory methods */
++    factory_ActivateInstance,
++};
++
++static HRESULT WINAPI statics_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    return factory_QueryInterface( &CONTAINING_RECORD( iface, struct controller_statics, statics )->IActivationFactory_iface, iid, out );
++}
++static ULONG WINAPI statics_AddRef( void *iface ) { return 2; }
++static ULONG WINAPI statics_Release( void *iface ) { return 1; }
++static HRESULT WINAPI statics_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI statics_GetRuntimeClassName( void *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI statics_GetTrustLevel( void *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI interceptor_statics_GetForCurrentView( void *iface, IKeyboardDeliveryInterceptor **value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    *value = &interceptor.IKeyboardDeliveryInterceptor_iface;
++    return S_OK;
++}
++
++/* implements Windows.UI.Input.IKeyboardDeliveryInterceptorStatics */
++static const void *const interceptor_statics_vtbl[] =
++{
++    statics_QueryInterface, statics_AddRef, statics_Release, statics_GetIids, statics_GetRuntimeClassName, statics_GetTrustLevel,
++    interceptor_statics_GetForCurrentView,
++};
++
++static struct controller_statics interceptor_statics =
++    { { &factory_vtbl }, interceptor_statics_vtbl, &IID_IKeyboardDeliveryInterceptorStatics };
++IActivationFactory *keyboard_interceptor_factory( void ) { return &interceptor_statics.IActivationFactory_iface; }
++
++static HRESULT WINAPI system_buttons_statics_CreateForDispatcherQueue( void *iface, IInspectable *queue,
++                                                                       ISystemButtonEventController **value )
++{
++    struct system_buttons *impl;
++
++    TRACE( "iface %p, queue %p, value %p.\n", iface, queue, value );
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->ISystemButtonEventController_iface.lpVtbl = &system_buttons_vtbl;
++    impl->IAttachableInputObject_iface.lpVtbl = &attachable_vtbl;
++    impl->IClosable_iface.lpVtbl = &system_buttons_closable_vtbl;
++    impl->ref = 1;
++    *value = &impl->ISystemButtonEventController_iface;
++    return S_OK;
++}
++
++/* implements Windows.UI.Input.ISystemButtonEventControllerStatics */
++static const void *const system_buttons_statics_vtbl[] =
++{
++    statics_QueryInterface, statics_AddRef, statics_Release, statics_GetIids, statics_GetRuntimeClassName, statics_GetTrustLevel,
++    system_buttons_statics_CreateForDispatcherQueue,
++};
++
++static struct controller_statics system_buttons_statics =
++    { { &factory_vtbl }, system_buttons_statics_vtbl, &IID_ISystemButtonEventControllerStatics };
++IActivationFactory *system_button_controller_factory( void ) { return &system_buttons_statics.IActivationFactory_iface; }
++
++static HRESULT WINAPI touchpad_statics_IsSupported( void *iface, boolean *value )
++{
++    *value = FALSE;   /* Wine gets no touchpad gestures */
++    return S_OK;
++}
++
++static HRESULT WINAPI touchpad_statics_CreateForProcess( void *iface, ITouchpadGesturesController **value )
++{
++    struct touchpad *impl;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->ITouchpadGesturesController_iface.lpVtbl = &touchpad_vtbl;
++    impl->ref = 1;
++    *value = &impl->ITouchpadGesturesController_iface;
++    return S_OK;
++}
++
++/* implements Windows.UI.Input.ITouchpadGesturesControllerStatics */
++static const void *const touchpad_statics_vtbl[] =
++{
++    statics_QueryInterface, statics_AddRef, statics_Release, statics_GetIids, statics_GetRuntimeClassName, statics_GetTrustLevel,
++    touchpad_statics_IsSupported,
++    touchpad_statics_CreateForProcess,
++};
++
++static struct controller_statics touchpad_statics =
++    { { &factory_vtbl }, touchpad_statics_vtbl, &IID_ITouchpadGesturesControllerStatics };
++IActivationFactory *touchpad_controller_factory( void ) { return &touchpad_statics.IActivationFactory_iface; }
++
++/* GamepadKeyRoutingConfiguration: whether a gamepad's buttons also arrive as keys (VirtualKey.GamepadA ...) */
++static boolean key_routing = TRUE;
++
++static HRESULT WINAPI routing_statics_IsSupported( void *iface, boolean *value )
++{
++    *value = TRUE;
++    return S_OK;
++}
++
++static HRESULT WINAPI routing_statics_get_IsKeyRoutingEnabled( void *iface, boolean *value )
++{
++    *value = key_routing;
++    return S_OK;
++}
++
++static HRESULT WINAPI routing_statics_TrySetKeyRoutingEnabled( void *iface, boolean enabled, boolean *value )
++{
++    TRACE( "iface %p, enabled %d, value %p.\n", iface, enabled, value );
++    key_routing = enabled;
++    *value = TRUE;
++    return S_OK;
++}
++
++/* implements Windows.UI.Input.IGamepadKeyRoutingConfigurationStatics */
++static const void *const routing_statics_vtbl[] =
++{
++    statics_QueryInterface, statics_AddRef, statics_Release, statics_GetIids, statics_GetRuntimeClassName, statics_GetTrustLevel,
++    routing_statics_IsSupported,
++    routing_statics_get_IsKeyRoutingEnabled,
++    routing_statics_TrySetKeyRoutingEnabled,
++};
++
++static struct controller_statics routing_statics =
++    { { &factory_vtbl }, routing_statics_vtbl, &IID_IGamepadKeyRoutingConfigurationStatics };
++IActivationFactory *gamepad_key_routing_factory( void ) { return &routing_statics.IActivationFactory_iface; }
+diff --git a/dlls/twinapi.appcore/main.c b/dlls/twinapi.appcore/main.c
+--- a/dlls/twinapi.appcore/main.c
++++ b/dlls/twinapi.appcore/main.c
+@@ -150,6 +150,18 @@
+     else if (!wcscmp( buffer, L"Windows.UI.Input.Preview.Injection.InputInjector" ))
+         IActivationFactory_QueryInterface( input_injector_factory(), &IID_IActivationFactory, (void **)factory );
+ 
++    else if (!wcscmp( buffer, L"Windows.UI.Input.KeyboardDeliveryInterceptor" ))
++        IActivationFactory_QueryInterface( keyboard_interceptor_factory(), &IID_IActivationFactory, (void **)factory );
++
++    else if (!wcscmp( buffer, L"Windows.UI.Input.SystemButtonEventController" ))
++        IActivationFactory_QueryInterface( system_button_controller_factory(), &IID_IActivationFactory, (void **)factory );
++
++    else if (!wcscmp( buffer, L"Windows.UI.Input.TouchpadGesturesController" ))
++        IActivationFactory_QueryInterface( touchpad_controller_factory(), &IID_IActivationFactory, (void **)factory );
++
++    else if (!wcscmp( buffer, L"Windows.UI.Input.GamepadKeyRoutingConfiguration" ))
++        IActivationFactory_QueryInterface( gamepad_key_routing_factory(), &IID_IActivationFactory, (void **)factory );
++
+     else if (!wcscmp( buffer, L"Windows.System.MemoryManager" ))
+         IActivationFactory_QueryInterface( memory_manager_factory, &IID_IActivationFactory, (void **)factory );
+ 
+diff --git a/dlls/twinapi.appcore/Makefile.in b/dlls/twinapi.appcore/Makefile.in
+--- a/dlls/twinapi.appcore/Makefile.in
++++ b/dlls/twinapi.appcore/Makefile.in
+@@ -22,6 +22,7 @@
+ 	core_gen.c \
+ 	core_input_gen.c \
+ 	edge_gesture.c \
++	input_controllers.c \
+ 	input_injector.c \
+ 	launcher.c \
+ 	radial_controller.c \
+diff --git a/dlls/twinapi.appcore/private.h b/dlls/twinapi.appcore/private.h
+--- a/dlls/twinapi.appcore/private.h
++++ b/dlls/twinapi.appcore/private.h
+@@ -106,6 +106,10 @@
+ extern IActivationFactory *resize_manager_factory_get(void);   /* resize_manager.c */
+ extern IActivationFactory *search_pane_factory_get(void);   /* search_pane.c */   /* core_input_gen.c, gesture.c */
+ extern IActivationFactory *memory_manager_factory;   /* memory_manager.c */
++extern IActivationFactory *gamepad_key_routing_factory(void);   /* input_controllers.c */
++extern IActivationFactory *touchpad_controller_factory(void);   /* input_controllers.c */
++extern IActivationFactory *system_button_controller_factory(void);   /* input_controllers.c */
++extern IActivationFactory *keyboard_interceptor_factory(void);   /* input_controllers.c */
+ extern IActivationFactory *input_injector_factory(void);   /* input_injector.c */
+ extern IActivationFactory *radial_controller_menu_item_factory(void);   /* radial_controller.c */
+ extern IActivationFactory *radial_controller_configuration_factory(void);   /* radial_controller.c */
+@@ -123,6 +127,8 @@
+ extern IActivationFactory *rated_content_restrictions_factory(void);   /* content_restrictions.c */
+ extern IActivationFactory *edge_gesture_factory(void);   /* edge_gesture.c */
+ extern void edge_gesture_raise_keyboard(void);   /* edge_gesture.c */
++extern BOOL keyboard_interceptor_raise( BOOL down, UINT vkey, LPARAM lparam );   /* input_controllers.c */
++extern struct __x_ABI_CWindows_CUI_CCore_CIKeyEventArgs *core_key_args_create( UINT vkey, LPARAM lparam );   /* core_input_gen.c */
+ extern IActivationFactory *view_scaling_factory_get(void);   /* view_scaling.c */
+ extern IActivationFactory *accounts_pane_factory_get(void);   /* accounts_pane.c */
+ extern IActivationFactory *app_instance_factory_get(void);   /* app_instance.c */
+diff --git a/dlls/twinapi.appcore/twinapi.appcore.rgs b/dlls/twinapi.appcore/twinapi.appcore.rgs
+--- a/dlls/twinapi.appcore/twinapi.appcore.rgs
++++ b/dlls/twinapi.appcore/twinapi.appcore.rgs
+@@ -184,6 +184,22 @@
+                     {
+                         val 'DllPath' = s '%MODULE%'
+                     }
++                    ForceRemove Windows.UI.Input.KeyboardDeliveryInterceptor
++                    {
++                        val 'DllPath' = s '%MODULE%'
++                    }
++                    ForceRemove Windows.UI.Input.SystemButtonEventController
++                    {
++                        val 'DllPath' = s '%MODULE%'
++                    }
++                    ForceRemove Windows.UI.Input.TouchpadGesturesController
++                    {
++                        val 'DllPath' = s '%MODULE%'
++                    }
++                    ForceRemove Windows.UI.Input.GamepadKeyRoutingConfiguration
++                    {
++                        val 'DllPath' = s '%MODULE%'
++                    }
+                     ForceRemove Windows.System.MemoryManager
+                     {
+                         val 'DllPath' = s '%MODULE%'
+diff --git a/include/windows.ui.core.idl b/include/windows.ui.core.idl
+--- a/include/windows.ui.core.idl
++++ b/include/windows.ui.core.idl
+@@ -849,3 +849,322 @@
+     }
+ 
+ }
++
++/* generated by scripts/winmd2idl.py, here as they use Windows.UI.Core types (windows.ui.core.idl imports windows.ui.input.idl): Windows.UI.Input KeyboardDeliveryInterceptor, SystemButtonEventController, TouchpadGesturesController, GamepadKeyRoutingConfiguration */
++
++namespace Windows.UI.Input {
++    runtimeclass AttachableInputObject;
++    runtimeclass GamepadKeyRoutingConfiguration;
++    interface IAttachableInputObject;
++    interface IGamepadKeyRoutingConfigurationStatics;
++    interface IKeyboardDeliveryInterceptor;
++    interface IKeyboardDeliveryInterceptorStatics;
++    interface ISystemButtonEventController;
++    interface ISystemButtonEventControllerStatics;
++    interface ISystemFunctionButtonEventArgs;
++    interface ISystemFunctionLockChangedEventArgs;
++    interface ISystemFunctionLockIndicatorChangedEventArgs;
++    interface ITouchpadGesturesController;
++    interface ITouchpadGesturesControllerStatics;
++    interface ITouchpadGlobalActionEventArgs;
++    runtimeclass KeyboardDeliveryInterceptor;
++    runtimeclass SystemButtonEventController;
++    runtimeclass SystemFunctionButtonEventArgs;
++    runtimeclass SystemFunctionLockChangedEventArgs;
++    runtimeclass SystemFunctionLockIndicatorChangedEventArgs;
++    runtimeclass TouchpadGesturesController;
++    typedef enum TouchpadGlobalAction TouchpadGlobalAction;
++    runtimeclass TouchpadGlobalActionEventArgs;
++    typedef enum TouchpadGlobalGestureKinds TouchpadGlobalGestureKinds;
++}
++
++namespace Windows.UI.Input {
++    declare {
++        interface Windows.Foundation.TypedEventHandler<Windows.UI.Input.KeyboardDeliveryInterceptor *, Windows.UI.Core.KeyEventArgs *>;
++        interface Windows.Foundation.TypedEventHandler<Windows.UI.Input.SystemButtonEventController *, Windows.UI.Input.SystemFunctionButtonEventArgs *>;
++        interface Windows.Foundation.TypedEventHandler<Windows.UI.Input.SystemButtonEventController *, Windows.UI.Input.SystemFunctionLockChangedEventArgs *>;
++        interface Windows.Foundation.TypedEventHandler<Windows.UI.Input.SystemButtonEventController *, Windows.UI.Input.SystemFunctionLockIndicatorChangedEventArgs *>;
++        interface Windows.Foundation.TypedEventHandler<Windows.UI.Input.TouchpadGesturesController *, Windows.UI.Core.PointerEventArgs *>;
++        interface Windows.Foundation.TypedEventHandler<Windows.UI.Input.TouchpadGesturesController *, Windows.UI.Input.TouchpadGlobalActionEventArgs *>;
++    }
++}
++
++namespace Windows.UI.Input {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 14.0)
++    ]
++    enum TouchpadGlobalAction
++    {
++        ThreeFingerTap = 0,
++        FourFingerTap = 1,
++        FiveFingerTap = 2,
++        ThreeFingerPress = 3,
++        FourFingerPress = 4,
++        FiveFingerPress = 5,
++        ThreeFingerRelease = 6,
++        FourFingerRelease = 7,
++        FiveFingerRelease = 8
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 14.0)
++    ]
++    enum TouchpadGlobalGestureKinds
++    {
++        None = 0,
++        ThreeFingerManipulations = 1,
++        FourFingerManipulations = 2,
++        FiveFingerManipulations = 4,
++        ThreeFingerActions = 8,
++        FourFingerActions = 16,
++        FiveFingerActions = 32
++    };
++
++}
++
++namespace Windows.UI.Input {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 8.0),
++        exclusiveto(Windows.UI.Input.AttachableInputObject),
++        uuid(9b822734-a3c1-542a-b2f4-0e32b773fb07)
++    ]
++    interface IAttachableInputObject : IInspectable
++    {
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 14.0),
++        exclusiveto(Windows.UI.Input.GamepadKeyRoutingConfiguration),
++        uuid(a068e427-0e9e-5174-9012-4fb3a764fdd2)
++    ]
++    interface IGamepadKeyRoutingConfigurationStatics : IInspectable
++    {
++        HRESULT IsSupported([out, retval] boolean *value);
++        [propget] HRESULT IsKeyRoutingEnabled([out, retval] boolean *value);
++        HRESULT TrySetKeyRoutingEnabled([in] boolean enabled, [out, retval] boolean *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 2.0),
++        exclusiveto(Windows.UI.Input.KeyboardDeliveryInterceptor),
++        uuid(b4baf068-8f49-446c-8db5-8c0ffe85cc9e)
++    ]
++    interface IKeyboardDeliveryInterceptor : IInspectable
++    {
++        [propget] HRESULT IsInterceptionEnabledWhenInForeground([out, retval] boolean *value);
++        [propput] HRESULT IsInterceptionEnabledWhenInForeground([in] boolean value);
++        [eventadd] HRESULT KeyDown([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.KeyboardDeliveryInterceptor *, Windows.UI.Core.KeyEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT KeyDown([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT KeyUp([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.KeyboardDeliveryInterceptor *, Windows.UI.Core.KeyEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT KeyUp([in] Windows.Foundation.EventRegistrationToken token);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 2.0),
++        exclusiveto(Windows.UI.Input.KeyboardDeliveryInterceptor),
++        uuid(f9f63ba2-ceba-4755-8a7e-14c0ffecd239)
++    ]
++    interface IKeyboardDeliveryInterceptorStatics : IInspectable
++    {
++        HRESULT GetForCurrentView([out, retval] Windows.UI.Input.KeyboardDeliveryInterceptor * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 10.0),
++        exclusiveto(Windows.UI.Input.SystemButtonEventController),
++        uuid(59b893a9-73bc-52b5-ba41-82511b2cb46c)
++    ]
++    interface ISystemButtonEventController : IInspectable
++    {
++        [eventadd] HRESULT SystemFunctionButtonPressed([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.SystemButtonEventController *, Windows.UI.Input.SystemFunctionButtonEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT SystemFunctionButtonPressed([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT SystemFunctionButtonReleased([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.SystemButtonEventController *, Windows.UI.Input.SystemFunctionButtonEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT SystemFunctionButtonReleased([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT SystemFunctionLockChanged([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.SystemButtonEventController *, Windows.UI.Input.SystemFunctionLockChangedEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT SystemFunctionLockChanged([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT SystemFunctionLockIndicatorChanged([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.SystemButtonEventController *, Windows.UI.Input.SystemFunctionLockIndicatorChangedEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT SystemFunctionLockIndicatorChanged([in] Windows.Foundation.EventRegistrationToken token);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 10.0),
++        exclusiveto(Windows.UI.Input.SystemButtonEventController),
++        uuid(632fb07b-20bd-5e15-af4a-00dbf2064ffa)
++    ]
++    interface ISystemButtonEventControllerStatics : IInspectable
++    {
++        HRESULT CreateForDispatcherQueue([in] Windows.System.DispatcherQueue * queue, [out, retval] Windows.UI.Input.SystemButtonEventController * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 10.0),
++        exclusiveto(Windows.UI.Input.SystemFunctionButtonEventArgs),
++        uuid(4833896f-80d1-5dd6-92a7-62a508ffef5a)
++    ]
++    interface ISystemFunctionButtonEventArgs : IInspectable
++    {
++        [propget] HRESULT Timestamp([out, retval] UINT64 *value);
++        [propget] HRESULT Handled([out, retval] boolean *value);
++        [propput] HRESULT Handled([in] boolean value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 10.0),
++        exclusiveto(Windows.UI.Input.SystemFunctionLockChangedEventArgs),
++        uuid(cd040608-fcf9-585c-beab-f1d2eaf364ab)
++    ]
++    interface ISystemFunctionLockChangedEventArgs : IInspectable
++    {
++        [propget] HRESULT Timestamp([out, retval] UINT64 *value);
++        [propget] HRESULT IsLocked([out, retval] boolean *value);
++        [propget] HRESULT Handled([out, retval] boolean *value);
++        [propput] HRESULT Handled([in] boolean value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 10.0),
++        exclusiveto(Windows.UI.Input.SystemFunctionLockIndicatorChangedEventArgs),
++        uuid(b212b94e-7a6f-58ae-b304-bae61d0371b9)
++    ]
++    interface ISystemFunctionLockIndicatorChangedEventArgs : IInspectable
++    {
++        [propget] HRESULT Timestamp([out, retval] UINT64 *value);
++        [propget] HRESULT IsIndicatorOn([out, retval] boolean *value);
++        [propget] HRESULT Handled([out, retval] boolean *value);
++        [propput] HRESULT Handled([in] boolean value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 14.0),
++        exclusiveto(Windows.UI.Input.TouchpadGesturesController),
++        uuid(28c13cdd-e068-549f-89c6-1a440c6fc327)
++    ]
++    interface ITouchpadGesturesController : IInspectable
++    {
++        [propget] HRESULT Enabled([out, retval] boolean *value);
++        [propput] HRESULT Enabled([in] boolean value);
++        [propget] HRESULT SupportedGestures([out, retval] Windows.UI.Input.TouchpadGlobalGestureKinds *value);
++        [propput] HRESULT SupportedGestures([in] Windows.UI.Input.TouchpadGlobalGestureKinds value);
++        [eventadd] HRESULT PointerPressed([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.TouchpadGesturesController *, Windows.UI.Core.PointerEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT PointerPressed([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT PointerMoved([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.TouchpadGesturesController *, Windows.UI.Core.PointerEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT PointerMoved([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT PointerReleased([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.TouchpadGesturesController *, Windows.UI.Core.PointerEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT PointerReleased([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT GlobalActionPerformed([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.TouchpadGesturesController *, Windows.UI.Input.TouchpadGlobalActionEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT GlobalActionPerformed([in] Windows.Foundation.EventRegistrationToken token);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 14.0),
++        exclusiveto(Windows.UI.Input.TouchpadGesturesController),
++        uuid(207ef171-1a73-51cd-a694-8840e09dbafa)
++    ]
++    interface ITouchpadGesturesControllerStatics : IInspectable
++    {
++        HRESULT IsSupported([out, retval] boolean *value);
++        HRESULT CreateForProcess([out, retval] Windows.UI.Input.TouchpadGesturesController * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 14.0),
++        exclusiveto(Windows.UI.Input.TouchpadGlobalActionEventArgs),
++        uuid(6edad206-e4e3-5f39-9d13-8575e8e2a12b)
++    ]
++    interface ITouchpadGlobalActionEventArgs : IInspectable
++    {
++        [propget] HRESULT Action([out, retval] Windows.UI.Input.TouchpadGlobalAction *value);
++        [propget] HRESULT PointerDevice([out, retval] Windows.Devices.Input.PointerDevice * *value);
++    }
++
++}
++
++namespace Windows.UI.Input {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 14.0),
++        marshaling_behavior(agile),
++        static(Windows.UI.Input.IGamepadKeyRoutingConfigurationStatics, Windows.Foundation.UniversalApiContract, 14.0),
++    ]
++    runtimeclass GamepadKeyRoutingConfiguration
++    {
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 2.0),
++        marshaling_behavior(agile),
++        static(Windows.UI.Input.IKeyboardDeliveryInterceptorStatics, Windows.Foundation.UniversalApiContract, 2.0)
++    ]
++    runtimeclass KeyboardDeliveryInterceptor
++    {
++        [default] interface Windows.UI.Input.IKeyboardDeliveryInterceptor;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 10.0),
++        marshaling_behavior(agile),
++        static(Windows.UI.Input.ISystemButtonEventControllerStatics, Windows.Foundation.UniversalApiContract, 10.0),
++    ]
++    runtimeclass SystemButtonEventController : Windows.UI.Input.AttachableInputObject
++    {
++        [default] interface Windows.UI.Input.ISystemButtonEventController;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 10.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass SystemFunctionButtonEventArgs
++    {
++        [default] interface Windows.UI.Input.ISystemFunctionButtonEventArgs;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 10.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass SystemFunctionLockChangedEventArgs
++    {
++        [default] interface Windows.UI.Input.ISystemFunctionLockChangedEventArgs;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 10.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass SystemFunctionLockIndicatorChangedEventArgs
++    {
++        [default] interface Windows.UI.Input.ISystemFunctionLockIndicatorChangedEventArgs;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 14.0),
++        marshaling_behavior(agile),
++        static(Windows.UI.Input.ITouchpadGesturesControllerStatics, Windows.Foundation.UniversalApiContract, 14.0),
++    ]
++    runtimeclass TouchpadGesturesController
++    {
++        [default] interface Windows.UI.Input.ITouchpadGesturesController;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 14.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass TouchpadGlobalActionEventArgs
++    {
++        [default] interface Windows.UI.Input.ITouchpadGlobalActionEventArgs;
++    }
++
++}
++
++namespace Windows.UI.Input {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 8.0)
++    ]
++    runtimeclass AttachableInputObject
++    {
++        [default] interface Windows.UI.Input.IAttachableInputObject;
++    }
++
++}
++
+diff --git a/include/windows.ui.input.idl b/include/windows.ui.input.idl
+--- a/include/windows.ui.input.idl
++++ b/include/windows.ui.input.idl
+@@ -1452,4 +1452,3 @@
+     }
+ 
+ }
+-
