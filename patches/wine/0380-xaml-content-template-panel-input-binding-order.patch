@@ -1,0 +1,334 @@
+Subject: windows.ui.xaml, twinapi.appcore: ContentTemplate without content, panel input sources, binding order.
+
+- A ContentControl with no control template shows its ContentTemplate, and a ContentPresenter shows its
+  ContentTemplate even with no Content (the template keeps the DataContext it inherits): Paint 3D's InteractorManager
+  wraps each tool's interactor template in a ContentControl made in code.
+- Control and ContentControl themselves draw nothing without a template, so only their content is hit: the empty
+  interactor wrappers stacked over Paint 3D's canvas no longer took the pointer from its SwapChainPanel.
+- A SwapChainPanel's CoreIndependentInputSource gives its pointer points relative to the panel, as on Windows (Paint
+  3D's strokes were drawn a toolbar's height too low), and one made on another thread has that thread's own
+  CoreDispatcher, which the thread pumps with ProcessEvents and where its RunAsync work runs.
+- Bindings are evaluated in the order they were made, as on Windows: Paint 3D's InteractorManager builds its tool's
+  interactors when SelectedInteractorTypes is set, which needs SelectedTool bound first.
+diff --git a/dlls/windows.ui.xaml/binding.c b/dlls/windows.ui.xaml/binding.c
+--- a/dlls/windows.ui.xaml/binding.c
++++ b/dlls/windows.ui.xaml/binding.c
+@@ -54,7 +54,9 @@
+     BOOL updating;
+ };
+ 
+-static struct data_binding *bindings;
++/* in the order they were made: an element's bindings are evaluated in markup order, as on Windows (Paint 3D's
++ * InteractorManager builds its tool's interactors when SelectedInteractorTypes is set, after SelectedTool) */
++static struct data_binding *bindings, **bindings_tail = &bindings;
+ 
+ static inline struct data_binding *impl_from_IPropertyChangedEventHandler( IPropertyChangedEventHandler *iface )
+ {
+@@ -836,7 +838,7 @@
+         if ((*p)->target != element || (*p)->target_object != target_object || wcscmp( (*p)->property, property ))
+             continue;
+         b = *p;
+-        *p = b->next;
++        if (!(*p = b->next)) bindings_tail = p;
+         free_binding( b );
+         break;
+     }
+@@ -874,8 +876,9 @@
+     }
+     TRACE( "%s.%s bound to %s (ElementName %s, mode %d).\n", debugstr_w(element->class_name), debugstr_w(property),
+            debugstr_w(b->path), debugstr_w(b->element_name), b->mode );
+-    b->next = bindings;
+-    bindings = b;
++    b->next = NULL;
++    *bindings_tail = b;
++    bindings_tail = &b->next;
+     element->bindings_dirty = TRUE;
+     window_invalidate();
+ }
+@@ -902,7 +905,7 @@
+         if (b->source_element == element) b->source_element = NULL;
+         if (b->target == element)
+         {
+-            *p = b->next;
++            if (!(*p = b->next)) bindings_tail = p;
+             free_binding( b );
+             continue;
+         }
+diff --git a/dlls/windows.ui.xaml/button.c b/dlls/windows.ui.xaml/button.c
+--- a/dlls/windows.ui.xaml/button.c
++++ b/dlls/windows.ui.xaml/button.c
+@@ -36,11 +36,37 @@
+ static const struct element_ops button_ops;
+ 
+ 
++/* a ContentControl with no control template shows its ContentTemplate itself, made on first use like a
++ * ContentPresenter's; with no content the template still shows, with the DataContext it inherits */
+ static struct xaml_element *button_content_element( struct button *impl )
+ {
++    if (!impl->content_element && !impl->templated_content && impl->content_template && !impl->element.template &&
++        (impl->templated_content = template_load_content( (IInspectable *)impl->content_template )))
++    {
++        IFrameworkElement *fe;
++
++        if (impl->content && SUCCEEDED(IInspectable_QueryInterface( impl->templated_content, &IID_IFrameworkElement,
++                                                                     (void **)&fe )))
++        {
++            IFrameworkElement_put_DataContext( fe, impl->content );
++            IFrameworkElement_Release( fe );
++        }
++        if ((impl->content_element = element_from_object( impl->templated_content )))
++            element_set_parent( impl->content_element, &impl->element );
++    }
+     return impl->content_element;
+ }
+ 
++static void button_drop_templated_content( struct button *impl )
++{
++    if (!impl->templated_content) return;
++    if (impl->content_element && impl->content_element->parent == &impl->element)
++        element_set_parent( impl->content_element, NULL );
++    impl->content_element = NULL;
++    IInspectable_Release( impl->templated_content );
++    impl->templated_content = NULL;
++}
++
+ static void button_update_state( struct button *impl );
+ 
+ /* the control template, if the button has one: instantiated on first layout, like WinUI's ApplyTemplate */
+@@ -667,6 +693,10 @@
+  * so an empty one over others (Paint 3D's menu, its whole window while it is closed) lets the pointer through */
+ static BOOL button_hit_self( struct xaml_element *element, float x, float y )
+ {
++    struct button *impl = impl_from_element( element );
++
++    /* Control and ContentControl themselves draw nothing without a template: only their content is hit */
++    if (impl->kind == BUTTON_CONTROL || impl->kind == BUTTON_CONTENT_CONTROL) return FALSE;
+     return !template_root( element->template_instance );
+ }
+ 
+@@ -870,6 +900,7 @@
+     struct xaml_element *child = button_content_element( impl );
+ 
+     if (child && child->parent == element) element_set_parent( child, NULL );
++    button_drop_templated_content( impl );
+     if (impl->content) IInspectable_Release( impl->content );
+     if (impl->content_template) IDataTemplate_Release( impl->content_template );
+     WindowsDeleteString( impl->content_text );
+@@ -1138,12 +1169,13 @@
+ static HRESULT WINAPI content_control_put_Content( IContentControl *iface, IInspectable *value )
+ {
+     struct button *impl = impl_from_IContentControl( iface );
+-    struct xaml_element *old = button_content_element( impl ), *child;
++    struct xaml_element *old = impl->content_element, *child;
+     IUIElement *uielement;
+ 
+     TRACE( "iface %p, value %p.\n", iface, value );
+ 
+     if (old && old->parent == &impl->element) element_set_parent( old, NULL );
++    button_drop_templated_content( impl );
+     if (value) IInspectable_AddRef( value );
+     if (impl->content) IInspectable_Release( impl->content );
+     impl->content = value;
+@@ -1175,6 +1207,7 @@
+     if (value) IDataTemplate_AddRef( value );
+     if (impl->content_template) IDataTemplate_Release( impl->content_template );
+     impl->content_template = value;
++    button_drop_templated_content( impl );
+     button_changed( impl, L"ContentTemplate" );   /* the template's ContentPresenter shows it */
+     return S_OK;
+ }
+diff --git a/dlls/windows.ui.xaml/control.h b/dlls/windows.ui.xaml/control.h
+--- a/dlls/windows.ui.xaml/control.h
++++ b/dlls/windows.ui.xaml/control.h
+@@ -71,7 +71,8 @@
+ 
+     IInspectable *content;
+     IDataTemplate *content_template;
+-    struct xaml_element *content_element;   /* content, when it is a UIElement */
++    struct xaml_element *content_element;   /* content, when it is a UIElement, or what the ContentTemplate made */
++    IInspectable *templated_content;        /* the ContentTemplate's content, for a control with no control template */
+     HSTRING content_text;         /* when the content isn't a UIElement */
+     IBrush *background, *foreground, *border_brush;
+     Thickness border_thickness, padding;
+diff --git a/dlls/windows.ui.xaml/presenter.c b/dlls/windows.ui.xaml/presenter.c
+--- a/dlls/windows.ui.xaml/presenter.c
++++ b/dlls/windows.ui.xaml/presenter.c
+@@ -221,12 +221,13 @@
+     impl->child = NULL;
+     WindowsDeleteString( impl->text );
+     impl->text = NULL;
+-    if (!child && value && impl->content_template &&
++    if (!child && impl->content_template &&
+         (impl->templated_child = template_load_content( (IInspectable *)impl->content_template )))
+     {
+-        /* ContentTemplate: the template's content shows the item, which is its DataContext */
++        /* ContentTemplate: the template's content shows the item, which is its DataContext; with no content the
++         * template still shows, with the DataContext it inherits */
+         IFrameworkElement *fe;
+-        if (SUCCEEDED(IInspectable_QueryInterface( impl->templated_child, &IID_IFrameworkElement, (void **)&fe )))
++        if (value && SUCCEEDED(IInspectable_QueryInterface( impl->templated_child, &IID_IFrameworkElement, (void **)&fe )))
+         {
+             IFrameworkElement_put_DataContext( fe, value );
+             IFrameworkElement_Release( fe );
+@@ -391,6 +392,7 @@
+         presenter_set_content( impl, content );
+         IInspectable_Release( content );
+     }
++    else presenter_set_content( impl, NULL );
+     return S_OK;
+ }
+ 
+diff --git a/dlls/windows.ui.xaml/swapchain.c b/dlls/windows.ui.xaml/swapchain.c
+--- a/dlls/windows.ui.xaml/swapchain.c
++++ b/dlls/windows.ui.xaml/swapchain.c
+@@ -442,6 +442,7 @@
+     struct forward_handler forward[EVENT_COUNT];
+     EventRegistrationToken tokens[EVENT_COUNT];
+     HWND hwnd;   /* message-only window on the thread that made the source, which its handlers run on */
++    ICoreDispatcher *dispatcher;   /* that thread's own, made with the source */
+     LONG has_capture;   /* SetPointerCapture, until the button is let go or ReleasePointerCapture */
+     struct swapchain_panel *panel;   /* the one it is for (UI thread) */
+     BOOL pressed;       /* a press went to it: it gets the pointer until the release, wherever it is (UI thread) */
+@@ -488,6 +489,7 @@
+         for (i = 0; i < EVENT_COUNT; i++) event_list_clear( &impl->events[i] );
+         event_list_clear( &impl->input_enabled );
+         if (impl->window) ICoreWindow_Release( impl->window );
++        if (impl->dispatcher) ICoreDispatcher_Release( impl->dispatcher );
+         if (impl->hwnd && !DestroyWindow( impl->hwnd )) PostMessageW( impl->hwnd, WM_CLOSE, 0, 0 );
+         free( impl );
+     }
+@@ -512,6 +514,11 @@
+ {
+     struct input_source *impl = source_from_ICoreInputSourceBase( iface );
+     *value = NULL;
++    if (impl->dispatcher)
++    {
++        ICoreDispatcher_AddRef( (*value = impl->dispatcher) );
++        return S_OK;
++    }
+     return impl->window ? ICoreWindow_get_Dispatcher( impl->window, value ) : E_FAIL;
+ }
+ 
+@@ -682,6 +689,23 @@
+ 
+ #define WM_SOURCE_EVENT (WM_USER + 0x4e1)
+ 
++/* the args with the points relative to the source's panel, as a panel's source gives them on Windows; referenced */
++static IPointerEventArgs *panel_args( struct input_source *source, IPointerEventArgs *args )
++{
++    static IPointerEventArgs * (CDECL *offset_args)( IPointerEventArgs *, float, float );
++    struct swapchain_panel *panel = source->panel;
++    HMODULE module;
++
++    if (!offset_args && (module = GetModuleHandleW( L"twinapi.appcore.dll" )))
++        offset_args = (void *)GetProcAddress( module, "__wine_pointer_args_offset" );
++    if (!panel || !panel->element || !offset_args)
++    {
++        IPointerEventArgs_AddRef( args );
++        return args;
++    }
++    return offset_args( args, panel->element->bounds.x, panel->element->bounds.y );
++}
++
+ static void source_deliver( struct input_source *source, enum pointer_event event, IPointerEventArgs *args )
+ {
+     struct event_list *list = &source->events[event];
+@@ -694,6 +718,7 @@
+         return;
+     }
+     for (i = 0; i < count; i++) if ((handlers[i] = list->handlers[i])) IUnknown_AddRef( handlers[i] );
++    args = panel_args( source, args );
+     for (i = 0; i < count; i++)
+     {
+         if (!handlers[i]) continue;
+@@ -701,6 +726,7 @@
+                                                              (IInspectable *)&source->ICoreInputSourceBase_iface, (IInspectable *)args );
+         IUnknown_Release( handlers[i] );
+     }
++    IPointerEventArgs_Release( args );
+     free( handlers );    /* the capture ends with the press (as on Windows), after the handlers saw the release */
+     if (event == EVENT_CAPTURE_LOST || event == EVENT_RELEASED) InterlockedExchange( &source->has_capture, FALSE );
+ }
+@@ -888,7 +914,16 @@
+     }
+     ICoreWindow_AddRef( (impl->window = window) );
+     /* made on another thread than the window's: raise the events there */
+-    if (core_window_thread( window ) != GetCurrentThreadId()) impl->hwnd = source_create_window( impl );
++    if (core_window_thread( window ) != GetCurrentThreadId())
++    {
++        static ICoreDispatcher * (CDECL *create_dispatcher)(void);
++        HMODULE module;
++
++        impl->hwnd = source_create_window( impl );
++        if (!create_dispatcher && (module = GetModuleHandleW( L"twinapi.appcore.dll" )))
++            create_dispatcher = (void *)GetProcAddress( module, "__wine_core_dispatcher_create" );
++        if (create_dispatcher) impl->dispatcher = create_dispatcher();
++    }
+     for (i = 0; i < EVENT_COUNT; i++)
+     {
+         impl->forward[i].ITypedEventHandler_iface.lpVtbl = &forward_vtbl;
+diff --git a/dlls/twinapi.appcore/core_gen.c b/dlls/twinapi.appcore/core_gen.c
+--- a/dlls/twinapi.appcore/core_gen.c
++++ b/dlls/twinapi.appcore/core_gen.c
+@@ -3601,6 +3601,23 @@
+     factory_ActivateInstance,
+ };
+ 
++/* a CoreDispatcher for the calling thread: a SwapChainPanel's CoreIndependentInputSource made on an input thread has
++ * its own, as on Windows, which that thread pumps with ProcessEvents and whose RunAsync work runs there (Paint 3D
++ * queues its strokes' work to it from its input thread) */
++ICoreDispatcher * CDECL __wine_core_dispatcher_create(void)
++{
++    struct core_dispatcher *dispatcher;
++
++    if (!(dispatcher = calloc(1, sizeof(*dispatcher)))) return NULL;
++    dispatcher->ICoreDispatcher_iface.lpVtbl = &core_dispatcher_vtbl;
++    dispatcher->ICoreAcceleratorKeys_iface.lpVtbl = &core_accel_vtbl;
++    dispatcher->priority_iface.lpVtbl = priority_vtbl;
++    dispatcher->ref = 1;
++    dispatcher->thread_id = GetCurrentThreadId();
++    InitializeCriticalSectionEx(&dispatcher->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO);
++    return &dispatcher->ICoreDispatcher_iface;
++}
++
+ static struct core_view *get_core_view(void)
+ {
+     struct core_view *view = core_app_instance.view;
+diff --git a/dlls/twinapi.appcore/core_input_gen.c b/dlls/twinapi.appcore/core_input_gen.c
+--- a/dlls/twinapi.appcore/core_input_gen.c
++++ b/dlls/twinapi.appcore/core_input_gen.c
+@@ -1927,3 +1927,25 @@
+     }
+     return FALSE;
+ }
++
++/* a copy of the CoreWindow's pointer event args moved by -dx,-dy: a SwapChainPanel's independent input source gives
++ * its points relative to its panel, as on Windows (Paint 3D draws its strokes where these say) */
++IPointerEventArgs * CDECL __wine_pointer_args_offset(IPointerEventArgs *args, float dx, float dy)
++{
++    struct pointer_args *src, *copy;
++
++    if (args->lpVtbl != &pargs_vtbl || !(copy = calloc(1, sizeof(*copy))))
++    {
++        IPointerEventArgs_AddRef(args);
++        return args;
++    }
++    src = impl_from_pargs(args);
++    copy->IPointerEventArgs_iface.lpVtbl = &pargs_vtbl;
++    copy->ICoreWindowEventArgs_iface.lpVtbl = &pargs_cw_vtbl;
++    copy->ref = 1;
++    copy->handled = src->handled;
++    copy->d = src->d;
++    copy->d.x -= dx;
++    copy->d.y -= dy;
++    return &copy->IPointerEventArgs_iface;
++}
+diff --git a/dlls/twinapi.appcore/twinapi.appcore.spec b/dlls/twinapi.appcore/twinapi.appcore.spec
+--- a/dlls/twinapi.appcore/twinapi.appcore.spec
++++ b/dlls/twinapi.appcore/twinapi.appcore.spec
+@@ -125,3 +125,5 @@
+ @ stdcall RegisterAppStateChangeNotification(ptr ptr ptr)
+ @ stdcall UnregisterAppConstrainedChangeNotification(ptr)
+ @ stdcall UnregisterAppStateChangeNotification(ptr)
++@ cdecl __wine_core_dispatcher_create()
++@ cdecl __wine_pointer_args_offset(ptr float float)
