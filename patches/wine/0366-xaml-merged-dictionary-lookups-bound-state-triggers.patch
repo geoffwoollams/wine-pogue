@@ -1,0 +1,186 @@
+Subject: windows.ui.xaml: Merged dictionaries see the dictionaries they are merged into; bound StateTriggers; tree dump timing.
+
+What Paint 3D's top bar and start screen needed:
+
+- A dictionary loaded from its Source (a merged dictionary) looks up {StaticResource} keys in the dictionaries the
+  loads around it are filling too, as on Windows, where it is merged before its entries are used: Paint 3D's
+  merged dictionaries use App.xaml's ViewModelLocator, LocalisationConverter and Constants.xaml's sizes, which the
+  application only gets at the end of loading App.xaml. Its tool buttons were 10 pixels wide and every binding to
+  its view models had no source.
+- StateTrigger.IsActive="{Binding ...}" is bound (with the DataContext of the element holding the visual state
+  groups) instead of being read as text, so the trigger follows the bound value: Paint 3D's start screen, menus
+  and its buttons' Expanded/Contracted states (which make them opaque) follow its view models.
+- +xamltree: WINE_UWP_TREE_DUMP_MS sets when the tree is dumped (25 seconds otherwise), it is also dumped while a
+  swap chain draws the window, and its timer no longer shares its ID with the gamepad's (the gamepad's took it, so
+  no dump came for an app that stopped drawing).
+diff --git a/dlls/windows.ui.xaml/xbf.c b/dlls/windows.ui.xaml/xbf.c
+--- a/dlls/windows.ui.xaml/xbf.c
++++ b/dlls/windows.ui.xaml/xbf.c
+@@ -980,8 +980,14 @@
+     UINT32 binding_count;
+     struct xml_doc *doc;             /* text markup being read */
+     BOOL defer_resources;            /* generic.xaml: style setters look their resources up when applied */
++    struct writer *outer;            /* the load this one is nested in (a merged dictionary's Source), or NULL */
+ };
+ 
++/* the markup being loaded, innermost first (UI thread): a dictionary loaded from its Source sees the dictionaries
++ * the loads it is nested in are filling, as on Windows, where it is merged into them before its entries are used
++ * (Paint 3D's merged dictionaries use App.xaml's ViewModelLocator, which the application gets only at the end) */
++static struct writer *loading_writers;
++
+ static void register_name( struct writer *w, const WCHAR *name, IInspectable *object )
+ {
+     struct writer *owner = w->names_owner;
+@@ -4057,6 +4063,22 @@
+     }
+     if (!value && w->templated_parent && element_from_object( w->templated_parent ))
+         value = element_lookup_resource( element_from_object( w->templated_parent ), key );
++    /* the dictionaries the loads this one is nested in are filling */
++    if (!value && !w->templated_parent)
++    {
++        struct writer *outer;
++
++        for (outer = loading_writers; outer && !value; outer = outer->outer)
++        {
++            if (outer == w) continue;
++            for (i = outer->sp - 1; i >= 0 && !value; i--)
++            {
++                if (outer->stack[i].kind != XV_OBJECT || !outer->stack[i].object) continue;
++                if (!element_from_object( outer->stack[i].object ))
++                    value = resource_dictionary_lookup( outer->stack[i].object, key );
++            }
++        }
++    }
+     /* a template's: where it was defined */
+     if (!value && w->scope && element_from_object( w->scope ))
+         value = element_lookup_resource( element_from_object( w->scope ), key );
+@@ -5975,7 +5997,10 @@
+     w->defer_resources = generic;
+     if (root && FAILED(IInspectable_QueryInterface( root, &IID_IComponentConnector, (void **)&w->connector )))
+         w->connector = NULL;
++    w->outer = loading_writers;
++    loading_writers = w;
+     text_element( w, doc->root, &value );
++    loading_writers = w->outer;
+     if (value.kind != XV_OBJECT || !value.object) hr = E_FAIL;
+     else if (out)
+     {
+@@ -6169,7 +6194,10 @@
+     if (root && FAILED(IInspectable_QueryInterface( root, &IID_IComponentConnector, (void **)&w->connector )))
+         w->connector = NULL;
+ 
++    w->outer = loading_writers;
++    loading_writers = w;
+     run_stream( w, 0, 0, RUN_ALL );
++    loading_writers = w->outer;
+     if (w->failed) hr = E_FAIL;
+     if (w->sp)
+     {
+@@ -7110,7 +7138,20 @@
+ 
+     if (!type) return state_trigger_active( trigger, &active ) && active ? 1e12 : -1;
+     if (!wcscmp( type, L"StateTrigger" ))
++    {
++        IInspectable *object = bag_get_object( trigger, L"IsActive" );
++        IPropertyValue *pv;
++        boolean b = FALSE;
++
++        /* a value a {Binding} gave it */
++        if (object && SUCCEEDED(IInspectable_QueryInterface( object, &IID_IPropertyValue, (void **)&pv )))
++        {
++            if (FAILED(IPropertyValue_GetBoolean( pv, &b ))) b = FALSE;
++            IPropertyValue_Release( pv );
++            return b ? 1e12 : -1;
++        }
+         return bag_get_string( trigger, L"IsActive", buf, ARRAY_SIZE(buf) ) && !wcsicmp( buf, L"True" ) ? 1e12 : -1;
++    }
+     if (wcscmp( type, L"AdaptiveTrigger" )) return -1;
+     bag_get_double( trigger, L"MinWindowWidth", &min_width );
+     bag_get_double( trigger, L"MinWindowHeight", &min_height );
+@@ -7118,6 +7159,22 @@
+     return min_width * 1e5 + min_height;
+ }
+ 
++/* StateTrigger.IsActive="{Binding ...}" (Paint 3D's toolbar states follow its view models): bound the first time the
++ * group's triggers are looked at, with the DataContext of the element holding the groups; until it gives a value the
++ * trigger is inactive */
++static void trigger_bind( struct xaml_element *element, IInspectable *trigger )
++{
++    IInspectable *binding = bag_get_object( trigger, L"IsActive" );
++    const WCHAR *type = bag_type_of( trigger );
++
++    if (!type || wcscmp( type, L"StateTrigger" ) || !binding || !(type = bag_type_of( binding )) || wcscmp( type, L"Binding" ))
++        return;
++    IInspectable_AddRef( binding );
++    bag_put_string( trigger, L"IsActive", L"False" );
++    binding_attach_context( trigger, L"IsActive", binding, element->outer );
++    IInspectable_Release( binding );
++}
++
+ static void group_update_triggers( struct xaml_element *element, struct bag *group, float width, float height )
+ {
+     struct bag *states = bag_value( group, L"States" ), *state, *triggers, *best = NULL;
+@@ -7132,6 +7189,7 @@
+         for (j = 0; j < triggers->item_count; j++)
+         {
+             any = TRUE;
++            trigger_bind( element, triggers->items[j] );
+             if ((score = trigger_score( triggers->items[j], width, height )) > best_score)
+             {
+                 best_score = score;
+diff --git a/dlls/windows.ui.xaml/binding.c b/dlls/windows.ui.xaml/binding.c
+--- a/dlls/windows.ui.xaml/binding.c
++++ b/dlls/windows.ui.xaml/binding.c
+@@ -640,6 +640,8 @@
+     markup_set_value( b->target_object ? b->target_object : b->target->outer, b->property, text ? text : value, FALSE );
+     b->updating = FALSE;
+     if (text) IInspectable_Release( text );
++    /* a markup object's value (a StateTrigger's IsActive) is read at the next layout */
++    if (b->target_object && bag_type_of( b->target_object )) window_invalidate();
+ }
+ 
+ static void set_fallback( struct data_binding *b, const WCHAR *name )
+diff --git a/dlls/windows.ui.xaml/window.c b/dlls/windows.ui.xaml/window.c
+--- a/dlls/windows.ui.xaml/window.c
++++ b/dlls/windows.ui.xaml/window.c
+@@ -58,7 +58,7 @@
+ static struct xaml_window *current_window;
+ 
+ #define FRAME_TIMER_ID 0x5ea1   /* CompositionTarget.Rendering, at 60 Hz */
+-#define DUMP_TIMER_ID 0x5ea2    /* +xamltree: a frame after 25 seconds, for an app that has stopped drawing */
++#define DUMP_TIMER_ID 0x5ea3    /* +xamltree: a frame after 25 seconds, for an app that has stopped drawing */
+ #define GAMEPAD_TIMER_ID 0x5ea2 /* the controller's buttons as keys (gamepad.c) */
+ static BOOL frame_timer_wanted;
+ 
+@@ -302,17 +302,21 @@
+ static void maybe_dump_tree( struct xaml_window *window )
+ {
+     static ULONGLONG first;
++    static DWORD delay = 25000;
+     static BOOL dumped;
+     struct xaml_element *element;
++    WCHAR buffer[16];
+     UINT32 i;
+ 
+     if (dumped || !TRACE_ON(xamltree)) return;
+     if (!first)
+     {
++        /* WINE_UWP_TREE_DUMP_MS: when to dump the tree, for runs shorter than 25 seconds */
++        if (GetEnvironmentVariableW( L"WINE_UWP_TREE_DUMP_MS", buffer, ARRAY_SIZE(buffer) )) delay = wcstoul( buffer, NULL, 10 );
+         first = GetTickCount64();
+-        SetTimer( window->hwnd, DUMP_TIMER_ID, 26000, NULL );
++        SetTimer( window->hwnd, DUMP_TIMER_ID, delay + 1000, NULL );
+     }
+-    if (GetTickCount64() - first < 25000) return;
++    if (GetTickCount64() - first < delay) return;
+     dumped = TRUE;
+     if (window->content && (element = element_from_iinspectable( (IInspectable *)window->content ))) dump_tree( element, 0 );
+     for (i = 0; i < window->popup_count; i++)
+@@ -407,6 +411,7 @@
+         webview_update_windows( ctx.scale );
+         swapchain_update_windows( ctx.scale );
+         if (window->content) element_raise_layout_events();   /* may run app code, which may change the tree */
++        maybe_dump_tree( window );
+         return;
+     }
+     GetClientRect( window->hwnd, &client );
