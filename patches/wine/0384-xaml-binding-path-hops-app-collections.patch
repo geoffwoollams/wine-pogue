@@ -1,0 +1,164 @@
+Subject: windows.ui.xaml: bindings follow every object on their path; markup adds to the app's collections.
+
+- A binding with a path ("ToolsVM.ActiveTool.ManipulationComponent") is evaluated again when a member it reads on
+  the way to the last one changes, as on Windows, not only when the last member does.
+- Markup items of a collection of the app's (a behavior collection, which derives from DependencyObjectCollection,
+  or a C++/CX Vector) are added through IVector<DependencyObject>, IBindableVector or IVector<Object>: Paint 3D's
+  behaviors were never attached, so it started without its Marker selected and with its canvas laid out wrong.
+diff --git a/dlls/windows.ui.xaml/binding.c b/dlls/windows.ui.xaml/binding.c
+--- a/dlls/windows.ui.xaml/binding.c
++++ b/dlls/windows.ui.xaml/binding.c
+@@ -31,6 +31,21 @@
+  * control's changes) are supported; indexers and UpdateSourceTrigger aren't. Bindings are evaluated on the target's
+  * next layout after anything they depend on changes (attaching, DataContext, being added to a tree). */
+ 
++struct data_binding;
++
++/* an object on the way to the path's last member ("ToolsVM" and "ActiveTool" of "ToolsVM.ActiveTool.Name"): when the
++ * member read from it changes, the binding is evaluated again, as WinUI follows the whole path */
++struct path_hop
++{
++    IPropertyChangedEventHandler IPropertyChangedEventHandler_iface;
++    struct data_binding *binding;
++    INotifyPropertyChanged *notify;
++    EventRegistrationToken token;
++    WCHAR member[96];
++};
++
++#define MAX_PATH_HOPS 8
++
+ struct data_binding
+ {
+     IPropertyChangedEventHandler IPropertyChangedEventHandler_iface;
+@@ -53,6 +68,8 @@
+     EventRegistrationToken token;
+     struct xaml_element *source_element;   /* our element the value comes from; not referenced */
+     BOOL updating;
++    struct path_hop hops[MAX_PATH_HOPS];
++    UINT32 hop_count;
+ };
+ 
+ /* in the order they were made: an element's bindings are evaluated in markup order, as on Windows (Paint 3D's
+@@ -104,8 +121,61 @@
+     handler_Invoke,
+ };
+ 
++static inline struct path_hop *hop_from_IPropertyChangedEventHandler( IPropertyChangedEventHandler *iface )
++{
++    return CONTAINING_RECORD( iface, struct path_hop, IPropertyChangedEventHandler_iface );
++}
++
++static HRESULT WINAPI hop_Invoke( IPropertyChangedEventHandler *iface, IInspectable *sender, IPropertyChangedEventArgs *args )
++{
++    struct path_hop *hop = hop_from_IPropertyChangedEventHandler( iface );
++    HSTRING name = NULL;
++    const WCHAR *str;
++
++    if (args) IPropertyChangedEventArgs_get_PropertyName( args, &name );
++    str = WindowsGetStringRawBuffer( name, NULL );
++    TRACE( "%p: %s changed on the path.\n", hop->binding, debugstr_w(str) );
++    if (!*str || !wcscmp( str, hop->member )) evaluate( hop->binding );
++    WindowsDeleteString( name );
++    return S_OK;
++}
++
++static const IPropertyChangedEventHandlerVtbl hop_vtbl =
++{
++    handler_QueryInterface,
++    handler_AddRef,
++    handler_Release,
++    hop_Invoke,
++};
++
++static void subscribe_hop( struct data_binding *b, IInspectable *object, const WCHAR *member )
++{
++    struct path_hop *hop;
++
++    if (b->hop_count >= MAX_PATH_HOPS || b->mode == BindingMode_OneTime || element_from_object( object )) return;
++    hop = &b->hops[b->hop_count];
++    if (FAILED(IInspectable_QueryInterface( object, &IID_INotifyPropertyChanged, (void **)&hop->notify ))) return;
++    hop->IPropertyChangedEventHandler_iface.lpVtbl = &hop_vtbl;
++    hop->binding = b;
++    lstrcpynW( hop->member, member, ARRAY_SIZE(hop->member) );
++    if (FAILED(INotifyPropertyChanged_add_PropertyChanged( hop->notify, &hop->IPropertyChangedEventHandler_iface, &hop->token )))
++    {
++        INotifyPropertyChanged_Release( hop->notify );
++        hop->notify = NULL;
++        return;
++    }
++    b->hop_count++;
++}
++
+ static void unsubscribe( struct data_binding *b )
+ {
++    while (b->hop_count)
++    {
++        struct path_hop *hop = &b->hops[--b->hop_count];
++        INotifyPropertyChanged_remove_PropertyChanged( hop->notify, hop->token );
++        INotifyPropertyChanged_Release( hop->notify );
++        hop->notify = NULL;
++    }
+     if (b->notify)
+     {
+         INotifyPropertyChanged_remove_PropertyChanged( b->notify, b->token );
+@@ -766,6 +836,7 @@
+     for (p = b->path; object && (dot = wcschr( p, '.' )); p = dot + 1)
+     {
+         lstrcpynW( segment, p, min( ARRAY_SIZE(segment), dot - p + 1 ) );
++        subscribe_hop( b, object, segment );
+         next = read_member( object, segment, &found );
+         IInspectable_Release( object );
+         object = next;
+diff --git a/dlls/windows.ui.xaml/xbf.c b/dlls/windows.ui.xaml/xbf.c
+--- a/dlls/windows.ui.xaml/xbf.c
++++ b/dlls/windows.ui.xaml/xbf.c
+@@ -4414,6 +4414,10 @@
+ static void add_to_collection( IInspectable *collection, struct xvalue *value )
+ {
+     IVector_IInspectable *vector;
++    IVector_DependencyObject *objects;
++    IBindableVector *bindable;
++    HSTRING class = NULL;
++    HRESULT hr;
+ 
+     /* <x:String> and the like in an ItemsControl's Items: boxed, as PropertyValues */
+     if (collection && value->kind != XV_OBJECT && !bag_from_object( collection )) box_value( value );
+@@ -4429,7 +4433,37 @@
+         if (FAILED(IVector_IInspectable_Append( vector, value->object ))) WARN( "Append failed.\n" );
+         return;
+     }
+-    FIXME( "adding to collection %p is not supported.\n", collection );
++    /* the app's collections (a C++/CX Vector, a behavior collection deriving from DependencyObjectCollection) */
++    if (SUCCEEDED(IInspectable_QueryInterface( collection, &IID_IVector_DependencyObject, (void **)&objects )))
++    {
++        IDependencyObject *object;
++        if (SUCCEEDED(IInspectable_QueryInterface( value->object, &IID_IDependencyObject, (void **)&object )))
++        {
++            hr = IVector_DependencyObject_Append( objects, object );
++            IDependencyObject_Release( object );
++            IVector_DependencyObject_Release( objects );
++            if (FAILED(hr)) WARN( "Append failed, hr %#lx.\n", hr );
++            return;
++        }
++        IVector_DependencyObject_Release( objects );
++    }
++    if (SUCCEEDED(IInspectable_QueryInterface( collection, &IID_IBindableVector, (void **)&bindable )))
++    {
++        hr = IBindableVector_Append( bindable, value->object );
++        IBindableVector_Release( bindable );
++        if (FAILED(hr)) WARN( "Append failed, hr %#lx.\n", hr );
++        return;
++    }
++    if (SUCCEEDED(IInspectable_QueryInterface( collection, &IID_IVector_IInspectable, (void **)&vector )))
++    {
++        hr = IVector_IInspectable_Append( vector, value->object );
++        IVector_IInspectable_Release( vector );
++        if (FAILED(hr)) WARN( "Append failed, hr %#lx.\n", hr );
++        return;
++    }
++    IInspectable_GetRuntimeClassName( collection, &class );
++    FIXME( "adding to collection %p (%s) is not supported.\n", collection, debugstr_hstring( class ) );
++    WindowsDeleteString( class );
+ }
+ 
+ /* A resource dictionary being loaded. A compiled dictionary's entries may refer to entries further on (WinUI loads
