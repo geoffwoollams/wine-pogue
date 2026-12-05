@@ -578,8 +578,15 @@ class Gen:
         for (owner, prop), (kind, enum) in sorted(self.markup_props.items()):
             rows.append('    { L"%s", L"%s", GEN_MARKUP_%s, %s },' % (owner, prop, kind.upper(),
                                                                  'L"%s"' % enums[enum] if enum else 'NULL'))
+        all_enums = []
+        for full, idx in sorted(self.w.types.items()):
+            if not full.startswith('Windows.UI.Xaml.') or self.w.kind(idx) != 'enum': continue
+            lits = ['%s=%d' % (fname, consts.get(f, 0)) for flags, fname, _, f in self.w.fields(idx) if flags & 0x10]
+            all_enums.append('    { L"%s", L"%s" },' % (full, ';'.join(lits)))
         return ('\n/* the properties markup sets through the generated interfaces (by owner, then name) */\n'
-                'static const struct gen_markup_prop gen_markup_props[] =\n{\n%s\n};\n' % '\n'.join(rows))
+                'static const struct gen_markup_prop gen_markup_props[] =\n{\n%s\n};\n' % '\n'.join(rows) +
+                '\n/* every Windows.UI.Xaml enum, sorted by name: its literals as "Name=value;..." */\n'
+                'static const struct { const WCHAR *type, *literals; } gen_enums[] =\n{\n%s\n};\n' % '\n'.join(all_enums))
 
     def members(self):
         """(class full name, parent full name or None, [(iface full, C name, [fn])]) for every Windows.UI.Xaml class."""
@@ -1396,6 +1403,24 @@ static BOOL gen_markup_enum( const WCHAR *literals, const WCHAR *str, INT64 *val
         }
         str = end;
     }
+    return TRUE;
+}
+
+static int gen_enum_cmp( const void *key, const void *entry )
+{
+    return wcscmp( key, *(const WCHAR *const *)entry );
+}
+
+/* a Windows.UI.Xaml enum's value from markup's name ("Group") or number, for app properties of that type; FALSE
+ * for another type or a name it doesn't have */
+BOOL xaml_generated_enum( const WCHAR *type, const WCHAR *str, INT32 *value )
+{
+    const WCHAR *const *entry;
+    INT64 number;
+
+    if (!(entry = bsearch( type, gen_enums, ARRAY_SIZE(gen_enums), sizeof(gen_enums[0]), gen_enum_cmp ))) return FALSE;
+    if (!gen_markup_enum( entry[1], str, &number )) return FALSE;
+    *value = number;
     return TRUE;
 }
 
