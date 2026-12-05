@@ -1,0 +1,216 @@
+Subject: windows.ui.xaml: weak references to vectors, numbers converted for app properties and shown as text.
+
+Found with Paint 3D's 2D text tool:
+- The XAML vectors (an ItemsControl's Items, ItemCollection, collections made in markup) answer IWeakReferenceSource.
+  C++/WinRT event revokers take a weak reference to the vector whose VectorChanged they watch; without it Paint 3D's
+  3D picker grid called through a null pointer about 1300 times a second while the text tool was in use.
+- A number bound to an app property registered as another number type is converted to that type (a Double
+  ValueChangedTrigger.Threshold bound to an Int32): the property's own callback unboxes exactly its type, and threw
+  InvalidCastException.
+- Numbers and booleans used as content or a ComboBox item show as their text ("36", "True") instead of nothing.
+- Selector items are found by value when they are boxed strings, numbers or booleans: a ComboBox's SelectedItem bound
+  to a value boxed apart from the one in its ItemsSource (a font size or name) selects it, as on Windows.
+diff --git a/dlls/windows.ui.xaml/collection.c b/dlls/windows.ui.xaml/collection.c
+--- a/dlls/windows.ui.xaml/collection.c
++++ b/dlls/windows.ui.xaml/collection.c
+@@ -379,6 +379,8 @@
+     void *owner;
+     struct items items;
+     UINT32 capacity;
++    IInspectable *self;        /* the vector itself, for its weak references */
++    struct xaml_weak_source weak;   /* C++/WinRT event revokers take a weak reference to an observed vector */
+ };
+ 
+ static const struct IVector_IInspectableVtbl vector_vtbl;
+@@ -405,6 +407,8 @@
+         *out = &impl->IIterable_IInspectable_iface;
+     else if (impl->iids->observable && IsEqualGUID( iid, impl->iids->observable ))
+         *out = &impl->IObservableVector_IInspectable_iface;
++    else if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
++        *out = &impl->weak.IWeakReferenceSource_iface;
+     else
+     {
+         if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
+@@ -427,6 +431,7 @@
+ 
+     if (!ref)
+     {
++        xaml_weak_source_free( &impl->weak );
+         vector_detach( (IInspectable *)iface );
+         event_list_clear( &impl->changed );
+         items_release( &impl->items );
+@@ -784,6 +789,8 @@
+     impl->iids = iids;
+     impl->callbacks = callbacks;
+     impl->owner = owner;
++    impl->self = (IInspectable *)&impl->IVector_IInspectable_iface;
++    xaml_weak_source_init( &impl->weak, &impl->self );
+     *out = (IInspectable *)&impl->IVector_IInspectable_iface;
+     return S_OK;
+ }
+diff --git a/dlls/windows.ui.xaml/binding.c b/dlls/windows.ui.xaml/binding.c
+--- a/dlls/windows.ui.xaml/binding.c
++++ b/dlls/windows.ui.xaml/binding.c
+@@ -534,8 +534,9 @@
+ }
+ 
+ /* text for a property the app registered with a primitive type while its metadata says Object (Paint 3D's
+- * MultipleConditionStateTrigger.FirstValue, a Boolean set from a VisualState Setter's "True"): the registered type's
+- * value, as the property's own callback unboxes exactly that */
++ * MultipleConditionStateTrigger.FirstValue, a Boolean set from a VisualState Setter's "True"), or a number of another
++ * type (ValueChangedTrigger.Threshold, a Double bound to an Int32): the registered type's value, as the property's
++ * own callback unboxes exactly that */
+ IInspectable *dp_convert_text( IDependencyProperty *dp, IInspectable *value )
+ {
+     const WCHAR *owner, *dp_name_str, *type, *str;
+@@ -552,8 +553,31 @@
+     if (wcscmp( type, L"Boolean" ) && wcscmp( type, L"Double" ) && wcscmp( type, L"Single" ) && wcscmp( type, L"Int32" ))
+         return NULL;
+     if (FAILED(IInspectable_QueryInterface( value, &IID_IPropertyValue, (void **)&pv ))) return NULL;
+-    if (FAILED(IPropertyValue_get_Type( pv, &kind )) || kind != PropertyType_String ||
+-        FAILED(IPropertyValue_GetString( pv, &text )))
++    if (SUCCEEDED(IPropertyValue_get_Type( pv, &kind )) && (kind == PropertyType_Int32 || kind == PropertyType_Double ||
++        kind == PropertyType_Single) && wcscmp( type, L"Boolean" ))
++    {
++        /* a number of another type (a binding from an Int32 property to a Double one): the registered type */
++        DOUBLE d = 0;
++        INT32 i;
++        FLOAT f;
++
++        if (kind == PropertyType_Int32 && SUCCEEDED(IPropertyValue_GetInt32( pv, &i ))) d = i;
++        else if (kind == PropertyType_Single && SUCCEEDED(IPropertyValue_GetSingle( pv, &f ))) d = f;
++        else if (kind == PropertyType_Double) IPropertyValue_GetDouble( pv, &d );
++        IPropertyValue_Release( pv );
++        if ((kind == PropertyType_Double && !wcscmp( type, L"Double" )) ||
++            (kind == PropertyType_Single && !wcscmp( type, L"Single" )) ||
++            (kind == PropertyType_Int32 && !wcscmp( type, L"Int32" )))
++            return NULL;
++        WindowsCreateStringReference( L"Windows.Foundation.PropertyValue", 32, &header, &class_name );
++        if (FAILED(RoGetActivationFactory( class_name, &IID_IPropertyValueStatics, (void **)&statics ))) return NULL;
++        if (!wcscmp( type, L"Double" )) IPropertyValueStatics_CreateDouble( statics, d, &result );
++        else if (!wcscmp( type, L"Single" )) IPropertyValueStatics_CreateSingle( statics, d, &result );
++        else IPropertyValueStatics_CreateInt32( statics, (INT32)d, &result );
++        IPropertyValueStatics_Release( statics );
++        return result;
++    }
++    if (kind != PropertyType_String || FAILED(IPropertyValue_GetString( pv, &text )))
+     {
+         IPropertyValue_Release( pv );
+         return NULL;
+diff --git a/dlls/windows.ui.xaml/button.c b/dlls/windows.ui.xaml/button.c
+--- a/dlls/windows.ui.xaml/button.c
++++ b/dlls/windows.ui.xaml/button.c
+@@ -1072,9 +1072,32 @@
+ 
+     if (SUCCEEDED(IInspectable_QueryInterface( content, &IID_IPropertyValue, (void **)&value )))
+     {
+-        if (SUCCEEDED(IPropertyValue_get_Type( value, &type )) && type == PropertyType_String)
+-            IPropertyValue_GetString( value, &text );
+-        else FIXME( "property value of type %d shown as nothing.\n", type );
++        WCHAR buf[64];
++        buf[0] = 0;
++        if (FAILED(IPropertyValue_get_Type( value, &type ))) type = PropertyType_Empty;
++        switch (type)
++        {
++        case PropertyType_String: IPropertyValue_GetString( value, &text ); break;
++        /* a number or boolean shows as its ToString() ("36", "1.5", "True") */
++        case PropertyType_Int16: { INT16 v = 0; IPropertyValue_GetInt16( value, &v ); swprintf( buf, ARRAY_SIZE(buf), L"%d", v ); break; }
++        case PropertyType_Int32: { INT32 v = 0; IPropertyValue_GetInt32( value, &v ); swprintf( buf, ARRAY_SIZE(buf), L"%d", v ); break; }
++        case PropertyType_Int64: { INT64 v = 0; IPropertyValue_GetInt64( value, &v ); swprintf( buf, ARRAY_SIZE(buf), L"%I64d", v ); break; }
++        case PropertyType_UInt8: { BYTE v = 0; IPropertyValue_GetUInt8( value, &v ); swprintf( buf, ARRAY_SIZE(buf), L"%u", v ); break; }
++        case PropertyType_UInt16: { UINT16 v = 0; IPropertyValue_GetUInt16( value, &v ); swprintf( buf, ARRAY_SIZE(buf), L"%u", v ); break; }
++        case PropertyType_UInt32: { UINT32 v = 0; IPropertyValue_GetUInt32( value, &v ); swprintf( buf, ARRAY_SIZE(buf), L"%u", v ); break; }
++        case PropertyType_UInt64: { UINT64 v = 0; IPropertyValue_GetUInt64( value, &v ); swprintf( buf, ARRAY_SIZE(buf), L"%I64u", v ); break; }
++        case PropertyType_Single: { FLOAT v = 0; IPropertyValue_GetSingle( value, &v ); swprintf( buf, ARRAY_SIZE(buf), L"%.7g", v ); break; }
++        case PropertyType_Double: { DOUBLE v = 0; IPropertyValue_GetDouble( value, &v ); swprintf( buf, ARRAY_SIZE(buf), L"%.15g", v ); break; }
++        case PropertyType_Boolean:
++        {
++            boolean v = FALSE;
++            IPropertyValue_GetBoolean( value, &v );
++            wcscpy( buf, v ? L"True" : L"False" );
++            break;
++        }
++        default: FIXME( "property value of type %d shown as nothing.\n", type ); break;
++        }
++        if (buf[0]) WindowsCreateString( buf, wcslen( buf ), &text );
+         IPropertyValue_Release( value );
+     }
+     else if (SUCCEEDED(IInspectable_QueryInterface( content, &IID_IStringable, (void **)&stringable )))
+diff --git a/dlls/windows.ui.xaml/items.c b/dlls/windows.ui.xaml/items.c
+--- a/dlls/windows.ui.xaml/items.c
++++ b/dlls/windows.ui.xaml/items.c
+@@ -1286,6 +1286,65 @@
+ 
+ /* ---- ListView and GridView: containers and selection ---- */
+ 
++/* a boxed number's value; FALSE if it isn't one */
++static BOOL boxed_number( IPropertyValue *pv, PropertyType type, double *d )
++{
++    switch (type)
++    {
++    case PropertyType_UInt8: { BYTE v; if (FAILED(IPropertyValue_GetUInt8( pv, &v ))) return FALSE; *d = v; return TRUE; }
++    case PropertyType_Int16: { INT16 v; if (FAILED(IPropertyValue_GetInt16( pv, &v ))) return FALSE; *d = v; return TRUE; }
++    case PropertyType_UInt16: { UINT16 v; if (FAILED(IPropertyValue_GetUInt16( pv, &v ))) return FALSE; *d = v; return TRUE; }
++    case PropertyType_Int32: { INT32 v; if (FAILED(IPropertyValue_GetInt32( pv, &v ))) return FALSE; *d = v; return TRUE; }
++    case PropertyType_UInt32: { UINT32 v; if (FAILED(IPropertyValue_GetUInt32( pv, &v ))) return FALSE; *d = v; return TRUE; }
++    case PropertyType_Int64: { INT64 v; if (FAILED(IPropertyValue_GetInt64( pv, &v ))) return FALSE; *d = v; return TRUE; }
++    case PropertyType_UInt64: { UINT64 v; if (FAILED(IPropertyValue_GetUInt64( pv, &v ))) return FALSE; *d = v; return TRUE; }
++    case PropertyType_Single: { FLOAT v; if (FAILED(IPropertyValue_GetSingle( pv, &v ))) return FALSE; *d = v; return TRUE; }
++    case PropertyType_Double: return SUCCEEDED(IPropertyValue_GetDouble( pv, d ));
++    default: return FALSE;
++    }
++}
++
++/* two boxed values that are equal (a ComboBox's SelectedItem bound to a number or string that is boxed apart from
++ * the one in its ItemsSource, as Paint 3D's font size and font name): strings, numbers and booleans by value */
++static BOOL same_value( IInspectable *a, IInspectable *b )
++{
++    IPropertyValue *pa, *pb;
++    PropertyType ta, tb;
++    BOOL same = FALSE;
++
++    if (FAILED(IInspectable_QueryInterface( a, &IID_IPropertyValue, (void **)&pa ))) return FALSE;
++    if (FAILED(IInspectable_QueryInterface( b, &IID_IPropertyValue, (void **)&pb )))
++    {
++        IPropertyValue_Release( pa );
++        return FALSE;
++    }
++    if (SUCCEEDED(IPropertyValue_get_Type( pa, &ta )) && SUCCEEDED(IPropertyValue_get_Type( pb, &tb )))
++    {
++        double da, db;
++
++        if (ta == PropertyType_String && tb == PropertyType_String)
++        {
++            HSTRING sa = NULL, sb = NULL;
++            INT32 order = 1;
++            if (SUCCEEDED(IPropertyValue_GetString( pa, &sa )) && SUCCEEDED(IPropertyValue_GetString( pb, &sb )))
++                WindowsCompareStringOrdinal( sa, sb, &order );
++            same = !order;
++            WindowsDeleteString( sa );
++            WindowsDeleteString( sb );
++        }
++        else if (ta == PropertyType_Boolean && tb == PropertyType_Boolean)
++        {
++            boolean va, vb;
++            same = SUCCEEDED(IPropertyValue_GetBoolean( pa, &va )) && SUCCEEDED(IPropertyValue_GetBoolean( pb, &vb )) &&
++                   !va == !vb;
++        }
++        else if (boxed_number( pa, ta, &da ) && boxed_number( pb, tb, &db )) same = da == db;
++    }
++    IPropertyValue_Release( pa );
++    IPropertyValue_Release( pb );
++    return same;
++}
++
+ static BOOL same_object( IInspectable *a, IInspectable *b )
+ {
+     IUnknown *ua, *ub;
+@@ -1302,7 +1361,7 @@
+     same = ua == ub;
+     IUnknown_Release( ua );
+     IUnknown_Release( ub );
+-    return same;
++    return same || same_value( a, b );
+ }
+ 
+ static INT32 index_of_item( struct items_control *impl, IInspectable *item )
