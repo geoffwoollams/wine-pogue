@@ -3351,6 +3351,104 @@ static void check_api_surface(void)
         }
     }
 
+    /* a PathGeometry of figures and segments, from markup (with and without the collection elements) and from code */
+    {
+        static const WCHAR *const markups[] =
+        {
+            L"<Path xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" Fill=\"Red\"><Path.Data><PathGeometry>"
+            L"<PathFigure StartPoint=\"0,0\" IsClosed=\"True\"><LineSegment Point=\"40,0\"/>"
+            L"<ArcSegment Point=\"40,30\" Size=\"15,15\" SweepDirection=\"Clockwise\"/></PathFigure>"
+            L"</PathGeometry></Path.Data></Path>",
+            L"<Path xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" Fill=\"Red\"><Path.Data><PathGeometry>"
+            L"<PathGeometry.Figures><PathFigureCollection><PathFigure StartPoint=\"0,0\" IsClosed=\"True\">"
+            L"<PathFigure.Segments><PathSegmentCollection><LineSegment Point=\"40,0\"/>"
+            L"<ArcSegment Point=\"40,30\" Size=\"15,15\" IsLargeArc=\"False\" SweepDirection=\"Clockwise\"/>"
+            L"</PathSegmentCollection></PathFigure.Segments></PathFigure></PathFigureCollection></PathGeometry.Figures>"
+            L"</PathGeometry></Path.Data></Path>",
+        };
+        static const GUID IID_IPathGeometry_ = {0x081b9df8,0xbae6,0x4bcb,{0x81,0x3c,0xbd,0xe0,0xe4,0x6d,0xc8,0xb7}};
+        static const GUID IID_IPathFigure_ = {0x5d955c8c,0x5fa9,0x4dda,{0xa3,0xcc,0x10,0xfc,0xdc,0xaa,0x20,0xd7}};
+        static const GUID IID_ILineSegment_ = {0xef6a2e25,0x3ff0,0x4420,{0xa4,0x11,0x71,0x82,0xa4,0xce,0xcb,0x15}};
+        IInspectable *object, *geometry_object, *figure_object, *segment_object;
+        void **geometry = NULL, **figure = NULL, **segment = NULL, **figures = NULL, **segments = NULL;
+        unsigned int i;
+
+        for (i = 0; i < ARRAYSIZE(markups); i++)
+        {
+            IUIElement *ui;
+            Size avail = { 100, 100 }, desired = { 0, 0 };
+
+            if (!(object = xaml_load(markups[i], &hr))) { check(0, "XamlReader.Load of a PathGeometry %u, hr %#lx", i, hr); continue; }
+            IInspectable_QueryInterface(object, &IID_IUIElement, (void **)&ui);
+            IUIElement_Measure(ui, avail);
+            IUIElement_get_DesiredSize(ui, &desired);
+            /* a line, then a half circle out to x = 55 */
+            check(fabsf(desired.Width - 55) < 0.5f && fabsf(desired.Height - 30) < 0.5f,
+                  "a Path of a PathGeometry %u measures 55x30 (%.1fx%.1f)", i, desired.Width, desired.Height);
+            IUIElement_Release(ui);
+            IInspectable_Release(object);
+        }
+
+        geometry_object = activate(L"Windows.UI.Xaml.Media.PathGeometry");
+        figure_object = activate(L"Windows.UI.Xaml.Media.PathFigure");
+        segment_object = activate(L"Windows.UI.Xaml.Media.LineSegment");
+        check(geometry_object && figure_object && segment_object, "PathGeometry, PathFigure and LineSegment are activatable");
+        if (geometry_object) IInspectable_QueryInterface(geometry_object, &IID_IPathGeometry_, (void **)&geometry);
+        if (figure_object) IInspectable_QueryInterface(figure_object, &IID_IPathFigure_, (void **)&figure);
+        if (segment_object) IInspectable_QueryInterface(segment_object, &IID_ILineSegment_, (void **)&segment);
+        check(geometry && figure && segment, "with their interfaces");
+        if (geometry && figure && segment)
+        {
+            Point start = { 10, 5 }, end = { 30, 25 };
+            __x_ABI_CWindows_CUI_CXaml_CShapes_CIPath *path = NULL;
+            IGeometry *data = NULL;
+            IUIElement *ui;
+            Size avail = { 100, 100 }, desired = { 0, 0 };
+            UINT32 size = 0;
+
+            ((HRESULT (WINAPI *)(void *, Point))(*(void ***)segment)[7])(segment, end);              /* put_Point */
+            ((HRESULT (WINAPI *)(void *, Point))(*(void ***)figure)[9])(figure, start);              /* put_StartPoint */
+            ((HRESULT (WINAPI *)(void *, void ***))(*(void ***)figure)[6])(figure, &segments);       /* get_Segments */
+            ((HRESULT (WINAPI *)(void *, void ***))(*(void ***)geometry)[8])(geometry, &figures);    /* get_Figures */
+            check(segments && figures, "Segments and Figures are collections");
+            if (segments && figures)
+            {
+                hr = ((HRESULT (WINAPI *)(void *, void *))(*(void ***)segments)[13])(segments, segment);   /* Append */
+                check(hr == S_OK, "a LineSegment goes in Segments, hr %#lx", hr);
+                hr = ((HRESULT (WINAPI *)(void *, void *))(*(void ***)figures)[13])(figures, figure);
+                check(hr == S_OK, "a PathFigure goes in Figures, hr %#lx", hr);
+                hr = ((HRESULT (WINAPI *)(void *, void *))(*(void ***)figures)[13])(figures, segment);
+                check(hr != S_OK, "a LineSegment doesn't go in Figures, hr %#lx", hr);
+                ((HRESULT (WINAPI *)(void *, UINT32 *))(*(void ***)figures)[7])(figures, &size);
+                check(size == 1, "Figures has the figure (%u)", size);
+            }
+            if ((object = activate(L"Windows.UI.Xaml.Shapes.Path")))
+            {
+                IInspectable_QueryInterface(object, &IID___x_ABI_CWindows_CUI_CXaml_CShapes_CIPath, (void **)&path);
+                IInspectable_QueryInterface(geometry_object, &IID_IGeometry, (void **)&data);
+                hr = path && data ? __x_ABI_CWindows_CUI_CXaml_CShapes_CIPath_put_Data(path, data) : E_FAIL;
+                check(hr == S_OK, "Path.Data takes a PathGeometry, hr %#lx", hr);
+                IInspectable_QueryInterface(object, &IID_IUIElement, (void **)&ui);
+                IUIElement_Measure(ui, avail);
+                IUIElement_get_DesiredSize(ui, &desired);
+                check(fabsf(desired.Width - 30) < 0.5f && fabsf(desired.Height - 25) < 0.5f,
+                      "a Path of a PathGeometry made in code measures 30x25 (%.1fx%.1f)", desired.Width, desired.Height);
+                IUIElement_Release(ui);
+                if (data) IGeometry_Release(data);
+                if (path) __x_ABI_CWindows_CUI_CXaml_CShapes_CIPath_Release(path);
+                IInspectable_Release(object);
+            }
+        }
+        if (segments) IUnknown_Release((IUnknown *)segments);
+        if (figures) IUnknown_Release((IUnknown *)figures);
+        if (segment) IUnknown_Release((IUnknown *)segment);
+        if (figure) IUnknown_Release((IUnknown *)figure);
+        if (geometry) IUnknown_Release((IUnknown *)geometry);
+        if (segment_object) IInspectable_Release(segment_object);
+        if (figure_object) IInspectable_Release(figure_object);
+        if (geometry_object) IInspectable_Release(geometry_object);
+    }
+
     /* Line, Polygon and Polyline are shapes (they were made as plain controls, drawing nothing) */
     {
         static const struct { const WCHAR *markup; float w, h; } tests[] =
