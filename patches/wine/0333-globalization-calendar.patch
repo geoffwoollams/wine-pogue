@@ -1,0 +1,1238 @@
+Subject: windows.globalization: Calendar.
+
+Windows.Globalization.Calendar wasn't there (Paint 3D asks for it). This is the Gregorian calendar in the user's time
+zone (or UTC with ChangeTimeZone("UTC")), with a 12 or 24 hour clock (the locale's unless the app picks one): the
+moment is a DateTime, read and set through its local date and time fields; fields set one at a time keep the others,
+the day clamped to the month; days and weeks are added as the clock reads, hours and less as time passes. Month, day,
+era and AM/PM names come from the locale. ICalendarFactory, ICalendarFactory2 and ITimeZoneOnCalendar are there too.
+Other calendar systems are accepted and shown as Gregorian.
+
+diff --git a/dlls/windows.globalization/calendar.c b/dlls/windows.globalization/calendar.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.globalization/calendar.c
+@@ -0,0 +1,1176 @@
++/* WinRT Windows.Globalization.Calendar implementation
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdio.h>
++#include "private.h"
++#include "winnls.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(locale);
++
++/* The Gregorian calendar, in the user's time zone (or UTC), with a 12 or 24 hour clock. The moment is kept as a
++ * DateTime (100 ns since 1601, UTC); the fields are read and set through the local time. Other calendar systems
++ * are accepted and shown as Gregorian. */
++
++#define TICKS_PER_SECOND 10000000ll
++#define TICKS_PER_DAY (86400 * TICKS_PER_SECOND)
++
++struct calendar
++{
++    ICalendar ICalendar_iface;
++    ITimeZoneOnCalendar ITimeZoneOnCalendar_iface;
++    LONG ref;
++    INT64 utc;                 /* DateTime.UniversalTime */
++    BOOL clock24;
++    BOOL utc_zone;             /* ChangeTimeZone("UTC") */
++    WCHAR locale[LOCALE_NAME_MAX_LENGTH];
++    WCHAR numerals[16];
++    WCHAR system[32];
++};
++
++struct fields
++{
++    int year, month, day, hour, minute, second;
++    INT64 ticks;               /* 100 ns within the second */
++    int day_of_week;
++};
++
++static inline struct calendar *impl_from_ICalendar( ICalendar *iface )
++{
++    return CONTAINING_RECORD( iface, struct calendar, ICalendar_iface );
++}
++
++static const ICalendarVtbl calendar_vtbl;
++static const ITimeZoneOnCalendarVtbl time_zone_vtbl;
++
++static BOOL is_leap( int year )
++{
++    return (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
++}
++
++static int days_in_month( int year, int month )
++{
++    static const int days[] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
++    return month == 2 && is_leap( year ) ? 29 : days[month - 1];
++}
++
++static void get_fields( struct calendar *impl, struct fields *f )
++{
++    FILETIME ft, local_ft;
++    SYSTEMTIME utc_st, st;
++
++    ft.dwLowDateTime = (DWORD)impl->utc;
++    ft.dwHighDateTime = (DWORD)(impl->utc >> 32);
++    FileTimeToSystemTime( &ft, &utc_st );
++    if (impl->utc_zone || !SystemTimeToTzSpecificLocalTime( NULL, &utc_st, &st ))
++    {
++        local_ft = ft;
++        FileTimeToSystemTime( &local_ft, &st );
++    }
++    f->year = st.wYear;
++    f->month = st.wMonth;
++    f->day = st.wDay;
++    f->hour = st.wHour;
++    f->minute = st.wMinute;
++    f->second = st.wSecond;
++    f->day_of_week = st.wDayOfWeek;
++    f->ticks = impl->utc % TICKS_PER_SECOND;
++}
++
++static HRESULT set_fields( struct calendar *impl, const struct fields *f )
++{
++    SYSTEMTIME st = {0}, utc_st;
++    FILETIME ft;
++    int day = f->day;
++
++    if (f->year < 1601 || f->year > 30827 || f->month < 1 || f->month > 12) return E_INVALIDARG;
++    if (day > days_in_month( f->year, f->month )) day = days_in_month( f->year, f->month );
++    st.wYear = f->year;
++    st.wMonth = f->month;
++    st.wDay = day;
++    st.wHour = f->hour;
++    st.wMinute = f->minute;
++    st.wSecond = f->second;
++    if (impl->utc_zone || !TzSpecificLocalTimeToSystemTime( NULL, &st, &utc_st )) utc_st = st;
++    if (!SystemTimeToFileTime( &utc_st, &ft )) return E_INVALIDARG;
++    impl->utc = ((INT64)ft.dwHighDateTime << 32 | ft.dwLowDateTime) + f->ticks;
++    return S_OK;
++}
++
++/* local wall-clock ticks, for adding days and weeks across a DST change as the clock reads */
++static INT64 local_ticks( const struct fields *f )
++{
++    SYSTEMTIME st = { f->year, f->month, 0, f->day, f->hour, f->minute, f->second, 0 };
++    FILETIME ft;
++    SystemTimeToFileTime( &st, &ft );
++    return ((INT64)ft.dwHighDateTime << 32 | ft.dwLowDateTime) + f->ticks;
++}
++
++static void fields_from_local_ticks( INT64 ticks, struct fields *f )
++{
++    FILETIME ft;
++    SYSTEMTIME st;
++
++    ft.dwLowDateTime = (DWORD)ticks;
++    ft.dwHighDateTime = (DWORD)(ticks >> 32);
++    FileTimeToSystemTime( &ft, &st );
++    f->year = st.wYear;
++    f->month = st.wMonth;
++    f->day = st.wDay;
++    f->hour = st.wHour;
++    f->minute = st.wMinute;
++    f->second = st.wSecond;
++    f->ticks = ticks % TICKS_PER_SECOND;
++}
++
++static HRESULT number_string( int value, int min_digits, HSTRING *result )
++{
++    WCHAR buf[32];
++    if (min_digits < 1) min_digits = 1;
++    if (min_digits > 20) min_digits = 20;
++    swprintf( buf, ARRAY_SIZE(buf), L"%0*d", min_digits, value );
++    return WindowsCreateString( buf, wcslen( buf ), result );
++}
++
++static HRESULT locale_string( struct calendar *impl, LCTYPE type, HSTRING *result )
++{
++    WCHAR buf[128];
++    int len = GetLocaleInfoEx( impl->locale, type, buf, ARRAY_SIZE(buf) );
++    if (len <= 1) return WindowsCreateString( L"", 0, result );
++    return WindowsCreateString( buf, len - 1, result );
++}
++
++/* ---- ICalendar ---- */
++
++static HRESULT WINAPI calendar_QueryInterface( ICalendar *iface, REFIID iid, void **out )
++{
++    struct calendar *impl = impl_from_ICalendar( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid(iid), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_ICalendar ))
++        *out = &impl->ICalendar_iface;
++    else if (IsEqualGUID( iid, &IID_ITimeZoneOnCalendar ))
++        *out = &impl->ITimeZoneOnCalendar_iface;
++    else
++    {
++        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IInspectable_AddRef( (IInspectable *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI calendar_AddRef( ICalendar *iface )
++{
++    return InterlockedIncrement( &impl_from_ICalendar( iface )->ref );
++}
++
++static ULONG WINAPI calendar_Release( ICalendar *iface )
++{
++    struct calendar *impl = impl_from_ICalendar( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref) free( impl );
++    return ref;
++}
++
++static HRESULT WINAPI calendar_GetIids( ICalendar *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI calendar_GetRuntimeClassName( ICalendar *iface, HSTRING *name )
++{
++    return WindowsCreateString( L"Windows.Globalization.Calendar", 30, name );
++}
++
++static HRESULT WINAPI calendar_GetTrustLevel( ICalendar *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT calendar_create( const WCHAR *locale, const WCHAR *system, int clock24, ICalendar **out );
++
++static HRESULT WINAPI calendar_Clone( ICalendar *iface, ICalendar **value )
++{
++    struct calendar *impl = impl_from_ICalendar( iface ), *copy;
++    HRESULT hr;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (FAILED(hr = calendar_create( impl->locale, impl->system, impl->clock24, value ))) return hr;
++    copy = impl_from_ICalendar( *value );
++    copy->utc = impl->utc;
++    copy->utc_zone = impl->utc_zone;
++    lstrcpynW( copy->numerals, impl->numerals, ARRAY_SIZE(copy->numerals) );
++    return S_OK;
++}
++
++static HRESULT WINAPI calendar_SetToMin( ICalendar *iface )
++{
++    struct calendar *impl = impl_from_ICalendar( iface );
++    TRACE( "iface %p.\n", iface );
++    impl->utc = TICKS_PER_DAY;   /* 2 January 1601: the first day in every time zone */
++    return S_OK;
++}
++
++static HRESULT WINAPI calendar_SetToMax( ICalendar *iface )
++{
++    struct calendar *impl = impl_from_ICalendar( iface );
++    struct fields f = { 9999, 12, 31, 23, 59, 59, TICKS_PER_SECOND - 1 };
++    TRACE( "iface %p.\n", iface );
++    return set_fields( impl, &f );
++}
++
++static HRESULT WINAPI calendar_get_Languages( ICalendar *iface, IVectorView_HSTRING **value )
++{
++    struct calendar *impl = impl_from_ICalendar( iface );
++    HSTRING str;
++    HRESULT hr;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (FAILED(hr = WindowsCreateString( impl->locale, wcslen( impl->locale ), &str ))) return hr;
++    return hstring_vector_create( &str, 1, value );
++}
++
++static HRESULT WINAPI calendar_get_NumeralSystem( ICalendar *iface, HSTRING *value )
++{
++    struct calendar *impl = impl_from_ICalendar( iface );
++    return WindowsCreateString( impl->numerals, wcslen( impl->numerals ), value );
++}
++
++static HRESULT WINAPI calendar_put_NumeralSystem( ICalendar *iface, HSTRING value )
++{
++    struct calendar *impl = impl_from_ICalendar( iface );
++    TRACE( "iface %p, value %s.\n", iface, debugstr_hstring(value) );
++    lstrcpynW( impl->numerals, WindowsGetStringRawBuffer( value, NULL ), ARRAY_SIZE(impl->numerals) );
++    return S_OK;
++}
++
++static HRESULT WINAPI calendar_GetCalendarSystem( ICalendar *iface, HSTRING *value )
++{
++    struct calendar *impl = impl_from_ICalendar( iface );
++    return WindowsCreateString( impl->system, wcslen( impl->system ), value );
++}
++
++static HRESULT WINAPI calendar_ChangeCalendarSystem( ICalendar *iface, HSTRING value )
++{
++    struct calendar *impl = impl_from_ICalendar( iface );
++    const WCHAR *str = WindowsGetStringRawBuffer( value, NULL );
++
++    TRACE( "iface %p, value %s.\n", iface, debugstr_w(str) );
++    if (wcscmp( str, L"GregorianCalendar" )) FIXME( "%s is shown as Gregorian.\n", debugstr_w(str) );
++    lstrcpynW( impl->system, str, ARRAY_SIZE(impl->system) );
++    return S_OK;
++}
++
++static HRESULT WINAPI calendar_GetClock( ICalendar *iface, HSTRING *value )
++{
++    const WCHAR *clock = impl_from_ICalendar( iface )->clock24 ? L"24HourClock" : L"12HourClock";
++    return WindowsCreateString( clock, 11, value );
++}
++
++static HRESULT WINAPI calendar_ChangeClock( ICalendar *iface, HSTRING value )
++{
++    struct calendar *impl = impl_from_ICalendar( iface );
++    const WCHAR *str = WindowsGetStringRawBuffer( value, NULL );
++
++    TRACE( "iface %p, value %s.\n", iface, debugstr_w(str) );
++    if (!wcscmp( str, L"24HourClock" )) impl->clock24 = TRUE;
++    else if (!wcscmp( str, L"12HourClock" )) impl->clock24 = FALSE;
++    else return E_INVALIDARG;
++    return S_OK;
++}
++
++static HRESULT WINAPI calendar_GetDateTime( ICalendar *iface, DateTime *result )
++{
++    result->UniversalTime = impl_from_ICalendar( iface )->utc;
++    return S_OK;
++}
++
++static HRESULT WINAPI calendar_SetDateTime( ICalendar *iface, DateTime value )
++{
++    TRACE( "iface %p, value %I64d.\n", iface, value.UniversalTime );
++    impl_from_ICalendar( iface )->utc = value.UniversalTime;
++    return S_OK;
++}
++
++static HRESULT WINAPI calendar_SetToNow( ICalendar *iface )
++{
++    FILETIME ft;
++    GetSystemTimePreciseAsFileTime( &ft );
++    impl_from_ICalendar( iface )->utc = (INT64)ft.dwHighDateTime << 32 | ft.dwLowDateTime;
++    return S_OK;
++}
++
++#define CONST_GETTER( name, val ) \
++    static HRESULT WINAPI calendar_get_##name( ICalendar *iface, INT32 *value ) { *value = (val); return S_OK; }
++
++CONST_GETTER( FirstEra, 1 )
++CONST_GETTER( LastEra, 1 )
++CONST_GETTER( NumberOfEras, 1 )
++CONST_GETTER( Era, 1 )
++CONST_GETTER( FirstYearInThisEra, 1601 )
++CONST_GETTER( LastYearInThisEra, 9999 )
++CONST_GETTER( NumberOfYearsInThisEra, 9999 - 1601 + 1 )
++CONST_GETTER( FirstMonthInThisYear, 1 )
++CONST_GETTER( LastMonthInThisYear, 12 )
++CONST_GETTER( NumberOfMonthsInThisYear, 12 )
++CONST_GETTER( FirstDayInThisMonth, 1 )
++CONST_GETTER( FirstMinuteInThisHour, 0 )
++CONST_GETTER( LastMinuteInThisHour, 59 )
++CONST_GETTER( NumberOfMinutesInThisHour, 60 )
++CONST_GETTER( FirstSecondInThisMinute, 0 )
++CONST_GETTER( LastSecondInThisMinute, 59 )
++CONST_GETTER( NumberOfSecondsInThisMinute, 60 )
++CONST_GETTER( FirstPeriodInThisDay, 1 )
++
++static HRESULT WINAPI calendar_put_Era( ICalendar *iface, INT32 value )
++{
++    return value == 1 ? S_OK : E_INVALIDARG;
++}
++
++static HRESULT add_years( ICalendar *iface, INT32 years )
++{
++    struct calendar *impl = impl_from_ICalendar( iface );
++    struct fields f;
++    get_fields( impl, &f );
++    f.year += years;
++    return set_fields( impl, &f );
++}
++
++static HRESULT WINAPI calendar_AddEras( ICalendar *iface, INT32 eras )
++{
++    return eras ? E_INVALIDARG : S_OK;   /* one era only */
++}
++
++static HRESULT era_string( struct calendar *impl, HSTRING *result )
++{
++    WCHAR buf[32];
++    int len = GetCalendarInfoEx( impl->locale, CAL_GREGORIAN, NULL, CAL_SERASTRING, buf, ARRAY_SIZE(buf), NULL );
++    if (len <= 1) return WindowsCreateString( L"A.D.", 4, result );
++    return WindowsCreateString( buf, len - 1, result );
++}
++
++static HRESULT WINAPI calendar_EraAsFullString( ICalendar *iface, HSTRING *result )
++{
++    return era_string( impl_from_ICalendar( iface ), result );
++}
++
++static HRESULT WINAPI calendar_EraAsString( ICalendar *iface, INT32 ideal_length, HSTRING *result )
++{
++    return era_string( impl_from_ICalendar( iface ), result );
++}
++
++#define FIELD_GETTER( name, expr ) \
++    static HRESULT WINAPI calendar_get_##name( ICalendar *iface, INT32 *value ) \
++    { \
++        struct fields f; \
++        get_fields( impl_from_ICalendar( iface ), &f ); \
++        *value = (expr); \
++        return S_OK; \
++    }
++
++FIELD_GETTER( Year, f.year )
++FIELD_GETTER( Month, f.month )
++FIELD_GETTER( LastDayInThisMonth, days_in_month( f.year, f.month ) )
++FIELD_GETTER( NumberOfDaysInThisMonth, days_in_month( f.year, f.month ) )
++FIELD_GETTER( Day, f.day )
++FIELD_GETTER( Minute, f.minute )
++FIELD_GETTER( Second, f.second )
++FIELD_GETTER( Nanosecond, (INT32)(f.ticks * 100) )
++
++/* sets one field: the others stay, the day clamped to the month */
++#define FIELD_SETTER( name, field, low, high ) \
++    static HRESULT WINAPI calendar_put_##name( ICalendar *iface, INT32 value ) \
++    { \
++        struct calendar *impl = impl_from_ICalendar( iface ); \
++        struct fields f; \
++        TRACE( "iface %p, value %d.\n", iface, value ); \
++        if (value < (low) || value > (high)) return E_INVALIDARG; \
++        get_fields( impl, &f ); \
++        f.field = value; \
++        return set_fields( impl, &f ); \
++    }
++
++FIELD_SETTER( Year, year, 1601, 9999 )
++FIELD_SETTER( Month, month, 1, 12 )
++FIELD_SETTER( Minute, minute, 0, 59 )
++FIELD_SETTER( Second, second, 0, 59 )
++
++static HRESULT WINAPI calendar_put_Day( ICalendar *iface, INT32 value )
++{
++    struct calendar *impl = impl_from_ICalendar( iface );
++    struct fields f;
++
++    TRACE( "iface %p, value %d.\n", iface, value );
++    get_fields( impl, &f );
++    if (value < 1 || value > days_in_month( f.year, f.month )) return E_INVALIDARG;
++    f.day = value;
++    return set_fields( impl, &f );
++}
++
++static HRESULT WINAPI calendar_put_Nanosecond( ICalendar *iface, INT32 value )
++{
++    struct calendar *impl = impl_from_ICalendar( iface );
++    if (value < 0 || value > 999999999) return E_INVALIDARG;
++    impl->utc = impl->utc - impl->utc % TICKS_PER_SECOND + value / 100;
++    return S_OK;
++}
++
++static HRESULT WINAPI calendar_AddYears( ICalendar *iface, INT32 years )
++{
++    TRACE( "iface %p, years %d.\n", iface, years );
++    return add_years( iface, years );
++}
++
++static HRESULT WINAPI calendar_AddMonths( ICalendar *iface, INT32 months )
++{
++    struct calendar *impl = impl_from_ICalendar( iface );
++    struct fields f;
++    int total;
++
++    TRACE( "iface %p, months %d.\n", iface, months );
++    get_fields( impl, &f );
++    total = f.year * 12 + (f.month - 1) + months;
++    f.year = total / 12;
++    f.month = total % 12 + 1;
++    return set_fields( impl, &f );
++}
++
++static HRESULT add_local_days( ICalendar *iface, INT64 days )
++{
++    struct calendar *impl = impl_from_ICalendar( iface );
++    struct fields f;
++    get_fields( impl, &f );
++    fields_from_local_ticks( local_ticks( &f ) + days * TICKS_PER_DAY, &f );
++    return set_fields( impl, &f );
++}
++
++static HRESULT WINAPI calendar_AddWeeks( ICalendar *iface, INT32 weeks )
++{
++    TRACE( "iface %p, weeks %d.\n", iface, weeks );
++    return add_local_days( iface, (INT64)weeks * 7 );
++}
++
++static HRESULT WINAPI calendar_AddDays( ICalendar *iface, INT32 days )
++{
++    TRACE( "iface %p, days %d.\n", iface, days );
++    return add_local_days( iface, days );
++}
++
++static HRESULT add_ticks( ICalendar *iface, INT64 ticks )
++{
++    impl_from_ICalendar( iface )->utc += ticks;
++    return S_OK;
++}
++
++static HRESULT WINAPI calendar_AddPeriods( ICalendar *iface, INT32 periods )
++{
++    if (impl_from_ICalendar( iface )->clock24) return add_local_days( iface, periods );
++    return add_ticks( iface, (INT64)periods * 12 * 3600 * TICKS_PER_SECOND );
++}
++
++static HRESULT WINAPI calendar_AddHours( ICalendar *iface, INT32 hours )
++{
++    return add_ticks( iface, (INT64)hours * 3600 * TICKS_PER_SECOND );
++}
++
++static HRESULT WINAPI calendar_AddMinutes( ICalendar *iface, INT32 minutes )
++{
++    return add_ticks( iface, (INT64)minutes * 60 * TICKS_PER_SECOND );
++}
++
++static HRESULT WINAPI calendar_AddSeconds( ICalendar *iface, INT32 seconds )
++{
++    return add_ticks( iface, (INT64)seconds * TICKS_PER_SECOND );
++}
++
++static HRESULT WINAPI calendar_AddNanoseconds( ICalendar *iface, INT32 nanoseconds )
++{
++    return add_ticks( iface, nanoseconds / 100 );
++}
++
++#define NUMBER_STRINGS( name, expr ) \
++    static HRESULT WINAPI calendar_##name##AsString( ICalendar *iface, HSTRING *result ) \
++    { \
++        struct fields f; \
++        get_fields( impl_from_ICalendar( iface ), &f ); \
++        return number_string( (expr), 1, result ); \
++    } \
++    static HRESULT WINAPI calendar_##name##AsPaddedString( ICalendar *iface, INT32 min_digits, HSTRING *result ) \
++    { \
++        struct fields f; \
++        get_fields( impl_from_ICalendar( iface ), &f ); \
++        return number_string( (expr), min_digits, result ); \
++    }
++
++static int hour_in_period( const struct calendar *impl, int hour )
++{
++    if (impl->clock24) return hour;
++    return hour % 12 ? hour % 12 : 12;
++}
++
++NUMBER_STRINGS( Year, f.year )
++NUMBER_STRINGS( Day, f.day )
++NUMBER_STRINGS( Minute, f.minute )
++NUMBER_STRINGS( Second, f.second )
++NUMBER_STRINGS( Nanosecond, (int)(f.ticks * 100) )
++
++static HRESULT WINAPI calendar_YearAsTruncatedString( ICalendar *iface, INT32 remaining_digits, HSTRING *result )
++{
++    struct fields f;
++    int div = 1, i;
++
++    get_fields( impl_from_ICalendar( iface ), &f );
++    if (remaining_digits < 1) remaining_digits = 1;
++    for (i = 0; i < remaining_digits && i < 9; i++) div *= 10;
++    return number_string( f.year % div, remaining_digits, result );
++}
++
++static HRESULT WINAPI calendar_HourAsString( ICalendar *iface, HSTRING *result )
++{
++    struct calendar *impl = impl_from_ICalendar( iface );
++    struct fields f;
++    get_fields( impl, &f );
++    return number_string( hour_in_period( impl, f.hour ), 1, result );
++}
++
++static HRESULT WINAPI calendar_HourAsPaddedString( ICalendar *iface, INT32 min_digits, HSTRING *result )
++{
++    struct calendar *impl = impl_from_ICalendar( iface );
++    struct fields f;
++    get_fields( impl, &f );
++    return number_string( hour_in_period( impl, f.hour ), min_digits, result );
++}
++
++static HRESULT WINAPI calendar_MonthAsNumericString( ICalendar *iface, HSTRING *result )
++{
++    struct fields f;
++    get_fields( impl_from_ICalendar( iface ), &f );
++    return number_string( f.month, 1, result );
++}
++
++static HRESULT WINAPI calendar_MonthAsPaddedNumericString( ICalendar *iface, INT32 min_digits, HSTRING *result )
++{
++    struct fields f;
++    get_fields( impl_from_ICalendar( iface ), &f );
++    return number_string( f.month, min_digits, result );
++}
++
++static HRESULT month_string( ICalendar *iface, BOOL abbreviated, HSTRING *result )
++{
++    struct calendar *impl = impl_from_ICalendar( iface );
++    struct fields f;
++    get_fields( impl, &f );
++    return locale_string( impl, (abbreviated ? LOCALE_SABBREVMONTHNAME1 : LOCALE_SMONTHNAME1) + f.month - 1, result );
++}
++
++static HRESULT WINAPI calendar_MonthAsFullString( ICalendar *iface, HSTRING *result )
++{
++    return month_string( iface, FALSE, result );
++}
++
++static HRESULT WINAPI calendar_MonthAsString( ICalendar *iface, INT32 ideal_length, HSTRING *result )
++{
++    return month_string( iface, ideal_length <= 3, result );
++}
++
++static HRESULT WINAPI calendar_MonthAsFullSoloString( ICalendar *iface, HSTRING *result )
++{
++    return month_string( iface, FALSE, result );
++}
++
++static HRESULT WINAPI calendar_MonthAsSoloString( ICalendar *iface, INT32 ideal_length, HSTRING *result )
++{
++    return month_string( iface, ideal_length <= 3, result );
++}
++
++static HRESULT WINAPI calendar_get_DayOfWeek( ICalendar *iface, DayOfWeek *value )
++{
++    struct fields f;
++    get_fields( impl_from_ICalendar( iface ), &f );
++    *value = f.day_of_week;   /* Sunday is 0, as in SYSTEMTIME */
++    return S_OK;
++}
++
++static HRESULT day_of_week_string( ICalendar *iface, BOOL abbreviated, HSTRING *result )
++{
++    struct calendar *impl = impl_from_ICalendar( iface );
++    struct fields f;
++    int index;
++
++    get_fields( impl, &f );
++    index = (f.day_of_week + 6) % 7;   /* LOCALE_SDAYNAME1 is Monday */
++    return locale_string( impl, (abbreviated ? LOCALE_SABBREVDAYNAME1 : LOCALE_SDAYNAME1) + index, result );
++}
++
++static HRESULT WINAPI calendar_DayOfWeekAsFullString( ICalendar *iface, HSTRING *result )
++{
++    return day_of_week_string( iface, FALSE, result );
++}
++
++static HRESULT WINAPI calendar_DayOfWeekAsString( ICalendar *iface, INT32 ideal_length, HSTRING *result )
++{
++    return day_of_week_string( iface, ideal_length <= 3, result );
++}
++
++static HRESULT WINAPI calendar_DayOfWeekAsFullSoloString( ICalendar *iface, HSTRING *result )
++{
++    return day_of_week_string( iface, FALSE, result );
++}
++
++static HRESULT WINAPI calendar_DayOfWeekAsSoloString( ICalendar *iface, INT32 ideal_length, HSTRING *result )
++{
++    return day_of_week_string( iface, ideal_length <= 3, result );
++}
++
++static HRESULT WINAPI calendar_get_LastPeriodInThisDay( ICalendar *iface, INT32 *value )
++{
++    *value = impl_from_ICalendar( iface )->clock24 ? 1 : 2;
++    return S_OK;
++}
++
++static HRESULT WINAPI calendar_get_NumberOfPeriodsInThisDay( ICalendar *iface, INT32 *value )
++{
++    return calendar_get_LastPeriodInThisDay( iface, value );
++}
++
++static HRESULT WINAPI calendar_get_Period( ICalendar *iface, INT32 *value )
++{
++    struct calendar *impl = impl_from_ICalendar( iface );
++    struct fields f;
++    get_fields( impl, &f );
++    *value = impl->clock24 || f.hour < 12 ? 1 : 2;
++    return S_OK;
++}
++
++static HRESULT WINAPI calendar_put_Period( ICalendar *iface, INT32 value )
++{
++    struct calendar *impl = impl_from_ICalendar( iface );
++    struct fields f;
++
++    TRACE( "iface %p, value %d.\n", iface, value );
++    if (value < 1 || value > (impl->clock24 ? 1 : 2)) return E_INVALIDARG;
++    if (impl->clock24) return S_OK;
++    get_fields( impl, &f );
++    f.hour = f.hour % 12 + (value == 2 ? 12 : 0);
++    return set_fields( impl, &f );
++}
++
++static HRESULT period_string( ICalendar *iface, HSTRING *result )
++{
++    struct calendar *impl = impl_from_ICalendar( iface );
++    struct fields f;
++    get_fields( impl, &f );
++    return locale_string( impl, f.hour < 12 ? LOCALE_S1159 : LOCALE_S2359, result );
++}
++
++static HRESULT WINAPI calendar_PeriodAsFullString( ICalendar *iface, HSTRING *result )
++{
++    return period_string( iface, result );
++}
++
++static HRESULT WINAPI calendar_PeriodAsString( ICalendar *iface, INT32 ideal_length, HSTRING *result )
++{
++    return period_string( iface, result );
++}
++
++static HRESULT WINAPI calendar_get_FirstHourInThisPeriod( ICalendar *iface, INT32 *value )
++{
++    *value = impl_from_ICalendar( iface )->clock24 ? 0 : 12;
++    return S_OK;
++}
++
++static HRESULT WINAPI calendar_get_LastHourInThisPeriod( ICalendar *iface, INT32 *value )
++{
++    *value = impl_from_ICalendar( iface )->clock24 ? 23 : 11;
++    return S_OK;
++}
++
++static HRESULT WINAPI calendar_get_NumberOfHoursInThisPeriod( ICalendar *iface, INT32 *value )
++{
++    *value = impl_from_ICalendar( iface )->clock24 ? 24 : 12;
++    return S_OK;
++}
++
++static HRESULT WINAPI calendar_get_Hour( ICalendar *iface, INT32 *value )
++{
++    struct calendar *impl = impl_from_ICalendar( iface );
++    struct fields f;
++    get_fields( impl, &f );
++    *value = hour_in_period( impl, f.hour );
++    return S_OK;
++}
++
++static HRESULT WINAPI calendar_put_Hour( ICalendar *iface, INT32 value )
++{
++    struct calendar *impl = impl_from_ICalendar( iface );
++    struct fields f;
++
++    TRACE( "iface %p, value %d.\n", iface, value );
++    get_fields( impl, &f );
++    if (impl->clock24)
++    {
++        if (value < 0 || value > 23) return E_INVALIDARG;
++        f.hour = value;
++    }
++    else
++    {
++        if (value < 1 || value > 12) return E_INVALIDARG;
++        f.hour = value % 12 + (f.hour >= 12 ? 12 : 0);
++    }
++    return set_fields( impl, &f );
++}
++
++static HRESULT WINAPI calendar_Compare( ICalendar *iface, ICalendar *other, INT32 *result )
++{
++    DateTime a, b;
++
++    if (!other) return E_POINTER;
++    ICalendar_GetDateTime( iface, &a );
++    ICalendar_GetDateTime( other, &b );
++    *result = a.UniversalTime < b.UniversalTime ? -1 : a.UniversalTime > b.UniversalTime;
++    return S_OK;
++}
++
++static HRESULT WINAPI calendar_CompareDateTime( ICalendar *iface, DateTime other, INT32 *result )
++{
++    INT64 utc = impl_from_ICalendar( iface )->utc;
++    *result = utc < other.UniversalTime ? -1 : utc > other.UniversalTime;
++    return S_OK;
++}
++
++static HRESULT WINAPI calendar_CopyTo( ICalendar *iface, ICalendar *other )
++{
++    struct calendar *impl = impl_from_ICalendar( iface ), *dst;
++
++    TRACE( "iface %p, other %p.\n", iface, other );
++    if (!other) return E_POINTER;
++    if (other->lpVtbl != &calendar_vtbl)
++    {
++        DateTime value = { impl->utc };
++        return ICalendar_SetDateTime( other, value );
++    }
++    dst = impl_from_ICalendar( other );
++    dst->utc = impl->utc;
++    dst->clock24 = impl->clock24;
++    dst->utc_zone = impl->utc_zone;
++    memcpy( dst->locale, impl->locale, sizeof(dst->locale) );
++    memcpy( dst->numerals, impl->numerals, sizeof(dst->numerals) );
++    memcpy( dst->system, impl->system, sizeof(dst->system) );
++    return S_OK;
++}
++
++static HRESULT WINAPI calendar_get_ResolvedLanguage( ICalendar *iface, HSTRING *value )
++{
++    struct calendar *impl = impl_from_ICalendar( iface );
++    return WindowsCreateString( impl->locale, wcslen( impl->locale ), value );
++}
++
++static HRESULT WINAPI calendar_get_IsDaylightSavingTime( ICalendar *iface, boolean *value )
++{
++    struct calendar *impl = impl_from_ICalendar( iface );
++    TIME_ZONE_INFORMATION tzi;
++    FILETIME ft;
++    SYSTEMTIME utc_st, local_st;
++    INT64 local, bias;
++
++    *value = FALSE;
++    if (impl->utc_zone) return S_OK;
++    ft.dwLowDateTime = (DWORD)impl->utc;
++    ft.dwHighDateTime = (DWORD)(impl->utc >> 32);
++    FileTimeToSystemTime( &ft, &utc_st );
++    if (!GetTimeZoneInformationForYear( utc_st.wYear, NULL, &tzi ) || !tzi.DaylightBias) return S_OK;
++    if (!SystemTimeToTzSpecificLocalTime( &tzi, &utc_st, &local_st )) return S_OK;
++    SystemTimeToFileTime( &local_st, &ft );
++    local = (INT64)ft.dwHighDateTime << 32 | ft.dwLowDateTime;
++    bias = (impl->utc - impl->utc % TICKS_PER_SECOND - local) / (60 * TICKS_PER_SECOND);   /* minutes, as Bias */
++    *value = bias == tzi.Bias + tzi.DaylightBias;
++    return S_OK;
++}
++
++static const ICalendarVtbl calendar_vtbl =
++{
++    calendar_QueryInterface,
++    calendar_AddRef,
++    calendar_Release,
++    /* IInspectable methods */
++    calendar_GetIids,
++    calendar_GetRuntimeClassName,
++    calendar_GetTrustLevel,
++    /* ICalendar methods */
++    calendar_Clone,
++    calendar_SetToMin,
++    calendar_SetToMax,
++    calendar_get_Languages,
++    calendar_get_NumeralSystem,
++    calendar_put_NumeralSystem,
++    calendar_GetCalendarSystem,
++    calendar_ChangeCalendarSystem,
++    calendar_GetClock,
++    calendar_ChangeClock,
++    calendar_GetDateTime,
++    calendar_SetDateTime,
++    calendar_SetToNow,
++    calendar_get_FirstEra,
++    calendar_get_LastEra,
++    calendar_get_NumberOfEras,
++    calendar_get_Era,
++    calendar_put_Era,
++    calendar_AddEras,
++    calendar_EraAsFullString,
++    calendar_EraAsString,
++    calendar_get_FirstYearInThisEra,
++    calendar_get_LastYearInThisEra,
++    calendar_get_NumberOfYearsInThisEra,
++    calendar_get_Year,
++    calendar_put_Year,
++    calendar_AddYears,
++    calendar_YearAsString,
++    calendar_YearAsTruncatedString,
++    calendar_YearAsPaddedString,
++    calendar_get_FirstMonthInThisYear,
++    calendar_get_LastMonthInThisYear,
++    calendar_get_NumberOfMonthsInThisYear,
++    calendar_get_Month,
++    calendar_put_Month,
++    calendar_AddMonths,
++    calendar_MonthAsFullString,
++    calendar_MonthAsString,
++    calendar_MonthAsFullSoloString,
++    calendar_MonthAsSoloString,
++    calendar_MonthAsNumericString,
++    calendar_MonthAsPaddedNumericString,
++    calendar_AddWeeks,
++    calendar_get_FirstDayInThisMonth,
++    calendar_get_LastDayInThisMonth,
++    calendar_get_NumberOfDaysInThisMonth,
++    calendar_get_Day,
++    calendar_put_Day,
++    calendar_AddDays,
++    calendar_DayAsString,
++    calendar_DayAsPaddedString,
++    calendar_get_DayOfWeek,
++    calendar_DayOfWeekAsFullString,
++    calendar_DayOfWeekAsString,
++    calendar_DayOfWeekAsFullSoloString,
++    calendar_DayOfWeekAsSoloString,
++    calendar_get_FirstPeriodInThisDay,
++    calendar_get_LastPeriodInThisDay,
++    calendar_get_NumberOfPeriodsInThisDay,
++    calendar_get_Period,
++    calendar_put_Period,
++    calendar_AddPeriods,
++    calendar_PeriodAsFullString,
++    calendar_PeriodAsString,
++    calendar_get_FirstHourInThisPeriod,
++    calendar_get_LastHourInThisPeriod,
++    calendar_get_NumberOfHoursInThisPeriod,
++    calendar_get_Hour,
++    calendar_put_Hour,
++    calendar_AddHours,
++    calendar_HourAsString,
++    calendar_HourAsPaddedString,
++    calendar_get_Minute,
++    calendar_put_Minute,
++    calendar_AddMinutes,
++    calendar_MinuteAsString,
++    calendar_MinuteAsPaddedString,
++    calendar_get_Second,
++    calendar_put_Second,
++    calendar_AddSeconds,
++    calendar_SecondAsString,
++    calendar_SecondAsPaddedString,
++    calendar_get_Nanosecond,
++    calendar_put_Nanosecond,
++    calendar_AddNanoseconds,
++    calendar_NanosecondAsString,
++    calendar_NanosecondAsPaddedString,
++    calendar_Compare,
++    calendar_CompareDateTime,
++    calendar_CopyTo,
++    calendar_get_FirstMinuteInThisHour,
++    calendar_get_LastMinuteInThisHour,
++    calendar_get_NumberOfMinutesInThisHour,
++    calendar_get_FirstSecondInThisMinute,
++    calendar_get_LastSecondInThisMinute,
++    calendar_get_NumberOfSecondsInThisMinute,
++    calendar_get_ResolvedLanguage,
++    calendar_get_IsDaylightSavingTime,
++};
++
++/* ---- ITimeZoneOnCalendar ---- */
++
++DEFINE_IINSPECTABLE( time_zone, ITimeZoneOnCalendar, struct calendar, ICalendar_iface )
++
++static HRESULT WINAPI time_zone_GetTimeZone( ITimeZoneOnCalendar *iface, HSTRING *value )
++{
++    struct calendar *impl = impl_from_ITimeZoneOnCalendar( iface );
++    DYNAMIC_TIME_ZONE_INFORMATION tzi;
++
++    if (impl->utc_zone || GetDynamicTimeZoneInformation( &tzi ) == TIME_ZONE_ID_INVALID || !tzi.TimeZoneKeyName[0])
++        return WindowsCreateString( L"UTC", 3, value );
++    return WindowsCreateString( tzi.TimeZoneKeyName, wcslen( tzi.TimeZoneKeyName ), value );
++}
++
++static HRESULT WINAPI time_zone_ChangeTimeZone( ITimeZoneOnCalendar *iface, HSTRING time_zone_id )
++{
++    struct calendar *impl = impl_from_ITimeZoneOnCalendar( iface );
++    const WCHAR *id = WindowsGetStringRawBuffer( time_zone_id, NULL );
++    DYNAMIC_TIME_ZONE_INFORMATION tzi;
++
++    TRACE( "iface %p, time_zone_id %s.\n", iface, debugstr_w(id) );
++    if (!wcsicmp( id, L"UTC" ) || !wcsicmp( id, L"Etc/UTC" ) || !wcsicmp( id, L"Etc/GMT" ))
++    {
++        impl->utc_zone = TRUE;
++        return S_OK;
++    }
++    impl->utc_zone = FALSE;
++    if (GetDynamicTimeZoneInformation( &tzi ) == TIME_ZONE_ID_INVALID || wcsicmp( id, tzi.TimeZoneKeyName ))
++        FIXME( "time zone %s: the user's time zone is used.\n", debugstr_w(id) );
++    return S_OK;
++}
++
++static HRESULT time_zone_string( struct calendar *impl, BOOL abbreviated, HSTRING *result )
++{
++    TIME_ZONE_INFORMATION tzi;
++    boolean dst = FALSE;
++    const WCHAR *name;
++    WCHAR abbrev[16];
++    UINT32 i, n = 0;
++
++    if (impl->utc_zone) return WindowsCreateString( L"UTC", 3, result );
++    if (GetTimeZoneInformation( &tzi ) == TIME_ZONE_ID_INVALID) return WindowsCreateString( L"UTC", 3, result );
++    calendar_get_IsDaylightSavingTime( &impl->ICalendar_iface, &dst );
++    name = dst ? tzi.DaylightName : tzi.StandardName;
++    if (!abbreviated || !name[0]) return WindowsCreateString( name, wcslen( name ), result );
++    /* "Pacific Standard Time" -> "PST" */
++    for (i = 0; name[i] && n < ARRAY_SIZE(abbrev) - 1; i++)
++        if (name[i] >= 'A' && name[i] <= 'Z' && (!i || name[i - 1] == ' ')) abbrev[n++] = name[i];
++    return WindowsCreateString( abbrev, n, result );
++}
++
++static HRESULT WINAPI time_zone_TimeZoneAsFullString( ITimeZoneOnCalendar *iface, HSTRING *result )
++{
++    return time_zone_string( impl_from_ITimeZoneOnCalendar( iface ), FALSE, result );
++}
++
++static HRESULT WINAPI time_zone_TimeZoneAsString( ITimeZoneOnCalendar *iface, INT32 ideal_length, HSTRING *result )
++{
++    return time_zone_string( impl_from_ITimeZoneOnCalendar( iface ), ideal_length <= 5, result );
++}
++
++static const ITimeZoneOnCalendarVtbl time_zone_vtbl =
++{
++    time_zone_QueryInterface,
++    time_zone_AddRef,
++    time_zone_Release,
++    /* IInspectable methods */
++    time_zone_GetIids,
++    time_zone_GetRuntimeClassName,
++    time_zone_GetTrustLevel,
++    /* ITimeZoneOnCalendar methods */
++    time_zone_GetTimeZone,
++    time_zone_ChangeTimeZone,
++    time_zone_TimeZoneAsFullString,
++    time_zone_TimeZoneAsString,
++};
++
++/* clock24: -1 for the locale's own clock */
++static HRESULT calendar_create( const WCHAR *locale, const WCHAR *system, int clock24, ICalendar **out )
++{
++    struct calendar *impl;
++    WCHAR format[80];
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->ICalendar_iface.lpVtbl = &calendar_vtbl;
++    impl->ITimeZoneOnCalendar_iface.lpVtbl = &time_zone_vtbl;
++    impl->ref = 1;
++    if (!locale || !locale[0] || !IsValidLocaleName( locale ))
++        GetUserDefaultLocaleName( impl->locale, ARRAY_SIZE(impl->locale) );
++    else lstrcpynW( impl->locale, locale, ARRAY_SIZE(impl->locale) );
++    lstrcpynW( impl->system, system && system[0] ? system : L"GregorianCalendar", ARRAY_SIZE(impl->system) );
++    wcscpy( impl->numerals, L"Latn" );
++    if (clock24 < 0)
++        clock24 = GetLocaleInfoEx( impl->locale, LOCALE_STIMEFORMAT, format, ARRAY_SIZE(format) ) && wcschr( format, 'H' );
++    impl->clock24 = clock24;
++    calendar_SetToNow( &impl->ICalendar_iface );
++    *out = &impl->ICalendar_iface;
++    TRACE( "created %p, locale %s, clock24 %d.\n", impl, debugstr_w(impl->locale), impl->clock24 );
++    return S_OK;
++}
++
++/* the first of the languages, the user's if there are none */
++static void first_language( IIterable_HSTRING *languages, WCHAR *locale, UINT32 size )
++{
++    IIterator_HSTRING *iterator;
++    boolean has = FALSE;
++    HSTRING str;
++
++    locale[0] = 0;
++    if (!languages || FAILED(IIterable_HSTRING_First( languages, &iterator ))) return;
++    if (SUCCEEDED(IIterator_HSTRING_get_HasCurrent( iterator, &has )) && has &&
++        SUCCEEDED(IIterator_HSTRING_get_Current( iterator, &str )))
++    {
++        lstrcpynW( locale, WindowsGetStringRawBuffer( str, NULL ), size );
++        WindowsDeleteString( str );
++    }
++    IIterator_HSTRING_Release( iterator );
++}
++
++static int clock_from_name( HSTRING clock )
++{
++    const WCHAR *str = WindowsGetStringRawBuffer( clock, NULL );
++    if (!wcscmp( str, L"24HourClock" )) return 1;
++    if (!wcscmp( str, L"12HourClock" )) return 0;
++    return -1;
++}
++
++/* ---- the factory ---- */
++
++struct calendar_factory
++{
++    IActivationFactory IActivationFactory_iface;
++    ICalendarFactory ICalendarFactory_iface;
++    ICalendarFactory2 ICalendarFactory2_iface;
++};
++
++static struct calendar_factory calendar_factory;
++
++static inline struct calendar_factory *factory_from_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct calendar_factory, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct calendar_factory *impl = factory_from_IActivationFactory( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++        *out = &impl->IActivationFactory_iface;
++    else if (IsEqualGUID( iid, &IID_ICalendarFactory ))
++        *out = &impl->ICalendarFactory_iface;
++    else if (IsEqualGUID( iid, &IID_ICalendarFactory2 ))
++        *out = &impl->ICalendarFactory2_iface;
++    else
++    {
++        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    return S_OK;
++}
++
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface ) { return 2; }
++static ULONG WINAPI factory_Release( IActivationFactory *iface ) { return 1; }
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    TRACE( "iface %p, instance %p.\n", iface, instance );
++    return calendar_create( NULL, NULL, -1, (ICalendar **)instance );
++}
++
++static const IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface,
++    factory_AddRef,
++    factory_Release,
++    /* IInspectable methods */
++    factory_GetIids,
++    factory_GetRuntimeClassName,
++    factory_GetTrustLevel,
++    /* IActivationFactory methods */
++    factory_ActivateInstance,
++};
++
++DEFINE_IINSPECTABLE( calendar_factory, ICalendarFactory, struct calendar_factory, IActivationFactory_iface )
++
++static HRESULT WINAPI calendar_factory_CreateCalendarDefaultCalendarAndClock( ICalendarFactory *iface,
++        IIterable_HSTRING *languages, ICalendar **result )
++{
++    WCHAR locale[LOCALE_NAME_MAX_LENGTH];
++
++    TRACE( "iface %p, languages %p, result %p.\n", iface, languages, result );
++    first_language( languages, locale, ARRAY_SIZE(locale) );
++    return calendar_create( locale, NULL, -1, result );
++}
++
++static HRESULT WINAPI calendar_factory_CreateCalendar( ICalendarFactory *iface, IIterable_HSTRING *languages,
++                                                       HSTRING calendar, HSTRING clock, ICalendar **result )
++{
++    WCHAR locale[LOCALE_NAME_MAX_LENGTH];
++
++    TRACE( "iface %p, languages %p, calendar %s, clock %s, result %p.\n", iface, languages,
++           debugstr_hstring(calendar), debugstr_hstring(clock), result );
++    first_language( languages, locale, ARRAY_SIZE(locale) );
++    return calendar_create( locale, WindowsGetStringRawBuffer( calendar, NULL ), clock_from_name( clock ), result );
++}
++
++static const ICalendarFactoryVtbl calendar_factory_vtbl =
++{
++    calendar_factory_QueryInterface,
++    calendar_factory_AddRef,
++    calendar_factory_Release,
++    /* IInspectable methods */
++    calendar_factory_GetIids,
++    calendar_factory_GetRuntimeClassName,
++    calendar_factory_GetTrustLevel,
++    /* ICalendarFactory methods */
++    calendar_factory_CreateCalendarDefaultCalendarAndClock,
++    calendar_factory_CreateCalendar,
++};
++
++DEFINE_IINSPECTABLE( calendar_factory2, ICalendarFactory2, struct calendar_factory, IActivationFactory_iface )
++
++static HRESULT WINAPI calendar_factory2_CreateCalendarWithTimeZone( ICalendarFactory2 *iface, IIterable_HSTRING *languages,
++        HSTRING calendar, HSTRING clock, HSTRING time_zone_id, ICalendar **result )
++{
++    ITimeZoneOnCalendar *zone;
++    HRESULT hr;
++
++    if (FAILED(hr = calendar_factory_CreateCalendar( &calendar_factory.ICalendarFactory_iface, languages, calendar,
++                                                     clock, result ))) return hr;
++    if (SUCCEEDED(ICalendar_QueryInterface( *result, &IID_ITimeZoneOnCalendar, (void **)&zone )))
++    {
++        ITimeZoneOnCalendar_ChangeTimeZone( zone, time_zone_id );
++        ITimeZoneOnCalendar_Release( zone );
++    }
++    return S_OK;
++}
++
++static const ICalendarFactory2Vtbl calendar_factory2_vtbl =
++{
++    calendar_factory2_QueryInterface,
++    calendar_factory2_AddRef,
++    calendar_factory2_Release,
++    /* IInspectable methods */
++    calendar_factory2_GetIids,
++    calendar_factory2_GetRuntimeClassName,
++    calendar_factory2_GetTrustLevel,
++    /* ICalendarFactory2 methods */
++    calendar_factory2_CreateCalendarWithTimeZone,
++};
++
++static struct calendar_factory calendar_factory = { {&factory_vtbl}, {&calendar_factory_vtbl}, {&calendar_factory2_vtbl} };
++IActivationFactory *calendar_factory_iface = &calendar_factory.IActivationFactory_iface;
+diff --git a/dlls/windows.globalization/classes.idl b/dlls/windows.globalization/classes.idl
+--- a/dlls/windows.globalization/classes.idl
++++ b/dlls/windows.globalization/classes.idl
+@@ -42,6 +42,7 @@
+     runtimeclass GeographicRegion;
+     runtimeclass ApplicationLanguages;
+     runtimeclass CalendarIdentifiers;
++    runtimeclass Calendar;
+     [activatable(Windows.Foundation.UniversalApiContract, 1.0), contract(Windows.Foundation.UniversalApiContract, 1.0)]
+     runtimeclass CurrencyIdentifiers
+     {
+diff --git a/dlls/windows.globalization/main.c b/dlls/windows.globalization/main.c
+--- a/dlls/windows.globalization/main.c
++++ b/dlls/windows.globalization/main.c
+@@ -1437,6 +1437,11 @@
+         *factory = decimal_formatter_factory;
+         IUnknown_AddRef(*factory);
+     }
++    else if (!wcscmp(name, RuntimeClass_Windows_Globalization_Calendar))
++    {
++        *factory = calendar_factory_iface;
++        IUnknown_AddRef(*factory);
++    }
+     else if (!wcscmp(name, RuntimeClass_Windows_Globalization_CalendarIdentifiers))
+     {
+         *factory = calendar_identifiers_factory;
+diff --git a/dlls/windows.globalization/Makefile.in b/dlls/windows.globalization/Makefile.in
+--- a/dlls/windows.globalization/Makefile.in
++++ b/dlls/windows.globalization/Makefile.in
+@@ -2,6 +2,7 @@
+ IMPORTS = combase uuid advapi32
+ 
+ SOURCES = \
++	calendar.c \
+ 	classes.idl \
+ 	collation.c \
+ 	datetime_formatter.c \
+diff --git a/dlls/windows.globalization/private.h b/dlls/windows.globalization/private.h
+--- a/dlls/windows.globalization/private.h
++++ b/dlls/windows.globalization/private.h
+@@ -43,6 +43,7 @@
+ extern IActivationFactory *character_groupings_factory;
+ extern IActivationFactory *decimal_formatter_factory;
+ extern IActivationFactory *calendar_identifiers_factory;
++extern IActivationFactory *calendar_factory_iface;   /* calendar.c */
+ extern IActivationFactory *clock_identifiers_factory;
+ HRESULT hstring_vector_create( HSTRING *values, SIZE_T count, IVectorView_HSTRING **out );   /* takes the strings */
+ extern IActivationFactory *currency_identifiers_factory;   /* name_identifiers.c */
