@@ -1,0 +1,482 @@
+Subject: windows.ui.xaml, twinapi.appcore: independent input sources own the pointer over their panel; pointer clocks.
+
+- A SwapChainPanel's CoreIndependentInputSource gets the pointer over the panel where no XAML is above it, and keeps
+  it from a press until the release; XAML's elements don't get that input, as on Windows (Paint 3D drew nothing,
+  its canvas got each press twice). Its SetPointerCapture is kept for HasCapture until the release.
+- CoreWindow PointerPoints have their Timestamp on the performance counter in microseconds, as Windows and XAML's
+  PointerPoints do, and FrameIds that increase from that clock in both: Paint 3D dropped moves that seemed older
+  than the press. Their IsRight/Middle/XButtonPressed are proper booleans.
+- Control.IsEnabled and IsTabStop are TRUE until set, for the controls whose IControl is generated (ItemsControl,
+  GridView, ComboBox): apps reading them saw their side panels disabled.
+- WINE_UWP_FRAME_DUMP reads a flip model swap chain's last presented buffer; +xamltree marks disabled controls.
+diff --git a/dlls/windows.ui.xaml/pointer.c b/dlls/windows.ui.xaml/pointer.c
+--- a/dlls/windows.ui.xaml/pointer.c
++++ b/dlls/windows.ui.xaml/pointer.c
+@@ -709,6 +709,14 @@
+     return counter.QuadPart / (frequency.QuadPart / 1000000);
+ }
+ 
++/* FrameId: increasing, in 100 us steps of the timestamp's clock, as the CoreWindow's PointerPoints number theirs */
++static UINT32 next_frame( UINT64 timestamp )
++{
++    UINT32 frame = timestamp / 100;
++    if ((INT32)(frame - frame_id) <= 0) frame = frame_id + 1;
++    return (frame_id = frame);
++}
++
+ static UINT32 buttons_now(void)
+ {
+     UINT32 buttons = 0;
+@@ -723,12 +731,19 @@
+ 
+ /* a mouse message for the XAML window, with the deepest element at its position (NULL: none, or it left);
+  * TRUE if a handler handled it (for the wheel: don't scroll) */
++/* an element has the pointer captured (UIElement.CapturePointer) */
++BOOL pointer_capturing( void )
++{
++    return captured != NULL;
++}
++
+ BOOL pointer_input( struct xaml_element *target, UINT msg, WPARAM wparam, float x, float y )
+ {
+-    struct pointer_state state = { .x = x, .y = y, .timestamp = timestamp_now(), .frame = ++frame_id };
++    struct pointer_state state = { .x = x, .y = y, .timestamp = timestamp_now() };
+     struct xaml_element *route = captured ? captured : target;
+     BOOL handled = FALSE;
+ 
++    state.frame = next_frame( state.timestamp );
+     state.buttons = buttons_now();
+     switch (msg)
+     {
+@@ -821,6 +836,7 @@
+     IUIElement_AddRef( &element->IUIElement_iface );
+     set_ref( &captured, NULL );
+     state.timestamp = timestamp_now();
++    state.frame = next_frame( state.timestamp );
+     raise_routed( element, EV_CAPTURE_LOST, &state );
+     IUIElement_Release( &element->IUIElement_iface );
+ }
+diff --git a/dlls/windows.ui.xaml/private.h b/dlls/windows.ui.xaml/private.h
+--- a/dlls/windows.ui.xaml/private.h
++++ b/dlls/windows.ui.xaml/private.h
+@@ -1046,6 +1046,8 @@
+ BOOL window_root_shown( struct xaml_element *root );
+ void webview_update_windows( float scale );   /* webview.c: the web views' windows follow their elements */
+ void swapchain_update_windows( float scale );   /* swapchain.c: the panels' windows follow their elements */
++BOOL swapchain_takes_pointer( float x, float y );   /* swapchain.c: over a panel with an independent input source */
++BOOL pointer_capturing( void );   /* pointer.c */
+ void swapchain_dump_panels( BYTE *bits, LONG width, LONG height, float scale );   /* WINE_UWP_FRAME_DUMP */
+ extern IActivationFactory *webview_factory;
+ extern IActivationFactory *mux_webview2_factory;   /* muxwebview2.c: WinUI 2's WebView2 */
+diff --git a/dlls/windows.ui.xaml/statics_gen.c b/dlls/windows.ui.xaml/statics_gen.c
+--- a/dlls/windows.ui.xaml/statics_gen.c
++++ b/dlls/windows.ui.xaml/statics_gen.c
+@@ -14017,11 +14017,11 @@
+ 
+ GEN_M_PUT_OBJ( gen_IControl_put_Foreground, Control, Foreground )
+ 
+-GEN_M_GET( gen_IControl_get_IsTabStop, Control, IsTabStop, boolean, Boolean )
++GEN_M_GET_DEFAULT( gen_IControl_get_IsTabStop, Control, IsTabStop, boolean, Boolean, TRUE )
+ 
+ GEN_M_PUT( gen_IControl_put_IsTabStop, Control, IsTabStop, boolean, Boolean )
+ 
+-GEN_M_GET( gen_IControl_get_IsEnabled, Control, IsEnabled, boolean, Boolean )
++GEN_M_GET_DEFAULT( gen_IControl_get_IsEnabled, Control, IsEnabled, boolean, Boolean, TRUE )
+ 
+ GEN_M_PUT( gen_IControl_put_IsEnabled, Control, IsEnabled, boolean, Boolean )
+ 
+diff --git a/dlls/windows.ui.xaml/surface_d3d.c b/dlls/windows.ui.xaml/surface_d3d.c
+--- a/dlls/windows.ui.xaml/surface_d3d.c
++++ b/dlls/windows.ui.xaml/surface_d3d.c
+@@ -108,8 +108,16 @@
+     BOOL rgba;
+     BYTE *pixels;
+ 
++    DXGI_SWAP_CHAIN_DESC chain_desc;
++    UINT index = 0;
++
+     if (FAILED(IUnknown_QueryInterface( swapchain, &IID_IDXGISwapChain_, (void **)&chain ))) return;
+-    if (SUCCEEDED(IDXGISwapChain_GetBuffer( chain, 0, &IID_ID3D11Texture2D_, (void **)&buffer )))
++    /* in a flip model chain buffer 0 is the one drawn next; the frame presented last is the chain's last buffer */
++    if (SUCCEEDED(IDXGISwapChain_GetDesc( chain, &chain_desc )) && chain_desc.BufferCount > 1 &&
++        (chain_desc.SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL || chain_desc.SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD))
++        index = chain_desc.BufferCount - 1;
++    if (SUCCEEDED(IDXGISwapChain_GetBuffer( chain, index, &IID_ID3D11Texture2D_, (void **)&buffer )) ||
++        (index && SUCCEEDED(IDXGISwapChain_GetBuffer( chain, 0, &IID_ID3D11Texture2D_, (void **)&buffer ))))
+     {
+         ID3D11Texture2D_GetDesc( buffer, &desc );
+         ID3D11Texture2D_GetDevice( buffer, &device );
+diff --git a/dlls/windows.ui.xaml/swapchain.c b/dlls/windows.ui.xaml/swapchain.c
+--- a/dlls/windows.ui.xaml/swapchain.c
++++ b/dlls/windows.ui.xaml/swapchain.c
+@@ -66,6 +66,7 @@
+     struct list entry;      /* in panels */
+     struct event_list scale_changed;
+     BOOL scale_pending;   /* CompositionScaleChanged is raised after the next layout */
++    struct input_source *source;   /* CreateCoreIndependentInputSource's: the pointer over the panel goes to it */
+ };
+ 
+ static struct swapchain_panel **scale_pending;
+@@ -260,13 +261,14 @@
+     return event_list_remove( &impl_from_ISwapChainPanel( iface )->scale_changed, token );
+ }
+ 
+-static HRESULT input_source_create( ICoreInputSourceBase **out );
++static HRESULT input_source_create( struct swapchain_panel *panel, ICoreInputSourceBase **out );
++static void source_detach_panel( struct input_source *source );
+ 
+ static HRESULT WINAPI panel_iface_CreateCoreIndependentInputSource( ISwapChainPanel *iface, CoreInputDeviceTypes types,
+                                                                     ICoreInputSourceBase **value )
+ {
+     TRACE( "iface %p, types %#x.\n", iface, types );
+-    return input_source_create( value );
++    return input_source_create( impl_from_ISwapChainPanel( iface ), value );
+ }
+ 
+ static const struct ISwapChainPanelVtbl panel_iface_vtbl =
+@@ -397,6 +399,7 @@
+ {
+     if (!impl) return;
+     if (active_panel == impl) active_panel = NULL;
++    if (impl->source) source_detach_panel( impl->source );
+     list_remove( &impl->entry );
+     if (impl->hwnd)
+     {
+@@ -439,6 +442,9 @@
+     struct forward_handler forward[EVENT_COUNT];
+     EventRegistrationToken tokens[EVENT_COUNT];
+     HWND hwnd;   /* message-only window on the thread that made the source, which its handlers run on */
++    LONG has_capture;   /* SetPointerCapture, until the button is let go or ReleasePointerCapture */
++    struct swapchain_panel *panel;   /* the one it is for (UI thread) */
++    BOOL pressed;       /* a press went to it: it gets the pointer until the release, wherever it is (UI thread) */
+ };
+ 
+ static inline struct input_source *source_from_ICoreInputSourceBase( ICoreInputSourceBase *iface )
+@@ -478,6 +484,7 @@
+ 
+     if (!ref)
+     {
++        if (impl->panel && impl->panel->source == impl) impl->panel->source = NULL;
+         for (i = 0; i < EVENT_COUNT; i++) event_list_clear( &impl->events[i] );
+         event_list_clear( &impl->input_enabled );
+         if (impl->window) ICoreWindow_Release( impl->window );
+@@ -552,18 +559,22 @@
+ 
+ static HRESULT WINAPI pointer_source_ReleasePointerCapture( ICorePointerInputSource *iface )
+ {
++    InterlockedExchange( &impl_from_ICorePointerInputSource( iface )->has_capture, FALSE );
+     return S_OK;
+ }
+ 
++/* the window captures the pointer while a button is down anyway; apps check HasCapture after taking it (Paint 3D
++ * draws a stroke only with the capture) */
+ static HRESULT WINAPI pointer_source_SetPointerCapture( ICorePointerInputSource *iface )
+ {
+-    TRACE( "iface %p: the window captures the pointer while a button is down anyway.\n", iface );
++    TRACE( "iface %p.\n", iface );
++    InterlockedExchange( &impl_from_ICorePointerInputSource( iface )->has_capture, TRUE );
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI pointer_source_get_HasCapture( ICorePointerInputSource *iface, boolean *value )
+ {
+-    *value = FALSE;
++    *value = !!impl_from_ICorePointerInputSource( iface )->has_capture;
+     return S_OK;
+ }
+ 
+@@ -677,7 +688,11 @@
+     IUnknown **handlers;
+     UINT32 i, count = list->count;
+ 
+-    if (!source->enabled || !count || !(handlers = calloc( count, sizeof(*handlers) ))) return;
++    if (!source->enabled || !count || !(handlers = calloc( count, sizeof(*handlers) )))
++    {
++        if (event == EVENT_CAPTURE_LOST || event == EVENT_RELEASED) InterlockedExchange( &source->has_capture, FALSE );
++        return;
++    }
+     for (i = 0; i < count; i++) if ((handlers[i] = list->handlers[i])) IUnknown_AddRef( handlers[i] );
+     for (i = 0; i < count; i++)
+     {
+@@ -686,7 +701,8 @@
+                                                              (IInspectable *)&source->ICoreInputSourceBase_iface, (IInspectable *)args );
+         IUnknown_Release( handlers[i] );
+     }
+-    free( handlers );
++    free( handlers );    /* the capture ends with the press (as on Windows), after the handlers saw the release */
++    if (event == EVENT_CAPTURE_LOST || event == EVENT_RELEASED) InterlockedExchange( &source->has_capture, FALSE );
+ }
+ 
+ /* On Windows the source's events are raised on the thread that pumps its dispatcher, which is the thread that
+@@ -754,11 +770,84 @@
+     return hwnd;
+ }
+ 
++static void source_detach_panel( struct input_source *source )
++{
++    source->panel = NULL;
++    source->pressed = FALSE;
++}
++
++/* whether x,y (core window DIPs) is over the source's panel, with no XAML over it there: as on Windows, the pointer
++ * there goes to the independent input source instead of XAML (Paint 3D draws from it on its input thread) */
++static BOOL source_inside( struct input_source *source, float x, float y )
++{
++    struct swapchain_panel *panel = source->panel;
++    struct xaml_element *hit, *e;
++    const struct layout_rect *b;
++
++    if (!panel) return TRUE;
++    b = &panel->element->bounds;
++    if (x < b->x || y < b->y || x >= b->x + b->width || y >= b->y + b->height) return FALSE;
++    for (e = panel->element; e; e = e->parent) if (e->visibility != Visibility_Visible) return FALSE;
++    if (!(hit = window_hit( x, y ))) return TRUE;
++    for (e = panel->element; e; e = e->parent) if (e == hit) return TRUE;
++    return FALSE;
++}
++
++/* the pointer at x,y goes to a panel's independent input source, not to XAML's elements */
++BOOL swapchain_takes_pointer( float x, float y )
++{
++    struct swapchain_panel *impl;
++
++    LIST_FOR_EACH_ENTRY( impl, &panels, struct swapchain_panel, entry )
++    {
++        if (!impl->source || !impl->source->enabled) continue;
++        if (impl->source->pressed || source_inside( impl->source, x, y )) return TRUE;
++    }
++    return FALSE;
++}
++
++/* whether the source raises the CoreWindow's pointer event: over its panel, or anywhere after a press on it */
++static BOOL source_wants( struct input_source *source, enum pointer_event event, IPointerEventArgs *args )
++{
++    __x_ABI_CWindows_CUI_CInput_CIPointerPoint *point;
++    Point pos = { 0 };
++    BOOL inside, wants;
++
++    if (!source->panel) return TRUE;
++    if (SUCCEEDED(IPointerEventArgs_get_CurrentPoint( args, &point )))
++    {
++        __x_ABI_CWindows_CUI_CInput_CIPointerPoint_get_Position( point, &pos );
++        __x_ABI_CWindows_CUI_CInput_CIPointerPoint_Release( point );
++    }
++    inside = source_inside( source, pos.X, pos.Y );
++    switch (event)
++    {
++    case EVENT_PRESSED:
++        wants = inside || source->pressed;
++        if (inside) source->pressed = TRUE;
++        break;
++    case EVENT_RELEASED:
++    case EVENT_CAPTURE_LOST:
++        wants = source->pressed || (event == EVENT_RELEASED && inside);
++        source->pressed = FALSE;
++        break;
++    case EVENT_ENTERED:
++    case EVENT_EXITED:
++        wants = TRUE;
++        break;
++    default:
++        wants = inside || source->pressed;
++        break;
++    }
++    return wants;
++}
++
+ static HRESULT WINAPI forward_Invoke( ITypedEventHandler_CoreWindow_PointerEventArgs *iface, ICoreWindow *sender, IPointerEventArgs *args )
+ {
+     struct forward_handler *handler = forward_from_iface( iface );
+     struct input_source *source = handler->source;
+ 
++    if (!source_wants( source, handler->event, args )) return S_OK;
+     if (!source->enabled || !source->events[handler->event].count) return S_OK;
+     if (source->hwnd && GetWindowThreadProcessId( source->hwnd, NULL ) != GetCurrentThreadId())
+     {
+@@ -780,7 +869,7 @@
+     forward_Invoke,
+ };
+ 
+-static HRESULT input_source_create( ICoreInputSourceBase **out )
++static HRESULT input_source_create( struct swapchain_panel *panel, ICoreInputSourceBase **out )
+ {
+     struct input_source *impl;
+     ICoreWindow *window;
+@@ -792,6 +881,11 @@
+     impl->ICorePointerInputSource_iface.lpVtbl = &pointer_source_vtbl;
+     impl->ref = 1;
+     impl->enabled = TRUE;
++    if (panel && !panel->background)
++    {
++        impl->panel = panel;
++        panel->source = impl;
++    }
+     ICoreWindow_AddRef( (impl->window = window) );
+     /* made on another thread than the window's: raise the events there */
+     if (core_window_thread( window ) != GetCurrentThreadId()) impl->hwnd = source_create_window( impl );
+diff --git a/dlls/windows.ui.xaml/window.c b/dlls/windows.ui.xaml/window.c
+--- a/dlls/windows.ui.xaml/window.c
++++ b/dlls/windows.ui.xaml/window.c
+@@ -267,11 +267,21 @@
+         ITextBlock_get_Text( tb, &text );
+         ITextBlock_Release( tb );
+     }
+-    TRACE_(xamltree)( "%*s%s %s %.0f,%.0f %.0fx%.0f%s%s%s %s\n", depth * 2, "", debugstr_w(element->class_name),
+-                      debugstr_hstring( element->name ), element->bounds.x, element->bounds.y, element->bounds.width,
+-                      element->bounds.height, element->visibility != Visibility_Visible ? " collapsed" : "",
+-                      element->opacity < 1.0 ? " translucent" : "", element->opacity <= 0.0 ? " invisible" : "",
+-                      text ? debugstr_hstring( text ) : "" );
++    {
++        IControl *control;
++        boolean enabled = TRUE;
++
++        if (SUCCEEDED(IInspectable_QueryInterface( element->outer, &IID_IControl, (void **)&control )))
++        {
++            IControl_get_IsEnabled( control, &enabled );
++            IControl_Release( control );
++        }
++        TRACE_(xamltree)( "%*s%s %s %.0f,%.0f %.0fx%.0f%s%s%s%s %s\n", depth * 2, "", debugstr_w(element->class_name),
++                          debugstr_hstring( element->name ), element->bounds.x, element->bounds.y, element->bounds.width,
++                          element->bounds.height, element->visibility != Visibility_Visible ? " collapsed" : "",
++                          element->opacity < 1.0 ? " translucent" : "", element->opacity <= 0.0 ? " invisible" : "",
++                          enabled ? "" : " disabled", text ? debugstr_hstring( text ) : "" );
++    }
+     WindowsDeleteString( text );
+     {
+         IItemsControl *items;
+@@ -500,11 +510,13 @@
+ {
+     float scale = view_scale(), x = (short)LOWORD( lparam ) / scale, y = (short)HIWORD( lparam ) / scale;
+     struct xaml_element *target;
++    /* over a SwapChainPanel with an independent input source (or dragging from one) the pointer is the source's */
++    BOOL to_panel = msg != WM_MOUSELEAVE && !window->captured && !pointer_capturing() && swapchain_takes_pointer( x, y );
+ 
+     /* the routed events (PointerPressed, Tapped, ...) first, as Windows raises them before Click */
+-    pointer_input( msg == WM_MOUSELEAVE ? NULL : pointer_hit( window, x, y ), msg, wparam, x, y );
++    pointer_input( msg == WM_MOUSELEAVE || to_panel ? NULL : pointer_hit( window, x, y ), msg, wparam, x, y );
+     if (msg != WM_MOUSEMOVE && msg != WM_LBUTTONDOWN && msg != WM_LBUTTONUP && msg != WM_MOUSELEAVE) return;
+-    target = msg == WM_MOUSELEAVE ? NULL : pointer_target( window, x, y );
++    target = msg == WM_MOUSELEAVE || to_panel ? NULL : pointer_target( window, x, y );
+ 
+     if (msg == WM_MOUSEMOVE && !window->tracking)
+     {
+diff --git a/dlls/twinapi.appcore/core_input_gen.c b/dlls/twinapi.appcore/core_input_gen.c
+--- a/dlls/twinapi.appcore/core_input_gen.c
++++ b/dlls/twinapi.appcore/core_input_gen.c
+@@ -106,9 +106,37 @@
+     BOOL horizontal_wheel;
+     PointerUpdateKind kind;
+     UINT64 timestamp;
++    UINT32 frame;
+     __x_ABI_CWindows_CSystem_CVirtualKeyModifiers modifiers;
+ };
+ 
++/* PointerPoint.Timestamp is in microseconds on the performance counter, as on Windows and in XAML's PointerPoints;
++ * FrameId increases with each input, from the same clock (in 100 us steps, as XAML numbers its frames), so that
++ * points from the CoreWindow, an independent input source and XAML compare: Paint 3D drops a move that seems
++ * older than one it saw. */
++static UINT64 input_timestamp(void)
++{
++    LARGE_INTEGER counter, frequency;
++    QueryPerformanceCounter(&counter);
++    QueryPerformanceFrequency(&frequency);
++    return counter.QuadPart / (frequency.QuadPart / 1000000);
++}
++
++static void input_stamp(struct pointer_data *d)
++{
++    static LONG last;
++    LONG old, frame;
++
++    d->timestamp = input_timestamp();
++    do
++    {
++        old = last;
++        frame = (LONG)(UINT32)(d->timestamp / 100);
++        if ((LONG)(frame - old) <= 0) frame = old + 1;
++    } while (InterlockedCompareExchange(&last, frame, old) != old);
++    d->frame = frame;
++}
++
+ /* ---- PointerPointProperties ---- */
+ struct pointer_props { IPointerPointProperties IPointerPointProperties_iface; LONG ref; struct pointer_data d; };
+ static HRESULT pointer_props_qi(struct pointer_props *impl, REFIID iid, void **out)
+@@ -384,14 +412,14 @@
+ static HRESULT WINAPI pprops_get_IsRightButtonPressed(IPointerPointProperties *iface, boolean *value)
+ {
+     struct pointer_props *impl __attribute__((unused)) = impl_from_pprops(iface);
+-    *value = impl->d.right;
++    *value = !!impl->d.right;
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI pprops_get_IsMiddleButtonPressed(IPointerPointProperties *iface, boolean *value)
+ {
+     struct pointer_props *impl __attribute__((unused)) = impl_from_pprops(iface);
+-    *value = impl->d.middle;
++    *value = !!impl->d.middle;
+     return S_OK;
+ }
+ 
+@@ -440,14 +468,14 @@
+ static HRESULT WINAPI pprops_get_IsXButton1Pressed(IPointerPointProperties *iface, boolean *value)
+ {
+     struct pointer_props *impl __attribute__((unused)) = impl_from_pprops(iface);
+-    *value = impl->d.x1;
++    *value = !!impl->d.x1;
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI pprops_get_IsXButton2Pressed(IPointerPointProperties *iface, boolean *value)
+ {
+     struct pointer_props *impl __attribute__((unused)) = impl_from_pprops(iface);
+-    *value = impl->d.x2;
++    *value = !!impl->d.x2;
+     return S_OK;
+ }
+ 
+@@ -553,7 +581,7 @@
+ static HRESULT WINAPI ppoint_get_FrameId(IPointerPoint *iface, UINT32 *value)
+ {
+     struct pointer_point *impl __attribute__((unused)) = impl_from_ppoint(iface);
+-    *value = (UINT32)impl->d.timestamp;
++    *value = impl->d.frame;
+     return S_OK;
+ }
+ 
+@@ -1614,7 +1642,7 @@
+     p->d.middle = GetAsyncKeyState(VK_MBUTTON) < 0;
+     p->d.x1 = GetAsyncKeyState(VK_XBUTTON1) < 0;
+     p->d.x2 = GetAsyncKeyState(VK_XBUTTON2) < 0;
+-    p->d.timestamp = GetTickCount64() * 1000;
++    input_stamp(&p->d);
+     p->d.modifiers = current_modifiers();
+     p->d.kind = PointerUpdateKind_Other;
+     if (transform)
+@@ -1825,7 +1853,7 @@
+         GetCursorPos(&pt);
+         ScreenToClient(hwnd, &pt);
+         d.x = pt.x / core_view_scale(); d.y = pt.y / core_view_scale();
+-        d.timestamp = GetTickCount64() * 1000;
++        input_stamp(&d);
+         d.modifiers = current_modifiers();
+         d.kind = PointerUpdateKind_Other;
+         raise_pointer(sender, EV_PCAPTURELOST, &d);
+@@ -1844,7 +1872,7 @@
+         d.x = pt.x / core_view_scale(); d.y = pt.y / core_view_scale();
+         d.left = keys & MK_LBUTTON; d.right = keys & MK_RBUTTON; d.middle = keys & MK_MBUTTON;
+         d.x1 = keys & MK_XBUTTON1; d.x2 = keys & MK_XBUTTON2;
+-        d.timestamp = GetTickCount64() * 1000;
++        input_stamp(&d);
+         d.modifiers = current_modifiers();
+         switch (msg)
+         {
+@@ -1890,7 +1918,7 @@
+         GetCursorPos(&pt);
+         ScreenToClient(hwnd, &pt);
+         d.x = pt.x / core_view_scale(); d.y = pt.y / core_view_scale();
+-        d.timestamp = GetTickCount64() * 1000;
++        input_stamp(&d);
+         d.modifiers = current_modifiers();
+         d.kind = PointerUpdateKind_Other;
+         raise_pointer(sender, EV_PEXITED, &d);
