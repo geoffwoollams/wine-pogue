@@ -3124,6 +3124,138 @@ done:
     IInspectable_Release(root);
 }
 
+/* Windows.UI.Xaml API surface found missing by comparing with Windows' own DLLs */
+
+struct dc_handler
+{
+    const void *const *lpVtbl;
+    int calls;
+    IInspectable *last;
+    BOOL handle;
+};
+static HRESULT WINAPI dc_QueryInterface(void *iface, REFIID iid, void **out) { *out = iface; return S_OK; }
+static ULONG WINAPI dc_AddRef(void *iface) { return 2; }
+static ULONG WINAPI dc_Release(void *iface) { return 1; }
+static HRESULT WINAPI dc_Invoke(void *iface, IInspectable *sender, IDataContextChangedEventArgs *args)
+{
+    struct dc_handler *h = iface;
+    h->calls++;
+    h->last = NULL;
+    IDataContextChangedEventArgs_get_NewValue(args, &h->last);
+    if (h->last) IInspectable_Release(h->last);   /* only compared */
+    if (h->handle) IDataContextChangedEventArgs_put_Handled(args, TRUE);
+    return S_OK;
+}
+static const void *const dc_vtbl[] = { dc_QueryInterface, dc_AddRef, dc_Release, dc_Invoke };
+
+static IInspectable *activate(const WCHAR *class_name)
+{
+    IActivationFactory *factory = get_factory(class_name, &IID_IActivationFactory);
+    IInspectable *object = NULL;
+    HRESULT hr;
+
+    if (!factory) return NULL;
+    hr = IActivationFactory_ActivateInstance(factory, &object);
+    check(hr == S_OK && object, "ActivateInstance of %ls, hr %#lx", class_name, hr);
+    IActivationFactory_Release(factory);
+    return object;
+}
+
+static void check_api_surface(void)
+{
+    static const GUID IID_IRoutedEventArgsFactory_ = {0xb61c4d87,0x70e5,0x412e,{0xb5,0x20,0x1a,0x41,0xee,0x76,0xbb,0xf4}};
+    static const GUID IID_IDataTemplateStatics2_ = {0x8af77d73,0xaa01,0x471e,{0xbe,0xdd,0x8b,0xad,0x86,0x21,0x9b,0x77}};
+    struct dc_handler outer_handler = { dc_vtbl }, inner_handler = { dc_vtbl };
+    IInspectable *panel, *text, *vm1, *vm2, *source;
+    IFrameworkElement *panel_fe, *text_fe;
+    IFrameworkElement2 *panel_fe2, *text_fe2;
+    EventRegistrationToken token1, token2;
+    IVector_UIElement *children;
+    IRoutedEventArgs *args;
+    IUnknown *unk;
+    void **factory;
+    HRESULT hr;
+
+    /* classes the DLL makes but that weren't registered */
+    if ((unk = get_factory(L"Windows.UI.Xaml.DataTemplate", &IID_IDataTemplateStatics2_)))
+    {
+        check(1, "DataTemplate's IDataTemplateStatics2 (x:Bind's SetExtensionInstance)");
+        IUnknown_Release(unk);
+    }
+    if ((unk = (IUnknown *)activate(L"Windows.UI.Xaml.Media.RectangleGeometry"))) IUnknown_Release(unk);
+
+    /* new RoutedEventArgs() */
+    if ((factory = get_factory(L"Windows.UI.Xaml.RoutedEventArgs", &IID_IRoutedEventArgsFactory_)))
+    {
+        HRESULT (WINAPI *create)(void *, IInspectable *, IInspectable **, IRoutedEventArgs **) = (*(void ***)factory)[6];
+        args = NULL;
+        hr = create(factory, NULL, NULL, &args);
+        check(hr == S_OK && args, "IRoutedEventArgsFactory.CreateInstance, hr %#lx", hr);
+        if (args)
+        {
+            source = (IInspectable *)1;
+            IRoutedEventArgs_get_OriginalSource(args, &source);
+            check(!source, "a new RoutedEventArgs has no OriginalSource (%p)", source);
+            IRoutedEventArgs_Release(args);
+        }
+        IUnknown_Release((IUnknown *)factory);
+    }
+
+    /* FrameworkElement.DataContextChanged */
+    panel = activate(L"Windows.UI.Xaml.Controls.StackPanel");
+    text = activate(L"Windows.UI.Xaml.Controls.TextBlock");
+    vm1 = activate(L"Windows.UI.Xaml.Controls.TextBlock");   /* any objects as data */
+    vm2 = activate(L"Windows.UI.Xaml.Controls.TextBlock");
+    if (!panel || !text || !vm1 || !vm2) return;
+    IInspectable_QueryInterface(panel, &IID_IFrameworkElement, (void **)&panel_fe);
+    IInspectable_QueryInterface(text, &IID_IFrameworkElement, (void **)&text_fe);
+    IInspectable_QueryInterface(panel, &IID_IFrameworkElement2, (void **)&panel_fe2);
+    IInspectable_QueryInterface(text, &IID_IFrameworkElement2, (void **)&text_fe2);
+    IFrameworkElement2_add_DataContextChanged(panel_fe2, (void *)&outer_handler, &token1);
+    IFrameworkElement2_add_DataContextChanged(text_fe2, (void *)&inner_handler, &token2);
+    {
+        IPanel *p;
+        IInspectable_QueryInterface(panel, &IID_IPanel, (void **)&p);
+        IPanel_get_Children(p, &children);
+        IPanel_Release(p);
+    }
+    {
+        IUIElement *ui;
+        IInspectable_QueryInterface(text, &IID_IUIElement, (void **)&ui);
+        IVector_UIElement_Append(children, ui);
+        IUIElement_Release(ui);
+    }
+    IFrameworkElement_put_DataContext(panel_fe, vm1);
+    check(outer_handler.calls == 1 && outer_handler.last == vm1, "DataContextChanged on the element given a DataContext (%d)",
+          outer_handler.calls);
+    check(inner_handler.calls == 1 && inner_handler.last == vm1, "and on its child, which inherits it (%d)", inner_handler.calls);
+    IFrameworkElement_put_DataContext(panel_fe, vm1);
+    check(outer_handler.calls == 1 && inner_handler.calls == 1, "not again for the same DataContext (%d, %d)",
+          outer_handler.calls, inner_handler.calls);
+    outer_handler.handle = TRUE;
+    IFrameworkElement_put_DataContext(panel_fe, vm2);
+    check(outer_handler.calls == 2 && outer_handler.last == vm2, "raised for a new DataContext (%d)", outer_handler.calls);
+    check(inner_handler.calls == 1, "a handler setting Handled keeps it from the children (%d)", inner_handler.calls);
+    outer_handler.handle = FALSE;
+    IFrameworkElement_put_DataContext(text_fe, vm1);
+    check(inner_handler.calls == 2 && inner_handler.last == vm1, "a DataContext of its own raises it on the child (%d)",
+          inner_handler.calls);
+    IFrameworkElement2_remove_DataContextChanged(text_fe2, token2);
+    IFrameworkElement_put_DataContext(text_fe, NULL);
+    check(inner_handler.calls == 2, "not after the handler was removed (%d)", inner_handler.calls);
+    IFrameworkElement2_remove_DataContextChanged(panel_fe2, token1);
+
+    IVector_UIElement_Release(children);
+    IFrameworkElement2_Release(panel_fe2);
+    IFrameworkElement2_Release(text_fe2);
+    IFrameworkElement_Release(panel_fe);
+    IFrameworkElement_Release(text_fe);
+    IInspectable_Release(vm1);
+    IInspectable_Release(vm2);
+    IInspectable_Release(text);
+    IInspectable_Release(panel);
+}
+
 static void check_microsoft_xbf(const WCHAR *file, const WCHAR *component_class)
 {
     IActivationFactory *factory;
@@ -3358,6 +3490,7 @@ static void CALLBACK verify(HWND unused, UINT msg, UINT_PTR id, DWORD time)
     check_lists(the_page);
     check_dialog(the_page);
     check_command_bar(the_page);
+    check_api_surface();
     check(!wcscmp(text_of(the_page->title, buf, ARRAYSIZE(buf)), L"Clicked!"), "OnClick changed Title (%ls)", buf);
     snapshot();
 
