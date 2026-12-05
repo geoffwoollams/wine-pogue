@@ -1,0 +1,428 @@
+Subject: windows.ui.xaml: XAML drawn over a SwapChainPanel is seen.
+
+A SwapChainPanel's frames are shown by a child window over the panel, which hid everything XAML draws on top of
+it. Direct2D drawing after a shown panel's background (its children, later elements, popups) now notes the
+device pixels it covers, leaving out nearly transparent fills, and the panel's window gets a region without them,
+so the core window's drawing shows there; the frame dump keeps those pixels too. Paint 3D's 2D selection box,
+its 3D manipulator handles and the help button over its canvas are shown.
+diff --git a/dlls/windows.ui.xaml/render.c b/dlls/windows.ui.xaml/render.c
+--- a/dlls/windows.ui.xaml/render.c
++++ b/dlls/windows.ui.xaml/render.c
+@@ -109,6 +109,154 @@
+     return f;
+ }
+ 
++/* What is drawn over a SwapChainPanel's window (swapchain.c), collected while ctx->overlay is set: the window is given
++ * a region without these pixels, so XAML over the panel (Paint 3D's selection handles over its 3D canvas) is seen. */
++static HRGN overlay_polygon( struct layout_context *ctx, const D2D1_POINT_2F *points, UINT32 count, BOOL ellipse )
++{
++    const float *m = ctx->transform;
++    LONG l = LONG_MAX, t = LONG_MAX, r = LONG_MIN, b = LONG_MIN;
++    POINT device[4];
++    UINT32 i;
++
++    for (i = 0; i < count && i < ARRAY_SIZE(device); i++)
++    {
++        device[i].x = lroundf( (points[i].x * m[0] + points[i].y * m[2] + m[4]) * ctx->scale );
++        device[i].y = lroundf( (points[i].x * m[1] + points[i].y * m[3] + m[5]) * ctx->scale );
++        l = min( l, device[i].x );
++        t = min( t, device[i].y );
++        r = max( r, device[i].x );
++        b = max( b, device[i].y );
++    }
++    if (ellipse) return CreateEllipticRgn( l, t, r + 1, b + 1 );
++    return CreatePolygonRgn( device, i, WINDING );
++}
++
++/* a rectangle (or the ellipse in it) of view pixels, grown by grow on each side */
++static HRGN overlay_rect_region( struct layout_context *ctx, const struct layout_rect *rect, float grow, BOOL ellipse )
++{
++    D2D1_POINT_2F p[4];
++
++    p[0].x = p[3].x = rect->x - grow;
++    p[1].x = p[2].x = rect->x + rect->width + grow;
++    p[0].y = p[1].y = rect->y - grow;
++    p[2].y = p[3].y = rect->y + rect->height + grow;
++    if (p[1].x <= p[0].x || p[2].y <= p[0].y) return NULL;
++    return overlay_polygon( ctx, p, 4, ellipse );
++}
++
++/* whether a brush shows over the panel: nearly transparent ones (backgrounds for hit-testing) let its frames through */
++static BOOL overlay_shows( struct layout_context *ctx, ID2D1Brush *brush )
++{
++    ID2D1SolidColorBrush *solid_brush;
++    D2D1_COLOR_F color;
++    float alpha = 1;
++
++    if (!ctx->overlay || !brush) return FALSE;
++    if (SUCCEEDED(ID2D1Brush_QueryInterface( brush, &IID_ID2D1SolidColorBrush, (void **)&solid_brush )))
++    {
++        solid_brush->lpVtbl->GetColor( solid_brush, &color );
++        alpha = color.a;
++        ID2D1SolidColorBrush_Release( solid_brush );
++    }
++    return alpha * ID2D1Brush_GetOpacity( brush ) >= 0.25f;
++}
++
++static void overlay_add( struct layout_context *ctx, HRGN region, int mode )
++{
++    if (!region) return;
++    CombineRgn( ctx->overlay, ctx->overlay, region, mode );
++    DeleteObject( region );
++}
++
++static void overlay_add_rect( struct layout_context *ctx, const struct layout_rect *rect, BOOL ellipse )
++{
++    if (ctx->overlay) overlay_add( ctx, overlay_rect_region( ctx, rect, 0.5f, ellipse ), RGN_OR );
++}
++
++/* a stroke only: the ring between the outline and the inside, so what the shape surrounds stays the panel's */
++static void overlay_add_ring( struct layout_context *ctx, const struct layout_rect *rect, const Thickness *thickness,
++                              BOOL ellipse )
++{
++    struct layout_rect inner = *rect;
++    HRGN outer;
++
++    if (!ctx->overlay || !(outer = overlay_rect_region( ctx, rect, 0.5f, ellipse ))) return;
++    inner.x += thickness->Left + 0.5f;
++    inner.y += thickness->Top + 0.5f;
++    inner.width -= thickness->Left + thickness->Right + 1;
++    inner.height -= thickness->Top + thickness->Bottom + 1;
++    {
++        HRGN ring = CreateRectRgn( 0, 0, 0, 0 );
++        CombineRgn( ring, outer, NULL, RGN_COPY );
++        if (inner.width > 0 && inner.height > 0)
++        {
++            HRGN hole = overlay_rect_region( ctx, &inner, 0, ellipse );
++            if (hole) { CombineRgn( ring, ring, hole, RGN_DIFF ); DeleteObject( hole ); }
++        }
++        DeleteObject( outer );
++        overlay_add( ctx, ring, RGN_OR );
++    }
++}
++
++/* lines through points (x, y added) of a width: a band along each segment */
++static void overlay_add_lines( struct layout_context *ctx, float x, float y, const struct shape_point *points,
++                               UINT32 count, BOOL closed, BOOL filled, float width )
++{
++    float half = width / 2 + 0.5f, dx, dy, len;
++    D2D1_POINT_2F quad[4];
++    UINT32 i, j;
++
++    if (!ctx->overlay || !count) return;
++    if (filled)
++    {
++        const float *m = ctx->transform;
++        POINT *device;
++        if ((device = malloc( count * sizeof(*device) )))
++        {
++            for (i = 0; i < count; i++)
++            {
++                float px = x + points[i].x, py = y + points[i].y;
++                device[i].x = lroundf( (px * m[0] + py * m[2] + m[4]) * ctx->scale );
++                device[i].y = lroundf( (px * m[1] + py * m[3] + m[5]) * ctx->scale );
++            }
++            overlay_add( ctx, CreatePolygonRgn( device, count, WINDING ), RGN_OR );
++            free( device );
++        }
++    }
++    if (width <= 0) return;
++    for (i = 0; i < count; i++)
++    {
++        if (i + 1 == count && (!closed || count < 3)) j = i;
++        else j = (i + 1) % count;
++        dx = points[j].x - points[i].x;
++        dy = points[j].y - points[i].y;
++        if ((len = sqrtf( dx * dx + dy * dy )) < 0.001f) { dx = 1; dy = 0; len = 1; }
++        dx = dx / len * half;
++        dy = dy / len * half;
++        /* the segment, made longer by half the width at each end for the caps and joins */
++        quad[0].x = x + points[i].x - dx + dy;  quad[0].y = y + points[i].y - dy - dx;
++        quad[1].x = x + points[j].x + dx + dy;  quad[1].y = y + points[j].y + dy - dx;
++        quad[2].x = x + points[j].x + dx - dy;  quad[2].y = y + points[j].y + dy + dx;
++        quad[3].x = x + points[i].x - dx - dy;  quad[3].y = y + points[i].y - dy + dx;
++        overlay_add( ctx, overlay_polygon( ctx, quad, 4, FALSE ), RGN_OR );
++        if (j == i) break;
++    }
++}
++
++/* text: the box its layout's lines take up */
++static void overlay_add_layout( struct layout_context *ctx, IDWriteTextLayout *layout, float x, float y )
++{
++    DWRITE_TEXT_METRICS metrics;
++    struct layout_rect rect;
++
++    if (!ctx->overlay || FAILED(IDWriteTextLayout_GetMetrics( layout, &metrics ))) return;
++    rect.x = x + metrics.left;
++    rect.y = y + metrics.top;
++    rect.width = metrics.widthIncludingTrailingWhitespace;
++    rect.height = metrics.height;
++    overlay_add_rect( ctx, &rect, FALSE );
++}
++
+ static ID2D1Brush *solid( struct layout_context *ctx, Color c )
+ {
+     D2D1_COLOR_F f = color_f( c );
+@@ -205,6 +353,7 @@
+     {
+         D2D1_RECT_F rect = rect_f( dest );
+         if (!(bitmap = d2d_bitmap( ctx, pixels ))) return;
++        if (opacity >= 0.25f) overlay_add_rect( ctx, dest, FALSE );
+         ID2D1RenderTarget_DrawBitmap( RT(ctx), bitmap, &rect, opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, NULL );
+         ID2D1Bitmap_Release( bitmap );
+         return;
+@@ -233,6 +382,7 @@
+     D2D1_RECT_F r = rect_f( rect );
+ 
+     if (!brush) return;
++    if (overlay_shows( ctx, brush )) overlay_add_rect( ctx, rect, FALSE );
+     ID2D1RenderTarget_FillRectangle( RT(ctx), &r, brush );
+     ID2D1Brush_Release( brush );
+ }
+@@ -356,6 +506,7 @@
+     {
+         if ((geometry = shape_geometry( rect, radius, ellipse, NULL )))
+         {
++            if (overlay_shows( ctx, brush )) overlay_add_rect( ctx, rect, ellipse );
+             ID2D1RenderTarget_FillGeometry( RT(ctx), (ID2D1Geometry *)geometry, brush, NULL );
+             ID2D1PathGeometry_Release( geometry );
+         }
+@@ -366,6 +517,7 @@
+     {
+         if ((geometry = shape_geometry( rect, radius, ellipse, thickness )))
+         {
++            if (overlay_shows( ctx, brush )) overlay_add_ring( ctx, rect, thickness, ellipse );
+             ID2D1RenderTarget_FillGeometry( RT(ctx), (ID2D1Geometry *)geometry, brush, NULL );
+             ID2D1PathGeometry_Release( geometry );
+         }
+@@ -404,11 +556,13 @@
+     bounds.height = max_y;
+     if (closed && (brush = d2d_brush( ctx, fill, &bounds )))
+     {
++        if (overlay_shows( ctx, brush )) overlay_add_lines( ctx, x, y, points, count, TRUE, TRUE, 0 );
+         ID2D1RenderTarget_FillGeometry( RT(ctx), (ID2D1Geometry *)geometry, brush, NULL );
+         ID2D1Brush_Release( brush );
+     }
+     if (thickness > 0 && (brush = d2d_brush( ctx, stroke, &bounds )))
+     {
++        if (overlay_shows( ctx, brush )) overlay_add_lines( ctx, x, y, points, count, closed, FALSE, thickness );
+         ID2D1RenderTarget_DrawGeometry( RT(ctx), (ID2D1Geometry *)geometry, brush, thickness, NULL );
+         ID2D1Brush_Release( brush );
+     }
+@@ -432,6 +586,7 @@
+         UINT32 i;
+ 
+         if (!(brush = solid( ctx, color ))) return;
++        if (overlay_shows( ctx, brush )) overlay_add_lines( ctx, x, y, points, count, FALSE, FALSE, width );
+         if (count == 1)
+         {
+             D2D1_ELLIPSE dot = { { x + points[0].x, y + points[0].y }, width / 2, width / 2 };
+@@ -961,6 +1116,7 @@
+     if (!(layout = text_layout( format, text, max( rect->width, 1.0f ), max( rect->height, 1.0f ) ))) return FALSE;
+     if ((brush = solid( ctx, color )))
+     {
++        if (overlay_shows( ctx, brush )) overlay_add_layout( ctx, layout, rect->x, rect->y );
+         ID2D1RenderTarget_DrawTextLayout( RT(ctx), origin, layout, brush, D2D1_DRAW_TEXT_OPTIONS_NONE );
+         ID2D1Brush_Release( brush );
+     }
+@@ -1007,6 +1163,7 @@
+     if (!layout) return FALSE;
+     if ((brush = solid( ctx, color )))
+     {
++        if (overlay_shows( ctx, brush )) overlay_add_layout( ctx, layout, origin.x, origin.y );
+         ID2D1RenderTarget_DrawTextLayout( RT(ctx), origin, layout, brush, D2D1_DRAW_TEXT_OPTIONS_NONE );
+         ID2D1Brush_Release( brush );
+     }
+diff --git a/dlls/windows.ui.xaml/swapchain.c b/dlls/windows.ui.xaml/swapchain.c
+--- a/dlls/windows.ui.xaml/swapchain.c
++++ b/dlls/windows.ui.xaml/swapchain.c
+@@ -30,7 +30,8 @@
+  * compositor. Each panel has a child window of the core window at its place, which mouse input passes through
+  * (HTTRANSPARENT), and the core window names the first one in its WineUwpSwapChainPanel property: the patched DXVK
+  * dxgi presents a composition swap chain made while it exists to it, so the frames fill the panel and XAML draws the
+- * rest of the window around it (Paint 3D's toolbars around its 3D canvas). XAML content over the panel isn't shown.
++ * rest of the window around it (Paint 3D's toolbars around its 3D canvas). XAML drawn over the panel is cut out of
++ * the window's region (swapchain_update_overlay), so the core window's drawing shows there.
+  * A swap chain made before there was a window presents to the core window, and while a panel holds one of those XAML
+  * stops drawing the window (window_swapchain_active): right for the usual case of a panel filling the window.
+  *
+@@ -67,6 +68,8 @@
+     struct event_list scale_changed;
+     BOOL scale_pending;   /* CompositionScaleChanged is raised after the next layout */
+     struct input_source *source;   /* CreateCoreIndependentInputSource's: the pointer over the panel goes to it */
++    HRGN holes;             /* swapchain_update_overlay: the window's pixels XAML draws over, or NULL */
++    SIZE holes_size;        /* the window's size they were cut from */
+ };
+ 
+ static struct swapchain_panel **scale_pending;
+@@ -160,6 +163,73 @@
+     }
+ }
+ 
++/* XAML drawn over a panel: from the panel's background on, render.c collects in ctx->overlay the device pixels drawn
++ * (the panel's children, the elements after it, popups) while the panel's window is shown */
++void swapchain_overlay_start( struct swapchain_panel *impl, struct layout_context *ctx )
++{
++    if (!ctx->rt || ctx->overlay || !impl->swapchain || impl == active_panel || !impl->hwnd || !IsWindowVisible( impl->hwnd ))
++        return;
++    ctx->overlay = CreateRectRgn( 0, 0, 0, 0 );
++}
++
++/* after a frame: each shown panel's window gets a region without the pixels XAML drew over it, so the core window's
++ * drawing of them is seen there (Paint 3D's selection box, handles and menus over its 3D canvas) */
++void swapchain_update_overlay( HRGN overlay )
++{
++    struct swapchain_panel *impl;
++    HRGN holes, all, region;
++    RECT rect;
++    SIZE size;
++
++    LIST_FOR_EACH_ENTRY( impl, &panels, struct swapchain_panel, entry )
++    {
++        if (!impl->hwnd || !IsWindowVisible( impl->hwnd )) continue;
++        GetWindowRect( impl->hwnd, &rect );
++        MapWindowPoints( HWND_DESKTOP, GetParent( impl->hwnd ), (POINT *)&rect, 2 );
++        size.cx = rect.right - rect.left;
++        size.cy = rect.bottom - rect.top;
++        holes = NULL;
++        if (overlay && impl->swapchain && impl != active_panel)
++        {
++            holes = CreateRectRgn( 0, 0, 0, 0 );
++            all = CreateRectRgn( 0, 0, size.cx, size.cy );
++            CombineRgn( holes, overlay, NULL, RGN_COPY );
++            OffsetRgn( holes, -rect.left, -rect.top );
++            if (CombineRgn( holes, holes, all, RGN_AND ) == NULLREGION)
++            {
++                DeleteObject( holes );
++                holes = NULL;
++            }
++            DeleteObject( all );
++        }
++        if (!holes && !impl->holes) continue;
++        if (holes && impl->holes && impl->holes_size.cx == size.cx && impl->holes_size.cy == size.cy &&
++            EqualRgn( holes, impl->holes ))
++        {
++            DeleteObject( holes );
++            continue;
++        }
++        /* the core window draws again where the holes changed: its last frame was clipped by the panel's window */
++        region = CreateRectRgn( 0, 0, 0, 0 );
++        if (holes) CombineRgn( region, holes, NULL, RGN_COPY );
++        if (impl->holes) CombineRgn( region, region, impl->holes, RGN_OR );
++        OffsetRgn( region, rect.left, rect.top );
++        if (impl->holes) DeleteObject( impl->holes );
++        impl->holes = holes;
++        impl->holes_size = size;
++        TRACE( "panel %p: %s.\n", impl, holes ? "XAML over it" : "nothing over it" );
++        if (holes)
++        {
++            all = CreateRectRgn( 0, 0, size.cx, size.cy );
++            CombineRgn( all, all, holes, RGN_DIFF );
++            SetWindowRgn( impl->hwnd, all, FALSE );   /* the window owns the region */
++        }
++        else SetWindowRgn( impl->hwnd, NULL, FALSE );
++        InvalidateRgn( GetParent( impl->hwnd ), region, FALSE );
++        DeleteObject( region );
++    }
++}
++
+ /* WINE_UWP_FRAME_DUMP: the frames of the panels shown in their own windows, drawn into the dump (window.c) */
+ void swapchain_dump_panels( BYTE *bits, LONG width, LONG height, float scale )
+ {
+@@ -167,9 +237,36 @@
+ 
+     LIST_FOR_EACH_ENTRY( impl, &panels, struct swapchain_panel, entry )
+     {
++        LONG x, y;
++        BYTE *saved;
++
+         if (!impl->swapchain || impl == active_panel || !impl->hwnd || !IsWindowVisible( impl->hwnd )) continue;
+-        surface_d3d_swapchain_dump( impl->swapchain, bits, width, height, lroundf( impl->element->bounds.x * scale ),
+-                                    lroundf( impl->element->bounds.y * scale ) );
++        x = lroundf( impl->element->bounds.x * scale );
++        y = lroundf( impl->element->bounds.y * scale );
++        saved = impl->holes ? malloc( width * height * 4 ) : NULL;
++        if (saved) memcpy( saved, bits, width * height * 4 );
++        surface_d3d_swapchain_dump( impl->swapchain, bits, width, height, x, y );
++        if (saved)
++        {
++            /* what XAML draws over the panel, as the window's region shows it */
++            DWORD size = GetRegionData( impl->holes, 0, NULL );
++            RGNDATA *data = size ? malloc( size ) : NULL;
++            if (data && GetRegionData( impl->holes, size, data ))
++            {
++                RECT *r = (RECT *)data->Buffer;
++                DWORD i;
++                LONG row, l, rr;
++                for (i = 0; i < data->rdh.nCount; i++)
++                    for (row = max( 0, r[i].top + y ); row < min( height, r[i].bottom + y ); row++)
++                    {
++                        l = max( 0, r[i].left + x );
++                        rr = min( width, r[i].right + x );
++                        if (rr > l) memcpy( bits + (row * width + l) * 4, saved + (row * width + l) * 4, (rr - l) * 4 );
++                    }
++            }
++            free( data );
++            free( saved );
++        }
+     }
+ }
+ 
+@@ -408,6 +505,7 @@
+         DestroyWindow( impl->hwnd );
+     }
+     if (impl->swapchain) IUnknown_Release( impl->swapchain );
++    if (impl->holes) DeleteObject( impl->holes );
+     if (impl->scale_pending)
+     {
+         UINT32 i;
+diff --git a/dlls/windows.ui.xaml/panel.c b/dlls/windows.ui.xaml/panel.c
+--- a/dlls/windows.ui.xaml/panel.c
++++ b/dlls/windows.ui.xaml/panel.c
+@@ -622,6 +622,7 @@
+     struct xaml_element *child;
+ 
+     element_fill( ctx, &element->bounds, impl->background );
++    if (impl->swapchain) swapchain_overlay_start( impl->swapchain, ctx );   /* what follows is drawn over its frames */
+     for (i = 0; i < count; i++) if ((child = panel_child( impl, i ))) element_render( child, ctx );
+ }
+ 
+diff --git a/dlls/windows.ui.xaml/window.c b/dlls/windows.ui.xaml/window.c
+--- a/dlls/windows.ui.xaml/window.c
++++ b/dlls/windows.ui.xaml/window.c
+@@ -450,6 +450,8 @@
+     dump_frame( mem, bitmap, client.right, client.bottom );
+     webview_update_windows( ctx.scale );
+     swapchain_update_windows( ctx.scale );
++    swapchain_update_overlay( ctx.overlay );
++    if (ctx.overlay) DeleteObject( ctx.overlay );
+     TRACE_(xamlframe)( "frame of %ldx%ld in %I64u ms.\n", client.right, client.bottom, GetTickCount64() - start );
+     SelectObject( mem, old );
+     DeleteObject( bitmap );
+diff --git a/dlls/windows.ui.xaml/private.h b/dlls/windows.ui.xaml/private.h
+--- a/dlls/windows.ui.xaml/private.h
++++ b/dlls/windows.ui.xaml/private.h
+@@ -577,6 +577,7 @@
+ /* swapchain.c: SwapChainPanel */
+ struct swapchain_panel;
+ struct swapchain_panel *swapchain_panel_create( struct xaml_element *element, BOOL background );
++void swapchain_update_overlay( HRGN overlay );
+ void *swapchain_panel_default_iface( struct swapchain_panel *impl );
+ HRESULT swapchain_panel_query_interface( struct swapchain_panel *impl, REFIID iid, void **out );
+ void swapchain_panel_destroy( struct swapchain_panel *impl );
+@@ -708,6 +709,7 @@
+     struct xaml_element *opacity_element;   /* being drawn into its own bitmap for its Opacity < 1 */
+     void *rt;            /* render.c: the Direct2D render target, or NULL to draw with GDI */
+     float transform[6];  /* the render target's current transform */
++    HRGN overlay;        /* render.c: device pixels drawn over a shown SwapChainPanel's window (swapchain.c), or NULL */
+ };
+ 
+ struct xaml_element;
+@@ -1052,6 +1054,7 @@
+ HRESULT xaml_read_stream( __x_ABI_CWindows_CStorage_CStreams_CIRandomAccessStream *stream, BYTE **data, UINT32 *size );   /* image.c */
+ BOOL window_root_shown( struct xaml_element *root );
+ void webview_update_windows( float scale );   /* webview.c: the web views' windows follow their elements */
++void swapchain_overlay_start( struct swapchain_panel *panel, struct layout_context *ctx );   /* render.c collects */
+ void swapchain_update_windows( float scale );   /* swapchain.c: the panels' windows follow their elements */
+ BOOL swapchain_takes_pointer( float x, float y );   /* swapchain.c: over a panel with an independent input source */
+ BOOL pointer_capturing( void );   /* pointer.c */
