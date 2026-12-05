@@ -1,0 +1,137 @@
+Subject: combase: The application STA has a context of its own; calls into it run on its thread.
+
+Wine runs a UWP app's view on the thread that called CoreApplication.Run, which a C++/CX app's main has already put
+in the MTA. That thread was only reported as the application STA (CoGetApartmentType), so its object context was the
+MTA's: PPL captured it for the continuations of tasks started on the UI thread, and ContextCallback ran them on
+whichever thread-pool thread completed the task. Paint 3D's model code then ran on pool threads, dispatched work to
+the UI thread and waited for it while holding a lock the UI thread wanted next: it deadlocked during startup and the
+window stopped drawing after the first frames (no toolbar text or icons, no focus).
+
+The application STA now gets its own context (CoGetContextToken, CoGetObjectContext). Its ContextCallback, from
+another thread, sends the call to a message-only window of the STA's thread, as an application STA runs calls in on
+Windows; on the STA thread itself it calls straight in.
+diff --git a/dlls/combase/combase.c b/dlls/combase/combase.c
+--- a/dlls/combase/combase.c
++++ b/dlls/combase/combase.c
+@@ -2430,6 +2430,12 @@
+     OXID oxid;
+ } *mta_context;
+ 
++/* the application STA's own context (see __wine_set_application_sta), and the window its callbacks are sent to */
++static struct thread_context *asta_context;
++static HWND asta_hwnd;
++static DWORD application_sta_thread;
++static HRESULT asta_context_callback( PFNCONTEXTCALL callback, ComCallData *param );
++
+ static inline struct thread_context *impl_from_IComThreadingInfo(IComThreadingInfo *iface)
+ {
+     return CONTAINING_RECORD(iface, struct thread_context, IComThreadingInfo_iface);
+@@ -2612,6 +2618,9 @@
+     if (!callback)
+         return E_INVALIDARG;
+ 
++    if (context == asta_context)
++        return asta_context_callback( callback, param );
++
+     hr = CoGetContextToken((ULONG_PTR *)&current_context);
+     if (FAILED(hr))
+         return hr;
+@@ -2817,6 +2826,19 @@
+         return CO_E_NOTINITIALIZED;
+     }
+ 
++    if (asta_context && application_sta_thread == GetCurrentThreadId())
++    {
++        if (tlsdata->context_token != &asta_context->IObjContext_iface)
++        {
++            if (tlsdata->context_token) context_token_release(tlsdata->context_token);
++            tlsdata->context_token = &asta_context->IObjContext_iface;
++            InterlockedIncrement(&asta_context->ref);
++        }
++        *token = (ULONG_PTR)tlsdata->context_token;
++        apartment_release(apt);
++        return S_OK;
++    }
++
+     if (tlsdata->context_token)
+     {
+         struct thread_context *context = impl_from_IObjContext(tlsdata->context_token);
+@@ -3098,20 +3120,75 @@
+ /***********************************************************************
+  *           CoGetApartmentType    (combase.@)
+  */
+-/* the thread CoreApplication runs the app's view on, which Windows makes an application STA */
+-static DWORD application_sta_thread;
++/* the thread CoreApplication runs the app's view on, which Windows makes an application STA: application_sta_thread */
++
++#define WM_ASTA_CALLBACK (WM_USER + 0x5a)
++
++struct asta_call
++{
++    PFNCONTEXTCALL callback;
++    ComCallData *param;
++};
++
++static LRESULT CALLBACK asta_wndproc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
++{
++    struct asta_call *call = (struct asta_call *)lparam;
++    HRESULT hr;
++
++    if (msg != WM_ASTA_CALLBACK) return DefWindowProcW( hwnd, msg, wparam, lparam );
++    __TRY
++    {
++        hr = call->callback( call->param );
++    }
++    __EXCEPT_ALL
++    {
++        hr = RPC_E_SERVERFAULT;
++    }
++    __ENDTRY
++    return hr;
++}
++
++/* IContextCallback::ContextCallback on the application STA's context: the callback runs on its thread, as PPL's task
++ * continuations captured there must (Paint 3D's model code dispatches to the UI thread and waits otherwise, while
++ * holding locks the UI thread wants) */
++static HRESULT asta_context_callback( PFNCONTEXTCALL callback, ComCallData *param )
++{
++    struct asta_call call = { callback, param };
++
++    if (GetCurrentThreadId() == application_sta_thread) return asta_wndproc( asta_hwnd, WM_ASTA_CALLBACK, 0, (LPARAM)&call );
++    if (!IsWindow( asta_hwnd )) return RPC_E_DISCONNECTED;
++    return SendMessageW( asta_hwnd, WM_ASTA_CALLBACK, 0, (LPARAM)&call );
++}
+ 
+ /***********************************************************************
+  *        __wine_set_application_sta    (combase.@)
+  *
+  * The UI thread of a UWP app is an application STA on Windows, and .NET gives it the UI's SynchronizationContext only
+  * then. Wine runs the view on the thread that called CoreApplication.Run, often already in the MTA, so that thread is
+- * reported as the application STA instead.
++ * reported as the application STA instead, with a context of its own: calls into it from other threads (the
++ * continuations of tasks started on the UI thread) run on that thread, through a message window.
+  */
+ void WINAPI __wine_set_application_sta(void)
+ {
++    static const WCHAR class_name[] = L"WineApplicationSTA";
++    WNDCLASSW wc = {0};
++    struct thread_context *context;
++
+     TRACE("thread %04lx\n", GetCurrentThreadId());
++    if (application_sta_thread == GetCurrentThreadId() && asta_context) return;
+     application_sta_thread = GetCurrentThreadId();
++
++    wc.lpfnWndProc = asta_wndproc;
++    wc.hInstance = hProxyDll;
++    wc.lpszClassName = class_name;
++    RegisterClassW( &wc );
++    if (!(asta_hwnd = CreateWindowW( class_name, NULL, 0, 0, 0, 0, 0, HWND_MESSAGE, 0, hProxyDll, NULL ))) return;
++    if (asta_context || !(context = calloc( 1, sizeof(*context) ))) return;
++    context->IComThreadingInfo_iface.lpVtbl = &thread_context_info_vtbl;
++    context->IContextCallback_iface.lpVtbl = &thread_context_callback_vtbl;
++    context->IObjContext_iface.lpVtbl = &thread_object_context_vtbl;
++    context->ref = 1;   /* kept */
++    asta_context = context;
+ }
+ 
+ HRESULT WINAPI CoGetApartmentType(APTTYPE *type, APTTYPEQUALIFIER *qualifier)
