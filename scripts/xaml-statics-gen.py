@@ -1535,7 +1535,11 @@ IActivationFactory *xaml_generated_statics( const WCHAR *class_name, IActivation
 
     if (!(cls = bsearch( class_name, gen_classes, ARRAY_SIZE(gen_classes), sizeof(*cls), gen_class_cmp ))) return inner;
     index = cls - gen_classes;
-    if ((impl = factories[index])) return &impl->IActivationFactory_iface;
+    if ((impl = factories[index]))
+    {
+        if (!impl->inner && inner) impl->inner = inner;   /* made first by xaml_generated_statics_query */
+        return &impl->IActivationFactory_iface;
+    }
     if (!(impl = calloc( 1, sizeof(*impl) ))) return inner;
     impl->IActivationFactory_iface.lpVtbl = &gen_factory_vtbl;
     impl->inner = inner;   /* the built-in factories are never released */
@@ -1552,6 +1556,20 @@ IActivationFactory *xaml_generated_statics( const WCHAR *class_name, IActivation
     }
     TRACE( "%s: %u generated static interfaces\n", debugstr_w(class_name), cls->count );
     return &impl->IActivationFactory_iface;
+}
+
+/* one of the class's generated static interfaces, for a built-in factory asked for it through one of its own
+ * interfaces (an app's ItemsControlFactory, then IItemsControlStatics on it); FALSE if the class has no such one */
+BOOL xaml_generated_statics_query( const WCHAR *class_name, REFIID iid, void **out )
+{
+    const struct gen_class *cls;
+    IActivationFactory *factory;
+    UINT i;
+
+    if (!(cls = bsearch( class_name, gen_classes, ARRAY_SIZE(gen_classes), sizeof(*cls), gen_class_cmp ))) return FALSE;
+    for (i = 0; i < cls->count; i++) if (IsEqualGUID( iid, cls->ifaces[i].iid )) break;
+    if (i == cls->count || !(factory = xaml_generated_statics( class_name, NULL ))) return FALSE;
+    return SUCCEEDED(IActivationFactory_QueryInterface( factory, iid, out ));
 }
 '''
 
