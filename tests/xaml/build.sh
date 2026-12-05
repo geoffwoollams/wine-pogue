@@ -5,7 +5,7 @@ set -euo pipefail
 source "$(dirname "$0")/../../scripts/common.sh"
 [ -x "$BUILD/obj/wine/tools/winegcc/winegcc" ] || die "build Wine first (scripts/build-wine.sh)"
 mkdir -p "$BUILD/tests/xaml"
-for t in xamlhello xamllayout xamlmarkup; do cp "$REPO/tests/xaml/$t.c" "$BUILD/tests/xaml/"; done
+for t in xamlhello xamllayout xamlmarkup xamlink; do cp "$REPO/tests/xaml/$t.c" "$BUILD/tests/xaml/"; done
 # the markup test's XAML, compiled to XBF the way Visual Studio would
 for x in "$REPO"/tests/xaml/markup/*.xaml; do
     python3 -I "$REPO/scripts/xbf.py" compile "$x" "$BUILD/tests/xaml/$(basename "${x%.xaml}").xbf" >/dev/null
@@ -23,7 +23,7 @@ open(sys.argv[1], "wb").write(png)
 PY
 docker run --rm -u "$(id -u):$(id -g)" -v "$BUILD:/build" -w /build/obj/wine wine-uwp-build bash -c '
     set -e
-    for t in xamlhello xamllayout xamlmarkup; do
+    for t in xamlhello xamllayout xamlmarkup xamlink; do
         x86_64-w64-mingw32-gcc -c -o /build/tests/xaml/$t.o /build/tests/xaml/$t.c -Iinclude -I/build/src/wine/include \
             -I/build/src/wine/include/msvcrt -D_MSVCR_VER=0 -D__WINE_PE_BUILD -D_UCRT -Wall -O1 -fno-strict-aliasing
         tools/winegcc/winegcc -o /build/tests/xaml/$t.exe --wine-objdir . -b x86_64-w64-mingw32 -mconsole \

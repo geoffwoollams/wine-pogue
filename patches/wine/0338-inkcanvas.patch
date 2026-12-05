@@ -1,0 +1,1687 @@
+Subject: twinapi.appcore, windows.ui.xaml: InkPresenter and a working InkCanvas.
+
+InkCanvas was a plain control whose InkPresenter was null, so apps had nothing to draw with. Now each InkCanvas
+gets an InkPresenter (twinapi.appcore's ink.c; its factory, an entry Windows doesn't have, is for windows.ui.xaml)
+and takes the pointer: while the presenter accepts the device (InputDeviceTypes, Pen by default as on Windows; pen and
+touch are told from the mouse by the message's extra info) a drag draws a wet stroke in the default drawing
+attributes, and the finished stroke goes to the presenter's StrokeContainer and raises StrokesCollected, or, in
+Erasing mode, the strokes the drag crosses are erased and StrokesErased is raised. The canvas draws what the
+container holds (round-capped lines through the strokes' curves, highlighters and pencils translucent, selected
+strokes outlined), and draws again when the strokes change however they change. The presenter also has its
+UnprocessedInput and StrokeInput (their handlers are kept), InputProcessingConfiguration, InputConfiguration,
+HighContrastAdjustment and ActivateCustomDrying (the app gets the strokes with InkSynchronizer.BeginDry).
+input_controllers.c's handler copy counted each handler twice (IUnknown_AddRef is a macro).
+
+diff --git a/dlls/twinapi.appcore/ink.c b/dlls/twinapi.appcore/ink.c
+--- a/dlls/twinapi.appcore/ink.c
++++ b/dlls/twinapi.appcore/ink.c
+@@ -871,6 +871,7 @@
+ };
+ 
+ static LONG next_stroke_id;
++static LONG ink_version;   /* changes whenever any stroke or container changes, for InkCanvas to redraw */
+ static const IInkStrokeVtbl stroke_vtbl;
+ static const IInkStroke2Vtbl stroke2_vtbl;
+ static const IInkStroke3Vtbl stroke3_vtbl;
+@@ -953,6 +954,7 @@
+ static void stroke_translate( struct stroke *stroke, Point by )
+ {
+     /* moving a stroke moves its points in the space they are shown in */
++    InterlockedIncrement( &ink_version );
+     stroke->transform.M31 += by.X;
+     stroke->transform.M32 += by.Y;
+ }
+@@ -1030,6 +1032,7 @@
+     if (!(copy = attrs_copy( value ))) return E_OUTOFMEMORY;
+     attrs_Release( &impl->attrs->IInkDrawingAttributes_iface );
+     impl->attrs = copy;
++    InterlockedIncrement( &ink_version );
+     return S_OK;
+ }
+ 
+@@ -1048,6 +1051,7 @@
+ static HRESULT WINAPI stroke_put_Selected( IInkStroke *iface, boolean value )
+ {
+     impl_from_IInkStroke( iface )->selected = value;
++    InterlockedIncrement( &ink_version );
+     return S_OK;
+ }
+ 
+@@ -1147,6 +1151,7 @@
+ static HRESULT WINAPI stroke2_put_PointTransform( IInkStroke2 *iface, Matrix3x2 value )
+ {
+     impl_from_IInkStroke2( iface )->transform = value;
++    InterlockedIncrement( &ink_version );
+     return S_OK;
+ }
+ 
+@@ -2217,6 +2222,7 @@
+     UINT32 i;
+     for (i = 0; i < impl->count; i++) stroke_Release( &impl->strokes[i]->IInkStroke_iface );
+     impl->count = 0;
++    InterlockedIncrement( &ink_version );
+ }
+ 
+ static void container_cleanup( struct container *impl )
+@@ -2280,6 +2286,7 @@
+     }
+     stroke_AddRef( &stroke->IInkStroke_iface );
+     impl->strokes[impl->count++] = stroke;
++    InterlockedIncrement( &ink_version );
+     return S_OK;
+ }
+ 
+@@ -2332,6 +2339,7 @@
+         }
+         else impl->strokes[n++] = s;
+     }
++    if (impl->count != n) InterlockedIncrement( &ink_version );
+     impl->count = n;
+     return rect;
+ }
+@@ -3405,6 +3413,1074 @@
+ 
+ static struct settings settings = { {&settings_vtbl}, {&settings2_vtbl} };
+ 
++/* ---- InkPresenter ----
++ * The presenter of an InkCanvas (windows.ui.xaml's ink_canvas.c), which gets it from InkPresenter's factory, an
++ * entry Windows doesn't have, and hands it its input through a private interface: InkCanvas turns the pointer into
++ * strokes or erasing, the presenter keeps them in its container and raises StrokesCollected and StrokesErased, and
++ * InkCanvas draws what the container holds. */
++
++/* {5f0e7a5c-3c2b-4e59-9d7c-0b9e6c4a1d27}: shared with windows.ui.xaml/ink_canvas.c */
++static const GUID IID_IWineInkPresenter = {0x5f0e7a5c,0x3c2b,0x4e59,{0x9d,0x7c,0x0b,0x9e,0x6c,0x4a,0x1d,0x27}};
++
++struct wine_ink_point { float x, y, pressure; };
++struct wine_ink_style { Color color; float width, height; BOOL highlighter, pencil, ignore_pressure, rectangle; float opacity; };
++typedef void (CDECL *wine_ink_stroke_cb)( void *ctx, const struct wine_ink_style *style, BOOL selected,
++                                          const struct wine_ink_point *points, UINT32 count );
++
++struct wine_ink_presenter;
++struct wine_ink_presenter_vtbl
++{
++    HRESULT (WINAPI *QueryInterface)( struct wine_ink_presenter *iface, REFIID iid, void **out );
++    ULONG (WINAPI *AddRef)( struct wine_ink_presenter *iface );
++    ULONG (WINAPI *Release)( struct wine_ink_presenter *iface );
++    BOOL (WINAPI *accepts)( struct wine_ink_presenter *iface, UINT32 device );   /* a CoreInputDeviceTypes bit */
++    INT32 (WINAPI *mode)( struct wine_ink_presenter *iface );                    /* InkInputProcessingMode */
++    void (WINAPI *style)( struct wine_ink_presenter *iface, struct wine_ink_style *style );
++    HRESULT (WINAPI *finish_stroke)( struct wine_ink_presenter *iface, const struct wine_ink_point *points, UINT32 count );
++    HRESULT (WINAPI *erase)( struct wine_ink_presenter *iface, float x0, float y0, float x1, float y1 );
++    LONG (WINAPI *version)( struct wine_ink_presenter *iface );
++    void (WINAPI *enum_strokes)( struct wine_ink_presenter *iface, wine_ink_stroke_cb cb, void *ctx );
++};
++struct wine_ink_presenter { const struct wine_ink_presenter_vtbl *lpVtbl; };
++
++struct presenter
++{
++    IInkPresenter IInkPresenter_iface;
++    IInkPresenter2 IInkPresenter2_iface;
++    IInkPresenter3 IInkPresenter3_iface;
++    IInkStrokeInput IInkStrokeInput_iface;
++    IInkUnprocessedInput IInkUnprocessedInput_iface;
++    IInkInputProcessingConfiguration IInkInputProcessingConfiguration_iface;
++    IInkInputConfiguration IInkInputConfiguration_iface;
++    IInkInputConfiguration2 IInkInputConfiguration2_iface;
++    IInkSynchronizer IInkSynchronizer_iface;
++    struct wine_ink_presenter wine_iface;
++    LONG ref;
++    boolean input_enabled;
++    CoreInputDeviceTypes devices;
++    InkInputProcessingMode mode;
++    InkInputRightDragAction right_drag;
++    InkHighContrastAdjustment high_contrast;
++    boolean barrel_button, eraser_input, haptics;
++    struct attrs *defaults;
++    IInkStrokeContainer *container;
++    BOOL custom_drying;
++    struct stroke **wet;   /* collected and not yet dried by the app (custom drying) */
++    UINT32 wet_count, wet_capacity;
++    struct event_list collected, erased;
++    struct event_list stroke_events[4];       /* started, continued, ended, canceled */
++    struct event_list unprocessed_events[7];  /* entered, hovered, exited, pressed, moved, released, lost */
++};
++
++static HRESULT ink_event_add( struct event_list *list, IUnknown *handler, EventRegistrationToken *token )
++{
++    UINT32 i;
++
++    if (!handler) return E_INVALIDARG;
++    for (i = 0; i < MAX_HANDLERS; i++)
++    {
++        if (list->handlers[i]) continue;
++        IUnknown_AddRef( (list->handlers[i] = handler) );
++        token->value = ((INT64)(ULONG_PTR)list << 8) | (i + 1);
++        return S_OK;
++    }
++    return E_OUTOFMEMORY;
++}
++
++static HRESULT ink_event_remove( struct event_list *list, EventRegistrationToken token )
++{
++    INT64 i = (token.value & 0xff) - 1;
++    IUnknown *handler;
++
++    if (i < 0 || i >= MAX_HANDLERS || (token.value >> 8) != ((INT64)(ULONG_PTR)list << 8) >> 8) return S_OK;
++    if ((handler = list->handlers[i])) IUnknown_Release( handler );
++    list->handlers[i] = NULL;
++    return S_OK;
++}
++
++static void ink_event_clear( struct event_list *list )
++{
++    UINT32 i;
++    for (i = 0; i < MAX_HANDLERS; i++) if (list->handlers[i]) IUnknown_Release( list->handlers[i] );
++    memset( list, 0, sizeof(*list) );
++}
++
++/* TypedEventHandler<sender, args>::Invoke */
++static void ink_event_raise( struct event_list *list, IInspectable *sender, IInspectable *args )
++{
++    IUnknown *handlers[MAX_HANDLERS];
++    UINT32 i, n = 0;
++
++    for (i = 0; i < MAX_HANDLERS; i++)
++    {
++        if (!list->handlers[i]) continue;
++        handlers[n] = list->handlers[i];
++        IUnknown_AddRef( handlers[n] );
++        n++;
++    }
++    for (i = 0; i < n; i++)
++    {
++        typedef HRESULT (WINAPI *invoke_fn)( IUnknown *, IInspectable *, IInspectable * );
++        ((invoke_fn)(*(void ***)handlers[i])[3])( handlers[i], sender, args );
++        IUnknown_Release( handlers[i] );
++    }
++}
++
++/* InkStrokesCollectedEventArgs and InkStrokesErasedEventArgs: the strokes */
++struct strokes_args
++{
++    IInkStrokesCollectedEventArgs IInkStrokesCollectedEventArgs_iface;   /* same layout as IInkStrokesErasedEventArgs */
++    LONG ref;
++    BOOL erased;
++    IVectorView_InkStroke *strokes;
++};
++
++static inline struct strokes_args *impl_from_IInkStrokesCollectedEventArgs( IInkStrokesCollectedEventArgs *iface )
++{
++    return CONTAINING_RECORD( iface, struct strokes_args, IInkStrokesCollectedEventArgs_iface );
++}
++
++static HRESULT WINAPI strokes_args_QueryInterface( IInkStrokesCollectedEventArgs *iface, REFIID iid, void **out )
++{
++    struct strokes_args *impl = impl_from_IInkStrokesCollectedEventArgs( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, impl->erased ? &IID_IInkStrokesErasedEventArgs : &IID_IInkStrokesCollectedEventArgs ))
++    {
++        IInkStrokesCollectedEventArgs_AddRef( (*out = iface) );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI strokes_args_AddRef( IInkStrokesCollectedEventArgs *iface )
++{
++    return InterlockedIncrement( &impl_from_IInkStrokesCollectedEventArgs( iface )->ref );
++}
++
++static ULONG WINAPI strokes_args_Release( IInkStrokesCollectedEventArgs *iface )
++{
++    struct strokes_args *impl = impl_from_IInkStrokesCollectedEventArgs( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        if (impl->strokes) IVectorView_InkStroke_Release( impl->strokes );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI strokes_args_GetIids( IInkStrokesCollectedEventArgs *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI strokes_args_GetRuntimeClassName( IInkStrokesCollectedEventArgs *iface, HSTRING *name )
++{
++    const WCHAR *cls = impl_from_IInkStrokesCollectedEventArgs( iface )->erased ?
++        RuntimeClass_Windows_UI_Input_Inking_InkStrokesErasedEventArgs : RuntimeClass_Windows_UI_Input_Inking_InkStrokesCollectedEventArgs;
++    return WindowsCreateString( cls, wcslen( cls ), name );
++}
++
++static HRESULT WINAPI strokes_args_GetTrustLevel( IInkStrokesCollectedEventArgs *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI strokes_args_get_Strokes( IInkStrokesCollectedEventArgs *iface, IVectorView_InkStroke **value )
++{
++    struct strokes_args *impl = impl_from_IInkStrokesCollectedEventArgs( iface );
++    IVectorView_InkStroke_AddRef( (*value = impl->strokes) );
++    return S_OK;
++}
++
++static const IInkStrokesCollectedEventArgsVtbl strokes_args_vtbl =
++{
++    strokes_args_QueryInterface,
++    strokes_args_AddRef,
++    strokes_args_Release,
++    strokes_args_GetIids,
++    strokes_args_GetRuntimeClassName,
++    strokes_args_GetTrustLevel,
++    strokes_args_get_Strokes,
++};
++
++static void raise_strokes( struct presenter *impl, BOOL erased, struct stroke **strokes, UINT32 count )
++{
++    struct event_list *list = erased ? &impl->erased : &impl->collected;
++    struct strokes_args *args;
++    UINT32 i;
++
++    for (i = 0; i < MAX_HANDLERS; i++) if (list->handlers[i]) break;
++    if (i == MAX_HANDLERS) return;
++    if (!(args = calloc( 1, sizeof(*args) ))) return;
++    args->IInkStrokesCollectedEventArgs_iface.lpVtbl = &strokes_args_vtbl;
++    args->ref = 1;
++    args->erased = erased;
++    if (SUCCEEDED(view_from_objects( &stroke_iids, (IInspectable **)strokes, count, (void **)&args->strokes )))
++        ink_event_raise( list, (IInspectable *)&impl->IInkPresenter_iface, (IInspectable *)&args->IInkStrokesCollectedEventArgs_iface );
++    strokes_args_Release( &args->IInkStrokesCollectedEventArgs_iface );
++}
++
++static inline struct presenter *impl_from_IInkPresenter( IInkPresenter *iface )
++{
++    return CONTAINING_RECORD( iface, struct presenter, IInkPresenter_iface );
++}
++
++static HRESULT WINAPI presenter_QueryInterface( IInkPresenter *iface, REFIID iid, void **out )
++{
++    struct presenter *impl = impl_from_IInkPresenter( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IInkPresenter ))
++        *out = &impl->IInkPresenter_iface;
++    else if (IsEqualGUID( iid, &IID_IInkPresenter2 )) *out = &impl->IInkPresenter2_iface;
++    else if (IsEqualGUID( iid, &IID_IInkPresenter3 )) *out = &impl->IInkPresenter3_iface;
++    else if (IsEqualGUID( iid, &IID_IWineInkPresenter )) *out = &impl->wine_iface;
++    else
++    {
++        if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI presenter_AddRef( IInkPresenter *iface )
++{
++    return InterlockedIncrement( &impl_from_IInkPresenter( iface )->ref );
++}
++
++static ULONG WINAPI presenter_Release( IInkPresenter *iface )
++{
++    struct presenter *impl = impl_from_IInkPresenter( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    UINT32 i;
++
++    if (!ref)
++    {
++        ink_event_clear( &impl->collected );
++        ink_event_clear( &impl->erased );
++        for (i = 0; i < ARRAY_SIZE(impl->stroke_events); i++) ink_event_clear( &impl->stroke_events[i] );
++        for (i = 0; i < ARRAY_SIZE(impl->unprocessed_events); i++) ink_event_clear( &impl->unprocessed_events[i] );
++        for (i = 0; i < impl->wet_count; i++) stroke_Release( &impl->wet[i]->IInkStroke_iface );
++        free( impl->wet );
++        if (impl->container) IInkStrokeContainer_Release( impl->container );
++        attrs_Release( &impl->defaults->IInkDrawingAttributes_iface );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI presenter_GetIids( IInkPresenter *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI presenter_GetRuntimeClassName( IInkPresenter *iface, HSTRING *name )
++{
++    return WindowsCreateString( RuntimeClass_Windows_UI_Input_Inking_InkPresenter,
++                                wcslen( RuntimeClass_Windows_UI_Input_Inking_InkPresenter ), name );
++}
++
++static HRESULT WINAPI presenter_GetTrustLevel( IInkPresenter *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI presenter_get_IsInputEnabled( IInkPresenter *iface, boolean *value )
++{
++    *value = impl_from_IInkPresenter( iface )->input_enabled;
++    return S_OK;
++}
++
++static HRESULT WINAPI presenter_put_IsInputEnabled( IInkPresenter *iface, boolean value )
++{
++    impl_from_IInkPresenter( iface )->input_enabled = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI presenter_get_InputDeviceTypes( IInkPresenter *iface, CoreInputDeviceTypes *value )
++{
++    *value = impl_from_IInkPresenter( iface )->devices;
++    return S_OK;
++}
++
++static HRESULT WINAPI presenter_put_InputDeviceTypes( IInkPresenter *iface, CoreInputDeviceTypes value )
++{
++    TRACE( "devices %#x.\n", value );
++    impl_from_IInkPresenter( iface )->devices = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI presenter_get_UnprocessedInput( IInkPresenter *iface, IInkUnprocessedInput **value )
++{
++    struct presenter *impl = impl_from_IInkPresenter( iface );
++    IInkUnprocessedInput_AddRef( (*value = &impl->IInkUnprocessedInput_iface) );
++    return S_OK;
++}
++
++static HRESULT WINAPI presenter_get_StrokeInput( IInkPresenter *iface, IInkStrokeInput **value )
++{
++    struct presenter *impl = impl_from_IInkPresenter( iface );
++    IInkStrokeInput_AddRef( (*value = &impl->IInkStrokeInput_iface) );
++    return S_OK;
++}
++
++static HRESULT WINAPI presenter_get_InputProcessingConfiguration( IInkPresenter *iface, IInkInputProcessingConfiguration **value )
++{
++    struct presenter *impl = impl_from_IInkPresenter( iface );
++    IInkInputProcessingConfiguration_AddRef( (*value = &impl->IInkInputProcessingConfiguration_iface) );
++    return S_OK;
++}
++
++static HRESULT WINAPI presenter_get_StrokeContainer( IInkPresenter *iface, IInkStrokeContainer **value )
++{
++    struct presenter *impl = impl_from_IInkPresenter( iface );
++    IInkStrokeContainer_AddRef( (*value = impl->container) );
++    return S_OK;
++}
++
++static HRESULT WINAPI presenter_put_StrokeContainer( IInkPresenter *iface, IInkStrokeContainer *value )
++{
++    struct presenter *impl = impl_from_IInkPresenter( iface );
++
++    if (!value) return E_INVALIDARG;
++    IInkStrokeContainer_AddRef( value );
++    IInkStrokeContainer_Release( impl->container );
++    impl->container = value;
++    InterlockedIncrement( &ink_version );
++    return S_OK;
++}
++
++static HRESULT WINAPI presenter_CopyDefaultDrawingAttributes( IInkPresenter *iface, IInkDrawingAttributes **value )
++{
++    struct attrs *copy;
++
++    if (!(copy = attrs_copy( &impl_from_IInkPresenter( iface )->defaults->IInkDrawingAttributes_iface ))) return E_OUTOFMEMORY;
++    *value = &copy->IInkDrawingAttributes_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI presenter_UpdateDefaultDrawingAttributes( IInkPresenter *iface, IInkDrawingAttributes *value )
++{
++    struct presenter *impl = impl_from_IInkPresenter( iface );
++    struct attrs *copy;
++
++    if (!value) return E_INVALIDARG;
++    if (!(copy = attrs_copy( value ))) return E_OUTOFMEMORY;
++    attrs_Release( &impl->defaults->IInkDrawingAttributes_iface );
++    impl->defaults = copy;
++    return S_OK;
++}
++
++static HRESULT WINAPI presenter_ActivateCustomDrying( IInkPresenter *iface, IInkSynchronizer **value )
++{
++    struct presenter *impl = impl_from_IInkPresenter( iface );
++
++    impl->custom_drying = TRUE;
++    IInkSynchronizer_AddRef( (*value = &impl->IInkSynchronizer_iface) );
++    return S_OK;
++}
++
++static HRESULT WINAPI presenter_SetPredefinedConfiguration( IInkPresenter *iface, InkPresenterPredefinedConfiguration value )
++{
++    TRACE( "configuration %d.\n", value );
++    return S_OK;   /* one pointer at a time either way: the mouse */
++}
++
++static HRESULT WINAPI presenter_add_StrokesCollected( IInkPresenter *iface, ITypedEventHandler_InkPresenter_InkStrokesCollectedEventArgs *handler,
++                                                      EventRegistrationToken *token )
++{
++    return ink_event_add( &impl_from_IInkPresenter( iface )->collected, (IUnknown *)handler, token );
++}
++
++static HRESULT WINAPI presenter_remove_StrokesCollected( IInkPresenter *iface, EventRegistrationToken token )
++{
++    return ink_event_remove( &impl_from_IInkPresenter( iface )->collected, token );
++}
++
++static HRESULT WINAPI presenter_add_StrokesErased( IInkPresenter *iface, ITypedEventHandler_InkPresenter_InkStrokesErasedEventArgs *handler,
++                                                   EventRegistrationToken *token )
++{
++    return ink_event_add( &impl_from_IInkPresenter( iface )->erased, (IUnknown *)handler, token );
++}
++
++static HRESULT WINAPI presenter_remove_StrokesErased( IInkPresenter *iface, EventRegistrationToken token )
++{
++    return ink_event_remove( &impl_from_IInkPresenter( iface )->erased, token );
++}
++
++static const IInkPresenterVtbl presenter_vtbl =
++{
++    presenter_QueryInterface,
++    presenter_AddRef,
++    presenter_Release,
++    presenter_GetIids,
++    presenter_GetRuntimeClassName,
++    presenter_GetTrustLevel,
++    presenter_get_IsInputEnabled,
++    presenter_put_IsInputEnabled,
++    presenter_get_InputDeviceTypes,
++    presenter_put_InputDeviceTypes,
++    presenter_get_UnprocessedInput,
++    presenter_get_StrokeInput,
++    presenter_get_InputProcessingConfiguration,
++    presenter_get_StrokeContainer,
++    presenter_put_StrokeContainer,
++    presenter_CopyDefaultDrawingAttributes,
++    presenter_UpdateDefaultDrawingAttributes,
++    presenter_ActivateCustomDrying,
++    presenter_SetPredefinedConfiguration,
++    presenter_add_StrokesCollected,
++    presenter_remove_StrokesCollected,
++    presenter_add_StrokesErased,
++    presenter_remove_StrokesErased,
++};
++
++DEFINE_IINSPECTABLE( presenter2, IInkPresenter2, struct presenter, IInkPresenter_iface )
++
++static HRESULT WINAPI presenter2_get_HighContrastAdjustment( IInkPresenter2 *iface, InkHighContrastAdjustment *value )
++{
++    *value = impl_from_IInkPresenter2( iface )->high_contrast;
++    return S_OK;
++}
++
++static HRESULT WINAPI presenter2_put_HighContrastAdjustment( IInkPresenter2 *iface, InkHighContrastAdjustment value )
++{
++    impl_from_IInkPresenter2( iface )->high_contrast = value;
++    return S_OK;
++}
++
++static const IInkPresenter2Vtbl presenter2_vtbl =
++{
++    presenter2_QueryInterface,
++    presenter2_AddRef,
++    presenter2_Release,
++    presenter2_GetIids,
++    presenter2_GetRuntimeClassName,
++    presenter2_GetTrustLevel,
++    presenter2_get_HighContrastAdjustment,
++    presenter2_put_HighContrastAdjustment,
++};
++
++DEFINE_IINSPECTABLE( presenter3, IInkPresenter3, struct presenter, IInkPresenter_iface )
++
++static HRESULT WINAPI presenter3_get_InputConfiguration( IInkPresenter3 *iface, IInkInputConfiguration **value )
++{
++    struct presenter *impl = impl_from_IInkPresenter3( iface );
++    IInkInputConfiguration_AddRef( (*value = &impl->IInkInputConfiguration_iface) );
++    return S_OK;
++}
++
++static const IInkPresenter3Vtbl presenter3_vtbl =
++{
++    presenter3_QueryInterface,
++    presenter3_AddRef,
++    presenter3_Release,
++    presenter3_GetIids,
++    presenter3_GetRuntimeClassName,
++    presenter3_GetTrustLevel,
++    presenter3_get_InputConfiguration,
++};
++
++/* the presenter's parts: their own interfaces on the presenter, as they live as long as it */
++#define PRESENTER_PART_IINSPECTABLE( pfx, type, cls )                                                         \
++    static inline struct presenter *impl_from_##type( type *iface )                                          \
++    {                                                                                                         \
++        return CONTAINING_RECORD( iface, struct presenter, type##_iface );                                   \
++    }                                                                                                         \
++    static HRESULT WINAPI pfx##_QueryInterface( type *iface, REFIID iid, void **out )                         \
++    {                                                                                                         \
++        if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||                    \
++            IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_##type ))                         \
++        {                                                                                                     \
++            IUnknown_AddRef( (IUnknown *)(*out = iface) );                                                    \
++            return S_OK;                                                                                      \
++        }                                                                                                     \
++        *out = NULL;                                                                                          \
++        return E_NOINTERFACE;                                                                                 \
++    }                                                                                                         \
++    static ULONG WINAPI pfx##_AddRef( type *iface )                                                           \
++    {                                                                                                         \
++        return presenter_AddRef( &impl_from_##type( iface )->IInkPresenter_iface );                           \
++    }                                                                                                         \
++    static ULONG WINAPI pfx##_Release( type *iface )                                                          \
++    {                                                                                                         \
++        return presenter_Release( &impl_from_##type( iface )->IInkPresenter_iface );                          \
++    }                                                                                                         \
++    static HRESULT WINAPI pfx##_GetIids( type *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }        \
++    static HRESULT WINAPI pfx##_GetRuntimeClassName( type *iface, HSTRING *name )                             \
++    {                                                                                                         \
++        return WindowsCreateString( cls, wcslen( cls ), name );                                               \
++    }                                                                                                         \
++    static HRESULT WINAPI pfx##_GetTrustLevel( type *iface, TrustLevel *level )                               \
++    {                                                                                                         \
++        *level = BaseTrust;                                                                                   \
++        return S_OK;                                                                                          \
++    }
++
++PRESENTER_PART_IINSPECTABLE( stroke_input, IInkStrokeInput, RuntimeClass_Windows_UI_Input_Inking_InkStrokeInput )
++
++#define PRESENTER_EVENT( pfx, type, name, list, handler_type )                                                \
++    static HRESULT WINAPI pfx##_add_##name( type *iface, handler_type *handler, EventRegistrationToken *token )\
++    {                                                                                                         \
++        return ink_event_add( &impl_from_##type( iface )->list, (IUnknown *)handler, token );                 \
++    }                                                                                                         \
++    static HRESULT WINAPI pfx##_remove_##name( type *iface, EventRegistrationToken token )                    \
++    {                                                                                                         \
++        return ink_event_remove( &impl_from_##type( iface )->list, token );                                   \
++    }
++
++PRESENTER_EVENT( stroke_input, IInkStrokeInput, StrokeStarted, stroke_events[0], ITypedEventHandler_InkStrokeInput_PointerEventArgs )
++PRESENTER_EVENT( stroke_input, IInkStrokeInput, StrokeContinued, stroke_events[1], ITypedEventHandler_InkStrokeInput_PointerEventArgs )
++PRESENTER_EVENT( stroke_input, IInkStrokeInput, StrokeEnded, stroke_events[2], ITypedEventHandler_InkStrokeInput_PointerEventArgs )
++PRESENTER_EVENT( stroke_input, IInkStrokeInput, StrokeCanceled, stroke_events[3], ITypedEventHandler_InkStrokeInput_PointerEventArgs )
++
++static HRESULT WINAPI stroke_input_get_InkPresenter( IInkStrokeInput *iface, IInkPresenter **value )
++{
++    struct presenter *impl = impl_from_IInkStrokeInput( iface );
++    IInkPresenter_AddRef( (*value = &impl->IInkPresenter_iface) );
++    return S_OK;
++}
++
++static const IInkStrokeInputVtbl stroke_input_vtbl =
++{
++    stroke_input_QueryInterface,
++    stroke_input_AddRef,
++    stroke_input_Release,
++    stroke_input_GetIids,
++    stroke_input_GetRuntimeClassName,
++    stroke_input_GetTrustLevel,
++    stroke_input_add_StrokeStarted,
++    stroke_input_remove_StrokeStarted,
++    stroke_input_add_StrokeContinued,
++    stroke_input_remove_StrokeContinued,
++    stroke_input_add_StrokeEnded,
++    stroke_input_remove_StrokeEnded,
++    stroke_input_add_StrokeCanceled,
++    stroke_input_remove_StrokeCanceled,
++    stroke_input_get_InkPresenter,
++};
++
++PRESENTER_PART_IINSPECTABLE( unprocessed, IInkUnprocessedInput, RuntimeClass_Windows_UI_Input_Inking_InkUnprocessedInput )
++PRESENTER_EVENT( unprocessed, IInkUnprocessedInput, PointerEntered, unprocessed_events[0], ITypedEventHandler_InkUnprocessedInput_PointerEventArgs )
++PRESENTER_EVENT( unprocessed, IInkUnprocessedInput, PointerHovered, unprocessed_events[1], ITypedEventHandler_InkUnprocessedInput_PointerEventArgs )
++PRESENTER_EVENT( unprocessed, IInkUnprocessedInput, PointerExited, unprocessed_events[2], ITypedEventHandler_InkUnprocessedInput_PointerEventArgs )
++PRESENTER_EVENT( unprocessed, IInkUnprocessedInput, PointerPressed, unprocessed_events[3], ITypedEventHandler_InkUnprocessedInput_PointerEventArgs )
++PRESENTER_EVENT( unprocessed, IInkUnprocessedInput, PointerMoved, unprocessed_events[4], ITypedEventHandler_InkUnprocessedInput_PointerEventArgs )
++PRESENTER_EVENT( unprocessed, IInkUnprocessedInput, PointerReleased, unprocessed_events[5], ITypedEventHandler_InkUnprocessedInput_PointerEventArgs )
++PRESENTER_EVENT( unprocessed, IInkUnprocessedInput, PointerLost, unprocessed_events[6], ITypedEventHandler_InkUnprocessedInput_PointerEventArgs )
++
++static HRESULT WINAPI unprocessed_get_InkPresenter( IInkUnprocessedInput *iface, IInkPresenter **value )
++{
++    struct presenter *impl = impl_from_IInkUnprocessedInput( iface );
++    IInkPresenter_AddRef( (*value = &impl->IInkPresenter_iface) );
++    return S_OK;
++}
++
++static const IInkUnprocessedInputVtbl unprocessed_vtbl =
++{
++    unprocessed_QueryInterface,
++    unprocessed_AddRef,
++    unprocessed_Release,
++    unprocessed_GetIids,
++    unprocessed_GetRuntimeClassName,
++    unprocessed_GetTrustLevel,
++    unprocessed_add_PointerEntered,
++    unprocessed_remove_PointerEntered,
++    unprocessed_add_PointerHovered,
++    unprocessed_remove_PointerHovered,
++    unprocessed_add_PointerExited,
++    unprocessed_remove_PointerExited,
++    unprocessed_add_PointerPressed,
++    unprocessed_remove_PointerPressed,
++    unprocessed_add_PointerMoved,
++    unprocessed_remove_PointerMoved,
++    unprocessed_add_PointerReleased,
++    unprocessed_remove_PointerReleased,
++    unprocessed_add_PointerLost,
++    unprocessed_remove_PointerLost,
++    unprocessed_get_InkPresenter,
++};
++
++PRESENTER_PART_IINSPECTABLE( processing, IInkInputProcessingConfiguration, RuntimeClass_Windows_UI_Input_Inking_InkInputProcessingConfiguration )
++
++static HRESULT WINAPI processing_get_Mode( IInkInputProcessingConfiguration *iface, InkInputProcessingMode *value )
++{
++    *value = impl_from_IInkInputProcessingConfiguration( iface )->mode;
++    return S_OK;
++}
++
++static HRESULT WINAPI processing_put_Mode( IInkInputProcessingConfiguration *iface, InkInputProcessingMode value )
++{
++    if (value > InkInputProcessingMode_Erasing) return E_INVALIDARG;
++    impl_from_IInkInputProcessingConfiguration( iface )->mode = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI processing_get_RightDragAction( IInkInputProcessingConfiguration *iface, InkInputRightDragAction *value )
++{
++    *value = impl_from_IInkInputProcessingConfiguration( iface )->right_drag;
++    return S_OK;
++}
++
++static HRESULT WINAPI processing_put_RightDragAction( IInkInputProcessingConfiguration *iface, InkInputRightDragAction value )
++{
++    impl_from_IInkInputProcessingConfiguration( iface )->right_drag = value;
++    return S_OK;
++}
++
++static const IInkInputProcessingConfigurationVtbl processing_vtbl =
++{
++    processing_QueryInterface,
++    processing_AddRef,
++    processing_Release,
++    processing_GetIids,
++    processing_GetRuntimeClassName,
++    processing_GetTrustLevel,
++    processing_get_Mode,
++    processing_put_Mode,
++    processing_get_RightDragAction,
++    processing_put_RightDragAction,
++};
++
++static inline struct presenter *impl_from_IInkInputConfiguration( IInkInputConfiguration *iface )
++{
++    return CONTAINING_RECORD( iface, struct presenter, IInkInputConfiguration_iface );
++}
++
++static HRESULT WINAPI input_config_QueryInterface( IInkInputConfiguration *iface, REFIID iid, void **out )
++{
++    struct presenter *impl = impl_from_IInkInputConfiguration( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IInkInputConfiguration ))
++        *out = &impl->IInkInputConfiguration_iface;
++    else if (IsEqualGUID( iid, &IID_IInkInputConfiguration2 ))
++        *out = &impl->IInkInputConfiguration2_iface;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI input_config_AddRef( IInkInputConfiguration *iface )
++{
++    return presenter_AddRef( &impl_from_IInkInputConfiguration( iface )->IInkPresenter_iface );
++}
++
++static ULONG WINAPI input_config_Release( IInkInputConfiguration *iface )
++{
++    return presenter_Release( &impl_from_IInkInputConfiguration( iface )->IInkPresenter_iface );
++}
++
++static HRESULT WINAPI input_config_GetIids( IInkInputConfiguration *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI input_config_GetRuntimeClassName( IInkInputConfiguration *iface, HSTRING *name )
++{
++    return WindowsCreateString( RuntimeClass_Windows_UI_Input_Inking_InkInputConfiguration,
++                                wcslen( RuntimeClass_Windows_UI_Input_Inking_InkInputConfiguration ), name );
++}
++
++static HRESULT WINAPI input_config_GetTrustLevel( IInkInputConfiguration *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI input_config_get_IsPrimaryBarrelButtonInputEnabled( IInkInputConfiguration *iface, boolean *value )
++{
++    *value = impl_from_IInkInputConfiguration( iface )->barrel_button;
++    return S_OK;
++}
++
++static HRESULT WINAPI input_config_put_IsPrimaryBarrelButtonInputEnabled( IInkInputConfiguration *iface, boolean value )
++{
++    impl_from_IInkInputConfiguration( iface )->barrel_button = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI input_config_get_IsEraserInputEnabled( IInkInputConfiguration *iface, boolean *value )
++{
++    *value = impl_from_IInkInputConfiguration( iface )->eraser_input;
++    return S_OK;
++}
++
++static HRESULT WINAPI input_config_put_IsEraserInputEnabled( IInkInputConfiguration *iface, boolean value )
++{
++    impl_from_IInkInputConfiguration( iface )->eraser_input = value;
++    return S_OK;
++}
++
++static const IInkInputConfigurationVtbl input_config_vtbl =
++{
++    input_config_QueryInterface,
++    input_config_AddRef,
++    input_config_Release,
++    input_config_GetIids,
++    input_config_GetRuntimeClassName,
++    input_config_GetTrustLevel,
++    input_config_get_IsPrimaryBarrelButtonInputEnabled,
++    input_config_put_IsPrimaryBarrelButtonInputEnabled,
++    input_config_get_IsEraserInputEnabled,
++    input_config_put_IsEraserInputEnabled,
++};
++
++static inline struct presenter *impl_from_IInkInputConfiguration2( IInkInputConfiguration2 *iface )
++{
++    return CONTAINING_RECORD( iface, struct presenter, IInkInputConfiguration2_iface );
++}
++
++static HRESULT WINAPI input_config2_QueryInterface( IInkInputConfiguration2 *iface, REFIID iid, void **out )
++{
++    return input_config_QueryInterface( &impl_from_IInkInputConfiguration2( iface )->IInkInputConfiguration_iface, iid, out );
++}
++
++static ULONG WINAPI input_config2_AddRef( IInkInputConfiguration2 *iface )
++{
++    return presenter_AddRef( &impl_from_IInkInputConfiguration2( iface )->IInkPresenter_iface );
++}
++
++static ULONG WINAPI input_config2_Release( IInkInputConfiguration2 *iface )
++{
++    return presenter_Release( &impl_from_IInkInputConfiguration2( iface )->IInkPresenter_iface );
++}
++
++static HRESULT WINAPI input_config2_GetIids( IInkInputConfiguration2 *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI input_config2_GetRuntimeClassName( IInkInputConfiguration2 *iface, HSTRING *name )
++{
++    return input_config_GetRuntimeClassName( &impl_from_IInkInputConfiguration2( iface )->IInkInputConfiguration_iface, name );
++}
++
++static HRESULT WINAPI input_config2_GetTrustLevel( IInkInputConfiguration2 *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI input_config2_get_IsPenHapticFeedbackEnabled( IInkInputConfiguration2 *iface, boolean *value )
++{
++    *value = impl_from_IInkInputConfiguration2( iface )->haptics;
++    return S_OK;
++}
++
++static HRESULT WINAPI input_config2_put_IsPenHapticFeedbackEnabled( IInkInputConfiguration2 *iface, boolean value )
++{
++    impl_from_IInkInputConfiguration2( iface )->haptics = value;
++    return S_OK;
++}
++
++static const IInkInputConfiguration2Vtbl input_config2_vtbl =
++{
++    input_config2_QueryInterface,
++    input_config2_AddRef,
++    input_config2_Release,
++    input_config2_GetIids,
++    input_config2_GetRuntimeClassName,
++    input_config2_GetTrustLevel,
++    input_config2_get_IsPenHapticFeedbackEnabled,
++    input_config2_put_IsPenHapticFeedbackEnabled,
++};
++
++PRESENTER_PART_IINSPECTABLE( synchronizer, IInkSynchronizer, RuntimeClass_Windows_UI_Input_Inking_InkSynchronizer )
++
++/* the wet strokes the app now dries itself: they go from the presenter's drawing to the app's */
++static HRESULT WINAPI synchronizer_BeginDry( IInkSynchronizer *iface, IVectorView_InkStroke **value )
++{
++    struct presenter *impl = impl_from_IInkSynchronizer( iface );
++    return view_from_objects( &stroke_iids, (IInspectable **)impl->wet, impl->wet_count, (void **)value );
++}
++
++static HRESULT WINAPI synchronizer_EndDry( IInkSynchronizer *iface )
++{
++    struct presenter *impl = impl_from_IInkSynchronizer( iface );
++    UINT32 i;
++
++    for (i = 0; i < impl->wet_count; i++) stroke_Release( &impl->wet[i]->IInkStroke_iface );
++    impl->wet_count = 0;
++    InterlockedIncrement( &ink_version );
++    return S_OK;
++}
++
++static const IInkSynchronizerVtbl synchronizer_vtbl =
++{
++    synchronizer_QueryInterface,
++    synchronizer_AddRef,
++    synchronizer_Release,
++    synchronizer_GetIids,
++    synchronizer_GetRuntimeClassName,
++    synchronizer_GetTrustLevel,
++    synchronizer_BeginDry,
++    synchronizer_EndDry,
++};
++
++/* the private interface, for InkCanvas */
++static inline struct presenter *impl_from_wine( struct wine_ink_presenter *iface )
++{
++    return CONTAINING_RECORD( iface, struct presenter, wine_iface );
++}
++
++static HRESULT WINAPI wine_QueryInterface( struct wine_ink_presenter *iface, REFIID iid, void **out )
++{
++    return presenter_QueryInterface( &impl_from_wine( iface )->IInkPresenter_iface, iid, out );
++}
++
++static ULONG WINAPI wine_AddRef( struct wine_ink_presenter *iface )
++{
++    return presenter_AddRef( &impl_from_wine( iface )->IInkPresenter_iface );
++}
++
++static ULONG WINAPI wine_Release( struct wine_ink_presenter *iface )
++{
++    return presenter_Release( &impl_from_wine( iface )->IInkPresenter_iface );
++}
++
++static BOOL WINAPI wine_accepts( struct wine_ink_presenter *iface, UINT32 device )
++{
++    struct presenter *impl = impl_from_wine( iface );
++    return impl->input_enabled && (impl->devices & device) && impl->mode != InkInputProcessingMode_None;
++}
++
++static INT32 WINAPI wine_mode( struct wine_ink_presenter *iface )
++{
++    return impl_from_wine( iface )->mode;
++}
++
++static void style_of( const struct attrs *a, struct wine_ink_style *style )
++{
++    style->color = a->color;
++    style->width = a->size.Width;
++    style->height = a->size.Height;
++    style->highlighter = a->highlighter;
++    style->pencil = a->kind == InkDrawingAttributesKind_Pencil;
++    style->ignore_pressure = a->ignore_pressure;
++    style->rectangle = a->tip == PenTipShape_Rectangle;
++    style->opacity = style->pencil ? min( 1.0, a->pencil_opacity ) : 1.0f;
++}
++
++static void WINAPI wine_style( struct wine_ink_presenter *iface, struct wine_ink_style *style )
++{
++    style_of( impl_from_wine( iface )->defaults, style );
++}
++
++static struct container *presenter_container( struct presenter *impl )
++{
++    if (impl->container->lpVtbl != &container_vtbl) return NULL;
++    return impl_from_IInkStrokeContainer( impl->container );
++}
++
++static HRESULT WINAPI wine_finish_stroke( struct wine_ink_presenter *iface, const struct wine_ink_point *points, UINT32 count )
++{
++    struct presenter *impl = impl_from_wine( iface );
++    struct container *container = presenter_container( impl );
++    struct ink_point *list;
++    struct stroke *stroke;
++    HRESULT hr = S_OK;
++    UINT32 i;
++
++    if (!count) return S_OK;
++    if (!(list = calloc( count, sizeof(*list) ))) return E_OUTOFMEMORY;
++    for (i = 0; i < count; i++)
++    {
++        list[i].position.X = points[i].x;
++        list[i].position.Y = points[i].y;
++        list[i].pressure = points[i].pressure;
++        list[i].timestamp = GetTickCount64() * 1000;
++    }
++    if (!(stroke = stroke_create( attrs_copy( &impl->defaults->IInkDrawingAttributes_iface ), list, count ))) return E_OUTOFMEMORY;
++    stroke->pointer_id = 1;
++    if (impl->custom_drying)
++    {
++        /* the app draws it: it takes it with InkSynchronizer.BeginDry */
++        if (impl->wet_count == impl->wet_capacity)
++        {
++            UINT32 capacity = max( 8, impl->wet_capacity * 2 );
++            struct stroke **grown = realloc( impl->wet, capacity * sizeof(*grown) );
++            if (grown) { impl->wet = grown; impl->wet_capacity = capacity; }
++        }
++        if (impl->wet_count < impl->wet_capacity)
++        {
++            stroke_AddRef( &stroke->IInkStroke_iface );
++            impl->wet[impl->wet_count++] = stroke;
++        }
++    }
++    else if (container)
++    {
++        EnterCriticalSection( &container->cs );
++        hr = container_add( container, stroke );
++        LeaveCriticalSection( &container->cs );
++    }
++    else hr = IInkStrokeContainer_AddStroke( impl->container, &stroke->IInkStroke_iface );
++    TRACE( "stroke of %u points, hr %#lx.\n", count, hr );
++    if (SUCCEEDED(hr)) raise_strokes( impl, FALSE, &stroke, 1 );
++    stroke_Release( &stroke->IInkStroke_iface );
++    return hr;
++}
++
++static HRESULT WINAPI wine_erase( struct wine_ink_presenter *iface, float x0, float y0, float x1, float y1 )
++{
++    struct presenter *impl = impl_from_wine( iface );
++    struct container *container = presenter_container( impl );
++    struct stroke **erased;
++    Point from = { x0, y0 }, to = { x1, y1 };
++    UINT32 i, n = 0, kept = 0;
++
++    if (!container) return S_OK;
++    EnterCriticalSection( &container->cs );
++    if (!(erased = calloc( max( container->count, 1 ), sizeof(*erased) )))
++    {
++        LeaveCriticalSection( &container->cs );
++        return E_OUTOFMEMORY;
++    }
++    for (i = 0; i < container->count; i++)
++    {
++        struct stroke *s = container->strokes[i];
++        FLOAT reach = max( 4, max( s->attrs->size.Width, s->attrs->size.Height ) / 2 );
++        if (stroke_hit( s, from, to, reach )) erased[n++] = s;   /* the container's reference moves here */
++        else container->strokes[kept++] = s;
++    }
++    container->count = kept;
++    if (n) InterlockedIncrement( &ink_version );
++    LeaveCriticalSection( &container->cs );
++    if (n) raise_strokes( impl, TRUE, erased, n );
++    for (i = 0; i < n; i++) stroke_Release( &erased[i]->IInkStroke_iface );
++    free( erased );
++    return S_OK;
++}
++
++static LONG WINAPI wine_version( struct wine_ink_presenter *iface )
++{
++    return ink_version;
++}
++
++/* a stroke's outline points, its Bézier segments sampled, in the canvas' coordinates */
++static void stroke_samples( struct stroke *s, struct wine_ink_point **out, UINT32 *out_count, UINT32 *capacity )
++{
++    Point *pos;
++    UINT32 i, k, n = 0, steps;
++
++    *out_count = 0;
++    if (!s->count) return;
++    steps = s->attrs->fit_to_curve && s->count > 2 ? 4 : 1;
++    if (*capacity < s->count * steps)
++    {
++        struct wine_ink_point *grown = realloc( *out, s->count * steps * sizeof(**out) );
++        if (!grown) return;
++        *out = grown;
++        *capacity = s->count * steps;
++    }
++    if (!(pos = malloc( s->count * sizeof(*pos) ))) return;
++    for (i = 0; i < s->count; i++) pos[i] = transform_point( &s->transform, s->points[i].position );
++    (*out)[n].x = pos[0].X;
++    (*out)[n].y = pos[0].Y;
++    (*out)[n++].pressure = s->points[0].pressure;
++    for (i = 1; i < s->count; i++)
++    {
++        Point p0 = pos[i >= 2 ? i - 2 : 0], p1 = pos[i - 1], p2 = pos[i], p3 = pos[i + 1 < s->count ? i + 1 : i];
++        for (k = 1; k <= steps; k++)
++        {
++            float t = (float)k / steps, t2 = t * t, t3 = t2 * t;
++            float pr = s->points[i - 1].pressure + (s->points[i].pressure - s->points[i - 1].pressure) * t;
++            if (steps == 1)
++            {
++                (*out)[n].x = p2.X;
++                (*out)[n].y = p2.Y;
++            }
++            else   /* Catmull-Rom */
++            {
++                (*out)[n].x = 0.5f * (2 * p1.X + (p2.X - p0.X) * t + (2 * p0.X - 5 * p1.X + 4 * p2.X - p3.X) * t2 +
++                                      (3 * p1.X - p0.X - 3 * p2.X + p3.X) * t3);
++                (*out)[n].y = 0.5f * (2 * p1.Y + (p2.Y - p0.Y) * t + (2 * p0.Y - 5 * p1.Y + 4 * p2.Y - p3.Y) * t2 +
++                                      (3 * p1.Y - p0.Y - 3 * p2.Y + p3.Y) * t3);
++            }
++            (*out)[n++].pressure = pr;
++        }
++    }
++    free( pos );
++    *out_count = n;
++}
++
++static void WINAPI wine_enum_strokes( struct wine_ink_presenter *iface, wine_ink_stroke_cb cb, void *ctx )
++{
++    struct presenter *impl = impl_from_wine( iface );
++    struct container *container = presenter_container( impl );
++    struct wine_ink_point *samples = NULL;
++    struct wine_ink_style style;
++    UINT32 i, n, capacity = 0;
++
++    if (container)
++    {
++        EnterCriticalSection( &container->cs );
++        for (i = 0; i < container->count; i++)
++        {
++            struct stroke *s = container->strokes[i];
++            stroke_samples( s, &samples, &n, &capacity );
++            style_of( s->attrs, &style );
++            if (n) cb( ctx, &style, s->selected, samples, n );
++        }
++        LeaveCriticalSection( &container->cs );
++    }
++    for (i = 0; i < impl->wet_count; i++)   /* custom drying: shown until the app dries them */
++    {
++        stroke_samples( impl->wet[i], &samples, &n, &capacity );
++        style_of( impl->wet[i]->attrs, &style );
++        if (n) cb( ctx, &style, FALSE, samples, n );
++    }
++    free( samples );
++}
++
++static const struct wine_ink_presenter_vtbl wine_vtbl =
++{
++    wine_QueryInterface,
++    wine_AddRef,
++    wine_Release,
++    wine_accepts,
++    wine_mode,
++    wine_style,
++    wine_finish_stroke,
++    wine_erase,
++    wine_version,
++    wine_enum_strokes,
++};
++
++static HRESULT presenter_create( IInspectable **out )
++{
++    struct presenter *impl;
++    IInspectable *container;
++    HRESULT hr;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IInkPresenter_iface.lpVtbl = &presenter_vtbl;
++    impl->IInkPresenter2_iface.lpVtbl = &presenter2_vtbl;
++    impl->IInkPresenter3_iface.lpVtbl = &presenter3_vtbl;
++    impl->IInkStrokeInput_iface.lpVtbl = &stroke_input_vtbl;
++    impl->IInkUnprocessedInput_iface.lpVtbl = &unprocessed_vtbl;
++    impl->IInkInputProcessingConfiguration_iface.lpVtbl = &processing_vtbl;
++    impl->IInkInputConfiguration_iface.lpVtbl = &input_config_vtbl;
++    impl->IInkInputConfiguration2_iface.lpVtbl = &input_config2_vtbl;
++    impl->IInkSynchronizer_iface.lpVtbl = &synchronizer_vtbl;
++    impl->wine_iface.lpVtbl = &wine_vtbl;
++    impl->ref = 1;
++    impl->input_enabled = TRUE;
++    impl->devices = CoreInputDeviceTypes_Pen;   /* as on Windows: apps add the mouse and touch */
++    impl->mode = InkInputProcessingMode_Inking;
++    impl->eraser_input = TRUE;
++    impl->barrel_button = FALSE;
++    if (!(impl->defaults = attrs_create( InkDrawingAttributesKind_Default )) || FAILED(hr = container_create( &container )))
++    {
++        if (impl->defaults) attrs_Release( &impl->defaults->IInkDrawingAttributes_iface );
++        free( impl );
++        return E_OUTOFMEMORY;
++    }
++    impl->container = (IInkStrokeContainer *)container;
++    *out = (IInspectable *)&impl->IInkPresenter_iface;
++    return S_OK;
++}
++
+ /* ---- activation factories ---- */
+ 
+ struct ink_factory
+@@ -3554,3 +4630,5 @@
+ IActivationFactory *ink_manager_factory(void) { return &manager_factory.IActivationFactory_iface; }
+ IActivationFactory *ink_recognizer_container_factory(void) { return &recognizers_factory.IActivationFactory_iface; }
+ IActivationFactory *pen_and_ink_settings_factory(void) { return &settings_factory.IActivationFactory_iface; }
++static struct ink_factory presenter_factory = { {&factory_vtbl}, {NULL}, NULL, presenter_create };
++IActivationFactory *ink_presenter_factory(void) { return &presenter_factory.IActivationFactory_iface; }
+diff --git a/dlls/twinapi.appcore/input_controllers.c b/dlls/twinapi.appcore/input_controllers.c
+--- a/dlls/twinapi.appcore/input_controllers.c
++++ b/dlls/twinapi.appcore/input_controllers.c
+@@ -82,7 +82,13 @@
+     UINT32 i, count = 0;
+ 
+     EnterCriticalSection( &controllers_cs );
+-    for (i = 0; i < MAX_HANDLERS; i++) if (h->list[i]) IUnknown_AddRef( (out[count++] = h->list[i]) );
++    for (i = 0; i < MAX_HANDLERS; i++)
++    {
++        if (!h->list[i]) continue;
++        out[count] = h->list[i];
++        IUnknown_AddRef( out[count] );   /* a macro: its argument is evaluated twice */
++        count++;
++    }
+     LeaveCriticalSection( &controllers_cs );
+     return count;
+ }
+diff --git a/dlls/twinapi.appcore/main.c b/dlls/twinapi.appcore/main.c
+--- a/dlls/twinapi.appcore/main.c
++++ b/dlls/twinapi.appcore/main.c
+@@ -180,6 +180,9 @@
+     else if (!wcscmp( buffer, L"Windows.UI.Input.Inking.InkDrawingAttributes" ))
+         IActivationFactory_QueryInterface( ink_drawing_attributes_factory(), &IID_IActivationFactory, (void **)factory );
+ 
++    else if (!wcscmp( buffer, L"Windows.UI.Input.Inking.InkPresenter" ))
++        IActivationFactory_QueryInterface( ink_presenter_factory(), &IID_IActivationFactory, (void **)factory );
++
+     else if (!wcscmp( buffer, L"Windows.System.MemoryManager" ))
+         IActivationFactory_QueryInterface( memory_manager_factory, &IID_IActivationFactory, (void **)factory );
+ 
+diff --git a/dlls/twinapi.appcore/private.h b/dlls/twinapi.appcore/private.h
+--- a/dlls/twinapi.appcore/private.h
++++ b/dlls/twinapi.appcore/private.h
+@@ -106,6 +106,7 @@
+ extern IActivationFactory *resize_manager_factory_get(void);   /* resize_manager.c */
+ extern IActivationFactory *search_pane_factory_get(void);   /* search_pane.c */   /* core_input_gen.c, gesture.c */
+ extern IActivationFactory *memory_manager_factory;   /* memory_manager.c */
++extern IActivationFactory *ink_presenter_factory(void);   /* ink.c */
+ extern IActivationFactory *ink_drawing_attributes_factory(void);   /* ink.c */
+ extern IActivationFactory *pen_and_ink_settings_factory(void);   /* ink.c */
+ extern IActivationFactory *ink_recognizer_container_factory(void);   /* ink.c */
+diff --git a/dlls/twinapi.appcore/twinapi.appcore.rgs b/dlls/twinapi.appcore/twinapi.appcore.rgs
+--- a/dlls/twinapi.appcore/twinapi.appcore.rgs
++++ b/dlls/twinapi.appcore/twinapi.appcore.rgs
+@@ -220,6 +220,10 @@
+                     {
+                         val 'DllPath' = s '%MODULE%'
+                     }
++                    ForceRemove Windows.UI.Input.Inking.InkPresenter
++                    {
++                        val 'DllPath' = s '%MODULE%'
++                    }
+                     ForceRemove Windows.System.MemoryManager
+                     {
+                         val 'DllPath' = s '%MODULE%'
+diff --git a/dlls/windows.ui.xaml/generic.c b/dlls/windows.ui.xaml/generic.c
+--- a/dlls/windows.ui.xaml/generic.c
++++ b/dlls/windows.ui.xaml/generic.c
+@@ -60,7 +60,11 @@
+     hr = ((create_fn)(*(void ***)factory)[6])( factory, outer, inner, value );
+     IUnknown_Release( (IUnknown *)factory );
+     if (FAILED(hr)) return hr;
+-    if ((element = element_from_object( inner && *inner ? *inner : *value ))) element->class_name = cls->name;
++    if ((element = element_from_object( inner && *inner ? *inner : *value )))
++    {
++        element->class_name = cls->name;
++        if (!wcscmp( cls->name, L"Windows.UI.Xaml.Controls.InkCanvas" )) ink_canvas_attach( element );
++    }
+     return hr;
+ }
+ 
+diff --git a/dlls/windows.ui.xaml/ink_canvas.c b/dlls/windows.ui.xaml/ink_canvas.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.ui.xaml/ink_canvas.c
+@@ -0,0 +1,323 @@
++/*
++ * Windows.UI.Xaml.Controls.InkCanvas: drawing ink with the pointer
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++#include "roapi.h"
++#include "wine/list.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(xaml);
++
++/* An InkCanvas is the generic control with an InkPresenter (twinapi.appcore's ink.c) in its InkPresenter property.
++ * The canvas takes the pointer: while the presenter accepts the device (its InputDeviceTypes; pen and touch are told
++ * from the mouse by the message's extra info) it draws a wet stroke as the pointer moves and gives the presenter the
++ * finished stroke, which keeps it and raises StrokesCollected, or erases the strokes the pointer crosses in Erasing
++ * mode. The canvas draws the strokes the presenter's container holds, and draws again when they change, whoever
++ * changes them (the app loading ink, clearing, moving). */
++
++/* {5f0e7a5c-3c2b-4e59-9d7c-0b9e6c4a1d27}: twinapi.appcore's private InkPresenter interface, see its ink.c */
++static const GUID IID_IWineInkPresenter = {0x5f0e7a5c,0x3c2b,0x4e59,{0x9d,0x7c,0x0b,0x9e,0x6c,0x4a,0x1d,0x27}};
++
++struct wine_ink_point { float x, y, pressure; };
++struct wine_ink_style { Color color; float width, height; BOOL highlighter, pencil, ignore_pressure, rectangle; float opacity; };
++typedef void (CDECL *wine_ink_stroke_cb)( void *ctx, const struct wine_ink_style *style, BOOL selected,
++                                          const struct wine_ink_point *points, UINT32 count );
++
++struct wine_ink_presenter;
++struct wine_ink_presenter_vtbl
++{
++    HRESULT (WINAPI *QueryInterface)( struct wine_ink_presenter *iface, REFIID iid, void **out );
++    ULONG (WINAPI *AddRef)( struct wine_ink_presenter *iface );
++    ULONG (WINAPI *Release)( struct wine_ink_presenter *iface );
++    BOOL (WINAPI *accepts)( struct wine_ink_presenter *iface, UINT32 device );
++    INT32 (WINAPI *mode)( struct wine_ink_presenter *iface );
++    void (WINAPI *style)( struct wine_ink_presenter *iface, struct wine_ink_style *style );
++    HRESULT (WINAPI *finish_stroke)( struct wine_ink_presenter *iface, const struct wine_ink_point *points, UINT32 count );
++    HRESULT (WINAPI *erase)( struct wine_ink_presenter *iface, float x0, float y0, float x1, float y1 );
++    LONG (WINAPI *version)( struct wine_ink_presenter *iface );
++    void (WINAPI *enum_strokes)( struct wine_ink_presenter *iface, wine_ink_stroke_cb cb, void *ctx );
++};
++struct wine_ink_presenter { const struct wine_ink_presenter_vtbl *lpVtbl; };
++
++enum { DEVICE_TOUCH = 1, DEVICE_PEN = 2, DEVICE_MOUSE = 4 };   /* CoreInputDeviceTypes */
++enum { MODE_NONE, MODE_INKING, MODE_ERASING };                    /* InkInputProcessingMode */
++
++struct ink_canvas
++{
++    struct list entry;
++    struct element_ops ops;           /* the control's, with ours for drawing and the pointer */
++    const struct element_ops *base;
++    struct xaml_element *element;     /* not referenced: the canvas lives as long as it */
++    struct wine_ink_presenter *presenter;
++    struct wine_ink_point *wet;       /* the stroke being drawn, in the canvas' coordinates */
++    UINT32 wet_count, wet_capacity;
++    struct wine_ink_style wet_style;
++    BOOL inking, erasing;
++    float last_x, last_y;
++    LONG drawn_version;
++};
++
++static struct list canvases = LIST_INIT( canvases );
++static UINT_PTR poll_timer;
++
++static struct ink_canvas *canvas_from_element( struct xaml_element *element )
++{
++    return CONTAINING_RECORD( element->ops, struct ink_canvas, ops );
++}
++
++/* draws again when the strokes changed outside the canvas' own input */
++static void CALLBACK poll_proc( HWND hwnd, UINT msg, UINT_PTR id, DWORD time )
++{
++    struct ink_canvas *canvas;
++
++    LIST_FOR_EACH_ENTRY( canvas, &canvases, struct ink_canvas, entry )
++    {
++        if (canvas->presenter->lpVtbl->version( canvas->presenter ) == canvas->drawn_version) continue;
++        window_invalidate_render();
++        break;
++    }
++}
++
++static struct shape_point *ink_points( const struct wine_ink_point *points, UINT32 count )
++{
++    struct shape_point *pts;
++    UINT32 i;
++
++    if (!(pts = malloc( count * sizeof(*pts) ))) return NULL;
++    for (i = 0; i < count; i++)
++    {
++        pts[i].x = points[i].x;
++        pts[i].y = points[i].y;
++    }
++    return pts;
++}
++
++struct draw_args
++{
++    struct layout_context *ctx;
++    float x, y;
++};
++
++static void draw_stroke( struct layout_context *ctx, float x, float y, const struct wine_ink_style *style,
++                         BOOL selected, const struct wine_ink_point *points, UINT32 count )
++{
++    struct shape_point *pts;
++    float width = max( style->width, style->height );
++    Color color = style->color;
++
++    if (!(pts = ink_points( points, count ))) return;
++    if (style->highlighter) color.A = color.A / 2;
++    if (style->pencil) color.A = (BYTE)(color.A * max( 0.0f, min( 1.0f, style->opacity * 0.8f )));
++    if (selected)   /* a selected stroke shows as an outline with the ink inside, as Windows draws it */
++    {
++        Color outline = { 0xff, 0x40, 0x80, 0xff };
++        draw_ink( ctx, x, y, pts, count, outline, width + 2, style->rectangle );
++    }
++    draw_ink( ctx, x, y, pts, count, color, width, style->rectangle );
++    free( pts );
++}
++
++static void CDECL draw_cb( void *arg, const struct wine_ink_style *style, BOOL selected,
++                           const struct wine_ink_point *points, UINT32 count )
++{
++    struct draw_args *args = arg;
++    draw_stroke( args->ctx, args->x, args->y, style, selected, points, count );
++}
++
++static void canvas_render( struct xaml_element *element, struct layout_context *ctx )
++{
++    struct ink_canvas *canvas = canvas_from_element( element );
++    struct draw_args args = { ctx, element->bounds.x, element->bounds.y };
++
++    canvas->base->render( element, ctx );
++    canvas->drawn_version = canvas->presenter->lpVtbl->version( canvas->presenter );
++    canvas->presenter->lpVtbl->enum_strokes( canvas->presenter, draw_cb, &args );
++    if (canvas->inking && canvas->wet_count)
++        draw_stroke( ctx, args.x, args.y, &canvas->wet_style, FALSE, canvas->wet, canvas->wet_count );
++}
++
++static BOOL canvas_hit_self( struct xaml_element *element, float x, float y )
++{
++    return TRUE;
++}
++
++static UINT32 pointer_device(void)
++{
++    LPARAM extra = GetMessageExtraInfo();
++
++    /* mouse messages Windows makes from pen and touch input carry this signature */
++    if ((extra & 0xffffff00) == 0xff515700) return (extra & 0x80) ? DEVICE_TOUCH : DEVICE_PEN;
++    return DEVICE_MOUSE;
++}
++
++static BOOL wet_add( struct ink_canvas *canvas, float x, float y )
++{
++    if (canvas->wet_count && canvas->wet[canvas->wet_count - 1].x == x && canvas->wet[canvas->wet_count - 1].y == y)
++        return TRUE;
++    if (canvas->wet_count == canvas->wet_capacity)
++    {
++        UINT32 capacity = max( 64, canvas->wet_capacity * 2 );
++        struct wine_ink_point *grown = realloc( canvas->wet, capacity * sizeof(*grown) );
++        if (!grown) return FALSE;
++        canvas->wet = grown;
++        canvas->wet_capacity = capacity;
++    }
++    canvas->wet[canvas->wet_count].x = x;
++    canvas->wet[canvas->wet_count].y = y;
++    canvas->wet[canvas->wet_count].pressure = 0.5f;
++    canvas->wet_count++;
++    return TRUE;
++}
++
++static void canvas_pointer( struct xaml_element *element, UINT msg, float x, float y )
++{
++    struct ink_canvas *canvas = canvas_from_element( element );
++    struct wine_ink_presenter *presenter = canvas->presenter;
++    float cx = x - element->bounds.x, cy = y - element->bounds.y;
++
++    switch (msg)
++    {
++    case WM_LBUTTONDOWN:
++        if (!presenter->lpVtbl->accepts( presenter, pointer_device() )) break;
++        canvas->last_x = cx;
++        canvas->last_y = cy;
++        if (presenter->lpVtbl->mode( presenter ) == MODE_ERASING)
++        {
++            canvas->erasing = TRUE;
++            presenter->lpVtbl->erase( presenter, cx, cy, cx, cy );
++            break;
++        }
++        canvas->inking = TRUE;
++        canvas->wet_count = 0;
++        presenter->lpVtbl->style( presenter, &canvas->wet_style );
++        wet_add( canvas, cx, cy );
++        window_invalidate_render();
++        break;
++    case WM_MOUSEMOVE:
++        if (canvas->erasing)
++        {
++            presenter->lpVtbl->erase( presenter, canvas->last_x, canvas->last_y, cx, cy );
++            canvas->last_x = cx;
++            canvas->last_y = cy;
++        }
++        else if (canvas->inking && wet_add( canvas, cx, cy )) window_invalidate_render();
++        break;
++    case WM_LBUTTONUP:
++        if (canvas->erasing)
++        {
++            presenter->lpVtbl->erase( presenter, canvas->last_x, canvas->last_y, cx, cy );
++            canvas->erasing = FALSE;
++        }
++        else if (canvas->inking)
++        {
++            canvas->inking = FALSE;
++            wet_add( canvas, cx, cy );
++            presenter->lpVtbl->finish_stroke( presenter, canvas->wet, canvas->wet_count );   /* raises StrokesCollected */
++            canvas->wet_count = 0;
++        }
++        window_invalidate_render();
++        break;
++    case WM_CAPTURECHANGED:
++        if (canvas->inking || canvas->erasing) window_invalidate_render();   /* canceled */
++        canvas->inking = canvas->erasing = FALSE;
++        canvas->wet_count = 0;
++        break;
++    }
++    if (canvas->base->pointer) canvas->base->pointer( element, msg, x, y );
++}
++
++static void canvas_destroy( struct xaml_element *element )
++{
++    struct ink_canvas *canvas = canvas_from_element( element );
++
++    list_remove( &canvas->entry );
++    if (list_empty( &canvases ) && poll_timer)
++    {
++        KillTimer( NULL, poll_timer );
++        poll_timer = 0;
++    }
++    element->ops = canvas->base;
++    canvas->presenter->lpVtbl->Release( canvas->presenter );
++    free( canvas->wet );
++    free( canvas );
++    if (element->ops->destroy) element->ops->destroy( element );
++}
++
++static struct wine_ink_presenter *presenter_create(void)
++{
++    static const WCHAR name[] = L"Windows.UI.Input.Inking.InkPresenter";
++    struct wine_ink_presenter *presenter = NULL;
++    IActivationFactory *factory;
++    IInspectable *object;
++    HSTRING str;
++    HRESULT hr;
++
++    if (FAILED(WindowsCreateString( name, ARRAY_SIZE(name) - 1, &str ))) return NULL;
++    hr = RoGetActivationFactory( str, &IID_IActivationFactory, (void **)&factory );
++    WindowsDeleteString( str );
++    if (FAILED(hr))
++    {
++        ERR( "no InkPresenter, hr %#lx.\n", hr );
++        return NULL;
++    }
++    if (SUCCEEDED(hr = IActivationFactory_ActivateInstance( factory, &object )))
++    {
++        hr = IInspectable_QueryInterface( object, &IID_IWineInkPresenter, (void **)&presenter );
++        IInspectable_Release( object );
++    }
++    IActivationFactory_Release( factory );
++    return presenter;
++}
++
++/* generic.c: a new InkCanvas */
++void ink_canvas_attach( struct xaml_element *element )
++{
++    struct ink_canvas *canvas;
++
++    if (!(canvas = calloc( 1, sizeof(*canvas) ))) return;
++    if (!(canvas->presenter = presenter_create()))
++    {
++        free( canvas );
++        return;
++    }
++    canvas->element = element;
++    canvas->base = element->ops;
++    canvas->ops = *element->ops;
++    canvas->ops.render = canvas_render;
++    canvas->ops.hit_self = canvas_hit_self;
++    canvas->ops.pointer = canvas_pointer;
++    canvas->ops.destroy = canvas_destroy;
++    canvas->drawn_version = -1;
++    element->ops = &canvas->ops;
++    list_add_tail( &canvases, &canvas->entry );
++    if (!poll_timer) poll_timer = SetTimer( NULL, 0, 100, poll_proc );
++
++    TRACE( "canvas %p, presenter %p.\n", element, canvas->presenter );
++}
++
++/* xbf.c: InkCanvas.InkPresenter, read only */
++IInspectable *ink_canvas_presenter( struct xaml_element *element )
++{
++    IInspectable *object = NULL;
++
++    if (element->ops->render != canvas_render) return NULL;
++    canvas_from_element( element )->presenter->lpVtbl->QueryInterface( canvas_from_element( element )->presenter,
++                                                                       &IID_IInspectable, (void **)&object );
++    return object;
++}
+diff --git a/dlls/windows.ui.xaml/Makefile.in b/dlls/windows.ui.xaml/Makefile.in
+--- a/dlls/windows.ui.xaml/Makefile.in
++++ b/dlls/windows.ui.xaml/Makefile.in
+@@ -49,6 +49,7 @@
+ 	hyperlink.c \
+ 	image.c \
+ 	icon.c \
++	ink_canvas.c \
+ 	items.c \
+ 	listview.c \
+ 	main.c \
+diff --git a/dlls/windows.ui.xaml/private.h b/dlls/windows.ui.xaml/private.h
+--- a/dlls/windows.ui.xaml/private.h
++++ b/dlls/windows.ui.xaml/private.h
+@@ -880,6 +880,10 @@
+ void d2d_fill_color( struct layout_context *ctx, const struct layout_rect *rect, Color c );
+ void d2d_draw_shape( struct layout_context *ctx, const struct layout_rect *rect, const CornerRadius *radius,
+                      BOOL ellipse, IBrush *fill, IBrush *stroke, const Thickness *thickness );
++void draw_ink( struct layout_context *ctx, float x, float y, const struct shape_point *points, UINT32 count,
++               Color color, float width, BOOL square );   /* render.c */
++void ink_canvas_attach( struct xaml_element *element );   /* ink_canvas.c */
++IInspectable *ink_canvas_presenter( struct xaml_element *element );
+ void d2d_draw_lines( struct layout_context *ctx, float x, float y, const struct shape_point *points, UINT32 count,
+                      BOOL closed, IBrush *fill, IBrush *stroke, double thickness );
+ struct text_format;
+diff --git a/dlls/windows.ui.xaml/render.c b/dlls/windows.ui.xaml/render.c
+--- a/dlls/windows.ui.xaml/render.c
++++ b/dlls/windows.ui.xaml/render.c
+@@ -415,6 +415,84 @@
+     ID2D1PathGeometry_Release( geometry );
+ }
+ 
++/* an ink stroke (ink_canvas.c): a line of the pen's width through the points, with round ends and joins, or
++ * square ones for a rectangle pen tip; a single point is a dot */
++void draw_ink( struct layout_context *ctx, float x, float y, const struct shape_point *points, UINT32 count,
++               Color color, float width, BOOL square )
++{
++    if (!count || !color.A || width <= 0) return;
++    if (ctx->rt)
++    {
++        D2D1_STROKE_STYLE_PROPERTIES props = { 0 };
++        ID2D1StrokeStyle *style = NULL;
++        ID2D1PathGeometry *geometry;
++        ID2D1GeometrySink *sink;
++        ID2D1Brush *brush;
++        D2D1_POINT_2F p;
++        UINT32 i;
++
++        if (!(brush = solid( ctx, color ))) return;
++        if (count == 1)
++        {
++            D2D1_ELLIPSE dot = { { x + points[0].x, y + points[0].y }, width / 2, width / 2 };
++            D2D1_RECT_F box = { dot.point.x - width / 2, dot.point.y - width / 2, dot.point.x + width / 2, dot.point.y + width / 2 };
++            if (square) ID2D1RenderTarget_FillRectangle( RT(ctx), &box, brush );
++            else ID2D1RenderTarget_FillEllipse( RT(ctx), &dot, brush );
++            ID2D1Brush_Release( brush );
++            return;
++        }
++        props.startCap = props.endCap = props.dashCap = square ? D2D1_CAP_STYLE_SQUARE : D2D1_CAP_STYLE_ROUND;
++        props.lineJoin = square ? D2D1_LINE_JOIN_MITER : D2D1_LINE_JOIN_ROUND;
++        props.miterLimit = 10;
++        ID2D1Factory_CreateStrokeStyle( factory, &props, NULL, 0, &style );
++        if (SUCCEEDED(ID2D1Factory_CreatePathGeometry( factory, &geometry )))
++        {
++            if (SUCCEEDED(ID2D1PathGeometry_Open( geometry, &sink )))
++            {
++                p.x = x + points[0].x;
++                p.y = y + points[0].y;
++                ID2D1GeometrySink_BeginFigure( sink, p, D2D1_FIGURE_BEGIN_HOLLOW );
++                for (i = 1; i < count; i++)
++                {
++                    p.x = x + points[i].x;
++                    p.y = y + points[i].y;
++                    ID2D1GeometrySink_AddLine( sink, p );
++                }
++                ID2D1GeometrySink_EndFigure( sink, D2D1_FIGURE_END_OPEN );
++                ID2D1GeometrySink_Close( sink );
++                ID2D1GeometrySink_Release( sink );
++                ID2D1RenderTarget_DrawGeometry( RT(ctx), (ID2D1Geometry *)geometry, brush, width, style );
++            }
++            ID2D1PathGeometry_Release( geometry );
++        }
++        if (style) ID2D1StrokeStyle_Release( style );
++        ID2D1Brush_Release( brush );
++    }
++    else
++    {
++        LOGBRUSH lb = { BS_SOLID, RGB( color.R, color.G, color.B ) };
++        HPEN pen = ExtCreatePen( PS_GEOMETRIC | PS_SOLID | (square ? PS_ENDCAP_SQUARE | PS_JOIN_MITER : PS_ENDCAP_ROUND | PS_JOIN_ROUND),
++                                 max( 1, lroundf( width * ctx->scale ) ), &lb, 0, NULL );
++        HGDIOBJ old = SelectObject( ctx->hdc, pen );
++        POINT *pt;
++        UINT32 i;
++
++        if ((pt = malloc( max( count, 2 ) * sizeof(*pt) )))
++        {
++            for (i = 0; i < count; i++)
++            {
++                pt[i].x = lroundf( (x + points[i].x) * ctx->scale );
++                pt[i].y = lroundf( (y + points[i].y) * ctx->scale );
++            }
++            if (count == 1) pt[1] = pt[0];
++            Polyline( ctx->hdc, pt, max( count, 2 ) );
++            free( pt );
++        }
++        SelectObject( ctx->hdc, old );
++        DeleteObject( pen );
++    }
++}
++
+ /* ---- font families: the system's, and fonts in the app's package that markup names ---- */
+ 
+ /* A FontFamily source is a family, a font file in the package with the family in it
+diff --git a/dlls/windows.ui.xaml/xbf.c b/dlls/windows.ui.xaml/xbf.c
+--- a/dlls/windows.ui.xaml/xbf.c
++++ b/dlls/windows.ui.xaml/xbf.c
+@@ -6241,6 +6241,8 @@
+             return value.object;
+         }
+     }
++    if (element && owner && !wcscmp( owner, L"InkCanvas" ) && !wcscmp( name, L"InkPresenter" ))
++        return ink_canvas_presenter( element );
+     return markup_get_value( target, name );
+ }
+ 
