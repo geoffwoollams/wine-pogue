@@ -56,6 +56,9 @@ def needs_stub(m):
     return not is_property(m) and answer_body(m) is None
 
 
+# constructor arguments named differently from their property
+ARG_ALIASES = {'props': 'properties'}
+
 class ObjGen(xgen.Gen):
     static_ifaces = set()
 
@@ -232,7 +235,7 @@ class ObjGen(xgen.Gen):
                         continue
                     sets = []
                     for an, at, af in m['args']:
-                        key = lower.get(an.lower())
+                        key = lower.get(an.lower()) or lower.get(ARG_ALIASES.get(an.lower(), ''))
                         kind = self.prop_kind(at) if at.kind != 'array' else None
                         if not key or kind is None or props[key][1] != kind or (kind == 'VAL' and self.ctype(at) != props[key][2]):
                             sets = None

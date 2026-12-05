@@ -1,0 +1,336 @@
+Subject: windows.devices.enumeration: Report the cameras as video capture device interfaces.
+
+Wine has no kernel streaming drivers, so the cameras qcap finds (/dev/videoN) had no device interfaces and
+DeviceInformation.FindAllAsync(DeviceClass.VideoCapture) found nothing (Windows Camera: "We can't find your
+camera"). They are reported as KSCATEGORY_VIDEO_CAMERA interfaces with names from avicap32, and
+CreateFromIdAsync finds them by id. qcap's v4l2 source also reads its formats with the camera's own frame sizes.
+diff --git a/dlls/qcap/v4l.c b/dlls/qcap/v4l.c
+--- a/dlls/qcap/v4l.c
++++ b/dlls/qcap/v4l.c
+@@ -61,6 +61,12 @@
+ static typeof(ioctl) *video_ioctl = ioctl;
+ static typeof(read) *video_read = read;
+ 
++/* libv4l2 is only dlopen'ed: use it even where the build had no development files for it, since
++ * USB cameras give neither read() nor BGR24 without it */
++#ifndef SONAME_LIBV4L2
++#define SONAME_LIBV4L2 "libv4l2.so.0"
++#endif
++
+ static BOOL video_init(void)
+ {
+ #ifdef SONAME_LIBV4L2
+diff --git a/dlls/windows.devices.enumeration/camera.c b/dlls/windows.devices.enumeration/camera.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.devices.enumeration/camera.c
+@@ -0,0 +1,180 @@
++/* Video capture devices as device interfaces.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++#include "aqs.h"
++
++#include "vfw.h"
++#include "devpkey.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(enumeration);
++
++/* Wine has no kernel streaming drivers, so the cameras (the capture devices avicap32 finds,
++ * /dev/videoN) have no device interfaces. They are reported here as KSCATEGORY_VIDEO_CAMERA
++ * interfaces with ids Windows.Media.Capture can map back to the device:
++ * \\?\WINE_V4L2#VIDEO<n>#0#{e5323777-f976-4f5b-9b55-b94699c46e44}\GLOBAL */
++
++static const GUID camera_classes[] =
++{
++    {0xe5323777, 0xf976, 0x4f5b, {0x9b, 0x55, 0xb9, 0x46, 0x99, 0xc4, 0x6e, 0x44}}, /* KSCATEGORY_VIDEO_CAMERA */
++    {0x65e8773d, 0x8f56, 0x11d0, {0xa3, 0xb9, 0x00, 0xa0, 0xc9, 0x22, 0x31, 0x96}}, /* KSCATEGORY_CAPTURE */
++    {0x6994ad05, 0x93ef, 0x11d0, {0xa3, 0xcc, 0x00, 0xa0, 0xc9, 0x22, 0x31, 0x96}}, /* KSCATEGORY_VIDEO */
++    {0x65e8773e, 0x8f56, 0x11d0, {0xa3, 0xb9, 0x00, 0xa0, 0xc9, 0x22, 0x31, 0x96}}, /* KSCATEGORY_PREVIEW */
++};
++
++#define CAMERA_ID_PREFIX L"\\\\?\\WINE_V4L2#VIDEO"
++#define CAMERA_ID_SUFFIX L"#0#{e5323777-f976-4f5b-9b55-b94699c46e44}\\GLOBAL"
++#define MAX_CAMERAS 10
++
++/* the query asks for one of the camera interface classes */
++BOOL camera_query_matches( DEV_OBJECT_TYPE type, const struct aqs_expr *expr )
++{
++    ULONG i, j;
++
++    if (type != DevObjectTypeDeviceInterface && type != DevObjectTypeDeviceInterfaceDisplay) return FALSE;
++    if (!expr) return FALSE;
++    for (i = 0; i < expr->len; i++)
++    {
++        const DEVPROPERTY *prop = &expr->filters[i].Property;
++
++        if ((expr->filters[i].Operator & DEVPROP_OPERATOR_MASK_EVAL) != DEVPROP_OPERATOR_EQUALS) continue;
++        if (!IsEqualDevPropKey( prop->CompKey.Key, DEVPKEY_DeviceInterface_ClassGuid )) continue;
++        if (prop->Type != DEVPROP_TYPE_GUID || prop->BufferSize != sizeof(GUID) || !prop->Buffer) continue;
++        for (j = 0; j < ARRAY_SIZE(camera_classes); j++)
++            if (IsEqualGUID( prop->Buffer, &camera_classes[j] )) return TRUE;
++    }
++    return FALSE;
++}
++
++/* the /dev/videoN index of a camera id, or -1 */
++int camera_index_from_id( const WCHAR *id )
++{
++    size_t len = wcslen( CAMERA_ID_PREFIX );
++    WCHAR *end;
++    long index;
++
++    if (!id || wcsnicmp( id, CAMERA_ID_PREFIX, len )) return -1;
++    index = wcstol( id + len, &end, 10 );
++    if (end == id + len || index < 0 || index >= MAX_CAMERAS || wcsicmp( end, CAMERA_ID_SUFFIX )) return -1;
++    return index;
++}
++
++static void camera_object_free( DEV_OBJECT *obj )
++{
++    ULONG i;
++
++    for (i = 0; i < obj->cPropertyCount; i++) free( obj->pProperties[i].Buffer );
++    free( (DEVPROPERTY *)obj->pProperties );
++    free( (WCHAR *)obj->pszObjectId );
++}
++
++static BOOL set_prop( DEVPROPERTY *prop, const DEVPROPKEY *key, DEVPROPTYPE type, const void *data, ULONG size )
++{
++    prop->CompKey.Key = *key;
++    prop->CompKey.Store = DEVPROP_STORE_SYSTEM;
++    prop->CompKey.LocaleName = NULL;
++    prop->Type = type;
++    prop->BufferSize = size;
++    if (!(prop->Buffer = malloc( size ))) return FALSE;
++    memcpy( prop->Buffer, data, size );
++    return TRUE;
++}
++
++static BOOL camera_object_init( DEV_OBJECT *obj, int index, const WCHAR *name )
++{
++    static const DEVPROP_BOOLEAN enabled = DEVPROP_TRUE;
++    WCHAR id[128];
++    DEVPROPERTY *props;
++    BOOL ret;
++
++    memset( obj, 0, sizeof(*obj) );
++    swprintf( id, ARRAY_SIZE(id), L"%s%d%s", CAMERA_ID_PREFIX, index, CAMERA_ID_SUFFIX );
++    if (!(obj->pszObjectId = wcsdup( id ))) return FALSE;
++    obj->ObjectType = DevObjectTypeDeviceInterface;
++    if (!(props = calloc( 4, sizeof(*props) ))) goto failed;
++    obj->pProperties = props;
++    ret = set_prop( &props[obj->cPropertyCount++], &DEVPKEY_NAME, DEVPROP_TYPE_STRING, name, (wcslen( name ) + 1) * sizeof(WCHAR) );
++    ret = ret && set_prop( &props[obj->cPropertyCount++], &DEVPKEY_DeviceInterface_FriendlyName, DEVPROP_TYPE_STRING,
++                           name, (wcslen( name ) + 1) * sizeof(WCHAR) );
++    ret = ret && set_prop( &props[obj->cPropertyCount++], &DEVPKEY_DeviceInterface_Enabled, DEVPROP_TYPE_BOOLEAN,
++                           &enabled, sizeof(enabled) );
++    ret = ret && set_prop( &props[obj->cPropertyCount++], &DEVPKEY_DeviceInterface_ClassGuid, DEVPROP_TYPE_GUID,
++                           &camera_classes[0], sizeof(GUID) );
++    if (ret) return TRUE;
++failed:
++    camera_object_free( obj );
++    return FALSE;
++}
++
++/* the name of camera <index>, FALSE if there is none */
++BOOL camera_name( int index, WCHAR *name, UINT size )
++{
++    WCHAR version[64];
++
++    if (index < 0 || index >= MAX_CAMERAS) return FALSE;
++    return capGetDriverDescriptionW( index, name, size, version, ARRAY_SIZE(version) );
++}
++
++HRESULT camera_objects_get( ULONG *count, DEV_OBJECT **objects )
++{
++    DEV_OBJECT *objs;
++    WCHAR name[128];
++    int i;
++
++    *count = 0;
++    *objects = NULL;
++    if (!(objs = calloc( MAX_CAMERAS, sizeof(*objs) ))) return E_OUTOFMEMORY;
++    for (i = 0; i < MAX_CAMERAS; i++)
++    {
++        if (!camera_name( i, name, ARRAY_SIZE(name) )) continue;
++        if (!camera_object_init( &objs[*count], i, name )) continue;
++        TRACE( "camera %d %s as %s\n", i, debugstr_w( name ), debugstr_w( objs[*count].pszObjectId ) );
++        (*count)++;
++    }
++    if (!*count)
++    {
++        free( objs );
++        return S_OK;
++    }
++    *objects = objs;
++    return S_OK;
++}
++
++void camera_objects_free( ULONG count, DEV_OBJECT *objects )
++{
++    ULONG i;
++
++    for (i = 0; i < count; i++) camera_object_free( &objects[i] );
++    free( objects );
++}
++
++/* the camera with that id, for CreateFromIdAsync */
++BOOL camera_object_from_id( const WCHAR *id, DEV_OBJECT *obj )
++{
++    WCHAR name[128];
++    int index;
++
++    if ((index = camera_index_from_id( id )) < 0) return FALSE;
++    if (!camera_name( index, name, ARRAY_SIZE(name) )) return FALSE;
++    return camera_object_init( obj, index, name );
++}
++
++void camera_object_release( DEV_OBJECT *obj )
++{
++    camera_object_free( obj );
++}
+diff --git a/dlls/windows.devices.enumeration/information.c b/dlls/windows.devices.enumeration/information.c
+--- a/dlls/windows.devices.enumeration/information.c
++++ b/dlls/windows.devices.enumeration/information.c
+@@ -393,7 +393,11 @@
+         if (!prop->Buffer) continue;
+         if (IsEqualDevPropKey( prop->CompKey.Key, DEVPKEY_DeviceInterface_Enabled ) && prop->Type == DEVPROP_TYPE_BOOLEAN)
+             impl->enabled = *(DEVPROP_BOOLEAN *)prop->Buffer != DEVPROP_FALSE;
++        /* objects made up here (cameras) carry their name */
++        if (IsEqualDevPropKey( prop->CompKey.Key, DEVPKEY_NAME ) && prop->Type == DEVPROP_TYPE_STRING && !impl->name)
++            WindowsCreateString( prop->Buffer, wcslen( prop->Buffer ), &impl->name );
+     }
++    if (impl->name) return;
+     if (obj->ObjectType == DevObjectTypeDeviceInterface || obj->ObjectType == DevObjectTypeDeviceInterfaceDisplay)
+     {
+         size = sizeof(buffer);
+diff --git a/dlls/windows.devices.enumeration/main.c b/dlls/windows.devices.enumeration/main.c
+--- a/dlls/windows.devices.enumeration/main.c
++++ b/dlls/windows.devices.enumeration/main.c
+@@ -342,12 +342,33 @@
+             IWeakReference_Release( weak );
+             break;
+         case DevQueryStateEnumCompleted:
++        {
++            const struct devquery_params *params = impl_from_IUnknown( watcher->query_params );
++
++            if (camera_query_matches( params->type, params->expr ))
++            {
++                DEV_OBJECT *cameras;
++                ULONG count, i;
++
++                if (SUCCEEDED(camera_objects_get( &count, &cameras )))
++                {
++                    for (i = 0; i < count; i++)
++                    {
++                        IDeviceInformation *info;
++                        if (FAILED(device_information_create( &cameras[i], &info ))) continue;
++                        typed_event_handlers_notify( &watcher->added_handlers, (IInspectable *)iface, (IInspectable *)info );
++                        IDeviceInformation_Release( info );
++                    }
++                    camera_objects_free( count, cameras );
++                }
++            }
+             EnterCriticalSection( &watcher->cs );
+             watcher->status = DeviceWatcherStatus_EnumerationCompleted;
+             LeaveCriticalSection( &watcher->cs );
+ 
+             typed_event_handlers_notify( &watcher->enumerated_handlers, (IInspectable *)iface, NULL );
+             break;
++        }
+         default:
+             FIXME( "Unhandled DEV_QUERY_STATE value: %d\n", action_data->Data.State );
+             break;
+@@ -733,7 +754,13 @@
+     if (!op) return E_POINTER;
+     if (!id || !WindowsGetStringLen( id )) return E_INVALIDARG;
+     obj.pszObjectId = WindowsGetStringRawBuffer( id, NULL );
+-    if (FAILED(hr = device_information_create( &obj, &info ))) return hr;
++    if (camera_object_from_id( obj.pszObjectId, &obj ))
++    {
++        hr = device_information_create( &obj, &info );
++        camera_object_release( &obj );
++    }
++    else hr = device_information_create( &obj, &info );
++    if (FAILED(hr)) return hr;
+     hr = async_operation_inspectable_create( &IID_IAsyncOperation_DeviceInformation, invoker, (IUnknown *)info,
+                                              create_from_id_async, (IAsyncOperation_IInspectable **)op );
+     IDeviceInformation_Release( info );
+@@ -799,6 +826,25 @@
+         }
+     }
+     DevFreeObjects( len, objects );
++    if (SUCCEEDED(hr) && camera_query_matches( params->type, params->expr ))
++    {
++        DEV_OBJECT *cameras;
++        ULONG count;
++
++        if (SUCCEEDED(hr = camera_objects_get( &count, &cameras )))
++        {
++            for (i = 0; i < count && SUCCEEDED(hr); i++)
++            {
++                IDeviceInformation *info;
++                if (SUCCEEDED(hr = device_information_create( &cameras[i], &info )))
++                {
++                    hr = IVector_IInspectable_Append( vector, (IInspectable *)info );
++                    IDeviceInformation_Release( info );
++                }
++            }
++            camera_objects_free( count, cameras );
++        }
++    }
+     if (SUCCEEDED(hr)) hr = IVector_IInspectable_GetView( vector, (void *)&view );
+     IVector_IInspectable_Release( vector );
+     if (FAILED(hr)) return hr;
+diff --git a/dlls/windows.devices.enumeration/Makefile.in b/dlls/windows.devices.enumeration/Makefile.in
+--- a/dlls/windows.devices.enumeration/Makefile.in
++++ b/dlls/windows.devices.enumeration/Makefile.in
+@@ -1,11 +1,12 @@
+ MODULE = windows.devices.enumeration.dll
+-IMPORTS = cfgmgr32 combase propsys uuid
++IMPORTS = avicap32 cfgmgr32 combase propsys uuid
+ SOURCES = \
+ 	access.c \
+ 	aqs.c \
+ 	aqs.y \
+ 	async.c \
+ 	async_private.idl \
++	camera.c \
+ 	classes.idl \
+ 	event_handlers.c \
+ 	information.c \
+diff --git a/dlls/windows.devices.enumeration/private.h b/dlls/windows.devices.enumeration/private.h
+--- a/dlls/windows.devices.enumeration/private.h
++++ b/dlls/windows.devices.enumeration/private.h
+@@ -71,6 +71,15 @@
+ extern HRESULT vector_create( const struct vector_iids *iids, void **out );
+ extern HRESULT device_information_create( const DEV_OBJECT *obj, IDeviceInformation **info );
+ 
++struct aqs_expr;
++extern BOOL camera_query_matches( DEV_OBJECT_TYPE type, const struct aqs_expr *expr );
++extern int camera_index_from_id( const WCHAR *id );
++extern BOOL camera_name( int index, WCHAR *name, UINT size );
++extern HRESULT camera_objects_get( ULONG *count, DEV_OBJECT **objects );
++extern void camera_objects_free( ULONG count, DEV_OBJECT *objects );
++extern BOOL camera_object_from_id( const WCHAR *id, DEV_OBJECT *obj );
++extern void camera_object_release( DEV_OBJECT *obj );
++
+ #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
+     static inline impl_type *impl_from( iface_type *iface )                                        \
+     {                                                                                              \
