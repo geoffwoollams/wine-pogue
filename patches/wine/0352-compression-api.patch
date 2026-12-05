@@ -1,0 +1,3280 @@
+Subject: ntdll, cabinet: The Compression API, Xpress and Xpress Huffman, LZNT1 compression.
+
+cabinet's Compression API (compressapi.h) was a stub that copied its input: Paint 3D keeps its 3.8 MB of shaders
+MSZIP-compressed in FreshPaint.Model.CX.dll and got them back as zeros, which DXVK refused ("Invalid shader model").
+
+- cabinet: CreateCompressor/CreateDecompressor, Compress/Decompress, Set/Query/Reset*Information and Close for all of
+  Windows' algorithms: NULL, MSZIP (zlib, 32 KB blocks sharing their history), XPRESS and XPRESS_HUFF (through ntdll,
+  one block) and LZMS (lzms.c: range coded decisions, adaptive Huffman codes, the x86 filter; 64 KB blocks), in
+  buffer mode (Windows' 24-byte header with its CRC byte, a stored block where compressing doesn't help) and raw
+  mode. Sizes asked for, block sizes, levels and errors are Windows', from Windows' own cabinet.dll; Windows decodes
+  what this writes, and the other way round (LZMS's raw output is byte for byte Windows').
+- ntdll: RtlCompressBuffer and RtlDecompressBuffer(Ex, Ex2), RtlDecompressFragmentEx for COMPRESSION_FORMAT_XPRESS and
+  XPRESS_HUFF as [MS-XCA] describes them, and LZNT1 compression that compresses (it stored before);
+  RtlGetCompressionWorkSpaceSize for all three.
+- compressapi.h: COMPRESS_ALGORITHM_INVALID is 0 and NULL 1, as in Windows' SDK; COMPRESS_RAW and the information
+  classes.
+- Tests: cabinet/tests/compressapi.c (2500 checks, which Windows' cabinet.dll passes too) and [MS-XCA]'s examples in
+  ntdll/tests/rtl.c.
+
+diff --git a/dlls/cabinet/cabinet.spec b/dlls/cabinet/cabinet.spec
+--- a/dlls/cabinet/cabinet.spec
++++ b/dlls/cabinet/cabinet.spec
+@@ -13,8 +13,14 @@
+ 23 cdecl FDIDestroy(long)
+ 24 cdecl FDITruncateCabinet(long ptr long)
+ 30 stdcall CreateCompressor(long ptr ptr)
++31 stdcall SetCompressorInformation(ptr long ptr long)
++32 stdcall QueryCompressorInformation(ptr long ptr long)
+ 33 stdcall Compress(ptr ptr long ptr long ptr)
++34 stdcall ResetCompressor(ptr)
+ 35 stdcall CloseCompressor(ptr)
+ 40 stdcall CreateDecompressor(long ptr ptr)
++41 stdcall SetDecompressorInformation(ptr long ptr long)
++42 stdcall QueryDecompressorInformation(ptr long ptr long)
+ 43 stdcall Decompress(ptr ptr long ptr long ptr)
++44 stdcall ResetDecompressor(ptr)
+ 45 stdcall CloseDecompressor(ptr)
+diff --git a/dlls/cabinet/compressapi.c b/dlls/cabinet/compressapi.c
+--- a/dlls/cabinet/compressapi.c
++++ b/dlls/cabinet/compressapi.c
+@@ -2,6 +2,7 @@
+  * Compression API
+  *
+  * Copyright 2026 Chris Kadar
++ * Copyright 2026 wine-uwp contributors
+  *
+  * This library is free software; you can redistribute it and/or
+  * modify it under the terms of the GNU Lesser General Public
+@@ -18,46 +19,584 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
++/* Compress and Decompress work in one of two modes:
++ *
++ * - buffer mode (the default): the data is cut into blocks, each compressed on its own (MSZIP blocks share their
++ *   history), after a 24-byte header: the signature 0x0a51e5c0, the header's size (0x18), a zero byte, the low byte of
++ *   the CRC-32 of the header without that byte, the algorithm, the uncompressed size (64 bits) and the block size (64
++ *   bits, at most the uncompressed size). Each block is its compressed size (32 bits) and its data; a block that
++ *   doesn't get smaller is stored as it is, its size then being its uncompressed size.
++ * - raw mode (COMPRESS_RAW): one block of at most the block size, nothing around it; the decompressor needs to know
++ *   the uncompressed size.
++ *
++ * MSZIP is "CK" and a deflate stream, in 32 KB blocks; XPRESS and XPRESS_HUFF are ntdll's
++ * COMPRESSION_FORMAT_XPRESS(_HUFF), in one block; LZMS (lzms.c) has 64 KB blocks unless set otherwise; NULL stores. */
++
++#include <stdarg.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++#include "ddk/ntifs.h"
+ #include "compressapi.h"
++#include "zlib.h"
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(cabinet);
+ 
++extern BOOL lzms_decompress( const BYTE *src, SIZE_T src_size, BYTE *dst, SIZE_T dst_size );
++extern SIZE_T lzms_compress( const BYTE *src, SIZE_T src_size, BYTE *dst, SIZE_T dst_size, unsigned int depth );
++
++#define HEADER_SIGNATURE  0x0a51e5c0
++#define HEADER_SIZE       24
++#define MSZIP_WINDOW      0x8000
++
++struct codec
++{
++    DWORD magic;
++    DWORD algorithm;     /* COMPRESS_ALGORITHM_* */
++    BOOL raw;
++    BOOL decompressor;
++    COMPRESS_ALLOCATION_ROUTINES routines;
++    DWORD block_size;
++    DWORD level;
++};
++
++#define COMPRESSOR_MAGIC    0x434d5043  /* "CPMC" */
++#define DECOMPRESSOR_MAGIC  0x444d5043  /* "CPMD" */
++
++static void * CALLBACK default_allocate( void *context, SIZE_T size )
++{
++    return malloc( size );
++}
++
++static void CALLBACK default_free( void *context, void *ptr )
++{
++    free( ptr );
++}
++
++/* 0: the whole data is one block */
++static DWORD default_block_size( DWORD algorithm )
++{
++    switch (algorithm)
++    {
++    case COMPRESS_ALGORITHM_MSZIP: return 0x8000;
++    case COMPRESS_ALGORITHM_LZMS: return 0x10000;
++    default: return 0;
++    }
++}
++
++static BOOL create_codec( DWORD algorithm, COMPRESS_ALLOCATION_ROUTINES *routines, BOOL decompressor, void **handle )
++{
++    DWORD algo = algorithm & ~COMPRESS_RAW;
++    COMPRESS_ALLOCATION_ROUTINES own = { default_allocate, default_free, NULL };
++    struct codec *codec;
++
++    if (!handle)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    *handle = NULL;
++    if (algo < COMPRESS_ALGORITHM_NULL || algo > COMPRESS_ALGORITHM_LZMS || (algorithm & ~(COMPRESS_RAW | 0xff)))
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    if (routines && (!routines->Allocate || !routines->Free))
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    if (!routines) routines = &own;
++    if (!(codec = routines->Allocate( routines->UserContext, sizeof(*codec) )))
++    {
++        SetLastError( ERROR_NOT_ENOUGH_MEMORY );
++        return FALSE;
++    }
++    codec->magic = decompressor ? DECOMPRESSOR_MAGIC : COMPRESSOR_MAGIC;
++    codec->algorithm = algo;
++    codec->raw = !!(algorithm & COMPRESS_RAW);
++    codec->decompressor = decompressor;
++    codec->routines = *routines;
++    codec->block_size = default_block_size( algo );
++    codec->level = 0;
++    *handle = codec;
++    TRACE( "algorithm %#lx -> %p.\n", algorithm, codec );
++    return TRUE;
++}
++
++static struct codec *get_codec( void *handle, BOOL decompressor )
++{
++    struct codec *codec = handle;
++
++    if (!codec || codec->magic != (decompressor ? DECOMPRESSOR_MAGIC : COMPRESSOR_MAGIC))
++    {
++        SetLastError( ERROR_INVALID_HANDLE );
++        return NULL;
++    }
++    return codec;
++}
++
++static BOOL close_codec( void *handle, BOOL decompressor )
++{
++    struct codec *codec = get_codec( handle, decompressor );
++
++    if (!codec) return FALSE;
++    codec->magic = 0;
++    codec->routines.Free( codec->routines.UserContext, codec );
++    return TRUE;
++}
++
++/* Windows has a block size only for LZMS (64 KB or more) and a level only for XPRESS and XPRESS_HUFF (0 or 1, the
++ * most compression); the rest are ERROR_UNSUPPORTED_TYPE, decompressors having neither */
++static BOOL set_info( void *handle, BOOL decompressor, COMPRESS_INFORMATION_CLASS info, const void *buffer, SIZE_T size )
++{
++    struct codec *codec = get_codec( handle, decompressor );
++    DWORD value;
++
++    if (!codec) return FALSE;
++    if (!buffer || size < sizeof(DWORD))
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    value = *(const DWORD *)buffer;
++    if (!decompressor && info == COMPRESS_INFORMATION_CLASS_BLOCK_SIZE && codec->algorithm == COMPRESS_ALGORITHM_LZMS)
++    {
++        if (value < 0x10000 || value > 0x40000000)
++        {
++            SetLastError( ERROR_INVALID_DATA );
++            return FALSE;
++        }
++        codec->block_size = value;
++        return TRUE;
++    }
++    if (!decompressor && info == COMPRESS_INFORMATION_CLASS_LEVEL && (codec->algorithm == COMPRESS_ALGORITHM_XPRESS ||
++        codec->algorithm == COMPRESS_ALGORITHM_XPRESS_HUFF))
++    {
++        if (value > 1)
++        {
++            SetLastError( ERROR_INVALID_DATA );
++            return FALSE;
++        }
++        codec->level = value;
++        return TRUE;
++    }
++    SetLastError( ERROR_UNSUPPORTED_TYPE );
++    return FALSE;
++}
++
++static BOOL query_info( void *handle, BOOL decompressor, COMPRESS_INFORMATION_CLASS info, void *buffer, SIZE_T size )
++{
++    struct codec *codec = get_codec( handle, decompressor );
++
++    if (!codec) return FALSE;
++    if (!buffer || size < sizeof(DWORD))
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    if (!decompressor && info == COMPRESS_INFORMATION_CLASS_BLOCK_SIZE && codec->algorithm == COMPRESS_ALGORITHM_LZMS)
++    {
++        *(DWORD *)buffer = codec->block_size;
++        return TRUE;
++    }
++    if (!decompressor && info == COMPRESS_INFORMATION_CLASS_LEVEL && (codec->algorithm == COMPRESS_ALGORITHM_XPRESS ||
++        codec->algorithm == COMPRESS_ALGORITHM_XPRESS_HUFF))
++    {
++        *(DWORD *)buffer = codec->level;
++        return TRUE;
++    }
++    SetLastError( ERROR_UNSUPPORTED_TYPE );
++    return FALSE;
++}
++
++/* the algorithms, one block each */
++
++static USHORT xpress_format( const struct codec *codec )
++{
++    USHORT format = codec->algorithm == COMPRESS_ALGORITHM_XPRESS ? COMPRESSION_FORMAT_XPRESS
++                                                                   : COMPRESSION_FORMAT_XPRESS_HUFF;
++    return format | (codec->level ? COMPRESSION_ENGINE_MAXIMUM : COMPRESSION_ENGINE_STANDARD);
++}
++
++/* Wine's zlib leaves allocation to its callers */
++static void *zlib_alloc( void *opaque, unsigned int items, unsigned int size )
++{
++    return calloc( items, size );
++}
++
++static void zlib_free( void *opaque, void *ptr )
++{
++    free( ptr );
++}
++
++/* MSZIP: "CK" and a raw deflate stream whose history is the data before it (history, history_size) */
++static SIZE_T mszip_compress( const BYTE *history, SIZE_T history_size, const BYTE *src, SIZE_T src_size,
++                              BYTE *dst, SIZE_T dst_size, int level )
++{
++    z_stream stream = { .zalloc = zlib_alloc, .zfree = zlib_free };
++    SIZE_T size = 0;
++
++    if (dst_size < 2) return 0;
++    if (deflateInit2( &stream, level, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY ) != Z_OK) return 0;
++    if (history_size)
++    {
++        if (history_size > MSZIP_WINDOW) { history += history_size - MSZIP_WINDOW; history_size = MSZIP_WINDOW; }
++        deflateSetDictionary( &stream, history, history_size );
++    }
++    dst[0] = 'C';
++    dst[1] = 'K';
++    stream.next_in = (BYTE *)src;
++    stream.avail_in = src_size;
++    stream.next_out = dst + 2;
++    stream.avail_out = dst_size - 2;
++    if (deflate( &stream, Z_FINISH ) == Z_STREAM_END) size = stream.total_out + 2;
++    deflateEnd( &stream );
++    return size;
++}
++
++/* returns the bytes written to dst, or -1 for invalid data */
++static SSIZE_T mszip_decompress( const BYTE *history, SIZE_T history_size, const BYTE *src, SIZE_T src_size,
++                                 BYTE *dst, SIZE_T dst_size, SIZE_T *used )
++{
++    z_stream stream = { .zalloc = zlib_alloc, .zfree = zlib_free };
++    SSIZE_T ret = -1;
++    int err;
++
++    if (src_size < 2 || src[0] != 'C' || src[1] != 'K') return -1;
++    if (inflateInit2( &stream, -15 ) != Z_OK) return -1;
++    if (history_size)
++    {
++        if (history_size > MSZIP_WINDOW) { history += history_size - MSZIP_WINDOW; history_size = MSZIP_WINDOW; }
++        inflateSetDictionary( &stream, history, history_size );
++    }
++    stream.next_in = (BYTE *)src + 2;
++    stream.avail_in = src_size - 2;
++    stream.next_out = dst;
++    stream.avail_out = dst_size;
++    err = inflate( &stream, Z_FINISH );
++    if (err == Z_STREAM_END || (err == Z_BUF_ERROR && !stream.avail_out))
++    {
++        ret = stream.total_out;
++        if (used) *used = stream.total_in + 2;
++    }
++    inflateEnd( &stream );
++    return ret;
++}
++
++/* compresses one block; returns its size, or 0 if it doesn't get smaller or doesn't fit */
++static SIZE_T compress_block( const struct codec *codec, const BYTE *base, const BYTE *src, SIZE_T src_size,
++                              BYTE *dst, SIZE_T dst_size )
++{
++    ULONG size;
++
++    switch (codec->algorithm)
++    {
++    case COMPRESS_ALGORITHM_MSZIP:
++        return mszip_compress( base, src - base, src, src_size, dst, dst_size,
++                               codec->level ? Z_BEST_COMPRESSION : Z_DEFAULT_COMPRESSION );
++    case COMPRESS_ALGORITHM_XPRESS:
++    case COMPRESS_ALGORITHM_XPRESS_HUFF:
++        if (RtlCompressBuffer( xpress_format( codec ), (BYTE *)src, src_size, dst, dst_size, 0x1000, &size, NULL ))
++            return 0;
++        return size < src_size ? size : 0;
++    case COMPRESS_ALGORITHM_LZMS:
++        return lzms_compress( src, src_size, dst, dst_size, 32 );
++    }
++    return 0;   /* NULL: stored */
++}
++
++static BOOL decompress_block( const struct codec *codec, const BYTE *base, const BYTE *src, SIZE_T src_size,
++                              BYTE *dst, SIZE_T dst_size, SIZE_T *written )
++{
++    ULONG size;
++
++    switch (codec->algorithm)
++    {
++    case COMPRESS_ALGORITHM_MSZIP:
++    {
++        SIZE_T used, total = 0;
++        SSIZE_T ret;
++
++        /* one or more "CK" streams */
++        while (src_size && total < dst_size)
++        {
++            if ((ret = mszip_decompress( base, dst + total - base, src, src_size, dst + total, dst_size - total,
++                                         &used )) < 0)
++                return FALSE;
++            total += ret;
++            src += used;
++            src_size -= used;
++            if (!ret) break;
++        }
++        *written = total;
++        return TRUE;
++    }
++    case COMPRESS_ALGORITHM_XPRESS:
++    case COMPRESS_ALGORITHM_XPRESS_HUFF:
++        if (src_size == dst_size)   /* stored */
++        {
++            memcpy( dst, src, dst_size );
++            *written = dst_size;
++            return TRUE;
++        }
++        if (RtlDecompressBufferEx( xpress_format( codec ), dst, dst_size, (BYTE *)src, src_size, &size, NULL ))
++            return FALSE;
++        *written = size;
++        return TRUE;
++    case COMPRESS_ALGORITHM_LZMS:
++        if (!lzms_decompress( src, src_size, dst, dst_size )) return FALSE;
++        *written = dst_size;
++        return TRUE;
++    case COMPRESS_ALGORITHM_NULL:
++        if (src_size > dst_size) return FALSE;
++        memcpy( dst, src, src_size );
++        *written = src_size;
++        return TRUE;
++    }
++    return FALSE;
++}
++
++/* what Windows asks for: MSZIP blocks may grow by 20 bytes, LZMS ones by 8, and 8 more */
++static SIZE_T compressed_bound( const struct codec *codec, SIZE_T size )
++{
++    SIZE_T blocks = codec->block_size ? (size + codec->block_size - 1) / codec->block_size : 1;
++
++    if (codec->raw) return codec->algorithm == COMPRESS_ALGORITHM_MSZIP ? size + 12 : size;
++    switch (codec->algorithm)
++    {
++    case COMPRESS_ALGORITHM_MSZIP: return size + HEADER_SIZE + 8 + 20 * blocks;
++    case COMPRESS_ALGORITHM_LZMS: return size + HEADER_SIZE + 8 + 8 * blocks;
++    default: return size + HEADER_SIZE + 16;
++    }
++}
++
++static void write_header( BYTE *dst, DWORD algorithm, ULONGLONG size, ULONGLONG block_size )
++{
++    BYTE crc_data[HEADER_SIZE - 1];
++
++    dst[0] = 0x0a; dst[1] = 0x51; dst[2] = 0xe5; dst[3] = 0xc0;
++    dst[4] = HEADER_SIZE;
++    dst[5] = 0;
++    dst[7] = algorithm;
++    memcpy( dst + 8, &size, 8 );
++    memcpy( dst + 16, &block_size, 8 );
++    memcpy( crc_data, dst, 6 );
++    memcpy( crc_data + 6, dst + 7, HEADER_SIZE - 7 );
++    dst[6] = crc32( 0, crc_data, sizeof(crc_data) );
++}
++
++static BOOL read_header( const BYTE *src, SIZE_T size, DWORD algorithm, ULONGLONG *data_size, ULONGLONG *block_size )
++{
++    BYTE crc_data[HEADER_SIZE - 1];
++
++    if (size < HEADER_SIZE || src[0] != 0x0a || src[1] != 0x51 || src[2] != 0xe5 || src[3] != 0xc0) return FALSE;
++    if (src[4] != HEADER_SIZE || src[7] != algorithm) return FALSE;
++    memcpy( crc_data, src, 6 );
++    memcpy( crc_data + 6, src + 7, HEADER_SIZE - 7 );
++    if (src[6] != (BYTE)crc32( 0, crc_data, sizeof(crc_data) )) return FALSE;
++    memcpy( data_size, src + 8, 8 );
++    memcpy( block_size, src + 16, 8 );
++    return TRUE;
++}
++
++/* the most a raw block can hold, 0 for no limit */
++static SIZE_T raw_limit( const struct codec *codec )
++{
++    switch (codec->algorithm)
++    {
++    case COMPRESS_ALGORITHM_MSZIP: return 0x8000;
++    case COMPRESS_ALGORITHM_LZMS: return codec->block_size;
++    default: return 0;
++    }
++}
++
++static BOOL compress_data( struct codec *codec, const BYTE *src, SIZE_T src_size, BYTE *dst, SIZE_T dst_size,
++                           SIZE_T *written )
++{
++    SIZE_T out, in, block, size, limit, bound, dummy;
++
++    if (!written) written = &dummy;
++    if (!src || !src_size)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    if (codec->raw && (limit = raw_limit( codec )) && src_size > limit)
++    {
++        *written = limit;
++        SetLastError( ERROR_BUFFER_OVERFLOW );
++        return FALSE;
++    }
++    bound = compressed_bound( codec, src_size );
++    if (!dst || !dst_size) goto too_small;
++
++    if (codec->raw)
++    {
++        /* MSZIP always writes a deflate stream; the others store what doesn't get smaller */
++        if (!(size = compress_block( codec, src, src, src_size, dst, dst_size )))
++        {
++            if (codec->algorithm == COMPRESS_ALGORITHM_MSZIP || dst_size < src_size) goto too_small;
++            memcpy( dst, src, src_size );
++            size = src_size;
++        }
++        *written = size;
++        return TRUE;
++    }
++
++    if (dst_size < HEADER_SIZE) goto too_small;
++    block = codec->block_size ? min( (SIZE_T)codec->block_size, src_size ) : src_size;
++    write_header( dst, codec->algorithm, src_size, block );
++    for (in = 0, out = HEADER_SIZE; in < src_size; in += size)
++    {
++        DWORD chunk;
++
++        size = min( block, src_size - in );
++        if (dst_size - out < 4) goto too_small;
++        if (!(chunk = compress_block( codec, src, src + in, size, dst + out + 4, dst_size - out - 4 )))
++        {
++            if (codec->algorithm == COMPRESS_ALGORITHM_MSZIP || dst_size - out - 4 < size) goto too_small;
++            memcpy( dst + out + 4, src + in, size );
++            chunk = size;
++        }
++        memcpy( dst + out, &chunk, 4 );
++        out += 4 + chunk;
++    }
++    *written = out;
++    return TRUE;
++
++too_small:
++    *written = bound;
++    SetLastError( ERROR_INSUFFICIENT_BUFFER );
++    return FALSE;
++}
++
++static BOOL decompress_data( struct codec *codec, const BYTE *src, SIZE_T src_size, BYTE *dst, SIZE_T dst_size,
++                             SIZE_T *written )
++{
++    ULONGLONG data_size, block_size;
++    SIZE_T in, out, size, got;
++
++    if (!src || !src_size)
++    {
++        SetLastError( ERROR_INSUFFICIENT_BUFFER );
++        return FALSE;
++    }
++
++    if (codec->raw)
++    {
++        if (!dst || !dst_size)
++        {
++            if (written) *written = 0;
++            SetLastError( ERROR_INSUFFICIENT_BUFFER );
++            return FALSE;
++        }
++        if (!decompress_block( codec, dst, src, src_size, dst, dst_size, &got ))
++        {
++            SetLastError( ERROR_BAD_COMPRESSION_BUFFER );
++            return FALSE;
++        }
++        if (written) *written = got;
++        return TRUE;
++    }
++
++    if (!read_header( src, src_size, codec->algorithm, &data_size, &block_size ) ||
++        (data_size && !block_size) || block_size > 0x40000000)
++    {
++        SetLastError( ERROR_BAD_COMPRESSION_BUFFER );
++        return FALSE;
++    }
++    if (written) *written = data_size;
++    if (!dst || dst_size < data_size)
++    {
++        SetLastError( ERROR_INSUFFICIENT_BUFFER );
++        return FALSE;
++    }
++    for (in = HEADER_SIZE, out = 0; out < data_size; out += size)
++    {
++        DWORD chunk;
++
++        size = min( block_size, data_size - out );
++        if (src_size - in < 4) goto bad;
++        memcpy( &chunk, src + in, 4 );
++        in += 4;
++        if (chunk > src_size - in) goto bad;
++        if (chunk == size && codec->algorithm != COMPRESS_ALGORITHM_MSZIP)
++            memcpy( dst + out, src + in, size );
++        else if (!decompress_block( codec, dst, src + in, chunk, dst + out, size, &got ) || got != size)
++            goto bad;
++        in += chunk;
++    }
++    return TRUE;
++
++bad:
++    SetLastError( ERROR_BAD_COMPRESSION_BUFFER );
++    return FALSE;
++}
++
+ /***********************************************************************
+  *		CreateCompressor (CABINET.30)
+  */
+ BOOL WINAPI CreateCompressor( DWORD algorithm, COMPRESS_ALLOCATION_ROUTINES *routines, COMPRESSOR_HANDLE *handle )
+ {
+-    FIXME("algo (%lu) stub\n", algorithm);
+-    return TRUE;
++    return create_codec( algorithm, routines, FALSE, (void **)handle );
++}
++
++/***********************************************************************
++ *		SetCompressorInformation (CABINET.31)
++ */
++BOOL WINAPI SetCompressorInformation( COMPRESSOR_HANDLE handle, COMPRESS_INFORMATION_CLASS info, const VOID *buffer,
++                                      SIZE_T size )
++{
++    TRACE( "%p, %u, %p, %Iu.\n", handle, info, buffer, size );
++    return set_info( handle, FALSE, info, buffer, size );
++}
++
++/***********************************************************************
++ *		QueryCompressorInformation (CABINET.32)
++ */
++BOOL WINAPI QueryCompressorInformation( COMPRESSOR_HANDLE handle, COMPRESS_INFORMATION_CLASS info, VOID *buffer,
++                                        SIZE_T size )
++{
++    TRACE( "%p, %u, %p, %Iu.\n", handle, info, buffer, size );
++    return query_info( handle, FALSE, info, buffer, size );
+ }
+ 
+ /***********************************************************************
+  *		Compress (CABINET.33)
+  */
+-BOOL WINAPI Compress( COMPRESSOR_HANDLE handle, const VOID *data, SIZE_T data_size,
+-                      VOID *buffer, SIZE_T buffer_size, SIZE_T *compressed_data_size )
++BOOL WINAPI Compress( COMPRESSOR_HANDLE handle, const VOID *data, SIZE_T data_size, VOID *buffer,
++                      SIZE_T buffer_size, SIZE_T *compressed_data_size )
+ {
+-    FIXME("stub\n");
++    struct codec *codec = get_codec( handle, FALSE );
+ 
+-    *compressed_data_size = data_size;
++    TRACE( "%p, %p, %Iu, %p, %Iu, %p.\n", handle, data, data_size, buffer, buffer_size, compressed_data_size );
++    if (!codec) return FALSE;
++    return compress_data( codec, data, data_size, buffer, buffer_size, compressed_data_size );
++}
+ 
+-    if( buffer_size < data_size )
+-    {
+-        SetLastError( ERROR_INSUFFICIENT_BUFFER );
+-        return FALSE;
+-    }
+-    memcpy(buffer, data, data_size);
+-    return TRUE;
++/***********************************************************************
++ *		ResetCompressor (CABINET.34)
++ */
++BOOL WINAPI ResetCompressor( COMPRESSOR_HANDLE handle )
++{
++    TRACE( "%p.\n", handle );
++    return get_codec( handle, FALSE ) != NULL;
+ }
+ 
+ /***********************************************************************
+- *		CloseCompressor  (CABINET.35)
++ *		CloseCompressor (CABINET.35)
+  */
+ BOOL WINAPI CloseCompressor( COMPRESSOR_HANDLE handle )
+ {
+-    FIXME("stub\n");
+-    return TRUE;
++    TRACE( "%p.\n", handle );
++    return close_codec( handle, FALSE );
+ }
+ 
+ /***********************************************************************
+@@ -65,34 +604,56 @@
+  */
+ BOOL WINAPI CreateDecompressor( DWORD algorithm, COMPRESS_ALLOCATION_ROUTINES *routines, DECOMPRESSOR_HANDLE *handle )
+ {
+-    FIXME("algo (%lu) stub\n", algorithm);
+-    return TRUE;
++    return create_codec( algorithm, routines, TRUE, (void **)handle );
++}
++
++/***********************************************************************
++ *		SetDecompressorInformation (CABINET.41)
++ */
++BOOL WINAPI SetDecompressorInformation( DECOMPRESSOR_HANDLE handle, COMPRESS_INFORMATION_CLASS info,
++                                        const VOID *buffer, SIZE_T size )
++{
++    TRACE( "%p, %u, %p, %Iu.\n", handle, info, buffer, size );
++    return set_info( handle, TRUE, info, buffer, size );
++}
++
++/***********************************************************************
++ *		QueryDecompressorInformation (CABINET.42)
++ */
++BOOL WINAPI QueryDecompressorInformation( DECOMPRESSOR_HANDLE handle, COMPRESS_INFORMATION_CLASS info, VOID *buffer,
++                                          SIZE_T size )
++{
++    TRACE( "%p, %u, %p, %Iu.\n", handle, info, buffer, size );
++    return query_info( handle, TRUE, info, buffer, size );
+ }
+ 
+ /***********************************************************************
+  *		Decompress (CABINET.43)
+  */
+-BOOL WINAPI Decompress( DECOMPRESSOR_HANDLE handle, const VOID *data, SIZE_T data_size,
+-                        VOID *buffer, SIZE_T buffer_size, SIZE_T *decompressed_data_size)
++BOOL WINAPI Decompress( DECOMPRESSOR_HANDLE handle, const VOID *data, SIZE_T data_size, VOID *buffer,
++                        SIZE_T buffer_size, SIZE_T *decompressed_data_size )
+ {
+-    FIXME("stub\n");
++    struct codec *codec = get_codec( handle, TRUE );
+ 
+-    *decompressed_data_size = data_size;
++    TRACE( "%p, %p, %Iu, %p, %Iu, %p.\n", handle, data, data_size, buffer, buffer_size, decompressed_data_size );
++    if (!codec) return FALSE;
++    return decompress_data( codec, data, data_size, buffer, buffer_size, decompressed_data_size );
++}
+ 
+-    if( buffer_size < data_size )
+-    {
+-        SetLastError( ERROR_INSUFFICIENT_BUFFER );
+-        return FALSE;
+-    }
+-    memcpy(buffer, data, data_size);
+-    return TRUE;
++/***********************************************************************
++ *		ResetDecompressor (CABINET.44)
++ */
++BOOL WINAPI ResetDecompressor( DECOMPRESSOR_HANDLE handle )
++{
++    TRACE( "%p.\n", handle );
++    return get_codec( handle, TRUE ) != NULL;
+ }
+ 
+ /***********************************************************************
+- *		CloseCompressor  (CABINET.45)
++ *		CloseDecompressor (CABINET.45)
+  */
+ BOOL WINAPI CloseDecompressor( DECOMPRESSOR_HANDLE handle )
+ {
+-    FIXME("stub\n");
+-    return TRUE;
++    TRACE( "%p.\n", handle );
++    return close_codec( handle, TRUE );
+ }
+diff --git a/dlls/cabinet/lzms.c b/dlls/cabinet/lzms.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/cabinet/lzms.c
+@@ -0,0 +1,874 @@
++/*
++ * LZMS, the Compression API's COMPRESS_ALGORITHM_LZMS
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* An LZMS block is a sequence of literals, LZ matches and delta matches. Which of these comes next, and whether a
++ * match repeats a recent offset, is range coded with adaptive probabilities, from 16-bit words at the start of the
++ * block; the literals, offset and length slots are adaptive Huffman codes, rebuilt every few hundred symbols, read
++ * with their extra bits from 16-bit words at the end of the block, backwards. x86 code is filtered first: relative
++ * call and RIP-relative targets near each other are made absolute, which makes them repeat. */
++
++#include <stdarg.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(cabinet);
++
++#define NUM_LITERAL_SYMS      256
++#define NUM_LENGTH_SYMS       54
++#define NUM_DELTA_POWER_SYMS  8
++#define MAX_OFFSET_SYMS       799
++#define MAX_CODEWORD_LEN      15
++#define NUM_REPS              3
++
++#define NUM_MAIN_PROBS        16
++#define NUM_MATCH_PROBS       32
++#define NUM_LZ_PROBS          64
++#define NUM_REP_PROBS         64
++#define NUM_DELTA_PROBS       64
++#define PROB_BITS             6
++#define PROB_DENOMINATOR      (1 << PROB_BITS)
++#define INITIAL_PROBABILITY   48
++#define INITIAL_RECENT_BITS   0x0000000055555555ull
++
++#define X86_ID_WINDOW_SIZE    65535
++#define X86_MAX_TRANSLATION   1023
++
++/* slots: offsets and lengths are a slot (a Huffman symbol) plus extra bits; each slot covers 2^extra values */
++
++static const BYTE offset_extra_runs[][2] =   /* extra bits, number of slots */
++{
++    { 0, 8 }, { 2, 9 }, { 3, 7 }, { 4, 10 }, { 5, 15 }, { 6, 15 }, { 7, 20 }, { 8, 20 }, { 9, 30 }, { 10, 33 },
++    { 11, 40 }, { 12, 42 }, { 13, 45 }, { 14, 60 }, { 15, 73 }, { 16, 80 }, { 17, 85 }, { 18, 95 }, { 19, 105 },
++    { 20, 6 }, { 30, 1 },
++};
++
++static const BYTE length_extra[NUM_LENGTH_SYMS] =
++{
++    0, 0, 0, 0, 0, 0, 0, 0,  0, 0, 0, 0, 0, 0, 0, 0,  0, 0, 0, 0, 0, 0, 0, 0,  0, 0, 1, 1, 1, 1, 2, 2,
++    2, 2, 2, 2, 3, 3, 3, 3,  4, 4, 4, 4, 4, 5, 5, 6,  7, 8, 9, 10, 16, 30,
++};
++
++static ULONG offset_base[MAX_OFFSET_SYMS + 1], length_base[NUM_LENGTH_SYMS + 1];
++static BYTE offset_extra[MAX_OFFSET_SYMS];
++
++static BOOL WINAPI init_slots( INIT_ONCE *once, void *param, void **context )
++{
++    unsigned int i, j, slot = 0;
++    ULONG base = 1;
++
++    for (i = 0; i < ARRAY_SIZE(offset_extra_runs); i++)
++        for (j = 0; j < offset_extra_runs[i][1]; j++)
++        {
++            offset_base[slot] = base;
++            offset_extra[slot++] = offset_extra_runs[i][0];
++            base += 1u << offset_extra_runs[i][0];
++        }
++    offset_base[slot] = base;
++    for (base = 1, slot = 0; slot < NUM_LENGTH_SYMS; slot++)
++    {
++        length_base[slot] = base;
++        base += 1u << length_extra[slot];
++    }
++    length_base[slot] = base;
++    return TRUE;
++}
++
++static INIT_ONCE slots_once = INIT_ONCE_STATIC_INIT;
++
++static unsigned int find_slot( const ULONG *bases, unsigned int count, ULONG value )
++{
++    unsigned int lo = 0, hi = count;   /* bases[lo] <= value < bases[hi] */
++    while (hi - lo > 1)
++    {
++        unsigned int mid = (lo + hi) / 2;
++        if (bases[mid] <= value) lo = mid;
++        else hi = mid;
++    }
++    return lo;
++}
++
++static unsigned int num_offset_slots( ULONG size )
++{
++    return size < 2 ? 0 : 1 + find_slot( offset_base, MAX_OFFSET_SYMS, size - 1 );
++}
++
++/* the x86 filter: undo for decompression, apply for compression */
++
++static void x86_filter( BYTE *data, ULONG size, LONG *last_target, BOOL undo )
++{
++    LONG last_x86_pos = -X86_MAX_TRANSLATION - 1, i;
++    ULONG p, tail;
++
++    if (size <= 17) return;
++    for (i = 0; i < 65536; i++) last_target[i] = -X86_ID_WINDOW_SIZE - 1;
++    tail = size - 16;
++    for (p = 1; p < tail;)
++    {
++        unsigned int nbytes, max_trans = X86_MAX_TRANSLATION;
++        BYTE b = data[p];
++        ULONG q, value;
++        USHORT target;
++
++        if (b != 0x48 && b != 0x4c && b != 0xe8 && b != 0xe9 && b != 0xf0 && b != 0xff)
++        {
++            p++;
++            continue;
++        }
++        if (b >= 0xf0)
++        {
++            if (b & 0x0f)
++            {
++                if (data[p + 1] != 0x15) { p++; continue; }
++                nbytes = 2;
++            }
++            else
++            {
++                if (data[p + 1] != 0x83 || data[p + 2] != 0x05) { p++; continue; }
++                nbytes = 3;
++            }
++        }
++        else if (b <= 0x4c)
++        {
++            if ((data[p + 2] & 0x07) != 0x05 ||
++                !(data[p + 1] == 0x8d || (data[p + 1] == 0x8b && !(b & 0x04) && !(data[p + 2] & 0xf0))))
++            {
++                p++;
++                continue;
++            }
++            nbytes = 3;
++        }
++        else if (b & 1)   /* 0xe9: skipped */
++        {
++            p += 5;
++            continue;
++        }
++        else
++        {
++            nbytes = 1;
++            max_trans = 511;
++        }
++
++        i = p;
++        q = p + nbytes;
++        value = data[q] | (data[q + 1] << 8) | (data[q + 2] << 16) | ((ULONG)data[q + 3] << 24);
++        if (undo)
++        {
++            if (i - last_x86_pos <= (LONG)max_trans) value -= i;
++            target = i + (value & 0xffff);
++        }
++        else
++        {
++            target = i + (value & 0xffff);
++            if (i - last_x86_pos <= (LONG)max_trans) value += i;
++        }
++        data[q] = value; data[q + 1] = value >> 8; data[q + 2] = value >> 16; data[q + 3] = value >> 24;
++        i += nbytes + 3;
++        if (i - last_target[target] <= X86_ID_WINDOW_SIZE) last_x86_pos = i;
++        last_target[target] = i;
++        p = q + 4;
++    }
++}
++
++/* probabilities: how many of the last 64 bits coded with the entry were zeros */
++
++struct prob_entry
++{
++    ULONG zeros;
++    ULONGLONG recent;
++};
++
++static void init_probs( struct prob_entry *probs, unsigned int count )
++{
++    while (count--)
++    {
++        probs[count].zeros = INITIAL_PROBABILITY;
++        probs[count].recent = INITIAL_RECENT_BITS;
++    }
++}
++
++static inline ULONG prob_value( const struct prob_entry *entry )
++{
++    ULONG prob = entry->zeros;
++    if (!prob) return 1;
++    if (prob == PROB_DENOMINATOR) return PROB_DENOMINATOR - 1;
++    return prob;
++}
++
++static inline void prob_update( struct prob_entry *entry, int bit )
++{
++    entry->zeros += (LONG)(entry->recent >> 63) - bit;
++    entry->recent = (entry->recent << 1) | bit;
++}
++
++/* adaptive Huffman codes: rebuilt from the symbol counts every rebuild_freq symbols, then the counts are halved */
++
++struct huff_sym
++{
++    ULONG freq;
++    USHORT sym;
++};
++
++static int __cdecl huff_sym_cmp( const void *a, const void *b )
++{
++    const struct huff_sym *x = a, *y = b;
++    if (x->freq != y->freq) return x->freq < y->freq ? -1 : 1;
++    return x->sym - y->sym;
++}
++
++/* lengths as Windows builds them: leaves sorted by count then symbol, a two-queue tree where a leaf wins a tie with
++ * a node, depths over the maximum folded back; canonical codewords in symbol order within each length */
++static void huffman_code( const ULONG *freqs, unsigned int count, BYTE *lens, USHORT *codes )
++{
++    struct huff_sym leaves[MAX_OFFSET_SYMS];
++    ULONG node_freq[MAX_OFFSET_SYMS];
++    USHORT parent[MAX_OFFSET_SYMS], depth[MAX_OFFSET_SYMS], next[MAX_CODEWORD_LEN + 1];
++    unsigned int len_counts[MAX_CODEWORD_LEN + 1] = {0}, used = 0, i, b, e, len, sym;
++
++    for (sym = 0; sym < count; sym++)
++    {
++        lens[sym] = 0;
++        if (!freqs[sym]) continue;
++        leaves[used].freq = freqs[sym];
++        leaves[used++].sym = sym;
++    }
++    if (used <= 1)
++    {
++        sym = used ? leaves[0].sym : 0;
++        lens[sym] = 1;
++        codes[sym] = sym ? 1 : 0;
++        if (count > 1)
++        {
++            lens[sym ? 0 : 1] = 1;
++            codes[sym ? 0 : 1] = sym ? 0 : 1;
++        }
++        return;
++    }
++    qsort( leaves, used, sizeof(*leaves), huff_sym_cmp );
++
++    for (i = b = e = 0; e < used - 1; e++)
++    {
++        if (i + 1 < used && (b == e || leaves[i + 1].freq <= node_freq[b]))
++        {
++            node_freq[e] = leaves[i].freq + leaves[i + 1].freq;
++            i += 2;
++        }
++        else if (b + 2 <= e && (i >= used || node_freq[b + 1] < leaves[i].freq))
++        {
++            node_freq[e] = node_freq[b] + node_freq[b + 1];
++            parent[b] = parent[b + 1] = e;
++            b += 2;
++        }
++        else
++        {
++            node_freq[e] = leaves[i].freq + node_freq[b];
++            parent[b] = e;
++            i++;
++            b++;
++        }
++    }
++
++    len_counts[1] = 2;
++    depth[used - 2] = 0;
++    for (i = used - 2; i-- > 0;)
++    {
++        depth[i] = depth[parent[i]] + 1;
++        len = depth[i];
++        if (len >= MAX_CODEWORD_LEN)
++        {
++            len = MAX_CODEWORD_LEN;
++            do len--; while (!len_counts[len]);
++        }
++        len_counts[len]--;
++        len_counts[len + 1] += 2;
++    }
++
++    for (i = 0, len = MAX_CODEWORD_LEN; len >= 1; len--)
++        for (b = len_counts[len]; b; b--) lens[leaves[i++].sym] = len;
++
++    next[0] = next[1] = 0;
++    for (len = 2; len <= MAX_CODEWORD_LEN; len++) next[len] = (next[len - 1] + len_counts[len - 1]) << 1;
++    for (sym = 0; sym < count; sym++) if (lens[sym]) codes[sym] = next[lens[sym]]++;
++}
++
++struct adaptive_code
++{
++    unsigned int count, rebuild_freq, countdown;
++    ULONG freqs[MAX_OFFSET_SYMS];
++    BYTE lens[MAX_OFFSET_SYMS + 1];
++    USHORT codes[MAX_OFFSET_SYMS + 1];
++    USHORT len_counts[MAX_CODEWORD_LEN + 1];
++    USHORT sorted[MAX_OFFSET_SYMS + 1];   /* symbols by length, then by value */
++};
++
++static void code_build( struct adaptive_code *code )
++{
++    unsigned int len, sym, n = 0;
++
++    huffman_code( code->freqs, code->count, code->lens, code->codes );
++    memset( code->len_counts, 0, sizeof(code->len_counts) );
++    for (len = 1; len <= MAX_CODEWORD_LEN; len++)
++        for (sym = 0; sym < code->count; sym++)
++            if (code->lens[sym] == len)
++            {
++                code->sorted[n++] = sym;
++                code->len_counts[len]++;
++            }
++}
++
++static void code_init( struct adaptive_code *code, unsigned int count, unsigned int rebuild_freq )
++{
++    unsigned int i;
++
++    code->count = count;
++    code->rebuild_freq = code->countdown = rebuild_freq;
++    for (i = 0; i < count; i++) code->freqs[i] = 1;
++    if (count) code_build( code );
++}
++
++static void code_used( struct adaptive_code *code, unsigned int sym )
++{
++    unsigned int i;
++
++    code->freqs[sym]++;
++    if (--code->countdown) return;
++    code_build( code );
++    for (i = 0; i < code->count; i++) code->freqs[i] = (code->freqs[i] >> 1) + 1;
++    code->countdown = code->rebuild_freq;
++}
++
++/* what both directions keep */
++
++struct lzms_state
++{
++    struct prob_entry main_probs[NUM_MAIN_PROBS], match_probs[NUM_MATCH_PROBS], lz_probs[NUM_LZ_PROBS];
++    struct prob_entry lz_rep_probs[NUM_REPS - 1][NUM_REP_PROBS], delta_probs[NUM_DELTA_PROBS];
++    struct prob_entry delta_rep_probs[NUM_REPS - 1][NUM_REP_PROBS];
++    unsigned int main_state, match_state, lz_state, lz_rep_states[NUM_REPS - 1], delta_state;
++    unsigned int delta_rep_states[NUM_REPS - 1];
++    struct adaptive_code literal_code, lz_offset_code, length_code, delta_offset_code, delta_power_code;
++    LONG last_target[65536];
++};
++
++static void state_init( struct lzms_state *s, ULONG size )
++{
++    unsigned int slots = num_offset_slots( size ), i;
++
++    init_probs( s->main_probs, NUM_MAIN_PROBS );
++    init_probs( s->match_probs, NUM_MATCH_PROBS );
++    init_probs( s->lz_probs, NUM_LZ_PROBS );
++    init_probs( s->delta_probs, NUM_DELTA_PROBS );
++    for (i = 0; i < NUM_REPS - 1; i++)
++    {
++        init_probs( s->lz_rep_probs[i], NUM_REP_PROBS );
++        init_probs( s->delta_rep_probs[i], NUM_REP_PROBS );
++        s->lz_rep_states[i] = s->delta_rep_states[i] = 0;
++    }
++    s->main_state = s->match_state = s->lz_state = s->delta_state = 0;
++    code_init( &s->literal_code, NUM_LITERAL_SYMS, 1024 );
++    code_init( &s->lz_offset_code, slots, 1024 );
++    code_init( &s->length_code, NUM_LENGTH_SYMS, 512 );
++    code_init( &s->delta_offset_code, slots, 1024 );
++    code_init( &s->delta_power_code, NUM_DELTA_POWER_SYMS, 512 );
++}
++
++/* decompression */
++
++struct range_decoder
++{
++    const BYTE *next, *end;
++    ULONG range, code;
++};
++
++struct bit_reader
++{
++    const BYTE *begin, *next;
++    ULONGLONG buf;
++    int avail;
++};
++
++static int decode_bit( struct range_decoder *rd, unsigned int *state, unsigned int num_states, struct prob_entry *probs )
++{
++    struct prob_entry *entry = &probs[*state];
++    ULONG bound;
++    int bit;
++
++    if (!(rd->range & 0xffff0000))
++    {
++        rd->range <<= 16;
++        rd->code <<= 16;
++        if (rd->next < rd->end)
++        {
++            rd->code |= rd->next[0] | (rd->next[1] << 8);
++            rd->next += 2;
++        }
++    }
++    bound = (rd->range >> PROB_BITS) * prob_value( entry );
++    if (rd->code < bound)
++    {
++        rd->range = bound;
++        bit = 0;
++    }
++    else
++    {
++        rd->range -= bound;
++        rd->code -= bound;
++        bit = 1;
++    }
++    prob_update( entry, bit );
++    *state = ((*state << 1) | bit) & (num_states - 1);
++    return bit;
++}
++
++static void br_ensure( struct bit_reader *br, int count )
++{
++    while (br->avail < count)
++    {
++        ULONG word = 0;
++        if (br->next > br->begin)
++        {
++            br->next -= 2;
++            word = br->next[0] | (br->next[1] << 8);
++        }
++        br->buf |= (ULONGLONG)word << (48 - br->avail);
++        br->avail += 16;
++    }
++}
++
++static ULONG br_read( struct bit_reader *br, int count )
++{
++    ULONG value;
++
++    if (!count) return 0;
++    br_ensure( br, count );
++    value = br->buf >> (64 - count);
++    br->buf <<= count;
++    br->avail -= count;
++    return value;
++}
++
++static unsigned int decode_symbol( struct bit_reader *br, struct adaptive_code *code )
++{
++    unsigned int len, first = 0, index = 0, sym;
++    ULONG bits, value;
++
++    br_ensure( br, MAX_CODEWORD_LEN );
++    bits = br->buf >> (64 - MAX_CODEWORD_LEN);
++    for (len = 1; len <= MAX_CODEWORD_LEN; len++)
++    {
++        value = bits >> (MAX_CODEWORD_LEN - len);
++        if (value - first < code->len_counts[len])
++        {
++            sym = code->sorted[index + value - first];
++            br->buf <<= len;
++            br->avail -= len;
++            if (sym < code->count) code_used( code, sym );
++            return sym;
++        }
++        index += code->len_counts[len];
++        first = (first + code->len_counts[len]) << 1;
++    }
++    return ~0u;
++}
++
++BOOL lzms_decompress( const BYTE *src, SIZE_T src_size, BYTE *dst, SIZE_T dst_size )
++{
++    struct lzms_state *s;
++    struct range_decoder rd;
++    struct bit_reader br;
++    ULONG lz_reps[NUM_REPS + 1] = { 1, 2, 3, 4 };
++    ULONGLONG delta_reps[NUM_REPS + 1] = { 1, 2, 3, 4 };
++    unsigned int prev = 0, sym;
++    SIZE_T out = 0;
++    BOOL ret = FALSE;
++
++    InitOnceExecuteOnce( &slots_once, init_slots, NULL, NULL );
++    if (src_size == dst_size)   /* stored */
++    {
++        memcpy( dst, src, dst_size );
++        return TRUE;
++    }
++    if (src_size < 4 || (src_size & 1) || dst_size > 0x40000000) return FALSE;
++    if (!(s = malloc( sizeof(*s) ))) return FALSE;
++    state_init( s, dst_size );
++
++    rd.range = 0xffffffff;
++    rd.code = ((src[0] | (src[1] << 8)) << 16) | src[2] | (src[3] << 8);
++    rd.next = src + 4;
++    rd.end = src + src_size;
++    br.begin = src;
++    br.next = src + src_size;
++    br.buf = 0;
++    br.avail = 0;
++
++    while (out < dst_size)
++    {
++        if (!decode_bit( &rd, &s->main_state, NUM_MAIN_PROBS, s->main_probs ))
++        {
++            if ((sym = decode_symbol( &br, &s->literal_code )) >= NUM_LITERAL_SYMS) goto done;
++            dst[out++] = sym;
++            prev = 0;
++            continue;
++        }
++
++        if (!decode_bit( &rd, &s->match_state, NUM_MATCH_PROBS, s->match_probs ))
++        {
++            ULONG offset, length;
++
++            if (!decode_bit( &rd, &s->lz_state, NUM_LZ_PROBS, s->lz_probs ))
++            {
++                if ((sym = decode_symbol( &br, &s->lz_offset_code )) >= s->lz_offset_code.count) goto done;
++                offset = offset_base[sym] + br_read( &br, offset_extra[sym] );
++                lz_reps[3] = lz_reps[2];
++                lz_reps[2] = lz_reps[1];
++                lz_reps[1] = lz_reps[0];
++            }
++            else
++            {
++                unsigned int d = prev & 1;
++                if (!decode_bit( &rd, &s->lz_rep_states[0], NUM_REP_PROBS, s->lz_rep_probs[0] ))
++                {
++                    offset = lz_reps[d];
++                    lz_reps[d] = lz_reps[0];
++                }
++                else if (!decode_bit( &rd, &s->lz_rep_states[1], NUM_REP_PROBS, s->lz_rep_probs[1] ))
++                {
++                    offset = lz_reps[1 + d];
++                    lz_reps[1 + d] = lz_reps[1];
++                    lz_reps[1] = lz_reps[0];
++                }
++                else
++                {
++                    offset = lz_reps[2 + d];
++                    lz_reps[2 + d] = lz_reps[2];
++                    lz_reps[2] = lz_reps[1];
++                    lz_reps[1] = lz_reps[0];
++                }
++            }
++            lz_reps[0] = offset;
++            prev = 1;
++            if ((sym = decode_symbol( &br, &s->length_code )) >= NUM_LENGTH_SYMS) goto done;
++            length = length_base[sym] + br_read( &br, length_extra[sym] );
++            if (offset > out || length > dst_size - out) goto done;
++            while (length--) { dst[out] = dst[out - offset]; out++; }
++        }
++        else
++        {
++            ULONGLONG pair;
++            ULONG power, raw, offset, span, length;
++
++            if (!decode_bit( &rd, &s->delta_state, NUM_DELTA_PROBS, s->delta_probs ))
++            {
++                if ((power = decode_symbol( &br, &s->delta_power_code )) >= NUM_DELTA_POWER_SYMS) goto done;
++                if ((sym = decode_symbol( &br, &s->delta_offset_code )) >= s->delta_offset_code.count) goto done;
++                raw = offset_base[sym] + br_read( &br, offset_extra[sym] );
++                pair = ((ULONGLONG)power << 32) | raw;
++                delta_reps[3] = delta_reps[2];
++                delta_reps[2] = delta_reps[1];
++                delta_reps[1] = delta_reps[0];
++            }
++            else
++            {
++                unsigned int d = prev >> 1;
++                if (!decode_bit( &rd, &s->delta_rep_states[0], NUM_REP_PROBS, s->delta_rep_probs[0] ))
++                {
++                    pair = delta_reps[d];
++                    delta_reps[d] = delta_reps[0];
++                }
++                else if (!decode_bit( &rd, &s->delta_rep_states[1], NUM_REP_PROBS, s->delta_rep_probs[1] ))
++                {
++                    pair = delta_reps[1 + d];
++                    delta_reps[1 + d] = delta_reps[1];
++                    delta_reps[1] = delta_reps[0];
++                }
++                else
++                {
++                    pair = delta_reps[2 + d];
++                    delta_reps[2 + d] = delta_reps[2];
++                    delta_reps[2] = delta_reps[1];
++                    delta_reps[1] = delta_reps[0];
++                }
++            }
++            delta_reps[0] = pair;
++            prev = 2;
++            power = pair >> 32;
++            raw = (ULONG)pair;
++            if ((sym = decode_symbol( &br, &s->length_code )) >= NUM_LENGTH_SYMS) goto done;
++            length = length_base[sym] + br_read( &br, length_extra[sym] );
++            span = 1u << power;
++            offset = raw << power;
++            if ((offset >> power) != raw || offset + span < offset || offset + span > out ||
++                length > dst_size - out)
++                goto done;
++            while (length--)
++            {
++                dst[out] = dst[out - offset] + dst[out - span] - dst[out - offset - span];
++                out++;
++            }
++        }
++    }
++    x86_filter( dst, dst_size, s->last_target, TRUE );
++    ret = TRUE;
++
++done:
++    if (!ret) WARN( "invalid data at %Iu of %Iu\n", out, dst_size );
++    free( s );
++    return ret;
++}
++
++/* compression: greedy LZ matches, with an explicit offset or the most recent one */
++
++struct range_encoder
++{
++    ULONGLONG low;
++    ULONG range;
++    USHORT cache;
++    ULONG cache_size;
++    BOOL first;
++    USHORT *out;
++    SIZE_T pos, max;
++};
++
++struct bit_writer
++{
++    USHORT *out;
++    SIZE_T pos, max;
++    ULONG buf;
++    int count;
++};
++
++static void rc_emit( struct range_encoder *rc, USHORT word )
++{
++    if (rc->first) rc->first = FALSE;   /* the leading word is always zero; the decoder doesn't read it */
++    else if (rc->pos < rc->max) rc->out[rc->pos++] = word;
++    else rc->pos = rc->max + 1;
++}
++
++static void rc_shift_low( struct range_encoder *rc )
++{
++    if ((ULONG)rc->low < 0xffff0000 || (rc->low >> 32))
++    {
++        USHORT carry = rc->low >> 32, word = rc->cache;
++        do
++        {
++            rc_emit( rc, word + carry );
++            word = 0xffff;
++        } while (--rc->cache_size);
++        rc->cache = (rc->low >> 16) & 0xffff;
++    }
++    rc->cache_size++;
++    rc->low = (rc->low & 0xffff) << 16;
++}
++
++static void encode_bit( struct range_encoder *rc, unsigned int *state, unsigned int num_states,
++                        struct prob_entry *probs, int bit )
++{
++    struct prob_entry *entry = &probs[*state];
++    ULONG bound = (rc->range >> PROB_BITS) * prob_value( entry );
++
++    if (!bit) rc->range = bound;
++    else
++    {
++        rc->low += bound;
++        rc->range -= bound;
++    }
++    if (rc->range < 0x10000)
++    {
++        rc->range <<= 16;
++        rc_shift_low( rc );
++    }
++    prob_update( entry, bit );
++    *state = ((*state << 1) | bit) & (num_states - 1);
++}
++
++static void bw_bits( struct bit_writer *bw, int count, ULONG bits )
++{
++    while (count > 0)
++    {
++        int n = min( count, 16 );
++        ULONG part = (bits >> (count - n)) & ((1u << n) - 1);
++
++        bw->buf = (bw->buf << n) | part;
++        bw->count += n;
++        count -= n;
++        if (bw->count >= 16)
++        {
++            bw->count -= 16;
++            if (bw->pos < bw->max) bw->out[bw->pos++] = bw->buf >> bw->count;
++            else bw->pos = bw->max + 1;
++            bw->buf &= (1u << bw->count) - 1;
++        }
++    }
++}
++
++static void encode_symbol( struct bit_writer *bw, struct adaptive_code *code, unsigned int sym )
++{
++    bw_bits( bw, code->lens[sym], code->codes[sym] );
++    code_used( code, sym );
++}
++
++#define HASH_BITS 16
++
++static inline ULONG hash3( const BYTE *p )
++{
++    return ((p[0] | (p[1] << 8) | (p[2] << 16)) * 0x9e3779b1u) >> (32 - HASH_BITS);
++}
++
++/* compresses src into dst; returns the size, or 0 when that isn't smaller than src or doesn't fit */
++SIZE_T lzms_compress( const BYTE *src, SIZE_T src_size, BYTE *dst, SIZE_T dst_size, unsigned int depth )
++{
++    struct lzms_state *s;
++    struct range_encoder rc;
++    struct bit_writer bw;
++    BYTE *data;
++    LONG *head, *chain;
++    USHORT *words;
++    SIZE_T in = 0, max_words, total = 0, i;
++    ULONG lz_reps[NUM_REPS + 1] = { 1, 2, 3, 4 }, rep0;
++    unsigned int prev = 0;
++
++    InitOnceExecuteOnce( &slots_once, init_slots, NULL, NULL );
++    if (src_size < 4 || src_size > 0x40000000) return 0;
++    max_words = min( src_size, dst_size ) / 2;
++    s = malloc( sizeof(*s) );
++    data = malloc( src_size );
++    head = malloc( sizeof(*head) << HASH_BITS );
++    chain = malloc( src_size * sizeof(*chain) );
++    words = malloc( 2 * max_words * sizeof(*words) + 2 );
++    if (!s || !data || !head || !chain || !words) goto done;
++
++    memcpy( data, src, src_size );
++    x86_filter( data, src_size, s->last_target, FALSE );
++    state_init( s, src_size );
++    memset( head, 0xff, sizeof(*head) << HASH_BITS );
++
++    rc.low = 0;
++    rc.range = 0xffffffff;
++    rc.cache = 0;
++    rc.cache_size = 1;
++    rc.first = TRUE;
++    rc.out = words;
++    rc.pos = 0;
++    rc.max = max_words;
++    bw.out = words + max_words;
++    bw.pos = 0;
++    bw.max = max_words;
++    bw.buf = 0;
++    bw.count = 0;
++
++    while (in < src_size && rc.pos + bw.pos <= max_words)
++    {
++        SIZE_T best_len = 0, best_off = 0, max_len = src_size - in, len;
++        unsigned int tries = depth;
++        LONG cand;
++
++        /* the decoder updates its queue of recent offsets one item late: right after a match, the offset it
++         * repeats first is the one before that match's */
++        rep0 = lz_reps[prev & 1];
++        if (rep0 <= in)
++        {
++            for (len = 0; len < max_len && data[in + len] == data[in + len - rep0]; len++) ;
++            if (len >= 2) { best_len = len; best_off = rep0; }
++        }
++        if (max_len >= 3)
++        {
++            ULONG h = hash3( data + in );
++            for (cand = head[h]; cand >= 0 && tries--; cand = chain[cand])
++            {
++                const BYTE *a = data + cand, *b = data + in;
++                if (a[best_len] != b[best_len]) continue;
++                for (len = 0; len < max_len && a[len] == b[len]; len++) ;
++                if (len > best_len + (best_off == rep0 ? 1 : 0) && len >= 3)
++                {
++                    best_len = len;
++                    best_off = in - cand;
++                    if (len == max_len) break;
++                }
++            }
++        }
++
++        if (!best_len)
++        {
++            encode_bit( &rc, &s->main_state, NUM_MAIN_PROBS, s->main_probs, 0 );
++            encode_symbol( &bw, &s->literal_code, data[in] );
++            len = 1;
++        }
++        else
++        {
++            unsigned int slot;
++
++            encode_bit( &rc, &s->main_state, NUM_MAIN_PROBS, s->main_probs, 1 );
++            encode_bit( &rc, &s->match_state, NUM_MATCH_PROBS, s->match_probs, 0 );
++            if (best_off == rep0)
++            {
++                encode_bit( &rc, &s->lz_state, NUM_LZ_PROBS, s->lz_probs, 1 );
++                encode_bit( &rc, &s->lz_rep_states[0], NUM_REP_PROBS, s->lz_rep_probs[0], 0 );
++            }
++            else
++            {
++                encode_bit( &rc, &s->lz_state, NUM_LZ_PROBS, s->lz_probs, 0 );
++                slot = find_slot( offset_base, s->lz_offset_code.count, best_off );
++                encode_symbol( &bw, &s->lz_offset_code, slot );
++                bw_bits( &bw, offset_extra[slot], best_off - offset_base[slot] );
++                lz_reps[3] = lz_reps[2];
++                lz_reps[2] = lz_reps[1];
++                lz_reps[1] = lz_reps[0];
++            }
++            if (best_off == rep0) lz_reps[prev & 1] = lz_reps[0];
++            lz_reps[0] = best_off;
++            slot = find_slot( length_base, NUM_LENGTH_SYMS, best_len );
++            encode_symbol( &bw, &s->length_code, slot );
++            bw_bits( &bw, length_extra[slot], best_len - length_base[slot] );
++            len = best_len;
++        }
++
++        for (i = 0; i < len; i++, in++)
++        {
++            ULONG h;
++            if (in + 3 > src_size) continue;
++            h = hash3( data + in );
++            chain[in] = head[h];
++            head[h] = in;
++        }
++        prev = best_len ? 1 : 0;
++    }
++    if (in < src_size) goto done;
++
++    /* all of low, and a word more as Windows writes: its decoder reads it */
++    for (i = 0; i < 4; i++) rc_shift_low( &rc );
++    if (bw.count) bw_bits( &bw, 16 - bw.count, 0 );
++    if (rc.pos + bw.pos > max_words) goto done;
++    if (rc.pos + bw.pos < 2) words[rc.pos++] = 0;   /* at least the two words the range decoder starts with */
++    for (i = 0; i < bw.pos; i++) words[rc.pos + i] = bw.out[bw.pos - 1 - i];
++    total = (rc.pos + bw.pos) * 2;
++    if (total >= src_size || total > dst_size) total = 0;
++    else for (i = 0; i < total / 2; i++) { dst[2 * i] = words[i]; dst[2 * i + 1] = words[i] >> 8; }
++
++done:
++    free( words );
++    free( chain );
++    free( head );
++    free( data );
++    free( s );
++    return total;
++}
+diff --git a/dlls/cabinet/Makefile.in b/dlls/cabinet/Makefile.in
+--- a/dlls/cabinet/Makefile.in
++++ b/dlls/cabinet/Makefile.in
+@@ -1,6 +1,6 @@
+ MODULE    = cabinet.dll
+ IMPORTLIB = cabinet
+-IMPORTS   = $(ZLIB_PE_LIBS)
++IMPORTS   = $(ZLIB_PE_LIBS) ntdll
+ EXTRAINCL = $(ZLIB_PE_CFLAGS)
+ 
+ VER_FILEDESCRIPTION_STR = "Wine Cabinet File API"
+@@ -10,4 +10,5 @@
+ 	cabinet_main.c \
+ 	compressapi.c \
+ 	fci.c \
+-	fdi.c
++	fdi.c \
++	lzms.c
+diff --git a/dlls/cabinet/tests/compressapi.c b/dlls/cabinet/tests/compressapi.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/cabinet/tests/compressapi.c
+@@ -0,0 +1,493 @@
++/*
++ * Unit tests for the Compression API
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <windows.h>
++#include "compressapi.h"
++#include "wine/test.h"
++
++static BOOL (WINAPI *pCreateCompressor)(DWORD, COMPRESS_ALLOCATION_ROUTINES *, COMPRESSOR_HANDLE *);
++static BOOL (WINAPI *pSetCompressorInformation)(COMPRESSOR_HANDLE, COMPRESS_INFORMATION_CLASS, const void *, SIZE_T);
++static BOOL (WINAPI *pQueryCompressorInformation)(COMPRESSOR_HANDLE, COMPRESS_INFORMATION_CLASS, void *, SIZE_T);
++static BOOL (WINAPI *pCompress)(COMPRESSOR_HANDLE, const void *, SIZE_T, void *, SIZE_T, SIZE_T *);
++static BOOL (WINAPI *pResetCompressor)(COMPRESSOR_HANDLE);
++static BOOL (WINAPI *pCloseCompressor)(COMPRESSOR_HANDLE);
++static BOOL (WINAPI *pCreateDecompressor)(DWORD, COMPRESS_ALLOCATION_ROUTINES *, DECOMPRESSOR_HANDLE *);
++static BOOL (WINAPI *pSetDecompressorInformation)(DECOMPRESSOR_HANDLE, COMPRESS_INFORMATION_CLASS, const void *, SIZE_T);
++static BOOL (WINAPI *pQueryDecompressorInformation)(DECOMPRESSOR_HANDLE, COMPRESS_INFORMATION_CLASS, void *, SIZE_T);
++static BOOL (WINAPI *pDecompress)(DECOMPRESSOR_HANDLE, const void *, SIZE_T, void *, SIZE_T, SIZE_T *);
++static BOOL (WINAPI *pResetDecompressor)(DECOMPRESSOR_HANDLE);
++static BOOL (WINAPI *pCloseDecompressor)(DECOMPRESSOR_HANDLE);
++
++static const char *algo_name( DWORD algorithm )
++{
++    static const char *names[] = { "NULL", "INVALID", "MSZIP", "XPRESS", "XPRESS_HUFF", "LZMS" };
++    static char buf[32];
++    if ((algorithm & 0xff) < ARRAY_SIZE(names))
++    {
++        sprintf( buf, "%s%s", names[algorithm & 0xff], (algorithm & COMPRESS_RAW) ? " raw" : "" );
++        return buf;
++    }
++    return "?";
++}
++
++static const BYTE hello[] = "hello hello hello world, hello world!\n";
++
++/* made by Windows from hello (without its terminating zero) */
++static const BYTE hello_mszip[] =
++{
++    0x0a,0x51,0xe5,0xc0,0x18,0x00,0x58,0x02,0x26,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x26,0x00,0x00,0x00,0x00,0x00,
++    0x00,0x00,0x15,0x00,0x00,0x00,0x43,0x4b,0xcb,0x48,0xcd,0xc9,0xc9,0x57,0x40,0x26,0xcb,0xf3,0x8b,0x72,0x52,0x74,
++    0x90,0x39,0x8a,0x5c,0x00
++};
++static const BYTE hello_lzms[] =
++{
++    0x0a,0x51,0xe5,0xc0,0x18,0x00,0x13,0x05,0x26,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x26,0x00,0x00,0x00,0x00,0x00,
++    0x00,0x00,0x18,0x00,0x00,0x00,0xf9,0x22,0x40,0x8b,0x00,0x75,0x00,0x28,0x84,0x7c,0x24,0x0b,0x19,0x9b,0xdc,0xdb,
++    0xdd,0x57,0x20,0x6f,0x6c,0x6c,0x65,0x68
++};
++static const BYTE hello_mszip_raw[] =
++{
++    0x43,0x4b,0xcb,0x48,0xcd,0xc9,0xc9,0x57,0x40,0x26,0xcb,0xf3,0x8b,0x72,0x52,0x74,0x90,0x39,0x8a,0x5c,0x00
++};
++static const BYTE hello_lzms_raw[] =
++{
++    0xf9,0x22,0x40,0x8b,0x00,0x00,0x00,0x28,0x84,0x7c,0x24,0x0b,0x19,0x9b,0xdc,0xdb,0xdd,0x57,0x20,0x6f,0x6c,0x6c,
++    0x65,0x68
++};
++
++static const DWORD algorithms[] =
++{
++    COMPRESS_ALGORITHM_NULL, COMPRESS_ALGORITHM_MSZIP, COMPRESS_ALGORITHM_XPRESS, COMPRESS_ALGORITHM_XPRESS_HUFF,
++    COMPRESS_ALGORITHM_LZMS
++};
++
++/* the size Compress asks for */
++static SIZE_T expected_bound( DWORD algorithm, SIZE_T size )
++{
++    BOOL raw = !!(algorithm & COMPRESS_RAW);
++
++    switch (algorithm & ~COMPRESS_RAW)
++    {
++    case COMPRESS_ALGORITHM_MSZIP: return raw ? size + 12 : size + 32 + 20 * ((size + 0x7fff) / 0x8000);
++    case COMPRESS_ALGORITHM_LZMS: return raw ? size : size + 32 + 8 * ((size + 0xffff) / 0x10000);
++    default: return raw ? size : size + 40;
++    }
++}
++
++static DWORD crc32( const BYTE *data, SIZE_T size )
++{
++    DWORD crc = ~0u;
++    unsigned int i;
++
++    while (size--)
++    {
++        crc ^= *data++;
++        for (i = 0; i < 8; i++) crc = (crc >> 1) ^ (0xedb88320 & -(crc & 1));
++    }
++    return ~crc;
++}
++
++static void set_header_checksum( BYTE *header )
++{
++    BYTE data[23];
++
++    memcpy( data, header, 6 );
++    memcpy( data + 6, header + 7, 17 );
++    header[6] = crc32( data, sizeof(data) );
++}
++
++/* test data: text, x86-like code, runs and noise */
++static BYTE *make_data( SIZE_T size, unsigned int kind )
++{
++    static const char words[][8] = { "the ", "quick ", "brown ", "fox ", "jumps ", "over ", "lazy ", "dog. " };
++    BYTE *data = malloc( size + 1 );
++    unsigned int seed = 12345 + kind;
++    SIZE_T i = 0;
++
++    while (i < size)
++    {
++        seed = seed * 1103515245 + 12345;
++        switch (kind)
++        {
++        case 0:   /* words */
++        {
++            const char *w = words[(seed >> 16) & 7];
++            while (*w && i < size) data[i++] = *w++;
++            break;
++        }
++        case 1:   /* calls and RIP-relative loads */
++            data[i++] = (seed >> 20) & 1 ? 0xe8 : 0x48;
++            if (i < size) data[i++] = (seed >> 24) & 1 ? 0x8b : 0x10;
++            if (i < size) data[i++] = 0x05;
++            if (i < size) data[i++] = (seed >> 8) & 0x0f;
++            if (i < size) data[i++] = (seed >> 16) & 0x03;
++            if (i < size) data[i++] = 0;
++            break;
++        case 2:   /* runs */
++            data[i++] = (seed >> 28) ? 0 : (seed >> 16);
++            break;
++        default:  /* noise */
++            data[i++] = seed >> 16;
++            break;
++        }
++    }
++    return data;
++}
++
++static void test_create( void )
++{
++    COMPRESSOR_HANDLE compressor;
++    DECOMPRESSOR_HANDLE decompressor;
++    DWORD value, i;
++    BOOL ret, lzms, xpress;
++
++    SetLastError( 0xdeadbeef );
++    ret = pCreateCompressor( COMPRESS_ALGORITHM_MSZIP, NULL, NULL );
++    ok( !ret && GetLastError() == ERROR_INVALID_PARAMETER, "got %d, error %lu\n", ret, GetLastError() );
++
++    for (i = 0; i <= 7; i++)
++    {
++        if (i >= COMPRESS_ALGORITHM_NULL && i <= COMPRESS_ALGORITHM_LZMS) continue;
++        compressor = (void *)0xdeadbeef;
++        SetLastError( 0xdeadbeef );
++        ret = pCreateCompressor( i, NULL, &compressor );
++        ok( !ret && GetLastError() == ERROR_INVALID_PARAMETER, "%lu: got %d, error %lu\n", i, ret, GetLastError() );
++        SetLastError( 0xdeadbeef );
++        ret = pCreateDecompressor( i, NULL, &decompressor );
++        ok( !ret && GetLastError() == ERROR_INVALID_PARAMETER, "%lu: got %d, error %lu\n", i, ret, GetLastError() );
++    }
++
++    for (i = 0; i < ARRAY_SIZE(algorithms); i++)
++    {
++        ret = pCreateCompressor( algorithms[i], NULL, &compressor );
++        ok( ret, "%s: CreateCompressor failed, error %lu\n", algo_name( algorithms[i] ), GetLastError() );
++        if (!ret) continue;
++        lzms = algorithms[i] == COMPRESS_ALGORITHM_LZMS;
++        xpress = algorithms[i] == COMPRESS_ALGORITHM_XPRESS || algorithms[i] == COMPRESS_ALGORITHM_XPRESS_HUFF;
++        winetest_push_context( "%s", algo_name( algorithms[i] ) );
++
++        /* only LZMS has a block size, of 64 KB or more */
++        value = 0xdeadbeef;
++        SetLastError( 0xdeadbeef );
++        ret = pQueryCompressorInformation( compressor, COMPRESS_INFORMATION_CLASS_BLOCK_SIZE, &value, sizeof(value) );
++        if (lzms) ok( ret && value == 0x10000, "got %d, value %#lx, error %lu\n", ret, value, GetLastError() );
++        else ok( !ret && GetLastError() == ERROR_UNSUPPORTED_TYPE, "got %d, error %lu\n", ret, GetLastError() );
++        value = 0x4000;
++        SetLastError( 0xdeadbeef );
++        ret = pSetCompressorInformation( compressor, COMPRESS_INFORMATION_CLASS_BLOCK_SIZE, &value, sizeof(value) );
++        ok( !ret && GetLastError() == (lzms ? ERROR_INVALID_DATA : ERROR_UNSUPPORTED_TYPE), "got %d, error %lu\n",
++            ret, GetLastError() );
++        value = 0x100000;
++        SetLastError( 0xdeadbeef );
++        ret = pSetCompressorInformation( compressor, COMPRESS_INFORMATION_CLASS_BLOCK_SIZE, &value, sizeof(value) );
++        if (lzms) ok( ret, "got %d, error %lu\n", ret, GetLastError() );
++        else ok( !ret && GetLastError() == ERROR_UNSUPPORTED_TYPE, "got %d, error %lu\n", ret, GetLastError() );
++        if (lzms)
++        {
++            ret = pQueryCompressorInformation( compressor, COMPRESS_INFORMATION_CLASS_BLOCK_SIZE, &value, sizeof(value) );
++            ok( ret && value == 0x100000, "got %d, value %#lx\n", ret, value );
++        }
++
++        /* only the XPRESS ones have a level, 0 or 1 */
++        value = 0xdeadbeef;
++        SetLastError( 0xdeadbeef );
++        ret = pQueryCompressorInformation( compressor, COMPRESS_INFORMATION_CLASS_LEVEL, &value, sizeof(value) );
++        if (xpress) ok( ret && !value, "got %d, value %#lx, error %lu\n", ret, value, GetLastError() );
++        else ok( !ret && GetLastError() == ERROR_UNSUPPORTED_TYPE, "got %d, error %lu\n", ret, GetLastError() );
++        value = 1;
++        SetLastError( 0xdeadbeef );
++        ret = pSetCompressorInformation( compressor, COMPRESS_INFORMATION_CLASS_LEVEL, &value, sizeof(value) );
++        if (xpress) ok( ret, "got %d, error %lu\n", ret, GetLastError() );
++        else ok( !ret && GetLastError() == ERROR_UNSUPPORTED_TYPE, "got %d, error %lu\n", ret, GetLastError() );
++        value = 2;
++        SetLastError( 0xdeadbeef );
++        ret = pSetCompressorInformation( compressor, COMPRESS_INFORMATION_CLASS_LEVEL, &value, sizeof(value) );
++        ok( !ret && GetLastError() == (xpress ? ERROR_INVALID_DATA : ERROR_UNSUPPORTED_TYPE), "got %d, error %lu\n",
++            ret, GetLastError() );
++        winetest_pop_context();
++
++        ret = pResetCompressor( compressor );
++        ok( ret, "ResetCompressor failed, error %lu\n", GetLastError() );
++        ret = pCloseCompressor( compressor );
++        ok( ret, "CloseCompressor failed, error %lu\n", GetLastError() );
++
++        ret = pCreateDecompressor( algorithms[i], NULL, &decompressor );
++        ok( ret, "%s: CreateDecompressor failed, error %lu\n", algo_name( algorithms[i] ), GetLastError() );
++        if (!ret) continue;
++        value = 0xdeadbeef;
++        SetLastError( 0xdeadbeef );
++        ret = pQueryDecompressorInformation( decompressor, COMPRESS_INFORMATION_CLASS_BLOCK_SIZE, &value, sizeof(value) );
++        ok( !ret && GetLastError() == ERROR_UNSUPPORTED_TYPE, "got %d, error %lu\n", ret, GetLastError() );
++        SetLastError( 0xdeadbeef );
++        ret = pQueryDecompressorInformation( decompressor, COMPRESS_INFORMATION_CLASS_LEVEL, &value, sizeof(value) );
++        ok( !ret && GetLastError() == ERROR_UNSUPPORTED_TYPE, "got %d, error %lu\n", ret, GetLastError() );
++        ret = pResetDecompressor( decompressor );
++        ok( ret, "ResetDecompressor failed, error %lu\n", GetLastError() );
++        ret = pCloseDecompressor( decompressor );
++        ok( ret, "CloseDecompressor failed, error %lu\n", GetLastError() );
++    }
++}
++
++static void test_windows_data( void )
++{
++    static const struct
++    {
++        DWORD algorithm;
++        const BYTE *data;
++        SIZE_T size;
++    }
++    tests[] =
++    {
++        { COMPRESS_ALGORITHM_MSZIP, hello_mszip, sizeof(hello_mszip) },
++        { COMPRESS_ALGORITHM_LZMS, hello_lzms, sizeof(hello_lzms) },
++        { COMPRESS_ALGORITHM_MSZIP | COMPRESS_RAW, hello_mszip_raw, sizeof(hello_mszip_raw) },
++        { COMPRESS_ALGORITHM_LZMS | COMPRESS_RAW, hello_lzms_raw, sizeof(hello_lzms_raw) },
++    };
++    DECOMPRESSOR_HANDLE decompressor;
++    BYTE out[100];
++    SIZE_T size;
++    unsigned int i;
++    BOOL ret;
++
++    for (i = 0; i < ARRAY_SIZE(tests); i++)
++    {
++        winetest_push_context( "%s", algo_name( tests[i].algorithm ) );
++        ret = pCreateDecompressor( tests[i].algorithm, NULL, &decompressor );
++        ok( ret, "CreateDecompressor failed, error %lu\n", GetLastError() );
++
++        if (!(tests[i].algorithm & COMPRESS_RAW))
++        {
++            size = 0xdeadbeef;
++            SetLastError( 0xdeadbeef );
++            ret = pDecompress( decompressor, tests[i].data, tests[i].size, NULL, 0, &size );
++            ok( !ret && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "got %d, error %lu\n", ret, GetLastError() );
++            ok( size == sizeof(hello) - 1, "got size %Iu\n", size );
++        }
++
++        memset( out, 0, sizeof(out) );
++        size = 0xdeadbeef;
++        ret = pDecompress( decompressor, tests[i].data, tests[i].size, out, sizeof(hello) - 1, &size );
++        ok( ret, "Decompress failed, error %lu\n", GetLastError() );
++        ok( size == sizeof(hello) - 1, "got size %Iu\n", size );
++        ok( !memcmp( out, hello, sizeof(hello) - 1 ), "got %s\n", debugstr_an( (char *)out, sizeof(hello) - 1 ) );
++
++        pCloseDecompressor( decompressor );
++        winetest_pop_context();
++    }
++}
++
++static void test_errors( void )
++{
++    COMPRESSOR_HANDLE compressor;
++    DECOMPRESSOR_HANDLE decompressor;
++    BYTE out[200], bad[24];
++    SIZE_T size;
++    unsigned int i;
++    BOOL ret;
++
++    for (i = 0; i < ARRAY_SIZE(algorithms); i++)
++    {
++        winetest_push_context( "%s", algo_name( algorithms[i] ) );
++        pCreateCompressor( algorithms[i], NULL, &compressor );
++
++        size = 0xdeadbeef;
++        SetLastError( 0xdeadbeef );
++        ret = pCompress( compressor, hello, 0, out, sizeof(out), &size );
++        ok( !ret && GetLastError() == ERROR_INVALID_PARAMETER, "got %d, error %lu\n", ret, GetLastError() );
++
++        size = 0xdeadbeef;
++        SetLastError( 0xdeadbeef );
++        ret = pCompress( compressor, hello, sizeof(hello) - 1, NULL, 0, &size );
++        ok( !ret && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "got %d, error %lu\n", ret, GetLastError() );
++        ok( size == expected_bound( algorithms[i], sizeof(hello) - 1 ), "got size %Iu\n", size );
++
++        size = 0xdeadbeef;
++        SetLastError( 0xdeadbeef );
++        ret = pCompress( compressor, hello, sizeof(hello) - 1, out, 30, &size );
++        ok( !ret && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "got %d, error %lu\n", ret, GetLastError() );
++        ok( size == expected_bound( algorithms[i], sizeof(hello) - 1 ), "got size %Iu\n", size );
++
++        ret = pCompress( compressor, hello, sizeof(hello) - 1, out, sizeof(out), NULL );
++        ok( ret, "Compress failed, error %lu\n", GetLastError() );
++        pCloseCompressor( compressor );
++
++        pCreateDecompressor( algorithms[i], NULL, &decompressor );
++        memcpy( bad, out, sizeof(bad) );
++        bad[8]++;   /* the size, without the checksum */
++        size = 0xdeadbeef;
++        SetLastError( 0xdeadbeef );
++        ret = pDecompress( decompressor, bad, sizeof(bad), out + 100, 100, &size );
++        ok( !ret && GetLastError() == ERROR_BAD_COMPRESSION_BUFFER, "bad checksum: got %d, error %lu\n", ret,
++            GetLastError() );
++        memcpy( bad, out, sizeof(bad) );
++        bad[7] = algorithms[i] == COMPRESS_ALGORITHM_LZMS ? COMPRESS_ALGORITHM_MSZIP : COMPRESS_ALGORITHM_LZMS;
++        set_header_checksum( bad );
++        SetLastError( 0xdeadbeef );
++        ret = pDecompress( decompressor, bad, sizeof(bad), out + 100, 100, &size );
++        ok( !ret && GetLastError() == ERROR_BAD_COMPRESSION_BUFFER, "other algorithm: got %d, error %lu\n", ret,
++            GetLastError() );
++        bad[0] = 0;
++        SetLastError( 0xdeadbeef );
++        ret = pDecompress( decompressor, bad, sizeof(bad), out + 100, 100, &size );
++        ok( !ret && GetLastError() == ERROR_BAD_COMPRESSION_BUFFER, "bad signature: got %d, error %lu\n", ret,
++            GetLastError() );
++        SetLastError( 0xdeadbeef );
++        ret = pDecompress( decompressor, out, 10, out + 100, 100, &size );
++        ok( !ret && GetLastError() == ERROR_BAD_COMPRESSION_BUFFER, "short header: got %d, error %lu\n", ret,
++            GetLastError() );
++        SetLastError( 0xdeadbeef );
++        ret = pDecompress( decompressor, NULL, 0, out + 100, 100, &size );
++        ok( !ret && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "no data: got %d, error %lu\n", ret, GetLastError() );
++        pCloseDecompressor( decompressor );
++
++        SetLastError( 0xdeadbeef );
++        ret = pCompress( (COMPRESSOR_HANDLE)decompressor, hello, 5, out, sizeof(out), &size );
++        ok( !ret, "Compress succeeded on a closed handle\n" );
++        winetest_pop_context();
++    }
++}
++
++/* compress, check the header, decompress */
++static void test_roundtrip( DWORD algorithm, SIZE_T data_size, unsigned int kind )
++{
++    COMPRESSOR_HANDLE compressor;
++    DECOMPRESSOR_HANDLE decompressor;
++    BYTE *data = make_data( data_size, kind ), *packed, *unpacked;
++    ULONGLONG block_size;
++    SIZE_T packed_size, bound, unpacked_size;
++    BOOL ret;
++
++    winetest_push_context( "%s %Iu bytes kind %u", algo_name( algorithm ), data_size, kind );
++    ret = pCreateCompressor( algorithm, NULL, &compressor );
++    ok( ret, "CreateCompressor failed, error %lu\n", GetLastError() );
++
++    bound = 0;
++    SetLastError( 0xdeadbeef );
++    ret = pCompress( compressor, data, data_size, NULL, 0, &bound );
++    ok( !ret && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "got %d, error %lu\n", ret, GetLastError() );
++    ok( bound == expected_bound( algorithm, data_size ), "got bound %Iu\n", bound );
++
++    packed = malloc( bound );
++    packed_size = 0;
++    ret = pCompress( compressor, data, data_size, packed, bound, &packed_size );
++    ok( ret, "Compress failed, error %lu\n", GetLastError() );
++    ok( packed_size <= bound, "got size %Iu, bound %Iu\n", packed_size, bound );
++    if (ret && !(algorithm & COMPRESS_RAW))
++    {
++        ok( packed[0] == 0x0a && packed[1] == 0x51 && packed[2] == 0xe5 && packed[3] == 0xc0,
++            "got signature %02x %02x %02x %02x\n", packed[0], packed[1], packed[2], packed[3] );
++        ok( packed[4] == 0x18 && packed[5] == 0, "got %02x %02x\n", packed[4], packed[5] );
++        ok( packed[7] == algorithm, "got algorithm %u\n", packed[7] );
++        ok( *(ULONGLONG *)(packed + 8) == data_size, "got size %I64u\n", *(ULONGLONG *)(packed + 8) );
++        block_size = *(ULONGLONG *)(packed + 16);
++        if ((algorithm & 0xff) == COMPRESS_ALGORITHM_MSZIP)
++            ok( block_size == min( data_size, 0x8000 ), "got block size %I64u\n", block_size );
++        else if ((algorithm & 0xff) == COMPRESS_ALGORITHM_LZMS)
++            ok( block_size == min( data_size, 0x10000 ), "got block size %I64u\n", block_size );
++        else ok( block_size == data_size, "got block size %I64u\n", block_size );
++    }
++    pCloseCompressor( compressor );
++
++    ret = pCreateDecompressor( algorithm, NULL, &decompressor );
++    ok( ret, "CreateDecompressor failed, error %lu\n", GetLastError() );
++    unpacked = malloc( data_size + 16 );
++    memset( unpacked, 0xcc, data_size + 16 );
++    unpacked_size = 0;
++    ret = pDecompress( decompressor, packed, packed_size, unpacked, data_size, &unpacked_size );
++    ok( ret, "Decompress failed, error %lu\n", GetLastError() );
++    ok( unpacked_size == data_size, "got size %Iu\n", unpacked_size );
++    ok( !memcmp( unpacked, data, data_size ), "data differs\n" );
++    pCloseDecompressor( decompressor );
++
++    free( unpacked );
++    free( packed );
++    free( data );
++    winetest_pop_context();
++}
++
++static void test_compress( void )
++{
++    static const SIZE_T sizes[] = { 1, 38, 4096, 0x8000, 0x8001, 70000, 300000 };
++    unsigned int i, j, kind;
++
++    for (i = 0; i < ARRAY_SIZE(algorithms); i++)
++        for (j = 0; j < ARRAY_SIZE(sizes); j++)
++            for (kind = 0; kind < 4; kind++)
++                test_roundtrip( algorithms[i], sizes[j], kind );
++    for (i = 0; i < ARRAY_SIZE(algorithms); i++)
++        for (kind = 0; kind < 4; kind++)
++        {
++            test_roundtrip( algorithms[i] | COMPRESS_RAW, 38, kind );
++            test_roundtrip( algorithms[i] | COMPRESS_RAW, 0x8000, kind );
++        }
++    test_roundtrip( COMPRESS_ALGORITHM_XPRESS | COMPRESS_RAW, 300000, 0 );
++    test_roundtrip( COMPRESS_ALGORITHM_XPRESS_HUFF | COMPRESS_RAW, 300000, 1 );
++}
++
++static void test_raw_limits( void )
++{
++    COMPRESSOR_HANDLE compressor;
++    BYTE *data = make_data( 0x10001, 0 ), *out = malloc( 0x20000 );
++    SIZE_T size;
++    BOOL ret;
++
++    pCreateCompressor( COMPRESS_ALGORITHM_MSZIP | COMPRESS_RAW, NULL, &compressor );
++    size = 0xdeadbeef;
++    SetLastError( 0xdeadbeef );
++    ret = pCompress( compressor, data, 0x8001, out, 0x20000, &size );
++    ok( !ret && GetLastError() == ERROR_BUFFER_OVERFLOW, "got %d, error %lu\n", ret, GetLastError() );
++    ok( size == 0x8000, "got size %Iu\n", size );
++    pCloseCompressor( compressor );
++
++    pCreateCompressor( COMPRESS_ALGORITHM_LZMS | COMPRESS_RAW, NULL, &compressor );
++    size = 0xdeadbeef;
++    SetLastError( 0xdeadbeef );
++    ret = pCompress( compressor, data, 0x10001, out, 0x20000, &size );
++    ok( !ret && GetLastError() == ERROR_BUFFER_OVERFLOW, "got %d, error %lu\n", ret, GetLastError() );
++    ok( size == 0x10000, "got size %Iu\n", size );
++    pCloseCompressor( compressor );
++
++    free( out );
++    free( data );
++}
++
++START_TEST(compressapi)
++{
++    HMODULE module = LoadLibraryA( "cabinet.dll" );
++
++#define GET(name) p##name = (void *)GetProcAddress( module, #name )
++    GET(CreateCompressor); GET(SetCompressorInformation); GET(QueryCompressorInformation); GET(Compress);
++    GET(ResetCompressor); GET(CloseCompressor); GET(CreateDecompressor); GET(SetDecompressorInformation);
++    GET(QueryDecompressorInformation); GET(Decompress); GET(ResetDecompressor); GET(CloseDecompressor);
++#undef GET
++    if (!pCreateCompressor || !pSetCompressorInformation)
++    {
++        win_skip( "Compression API not available\n" );
++        return;
++    }
++
++    test_create();
++    test_windows_data();
++    test_errors();
++    test_compress();
++    test_raw_limits();
++}
+diff --git a/dlls/cabinet/tests/Makefile.in b/dlls/cabinet/tests/Makefile.in
+--- a/dlls/cabinet/tests/Makefile.in
++++ b/dlls/cabinet/tests/Makefile.in
+@@ -2,5 +2,6 @@
+ IMPORTS   = cabinet
+ 
+ SOURCES = \
++	compressapi.c \
+ 	extract.c \
+ 	fdi.c
+diff --git a/dlls/ntdll/compress.c b/dlls/ntdll/compress.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/ntdll/compress.c
+@@ -0,0 +1,732 @@
++/*
++ * Compression formats of RtlCompressBuffer and RtlDecompressBuffer(Ex): LZNT1 compression, and the Xpress
++ * formats of [MS-XCA] ("Plain LZ77", COMPRESSION_FORMAT_XPRESS, and "LZ77+Huffman", COMPRESSION_FORMAT_XPRESS_HUFF)
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "ntstatus.h"
++#include "windef.h"
++#include "winternl.h"
++#include "ddk/ntifs.h"
++#include "wine/debug.h"
++#include "ntdll_misc.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(ntdll);
++
++/* match finder: hash chains over the last 64 KB */
++
++#define HASH_BITS   15
++#define CHAIN_SIZE  0x10000
++#define MIN_MATCH   3
++
++struct match_finder
++{
++    const BYTE *data;
++    ULONG size;
++    unsigned int depth;            /* candidates tried per position */
++    LONG head[1 << HASH_BITS];
++    LONG prev[CHAIN_SIZE];         /* by position & (CHAIN_SIZE - 1) */
++    ULONG inserted;                /* positions below this are in the chains */
++};
++
++static struct match_finder *mf_create( const BYTE *data, ULONG size, USHORT format )
++{
++    struct match_finder *mf;
++
++    if (!(mf = RtlAllocateHeap( GetProcessHeap(), 0, sizeof(*mf) ))) return NULL;
++    memset( mf->head, 0xff, sizeof(mf->head) );
++    mf->data = data;
++    mf->size = size;
++    mf->depth = (format & COMPRESSION_ENGINE_MAXIMUM) ? 256 : 24;
++    mf->inserted = 0;
++    return mf;
++}
++
++static void mf_free( struct match_finder *mf )
++{
++    RtlFreeHeap( GetProcessHeap(), 0, mf );
++}
++
++static inline ULONG mf_hash( const BYTE *p )
++{
++    return ((p[0] | (p[1] << 8) | (p[2] << 16)) * 0x9e3779b1u) >> (32 - HASH_BITS);
++}
++
++/* adds every position below pos to the chains */
++static void mf_advance( struct match_finder *mf, ULONG pos )
++{
++    while (mf->inserted < pos)
++    {
++        ULONG p = mf->inserted++, h;
++        if (p + MIN_MATCH > mf->size) continue;
++        h = mf_hash( mf->data + p );
++        mf->prev[p & (CHAIN_SIZE - 1)] = mf->head[h];
++        mf->head[h] = p;
++    }
++}
++
++/* the longest match at pos whose source is at or after min_pos and at most max_offset back, at most max_len long;
++ * returns its length (0 if shorter than MIN_MATCH) */
++static ULONG mf_find( struct match_finder *mf, ULONG pos, ULONG min_pos, ULONG max_offset, ULONG max_len, ULONG *offset )
++{
++    const BYTE *cur = mf->data + pos;
++    ULONG best = 0, depth = mf->depth;
++    LONG cand;
++
++    mf_advance( mf, pos );
++    if (max_len > mf->size - pos) max_len = mf->size - pos;
++    if (max_len < MIN_MATCH) return 0;
++    cand = mf->head[mf_hash( cur )];
++    while (cand >= 0 && (ULONG)cand >= min_pos && pos - cand <= max_offset && depth--)
++    {
++        const BYTE *src = mf->data + cand;
++        LONG next;
++        ULONG len;
++
++        if (src[best] == cur[best] && src[0] == cur[0])
++        {
++            for (len = 0; len < max_len && src[len] == cur[len]; len++) ;
++            if (len > best)
++            {
++                best = len;
++                *offset = pos - cand;
++                if (len == max_len) break;
++            }
++        }
++        next = mf->prev[cand & (CHAIN_SIZE - 1)];
++        if (next >= cand) break;   /* overwritten by a newer position */
++        cand = next;
++    }
++    return best >= MIN_MATCH ? best : 0;
++}
++
++/* length-limited canonical Huffman codes: lengths from frequencies (leaves win frequency ties when the tree is
++ * built; depths over max_len are folded back), then codewords in symbol order within each length */
++
++struct huff_sym
++{
++    ULONG freq;
++    USHORT sym;
++};
++
++static int __cdecl huff_sym_cmp( const void *a, const void *b )
++{
++    const struct huff_sym *x = a, *y = b;
++    if (x->freq != y->freq) return x->freq < y->freq ? -1 : 1;
++    return x->sym - y->sym;
++}
++
++static void huffman_code( const ULONG *freqs, unsigned int count, unsigned int max_len, BYTE *lens, USHORT *codes )
++{
++    struct huff_sym leaves[512];
++    ULONG node_freq[512];
++    USHORT parent[512], depth[512], next[17];
++    unsigned int len_counts[17] = {0}, used = 0, i, b, e, len, sym;
++
++    for (sym = 0; sym < count; sym++)
++    {
++        lens[sym] = 0;
++        if (!freqs[sym]) continue;
++        leaves[used].freq = freqs[sym];
++        leaves[used++].sym = sym;
++    }
++    if (used <= 1)
++    {
++        sym = used ? leaves[0].sym : 0;
++        lens[sym] = 1;
++        codes[sym] = sym ? 1 : 0;
++        if (count > 1)
++        {
++            lens[sym ? 0 : 1] = 1;
++            codes[sym ? 0 : 1] = sym ? 0 : 1;
++        }
++        return;
++    }
++    qsort( leaves, used, sizeof(*leaves), huff_sym_cmp );
++
++    for (i = b = e = 0; e < used - 1; e++)
++    {
++        if (i + 1 < used && (b == e || leaves[i + 1].freq <= node_freq[b]))
++        {
++            node_freq[e] = leaves[i].freq + leaves[i + 1].freq;
++            i += 2;
++        }
++        else if (b + 2 <= e && (i >= used || node_freq[b + 1] < leaves[i].freq))
++        {
++            node_freq[e] = node_freq[b] + node_freq[b + 1];
++            parent[b] = parent[b + 1] = e;
++            b += 2;
++        }
++        else
++        {
++            node_freq[e] = leaves[i].freq + node_freq[b];
++            parent[b] = e;
++            i++;
++            b++;
++        }
++    }
++
++    len_counts[1] = 2;
++    depth[used - 2] = 0;
++    for (i = used - 2; i-- > 0;)
++    {
++        depth[i] = depth[parent[i]] + 1;
++        len = depth[i];
++        if (len >= max_len)
++        {
++            len = max_len;
++            do len--; while (!len_counts[len]);
++        }
++        len_counts[len]--;
++        len_counts[len + 1] += 2;
++    }
++
++    for (i = 0, len = max_len; len >= 1; len--)
++        for (b = len_counts[len]; b; b--) lens[leaves[i++].sym] = len;
++
++    next[0] = next[1] = 0;
++    for (len = 2; len <= max_len; len++) next[len] = (next[len - 1] + len_counts[len - 1]) << 1;
++    for (sym = 0; sym < count; sym++) if (lens[sym]) codes[sym] = next[lens[sym]]++;
++}
++
++/* LZNT1: 4 KB chunks, flag bytes for groups of 8 items, matches as 16-bit tokens whose offset/length split
++ * depends on the position in the chunk */
++
++static inline ULONG lznt1_offset_bits( ULONG pos )
++{
++    ULONG bits;
++    for (bits = 12; bits > 4; bits--) if ((1u << (bits - 1)) < pos) break;
++    return bits;
++}
++
++NTSTATUS lznt1_compress_buffer( USHORT format, const BYTE *src, ULONG src_size, BYTE *dst, ULONG dst_size,
++                                ULONG *final_size )
++{
++    struct match_finder *mf;
++    BYTE *out = dst, *end = dst + dst_size;
++    ULONG start, i;
++    BOOL zeros = TRUE;
++
++    for (i = 0; i < src_size && zeros; i++) zeros = !src[i];
++    if (!(mf = mf_create( src, src_size, format ))) return STATUS_NO_MEMORY;
++
++    for (start = 0; start < src_size; start += 0x1000)
++    {
++        ULONG chunk = min( 0x1000, src_size - start ), pos = 0, offset;
++        BYTE *header = out, *flags = NULL, *p;
++        unsigned int item = 0;
++
++        if (end - out < 2) goto too_small;
++        p = out + 2;
++        while (pos < chunk)
++        {
++            ULONG bits = lznt1_offset_bits( pos ), len_bits = 16 - bits;
++            ULONG len = mf_find( mf, start + pos, start, min( pos, 1u << bits ), min( chunk - pos, (1u << len_bits) + 2 ),
++                                 &offset );
++
++            if (!(item++ & 7))
++            {
++                if (p >= end || p - (out + 2) >= chunk) break;
++                flags = p++;
++                *flags = 0;
++            }
++            if (len)
++            {
++                if (end - p < 2 || p + 2 - (out + 2) >= chunk) break;
++                *flags |= 1 << ((item - 1) & 7);
++                *(WORD *)p = ((offset - 1) << len_bits) | (len - 3);
++                p += 2;
++                pos += len;
++            }
++            else
++            {
++                if (p >= end || p + 1 - (out + 2) >= chunk) break;
++                *p++ = src[start + pos++];
++            }
++        }
++        if (pos == chunk && p - (out + 2) < chunk)
++        {
++            *(WORD *)header = 0xb000 | (p - (out + 2) - 1);
++            out = p;
++        }
++        else   /* stored */
++        {
++            if (end - out < 2 + chunk) goto too_small;
++            *(WORD *)header = 0x3000 | (chunk - 1);
++            memcpy( out + 2, src + start, chunk );
++            out += 2 + chunk;
++        }
++    }
++    /* a terminating zero header when it fits */
++    if (end - out >= 2) *(WORD *)out = 0;
++    mf_free( mf );
++    if (final_size) *final_size = out - dst;
++    return zeros && src_size ? STATUS_BUFFER_ALL_ZEROS : STATUS_SUCCESS;
++
++too_small:
++    mf_free( mf );
++    return STATUS_BUFFER_TOO_SMALL;
++}
++
++/* Plain LZ77 ([MS-XCA] 2.3, 2.4) */
++
++#define XPRESS_MAX_OFFSET  8192
++
++NTSTATUS xpress_compress_buffer( USHORT format, const BYTE *src, ULONG src_size, BYTE *dst, ULONG dst_size,
++                                 ULONG *final_size )
++{
++    struct match_finder *mf;
++    ULONG in = 0, out = 4, flag_pos = 0, half_byte = 0, flags = 0, flag_count = 0, len, offset;
++
++#define NEED(n) do { if (dst_size - out < (n) || out > dst_size) goto too_small; } while (0)
++#define PUT16(v) do { NEED(2); dst[out] = (v) & 0xff; dst[out + 1] = (v) >> 8; out += 2; } while (0)
++#define PUT32(v) do { NEED(4); dst[out] = (v) & 0xff; dst[out + 1] = ((v) >> 8) & 0xff; \
++                      dst[out + 2] = ((v) >> 16) & 0xff; dst[out + 3] = (v) >> 24; out += 4; } while (0)
++
++    if (dst_size < 4) return STATUS_BUFFER_TOO_SMALL;
++    if (!(mf = mf_create( src, src_size, format ))) return STATUS_NO_MEMORY;
++    while (in < src_size)
++    {
++        len = mf_find( mf, in, 0, XPRESS_MAX_OFFSET, ~0u, &offset );
++        if (!len)
++        {
++            NEED(1);
++            dst[out++] = src[in++];
++            flags <<= 1;
++        }
++        else
++        {
++            ULONG token = (offset - 1) << 3, extra = len - 3;
++
++            in += len;
++            if (extra < 7) PUT16( token | extra );
++            else
++            {
++                PUT16( token | 7 );
++                extra -= 7;
++                if (!half_byte)
++                {
++                    NEED(1);
++                    half_byte = out;
++                    dst[out++] = min( extra, 15 );
++                }
++                else
++                {
++                    dst[half_byte] |= min( extra, 15 ) << 4;
++                    half_byte = 0;
++                }
++                if (extra >= 15)
++                {
++                    extra -= 15;
++                    if (extra < 255)
++                    {
++                        NEED(1);
++                        dst[out++] = extra;
++                    }
++                    else
++                    {
++                        NEED(1);
++                        dst[out++] = 255;
++                        extra += 15 + 7;
++                        if (extra < 0x10000) PUT16( extra );
++                        else
++                        {
++                            PUT16( 0 );
++                            PUT32( extra );
++                        }
++                    }
++                }
++            }
++            flags = (flags << 1) | 1;
++        }
++        if (++flag_count == 32)
++        {
++            dst[flag_pos] = flags; dst[flag_pos + 1] = flags >> 8;
++            dst[flag_pos + 2] = flags >> 16; dst[flag_pos + 3] = flags >> 24;
++            flag_count = 0;
++            flag_pos = out;
++            NEED(4);
++            out += 4;
++        }
++    }
++    flags = flag_count ? (flags << (32 - flag_count)) | ((1u << (32 - flag_count)) - 1) : 0xffffffff;
++    dst[flag_pos] = flags; dst[flag_pos + 1] = flags >> 8; dst[flag_pos + 2] = flags >> 16; dst[flag_pos + 3] = flags >> 24;
++    mf_free( mf );
++    if (final_size) *final_size = out;
++    return STATUS_SUCCESS;
++
++too_small:
++    mf_free( mf );
++    return STATUS_BUFFER_TOO_SMALL;
++#undef NEED
++#undef PUT16
++#undef PUT32
++}
++
++NTSTATUS xpress_decompress_buffer( BYTE *dst, ULONG dst_size, const BYTE *src, ULONG src_size, ULONG *final_size )
++{
++    ULONG in = 0, out = 0, flags = 0, flag_count = 0, half_byte = 0, len, offset, token;
++
++    while (out < dst_size)
++    {
++        if (!flag_count)
++        {
++            if (src_size - in < 4 || in > src_size) break;
++            flags = src[in] | (src[in + 1] << 8) | (src[in + 2] << 16) | ((ULONG)src[in + 3] << 24);
++            in += 4;
++            flag_count = 32;
++        }
++        flag_count--;
++        if (!(flags & (1u << flag_count)))
++        {
++            if (in >= src_size) break;
++            dst[out++] = src[in++];
++            continue;
++        }
++        if (in >= src_size) break;
++        if (src_size - in < 2) return STATUS_BAD_COMPRESSION_BUFFER;
++        token = src[in] | (src[in + 1] << 8);
++        in += 2;
++        len = token & 7;
++        offset = (token >> 3) + 1;
++        if (len == 7)
++        {
++            if (!half_byte)
++            {
++                if (in >= src_size) return STATUS_BAD_COMPRESSION_BUFFER;
++                len = src[in] & 15;
++                half_byte = in++;
++            }
++            else
++            {
++                len = src[half_byte] >> 4;
++                half_byte = 0;
++            }
++            if (len == 15)
++            {
++                if (in >= src_size) return STATUS_BAD_COMPRESSION_BUFFER;
++                len = src[in++];
++                if (len == 255)
++                {
++                    if (src_size - in < 2) return STATUS_BAD_COMPRESSION_BUFFER;
++                    len = src[in] | (src[in + 1] << 8);
++                    in += 2;
++                    if (!len)
++                    {
++                        if (src_size - in < 4) return STATUS_BAD_COMPRESSION_BUFFER;
++                        len = src[in] | (src[in + 1] << 8) | (src[in + 2] << 16) | ((ULONG)src[in + 3] << 24);
++                        in += 4;
++                    }
++                    if (len < 15 + 7) return STATUS_BAD_COMPRESSION_BUFFER;
++                    len -= 15 + 7;
++                }
++                len += 15;
++            }
++            len += 7;
++        }
++        len += 3;
++        if (offset > out) return STATUS_BAD_COMPRESSION_BUFFER;
++        while (len-- && out < dst_size) { dst[out] = dst[out - offset]; out++; }
++    }
++    if (final_size) *final_size = out;
++    return STATUS_SUCCESS;
++}
++
++/* LZ77+Huffman ([MS-XCA] 2.1, 2.2): 64 KB blocks, each a 256-byte table of 512 code lengths and a bit stream of
++ * 16-bit words with the long match length bytes in between */
++
++#define HUFF_SYMS     512
++#define HUFF_MAX_LEN  15
++#define HUFF_BLOCK    0x10000
++#define HUFF_MAX_OFFSET 0xffff
++
++struct huff_item
++{
++    ULONG len;      /* 0 for a literal */
++    ULONG value;    /* the literal, or the offset */
++};
++
++struct bit_writer
++{
++    BYTE *dst;
++    ULONG size, pos1, pos2, out;
++    ULONG next_word;
++    int free_bits;
++    BOOL overflow;
++};
++
++static void bw_init( struct bit_writer *bw, BYTE *dst, ULONG size, ULONG start )
++{
++    bw->dst = dst;
++    bw->size = size;
++    bw->pos1 = start;
++    bw->pos2 = start + 2;
++    bw->out = start + 4;
++    bw->next_word = 0;
++    bw->free_bits = 16;
++    bw->overflow = size < start + 4;
++}
++
++static void bw_put16_at( struct bit_writer *bw, ULONG pos, ULONG value )
++{
++    if (pos + 2 > bw->size) { bw->overflow = TRUE; return; }
++    bw->dst[pos] = value & 0xff;
++    bw->dst[pos + 1] = (value >> 8) & 0xff;
++}
++
++static void bw_bits( struct bit_writer *bw, unsigned int count, ULONG bits )
++{
++    if (!count) return;
++    if (bw->free_bits >= (int)count)
++    {
++        bw->free_bits -= count;
++        bw->next_word = (bw->next_word << count) + bits;
++        return;
++    }
++    bw->next_word = (bw->next_word << bw->free_bits) + (bits >> (count - bw->free_bits));
++    bw->free_bits -= count;
++    bw_put16_at( bw, bw->pos1, bw->next_word );
++    bw->pos1 = bw->pos2;
++    bw->pos2 = bw->out;
++    bw->out += 2;
++    bw->free_bits += 16;
++    bw->next_word = bits;
++}
++
++static void bw_byte( struct bit_writer *bw, BYTE value )
++{
++    if (bw->out >= bw->size) { bw->overflow = TRUE; return; }
++    bw->dst[bw->out++] = value;
++}
++
++static void bw_flush( struct bit_writer *bw )
++{
++    bw->next_word <<= bw->free_bits;
++    bw_put16_at( bw, bw->pos1, bw->next_word );
++    bw_put16_at( bw, bw->pos2, 0 );
++}
++
++static inline unsigned int high_bit( ULONG v )
++{
++    unsigned int bit = 0;
++    while (v >>= 1) bit++;
++    return bit;
++}
++
++static inline unsigned int huff_symbol( const struct huff_item *item )
++{
++    if (!item->len) return item->value;
++    return 256 + min( item->len - 3, 15 ) + 16 * high_bit( item->value );
++}
++
++NTSTATUS xpress_huff_compress_buffer( USHORT format, const BYTE *src, ULONG src_size, BYTE *dst, ULONG dst_size,
++                                      ULONG *final_size )
++{
++    struct match_finder *mf;
++    struct huff_item *items;
++    struct bit_writer bw;
++    ULONG in = 0, out = 0, count, offset, len, i, freqs[HUFF_SYMS];
++    BYTE lens[HUFF_SYMS];
++    USHORT codes[HUFF_SYMS];
++    NTSTATUS status = STATUS_SUCCESS;
++
++    if (!(mf = mf_create( src, src_size, format ))) return STATUS_NO_MEMORY;
++    if (!(items = RtlAllocateHeap( GetProcessHeap(), 0, (HUFF_BLOCK + 1) * sizeof(*items) )))
++    {
++        mf_free( mf );
++        return STATUS_NO_MEMORY;
++    }
++
++    do
++    {
++        ULONG block_end = in + HUFF_BLOCK;
++        BOOL last;
++
++        /* the block's items: until its 64 KB are written (the last match may run past them) */
++        for (count = 0; in < src_size && in < block_end; count++)
++        {
++            len = mf_find( mf, in, 0, HUFF_MAX_OFFSET, ~0u, &offset );
++            items[count].len = len;
++            items[count].value = len ? offset : src[in];
++            in += len ? len : 1;
++        }
++        last = in >= src_size;
++
++        memset( freqs, 0, sizeof(freqs) );
++        for (i = 0; i < count; i++) freqs[huff_symbol( &items[i] )]++;
++        freqs[256]++;   /* the end of data mark, written after the last block; counted in every block */
++        for (i = len = 0; i < HUFF_SYMS; i++) len += !!freqs[i];
++        if (len < 2) freqs[freqs[0] ? 1 : 0]++;   /* a complete code needs two symbols */
++        huffman_code( freqs, HUFF_SYMS, HUFF_MAX_LEN, lens, codes );
++
++        if (dst_size - out < 256 + 4 || out > dst_size) { status = STATUS_BUFFER_TOO_SMALL; break; }
++        for (i = 0; i < HUFF_SYMS; i += 2) dst[out + i / 2] = lens[i] | (lens[i + 1] << 4);
++        bw_init( &bw, dst, dst_size, out + 256 );
++
++        for (i = 0; i < count; i++)
++        {
++            unsigned int sym = huff_symbol( &items[i] );
++
++            bw_bits( &bw, lens[sym], codes[sym] );
++            if (!items[i].len) continue;
++            len = items[i].len - 3;
++            if (len >= 15)
++            {
++                len -= 15;
++                if (len < 255) bw_byte( &bw, len );
++                else
++                {
++                    bw_byte( &bw, 255 );
++                    len += 15;
++                    if (len < 0x10000) { bw_byte( &bw, len & 0xff ); bw_byte( &bw, len >> 8 ); }
++                    else
++                    {
++                        bw_byte( &bw, 0 ); bw_byte( &bw, 0 );
++                        bw_byte( &bw, len & 0xff ); bw_byte( &bw, (len >> 8) & 0xff );
++                        bw_byte( &bw, (len >> 16) & 0xff ); bw_byte( &bw, len >> 24 );
++                    }
++                }
++            }
++            offset = items[i].value;
++            bw_bits( &bw, high_bit( offset ), offset - (1u << high_bit( offset )) );
++        }
++        if (last) bw_bits( &bw, lens[256], codes[256] );
++        bw_flush( &bw );
++        if (bw.overflow || bw.out > dst_size) { status = STATUS_BUFFER_TOO_SMALL; break; }
++        out = bw.out;
++        if (last) break;
++    } while (TRUE);
++
++    RtlFreeHeap( GetProcessHeap(), 0, items );
++    mf_free( mf );
++    if (!status && final_size) *final_size = out;
++    return status;
++}
++
++struct huff_decoder
++{
++    BYTE lens[HUFF_SYMS];
++    USHORT table[1 << HUFF_MAX_LEN];
++};
++
++static BOOL huff_build_table( struct huff_decoder *dec, const BYTE *src )
++{
++    ULONG entry = 0, len, sym, n;
++
++    for (sym = 0; sym < HUFF_SYMS; sym++) dec->lens[sym] = (src[sym / 2] >> ((sym & 1) * 4)) & 15;
++    for (len = 1; len <= HUFF_MAX_LEN; len++)
++        for (sym = 0; sym < HUFF_SYMS; sym++)
++        {
++            if (dec->lens[sym] != len) continue;
++            n = 1u << (HUFF_MAX_LEN - len);
++            if (entry + n > (1u << HUFF_MAX_LEN)) return FALSE;
++            while (n--) dec->table[entry++] = sym;
++        }
++    return entry == (1u << HUFF_MAX_LEN);
++}
++
++NTSTATUS xpress_huff_decompress_buffer( BYTE *dst, ULONG dst_size, const BYTE *src, ULONG src_size, ULONG *final_size )
++{
++    struct huff_decoder *dec;
++    ULONG in = 0, out = 0;
++    NTSTATUS status = STATUS_SUCCESS;
++
++    if (!(dec = RtlAllocateHeap( GetProcessHeap(), 0, sizeof(*dec) ))) return STATUS_NO_MEMORY;
++
++#define READ16(p) ((p) + 2 <= src_size ? (ULONG)(src[p] | (src[(p) + 1] << 8)) : 0)
++
++    while (out < dst_size)
++    {
++        ULONG next_bits, block_end, sym, len, bits, offset;
++        int extra_bits;
++
++        if (src_size - in < 256 || in > src_size) { status = STATUS_BAD_COMPRESSION_BUFFER; break; }
++        if (!huff_build_table( dec, src + in )) { status = STATUS_BAD_COMPRESSION_BUFFER; break; }
++        in += 256;
++        next_bits = READ16( in ) << 16;
++        next_bits |= READ16( in + 2 );
++        in += 4;
++        extra_bits = 16;
++        block_end = out + HUFF_BLOCK;
++
++        while (out < block_end && out < dst_size)
++        {
++            sym = dec->table[next_bits >> (32 - HUFF_MAX_LEN)];
++            len = dec->lens[sym];
++            next_bits <<= len;
++            extra_bits -= len;
++            if (extra_bits < 0)
++            {
++                next_bits |= READ16( in ) << -extra_bits;
++                extra_bits += 16;
++                in += 2;
++            }
++            if (sym < 256)
++            {
++                dst[out++] = sym;
++                continue;
++            }
++            sym -= 256;
++            len = sym & 15;
++            bits = sym >> 4;
++            if (len == 15)
++            {
++                if (in >= src_size) { status = STATUS_BAD_COMPRESSION_BUFFER; goto done; }
++                len = src[in++];
++                if (len == 255)
++                {
++                    if (src_size - in < 2) { status = STATUS_BAD_COMPRESSION_BUFFER; goto done; }
++                    len = READ16( in );
++                    in += 2;
++                    if (!len)
++                    {
++                        if (src_size - in < 4) { status = STATUS_BAD_COMPRESSION_BUFFER; goto done; }
++                        len = READ16( in ) | (READ16( in + 2 ) << 16);
++                        in += 4;
++                    }
++                    if (len < 15) { status = STATUS_BAD_COMPRESSION_BUFFER; goto done; }
++                    len -= 15;
++                }
++                len += 15;
++            }
++            len += 3;
++            offset = bits ? next_bits >> (32 - bits) : 0;
++            offset += 1u << bits;
++            next_bits <<= bits;
++            extra_bits -= bits;
++            if (extra_bits < 0)
++            {
++                next_bits |= READ16( in ) << -extra_bits;
++                extra_bits += 16;
++                in += 2;
++            }
++            if (offset > out) { status = STATUS_BAD_COMPRESSION_BUFFER; goto done; }
++            while (len-- && out < dst_size) { dst[out] = dst[out - offset]; out++; }
++        }
++    }
++#undef READ16
++
++done:
++    RtlFreeHeap( GetProcessHeap(), 0, dec );
++    if (!status && final_size) *final_size = out;
++    return status;
++}
+diff --git a/dlls/ntdll/Makefile.in b/dlls/ntdll/Makefile.in
+--- a/dlls/ntdll/Makefile.in
++++ b/dlls/ntdll/Makefile.in
+@@ -15,6 +15,7 @@
+ 	actctx.c \
+ 	alpc.c \
+ 	atom.c \
++	compress.c \
+ 	crypt.c \
+ 	debugbuffer.c \
+ 	env.c \
+diff --git a/dlls/ntdll/ntdll_misc.h b/dlls/ntdll/ntdll_misc.h
+--- a/dlls/ntdll/ntdll_misc.h
++++ b/dlls/ntdll/ntdll_misc.h
+@@ -185,4 +185,15 @@
+ 
+ #endif
+ 
++/* compress.c */
++extern NTSTATUS lznt1_compress_buffer( USHORT format, const BYTE *src, ULONG src_size, BYTE *dst, ULONG dst_size,
++                                       ULONG *final_size );
++extern NTSTATUS xpress_compress_buffer( USHORT format, const BYTE *src, ULONG src_size, BYTE *dst, ULONG dst_size,
++                                        ULONG *final_size );
++extern NTSTATUS xpress_decompress_buffer( BYTE *dst, ULONG dst_size, const BYTE *src, ULONG src_size, ULONG *final_size );
++extern NTSTATUS xpress_huff_compress_buffer( USHORT format, const BYTE *src, ULONG src_size, BYTE *dst,
++                                             ULONG dst_size, ULONG *final_size );
++extern NTSTATUS xpress_huff_decompress_buffer( BYTE *dst, ULONG dst_size, const BYTE *src, ULONG src_size,
++                                               ULONG *final_size );
++
+ #endif
+diff --git a/dlls/ntdll/ntdll.spec b/dlls/ntdll/ntdll.spec
+--- a/dlls/ntdll/ntdll.spec
++++ b/dlls/ntdll/ntdll.spec
+@@ -618,7 +618,10 @@
+ @ stdcall RtlDecodePointer(ptr)
+ @ stdcall RtlDecodeSystemPointer(ptr) RtlDecodePointer
+ @ stdcall RtlDecompressBuffer(long ptr long ptr long ptr)
++@ stdcall RtlDecompressBufferEx(long ptr long ptr long ptr ptr)
++@ stdcall RtlDecompressBufferEx2(long ptr long ptr long long ptr ptr)
+ @ stdcall RtlDecompressFragment(long ptr long ptr long long ptr ptr)
++@ stdcall RtlDecompressFragmentEx(long ptr long ptr long long long ptr ptr)
+ @ stdcall RtlDefaultNpAcl(ptr)
+ @ stdcall RtlDelete(ptr)
+ @ stdcall RtlDeleteAce(ptr long)
+diff --git a/dlls/ntdll/rtl.c b/dlls/ntdll/rtl.c
+--- a/dlls/ntdll/rtl.c
++++ b/dlls/ntdll/rtl.c
+@@ -1067,21 +1067,28 @@
+ NTSTATUS WINAPI RtlGetCompressionWorkSpaceSize(USHORT format, PULONG compress_workspace,
+                                                PULONG decompress_workspace)
+ {
+-    FIXME("0x%04x, %p, %p: semi-stub\n", format, compress_workspace, decompress_workspace);
++    TRACE("0x%04x, %p, %p\n", format, compress_workspace, decompress_workspace);
+ 
++    /* the compressors allocate what they need; these are what Windows asks for */
+     switch (format & COMPRESSION_FORMAT_MASK)
+     {
+         case COMPRESSION_FORMAT_LZNT1:
+             if (compress_workspace)
+-            {
+-                /* FIXME: The current implementation of RtlCompressBuffer does not use a
+-                 * workspace buffer, but Windows applications might expect a nonzero value. */
+-                *compress_workspace = 16;
+-            }
++                *compress_workspace = (format & COMPRESSION_ENGINE_MAXIMUM) ? 0x10000 : 0x1000;
+             if (decompress_workspace)
+                 *decompress_workspace = 0x1000;
+             return STATUS_SUCCESS;
+ 
++        case COMPRESSION_FORMAT_XPRESS:
++            if (compress_workspace) *compress_workspace = 0x2000;
++            if (decompress_workspace) *decompress_workspace = 0;
++            return STATUS_SUCCESS;
++
++        case COMPRESSION_FORMAT_XPRESS_HUFF:
++            if (compress_workspace) *compress_workspace = 0x10000;
++            if (decompress_workspace) *decompress_workspace = 0x1000;
++            return STATUS_SUCCESS;
++
+         case COMPRESSION_FORMAT_NONE:
+         case COMPRESSION_FORMAT_DEFAULT:
+             return STATUS_INVALID_PARAMETER;
+@@ -1092,37 +1099,6 @@
+     }
+ }
+ 
+-/* compress data using LZNT1, currently only a stub */
+-static NTSTATUS lznt1_compress(UCHAR *src, ULONG src_size, UCHAR *dst, ULONG dst_size,
+-                               ULONG chunk_size, ULONG *final_size, UCHAR *workspace)
+-{
+-    UCHAR *src_cur = src, *src_end = src + src_size;
+-    UCHAR *dst_cur = dst, *dst_end = dst + dst_size;
+-    ULONG block_size;
+-
+-    while (src_cur < src_end)
+-    {
+-        /* determine size of current chunk */
+-        block_size = min(0x1000, src_end - src_cur);
+-        if (dst_cur + sizeof(WORD) + block_size > dst_end)
+-            return STATUS_BUFFER_TOO_SMALL;
+-
+-        /* write (uncompressed) chunk header */
+-        *(WORD *)dst_cur = 0x3000 | (block_size - 1);
+-        dst_cur += sizeof(WORD);
+-
+-        /* write chunk content */
+-        memcpy(dst_cur, src_cur, block_size);
+-        dst_cur += block_size;
+-        src_cur += block_size;
+-    }
+-
+-    if (final_size)
+-        *final_size = dst_cur - dst;
+-
+-    return STATUS_SUCCESS;
+-}
+-
+ /******************************************************************************
+  *  RtlCompressBuffer		[NTDLL.@]
+  */
+@@ -1130,14 +1106,22 @@
+                                   PUCHAR compressed, ULONG compressed_size, ULONG chunk_size,
+                                   PULONG final_size, PVOID workspace)
+ {
+-    FIXME("0x%04x, %p, %lu, %p, %lu, %lu, %p, %p: semi-stub\n", format, uncompressed,
++    TRACE("0x%04x, %p, %lu, %p, %lu, %lu, %p, %p\n", format, uncompressed,
+           uncompressed_size, compressed, compressed_size, chunk_size, final_size, workspace);
+ 
+     switch (format & COMPRESSION_FORMAT_MASK)
+     {
+         case COMPRESSION_FORMAT_LZNT1:
+-            return lznt1_compress(uncompressed, uncompressed_size, compressed,
+-                                  compressed_size, chunk_size, final_size, workspace);
++            return lznt1_compress_buffer(format, uncompressed, uncompressed_size, compressed,
++                                         compressed_size, final_size);
++
++        case COMPRESSION_FORMAT_XPRESS:
++            return xpress_compress_buffer(format, uncompressed, uncompressed_size, compressed,
++                                          compressed_size, final_size);
++
++        case COMPRESSION_FORMAT_XPRESS_HUFF:
++            return xpress_huff_compress_buffer(format, uncompressed, uncompressed_size, compressed,
++                                               compressed_size, final_size);
+ 
+         case COMPRESSION_FORMAT_NONE:
+         case COMPRESSION_FORMAT_DEFAULT:
+@@ -1354,6 +1338,43 @@
+ 
+ 
+ /******************************************************************************
++ *  RtlDecompressBufferEx2	[NTDLL.@]
++ */
++NTSTATUS WINAPI RtlDecompressBufferEx2(USHORT format, PUCHAR uncompressed, ULONG uncompressed_size,
++                                       PUCHAR compressed, ULONG compressed_size, ULONG chunk_size,
++                                       PULONG final_size, PVOID workspace)
++{
++    TRACE("0x%04x, %p, %lu, %p, %lu, %lu, %p, %p\n", format, uncompressed, uncompressed_size,
++          compressed, compressed_size, chunk_size, final_size, workspace);
++
++    switch (format & COMPRESSION_FORMAT_MASK)
++    {
++        case COMPRESSION_FORMAT_XPRESS:
++            return xpress_decompress_buffer(uncompressed, uncompressed_size, compressed,
++                                            compressed_size, final_size);
++
++        case COMPRESSION_FORMAT_XPRESS_HUFF:
++            return xpress_huff_decompress_buffer(uncompressed, uncompressed_size, compressed,
++                                                 compressed_size, final_size);
++
++        default:
++            return RtlDecompressFragment(format, uncompressed, uncompressed_size, compressed,
++                                         compressed_size, 0, final_size, workspace);
++    }
++}
++
++/******************************************************************************
++ *  RtlDecompressBufferEx	[NTDLL.@]
++ */
++NTSTATUS WINAPI RtlDecompressBufferEx(USHORT format, PUCHAR uncompressed, ULONG uncompressed_size,
++                                      PUCHAR compressed, ULONG compressed_size, PULONG final_size,
++                                      PVOID workspace)
++{
++    return RtlDecompressBufferEx2(format, uncompressed, uncompressed_size, compressed, compressed_size,
++                                  0x1000, final_size, workspace);
++}
++
++/******************************************************************************
+  *  RtlDecompressBuffer		[NTDLL.@]
+  */
+ NTSTATUS WINAPI RtlDecompressBuffer(USHORT format, PUCHAR uncompressed, ULONG uncompressed_size,
+@@ -1362,8 +1383,19 @@
+     TRACE("0x%04x, %p, %lu, %p, %lu, %p\n", format, uncompressed,
+         uncompressed_size, compressed, compressed_size, final_size);
+ 
+-    return RtlDecompressFragment(format, uncompressed, uncompressed_size,
+-                                 compressed, compressed_size, 0, final_size, NULL);
++    return RtlDecompressBufferEx2(format, uncompressed, uncompressed_size, compressed,
++                                  compressed_size, 0x1000, final_size, NULL);
++}
++
++/******************************************************************************
++ *  RtlDecompressFragmentEx	[NTDLL.@]
++ */
++NTSTATUS WINAPI RtlDecompressFragmentEx(USHORT format, PUCHAR uncompressed, ULONG uncompressed_size,
++                                        PUCHAR compressed, ULONG compressed_size, ULONG offset,
++                                        ULONG chunk_size, PULONG final_size, PVOID workspace)
++{
++    return RtlDecompressFragment(format, uncompressed, uncompressed_size, compressed, compressed_size,
++                                 offset, final_size, workspace);
+ }
+ 
+ /******************************************************************************
+diff --git a/dlls/ntdll/tests/rtl.c b/dlls/ntdll/tests/rtl.c
+--- a/dlls/ntdll/tests/rtl.c
++++ b/dlls/ntdll/tests/rtl.c
+@@ -109,6 +109,7 @@
+ static NTSTATUS  (WINAPI *pRtlSetThreadErrorMode)(DWORD, LPDWORD);
+ static PVOID     (WINAPI *pRtlInsertElementGenericTable)(PRTL_GENERIC_TABLE, PVOID, CLONG, PBOOLEAN);
+ static NTSTATUS  (WINAPI *pRtlIpv4AddressToStringExA)(const IN_ADDR *, USHORT, LPSTR, PULONG);
++static NTSTATUS  (WINAPI *pRtlDecompressBufferEx)(USHORT, PUCHAR, ULONG, PUCHAR, ULONG, PULONG, PVOID);
+ static NTSTATUS  (WINAPI *pRtlIpv4StringToAddressExA)(PCSTR, BOOLEAN, IN_ADDR *, PUSHORT);
+ static NTSTATUS  (WINAPI *pRtlIpv6AddressToStringExA)(struct in6_addr *, ULONG, USHORT, PCHAR, PULONG);
+ static NTSTATUS  (WINAPI *pRtlIpv6StringToAddressExA)(PCSTR, struct in6_addr *, PULONG, PUSHORT);
+@@ -185,6 +186,7 @@
+         pRtlSetThreadErrorMode = (void *)GetProcAddress(hntdll, "RtlSetThreadErrorMode");
+         pRtlInsertElementGenericTable = (void *)GetProcAddress(hntdll, "RtlInsertElementGenericTable");
+         pRtlIpv4AddressToStringExA = (void *)GetProcAddress(hntdll, "RtlIpv4AddressToStringExA");
++        pRtlDecompressBufferEx = (void *)GetProcAddress(hntdll, "RtlDecompressBufferEx");
+         pRtlIpv4StringToAddressExA = (void *)GetProcAddress(hntdll, "RtlIpv4StringToAddressExA");
+         pRtlIpv6AddressToStringExA = (void *)GetProcAddress(hntdll, "RtlIpv6AddressToStringExA");
+         pRtlIpv6StringToAddressExA = (void *)GetProcAddress(hntdll, "RtlIpv6StringToAddressExA");
+@@ -2442,7 +2444,6 @@
+                                buf1, sizeof(buf1), 4096, &final_size, workspace);
+     ok(status == STATUS_SUCCESS, "got wrong status 0x%08lx\n", status);
+     ok((*(WORD *)buf1 & 0x7000) == 0x3000, "no chunk signature found %04x\n", *(WORD *)buf1);
+-    todo_wine
+     ok(final_size < sizeof(test_buffer), "got wrong final_size %lu\n", final_size);
+ 
+     /* test decompression */
+@@ -2466,6 +2467,110 @@
+     HeapFree(GetProcessHeap(), 0, workspace);
+ }
+ 
++/* the examples of [MS-XCA] section 3 */
++static void test_xpress(void)
++{
++    static const UCHAR alphabet[] = "abcdefghijklmnopqrstuvwxyz";
++    static const UCHAR plain_alphabet[] =
++    {
++        0x3f,0x00,0x00,0x00,0x61,0x62,0x63,0x64,0x65,0x66,0x67,0x68,0x69,0x6a,0x6b,0x6c,0x6d,0x6e,0x6f,0x70,0x71,0x72,
++        0x73,0x74,0x75,0x76,0x77,0x78,0x79,0x7a
++    };
++    static const UCHAR plain_abc[] = { 0xff,0xff,0xff,0x1f,0x61,0x62,0x63,0x17,0x00,0x0f,0xff,0x26,0x01 };
++    static const UCHAR huff_alphabet_tail[] =
++    {
++        0xd8,0x52,0x3e,0xd7,0x94,0x11,0x5b,0xe9,0x19,0x5f,0xf9,0xd6,0x7c,0xdf,0x8d,0x04,0x00,0x00,0x00,0x00
++    };
++    static const UCHAR huff_abc_tail[] = { 0xa8,0xdc,0x00,0x00,0xff,0x26,0x01 };
++    static const UCHAR lznt1_music[] =
++    {
++        0x38,0xb0,0x88,0x46,0x23,0x20,0x00,0x20,0x47,0x20,0x41,0x00,0x10,0xa2,0x47,0x01,0xa0,0x45,0x20,0x44,0x00,0x08,
++        0x45,0x01,0x50,0x79,0x00,0xc0,0x45,0x20,0x05,0x24,0x13,0x88,0x05,0xb4,0x02,0x4a,0x44,0xef,0x03,0x58,0x02,0x8c,
++        0x09,0x16,0x01,0x48,0x45,0x00,0xbe,0x00,0x9e,0x00,0x04,0x01,0x18,0x90,0x00
++    };
++    static const char music[] = "F# F# G A A G F# E D D E F# F# E E F# F# G A A G F# E D D E F# E D D E E F# D E F# G "
++                                "F# D E F# G F# E D E A F# F# G A A G F# E D D E F# E D D";
++    UCHAR abc[300], huff_alphabet[256 + sizeof(huff_alphabet_tail)], huff_abc[256 + sizeof(huff_abc_tail)];
++    UCHAR out[1024], packed[1024], *workspace;
++    ULONG size, packed_size, compress_ws, decompress_ws, i;
++    struct
++    {
++        USHORT format;
++        const UCHAR *data;
++        ULONG size;
++        const UCHAR *expect;
++        ULONG expect_size;
++    }
++    tests[] =
++    {
++        { COMPRESSION_FORMAT_XPRESS, plain_alphabet, sizeof(plain_alphabet), alphabet, 26 },
++        { COMPRESSION_FORMAT_XPRESS, plain_abc, sizeof(plain_abc), abc, sizeof(abc) },
++        { COMPRESSION_FORMAT_XPRESS_HUFF, huff_alphabet, sizeof(huff_alphabet), alphabet, 26 },
++        { COMPRESSION_FORMAT_XPRESS_HUFF, huff_abc, sizeof(huff_abc), abc, sizeof(abc) },
++        { COMPRESSION_FORMAT_LZNT1, lznt1_music, sizeof(lznt1_music), (const UCHAR *)music, sizeof(music) },
++    };
++    NTSTATUS status;
++
++    if (!pRtlDecompressBufferEx)
++    {
++        win_skip("RtlDecompressBufferEx is not available\n");
++        return;
++    }
++
++    for (i = 0; i < sizeof(abc); i++) abc[i] = 'a' + i % 3;
++    /* the tables of code lengths, 4 bits each: 'a' to 'v' 5 bits, 'w' to 'z' and the end 4 */
++    memset(huff_alphabet, 0, 256);
++    for (i = 'a'; i <= 'z'; i++) huff_alphabet[i / 2] |= (i <= 'v' ? 5 : 4) << ((i & 1) * 4);
++    huff_alphabet[256 / 2] = 4;
++    memcpy(huff_alphabet + 256, huff_alphabet_tail, sizeof(huff_alphabet_tail));
++    /* 'a' and 'b' 3 bits, 'c', the end and the match symbol 256 + 15 + 16 * 1 (length 18+, offset 3) 2 */
++    memset(huff_abc, 0, 256);
++    huff_abc['a' / 2] = 0x30;
++    huff_abc['b' / 2] = 0x23;
++    huff_abc[256 / 2] = 0x02;
++    huff_abc[287 / 2] = 0x20;
++    memcpy(huff_abc + 256, huff_abc_tail, sizeof(huff_abc_tail));
++
++    for (i = 0; i < ARRAY_SIZE(tests); i++)
++    {
++        winetest_push_context("%lu", i);
++        status = RtlGetCompressionWorkSpaceSize(tests[i].format, &compress_ws, &decompress_ws);
++        ok(!status, "got status %#lx\n", status);
++        workspace = HeapAlloc(GetProcessHeap(), 0, max(compress_ws, decompress_ws) + 1);
++
++        memset(out, 0xcc, sizeof(out));
++        size = 0xdeadbeef;
++        status = pRtlDecompressBufferEx(tests[i].format, out, tests[i].expect_size, (UCHAR *)tests[i].data,
++                                        tests[i].size, &size, workspace);
++        ok(!status, "got status %#lx\n", status);
++        ok(size == tests[i].expect_size, "got size %lu\n", size);
++        ok(!memcmp(out, tests[i].expect, tests[i].expect_size), "got %s\n", debugstr_an((char *)out, size));
++
++        packed_size = 0xdeadbeef;
++        status = RtlCompressBuffer(tests[i].format, (UCHAR *)tests[i].expect, tests[i].expect_size, packed,
++                                   sizeof(packed), 4096, &packed_size, workspace);
++        ok(!status, "got status %#lx\n", status);
++        if (tests[i].format == COMPRESSION_FORMAT_XPRESS)
++            ok(packed_size == tests[i].size && !memcmp(packed, tests[i].data, packed_size), "got %lu bytes\n",
++               packed_size);
++        else ok(packed_size <= tests[i].size + 2, "got %lu bytes\n", packed_size);
++
++        memset(out, 0xcc, sizeof(out));
++        size = 0xdeadbeef;
++        status = pRtlDecompressBufferEx(tests[i].format, out, tests[i].expect_size, packed, packed_size, &size,
++                                        workspace);
++        ok(!status, "got status %#lx\n", status);
++        ok(size == tests[i].expect_size && !memcmp(out, tests[i].expect, size), "round trip differs\n");
++
++        status = RtlCompressBuffer(tests[i].format, (UCHAR *)tests[i].expect, tests[i].expect_size, packed, 8, 4096,
++                                   &packed_size, workspace);
++        ok(status == STATUS_BUFFER_TOO_SMALL, "got status %#lx\n", status);
++
++        HeapFree(GetProcessHeap(), 0, workspace);
++        winetest_pop_context();
++    }
++}
++
+ static void test_RtlGetCompressionWorkSpaceSize(void)
+ {
+     ULONG compress_workspace, decompress_workspace;
+@@ -5597,6 +5702,7 @@
+     test_RtlCompressBuffer();
+     test_RtlGetCompressionWorkSpaceSize();
+     test_RtlDecompressBuffer();
++    test_xpress();
+     test_RtlIsCriticalSectionLocked();
+     test_RtlInitializeCriticalSectionEx();
+     test_RtlLeaveCriticalSection();
+diff --git a/include/compressapi.h b/include/compressapi.h
+--- a/include/compressapi.h
++++ b/include/compressapi.h
+@@ -44,22 +44,38 @@
+ 
+ /**********************************************************************/
+ 
+-#define COMPRESS_ALGORITHM_NULL         0
+-#define COMPRESS_ALGORITHM_INVALID      1
++#define COMPRESS_ALGORITHM_INVALID      0
++#define COMPRESS_ALGORITHM_NULL         1
+ #define COMPRESS_ALGORITHM_MSZIP        2
+ #define COMPRESS_ALGORITHM_XPRESS       3
+ #define COMPRESS_ALGORITHM_XPRESS_HUFF  4
+ #define COMPRESS_ALGORITHM_LZMS         5
++#define COMPRESS_ALGORITHM_MAX          6
++
++#define COMPRESS_RAW                    (1 << 29)
++
++typedef enum
++{
++    COMPRESS_INFORMATION_CLASS_INVALID = 0,
++    COMPRESS_INFORMATION_CLASS_BLOCK_SIZE,
++    COMPRESS_INFORMATION_CLASS_LEVEL,
++} COMPRESS_INFORMATION_CLASS;
+ 
+ /**********************************************************************/
+ 
+ BOOL WINAPI CreateCompressor( DWORD, COMPRESS_ALLOCATION_ROUTINES*, COMPRESSOR_HANDLE* );
+ BOOL WINAPI Compress( COMPRESSOR_HANDLE, const VOID*, SIZE_T, VOID*, SIZE_T, SIZE_T* );
+ BOOL WINAPI CloseCompressor( COMPRESSOR_HANDLE );
++BOOL WINAPI QueryCompressorInformation( COMPRESSOR_HANDLE, COMPRESS_INFORMATION_CLASS, VOID*, SIZE_T );
++BOOL WINAPI ResetCompressor( COMPRESSOR_HANDLE );
++BOOL WINAPI SetCompressorInformation( COMPRESSOR_HANDLE, COMPRESS_INFORMATION_CLASS, const VOID*, SIZE_T );
+ 
+ BOOL WINAPI CreateDecompressor( DWORD, COMPRESS_ALLOCATION_ROUTINES*, DECOMPRESSOR_HANDLE* );
+ BOOL WINAPI Decompress( DECOMPRESSOR_HANDLE, const VOID*, SIZE_T, VOID*, SIZE_T, SIZE_T* );
+ BOOL WINAPI CloseDecompressor( DECOMPRESSOR_HANDLE );
++BOOL WINAPI QueryDecompressorInformation( DECOMPRESSOR_HANDLE, COMPRESS_INFORMATION_CLASS, VOID*, SIZE_T );
++BOOL WINAPI ResetDecompressor( DECOMPRESSOR_HANDLE );
++BOOL WINAPI SetDecompressorInformation( DECOMPRESSOR_HANDLE, COMPRESS_INFORMATION_CLASS, const VOID*, SIZE_T );
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/include/winternl.h b/include/winternl.h
+--- a/include/winternl.h
++++ b/include/winternl.h
+@@ -5157,7 +5157,10 @@
+ NTSYSAPI void      WINAPI RtlDeactivateActivationContext(DWORD,ULONG_PTR);
+ NTSYSAPI PVOID     WINAPI RtlDecodePointer(PVOID);
+ NTSYSAPI NTSTATUS  WINAPI RtlDecompressBuffer(USHORT,PUCHAR,ULONG,PUCHAR,ULONG,PULONG);
++NTSYSAPI NTSTATUS  WINAPI RtlDecompressBufferEx(USHORT,PUCHAR,ULONG,PUCHAR,ULONG,PULONG,PVOID);
++NTSYSAPI NTSTATUS  WINAPI RtlDecompressBufferEx2(USHORT,PUCHAR,ULONG,PUCHAR,ULONG,ULONG,PULONG,PVOID);
+ NTSYSAPI NTSTATUS  WINAPI RtlDecompressFragment(USHORT,PUCHAR,ULONG,PUCHAR,ULONG,ULONG,PULONG,PVOID);
++NTSYSAPI NTSTATUS  WINAPI RtlDecompressFragmentEx(USHORT,PUCHAR,ULONG,PUCHAR,ULONG,ULONG,ULONG,PULONG,PVOID);
+ NTSYSAPI NTSTATUS  WINAPI RtlDefaultNpAcl(PACL*);
+ NTSYSAPI NTSTATUS  WINAPI RtlDeleteAce(PACL,DWORD);
+ NTSYSAPI NTSTATUS  WINAPI RtlDeleteAtomFromAtomTable(RTL_ATOM_TABLE,RTL_ATOM);
