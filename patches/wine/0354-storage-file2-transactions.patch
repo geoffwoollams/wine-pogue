@@ -1,0 +1,601 @@
+Subject: windows.storage.applicationdata: IStorageFile2, StorageStreamTransaction, Win32 handles for storage items.
+
+Paint 3D creates its project's files with StorageFolder.CreateFileAsync and writes them through IStorageFile2, which
+StorageFile didn't have: the cast failed ("Error opening file for write"), every project was left as empty files and it
+said "Couldn't create project".
+
+- StorageFile gives IStorageFile2 (OpenAsync and OpenTransactedWriteAsync with StorageOpenOptions, which a file here
+  doesn't need), and OpenTransactedWriteAsync works: a StorageStreamTransaction writes to a copy of the file beside it
+  that CommitAsync puts in its place; closed without a commit, the file stays as it was.
+- include/windowsstoragecom.idl: IStorageItemHandleAccess, IStorageFolderHandleAccess, IOplockBreakingHandler and
+  their option enums. StorageFile gives IStorageItemHandleAccess (its file opened as asked) and StorageFolder
+  IStorageFolderHandleAccess (a file in it by name, with any creation disposition), for apps that read and write
+  with ReadFile and WriteFile; the options are Win32's own access rights, sharing, dispositions and FILE_FLAG_*.
+
+diff --git a/dlls/windows.storage.applicationdata/private.h b/dlls/windows.storage.applicationdata/private.h
+--- a/dlls/windows.storage.applicationdata/private.h
++++ b/dlls/windows.storage.applicationdata/private.h
+@@ -39,6 +39,7 @@
+ #define WIDL_using_Windows_Storage_Pickers
+ #define WIDL_using_Windows_Storage_Search
+ #include "windows.storage.h"
++#include "windowsstoragecom.h"
+ 
+ /* Windows.Storage.IStorageItemProperties, not in windows.storage.idl yet */
+ DEFINE_GUID(IID_IStorageItemProperties, 0x86664478, 0x8029, 0x46fe, 0xa7,0x89, 0x1c,0x2f,0x3e,0x2f,0xfb,0x5c);
+@@ -47,6 +48,7 @@
+ 
+ extern IActivationFactory *application_data_factory;
+ extern HRESULT item_properties_create( IUnknown *outer, const WCHAR *path, BOOL folder, void **out );
++extern HRESULT handle_access_create( IUnknown *outer, const WCHAR *path, BOOL folder, void **out );
+ extern IActivationFactory *file_io_factory;
+ extern IActivationFactory *storagefolder_factory;
+ extern HRESULT storage_folder_create( const WCHAR *path, IStorageFolder **out );
+diff --git a/dlls/windows.storage.applicationdata/storagefile.c b/dlls/windows.storage.applicationdata/storagefile.c
+--- a/dlls/windows.storage.applicationdata/storagefile.c
++++ b/dlls/windows.storage.applicationdata/storagefile.c
+@@ -648,6 +648,131 @@
+     return file_stream_create(file, 0, write, out);
+ }
+ 
++/* ===== IStorageItemHandleAccess of a StorageFile, IStorageFolderHandleAccess of a StorageFolder: Win32 handles for
++ * them (windowsstoragecom.h), which apps that read and write with ReadFile and WriteFile ask for (Paint 3D saves its
++ * projects so). The options are Win32's own values: access rights, FILE_SHARE_*, the creation dispositions and
++ * FILE_FLAG_*. A tear-off holding its object. ===== */
++
++struct handle_access
++{
++    union
++    {
++        IStorageItemHandleAccess IStorageItemHandleAccess_iface;
++        IStorageFolderHandleAccess IStorageFolderHandleAccess_iface;
++    };
++    LONG ref;
++    IUnknown *outer;
++    BOOL folder;
++    WCHAR path[MAX_PATH];
++};
++
++#define HANDLE_FLAGS (HO_OPEN_REQUIRING_OPLOCK | HO_DELETE_ON_CLOSE | HO_SEQUENTIAL_SCAN | HO_RANDOM_ACCESS | \
++                      HO_NO_BUFFERING | HO_OVERLAPPED | HO_WRITE_THROUGH)
++
++static HRESULT open_handle( const WCHAR *path, DWORD creation, HANDLE_ACCESS_OPTIONS access,
++                            HANDLE_SHARING_OPTIONS sharing, HANDLE_OPTIONS options, HANDLE *handle )
++{
++    if (!handle) return E_POINTER;
++    *handle = CreateFileW( path, access, sharing & (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE), NULL,
++                           creation, FILE_ATTRIBUTE_NORMAL | (options & HANDLE_FLAGS), NULL );
++    TRACE( "%s, creation %lu, access %#x, sharing %#x, options %#x -> %p.\n", debugstr_w(path), creation, access,
++           sharing, options, *handle );
++    if (*handle != INVALID_HANDLE_VALUE) return S_OK;
++    *handle = NULL;
++    return HRESULT_FROM_WIN32( GetLastError() );
++}
++
++static HRESULT WINAPI handle_access_QueryInterface( IStorageItemHandleAccess *iface, REFIID iid, void **out )
++{
++    struct handle_access *impl = CONTAINING_RECORD( iface, struct handle_access, IStorageItemHandleAccess_iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, impl->folder ? &IID_IStorageFolderHandleAccess : &IID_IStorageItemHandleAccess ))
++    {
++        InterlockedIncrement( &impl->ref );
++        *out = iface;
++        return S_OK;
++    }
++    return IUnknown_QueryInterface( impl->outer, iid, out );
++}
++
++static ULONG WINAPI handle_access_AddRef( IStorageItemHandleAccess *iface )
++{
++    struct handle_access *impl = CONTAINING_RECORD( iface, struct handle_access, IStorageItemHandleAccess_iface );
++    return InterlockedIncrement( &impl->ref );
++}
++
++static ULONG WINAPI handle_access_Release( IStorageItemHandleAccess *iface )
++{
++    struct handle_access *impl = CONTAINING_RECORD( iface, struct handle_access, IStorageItemHandleAccess_iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        IUnknown_Release( impl->outer );
++        free( impl );
++    }
++    return ref;
++}
++
++/* the file itself, which exists */
++static HRESULT WINAPI item_handle_access_Create( IStorageItemHandleAccess *iface, HANDLE_ACCESS_OPTIONS access,
++                                                 HANDLE_SHARING_OPTIONS sharing, HANDLE_OPTIONS options,
++                                                 IOplockBreakingHandler *oplock_handler, HANDLE *handle )
++{
++    struct handle_access *impl = CONTAINING_RECORD( iface, struct handle_access, IStorageItemHandleAccess_iface );
++    return open_handle( impl->path, OPEN_EXISTING, access, sharing, options, handle );
++}
++
++static const IStorageItemHandleAccessVtbl item_handle_access_vtbl =
++{
++    handle_access_QueryInterface,
++    handle_access_AddRef,
++    handle_access_Release,
++    item_handle_access_Create,
++};
++
++/* a file in the folder, by its name */
++static HRESULT WINAPI folder_handle_access_Create( IStorageFolderHandleAccess *iface, const WCHAR *name,
++                                                   HANDLE_CREATION_OPTIONS creation, HANDLE_ACCESS_OPTIONS access,
++                                                   HANDLE_SHARING_OPTIONS sharing, HANDLE_OPTIONS options,
++                                                   IOplockBreakingHandler *oplock_handler, HANDLE *handle )
++{
++    struct handle_access *impl = CONTAINING_RECORD( iface, struct handle_access, IStorageFolderHandleAccess_iface );
++    WCHAR path[MAX_PATH];
++
++    if (handle) *handle = NULL;
++    if (!name || !*name || wcspbrk( name, L"\\/:" ) || creation < HCO_CREATE_NEW || creation > HCO_TRUNCATE_EXISTING)
++        return E_INVALIDARG;
++    if (swprintf( path, ARRAY_SIZE(path), L"%s\\%s", impl->path, name ) < 0)
++        return HRESULT_FROM_WIN32( ERROR_FILENAME_EXCED_RANGE );
++    return open_handle( path, creation, access, sharing, options, handle );
++}
++
++static const IStorageFolderHandleAccessVtbl folder_handle_access_vtbl =
++{
++    (void *)handle_access_QueryInterface,
++    (void *)handle_access_AddRef,
++    (void *)handle_access_Release,
++    folder_handle_access_Create,
++};
++
++HRESULT handle_access_create( IUnknown *outer, const WCHAR *path, BOOL folder, void **out )
++{
++    struct handle_access *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    if (folder) impl->IStorageFolderHandleAccess_iface.lpVtbl = &folder_handle_access_vtbl;
++    else impl->IStorageItemHandleAccess_iface.lpVtbl = &item_handle_access_vtbl;
++    impl->ref = 1;
++    impl->outer = outer;
++    IUnknown_AddRef( outer );
++    impl->folder = folder;
++    lstrcpynW( impl->path, path, ARRAY_SIZE(impl->path) );
++    *out = &impl->IStorageItemHandleAccess_iface;
++    return S_OK;
++}
++
+ /* ===== IStorageItemProperties of a StorageFile or StorageFolder: a tear-off holding its object ===== */
+ 
+ struct item_properties
+@@ -958,6 +1083,7 @@
+     IStorageItem IStorageItem_iface;
+     IRandomAccessStreamReference IRandomAccessStreamReference_iface;
+     IInputStreamReference IInputStreamReference_iface;
++    IStorageFile2 IStorageFile2_iface;
+     LONG ref;
+     WCHAR path[MAX_PATH];
+ };
+@@ -980,8 +1106,12 @@
+         *out = &impl->IRandomAccessStreamReference_iface;
+     else if (IsEqualGUID(iid, &IID_IInputStreamReference))
+         *out = &impl->IInputStreamReference_iface;
++    else if (IsEqualGUID(iid, &IID_IStorageFile2))
++        *out = &impl->IStorageFile2_iface;
+     else if (IsEqualGUID(iid, &IID_IStorageItemProperties))
+         return item_properties_create((IUnknown *)&impl->IStorageFile_iface, impl->path, FALSE, out);
++    else if (IsEqualGUID(iid, &IID_IStorageItemHandleAccess))
++        return handle_access_create((IUnknown *)&impl->IStorageFile_iface, impl->path, FALSE, out);
+     else
+     {
+         if (iid_first_time( iid )) FIXME("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
+@@ -1043,12 +1173,234 @@
+                        stream ? (IUnknown *)&stream->IRandomAccessStream_iface : NULL, NULL, 0, (void **)operation);
+ }
+ 
++/* ===== StorageStreamTransaction: a copy of the file, beside it, that CommitAsync puts in its place; closed without
++ * a commit, the file is left as it was ===== */
++
++struct stream_transaction
++{
++    IStorageStreamTransaction IStorageStreamTransaction_iface;
++    IClosable IClosable_iface;
++    LONG ref;
++    struct file_stream *stream;   /* on the copy */
++    WCHAR path[MAX_PATH];
++    WCHAR temp[MAX_PATH];
++    BOOL committed;
++};
++
++static inline struct stream_transaction *impl_from_IStorageStreamTransaction(IStorageStreamTransaction *iface)
++{ return CONTAINING_RECORD(iface, struct stream_transaction, IStorageStreamTransaction_iface); }
++
++static void transaction_close(struct stream_transaction *impl)
++{
++    if (!impl->stream) return;
++    IRandomAccessStream_Release(&impl->stream->IRandomAccessStream_iface);
++    impl->stream = NULL;
++    if (!impl->committed) DeleteFileW(impl->temp);
++}
++
++static HRESULT WINAPI transaction_QueryInterface(IStorageStreamTransaction *iface, REFIID iid, void **out)
++{
++    struct stream_transaction *impl = impl_from_IStorageStreamTransaction(iface);
++
++    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IInspectable) || IsEqualGUID(iid, &IID_IAgileObject) ||
++        IsEqualGUID(iid, &IID_IStorageStreamTransaction))
++        *out = &impl->IStorageStreamTransaction_iface;
++    else if (IsEqualGUID(iid, &IID_IClosable))
++        *out = &impl->IClosable_iface;
++    else
++    {
++        if (iid_first_time( iid )) FIXME("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IInspectable_AddRef((IInspectable *)*out);
++    return S_OK;
++}
++
++static ULONG WINAPI transaction_AddRef(IStorageStreamTransaction *iface)
++{
++    return InterlockedIncrement(&impl_from_IStorageStreamTransaction(iface)->ref);
++}
++
++static ULONG WINAPI transaction_Release(IStorageStreamTransaction *iface)
++{
++    struct stream_transaction *impl = impl_from_IStorageStreamTransaction(iface);
++    ULONG ref = InterlockedDecrement(&impl->ref);
++
++    if (!ref)
++    {
++        transaction_close(impl);
++        free(impl);
++    }
++    return ref;
++}
++
++static HRESULT WINAPI transaction_GetIids(IStorageStreamTransaction *iface, ULONG *count, IID **iids) { return E_NOTIMPL; }
++static HRESULT WINAPI transaction_GetRuntimeClassName(IStorageStreamTransaction *iface, HSTRING *name)
++{
++    return WindowsCreateString(L"Windows.Storage.StorageStreamTransaction", 40, name);
++}
++static HRESULT WINAPI transaction_GetTrustLevel(IStorageStreamTransaction *iface, TrustLevel *level)
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI transaction_get_Stream(IStorageStreamTransaction *iface, IRandomAccessStream **value)
++{
++    struct stream_transaction *impl = impl_from_IStorageStreamTransaction(iface);
++
++    TRACE("iface %p, value %p.\n", iface, value);
++    if (!value) return E_POINTER;
++    if (!impl->stream) return RO_E_CLOSED;
++    *value = &impl->stream->IRandomAccessStream_iface;
++    IRandomAccessStream_AddRef(*value);
++    return S_OK;
++}
++
++static HRESULT WINAPI transaction_CommitAsync(IStorageStreamTransaction *iface, IAsyncAction **operation)
++{
++    struct stream_transaction *impl = impl_from_IStorageStreamTransaction(iface);
++    HRESULT hr = S_OK;
++
++    TRACE("iface %p, operation %p: %s.\n", iface, operation, debugstr_w(impl->path));
++    if (!operation) return E_POINTER;
++    if (!impl->stream) hr = RO_E_CLOSED;
++    else if (!impl->committed)
++    {
++        /* the stream's handle stays on the file, now under its own name */
++        FlushFileBuffers(impl->stream->file);
++        if (MoveFileExW(impl->temp, impl->path, MOVEFILE_REPLACE_EXISTING)) impl->committed = TRUE;
++        else hr = HRESULT_FROM_WIN32(GetLastError());
++    }
++    return done_action(hr, operation);
++}
++
++static const IStorageStreamTransactionVtbl transaction_vtbl =
++{
++    transaction_QueryInterface, transaction_AddRef, transaction_Release,
++    transaction_GetIids, transaction_GetRuntimeClassName, transaction_GetTrustLevel,
++    transaction_get_Stream, transaction_CommitAsync,
++};
++
++static inline struct stream_transaction *impl_from_transaction_IClosable(IClosable *iface)
++{ return CONTAINING_RECORD(iface, struct stream_transaction, IClosable_iface); }
++
++static HRESULT WINAPI transaction_closable_QueryInterface(IClosable *iface, REFIID iid, void **out)
++{ return transaction_QueryInterface(&impl_from_transaction_IClosable(iface)->IStorageStreamTransaction_iface, iid, out); }
++static ULONG WINAPI transaction_closable_AddRef(IClosable *iface)
++{ return transaction_AddRef(&impl_from_transaction_IClosable(iface)->IStorageStreamTransaction_iface); }
++static ULONG WINAPI transaction_closable_Release(IClosable *iface)
++{ return transaction_Release(&impl_from_transaction_IClosable(iface)->IStorageStreamTransaction_iface); }
++static HRESULT WINAPI transaction_closable_GetIids(IClosable *iface, ULONG *count, IID **iids) { return E_NOTIMPL; }
++static HRESULT WINAPI transaction_closable_GetRuntimeClassName(IClosable *iface, HSTRING *name)
++{ return transaction_GetRuntimeClassName(&impl_from_transaction_IClosable(iface)->IStorageStreamTransaction_iface, name); }
++static HRESULT WINAPI transaction_closable_GetTrustLevel(IClosable *iface, TrustLevel *level)
++{ *level = BaseTrust; return S_OK; }
++static HRESULT WINAPI transaction_closable_Close(IClosable *iface)
++{
++    TRACE("iface %p.\n", iface);
++    transaction_close(impl_from_transaction_IClosable(iface));
++    return S_OK;
++}
++
++static const IClosableVtbl transaction_closable_vtbl =
++{
++    transaction_closable_QueryInterface, transaction_closable_AddRef, transaction_closable_Release,
++    transaction_closable_GetIids, transaction_closable_GetRuntimeClassName, transaction_closable_GetTrustLevel,
++    transaction_closable_Close,
++};
++
++static HRESULT transaction_create(const WCHAR *path, struct stream_transaction **out)
++{
++    struct stream_transaction *impl;
++    WCHAR dir[MAX_PATH], *slash;
++    HANDLE file;
++    HRESULT hr;
++
++    *out = NULL;
++    if (!(impl = calloc(1, sizeof(*impl)))) return E_OUTOFMEMORY;
++    impl->IStorageStreamTransaction_iface.lpVtbl = &transaction_vtbl;
++    impl->IClosable_iface.lpVtbl = &transaction_closable_vtbl;
++    impl->ref = 1;
++    lstrcpynW(impl->path, path, ARRAY_SIZE(impl->path));
++    lstrcpynW(dir, path, ARRAY_SIZE(dir));
++    if ((slash = wcsrchr(dir, '\\'))) *slash = 0;
++    /* the copy starts as the file is (empty if it isn't there) */
++    if (!GetTempFileNameW(dir, L"wst", 0, impl->temp) ||
++        (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES && !CopyFileW(path, impl->temp, FALSE)))
++    {
++        hr = HRESULT_FROM_WIN32(GetLastError());
++        if (impl->temp[0]) DeleteFileW(impl->temp);
++        free(impl);
++        return hr;
++    }
++    file = CreateFileW(impl->temp, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                       NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
++    if (file == INVALID_HANDLE_VALUE || FAILED(hr = file_stream_create(file, 0, TRUE, &impl->stream)))
++    {
++        hr = file == INVALID_HANDLE_VALUE ? HRESULT_FROM_WIN32(GetLastError()) : hr;
++        DeleteFileW(impl->temp);
++        free(impl);
++        return hr;
++    }
++    TRACE("%s through %s.\n", debugstr_w(path), debugstr_w(impl->temp));
++    *out = impl;
++    return S_OK;
++}
++
+ static HRESULT WINAPI storage_file_OpenTransactedWriteAsync(IStorageFile *iface, IAsyncOperation_StorageStreamTransaction **operation)
+ {
+-    FIXME("iface %p, operation %p stub!\n", iface, operation);
+-    return E_NOTIMPL;
++    struct storage_file *impl = impl_from_IStorageFile(iface);
++    struct stream_transaction *transaction;
++    HRESULT hr;
++
++    TRACE("iface %p, operation %p, path %s.\n", iface, operation, debugstr_w(impl->path));
++    if (!operation) return E_POINTER;
++    hr = transaction_create(impl->path, &transaction);
++    return done_create(DONE_OPERATION, &IID_IAsyncOperation_StorageStreamTransaction, hr,
++                       transaction ? (IUnknown *)&transaction->IStorageStreamTransaction_iface : NULL, NULL, 0,
++                       (void **)operation);
+ }
+ 
++/* ===== IStorageFile2: opening with sharing options, which a file here doesn't need ===== */
++
++static inline struct storage_file *impl_from_IStorageFile2(IStorageFile2 *iface)
++{ return CONTAINING_RECORD(iface, struct storage_file, IStorageFile2_iface); }
++
++static HRESULT WINAPI storage_file2_QueryInterface(IStorageFile2 *iface, REFIID iid, void **out)
++{ return IStorageFile_QueryInterface(&impl_from_IStorageFile2(iface)->IStorageFile_iface, iid, out); }
++static ULONG WINAPI storage_file2_AddRef(IStorageFile2 *iface)
++{ return IStorageFile_AddRef(&impl_from_IStorageFile2(iface)->IStorageFile_iface); }
++static ULONG WINAPI storage_file2_Release(IStorageFile2 *iface)
++{ return IStorageFile_Release(&impl_from_IStorageFile2(iface)->IStorageFile_iface); }
++static HRESULT WINAPI storage_file2_GetIids(IStorageFile2 *iface, ULONG *count, IID **iids) { return E_NOTIMPL; }
++static HRESULT WINAPI storage_file2_GetRuntimeClassName(IStorageFile2 *iface, HSTRING *name)
++{ return WindowsCreateString(L"Windows.Storage.StorageFile", 27, name); }
++static HRESULT WINAPI storage_file2_GetTrustLevel(IStorageFile2 *iface, TrustLevel *level)
++{ *level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI storage_file2_OpenWithOptionsAsync(IStorageFile2 *iface, FileAccessMode mode, StorageOpenOptions options,
++                                                        IAsyncOperation_IRandomAccessStream **operation)
++{
++    TRACE("iface %p, mode %d, options %d, operation %p.\n", iface, mode, options, operation);
++    return IStorageFile_OpenAsync(&impl_from_IStorageFile2(iface)->IStorageFile_iface, mode, operation);
++}
++
++static HRESULT WINAPI storage_file2_OpenTransactedWriteWithOptionsAsync(IStorageFile2 *iface, StorageOpenOptions options,
++                                                                        IAsyncOperation_StorageStreamTransaction **operation)
++{
++    TRACE("iface %p, options %d, operation %p.\n", iface, options, operation);
++    return IStorageFile_OpenTransactedWriteAsync(&impl_from_IStorageFile2(iface)->IStorageFile_iface, operation);
++}
++
++static const IStorageFile2Vtbl storage_file2_vtbl =
++{
++    storage_file2_QueryInterface, storage_file2_AddRef, storage_file2_Release,
++    storage_file2_GetIids, storage_file2_GetRuntimeClassName, storage_file2_GetTrustLevel,
++    storage_file2_OpenWithOptionsAsync, storage_file2_OpenTransactedWriteWithOptionsAsync,
++};
++
+ static HRESULT folder_path(IStorageFolder *folder, HSTRING name, const WCHAR *fallback, WCHAR *path)
+ {
+     IStorageItem *item;
+@@ -1435,6 +1787,7 @@
+     impl->IStorageItem_iface.lpVtbl = &file_item_vtbl;
+     impl->IRandomAccessStreamReference_iface.lpVtbl = &stream_ref_vtbl;
+     impl->IInputStreamReference_iface.lpVtbl = &input_ref_vtbl;
++    impl->IStorageFile2_iface.lpVtbl = &storage_file2_vtbl;
+     impl->ref = 1;
+     lstrcpynW(impl->path, path, MAX_PATH);
+     *out = &impl->IStorageFile_iface;
+diff --git a/dlls/windows.storage.applicationdata/storagefolder_gen.c b/dlls/windows.storage.applicationdata/storagefolder_gen.c
+--- a/dlls/windows.storage.applicationdata/storagefolder_gen.c
++++ b/dlls/windows.storage.applicationdata/storagefolder_gen.c
+@@ -28,6 +28,8 @@
+         return item_properties_create((IUnknown *)&impl->IStorageFolder_iface, impl->path, TRUE, out);
+     else if (IsEqualGUID(iid, &IID_IStorageFolderQueryOperations))
+         return query_operations_create((IUnknown *)&impl->IStorageFolder_iface, impl->path, out);
++    else if (IsEqualGUID(iid, &IID_IStorageFolderHandleAccess))
++        return handle_access_create((IUnknown *)&impl->IStorageFolder_iface, impl->path, TRUE, out);
+     else
+     {
+         if (iid_first_time( iid )) FIXME("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
+diff --git a/include/Makefile.in b/include/Makefile.in
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -1130,6 +1130,7 @@
+ 	windows.web.http.idl \
+ 	windows.ui.xaml.interop.idl \
+ 	windowscontracts.idl \
++	windowsstoragecom.idl \
+ 	windowsx.h \
+ 	wine/afd.h \
+ 	wine/asm.h \
+diff --git a/include/windowsstoragecom.idl b/include/windowsstoragecom.idl
+new file mode 100644
+--- /dev/null
++++ b/include/windowsstoragecom.idl
+@@ -0,0 +1,92 @@
++/*
++ * Win32 handles for Windows.Storage items (windowsstoragecom.h)
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++import "unknwn.idl";
++import "objidl.idl";
++
++typedef [v1_enum] enum HANDLE_OPTIONS
++{
++    HO_NONE                  = 0x00000000,
++    HO_OPEN_REQUIRING_OPLOCK = 0x00040000,
++    HO_DELETE_ON_CLOSE       = 0x04000000,
++    HO_SEQUENTIAL_SCAN       = 0x08000000,
++    HO_RANDOM_ACCESS         = 0x10000000,
++    HO_NO_BUFFERING          = 0x20000000,
++    HO_OVERLAPPED            = 0x40000000,
++    HO_WRITE_THROUGH         = 0x80000000,
++} HANDLE_OPTIONS;
++
++typedef [v1_enum] enum HANDLE_ACCESS_OPTIONS
++{
++    HAO_NONE            = 0x00000000,
++    HAO_READ_ATTRIBUTES = 0x00000080,
++    HAO_READ            = 0x00120089,
++    HAO_WRITE           = 0x00120116,
++    HAO_DELETE          = 0x00010000,
++} HANDLE_ACCESS_OPTIONS;
++
++typedef [v1_enum] enum HANDLE_SHARING_OPTIONS
++{
++    HSO_SHARE_NONE   = 0x00000000,
++    HSO_SHARE_READ   = 0x00000001,
++    HSO_SHARE_WRITE  = 0x00000002,
++    HSO_SHARE_DELETE = 0x00000004,
++} HANDLE_SHARING_OPTIONS;
++
++typedef [v1_enum] enum HANDLE_CREATION_OPTIONS
++{
++    HCO_CREATE_NEW        = 0x1,
++    HCO_CREATE_ALWAYS     = 0x2,
++    HCO_OPEN_EXISTING     = 0x3,
++    HCO_OPEN_ALWAYS       = 0x4,
++    HCO_TRUNCATE_EXISTING = 0x5,
++} HANDLE_CREATION_OPTIONS;
++
++[
++    object,
++    uuid(826abe3d-3acd-47d3-84f2-88aaedcf6304)
++]
++interface IOplockBreakingHandler : IUnknown
++{
++    HRESULT OplockBreaking();
++}
++
++[
++    object,
++    uuid(5ca296b2-2c25-4d22-b785-b885c8201e6a)
++]
++interface IStorageItemHandleAccess : IUnknown
++{
++    HRESULT Create( [in] HANDLE_ACCESS_OPTIONS access, [in] HANDLE_SHARING_OPTIONS sharing,
++                    [in] HANDLE_OPTIONS options, [in, unique] IOplockBreakingHandler *oplock_handler,
++                    [out, retval] HANDLE *handle );
++}
++
++[
++    object,
++    uuid(df19938f-5462-48a0-be65-d2a3271a08d6)
++]
++interface IStorageFolderHandleAccess : IUnknown
++{
++    HRESULT Create( [in, string] LPCWSTR name, [in] HANDLE_CREATION_OPTIONS creation,
++                    [in] HANDLE_ACCESS_OPTIONS access, [in] HANDLE_SHARING_OPTIONS sharing,
++                    [in] HANDLE_OPTIONS options, [in, unique] IOplockBreakingHandler *oplock_handler,
++                    [out, retval] HANDLE *handle );
++}
+diff --git a/include/windows.storage.idl b/include/windows.storage.idl
+--- a/include/windows.storage.idl
++++ b/include/windows.storage.idl
+@@ -43,6 +43,7 @@
+     typedef enum ApplicationDataLocality ApplicationDataLocality;
+     typedef enum CreationCollisionOption CreationCollisionOption;
+     typedef enum FileAccessMode FileAccessMode;
++    typedef enum StorageOpenOptions StorageOpenOptions;
+     typedef enum FileAttributes FileAttributes;
+     typedef enum KnownFolderId KnownFolderId;
+     typedef enum KnownFoldersAccessStatus KnownFoldersAccessStatus;
+@@ -603,6 +604,26 @@
+     }
+ 
+     [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum StorageOpenOptions
++    {
++        None = 0,
++        AllowOnlyReaders = 1,
++        AllowReadersAndWriters = 2
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        uuid(954e4bcf-0a77-42fb-b777-c2ed58a52e44)
++    ]
++    interface IStorageFile2 : IInspectable
++    {
++        [overload("OpenAsync")] HRESULT OpenWithOptionsAsync([in] Windows.Storage.FileAccessMode accessMode, [in] Windows.Storage.StorageOpenOptions options, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Storage.Streams.IRandomAccessStream *> **value);
++        [overload("OpenTransactedWriteAsync")] HRESULT OpenTransactedWriteWithOptionsAsync([in] Windows.Storage.StorageOpenOptions options, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Storage.StorageStreamTransaction *> **value);
++    }
++
++    [
+         contract(Windows.Foundation.UniversalApiContract, 1.0),
+         exclusiveto(Windows.Storage.StorageStreamTransaction),
+         uuid(f67cf363-a53d-4d94-ae2c-67232d93acdd)
+@@ -690,7 +711,7 @@
+         /* [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Storage.IStorageItem2; */
+         /* [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Storage.IStorageItemPropertiesWithProvider; */
+         /* [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Storage.IStorageFilePropertiesWithAvailability; */
+-        /* [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Storage.IStorageFile2; */
++        [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.Storage.IStorageFile2;
+     }
+ 
+     [
