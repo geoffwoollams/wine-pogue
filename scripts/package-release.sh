@@ -7,7 +7,7 @@
 #   dist/wine-uwp-runner-gecko-x86_64.tar.xz   the runner with Wine Gecko (web views)
 #   dist/wine-uwp-runner-64only-x86_64.tar.xz  the runner for 64-bit apps only, without Wine Gecko
 #   and a .sha256 next to each archive, and dist/NOTES.md for the release notes
-# Usage: scripts/package-release.sh [version]     (default: RELEASE_VERSION from common.sh, e.g. 11.23-uwp9)
+# Usage: scripts/package-release.sh [version]     (default: RELEASE_VERSION from common.sh, e.g. 12.0-uwp13)
 # Then: gh release create <version> --title wine-<version> dist/*.tar.xz dist/*.tar.xz.sha256 --notes-file <notes>
 set -euo pipefail
 source "$(dirname "$0")/common.sh"

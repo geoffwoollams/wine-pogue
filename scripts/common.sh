@@ -17,13 +17,14 @@ PACKAGES="$DATA/packages"   # apps set up from .appx/.msix files, unpacked: one 
 VERSIONS="$DATA/versions"   # <package>/<version slot>/: versions kept apart (setup-prefix.sh --data-slot): source, data/
 APPLICATIONS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"   # where launchers go
 
-WINE_TAG="wine-11.23"
+WINE_TAG="wine-12.0-rc1"                                     # the upstream tag the patches apply to
+WINE_VERSION="12.0"                                          # the Wine version wine-uwp's own version uses: the tag without -rc<N>
 UWP_VERSION="12"                                             # wine-uwp's own version, a whole number: raise it by one for each GitHub release
-RELEASE_VERSION="${WINE_TAG#wine-}-uwp$UWP_VERSION"          # e.g. 11.23-uwp9: the release tag, and Wine's version as wine-11.23-uwp9
+RELEASE_VERSION="$WINE_VERSION-uwp$UWP_VERSION"              # e.g. 12.0-uwp13: the release tag, and Wine's version as wine-12.0-uwp13
 WINE_GIT="https://gitlab.winehq.org/wine/wine.git"
 DXVK_COMMIT="1011dd97474a1c8c2608f3466429e4df45b36b7c"     # DXVK v3.2
 DXVK_GIT="https://github.com/doitsujin/dxvk.git"
-GE_PROTON_VERSION="GE-Proton11-15"
+GE_PROTON_VERSION="GE-Proton11-16"
 GECKO_VERSION="2.47.4"                                       # Wine Gecko (mshtml's HTML engine: WebView, WebView2), unpacked into share/wine/gecko
 GECKO_URL="https://dl.winehq.org/wine/wine-gecko/$GECKO_VERSION"
 GECKO_SHA256_x86_64="fd88fc7e537d058d7a8abf0c1ebc90c574892a466de86706a26d254710a82814"
@@ -40,7 +41,7 @@ abortcontroller-polyfill@1.7.8@c01bf67061e50dd968e578f3b63d11230e27fc727c89d6438
 RELEASE_REPO="${UWP_RELEASE_REPO:-geoffwoollams/wine-uwp}"   # GitHub repository whose releases fetch-release.sh downloads
 RELEASE_ASSET="wine-uwp-x86_64.tar.xz"
 # the same Wine as runners for Lutris, Heroic and other launchers (make-runner.sh), three ways; each archive has one
-# folder, the name launchers list it under (wine-11.23-uwp12, wine-11.23-uwp12-gecko, wine-11.23-uwp12-64only)
+# folder, the name launchers list it under (wine-12.0-uwp13, wine-12.0-uwp13-gecko, wine-12.0-uwp13-64only)
 RUNNER_ASSET="wine-uwp-runner-x86_64.tar.xz"                 # the normal one: 64-bit and 32-bit apps, no Wine Gecko
 RUNNER_GECKO_ASSET="wine-uwp-runner-gecko-x86_64.tar.xz"     # with Wine Gecko: web views (WebView, WebView2, ads)
 RUNNER_64_ASSET="wine-uwp-runner-64only-x86_64.tar.xz"       # 64-bit apps only, no Wine Gecko: the smallest

@@ -32,9 +32,9 @@ tree_hash() {   # the git tree of a directory's working files, without touching 
 PATCHED="$BUILD/src/wine-patched"
 STAMP="$BUILD/src/wine-patched.tree"   # the tree the source was last updated to
 [ -e "$PATCHED/.git" ] || git worktree add -q --detach "$PATCHED" HEAD
-git -C "$PATCHED" checkout -q --detach "$(git rev-parse HEAD)"
-git -C "$PATCHED" reset -q --hard
+git -C "$PATCHED" reset -q --hard   # the last patches' changes first, or a checkout of a new Wine tag refuses
 git -C "$PATCHED" clean -fdq
+git -C "$PATCHED" checkout -q --detach "$(git rev-parse HEAD)"
 for p in "$REPO"/patches/wine/*.patch; do git -C "$PATCHED" apply "$p" || die "patch failed: $p"; done
 wanted="$(tree_hash "$PATCHED")"
 current="$(tree_hash "$BUILD/src/wine")"
@@ -50,7 +50,7 @@ else
 fi
 
 # Wine's version (wine --version, winecfg) comes from git describe in the source tree: an annotated tag on the same
-# commit, newer than Wine's own, makes it e.g. wine-11.23-uwp9
+# commit, newer than Wine's own, makes it e.g. wine-12.0-uwp13
 if [ "$(git describe HEAD 2>/dev/null)" != "wine-$RELEASE_VERSION" ]; then
     git -c user.name=wine-uwp -c user.email=wine-uwp@localhost tag -a -f "wine-$RELEASE_VERSION" -m "wine-uwp $RELEASE_VERSION" HEAD >/dev/null
 fi
