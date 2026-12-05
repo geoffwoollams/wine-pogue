@@ -1,0 +1,1880 @@
+Subject: windows.ui.xaml: App-defined properties in templates, boxed values, Tag, visual state groups, binding expressions.
+
+What Paint 3D's controls needed to show their text, icons and states:
+
+- {TemplateBinding} to a property the app registered on its own control (InspectableMultiLineTextBlock.Text,
+  .IsWrapping) read nothing, and changes to it reached no template: get_value reads such properties from the
+  DependencyProperty store (by the object's runtime class or an app class it derives from, as the app's metadata
+  says; another class's property of the same name, such as a behavior's IsEnabled, is never taken), and setting one
+  updates the template's bindings. A hashed set of the names apps registered keeps built-in lookups from paying
+  for it.
+- A boxed value reaching a built-in property (a binding's, a {TemplateBinding}'s) is unboxed: PropertyValues of any
+  number type, and the IReference<T> C++/CX boxes strings and Windows enums in; an empty object box is null, a null
+  Thickness the default, a null Text empty, and a brush where a Color is wanted gives its color.
+- Values for an app's own properties are boxed as its setters unbox them (box.c): a Thickness, CornerRadius or Color
+  as IReference<T>, an enum as IReference<its type> (the IID made from the type's WinRT signature), from markup
+  constants, numbers and names; Windows' common enums are known by name.
+- A binding's number for an app property of another number type (a Double for a Single) is converted to that type,
+  and markup's color and brush strings ("Transparent", "#FF102030") become a Color or SolidColorBrush there.
+- An app's property of a primitive type registered without a default reads as that type's default (0, false), not
+  null, which C++/CX code unboxing it took as a NullReferenceException.
+- VisualStateManager.GetVisualStateGroups gives the element's groups as VisualStateGroup objects (vsm.c): Name,
+  States, Transitions, CurrentState and the CurrentStateChanging/Changed events, raised as states change, with
+  VisualState objects (Name, Storyboard).
+- FrameworkElement.GetBindingExpression gives a BindingExpression for a bound property (DataItem, ParentBinding,
+  UpdateSource), or null for one without a binding.
+- Visual state setters take "(Owner.Property)" targets.
+- FrameworkElement.Tag is kept (it was ignored), set from markup and readable by bindings.
+- "setting X.Y is not supported" names the object's class.
+diff --git a/dlls/windows.ui.xaml/binding.c b/dlls/windows.ui.xaml/binding.c
+--- a/dlls/windows.ui.xaml/binding.c
++++ b/dlls/windows.ui.xaml/binding.c
+@@ -112,6 +112,49 @@
+     b->source_element = NULL;
+ }
+ 
++/* whether the app's type class is base (an assembly-qualified owner, "Namespace.Class, Assembly, ...") or one of the
++ * app types it derives from, as the app's metadata says */
++BOOL app_class_derives( const WCHAR *class, const WCHAR *base )
++{
++    IXamlMetadataProvider *provider;
++    IXamlType *type = NULL, *next;
++    SIZE_T len = wcscspn( base, L"," );
++    HSTRING class_name;
++    BOOL ret = FALSE;
++    UINT depth;
++
++    if (!class || !(provider = app_metadata_provider())) return FALSE;
++    if (SUCCEEDED(WindowsCreateString( class, wcslen( class ), &class_name )))
++    {
++        IXamlMetadataProvider_GetXamlTypeByFullName( provider, class_name, &type );
++        WindowsDeleteString( class_name );
++    }
++    for (depth = 0; type && depth < 16 && !ret; depth++)
++    {
++        HSTRING full = NULL;
++        TypeName underlying = {0};
++        const WCHAR *str;
++        UINT32 n;
++
++        IXamlType_get_UnderlyingType( type, &underlying );
++        WindowsDeleteString( underlying.Name );
++        if (underlying.Kind != TypeKind_Custom) break;
++        if (SUCCEEDED(IXamlType_get_FullName( type, &full )))
++        {
++            str = WindowsGetStringRawBuffer( full, &n );
++            ret = n == len && !wcsncmp( str, base, len );
++            WindowsDeleteString( full );
++        }
++        next = NULL;
++        IXamlType_get_BaseType( type, &next );
++        IXamlType_Release( type );
++        type = next;
++    }
++    if (type) IXamlType_Release( type );
++    IXamlMetadataProvider_Release( provider );
++    return ret;
++}
++
+ /* the app's metadata for object's class: its IXamlMember for name */
+ /* the app's metadata for a member of its type: class_name, or without one the object's runtime class */
+ static IXamlMember *xaml_member_of( IInspectable *object, const WCHAR *class, const WCHAR *name )
+@@ -166,6 +209,67 @@
+ 
+ /* markup's text for a member of another type: the value of the member's type (a Uri, Size, Point, Rect, number,
+  * boolean, or what the app's metadata makes of it: its enums and classes), referenced, or NULL to keep the text */
++/* a number for a member of another number type (a binding's Double for a Single property): that type's IReference,
++ * as C++/CX setters unbox only their own type; NULL when it is already the member's type, or not a number */
++static IInspectable *convert_number( IXamlMember *member, IPropertyValue *pv, PropertyType kind )
++{
++    static const struct { const WCHAR *name; PropertyType kind; } numbers[] =
++    {
++        { L"Double", PropertyType_Double }, { L"Single", PropertyType_Single }, { L"Int32", PropertyType_Int32 },
++        { L"UInt32", PropertyType_UInt32 }, { L"Int64", PropertyType_Int64 }, { L"UInt64", PropertyType_UInt64 },
++        { L"Int16", PropertyType_Int16 }, { L"UInt16", PropertyType_UInt16 }, { L"UInt8", PropertyType_UInt8 },
++        { L"Byte", PropertyType_UInt8 },
++    };
++    IPropertyValueStatics *statics;
++    IInspectable *result = NULL;
++    IXamlType *xaml_type = NULL;
++    HSTRING full = NULL, class_name;
++    HSTRING_HEADER header;
++    const WCHAR *type;
++    PropertyType want = PropertyType_Empty;
++    double d = 0;
++    unsigned int i;
++
++    switch (kind)
++    {
++    case PropertyType_Double: { DOUBLE v; if (FAILED(IPropertyValue_GetDouble( pv, &v ))) return NULL; d = v; break; }
++    case PropertyType_Single: { FLOAT v; if (FAILED(IPropertyValue_GetSingle( pv, &v ))) return NULL; d = v; break; }
++    case PropertyType_Int32: { INT32 v; if (FAILED(IPropertyValue_GetInt32( pv, &v ))) return NULL; d = v; break; }
++    case PropertyType_UInt32: { UINT32 v; if (FAILED(IPropertyValue_GetUInt32( pv, &v ))) return NULL; d = v; break; }
++    case PropertyType_Int64: { INT64 v; if (FAILED(IPropertyValue_GetInt64( pv, &v ))) return NULL; d = v; break; }
++    case PropertyType_UInt64: { UINT64 v; if (FAILED(IPropertyValue_GetUInt64( pv, &v ))) return NULL; d = v; break; }
++    case PropertyType_Int16: { INT16 v; if (FAILED(IPropertyValue_GetInt16( pv, &v ))) return NULL; d = v; break; }
++    case PropertyType_UInt16: { UINT16 v; if (FAILED(IPropertyValue_GetUInt16( pv, &v ))) return NULL; d = v; break; }
++    case PropertyType_UInt8: { BYTE v; if (FAILED(IPropertyValue_GetUInt8( pv, &v ))) return NULL; d = v; break; }
++    default: return NULL;
++    }
++    if (FAILED(IXamlMember_get_Type( member, &xaml_type )) || !xaml_type) return NULL;
++    IXamlType_get_FullName( xaml_type, &full );
++    IXamlType_Release( xaml_type );
++    type = WindowsGetStringRawBuffer( full, NULL );
++    if (!wcsncmp( type, L"System.", 7 )) type += 7;
++    for (i = 0; i < ARRAY_SIZE(numbers); i++) if (!wcscmp( type, numbers[i].name )) want = numbers[i].kind;
++    WindowsDeleteString( full );
++    if (want == PropertyType_Empty || want == kind) return NULL;
++
++    WindowsCreateStringReference( L"Windows.Foundation.PropertyValue", 32, &header, &class_name );
++    if (FAILED(RoGetActivationFactory( class_name, &IID_IPropertyValueStatics, (void **)&statics ))) return NULL;
++    switch (want)
++    {
++    case PropertyType_Double: IPropertyValueStatics_CreateDouble( statics, d, &result ); break;
++    case PropertyType_Single: IPropertyValueStatics_CreateSingle( statics, d, &result ); break;
++    case PropertyType_Int32: IPropertyValueStatics_CreateInt32( statics, (INT32)d, &result ); break;
++    case PropertyType_UInt32: IPropertyValueStatics_CreateUInt32( statics, (UINT32)d, &result ); break;
++    case PropertyType_Int64: IPropertyValueStatics_CreateInt64( statics, (INT64)d, &result ); break;
++    case PropertyType_UInt64: IPropertyValueStatics_CreateUInt64( statics, (UINT64)d, &result ); break;
++    case PropertyType_Int16: IPropertyValueStatics_CreateInt16( statics, (INT16)d, &result ); break;
++    case PropertyType_UInt16: IPropertyValueStatics_CreateUInt16( statics, (UINT16)d, &result ); break;
++    default: IPropertyValueStatics_CreateUInt8( statics, (BYTE)d, &result ); break;
++    }
++    IPropertyValueStatics_Release( statics );
++    return result;
++}
++
+ static IInspectable *convert_text( IXamlMember *member, IInspectable *value )
+ {
+     IPropertyValueStatics *statics = NULL;
+@@ -182,8 +286,27 @@
+     int count;
+ 
+     if (!value || FAILED(IInspectable_QueryInterface( value, &IID_IPropertyValue, (void **)&pv ))) return NULL;
+-    if (FAILED(IPropertyValue_get_Type( pv, &kind )) || kind != PropertyType_String ||
+-        FAILED(IPropertyValue_GetString( pv, &text )))
++    if (SUCCEEDED(IPropertyValue_get_Type( pv, &kind )) && (result = convert_number( member, pv, kind )))
++    {
++        IPropertyValue_Release( pv );
++        return result;
++    }
++    if (kind == PropertyType_Int32 || kind == PropertyType_UInt32)
++    {
++        /* a number (an enum's value from markup) for a property of an enum type: an IReference of that enum */
++        INT32 number;
++        if (SUCCEEDED(IPropertyValue_GetInt32( pv, &number )) && SUCCEEDED(IXamlMember_get_Type( member, &xaml_type )) &&
++            xaml_type)
++        {
++            IXamlType_get_FullName( xaml_type, &full );
++            type = WindowsGetStringRawBuffer( full, NULL );
++            if (wcsncmp( type, L"System.", 7 ) && wcschr( type, '.' ) && wcscmp( type, L"Windows.Foundation.IReference`1" ))
++                box_enum( type, number, &result );
++        }
++        IPropertyValue_Release( pv );
++        goto done;
++    }
++    if (kind != PropertyType_String || FAILED(IPropertyValue_GetString( pv, &text )))
+     {
+         IPropertyValue_Release( pv );
+         return NULL;
+@@ -262,7 +385,30 @@
+         IPropertyValueStatics_CreateInt32( statics, wcstol( str, NULL, 10 ), &result );
+     else if (statics && (!wcscmp( type, L"Boolean" ) || !wcscmp( type, L"System.Boolean" )))
+         IPropertyValueStatics_CreateBoolean( statics, !wcsicmp( str, L"True" ), &result );
+-    else IXamlType_CreateFromString( xaml_type, text, &result );
++    else if (!wcscmp( type, L"Windows.UI.Xaml.Thickness" ) && count >= 1)
++    {
++        /* "8", "8,4" or "8,4,8,4" */
++        Thickness t = { n[0], count >= 2 ? n[1] : n[0], count >= 4 ? n[2] : n[0], count >= 4 ? n[3] : count >= 2 ? n[1] : n[0] };
++        box_thickness( &t, &result );
++    }
++    else if (!wcscmp( type, L"Windows.UI.Xaml.Media.SolidColorBrush" ) || !wcscmp( type, L"Windows.UI.Xaml.Media.Brush" ))
++        result = markup_brush_from_string( str );
++    else if (!wcscmp( type, L"Windows.UI.Color" ))
++    {
++        Color c;
++        if (markup_color_from_string( str, &c )) box_color( &c, &result );
++    }
++    else if (!wcscmp( type, L"Windows.UI.Xaml.CornerRadius" ) && count >= 1)
++    {
++        CornerRadius r = { n[0], count >= 4 ? n[1] : n[0], count >= 4 ? n[2] : n[0], count >= 4 ? n[3] : n[0] };
++        box_corner_radius( &r, &result );
++    }
++    else
++    {
++        INT32 number;
++        if (enum_from_name( type, str, &number )) box_enum( type, number, &result );
++        else IXamlType_CreateFromString( xaml_type, text, &result );
++    }
+     TRACE( "%s -> %s %p.\n", debugstr_w(str), debugstr_w(type), result );
+ done:
+     if (statics) IPropertyValueStatics_Release( statics );
+@@ -710,6 +856,182 @@
+     }
+ }
+ 
++/* ---- BindingExpression (FrameworkElement.GetBindingExpression): finds the binding again on each call ---- */
++
++struct binding_expression
++{
++    IBindingExpression IBindingExpression_iface;
++    LONG ref;
++    IWeakReference *target;   /* the element */
++    WCHAR property[96];
++};
++
++static inline struct binding_expression *impl_from_IBindingExpression( IBindingExpression *iface )
++{
++    return CONTAINING_RECORD( iface, struct binding_expression, IBindingExpression_iface );
++}
++
++/* the binding, and its target object (referenced), or NULL if either is gone */
++static struct data_binding *expression_binding( struct binding_expression *impl, IInspectable **object )
++{
++    struct xaml_element *element;
++    struct data_binding *b;
++
++    *object = NULL;
++    if (FAILED(IWeakReference_Resolve( impl->target, &IID_IInspectable, object )) || !*object) return NULL;
++    element = element_from_object( *object );
++    for (b = bindings; b; b = b->next)
++        if (b->target == element && !b->target_object && !wcscmp( b->property, impl->property )) return b;
++    IInspectable_Release( *object );
++    *object = NULL;
++    return NULL;
++}
++
++static HRESULT WINAPI expression_QueryInterface( IBindingExpression *iface, REFIID iid, void **out )
++{
++    struct binding_expression *impl = impl_from_IBindingExpression( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IBindingExpression ))
++    {
++        IBindingExpression_AddRef( (*out = &impl->IBindingExpression_iface) );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI expression_AddRef( IBindingExpression *iface )
++{
++    return InterlockedIncrement( &impl_from_IBindingExpression( iface )->ref );
++}
++
++static ULONG WINAPI expression_Release( IBindingExpression *iface )
++{
++    struct binding_expression *impl = impl_from_IBindingExpression( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        IWeakReference_Release( impl->target );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI expression_GetIids( IBindingExpression *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI expression_GetRuntimeClassName( IBindingExpression *iface, HSTRING *name )
++{
++    return WindowsCreateString( L"Windows.UI.Xaml.Data.BindingExpression", 38, name );
++}
++
++static HRESULT WINAPI expression_GetTrustLevel( IBindingExpression *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++/* the object the binding's path ends on */
++static HRESULT WINAPI expression_get_DataItem( IBindingExpression *iface, IInspectable **value )
++{
++    struct data_binding *b;
++    IInspectable *object;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = NULL;
++    if (!(b = expression_binding( impl_from_IBindingExpression( iface ), &object ))) return S_OK;
++    if ((*value = b->leaf)) IInspectable_AddRef( *value );
++    IInspectable_Release( object );
++    return S_OK;
++}
++
++static HRESULT WINAPI expression_get_ParentBinding( IBindingExpression *iface, IBinding **value )
++{
++    struct data_binding *b;
++    IInspectable *object;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = NULL;
++    if (!(b = expression_binding( impl_from_IBindingExpression( iface ), &object ))) return S_OK;
++    if (b->binding) IInspectable_QueryInterface( b->binding, &IID_IBinding, (void **)value );
++    IInspectable_Release( object );
++    return S_OK;
++}
++
++/* the target's value, written to the source (what a TwoWay binding does on a change; UpdateSourceTrigger Explicit) */
++static HRESULT WINAPI expression_UpdateSource( IBindingExpression *iface )
++{
++    struct data_binding *b;
++    IInspectable *object, *value, *converted;
++
++    TRACE( "iface %p.\n", iface );
++    if (!(b = expression_binding( impl_from_IBindingExpression( iface ), &object ))) return S_OK;
++    if (b->leaf && !b->updating)
++    {
++        value = markup_get_value( object, b->property );
++        converted = convert( b, value, TRUE );
++        b->updating = TRUE;
++        write_member( b->leaf, b->leaf_member, converted );
++        b->updating = FALSE;
++        if (value) IInspectable_Release( value );
++        if (converted) IInspectable_Release( converted );
++    }
++    IInspectable_Release( object );
++    return S_OK;
++}
++
++static const struct IBindingExpressionVtbl expression_vtbl =
++{
++    expression_QueryInterface,
++    expression_AddRef,
++    expression_Release,
++    /* IInspectable methods */
++    expression_GetIids,
++    expression_GetRuntimeClassName,
++    expression_GetTrustLevel,
++    /* IBindingExpression methods */
++    expression_get_DataItem,
++    expression_get_ParentBinding,
++    expression_UpdateSource,
++};
++
++/* the element's binding of property as a BindingExpression, or NULL when it has none */
++HRESULT binding_expression_get( IInspectable *object, const WCHAR *property, IBindingExpression **value )
++{
++    struct xaml_element *element = element_from_object( object );
++    struct binding_expression *impl;
++    IWeakReferenceSource *source;
++    struct data_binding *b;
++    HRESULT hr;
++
++    *value = NULL;
++    if (!element || !property) return S_OK;
++    for (b = bindings; b; b = b->next)
++        if (b->target == element && !b->target_object && !wcscmp( b->property, property )) break;
++    if (!b) return S_OK;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    if (FAILED(hr = IInspectable_QueryInterface( object, &IID_IWeakReferenceSource, (void **)&source )))
++    {
++        free( impl );
++        return hr;
++    }
++    hr = IWeakReferenceSource_GetWeakReference( source, &impl->target );
++    IWeakReferenceSource_Release( source );
++    if (FAILED(hr))
++    {
++        free( impl );
++        return hr;
++    }
++    impl->IBindingExpression_iface.lpVtbl = &expression_vtbl;
++    impl->ref = 1;
++    lstrcpynW( impl->property, property, ARRAY_SIZE(impl->property) );
++    *value = &impl->IBindingExpression_iface;
++    return S_OK;
++}
++
+ void element_property_changed( IInspectable *object, const WCHAR *property )
+ {
+     property_changed( object, property, FALSE, NULL );
+diff --git a/dlls/windows.ui.xaml/box.c b/dlls/windows.ui.xaml/box.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.ui.xaml/box.c
+@@ -0,0 +1,260 @@
++/*
++ * Boxed values as C++/CX and C++/WinRT unbox them: IReference<T> of a struct or an enum
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* An app's property setter (generated XAML type info) unboxes a value by querying the IReference<T> of its own
++ * type: a Thickness from markup, or an enum, has to be boxed as exactly that. The IID of IReference<T> is WinRT's
++ * parameterized type IID: a version 5 GUID, the SHA-1 of a namespace GUID and the signature
++ * "pinterface({61c17706-2d65-11e0-9ae8-d48564015472};<T's signature>)". */
++
++#include "private.h"
++#include "bcrypt.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(xaml);
++
++static const BYTE pinterface_namespace[16] =
++    { 0x11, 0xf4, 0x7a, 0xd5, 0x7b, 0x73, 0x42, 0xc0, 0xab, 0xae, 0x87, 0x8b, 0x1e, 0x16, 0xad, 0xee };
++
++/* IReference<T> for T's signature, e.g. "enum(Windows.UI.Xaml.HorizontalAlignment;i4)" */
++static BOOL reference_iid( const char *signature, GUID *iid )
++{
++    static const char prefix[] = "pinterface({61c17706-2d65-11e0-9ae8-d48564015472};";
++    BCRYPT_ALG_HANDLE alg;
++    BYTE hash[20], *data;
++    SIZE_T len = strlen( signature );
++    ULONG size = sizeof(pinterface_namespace) + sizeof(prefix) - 1 + len + 1;
++    BOOL ret = FALSE;
++
++    if (!(data = malloc( size ))) return FALSE;
++    memcpy( data, pinterface_namespace, sizeof(pinterface_namespace) );
++    memcpy( data + sizeof(pinterface_namespace), prefix, sizeof(prefix) - 1 );
++    memcpy( data + sizeof(pinterface_namespace) + sizeof(prefix) - 1, signature, len );
++    data[size - 1] = ')';
++    if (!BCryptOpenAlgorithmProvider( &alg, BCRYPT_SHA1_ALGORITHM, NULL, 0 ))
++    {
++        if (!BCryptHash( alg, NULL, 0, data, size, hash, sizeof(hash) ))
++        {
++            hash[6] = (hash[6] & 0x0f) | 0x50;
++            hash[8] = (hash[8] & 0x3f) | 0x80;
++            iid->Data1 = hash[0] << 24 | hash[1] << 16 | hash[2] << 8 | hash[3];
++            iid->Data2 = hash[4] << 8 | hash[5];
++            iid->Data3 = hash[6] << 8 | hash[7];
++            memcpy( iid->Data4, hash + 8, 8 );
++            ret = TRUE;
++        }
++        BCryptCloseAlgorithmProvider( alg, 0 );
++    }
++    free( data );
++    return ret;
++}
++
++struct value_box
++{
++    IInspectable IInspectable_iface;   /* the IReference<T>: get_Value follows GetTrustLevel */
++    LONG ref;
++    GUID iid;
++    WCHAR *class_name;                 /* "Windows.Foundation.IReference`1<T>" */
++    UINT32 size;
++    BYTE data[32];
++};
++
++static inline struct value_box *impl_from_IInspectable( IInspectable *iface )
++{
++    return CONTAINING_RECORD( iface, struct value_box, IInspectable_iface );
++}
++
++static HRESULT WINAPI box_QueryInterface( IInspectable *iface, REFIID iid, void **out )
++{
++    struct value_box *impl = impl_from_IInspectable( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &impl->iid ))
++    {
++        IInspectable_AddRef( (*out = &impl->IInspectable_iface) );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI box_AddRef( IInspectable *iface )
++{
++    return InterlockedIncrement( &impl_from_IInspectable( iface )->ref );
++}
++
++static ULONG WINAPI box_Release( IInspectable *iface )
++{
++    struct value_box *impl = impl_from_IInspectable( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        free( impl->class_name );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI box_GetIids( IInspectable *iface, ULONG *count, IID **iids )
++{
++    struct value_box *impl = impl_from_IInspectable( iface );
++
++    if (!(*iids = CoTaskMemAlloc( sizeof(**iids) ))) return E_OUTOFMEMORY;
++    **iids = impl->iid;
++    *count = 1;
++    return S_OK;
++}
++
++static HRESULT WINAPI box_GetRuntimeClassName( IInspectable *iface, HSTRING *name )
++{
++    struct value_box *impl = impl_from_IInspectable( iface );
++    return WindowsCreateString( impl->class_name, wcslen( impl->class_name ), name );
++}
++
++static HRESULT WINAPI box_GetTrustLevel( IInspectable *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI box_get_Value( IInspectable *iface, void *value )
++{
++    struct value_box *impl = impl_from_IInspectable( iface );
++
++    if (!value) return E_POINTER;
++    memcpy( value, impl->data, impl->size );
++    return S_OK;
++}
++
++static const struct
++{
++    IInspectableVtbl inspectable;
++    HRESULT (WINAPI *get_Value)( IInspectable *iface, void *value );
++}
++box_vtbl =
++{
++    {
++        box_QueryInterface, box_AddRef, box_Release, box_GetIids, box_GetRuntimeClassName, box_GetTrustLevel,
++    },
++    box_get_Value,
++};
++
++/* an IReference<type> of the value: signature is type's WinRT signature */
++static HRESULT box_create( const char *signature, const WCHAR *type, const void *data, UINT32 size, IInspectable **out )
++{
++    static const WCHAR prefix[] = L"Windows.Foundation.IReference`1<";
++    struct value_box *impl;
++    SIZE_T len;
++
++    *out = NULL;
++    if (size > sizeof(impl->data)) return E_INVALIDARG;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    if (!reference_iid( signature, &impl->iid ))
++    {
++        free( impl );
++        return E_FAIL;
++    }
++    len = ARRAY_SIZE(prefix) + wcslen( type ) + 1;
++    if (!(impl->class_name = malloc( len * sizeof(WCHAR) )))
++    {
++        free( impl );
++        return E_OUTOFMEMORY;
++    }
++    swprintf( impl->class_name, len, L"%s%s>", prefix, type );
++    impl->IInspectable_iface.lpVtbl = (IInspectableVtbl *)&box_vtbl;
++    impl->ref = 1;
++    impl->size = size;
++    memcpy( impl->data, data, size );
++    *out = &impl->IInspectable_iface;
++    TRACE( "%s -> %p, iid %s.\n", debugstr_w(impl->class_name), *out, debugstr_guid( &impl->iid ) );
++    return S_OK;
++}
++
++/* an enum of the type full_name ("Windows.UI.Xaml.HorizontalAlignment", or an app's) */
++HRESULT box_enum( const WCHAR *full_name, INT32 value, IInspectable **out )
++{
++    char signature[300] = "enum(";
++    int len = WideCharToMultiByte( CP_UTF8, 0, full_name, -1, signature + 5, sizeof(signature) - 10, NULL, NULL );
++
++    if (!len) return E_INVALIDARG;
++    strcat( signature, ";i4)" );
++    return box_create( signature, full_name, &value, sizeof(value), out );
++}
++
++/* Windows' enums that markup names: a name, or a number, to its value */
++static const struct
++{
++    const WCHAR *type;
++    const WCHAR *names[8];   /* by value; NULL for values without a name */
++}
++windows_enums[] =
++{
++    { L"Windows.UI.Xaml.HorizontalAlignment", { L"Left", L"Center", L"Right", L"Stretch" } },
++    { L"Windows.UI.Xaml.VerticalAlignment", { L"Top", L"Center", L"Bottom", L"Stretch" } },
++    { L"Windows.UI.Xaml.Visibility", { L"Visible", L"Collapsed" } },
++    { L"Windows.UI.Xaml.Controls.Orientation", { L"Vertical", L"Horizontal" } },
++    { L"Windows.UI.Xaml.TextWrapping", { NULL, L"NoWrap", L"Wrap", L"WrapWholeWords" } },
++    { L"Windows.UI.Xaml.TextAlignment", { L"Center", L"Left", L"Right", L"Justify", L"DetectFromContent" } },
++    { L"Windows.UI.Xaml.TextTrimming", { L"None", L"CharacterEllipsis", L"WordEllipsis", L"Clip" } },
++    { L"Windows.UI.Xaml.FlowDirection", { L"LeftToRight", L"RightToLeft" } },
++    { L"Windows.UI.Xaml.ElementTheme", { L"Default", L"Light", L"Dark" } },
++    { L"Windows.UI.Xaml.Media.Stretch", { L"None", L"Fill", L"Uniform", L"UniformToFill" } },
++    { L"Windows.UI.Xaml.Controls.ScrollBarVisibility", { L"Disabled", L"Auto", L"Hidden", L"Visible" } },
++    { L"Windows.UI.Xaml.Controls.ScrollMode", { L"Disabled", L"Enabled", L"Auto" } },
++    { L"Windows.UI.Xaml.Controls.SelectionMode", { L"None", L"Single", L"Multiple", L"Extended" } },
++    { L"Windows.UI.Xaml.Controls.Primitives.FlyoutPlacementMode", { L"Top", L"Bottom", L"Left", L"Right", L"Full" } },
++};
++
++/* a Windows enum's value from its name (or number) in markup: FALSE for a type this doesn't know */
++BOOL enum_from_name( const WCHAR *full_name, const WCHAR *name, INT32 *value )
++{
++    unsigned int i, j;
++    WCHAR *end;
++
++    for (i = 0; i < ARRAY_SIZE(windows_enums); i++)
++    {
++        if (wcscmp( windows_enums[i].type, full_name )) continue;
++        for (j = 0; j < ARRAY_SIZE(windows_enums[i].names); j++)
++        {
++            if (!windows_enums[i].names[j] || wcsicmp( windows_enums[i].names[j], name )) continue;
++            *value = j;
++            return TRUE;
++        }
++        *value = wcstol( name, &end, 10 );
++        return end != name && !*end;
++    }
++    return FALSE;
++}
++
++HRESULT box_thickness( const Thickness *value, IInspectable **out )
++{
++    return box_create( "struct(Windows.UI.Xaml.Thickness;f8;f8;f8;f8)", L"Windows.UI.Xaml.Thickness", value,
++                       sizeof(*value), out );
++}
++
++HRESULT box_corner_radius( const CornerRadius *value, IInspectable **out )
++{
++    return box_create( "struct(Windows.UI.Xaml.CornerRadius;f8;f8;f8;f8)", L"Windows.UI.Xaml.CornerRadius", value,
++                       sizeof(*value), out );
++}
++
++HRESULT box_color( const Color *value, IInspectable **out )
++{
++    return box_create( "struct(Windows.UI.Color;u1;u1;u1;u1)", L"Windows.UI.Color", value, sizeof(*value), out );
++}
+diff --git a/dlls/windows.ui.xaml/dependency.c b/dlls/windows.ui.xaml/dependency.c
+--- a/dlls/windows.ui.xaml/dependency.c
++++ b/dlls/windows.ui.xaml/dependency.c
+@@ -485,13 +485,30 @@
+     return &impl->IDependencyProperty_iface;
+ }
+ 
++/* names apps registered properties under, hashed: a quick "no" for get_value's lookups of built-ins */
++static LONG app_name_bits[4096 / 32];
++
++static unsigned int name_hash( const WCHAR *name )
++{
++    unsigned int hash = 5381;
++    while (*name) hash = hash * 33 + *name++;
++    return hash % 4096;
++}
++
++BOOL dp_app_name_maybe( const WCHAR *name )
++{
++    unsigned int hash = name_hash( name );
++    return (ReadNoFence( &app_name_bits[hash / 32] ) >> (hash % 32)) & 1;
++}
++
+ /* a property the app registered (DependencyProperty.Register) by name: the one owned by owner_class (the app class
+- * composing the element) or, without one, the only one of that name; not referenced */
++ * composing the element) or one of the app classes it derives from or, without one, the only one of that name; not
++ * referenced. Another app class's property of the same name (a behavior's IsEnabled) is never the element's. */
+ IDependencyProperty *dp_find_registered( const WCHAR *owner_class, const WCHAR *name )
+ {
+-    struct dependency_property *impl, *found = NULL;
++    struct dependency_property *impl, *found = NULL, *candidates[16];
+     SIZE_T len = owner_class ? wcslen( owner_class ) : 0;
+-    UINT32 count = 0;
++    UINT32 i, count = 0;
+ 
+     EnterCriticalSection( &dp_cs );
+     for (impl = properties; impl; impl = impl->next)
+@@ -501,15 +518,22 @@
+         if (len && !wcsncmp( impl->owner, owner_class, len ) && (!impl->owner[len] || impl->owner[len] == ','))
+         {
+             found = impl;
+-            count = 1;
+             break;
+         }
+-        found = impl;
++        if (count < ARRAY_SIZE(candidates)) candidates[count] = impl;
+         count++;
+     }
+     LeaveCriticalSection( &dp_cs );
+-    if (count != 1) return NULL;
+-    return &found->IDependencyProperty_iface;
++    if (found) return &found->IDependencyProperty_iface;
++    if (!owner_class) return count == 1 ? &candidates[0]->IDependencyProperty_iface : NULL;
++    /* properties are never freed: the candidates stay valid outside the lock */
++    for (i = 0; i < min( count, ARRAY_SIZE(candidates) ); i++)
++    {
++        if (!app_class_derives( owner_class, candidates[i]->owner )) continue;
++        if (found) return NULL;
++        found = candidates[i];
++    }
++    return found ? &found->IDependencyProperty_iface : NULL;
+ }
+ 
+ /* the property's name and, for built-ins, its owner's short name; NULL if it isn't ours */
+@@ -591,6 +615,11 @@
+     owner_name = hstring_dup( owner.Name );
+     type_name = hstring_dup( type.Name );
+     impl = dp_new( owner_name, WindowsGetStringRawBuffer( name, NULL ), type_name, metadata, attached, FALSE );
++    if (impl && !attached)
++    {
++        unsigned int hash = name_hash( WindowsGetStringRawBuffer( name, NULL ) );
++        InterlockedOr( &app_name_bits[hash / 32], 1u << (hash % 32) );
++    }
+     free( owner_name );
+     free( type_name );
+     if (!impl) return E_OUTOFMEMORY;
+@@ -869,9 +898,55 @@
+     return ret;
+ }
+ 
+-/* a registered property's default for the object: from the metadata, or its factory (cached per object) */
++/* the default of a property of a primitive type without one in its metadata: the type's (0, false), as Windows gives
++ * an app's Int32 property registered with a null default; NULL for other types */
++static IInspectable *primitive_default( const WCHAR *type )
++{
++    static const WCHAR *const names[] = { L"Int32", L"UInt32", L"Int64", L"UInt64", L"Int16", L"UInt16", L"UInt8",
++                                          L"Double", L"Single", L"Boolean", L"Char16" };
++    IPropertyValueStatics *statics;
++    IInspectable *value = NULL;
++    HSTRING_HEADER header;
++    HSTRING class_name;
++    unsigned int i;
++
++    if (!type) return NULL;
++    if (!wcsncmp( type, L"System.", 7 )) type += 7;
++    for (i = 0; i < ARRAY_SIZE(names); i++) if (!wcscmp( type, names[i] )) break;
++    if (i == ARRAY_SIZE(names)) return NULL;
++    WindowsCreateStringReference( L"Windows.Foundation.PropertyValue", 32, &header, &class_name );
++    if (FAILED(RoGetActivationFactory( class_name, &IID_IPropertyValueStatics, (void **)&statics ))) return NULL;
++    switch (i)
++    {
++    case 0: IPropertyValueStatics_CreateInt32( statics, 0, &value ); break;
++    case 1: IPropertyValueStatics_CreateUInt32( statics, 0, &value ); break;
++    case 2: IPropertyValueStatics_CreateInt64( statics, 0, &value ); break;
++    case 3: IPropertyValueStatics_CreateUInt64( statics, 0, &value ); break;
++    case 4: IPropertyValueStatics_CreateInt16( statics, 0, &value ); break;
++    case 5: IPropertyValueStatics_CreateUInt16( statics, 0, &value ); break;
++    case 6: IPropertyValueStatics_CreateUInt8( statics, 0, &value ); break;
++    case 7: IPropertyValueStatics_CreateDouble( statics, 0, &value ); break;
++    case 8: IPropertyValueStatics_CreateSingle( statics, 0, &value ); break;
++    case 9: IPropertyValueStatics_CreateBoolean( statics, FALSE, &value ); break;
++    default: IPropertyValueStatics_CreateChar16( statics, 0, &value ); break;
++    }
++    IPropertyValueStatics_Release( statics );
++    return value;
++}
++
++static HRESULT dp_metadata_default( IDependencyObject *key, struct dependency_property *impl, IInspectable **out );
++
++/* a registered property's default for the object: from the metadata, or its factory (cached per object), or for an
++ * app's property of a primitive type, that type's */
+ static HRESULT dp_default_value( IDependencyObject *key, struct dependency_property *impl, IInspectable **out )
+ {
++    HRESULT hr = dp_metadata_default( key, impl, out );
++    if (SUCCEEDED(hr) && !*out && !impl->builtin) *out = primitive_default( impl->type );
++    return hr;
++}
++
++static HRESULT dp_metadata_default( IDependencyObject *key, struct dependency_property *impl, IInspectable **out )
++{
+     struct property_metadata *metadata = metadata_from_iface( impl->metadata );
+     struct dp_object *obj;
+     struct dp_value *v;
+@@ -1097,8 +1172,12 @@
+     TRACE( "%p %s.%s = %p.\n", key, debugstr_w(impl->owner), debugstr_w(impl->name), value );
+     if (!values_equal( old_value, value ) || (!had_local && old_value != value))
+     {
++        struct xaml_element *element = element_from_object( (IInspectable *)key );
++
+         raise_changed( key, impl, old_value, value );
+         element_property_changed_value( (IInspectable *)key, impl->name, value );
++        /* {TemplateBinding} to it in the element's template */
++        if (element && element->template_instance) template_property_changed( element->template_instance, impl->name );
+     }
+     if (old_value) IInspectable_Release( old_value );
+     return S_OK;
+diff --git a/dlls/windows.ui.xaml/element.c b/dlls/windows.ui.xaml/element.c
+--- a/dlls/windows.ui.xaml/element.c
++++ b/dlls/windows.ui.xaml/element.c
+@@ -229,6 +229,7 @@
+         element_free_theme_refs( impl );
+         binding_detach_element( impl );
+         if (impl->data_context) IInspectable_Release( impl->data_context );
++        if (impl->tag) IInspectable_Release( impl->tag );
+         if (impl->render_transform) IInspectable_Release( impl->render_transform );
+         if (impl->clip) IInspectable_Release( impl->clip );
+         while (impl->local_count) free( impl->local_properties[--impl->local_count] );
+@@ -1368,15 +1369,24 @@
+ 
+ static HRESULT WINAPI framework_element_get_Tag(IFrameworkElement *iface, IInspectable **value)
+ {
+-    TRACE( "iface %p: default.\n", iface );
++    struct xaml_element *impl = impl_from_IFrameworkElement( iface );
++
++    TRACE( "iface %p.\n", iface );
+     if (!value) return E_POINTER;
+-    memset( value, 0, sizeof(*value) );
++    if ((*value = impl->tag)) IInspectable_AddRef( *value );
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI framework_element_put_Tag(IFrameworkElement *iface, IInspectable *value)
+ {
+-    FIXME( "iface %p: ignored.\n", iface );
++    struct xaml_element *impl = impl_from_IFrameworkElement( iface );
++    IInspectable *old = impl->tag;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (value) IInspectable_AddRef( value );
++    impl->tag = value;
++    if (old) IInspectable_Release( old );
++    element_property_changed( impl->outer, L"Tag" );
+     return S_OK;
+ }
+ 
+@@ -1797,9 +1807,15 @@
+ static HRESULT WINAPI framework_element2_GetBindingExpression( IFrameworkElement2 *iface,
+         __x_ABI_CWindows_CUI_CXaml_CIDependencyProperty *dp, __x_ABI_CWindows_CUI_CXaml_CData_CIBindingExpression **value )
+ {
+-    FIXME( "iface %p stub!\n", iface );
++    struct xaml_element *impl = impl_from_IFrameworkElement2( iface );
++    const WCHAR *name;
++
++    TRACE( "iface %p, dp %p, value %p.\n", iface, dp, value );
++    if (!value) return E_POINTER;
+     *value = NULL;
+-    return E_NOTIMPL;
++    if (!dp) return E_INVALIDARG;
++    if (!(name = dp_name( dp, NULL, NULL ))) return S_OK;
++    return binding_expression_get( impl->outer, name, value );
+ }
+ 
+ static const struct IFrameworkElement2Vtbl framework_element2_vtbl =
+diff --git a/dlls/windows.ui.xaml/Makefile.in b/dlls/windows.ui.xaml/Makefile.in
+--- a/dlls/windows.ui.xaml/Makefile.in
++++ b/dlls/windows.ui.xaml/Makefile.in
+@@ -1,5 +1,5 @@
+ MODULE  = windows.ui.xaml.dll
+-IMPORTS = combase user32 gdi32 advapi32 d2d1 dwrite ole32 oleaut32 uuid shell32 shlwapi uwpweb
++IMPORTS = bcrypt combase user32 gdi32 advapi32 d2d1 dwrite ole32 oleaut32 uuid shell32 shlwapi uwpweb
+ 
+ SOURCES = \
+ 	accel.c \
+@@ -14,6 +14,7 @@
+ 	automation.c \
+ 	binding.c \
+ 	border.c \
++	box.c \
+ 	brush.c \
+ 	button.c \
+ 	classes.idl \
+diff --git a/dlls/windows.ui.xaml/private.h b/dlls/windows.ui.xaml/private.h
+--- a/dlls/windows.ui.xaml/private.h
++++ b/dlls/windows.ui.xaml/private.h
+@@ -245,7 +245,8 @@
+ BOOL bag_get_string( IInspectable *object, const WCHAR *name, WCHAR *buf, SIZE_T len );
+ BOOL bag_get_double( IInspectable *object, const WCHAR *name, double *d );
+ BOOL bag_get_color( IInspectable *object, const WCHAR *name, Color *c );
+-UINT32 bag_get_item_count( IInspectable *object, const WCHAR *collection );
++const WCHAR *bag_name_of( IInspectable *object );   /* x:Name, or NULL */
++UINT32 bag_get_item_count( IInspectable *object, const WCHAR *collection );   /* NULL: the bag's own items */
+ IInspectable *bag_get_item( IInspectable *object, const WCHAR *collection, UINT32 index );
+ void *bag_anim_ifaces( IInspectable *object );   /* its anim.c interfaces, or NULL */
+ BOOL markup_bag_get( IInspectable *object, const WCHAR *name, IInspectable **value );   /* statics_gen.c's attached */
+@@ -377,7 +378,18 @@
+ void element_set_app_class( IInspectable *object, const WCHAR *full_name );
+ BOOL app_member_set( IInspectable *object, const WCHAR *app_class, const WCHAR *name, IInspectable *value );
+ BOOL app_member_get( IInspectable *object, const WCHAR *app_class, const WCHAR *name, IInspectable **value );
+-IDependencyProperty *dp_find_registered( const WCHAR *owner_class, const WCHAR *name );   /* not referenced */
++IDependencyProperty *dp_find_registered( const WCHAR *owner_class, const WCHAR *name );
++BOOL app_class_derives( const WCHAR *app_class, const WCHAR *base );   /* not referenced */
++BOOL dp_app_name_maybe( const WCHAR *name );
++
++/* box.c */
++HRESULT box_enum( const WCHAR *full_name, INT32 value, IInspectable **out );
++HRESULT box_thickness( const Thickness *value, IInspectable **out );
++HRESULT box_corner_radius( const CornerRadius *value, IInspectable **out );
++HRESULT box_color( const Color *value, IInspectable **out );
++BOOL enum_from_name( const WCHAR *full_name, const WCHAR *name, INT32 *value );
++BOOL markup_color_from_string( const WCHAR *s, Color *c );
++IInspectable *markup_brush_from_string( const WCHAR *s );
+ void dp_store_free( IDependencyObject *key );
+ BOOL dp_info( IDependencyProperty *dp, const WCHAR **owner, const WCHAR **name, const WCHAR **type, BOOL *builtin );
+ /* binding.c: XamlBindingHelper (statics_gen.c) */
+@@ -526,7 +538,8 @@
+ RelativeSourceMode binding_relative_source( IInspectable *binding );
+ void binding_detach_element( struct xaml_element *element );
+ void element_bindings_refresh( struct xaml_element *element );
+-void element_property_changed( IInspectable *object, const WCHAR *property );   /* for bindings to it */
++void element_property_changed( IInspectable *object, const WCHAR *property );
++HRESULT binding_expression_get( IInspectable *object, const WCHAR *property, IBindingExpression **value );   /* for bindings to it */
+ void element_property_changed_value( IInspectable *object, const WCHAR *property, IInspectable *value );
+ void element_property_changed_later( IInspectable *object, const WCHAR *property );
+ IInspectable *element_data_context( struct xaml_element *element );             /* inherited; not referenced */
+@@ -777,6 +790,7 @@
+     struct theme_ref *theme_refs;             /* {ThemeResource} values set on the element (xbf.c) */
+     UINT32 theme_ref_count;
+     IInspectable *data_context;               /* FrameworkElement.DataContext, or NULL to inherit */
++    IInspectable *tag;                        /* FrameworkElement.Tag */
+     BOOL data_context_set;
+     BOOL bindings_dirty;                      /* evaluate the element's {Binding}s on the next layout */
+     IInspectable *visual_state_groups;         /* VisualStateManager.VisualStateGroups (a template's root) */
+@@ -857,6 +871,8 @@
+ void template_go_to_states( struct template_instance *instance, const WCHAR *const *states, UINT32 count );
+ BOOL element_go_to_state( struct xaml_element *control, const WCHAR *state );
+ extern IActivationFactory *visual_state_manager_factory;
++void vsm_group_state_changed( IInspectable *group_bag, IInspectable *old_state, IInspectable *new_state,
++                              IInspectable *control, BOOL changed );
+ /* the templated parent's property changed: update the TemplateBindings to it */
+ void template_property_changed( struct template_instance *instance, const WCHAR *property );
+ void template_free( struct template_instance *instance );
+diff --git a/dlls/windows.ui.xaml/vsm.c b/dlls/windows.ui.xaml/vsm.c
+--- a/dlls/windows.ui.xaml/vsm.c
++++ b/dlls/windows.ui.xaml/vsm.c
+@@ -76,10 +76,449 @@
+ 
+ DEFINE_IINSPECTABLE( statics, IVisualStateManagerStatics, struct vsm_statics, IActivationFactory_iface )
+ 
++/* ---- VisualStateGroup and VisualState objects over markup's groups and states (bags), one per bag ---- */
++
++static const GUID IID_IVisualStateGroup_ = {0xe4f9d9a4,0xe028,0x44de,{0x9b,0x15,0x49,0x29,0xae,0x0a,0x26,0xc2}};
++static const GUID IID_IVisualState_ = {0x6320affc,0xc31a,0x4450,{0xaf,0xde,0xf6,0xea,0x7b,0xd1,0xf5,0x86}};
++static const GUID IID_IVisualState2_ = {0x0fa0f896,0x64c0,0x45fb,{0x8d,0x24,0xfb,0x83,0x29,0x8c,0x0d,0x93}};
++static const GUID IID_IVisualStateChangedEventArgs_ = {0xfe216ab1,0xf31f,0x4791,{0x89,0x89,0xc7,0x0e,0x1d,0x9b,0x59,0xff}};
++static const GUID IID_IVisualTransition_ = {0x55c5905e,0x2bc7,0x400d,{0xaa,0xa4,0x1a,0x29,0x81,0x49,0x1e,0xe0}};
++
++/* IVector<VisualStateGroup>, IVector<VisualState>, IVector<VisualTransition> and their views, iterables, iterators */
++static const GUID group_iid_vector = {0x729a0392,0x675e,0x58e4,{0xb6,0xa3,0x04,0x57,0xbb,0x9e,0xa9,0x68}};
++static const GUID group_iid_view = {0xadf1746e,0x8936,0x546a,{0x97,0x33,0x86,0x26,0x88,0x0c,0x4c,0xe1}};
++static const GUID group_iid_iterable = {0x5d9ab411,0xe991,0x55b0,{0xb1,0x6c,0xa4,0x00,0xa5,0x0a,0x93,0xdf}};
++static const GUID group_iid_iterator = {0x09e95afc,0x3096,0x50c1,{0xb0,0x5a,0xac,0xae,0x1a,0x8c,0xb9,0x2e}};
++static const GUID state_iid_vector = {0x5b6d19b8,0xbc0c,0x5a77,{0xa4,0x06,0xc0,0x1c,0x12,0xfd,0x46,0xc3}};
++static const GUID state_iid_view = {0xeb031bb8,0x8028,0x5164,{0x96,0x99,0x1e,0xb2,0x88,0x38,0x3f,0xa8}};
++static const GUID state_iid_iterable = {0x1fb071a3,0xa064,0x5619,{0xa9,0x4e,0x23,0xc0,0x1a,0x4c,0xbf,0x3a}};
++static const GUID state_iid_iterator = {0xf20bd8bc,0x6dda,0x5c71,{0xbd,0x39,0xc5,0x71,0x37,0xc5,0xa4,0xed}};
++static const GUID transition_iid_vector = {0x5aebeb8c,0x7ef7,0x5975,{0xba,0x0a,0x6c,0x19,0xa5,0x29,0xbb,0x72}};
++static const GUID transition_iid_view = {0xbb3d4d2f,0x3406,0x5f29,{0x81,0x2a,0xbb,0x1e,0x43,0x78,0x63,0xda}};
++static const GUID transition_iid_iterable = {0x017a8eb0,0xe942,0x5f25,{0xa9,0x45,0x20,0x5a,0x94,0x70,0xb9,0xfc}};
++static const GUID transition_iid_iterator = {0x5ae4cb71,0xa8b8,0x506b,{0xb3,0x1b,0x62,0xdb,0x11,0xf6,0x62,0x57}};
++
++static const struct vector_iids group_iids =
++    { &group_iid_vector, &group_iid_view, &group_iid_iterable, &group_iid_iterator, &IID_IVisualStateGroup_ };
++static const struct vector_iids state_iids =
++    { &state_iid_vector, &state_iid_view, &state_iid_iterable, &state_iid_iterator, &IID_IVisualState_ };
++static const struct vector_iids transition_iids =
++    { &transition_iid_vector, &transition_iid_view, &transition_iid_iterable, &transition_iid_iterator, &IID_IVisualTransition_ };
++
++struct vs_object
++{
++    const void *const *vtbl;          /* IVisualStateGroup or IVisualState */
++    const void *const *vtbl2;         /* IVisualState2 (states) */
++    LONG ref;
++    IInspectable *bag;
++    BOOL group;
++    struct event_list changed, changing;   /* a group's CurrentStateChanged, CurrentStateChanging */
++    struct vs_object *next;
++};
++
++static CRITICAL_SECTION vs_cs;
++static CRITICAL_SECTION_DEBUG vs_cs_debug =
++{
++    0, 0, &vs_cs,
++    { &vs_cs_debug.ProcessLocksList, &vs_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": vs_cs") }
++};
++static CRITICAL_SECTION vs_cs = { &vs_cs_debug, -1, 0, 0, 0, 0 };
++static struct vs_object *vs_objects;   /* live ones, to give a bag the same object each time */
++
++static HRESULT WINAPI state_get_Setters( void *iface, void **value );
++
++/* the object of its IVisualState2 (whose vtable has state_get_Setters first) or of its main interface */
++static struct vs_object *vs_from( void *iface )
++{
++    if ((*(void ***)iface)[6] == (void *)state_get_Setters) return CONTAINING_RECORD( iface, struct vs_object, vtbl2 );
++    return CONTAINING_RECORD( iface, struct vs_object, vtbl );
++}
++
++static IInspectable *vs_object_for( IInspectable *bag, BOOL group );
++
++static HRESULT WINAPI vs_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    struct vs_object *impl = vs_from( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, impl->group ? &IID_IVisualStateGroup_ : &IID_IVisualState_ ))
++        *out = &impl->vtbl;
++    else if (!impl->group && IsEqualGUID( iid, &IID_IVisualState2_ ))
++        *out = &impl->vtbl2;
++    else
++    {
++        if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    InterlockedIncrement( &impl->ref );
++    return S_OK;
++}
++
++static ULONG WINAPI vs_AddRef( void *iface )
++{
++    return InterlockedIncrement( &vs_from( iface )->ref );
++}
++
++static ULONG WINAPI vs_Release( void *iface )
++{
++    struct vs_object *impl = vs_from( iface ), **p;
++    ULONG ref;
++
++    EnterCriticalSection( &vs_cs );
++    if (!(ref = InterlockedDecrement( &impl->ref )))
++        for (p = &vs_objects; *p; p = &(*p)->next) if (*p == impl) { *p = impl->next; break; }
++    LeaveCriticalSection( &vs_cs );
++    if (!ref)
++    {
++        event_list_clear( &impl->changed );
++        event_list_clear( &impl->changing );
++        IInspectable_Release( impl->bag );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI vs_GetIids( void *iface, ULONG *count, IID **iids )
++{
++    struct vs_object *impl = vs_from( iface );
++    UINT32 n = impl->group ? 1 : 2;
++
++    if (!(*iids = CoTaskMemAlloc( n * sizeof(**iids) ))) return E_OUTOFMEMORY;
++    (*iids)[0] = impl->group ? IID_IVisualStateGroup_ : IID_IVisualState_;
++    if (n > 1) (*iids)[1] = IID_IVisualState2_;
++    *count = n;
++    return S_OK;
++}
++
++static HRESULT WINAPI vs_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    const WCHAR *class_name = vs_from( iface )->group ? L"Windows.UI.Xaml.VisualStateGroup" : L"Windows.UI.Xaml.VisualState";
++    return WindowsCreateString( class_name, wcslen( class_name ), name );
++}
++
++static HRESULT WINAPI vs_GetTrustLevel( void *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI vs_get_Name( void *iface, HSTRING *value )
++{
++    const WCHAR *name = bag_name_of( vs_from( iface )->bag );
++    if (!value) return E_POINTER;
++    return WindowsCreateString( name, name ? wcslen( name ) : 0, value );
++}
++
++/* a collection of the bag (States, Transitions) as a vector of iids's elements; groups' states as our objects */
++static HRESULT vs_vector( IInspectable *bag, const WCHAR *name, const struct vector_iids *iids, BOOL states, void **value )
++{
++    static const struct vector_callbacks no_callbacks;
++    IInspectable *vector, *item;
++    UINT32 i, count;
++    HRESULT hr;
++
++    if (!value) return E_POINTER;
++    *value = NULL;
++    if (FAILED(hr = vector_create( iids, &no_callbacks, NULL, &vector ))) return hr;
++    count = bag_get_item_count( bag, name );
++    for (i = 0; i < count; i++)
++    {
++        if (!(item = bag_get_item( bag, name, i ))) continue;
++        if (states)
++        {
++            if ((item = vs_object_for( item, FALSE )))
++            {
++                IVector_IInspectable_Append( (IVector_IInspectable *)vector, item );
++                IInspectable_Release( item );
++            }
++        }
++        else IVector_IInspectable_Append( (IVector_IInspectable *)vector, item );
++    }
++    hr = IInspectable_QueryInterface( vector, iids->vector, value );
++    IInspectable_Release( vector );
++    return hr;
++}
++
++static HRESULT WINAPI group_get_Transitions( void *iface, void **value )
++{
++    return vs_vector( vs_from( iface )->bag, L"Transitions", &transition_iids, FALSE, value );
++}
++
++static HRESULT WINAPI group_get_States( void *iface, void **value )
++{
++    return vs_vector( vs_from( iface )->bag, L"States", &state_iids, TRUE, value );
++}
++
++static HRESULT WINAPI group_get_CurrentState( void *iface, void **value )
++{
++    IInspectable *state = bag_get_object( vs_from( iface )->bag, L"wine.CurrentState" );
++
++    if (!value) return E_POINTER;
++    *value = state ? vs_object_for( state, FALSE ) : NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI group_add_CurrentStateChanged( void *iface, IUnknown *handler, EventRegistrationToken *token )
++{
++    TRACE( "iface %p, handler %p.\n", iface, handler );
++    return event_list_add( &vs_from( iface )->changed, handler, token );
++}
++
++static HRESULT WINAPI group_remove_CurrentStateChanged( void *iface, EventRegistrationToken token )
++{
++    return event_list_remove( &vs_from( iface )->changed, token );
++}
++
++static HRESULT WINAPI group_add_CurrentStateChanging( void *iface, IUnknown *handler, EventRegistrationToken *token )
++{
++    TRACE( "iface %p, handler %p.\n", iface, handler );
++    return event_list_add( &vs_from( iface )->changing, handler, token );
++}
++
++static HRESULT WINAPI group_remove_CurrentStateChanging( void *iface, EventRegistrationToken token )
++{
++    return event_list_remove( &vs_from( iface )->changing, token );
++}
++
++static const void *const group_vtbl[] =
++{
++    vs_QueryInterface, vs_AddRef, vs_Release, vs_GetIids, vs_GetRuntimeClassName, vs_GetTrustLevel,
++    vs_get_Name, group_get_Transitions, group_get_States, group_get_CurrentState,
++    group_add_CurrentStateChanged, group_remove_CurrentStateChanged,
++    group_add_CurrentStateChanging, group_remove_CurrentStateChanging,
++};
++
++static HRESULT WINAPI state_get_Storyboard( void *iface, void **value )
++{
++    IInspectable *board = bag_get_object( vs_from( iface )->bag, L"Storyboard" );
++
++    if (!value) return E_POINTER;
++    *value = NULL;
++    if (!board) return S_OK;
++    return IInspectable_QueryInterface( board, &IID_IStoryboard, value );
++}
++
++static HRESULT WINAPI state_put_Storyboard( void *iface, IInspectable *value )
++{
++    bag_put_object( vs_from( iface )->bag, L"Storyboard", value );
++    return S_OK;
++}
++
++static HRESULT WINAPI state_get_Setters( void *iface, void **value )
++{
++    FIXME( "iface %p: a state's setters aren't exposed.\n", iface );
++    if (!value) return E_POINTER;
++    *value = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI state_get_StateTriggers( void *iface, void **value )
++{
++    FIXME( "iface %p: a state's triggers aren't exposed.\n", iface );
++    if (!value) return E_POINTER;
++    *value = NULL;
++    return S_OK;
++}
++
++static const void *const state_vtbl[] =
++{
++    vs_QueryInterface, vs_AddRef, vs_Release, vs_GetIids, vs_GetRuntimeClassName, vs_GetTrustLevel,
++    vs_get_Name, state_get_Storyboard, state_put_Storyboard,
++};
++
++static const void *const state2_vtbl[] =
++{
++    vs_QueryInterface, vs_AddRef, vs_Release, vs_GetIids, vs_GetRuntimeClassName, vs_GetTrustLevel,
++    state_get_Setters, state_get_StateTriggers,
++};
++
++/* the VisualStateGroup or VisualState object of a markup bag, referenced */
++static IInspectable *vs_object_for( IInspectable *bag, BOOL group )
++{
++    struct vs_object *impl;
++
++    EnterCriticalSection( &vs_cs );
++    for (impl = vs_objects; impl; impl = impl->next)
++    {
++        if (impl->bag != bag || !impl->ref) continue;
++        InterlockedIncrement( &impl->ref );
++        LeaveCriticalSection( &vs_cs );
++        return (IInspectable *)&impl->vtbl;
++    }
++    if ((impl = calloc( 1, sizeof(*impl) )))
++    {
++        impl->vtbl = group ? group_vtbl : state_vtbl;
++        impl->vtbl2 = group ? NULL : state2_vtbl;
++        impl->ref = 1;
++        IInspectable_AddRef( (impl->bag = bag) );
++        impl->group = group;
++        impl->next = vs_objects;
++        vs_objects = impl;
++    }
++    LeaveCriticalSection( &vs_cs );
++    return impl ? (IInspectable *)&impl->vtbl : NULL;
++}
++
++/* VisualStateChangedEventArgs */
++struct state_changed_args
++{
++    const void *const *vtbl;
++    LONG ref;
++    IInspectable *old_state, *new_state, *control;
++};
++
++static HRESULT WINAPI args_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    struct state_changed_args *impl = iface;
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IVisualStateChangedEventArgs_ ))
++    {
++        InterlockedIncrement( &impl->ref );
++        *out = impl;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI args_AddRef( void *iface )
++{
++    return InterlockedIncrement( &((struct state_changed_args *)iface)->ref );
++}
++
++static ULONG WINAPI args_Release( void *iface )
++{
++    struct state_changed_args *impl = iface;
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        if (impl->old_state) IInspectable_Release( impl->old_state );
++        if (impl->new_state) IInspectable_Release( impl->new_state );
++        if (impl->control) IInspectable_Release( impl->control );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI args_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI args_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    return WindowsCreateString( L"Windows.UI.Xaml.VisualStateChangedEventArgs", 43, name );
++}
++
++static HRESULT sca_get( IInspectable *object, void **value, const GUID *iid )
++{
++    if (!value) return E_POINTER;
++    *value = NULL;
++    return object ? IInspectable_QueryInterface( object, iid, value ) : S_OK;
++}
++
++static HRESULT sca_put( IInspectable **slot, IInspectable *value )
++{
++    if (value) IInspectable_AddRef( value );
++    if (*slot) IInspectable_Release( *slot );
++    *slot = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI args_get_OldState( void *iface, void **value )
++{ return sca_get( ((struct state_changed_args *)iface)->old_state, value, &IID_IVisualState_ ); }
++static HRESULT WINAPI args_put_OldState( void *iface, IInspectable *value )
++{ return sca_put( &((struct state_changed_args *)iface)->old_state, value ); }
++static HRESULT WINAPI args_get_NewState( void *iface, void **value )
++{ return sca_get( ((struct state_changed_args *)iface)->new_state, value, &IID_IVisualState_ ); }
++static HRESULT WINAPI args_put_NewState( void *iface, IInspectable *value )
++{ return sca_put( &((struct state_changed_args *)iface)->new_state, value ); }
++static HRESULT WINAPI args_get_Control( void *iface, void **value )
++{ return sca_get( ((struct state_changed_args *)iface)->control, value, &IID_IControl ); }
++static HRESULT WINAPI args_put_Control( void *iface, IInspectable *value )
++{ return sca_put( &((struct state_changed_args *)iface)->control, value ); }
++
++static const void *const args_vtbl[] =
++{
++    args_QueryInterface, args_AddRef, args_Release, args_GetIids, args_GetRuntimeClassName, vs_GetTrustLevel,
++    args_get_OldState, args_put_OldState, args_get_NewState, args_put_NewState, args_get_Control, args_put_Control,
++};
++
++/* a group is changing (changed FALSE) or has changed its state: its CurrentStateChanging/Changed handlers, if the app
++ * has its object. Handlers are VisualStateChangedEventHandler: Invoke(sender, args). */
++void vsm_group_state_changed( IInspectable *group_bag, IInspectable *old_state, IInspectable *new_state,
++                              IInspectable *control, BOOL changed )
++{
++    typedef HRESULT (WINAPI *invoke_fn)( IUnknown *, IInspectable *, IInspectable * );
++    struct state_changed_args *args;
++    struct vs_object *impl;
++    IUnknown **handlers = NULL;
++    UINT32 i, count = 0;
++
++    EnterCriticalSection( &vs_cs );
++    for (impl = vs_objects; impl; impl = impl->next) if (impl->bag == group_bag && impl->ref) break;
++    if (impl)
++    {
++        struct event_list *list = changed ? &impl->changed : &impl->changing;
++        if (list->count && (handlers = malloc( list->count * sizeof(*handlers) )))
++            for (i = 0; i < list->count; i++)
++                if (list->handlers[i])
++                {
++                    handlers[count] = list->handlers[i];
++                    IUnknown_AddRef( handlers[count] );
++                    count++;
++                }
++        InterlockedIncrement( &impl->ref );
++    }
++    LeaveCriticalSection( &vs_cs );
++    if (!impl) return;
++
++    if (count && (args = calloc( 1, sizeof(*args) )))
++    {
++        args->vtbl = args_vtbl;
++        args->ref = 1;
++        args->old_state = old_state ? vs_object_for( old_state, FALSE ) : NULL;
++        args->new_state = new_state ? vs_object_for( new_state, FALSE ) : NULL;
++        if ((args->control = control)) IInspectable_AddRef( control );
++        for (i = 0; i < count; i++)
++        {
++            HRESULT hr = ((invoke_fn)(*(void ***)handlers[i])[3])( handlers[i], (IInspectable *)&impl->vtbl,
++                                                                   (IInspectable *)args );
++            if (FAILED(hr)) WARN( "CurrentState%s handler failed, hr %#lx.\n", changed ? "Changed" : "Changing", hr );
++        }
++        args_Release( args );
++    }
++    for (i = 0; i < count; i++) IUnknown_Release( handlers[i] );
++    free( handlers );
++    vs_Release( &impl->vtbl );
++}
++
+ static HRESULT WINAPI statics_GetVisualStateGroups( IVisualStateManagerStatics *iface, IFrameworkElement *obj, IInspectable **value )
+ {
+-    FIXME( "iface %p, obj %p, value %p: the groups aren't exposed as objects.\n", iface, obj, value );
+-    return E_NOTIMPL;
++    static const struct vector_callbacks no_callbacks;
++    struct xaml_element *element = element_from_object( (IInspectable *)obj );
++    IInspectable *vector, *group, *groups;
++    UINT32 i, count;
++    HRESULT hr;
++
++    TRACE( "iface %p, obj %p, value %p.\n", iface, obj, value );
++    if (!obj || !value) return E_POINTER;
++    *value = NULL;
++    if (FAILED(hr = vector_create( &group_iids, &no_callbacks, NULL, &vector ))) return hr;
++    if (element && (groups = element->visual_state_groups))
++    {
++        count = bag_get_item_count( groups, NULL );
++        for (i = 0; i < count; i++)
++        {
++            if (!(group = bag_get_item( groups, NULL, i )) || !(group = vs_object_for( group, TRUE ))) continue;
++            IVector_IInspectable_Append( (IVector_IInspectable *)vector, group );
++            IInspectable_Release( group );
++        }
++    }
++    hr = IInspectable_QueryInterface( vector, &group_iid_vector, (void **)value );
++    IInspectable_Release( vector );
++    return hr;
+ }
+ 
+ static HRESULT WINAPI statics_get_CustomVisualStateManagerProperty( IVisualStateManagerStatics *iface, IDependencyProperty **value )
+diff --git a/dlls/windows.ui.xaml/xbf.c b/dlls/windows.ui.xaml/xbf.c
+--- a/dlls/windows.ui.xaml/xbf.c
++++ b/dlls/windows.ui.xaml/xbf.c
+@@ -1739,10 +1739,21 @@
+ }
+ 
+ /* a collection property's items: markup's, or the vector an app has (anim.c) */
++/* a markup object's x:Name, or NULL */
++const WCHAR *bag_name_of( IInspectable *object )
++{
++    struct bag *bag = bag_from_object( object );
++    return bag && bag->name[0] ? bag->name : NULL;
++}
++
++/* collection NULL: the items of a collection bag itself */
+ UINT32 bag_get_item_count( IInspectable *object, const WCHAR *collection )
+ {
+     struct bag *bag = bag_from_object( object ), *items;
+-    struct xvalue *v = bag ? bag_get( bag, collection ) : NULL;
++    struct xvalue *v;
++
++    if (!collection) return bag ? bag->item_count : 0;
++    v = bag ? bag_get( bag, collection ) : NULL;
+     if (v && v->kind == XV_OBJECT && vector_is_ours( v->object )) return vector_size( v->object );
+     items = v && v->kind == XV_OBJECT ? bag_from_object( v->object ) : NULL;
+     return items ? items->item_count : 0;
+@@ -1751,7 +1762,10 @@
+ IInspectable *bag_get_item( IInspectable *object, const WCHAR *collection, UINT32 index )
+ {
+     struct bag *bag = bag_from_object( object ), *items;
+-    struct xvalue *v = bag ? bag_get( bag, collection ) : NULL;
++    struct xvalue *v;
++
++    if (!collection) return bag && index < bag->item_count ? bag->items[index] : NULL;
++    v = bag ? bag_get( bag, collection ) : NULL;
+     if (v && v->kind == XV_OBJECT && vector_is_ours( v->object )) return vector_get( v->object, index );
+     items = v && v->kind == XV_OBJECT ? bag_from_object( v->object ) : NULL;
+     return items && index < items->item_count ? items->items[index] : NULL;
+@@ -2070,6 +2084,68 @@
+ };
+ 
+ /* the value inside a boxed IPropertyValue, as a constant */
++/* the IReference<T> C++/CX boxes strings and enums in (they aren't PropertyValues), from their WinRT signatures */
++static const struct
++{
++    GUID iid;
++    enum xvalue_kind kind;
++}
++boxed_references[] =
++{
++    { { 0xfd416dfb, 0x2a07, 0x52eb, { 0xaa, 0xe3, 0xdf, 0xce, 0x14, 0x11, 0x6c, 0x05 } }, XV_STRING }, /* IReference<String> */
++    { { 0x3e95e30b, 0x557a, 0x5bf3, { 0xbf, 0x64, 0x23, 0x5a, 0x1a, 0x2c, 0x0c, 0xbf } }, XV_SIGNED }, /* <VerticalAlignment> */
++    { { 0xaed792e1, 0x3c65, 0x50d8, { 0xba, 0x76, 0x01, 0xc8, 0xb6, 0xb6, 0x5a, 0x33 } }, XV_SIGNED }, /* <HorizontalAlignment> */
++    { { 0xc19bf229, 0x815a, 0x5cbd, { 0xa5, 0x06, 0xe3, 0x1f, 0x9b, 0x67, 0xe3, 0x17 } }, XV_SIGNED }, /* <Visibility> */
++    { { 0xa55a825e, 0xe87d, 0x54f1, { 0xae, 0x28, 0x38, 0x9a, 0x02, 0x38, 0xd9, 0xe1 } }, XV_SIGNED }, /* <Orientation> */
++    { { 0xab95e70d, 0xa760, 0x52f2, { 0xad, 0xea, 0xda, 0x76, 0x72, 0x37, 0xed, 0xa3 } }, XV_SIGNED }, /* <TextWrapping> */
++    { { 0x7d4ef683, 0x3054, 0x54ed, { 0xbe, 0x23, 0x9f, 0xf0, 0x07, 0x96, 0x14, 0xe7 } }, XV_SIGNED }, /* <TextAlignment> */
++    { { 0x72ea6754, 0x2418, 0x5ded, { 0x91, 0x88, 0x86, 0x65, 0xf5, 0x98, 0x7a, 0xd2 } }, XV_SIGNED }, /* <FlowDirection> */
++    { { 0xf1070b9f, 0xbbac, 0x5243, { 0xab, 0x00, 0x96, 0x30, 0x60, 0x05, 0x2d, 0x73 } }, XV_SIGNED }, /* <Stretch> */
++    { { 0xc0a08857, 0xed4d, 0x5cb9, { 0x9b, 0x84, 0x31, 0x32, 0x14, 0x05, 0xfe, 0x18 } }, XV_SIGNED }, /* <TextTrimming> */
++    { { 0x8d9c6853, 0xf991, 0x5004, { 0x99, 0x81, 0xad, 0xfd, 0x13, 0x13, 0x77, 0x13 } }, XV_SIGNED }, /* <ScrollBarVisibility> */
++    { { 0xe236a5c7, 0xbed3, 0x55c2, { 0x99, 0xe1, 0x07, 0xc2, 0xa4, 0x3c, 0x0b, 0x37 } }, XV_SIGNED }, /* <ScrollMode> */
++    { { 0x53fde206, 0xc700, 0x5934, { 0xb5, 0x2d, 0x7f, 0xe5, 0xc5, 0x74, 0x47, 0x3e } }, XV_SIGNED }, /* <FlyoutPlacementMode> */
++    { { 0x781d7325, 0x433b, 0x5748, { 0xbc, 0xb8, 0x54, 0x77, 0xc9, 0xda, 0x07, 0xbb } }, XV_SIGNED }, /* <SelectionMode> */
++};
++
++struct boxed_reference
++{
++    const struct
++    {
++        void *QueryInterface, *AddRef;
++        ULONG (WINAPI *Release)( struct boxed_reference *iface );
++        void *GetIids, *GetRuntimeClassName, *GetTrustLevel;
++        HRESULT (WINAPI *get_Value)( struct boxed_reference *iface, void *value );
++    } *lpVtbl;
++};
++
++static BOOL unbox_reference( struct xvalue *v )
++{
++    struct boxed_reference *ref;
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(boxed_references); i++)
++    {
++        HSTRING str = NULL;
++        INT32 e = 0;
++        HRESULT hr;
++
++        if (FAILED(IInspectable_QueryInterface( v->object, &boxed_references[i].iid, (void **)&ref ))) continue;
++        hr = ref->lpVtbl->get_Value( ref, boxed_references[i].kind == XV_STRING ? (void *)&str : (void *)&e );
++        ref->lpVtbl->Release( ref );
++        if (FAILED(hr)) return FALSE;
++        xvalue_clear( v );
++        if ((v->kind = boxed_references[i].kind) == XV_STRING)
++        {
++            v->s = wcsdup( str ? WindowsGetStringRawBuffer( str, NULL ) : L"" );
++            WindowsDeleteString( str );
++        }
++        else v->i = e;
++        return TRUE;
++    }
++    return FALSE;
++}
++
+ static void unbox_value( struct xvalue *v )
+ {
+     IPropertyValue *pv;
+@@ -2100,7 +2176,11 @@
+         *v = out;
+         return;
+     }
+-    if (FAILED(IInspectable_QueryInterface( v->object, &IID_IPropertyValue, (void **)&pv ))) return;
++    if (FAILED(IInspectable_QueryInterface( v->object, &IID_IPropertyValue, (void **)&pv )))
++    {
++        unbox_reference( v );
++        return;
++    }
+     if (SUCCEEDED(IPropertyValue_get_Type( pv, &type )))
+     {
+         HSTRING str;
+@@ -2122,8 +2202,25 @@
+             if (SUCCEEDED(IPropertyValue_GetDouble( pv, &d ))) { out.kind = XV_FLOAT; out.f = d; }
+             break;
+         case PropertyType_Int32:
++        case PropertyType_UInt8:
++        case PropertyType_Int16:
++        case PropertyType_UInt16:
+             if (SUCCEEDED(IPropertyValue_GetInt32( pv, &i ))) { out.kind = XV_SIGNED; out.i = i; }
+             break;
++        case PropertyType_UInt32:
++        case PropertyType_Int64:
++        case PropertyType_UInt64:
++        {
++            INT64 l;
++            if (SUCCEEDED(IPropertyValue_GetInt64( pv, &l ))) { out.kind = XV_FLOAT; out.f = l; }
++            break;
++        }
++        case PropertyType_Single:
++        {
++            FLOAT f;
++            if (SUCCEEDED(IPropertyValue_GetSingle( pv, &f ))) { out.kind = XV_FLOAT; out.f = f; }
++            break;
++        }
+         case PropertyType_Boolean:
+             if (SUCCEEDED(IPropertyValue_GetBoolean( pv, &b ))) { out.kind = XV_BOOL; out.b = b; }
+             break;
+@@ -2137,6 +2234,7 @@
+         xvalue_clear( v );
+         *v = out;
+     }
++    else unbox_reference( v );   /* a C++/CX box of an enum: a PropertyValue of OtherType */
+ }
+ 
+ static BOOL to_double( const struct xvalue *v, double *d )
+@@ -2257,6 +2355,17 @@
+         if (i == ARRAY_SIZE(named_colors)) { FIXME( "unknown color %s.\n", debugstr_w(v->s) ); return FALSE; }
+         argb = named_colors[i].argb;
+     }
++    else if (v->kind == XV_OBJECT && v->object)
++    {
++        /* a brush resource where a color is wanted: its color */
++        ISolidColorBrush *solid;
++        HRESULT hr;
++
++        if (FAILED(IInspectable_QueryInterface( v->object, &IID_ISolidColorBrush, (void **)&solid ))) return FALSE;
++        hr = ISolidColorBrush_get_Color( solid, c );
++        ISolidColorBrush_Release( solid );
++        return SUCCEEDED(hr);
++    }
+     else return FALSE;
+     c->A = argb >> 24;
+     c->R = argb >> 16;
+@@ -2265,6 +2374,24 @@
+     return TRUE;
+ }
+ 
++/* a color as markup gives it ("#AARRGGBB", "Red"), for app properties (binding.c) */
++BOOL markup_color_from_string( const WCHAR *s, Color *c )
++{
++    struct xvalue v = { XV_STRING };
++    v.s = (WCHAR *)s;
++    return to_color( &v, c );
++}
++
++static IBrush *to_brush( const struct xvalue *v );
++
++/* a SolidColorBrush of a color as markup gives it, or NULL */
++IInspectable *markup_brush_from_string( const WCHAR *s )
++{
++    struct xvalue v = { XV_STRING };
++    v.s = (WCHAR *)s;
++    return (IInspectable *)to_brush( &v );
++}
++
+ static IBrush *to_brush( const struct xvalue *v )
+ {
+     ISolidColorBrushFactory *factory;
+@@ -2361,6 +2488,42 @@
+     v->object = object;
+ }
+ 
++/* a value for an app's property setter, which unboxes an IReference of the property's type: a Thickness or a Color
++ * boxed as exactly that, an enum as its number (app_member_set makes that an IReference of the property's enum) */
++static void box_for_app( struct xvalue *v )
++{
++    IInspectable *object = NULL;
++    Color c;
++
++    switch (v->kind)
++    {
++    case XV_THICKNESS:
++        box_thickness( &v->thickness, &object );
++        break;
++    case XV_COLOR:
++        to_color( v, &c );
++        box_color( &c, &object );
++        break;
++    case XV_ENUM:
++    {
++        struct xvalue number = { XV_SIGNED };
++        number.i = v->e.value;
++        box_value( &number );
++        object = number.object;
++        break;
++    }
++    case XV_OBJECT:
++    case XV_NULL:
++        return;
++    default:
++        box_value( v );
++        return;
++    }
++    xvalue_clear( v );
++    v->kind = XV_OBJECT;
++    v->object = object;
++}
++
+ /* CreateTypeWith(TypeConverted)Constant: turn the constant into an object of the type where we can */
+ static void convert_to_type( const struct xtype *type, struct xvalue *v )
+ {
+@@ -2653,6 +2816,27 @@
+         return S_OK;
+     }
+     provide_value( value, target, prop );
++    /* a boxed value (a binding's, a {TemplateBinding} to an app's property) set on a built-in property of a value
++     * type: what it holds; properties of any object keep the box */
++    if (value->kind == XV_OBJECT && value->object && !prop_is( prop, L"Content" ) && !prop_is( prop, L"Tag" ) &&
++        !prop_is( prop, L"DataContext" ) && !prop_is( prop, L"ToolTip" ) && !prop_is( prop, L"Header" ) &&
++        !prop_is( prop, L"CommandParameter" ) && !prop_is( prop, L"ItemsSource" ) && !prop_is( prop, L"SelectedItem" ) &&
++        !prop_is( prop, L"SelectedValue" ) && !element_from_object( value->object ))
++        unbox_value( value );
++    if (value->kind == XV_OBJECT && !value->object) value->kind = XV_NULL;
++    /* null for a Thickness (a binding's to nothing): the default */
++    if (value->kind == XV_NULL && (prop_is( prop, L"Margin" ) || prop_is( prop, L"Padding" ) ||
++                                   prop_is( prop, L"BorderThickness" )))
++    {
++        value->kind = XV_THICKNESS;
++        memset( &value->thickness, 0, sizeof(value->thickness) );
++    }
++    /* a null string is an empty one */
++    if (value->kind == XV_NULL && (prop_is( prop, L"Text" ) || prop_is( prop, L"PlaceholderText" )))
++    {
++        value->kind = XV_STRING;
++        value->s = wcsdup( L"" );
++    }
+ 
+     /* text elements (documents.c): their Inlines, and what markup sets on them */
+     if (documents_is_ours( target ))
+@@ -3167,6 +3351,15 @@
+         if (template) IDataTemplate_Release( template );
+         return S_OK;
+     }
++    if (prop_is( prop, L"Tag" ) && QI( target, IFrameworkElement, &fe ))
++    {
++        IInspectable *object = NULL;
++        if (value->kind == XV_OBJECT) object = value->object;
++        else if (value->kind != XV_NULL) { box_value( value ); object = value->kind == XV_OBJECT ? value->object : NULL; }
++        IFrameworkElement_put_Tag( fe, object );
++        IFrameworkElement_Release( fe );
++        return S_OK;
++    }
+     if (prop_is( prop, L"DataContext" ) && QI( target, IFrameworkElement, &fe ))
+     {
+         IInspectable *object = NULL;
+@@ -3326,7 +3519,8 @@
+     }
+     else if (prop_is( prop, L"Foreground" ) || prop_is( prop, L"Background" ) || prop_is( prop, L"BorderBrush" ))
+     {
+-        if (!(brush = to_brush( value ))) goto unsupported;
++        /* null clears the brush */
++        if (!(brush = to_brush( value )) && value->kind != XV_NULL) goto unsupported;
+         if (prop_is( prop, L"Foreground" ))
+         {
+             if (QI( target, ITextBlock, &tb )) { ITextBlock_put_Foreground( tb, brush ); ITextBlock_Release( tb ); done = TRUE; }
+@@ -3343,7 +3537,7 @@
+             if (QI( target, IBorder, &border )) { IBorder_put_BorderBrush( border, brush ); IBorder_Release( border ); done = TRUE; }
+             else if (QI( target, IControl, &control )) { IControl_put_BorderBrush( control, brush ); IControl_Release( control ); done = TRUE; }
+         }
+-        IBrush_Release( brush );
++        if (brush) IBrush_Release( brush );
+     }
+     else if ((prop_is( prop, L"Margin" ) || prop_is( prop, L"Padding" ) || prop_is( prop, L"BorderThickness" )) && to_thickness( value, &t ))
+     {
+@@ -3661,8 +3855,7 @@
+     if (done) return S_OK;
+ 
+     /* a property the app registered on its own class, given an object (a binding's value) */
+-    if (!prop->owner[0] && (value->kind == XV_OBJECT || value->kind == XV_NULL || value->kind == XV_BOOL ||
+-                            value->kind == XV_STRING || value->kind == XV_SIGNED || value->kind == XV_FLOAT))
++    if (!prop->owner[0] && value->kind != XV_NONE && value->kind != XV_GRID_LENGTH)
+     {
+         struct xaml_element *element = element_from_object( target );
+         IDependencyProperty *dp = dp_find_registered( element ? element->app_class : NULL, prop->name );
+@@ -3670,14 +3863,14 @@
+ 
+         if (element && element->app_class)
+         {
+-            if (value->kind != XV_OBJECT && value->kind != XV_NULL) box_value( value );
++            box_for_app( value );
+             if (app_member_set( target, element->app_class, prop->name, value->kind == XV_OBJECT ? value->object : NULL ))
+                 return S_OK;
+         }
+         if (dp && QI( target, IDependencyObject, &object ))
+         {
+             HRESULT hr;
+-            if (value->kind != XV_OBJECT && value->kind != XV_NULL) box_value( value );
++            box_for_app( value );
+             hr = IDependencyObject_SetValue( object, dp, value->kind == XV_OBJECT ? value->object : NULL );
+             IDependencyObject_Release( object );
+             if (FAILED(hr)) WARN( "setting %s failed, hr %#lx.\n", debugstr_w(prop->name), hr );
+@@ -3690,11 +3883,9 @@
+         WCHAR owner[256];
+         /* values that box as PropertyValues: C++/WinRT code (WinUI) unboxes only an IReference of the property's
+          * own type, which an enum, Color or Thickness here wouldn't be */
+-        if (app_owner( prop, owner, ARRAY_SIZE(owner) ) &&
+-            (value->kind == XV_OBJECT || value->kind == XV_NULL || value->kind == XV_BOOL || value->kind == XV_FLOAT ||
+-             value->kind == XV_SIGNED || value->kind == XV_STRING))
++        if (app_owner( prop, owner, ARRAY_SIZE(owner) ) && value->kind != XV_NONE && value->kind != XV_GRID_LENGTH)
+         {
+-            if (value->kind != XV_OBJECT && value->kind != XV_NULL) box_value( value );
++            box_for_app( value );
+             if ((value->kind == XV_OBJECT || value->kind == XV_NULL) &&
+                 app_member_set( target, owner, prop->name, value->kind == XV_OBJECT ? value->object : NULL ))
+                 return S_OK;
+@@ -3720,8 +3911,17 @@
+     }
+ 
+ unsupported:
+-    FIXME( "setting %s.%s (value kind %d) on %p is not supported.\n", debugstr_w(prop->owner), debugstr_w(prop->name),
+-           value->kind, target );
++    if (value->kind == XV_OBJECT && value->object)
++    {
++        HSTRING class = NULL;
++        IInspectable_GetRuntimeClassName( value->object, &class );
++        FIXME( "setting %s.%s (to a %s%s) on %p is not supported.\n", debugstr_w(prop->owner), debugstr_w(prop->name),
++               debugstr_hstring( class ), bag_from_object( value->object ) ? " bag" : "", target );
++        WindowsDeleteString( class );
++    }
++    else
++        FIXME( "setting %s.%s (value kind %d) on %p is not supported.\n", debugstr_w(prop->owner), debugstr_w(prop->name),
++               value->kind, target );
+     return S_OK;
+ }
+ 
+@@ -5996,6 +6196,35 @@
+     out->object = (IInspectable *)brush;
+ }
+ 
++/* a property the app registered on its own class (DependencyProperty.Register): with exact, only one its class owns */
++static BOOL get_app_value( IInspectable *target, const WCHAR *name, BOOL exact, struct xvalue *out )
++{
++    IDependencyProperty *dp;
++    IDependencyObject *object;
++    IInspectable *value = NULL;
++    const WCHAR *owner, *class_name;
++    HSTRING class = NULL;
++    BOOL ret = FALSE;
++
++    if (!dp_app_name_maybe( name ) || FAILED(IInspectable_GetRuntimeClassName( target, &class ))) return FALSE;
++    class_name = WindowsGetStringRawBuffer( class, NULL );
++    if ((dp = dp_find_registered( class_name, name )) && exact && dp_name( dp, &owner, NULL ) &&
++        (wcsncmp( owner, class_name, wcslen( class_name ) ) || (owner[wcslen( class_name )] && owner[wcslen( class_name )] != ',')))
++        dp = NULL;
++    if (dp && SUCCEEDED(IInspectable_QueryInterface( target, &IID_IDependencyObject, (void **)&object )))
++    {
++        if (SUCCEEDED(dp_get_value( object, dp, &value )))
++        {
++            out->kind = value ? XV_OBJECT : XV_NULL;
++            out->object = value;
++            ret = TRUE;
++        }
++        IDependencyObject_Release( object );
++    }
++    WindowsDeleteString( class );
++    return ret;
++}
++
+ static BOOL get_value( IInspectable *target, const WCHAR *name, struct xvalue *out )
+ {
+     IFrameworkElement *fe;
+@@ -6012,6 +6241,8 @@
+ 
+     memset( out, 0, sizeof(*out) );
+     if (!target) return FALSE;
++    /* an app control's own property, before a built-in of the same name */
++    if (get_app_value( target, name, TRUE, out )) return TRUE;
+     if (!wcscmp( name, L"IsActive" ))
+     {
+         BOOL active;
+@@ -6051,6 +6282,12 @@
+     if (element_from_object( target ))
+     {
+         struct xaml_element *element = element_from_object( target );
++        if (!wcscmp( name, L"Tag" ))
++        {
++            out->kind = element->tag ? XV_OBJECT : XV_NULL;
++            if ((out->object = element->tag)) IInspectable_AddRef( out->object );
++            return TRUE;
++        }
+         if (!wcscmp( name, L"ManipulationMode" )) { out->kind = XV_SIGNED; out->i = element->manipulation_mode; return TRUE; }
+         if (!wcscmp( name, L"AllowDrop" )) { out->kind = XV_BOOL; out->b = element->allow_drop; return TRUE; }
+         if (!wcscmp( name, L"CanDrag" )) { out->kind = XV_BOOL; out->b = element->can_drag; return TRUE; }
+@@ -6265,7 +6502,8 @@
+         out->b = b;
+         return TRUE;
+     }
+-    return FALSE;
++    /* one a base class of the app's registered */
++    return get_app_value( target, name, FALSE, out );
+ }
+ 
+ /* a property as an object (numbers and strings boxed), for binding.c and animation.c; referenced, or NULL */
+@@ -6563,9 +6801,16 @@
+                        const WCHAR *property, struct xvalue *value )
+ {
+     struct xprop prop = {0};
++    const WCHAR *dot, *end;
+ 
+-    lstrcpynW( prop.name, property, ARRAY_SIZE(prop.name) );
+-    state_record( instance, group, target, property );
++    /* "(Owner.Property)", as Setter.Target gives an attached or qualified property */
++    if (property[0] == '(' && (dot = wcschr( property, '.' )) && (end = wcschr( dot, ')' )))
++    {
++        lstrcpynW( prop.owner, property + 1, min( ARRAY_SIZE(prop.owner), dot - property ) );
++        lstrcpynW( prop.name, dot + 1, min( ARRAY_SIZE(prop.name), end - dot ) );
++    }
++    else lstrcpynW( prop.name, property, ARRAY_SIZE(prop.name) );
++    state_record( instance, group, target, prop.name );
+     set_property( NULL, target, &prop, value, SET_STATE );
+ }
+ 
+@@ -6776,7 +7021,7 @@
+     template_go_to_states( instance, &state_name, 1 );
+ }
+ 
+-static void group_go_to_state( struct template_instance *instance, struct bag *group, struct bag *state )
++static void group_apply_state( struct template_instance *instance, struct bag *group, struct bag *state )
+ {
+     struct bag *board, *children, *setters;
+     UINT32 i;
+@@ -6834,6 +7079,24 @@
+     window_invalidate();
+ }
+ 
++/* the group's CurrentState is kept on it, for VisualStateGroup objects (vsm.c), which raise its change events */
++static void group_go_to_state( struct template_instance *instance, struct bag *group, struct bag *state )
++{
++    IInspectable *old = bag_get_object( &group->IInspectable_iface, L"wine.CurrentState" );
++    IInspectable *new = state ? &state->IInspectable_iface : NULL;
++
++    if (old) IInspectable_AddRef( old );
++    if (old != new)
++        vsm_group_state_changed( &group->IInspectable_iface, old, new, instance->templated_parent, FALSE );
++    group_apply_state( instance, group, state );
++    if (old != new)
++    {
++        bag_put_object( &group->IInspectable_iface, L"wine.CurrentState", new );
++        vsm_group_state_changed( &group->IInspectable_iface, old, new, instance->templated_parent, TRUE );
++    }
++    if (old) IInspectable_Release( old );
++}
++
+ /* VisualState.StateTriggers: the state whose active trigger wins is the group's state. A trigger of the app's own
+  * (StateTriggerBase) or a StateTrigger with IsActive wins over an AdaptiveTrigger, then the larger MinWindowWidth,
+  * then MinWindowHeight; a group whose triggers are all inactive leaves the state a trigger put it in. Groups without

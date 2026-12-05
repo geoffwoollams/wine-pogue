@@ -150,6 +150,8 @@ cp -f --no-preserve=mode "$VKD3D_DIR/d3d12.dll" "$VKD3D_DIR/d3d12core.dll" "$SYS
 # Wine PE builds from GE-Proton: windows.storage overrides ours as a native DLL; GE-Proton's wintypes only serves its
 # DataReader, registered to it under another name (uwptool.py WINE_CLASSES), so everything else uses our wintypes
 python3 -I "$REPO/scripts/uwptool.py" native-copy "$WINEDLL_DIR/windows.storage.dll" "$SYS32/windows.storage.dll"
+# ours, under another name, for the classes GE-Proton's leaves as stubs (uwptool.py WINE_CLASSES)
+python3 -I "$REPO/scripts/uwptool.py" native-copy "$WINE_ROOT/lib/wine/x86_64-windows/windows.storage.dll" "$SYS32/uwp-storage.dll"
 python3 -I "$REPO/scripts/uwptool.py" native-copy "$WINEDLL_DIR/wintypes.dll" "$SYS32/uwp-wintypes.dll"
 cp -f --no-preserve=mode "$WINE_ROOT/lib/wine/x86_64-windows/wintypes.dll" "$SYS32/wintypes.dll"   # replaces the native copy older setups made
 cp -f --no-preserve=mode "$DXVK_DXGI" "$SYS32/dxgi.dll"
@@ -170,6 +172,7 @@ if [ "$(python3 -I "$REPO/scripts/uwptool.py" arch "$PKG_DIR")" = x86 ]; then
     done
     cp -f --no-preserve=mode "$VKD3D32/d3d12.dll" "$VKD3D32/d3d12core.dll" "$SYSWOW/"
     python3 -I "$REPO/scripts/uwptool.py" native-copy "$WINEDLL32/windows.storage.dll" "$SYSWOW/windows.storage.dll"
+    python3 -I "$REPO/scripts/uwptool.py" native-copy "$WINE_ROOT/lib/wine/i386-windows/windows.storage.dll" "$SYSWOW/uwp-storage.dll"
     python3 -I "$REPO/scripts/uwptool.py" native-copy "$WINEDLL32/wintypes.dll" "$SYSWOW/uwp-wintypes.dll"
     cp -f --no-preserve=mode "$WINE_ROOT/lib/wine/i386-windows/wintypes.dll" "$SYSWOW/wintypes.dll"
     cp -f --no-preserve=mode "$DXVK32/dxgi.dll" "$DXVK32/d3d11.dll" "$DXVK32/d3d10core.dll" "$SYSWOW/"
