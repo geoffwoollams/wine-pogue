@@ -234,6 +234,8 @@ def transparent(v):
 def same(a, b):
     if a == b: return True
     if transparent(a) and transparent(b) and a[0] == b[0]: return True   # #00000000 and #00FFFFFF draw the same
+    if isinstance(a, tuple) and isinstance(b, tuple) and {a[0], b[0]} == {'Brush', 'Acrylic'}:
+        return a[1] == b[1]   # an AcrylicBrush as its FallbackColor, which Windows draws when acrylic is off
     if isinstance(a, tuple) and isinstance(b, tuple) and a[0] == b[0] == 'FontFamily':
         return a[1].split(',')[0].strip() == b[1].split(',')[0].strip()   # ours may list fallbacks
     if isinstance(a, tuple) and isinstance(b, tuple) and a and b and a[0] == b[0]:
