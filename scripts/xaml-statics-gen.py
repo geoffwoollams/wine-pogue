@@ -49,7 +49,10 @@ MEMBER_HAND = {('IControl', 'Focus'): 'control_focus', ('IControl', 'ApplyTempla
                ('IConnectedAnimationService', 'GetAnimation'): 'connected_get',
                ('IConnectedAnimation', 'TryStart'): 'connected_try_start', ('IConnectedAnimation', 'Cancel'): 'connected_cancel',
                ('IMenuFlyout', 'get_Items'): 'menu_get_items', ('IMenuFlyoutSubItem', 'get_Items'): 'menu_get_items',
-               ('IRichTextBlock', 'Focus'): 'element_focus_member', ('IRichTextBlockOverflow', 'Focus'): 'element_focus_member'}
+               ('IRichTextBlock', 'Focus'): 'element_focus_member', ('IRichTextBlockOverflow', 'Focus'): 'element_focus_member',
+               ('ISettingsFlyout', 'Show'): 'settings_flyout_show',
+               ('ISettingsFlyout', 'ShowIndependent'): 'settings_flyout_show_independent',
+               ('ISettingsFlyout', 'Hide'): 'settings_flyout_hide'}
 # methods whose whole work is a line or two (often accepting what Wine has nothing to do for): the body, with {result}
 # the out parameter, {0}, {1}... the others
 _OK = 'return S_OK;'
@@ -173,7 +176,6 @@ CODE = {
         ('ICalendarViewDayItemChangingEventArgs', 'RegisterUpdateCallback'): _OK,
         ('ICalendarViewDayItemChangingEventArgs', 'RegisterUpdateCallbackWithPhase'): _OK,
         ('ISearchBox', 'SetLocalContentSuggestionSettings'): _OK,
-        ('ISettingsFlyout', 'Show'): _OK, ('ISettingsFlyout', 'ShowIndependent'): _OK, ('ISettingsFlyout', 'Hide'): _OK,
         ('IWebViewBrush', 'Redraw'): _OK, ('IWebViewBrush', 'SetSource'): _OK,
         ('IWebViewPermissionRequest', 'Allow'): _OK, ('IWebViewPermissionRequest', 'Deny'): _OK,
         ('IWebViewPermissionRequest', 'Defer'): _OK,
