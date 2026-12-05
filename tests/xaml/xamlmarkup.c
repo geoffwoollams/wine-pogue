@@ -646,10 +646,22 @@ static void check_template(struct main_page *page)
     check(box.right - box.left > 80 && box.bottom - box.top > 30, "the template is sized by the presenter's padding 16,8 (%ldx%ld)",
           box.right - box.left + 1, box.bottom - box.top + 1);
 
+    check(find_color(0xff00ff, &frame) == 0, "the template's HoverMark (Opacity 0) isn't drawn");
     SendMessageW(hwnd, WM_MOUSEMOVE, 0, MAKELPARAM(cx, cy));
     snapshot();
     check(find_color(0x0b5a0b, &box) > 1500 && find_color(0x107c10, &box) == 0,
           "PointerOver: the state's Setter changes RootGrid.Background to #0B5A0B");
+    {
+        /* magenta at 0.5 over #0B5A0B */
+        int x, y, mark = 0;
+        for (y = 0; y < height; y++) for (x = 0; x < width; x++)
+        {
+            DWORD p = pixels[y * width + x];
+            int r = (p >> 16) & 0xff, g = (p >> 8) & 0xff, b = p & 0xff;
+            if (abs(r - 133) < 8 && abs(g - 45) < 8 && abs(b - 133) < 8) mark++;
+        }
+        check(mark > 80, "PointerOver: a DoubleAnimation shows HoverMark at Opacity 0.5 (%d px)", mark);
+    }
 
     SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(cx, cy));
     snapshot();

@@ -204,7 +204,7 @@ def resolve(e, model, theme, depth=0):
             for c in e:
                 if local(c.tag) == 'SolidColorBrush.Color' and len(c): color = (c[0].text or '').strip()
         color = resolve_text(color, model, theme, depth + 1) if color is not None else None
-        if isinstance(color, tuple) and color[0] == 'Color': color = color[1]
+        if isinstance(color, tuple) and color[0] in ('Color', 'Brush'): color = color[1]   # a brush gives its Color
         elif isinstance(color, str): color = norm_color(color)
         opacity = float(e.get('Opacity', '1'))
         return ('Brush', color, opacity) if opacity != 1 else ('Brush', color)
