@@ -61,10 +61,13 @@ for dll in d3d12 d3d12core; do
     place "$VKD3D_DIR/$dll.dll" "$W64" "$dll.dll"
     if [ "$WIN32" = 1 ]; then place "$VKD3D32_DIR/$dll.dll" "$W32" "$dll.dll"; fi
 done
-# GE-Proton's windows.storage serves in place of ours; its wintypes only for its DataReader, under another name
+# GE-Proton's windows.storage serves in place of ours, ours staying as uwp-storage.dll for the classes GE-Proton's has
+# as stubs (uwptool.py WINE_CLASSES); its wintypes only for its DataReader, under another name
+cp "$W64/windows.storage.dll" "$W64/uwp-storage.dll"
 place "$WINEDLL_DIR/windows.storage.dll" "$W64" windows.storage.dll
 place "$WINEDLL_DIR/wintypes.dll" "$W64" uwp-wintypes.dll
 if [ "$WIN32" = 1 ]; then
+    cp "$W32/windows.storage.dll" "$W32/uwp-storage.dll"
     place "$WINEDLL32_DIR/windows.storage.dll" "$W32" windows.storage.dll
     place "$WINEDLL32_DIR/wintypes.dll" "$W32" uwp-wintypes.dll
 else

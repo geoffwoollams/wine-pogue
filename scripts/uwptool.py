@@ -60,8 +60,12 @@ BLOCKMAP_NS = ("{http://schemas.microsoft.com/appx/2015/blockmap}", "{http://sch
 WINE_CLASSES = {
     "uwp-wintypes.dll": ["Windows.Storage.Streams.DataReader"],
     "windows.storage.dll": ["Windows.Storage.Streams.InMemoryRandomAccessStream"],
+    # ours (setup-prefix.sh): GE-Proton's windows.storage has CreateFromFile and CreateFromUri as stubs (Paint 3D)
+    "uwp-storage.dll": ["Windows.Storage.Streams.RandomAccessStreamReference"],
     # URL query decoding for link activation (Uri.QueryParsed); older prefixes lack the registration
     "iertutil.dll": ["Windows.Foundation.WwwFormUrlDecoder"],
+    # Windows Information Protection, which apps (Paint 3D) look for: absent, as on a personal device
+    "twinapi.appcore.dll": ["Windows.Security.EnterpriseData.ProtectionPolicyManager"],
     # Windows.Security.Credentials: a credential store for the life of the process
     "wpnapps.dll": ["Windows.Security.Credentials.PasswordVault", "Windows.Security.Credentials.PasswordCredential",
                     # motion sensors from a game controller: older prefixes lack the classes added after Accelerometer
