@@ -65,7 +65,8 @@ WINE_CLASSES = {
     # URL query decoding for link activation (Uri.QueryParsed); older prefixes lack the registration
     "iertutil.dll": ["Windows.Foundation.WwwFormUrlDecoder"],
     # Windows Information Protection, which apps (Paint 3D) look for: absent, as on a personal device
-    "twinapi.appcore.dll": ["Windows.Security.EnterpriseData.ProtectionPolicyManager"],
+    "twinapi.appcore.dll": ["Windows.Security.EnterpriseData.ProtectionPolicyManager",
+                            "Windows.Security.EnterpriseData.FileProtectionManager"],
     # Windows.Security.Credentials: a credential store for the life of the process
     "wpnapps.dll": ["Windows.Security.Credentials.PasswordVault", "Windows.Security.Credentials.PasswordCredential",
                     # motion sensors from a game controller: older prefixes lack the classes added after Accelerometer
