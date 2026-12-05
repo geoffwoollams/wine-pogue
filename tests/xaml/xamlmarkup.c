@@ -3254,6 +3254,113 @@ static void check_api_surface(void)
     IInspectable_Release(vm2);
     IInspectable_Release(text);
     IInspectable_Release(panel);
+
+    /* a stretched Path scales its geometry's bounds into its room */
+    {
+        static const struct { const WCHAR *stretch; float w, h; } tests[] =
+        {
+            { L"None", 15, 25 }, { L"Uniform", 50, 100 }, { L"Fill", 100, 100 }, { L"UniformToFill", 100, 100 },
+        };
+        unsigned int i;
+        for (i = 0; i < ARRAYSIZE(tests); i++)
+        {
+            WCHAR markup[256];
+            IInspectable *object;
+            IUIElement *ui;
+            Size avail = { 100, 100 }, desired = { 0, 0 };
+
+            swprintf(markup, ARRAYSIZE(markup), L"<Path xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" "
+                     L"Data=\"M 5,5 L 15,5 L 15,25 Z\" Fill=\"Red\" Stretch=\"%ls\"/>", tests[i].stretch);
+            if (!(object = xaml_load(markup, &hr))) { check(0, "XamlReader.Load of a Path, hr %#lx", hr); continue; }
+            IInspectable_QueryInterface(object, &IID_IUIElement, (void **)&ui);
+            IUIElement_Measure(ui, avail);
+            IUIElement_get_DesiredSize(ui, &desired);
+            check(fabsf(desired.Width - tests[i].w) < 0.5f && fabsf(desired.Height - tests[i].h) < 0.5f,
+                  "Path Stretch=\"%ls\" measures %.0fx%.0f in 100x100 (%.1fx%.1f)", tests[i].stretch, tests[i].w, tests[i].h,
+                  desired.Width, desired.Height);
+            IUIElement_Release(ui);
+            IInspectable_Release(object);
+        }
+    }
+
+    /* Line, Polygon and Polyline are shapes (they were made as plain controls, drawing nothing) */
+    {
+        static const struct { const WCHAR *markup; float w, h; } tests[] =
+        {
+            { L"<Line X1=\"0\" Y1=\"0\" X2=\"40\" Y2=\"10\" Stroke=\"Red\" StrokeThickness=\"2\"", 41, 11 },
+            { L"<Polygon Points=\"0,0 30,0 30,20\" Fill=\"Red\"", 30, 20 },
+            { L"<Polyline Points=\"10,10 30,10 30,20\" Stroke=\"Red\" StrokeThickness=\"0\" Stretch=\"Fill\"", 100, 100 },
+        };
+        static const GUID IID_ILine_ = {0x46a5433d,0x4ffb,0x48df,{0x87,0x32,0x4e,0x15,0xc8,0x34,0x81,0x6b}};
+        static const GUID IID_IPolygon_ = {0xe3755c19,0x2e4d,0x4bcc,{0x8d,0x34,0x86,0x87,0x19,0x57,0xfa,0x01}};
+        static const GUID IID_IVector_Point_ = {0xc0d513a9,0xec4a,0x5a5d,{0xb6,0xd5,0xb7,0x07,0xde,0xfd,0xb9,0xf7}};
+        IInspectable *object;
+        void **iface, **points;
+        unsigned int i;
+
+        for (i = 0; i < ARRAYSIZE(tests); i++)
+        {
+            WCHAR markup[256];
+            IUIElement *ui;
+            Size avail = { 100, 100 }, desired = { 0, 0 };
+
+            swprintf(markup, ARRAYSIZE(markup), L"%ls xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\"/>",
+                     tests[i].markup);
+            if (!(object = xaml_load(markup, &hr))) { check(0, "XamlReader.Load of %ls, hr %#lx", tests[i].markup, hr); continue; }
+            IInspectable_QueryInterface(object, &IID_IUIElement, (void **)&ui);
+            IUIElement_Measure(ui, avail);
+            IUIElement_get_DesiredSize(ui, &desired);
+            check(fabsf(desired.Width - tests[i].w) < 0.5f && fabsf(desired.Height - tests[i].h) < 0.5f,
+                  "%ls/> measures %.0fx%.0f (%.1fx%.1f)", tests[i].markup, tests[i].w, tests[i].h, desired.Width, desired.Height);
+            IUIElement_Release(ui);
+            IInspectable_Release(object);
+        }
+
+        if ((object = activate(L"Windows.UI.Xaml.Shapes.Line")))
+        {
+            double x2 = 0;
+            hr = IInspectable_QueryInterface(object, &IID_ILine_, (void **)&iface);
+            check(hr == S_OK, "a Line has ILine, hr %#lx", hr);
+            if (hr == S_OK)
+            {
+                ((HRESULT (WINAPI *)(void *, double))(*(void ***)iface)[11])(iface, 25);
+                ((HRESULT (WINAPI *)(void *, double *))(*(void ***)iface)[10])(iface, &x2);
+                check(x2 == 25, "ILine.X2 keeps its value (%f)", x2);
+                IUnknown_Release((IUnknown *)iface);
+            }
+            IInspectable_Release(object);
+        }
+        if ((object = activate(L"Windows.UI.Xaml.Shapes.Polygon")))
+        {
+            hr = IInspectable_QueryInterface(object, &IID_IPolygon_, (void **)&iface);
+            check(hr == S_OK, "a Polygon has IPolygon, hr %#lx", hr);
+            if (hr == S_OK)
+            {
+                points = NULL;
+                hr = ((HRESULT (WINAPI *)(void *, void ***))(*(void ***)iface)[8])(iface, &points);
+                check(hr == S_OK && points, "Polygon.Points is a collection, hr %#lx", hr);
+                if (points)
+                {
+                    Point p = { 3, 4 }, q = { 0, 0 };
+                    UINT32 size = 0;
+                    void *vector = NULL;
+                    IUnknown_QueryInterface((IUnknown *)points, &IID_IVector_Point_, &vector);
+                    check(vector != NULL, "an IVector<Point>");
+                    if (vector)
+                    {
+                        ((HRESULT (WINAPI *)(void *, Point))(*(void ***)vector)[13])(vector, p);   /* Append */
+                        ((HRESULT (WINAPI *)(void *, UINT32 *))(*(void ***)vector)[7])(vector, &size);
+                        ((HRESULT (WINAPI *)(void *, UINT32, Point *))(*(void ***)vector)[6])(vector, 0, &q);
+                        check(size == 1 && q.X == 3 && q.Y == 4, "Points.Append adds the point (%u, %.0f,%.0f)", size, q.X, q.Y);
+                        IUnknown_Release((IUnknown *)vector);
+                    }
+                    IUnknown_Release((IUnknown *)points);
+                }
+                IUnknown_Release((IUnknown *)iface);
+            }
+            IInspectable_Release(object);
+        }
+    }
 }
 
 static void check_microsoft_xbf(const WCHAR *file, const WCHAR *component_class)
