@@ -2,7 +2,8 @@
 # Runs the XAML test apps (xamlhello: milestone 1, xamllayout: milestone 2, xamlmarkup: milestones 3-4) in a throwaway Wine
 # prefix (never the shared one), removed afterwards unless given: tests/xaml/run.sh [keep-prefix-dir]
 # Opens a 1280x720 window for a few seconds. Exit status 0 means every check passed.
-# XAML_MS_XBF_DIR=dir also loads Microsoft's compiler-made .xbf test files from dir.
+# XAML_MS_XBF_DIR=dir also loads Microsoft's compiler-made .xbf test files from dir; XAML_WINDOWS_XBF_DIR=dir
+# (build/compare/xbf after scripts/xaml-compare.py) loads Windows' own theme resources and default styles.
 set -uo pipefail
 source "$(dirname "$0")/../../scripts/common.sh"
 [ -x "$WINE_ROOT/bin/wine" ] || die "patched Wine not found in $WINE_ROOT"
@@ -19,6 +20,8 @@ cp "$BUILD"/tests/xaml/*.xaml .
 cp "$BUILD"/tests/xaml/*.png .
 # optional: Microsoft's compiler-made test files (microsoft-ui-xaml, dxaml/test/resources/res/...), to check the reader
 if [ -n "${XAML_MS_XBF_DIR:-}" ]; then mkdir -p ms; cp "$XAML_MS_XBF_DIR"/*.xbf ms/; fi
+# optional: Windows' own theme resources and default styles, as scripts/xaml-compare.py extracts them (build/compare/xbf)
+if [ -n "${XAML_WINDOWS_XBF_DIR:-}" ]; then mkdir -p windows; cp "$XAML_WINDOWS_XBF_DIR"/*.xbf windows/; fi
 for t in xamlhello xamllayout xamlmarkup xamlink; do
     info "$t"
     cp "$BUILD/tests/xaml/$t.exe" .

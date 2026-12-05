@@ -661,12 +661,15 @@ static void check_template(struct main_page *page)
     SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(cx, cy));
     snapshot();
     check(find_color(0xffd700, &frame) == 0 && find_color(0x0b5a0b, &box) > 1500,
-          "back to PointerOver: the Pressed values are restored (border transparent) and the hover colour is back");
+          "back to PointerOver: the Pressed values are restored (border transparent) and the hover colour is back"
+          " (gold %d, hover %d, pressed %d, normal %d)", find_color(0xffd700, &frame), find_color(0x0b5a0b, &box),
+          find_color(0x052e05, &box), find_color(0x107c10, &box));
 
     SendMessageW(hwnd, WM_MOUSEMOVE, 0, MAKELPARAM(cx, cy - 200 > 0 ? 5 : 5));
     SendMessageW(hwnd, WM_MOUSELEAVE, 0, 0);
     snapshot();
-    check(find_color(0x107c10, &box) > 1500 && find_color(0x0b5a0b, &box) == 0, "Normal again: the original background is restored");
+    check(find_color(0x107c10, &box) > 1500 && find_color(0x0b5a0b, &box) == 0, "Normal again: the original background is restored"
+          " (normal %d, hover %d, pressed %d)", find_color(0x107c10, &box), find_color(0x0b5a0b, &box), find_color(0x052e05, &box));
 }
 
 /* milestone 4 part 3: ToggleButton, CheckBox, RadioButton, live TemplateBinding and WinUI resource keys */
@@ -3131,6 +3134,122 @@ static void check_microsoft_xbf(const WCHAR *file, const WCHAR *component_class)
     IInspectable_Release(component);
 }
 
+/* a value in a resource dictionary's map, or NULL */
+static IInspectable *dictionary_value(IInspectable *dictionary, const WCHAR *name)
+{
+    IMap_IInspectable_IInspectable *map;
+    IPropertyValueStatics *pv;
+    IInspectable *key, *value = NULL;
+    HSTRING s;
+
+    if (FAILED(IInspectable_QueryInterface(dictionary, &IID_IMap_IInspectable_IInspectable, (void **)&map))) return NULL;
+    pv = get_factory(L"Windows.Foundation.PropertyValue", &IID_IPropertyValueStatics);
+    s = hs(name);
+    IPropertyValueStatics_CreateString(pv, s, &key);
+    WindowsDeleteString(s);
+    if (FAILED(IMap_IInspectable_IInspectable_Lookup(map, key, &value))) value = NULL;
+    IInspectable_Release(key);
+    IPropertyValueStatics_Release(pv);
+    IMap_IInspectable_IInspectable_Release(map);
+    return value;
+}
+
+static unsigned int dictionary_size(IInspectable *dictionary)
+{
+    IMap_IInspectable_IInspectable *map;
+    unsigned int size = 0;
+
+    if (FAILED(IInspectable_QueryInterface(dictionary, &IID_IMap_IInspectable_IInspectable, (void **)&map))) return 0;
+    IMap_IInspectable_IInspectable_get_Size(map, &size);
+    IMap_IInspectable_IInspectable_Release(map);
+    return size;
+}
+
+static UINT32 brush_argb(IInspectable *object)
+{
+    ISolidColorBrush *brush;
+    Color c = {0};
+
+    if (!object || FAILED(IInspectable_QueryInterface(object, &IID_ISolidColorBrush, (void **)&brush))) return 0x12345678;
+    ISolidColorBrush_get_Color(brush, &c);
+    ISolidColorBrush_Release(brush);
+    return ((UINT32)c.A << 24) | (c.R << 16) | (c.G << 8) | c.B;
+}
+
+/* Windows' own theme dictionaries and default styles (Windows.UI.Xaml.Resources.<version>.dll's THEMERESOURCES.XBF and
+ * STYLES.XBF, extracted by scripts/xaml-compare.py into windows\\ by run.sh when XAML_WINDOWS_XBF_DIR is set): the
+ * largest compiled markup there is, read by our reader */
+static void check_windows_xbf(void)
+{
+    IActivationFactory *factory;
+    IInspectable *dict, *light, *dark, *value;
+    IResourceDictionary *rd;
+    IMap_IInspectable_IInspectable *themes;
+    HRESULT hr;
+
+    if (GetFileAttributesW(L"windows\\21h1-themeresources.xbf") == INVALID_FILE_ATTRIBUTES)
+    {
+        printf("skipped: Windows' theme resources (not present)\n");
+        return;
+    }
+    factory = get_factory(L"Windows.UI.Xaml.ResourceDictionary", &IID_IActivationFactory);
+    IActivationFactory_ActivateInstance(factory, &dict);
+    hr = load_component(dict, L"ms-appx:///windows/21h1-themeresources.xaml");
+    check(hr == S_OK, "Windows' THEMERESOURCES.XBF (21h1) loads, hr %#lx", hr);
+    IInspectable_QueryInterface(dict, &IID_IResourceDictionary, (void **)&rd);
+    IResourceDictionary_get_ThemeDictionaries(rd, &themes);
+    light = dark = NULL;
+    if (themes)
+    {
+        IPropertyValueStatics *pv = get_factory(L"Windows.Foundation.PropertyValue", &IID_IPropertyValueStatics);
+        IInspectable *key;
+        HSTRING s;
+        unsigned int n = 0;
+
+        IMap_IInspectable_IInspectable_get_Size(themes, &n);
+        check(n == 3, "it has the Default, Light and HighContrast theme dictionaries (%u)", n);
+        s = hs(L"Light");
+        IPropertyValueStatics_CreateString(pv, s, &key);
+        WindowsDeleteString(s);
+        IMap_IInspectable_IInspectable_Lookup(themes, key, &light);
+        IInspectable_Release(key);
+        s = hs(L"Default");
+        IPropertyValueStatics_CreateString(pv, s, &key);
+        WindowsDeleteString(s);
+        IMap_IInspectable_IInspectable_Lookup(themes, key, &dark);
+        IInspectable_Release(key);
+        IPropertyValueStatics_Release(pv);
+        IMap_IInspectable_IInspectable_Release(themes);
+    }
+    check(light && dictionary_size(light) > 1900, "Light has its %u resources", light ? dictionary_size(light) : 0);
+    if (light)
+    {
+        value = dictionary_value(light, L"SystemControlForegroundBaseHighBrush");
+        check(brush_argb(value) == 0xff000000, "Light SystemControlForegroundBaseHighBrush is #FF000000 (%#x)", brush_argb(value));
+        if (value) IInspectable_Release(value);
+        value = dictionary_value(light, L"ButtonBackground");   /* a StaticResource alias */
+        check(brush_argb(value) == 0x33000000, "Light ButtonBackground is #33000000 (%#x)", brush_argb(value));
+        if (value) IInspectable_Release(value);
+        IInspectable_Release(light);
+    }
+    if (dark)
+    {
+        value = dictionary_value(dark, L"ApplicationForegroundThemeBrush");
+        check(brush_argb(value) == 0xdeffffff, "Default (dark) ApplicationForegroundThemeBrush is #DEFFFFFF (%#x)", brush_argb(value));
+        if (value) IInspectable_Release(value);
+        IInspectable_Release(dark);
+    }
+    IResourceDictionary_Release(rd);
+    IInspectable_Release(dict);
+
+    IActivationFactory_ActivateInstance(factory, &dict);
+    hr = load_component(dict, L"ms-appx:///windows/21h1-styles.xaml");
+    check(hr == S_OK, "Windows' STYLES.XBF (21h1) loads, hr %#lx", hr);
+    check(dictionary_size(dict) == 105, "it has the 105 implicit default styles (%u)", dictionary_size(dict));
+    IInspectable_Release(dict);
+    IActivationFactory_Release(factory);
+}
+
 static void CALLBACK verify(HWND unused, UINT msg, UINT_PTR id, DWORD time)
 {
     IApplicationStatics *app_statics;
@@ -3238,6 +3357,7 @@ static void CALLBACK verify(HWND unused, UINT msg, UINT_PTR id, DWORD time)
     check_microsoft_xbf(L"XbfVsmTest.v2.1", L"Windows.UI.Xaml.Controls.Page");
     check_microsoft_xbf(L"XbfResourceDictionaryTest.v2.1", L"Windows.UI.Xaml.ResourceDictionary");
     check_microsoft_xbf(L"XbfStyleTest.v2.1", L"Windows.UI.Xaml.ResourceDictionary");
+    check_windows_xbf();
 
 done:
     printf("exiting\n");
