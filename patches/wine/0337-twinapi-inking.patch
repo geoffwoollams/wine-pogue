@@ -1,0 +1,4831 @@
+Subject: twinapi.appcore: Windows.UI.Input.Inking data model.
+
+InkStroke, InkStrokeBuilder, InkStrokeContainer, InkManager, InkRecognizerContainer, InkStrokeRenderingSegment,
+InkDrawingAttributesPencilProperties, InkModelerAttributes and PenAndInkSettings weren't there, and
+InkDrawingAttributes was a plain property holder starting out transparent and zero-sized. Drawing attributes now
+start as on Windows (black, 2x2 circle tip, fit to curve; CreateForPencil makes a pencil with its opacity). Strokes are
+built from pointer points (BeginStroke/AppendToStroke/EndStroke), point lists or InkPoints, with bounds that include the
+pen, Bézier rendering segments through the points, ink points, point transform, id, times and pointer id. The container
+adds, lists, finds, selects (by line or lasso), moves, deletes, copies and pastes strokes (a clipboard inside the
+process) and saves and loads them on a thread of their own: in wine-uwp's own format, inside a 1x1 GIF for
+GifWithEmbeddedIsf, so ink saved by Windows can't be loaded. InkManager draws, erases and lasso-selects from
+ProcessPointerDown/Update/Up. No handwriting recognizer is installed: there are none to list and recognition finds
+nothing. The namespace's interfaces are in the new windows.ui.input.inking.idl (made by winmd2idl.py).
+
+diff --git a/dlls/twinapi.appcore/ink.c b/dlls/twinapi.appcore/ink.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/twinapi.appcore/ink.c
+@@ -0,0 +1,3556 @@
++/*
++ * Windows.UI.Input.Inking: drawing attributes, strokes, the stroke builder and container, InkManager
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <math.h>
++#define WIDL_using_Windows_Foundation
++#define WIDL_using_Windows_Foundation_Collections
++#define WIDL_using_Windows_Foundation_Numerics
++#define WIDL_using_Windows_Storage_Streams
++#define WIDL_using_Windows_UI
++#define WIDL_using_Windows_UI_Input
++#define WIDL_using_Windows_UI_Input_Inking
++#include "private.h"
++#include "roapi.h"
++#include "robuffer.h"
++#include "windows.foundation.numerics.h"
++#include "windows.storage.streams.h"
++#include "windows.ui.xaml.h"
++#include "initguid.h"
++#include "windows.ui.input.inking.h"
++#include "wine/iid_once.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
++
++/* The ink data model, as on Windows without a handwriting recognizer: strokes are built from pointer points or
++ * point lists, kept, selected, moved, erased, copied and pasted within the process, saved and loaded. Saved ink
++ * is in wine-uwp's own format (inside a GIF for GifWithEmbeddedIsf, so the file is still a picture): ink saved by
++ * Windows can't be loaded. No recognizer is installed, so recognition finds nothing. */
++
++static const GUID IID_IBufferByteAccess_ink =
++    { 0x905a0fef, 0xbc53, 0x11df, { 0x8c, 0x49, 0x00, 0x1e, 0x4f, 0xc6, 0x86, 0xda } };
++
++static HRESULT activation_factory( const WCHAR *name, const GUID *iid, void **out )
++{
++    HSTRING str;
++    HRESULT hr;
++
++    if (FAILED(hr = WindowsCreateString( name, wcslen( name ), &str ))) return hr;
++    hr = RoGetActivationFactory( str, iid, out );
++    WindowsDeleteString( str );
++    return hr;
++}
++
++static HRESULT view_from_objects( const struct vector_iids *iids, IInspectable **items, UINT32 count, void **out )
++{
++    IVector_IInspectable *vector;
++    HRESULT hr;
++    UINT32 i;
++
++    *out = NULL;
++    if (FAILED(hr = object_vector_create( iids, (void **)&vector ))) return hr;
++    for (i = 0; i < count && SUCCEEDED(hr); i++) hr = IVector_IInspectable_Append( vector, items[i] );
++    if (SUCCEEDED(hr)) hr = IVector_IInspectable_GetView( vector, (IVectorView_IInspectable **)out );
++    IVector_IInspectable_Release( vector );
++    return hr;
++}
++
++static const struct vector_iids stroke_iids =
++{
++    .iterable = &IID_IIterable_InkStroke,
++    .iterator = &IID_IIterator_InkStroke,
++    .vector = &IID_IVector_InkStroke,
++    .view = &IID_IVectorView_InkStroke,
++};
++
++static const struct vector_iids segment_iids =
++{
++    .iterable = &IID_IIterable_InkStrokeRenderingSegment,
++    .iterator = &IID_IIterator_InkStrokeRenderingSegment,
++    .vector = &IID_IVector_InkStrokeRenderingSegment,
++    .view = &IID_IVectorView_InkStrokeRenderingSegment,
++};
++
++static const struct vector_iids point_iids =
++{
++    .iterable = &IID_IIterable_InkPoint,
++    .iterator = &IID_IIterator_InkPoint,
++    .vector = &IID_IVector_InkPoint,
++    .view = &IID_IVectorView_InkPoint,
++};
++
++static const struct vector_iids result_iids =
++{
++    .iterable = &IID_IIterable_InkRecognitionResult,
++    .iterator = &IID_IIterator_InkRecognitionResult,
++    .vector = &IID_IVector_InkRecognitionResult,
++    .view = &IID_IVectorView_InkRecognitionResult,
++};
++
++static const struct vector_iids recognizer_iids =
++{
++    .iterable = &IID_IIterable_InkRecognizer,
++    .iterator = &IID_IIterator_InkRecognizer,
++    .vector = &IID_IVector_InkRecognizer,
++    .view = &IID_IVectorView_InkRecognizer,
++};
++
++static const Matrix3x2 identity = { 1, 0, 0, 1, 0, 0 };
++
++static Point transform_point( const Matrix3x2 *m, Point p )
++{
++    Point r;
++    r.X = p.X * m->M11 + p.Y * m->M21 + m->M31;
++    r.Y = p.X * m->M12 + p.Y * m->M22 + m->M32;
++    return r;
++}
++
++static Rect rect_union( Rect a, Rect b )
++{
++    FLOAT left, top, right, bottom;
++
++    if (a.Width <= 0 && a.Height <= 0 && !a.X && !a.Y) return b;
++    if (b.Width <= 0 && b.Height <= 0 && !b.X && !b.Y) return a;
++    left = min( a.X, b.X );
++    top = min( a.Y, b.Y );
++    right = max( a.X + a.Width, b.X + b.Width );
++    bottom = max( a.Y + a.Height, b.Y + b.Height );
++    a.X = left;
++    a.Y = top;
++    a.Width = right - left;
++    a.Height = bottom - top;
++    return a;
++}
++
++/* ---- events ---- */
++
++#define MAX_HANDLERS 16
++
++struct event_list
++{
++    IUnknown *handlers[MAX_HANDLERS];
++};
++
++/* the completed handler of any IAsyncOperation / IAsyncAction: Invoke( handler, operation, status ) */
++struct completed_handler
++{
++    const struct
++    {
++        void *QueryInterface, *AddRef;
++        ULONG (WINAPI *Release)( struct completed_handler *iface );
++        HRESULT (WINAPI *Invoke)( struct completed_handler *iface, IInspectable *operation, AsyncStatus status );
++    } *lpVtbl;
++};
++
++/* ---- InkDrawingAttributes ---- */
++
++struct modeler
++{
++    IInkModelerAttributes IInkModelerAttributes_iface;
++    IInkModelerAttributes2 IInkModelerAttributes2_iface;
++    LONG ref;
++    TimeSpan prediction;
++    FLOAT scaling;
++    boolean velocity_pressure;
++};
++
++struct attrs
++{
++    IInkDrawingAttributes IInkDrawingAttributes_iface;
++    IInkDrawingAttributes2 IInkDrawingAttributes2_iface;
++    IInkDrawingAttributes3 IInkDrawingAttributes3_iface;
++    IInkDrawingAttributes4 IInkDrawingAttributes4_iface;
++    IInkDrawingAttributes5 IInkDrawingAttributes5_iface;
++    IInkDrawingAttributesPencilProperties IInkDrawingAttributesPencilProperties_iface;   /* its own object for apps */
++    LONG ref;
++    Color color;
++    PenTipShape tip;
++    Size size;
++    boolean ignore_pressure;
++    boolean fit_to_curve;
++    boolean highlighter;
++    boolean ignore_tilt;
++    Matrix3x2 tip_transform;
++    InkDrawingAttributesKind kind;
++    DOUBLE pencil_opacity;
++    struct modeler *modeler;
++};
++
++static const IInkDrawingAttributesVtbl attrs_vtbl;
++
++static inline struct attrs *impl_from_IInkDrawingAttributes( IInkDrawingAttributes *iface )
++{
++    return CONTAINING_RECORD( iface, struct attrs, IInkDrawingAttributes_iface );
++}
++
++static inline struct modeler *impl_from_IInkModelerAttributes( IInkModelerAttributes *iface )
++{
++    return CONTAINING_RECORD( iface, struct modeler, IInkModelerAttributes_iface );
++}
++
++static HRESULT WINAPI modeler_QueryInterface( IInkModelerAttributes *iface, REFIID iid, void **out )
++{
++    struct modeler *impl = impl_from_IInkModelerAttributes( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IInkModelerAttributes ))
++        *out = &impl->IInkModelerAttributes_iface;
++    else if (IsEqualGUID( iid, &IID_IInkModelerAttributes2 ))
++        *out = &impl->IInkModelerAttributes2_iface;
++    else
++    {
++        if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IInspectable_AddRef( (IInspectable *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI modeler_AddRef( IInkModelerAttributes *iface )
++{
++    return InterlockedIncrement( &impl_from_IInkModelerAttributes( iface )->ref );
++}
++
++static ULONG WINAPI modeler_Release( IInkModelerAttributes *iface )
++{
++    struct modeler *impl = impl_from_IInkModelerAttributes( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref) free( impl );
++    return ref;
++}
++
++static HRESULT WINAPI modeler_GetIids( IInkModelerAttributes *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI modeler_GetRuntimeClassName( IInkModelerAttributes *iface, HSTRING *name )
++{
++    return WindowsCreateString( RuntimeClass_Windows_UI_Input_Inking_InkModelerAttributes,
++                                wcslen( RuntimeClass_Windows_UI_Input_Inking_InkModelerAttributes ), name );
++}
++
++static HRESULT WINAPI modeler_GetTrustLevel( IInkModelerAttributes *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI modeler_get_PredictionTime( IInkModelerAttributes *iface, TimeSpan *value )
++{
++    *value = impl_from_IInkModelerAttributes( iface )->prediction;
++    return S_OK;
++}
++
++static HRESULT WINAPI modeler_put_PredictionTime( IInkModelerAttributes *iface, TimeSpan value )
++{
++    if (value.Duration < 0 || value.Duration > 200000) return E_INVALIDARG;   /* 0 to 20 ms */
++    impl_from_IInkModelerAttributes( iface )->prediction = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI modeler_get_ScalingFactor( IInkModelerAttributes *iface, FLOAT *value )
++{
++    *value = impl_from_IInkModelerAttributes( iface )->scaling;
++    return S_OK;
++}
++
++static HRESULT WINAPI modeler_put_ScalingFactor( IInkModelerAttributes *iface, FLOAT value )
++{
++    if (!(value > 0)) return E_INVALIDARG;
++    impl_from_IInkModelerAttributes( iface )->scaling = value;
++    return S_OK;
++}
++
++static const IInkModelerAttributesVtbl modeler_vtbl =
++{
++    modeler_QueryInterface,
++    modeler_AddRef,
++    modeler_Release,
++    modeler_GetIids,
++    modeler_GetRuntimeClassName,
++    modeler_GetTrustLevel,
++    modeler_get_PredictionTime,
++    modeler_put_PredictionTime,
++    modeler_get_ScalingFactor,
++    modeler_put_ScalingFactor,
++};
++
++DEFINE_IINSPECTABLE( modeler2, IInkModelerAttributes2, struct modeler, IInkModelerAttributes_iface )
++
++static HRESULT WINAPI modeler2_get_UseVelocityBasedPressure( IInkModelerAttributes2 *iface, boolean *value )
++{
++    *value = impl_from_IInkModelerAttributes2( iface )->velocity_pressure;
++    return S_OK;
++}
++
++static HRESULT WINAPI modeler2_put_UseVelocityBasedPressure( IInkModelerAttributes2 *iface, boolean value )
++{
++    impl_from_IInkModelerAttributes2( iface )->velocity_pressure = value;
++    return S_OK;
++}
++
++static const IInkModelerAttributes2Vtbl modeler2_vtbl =
++{
++    modeler2_QueryInterface,
++    modeler2_AddRef,
++    modeler2_Release,
++    modeler2_GetIids,
++    modeler2_GetRuntimeClassName,
++    modeler2_GetTrustLevel,
++    modeler2_get_UseVelocityBasedPressure,
++    modeler2_put_UseVelocityBasedPressure,
++};
++
++static struct modeler *modeler_create( const struct modeler *from )
++{
++    struct modeler *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return NULL;
++    impl->IInkModelerAttributes_iface.lpVtbl = &modeler_vtbl;
++    impl->IInkModelerAttributes2_iface.lpVtbl = &modeler2_vtbl;
++    impl->ref = 1;
++    impl->prediction.Duration = 150000;   /* 15 ms */
++    impl->scaling = 1.0f;
++    if (from)
++    {
++        impl->prediction = from->prediction;
++        impl->scaling = from->scaling;
++        impl->velocity_pressure = from->velocity_pressure;
++    }
++    return impl;
++}
++
++static HRESULT WINAPI attrs_QueryInterface( IInkDrawingAttributes *iface, REFIID iid, void **out )
++{
++    struct attrs *impl = impl_from_IInkDrawingAttributes( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IInkDrawingAttributes ))
++        *out = &impl->IInkDrawingAttributes_iface;
++    else if (IsEqualGUID( iid, &IID_IInkDrawingAttributes2 )) *out = &impl->IInkDrawingAttributes2_iface;
++    else if (IsEqualGUID( iid, &IID_IInkDrawingAttributes3 )) *out = &impl->IInkDrawingAttributes3_iface;
++    else if (IsEqualGUID( iid, &IID_IInkDrawingAttributes4 )) *out = &impl->IInkDrawingAttributes4_iface;
++    else if (IsEqualGUID( iid, &IID_IInkDrawingAttributes5 )) *out = &impl->IInkDrawingAttributes5_iface;
++    else
++    {
++        if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IInspectable_AddRef( (IInspectable *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI attrs_AddRef( IInkDrawingAttributes *iface )
++{
++    return InterlockedIncrement( &impl_from_IInkDrawingAttributes( iface )->ref );
++}
++
++static ULONG WINAPI attrs_Release( IInkDrawingAttributes *iface )
++{
++    struct attrs *impl = impl_from_IInkDrawingAttributes( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        if (impl->modeler) IInkModelerAttributes_Release( &impl->modeler->IInkModelerAttributes_iface );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI attrs_GetIids( IInkDrawingAttributes *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI attrs_GetRuntimeClassName( IInkDrawingAttributes *iface, HSTRING *name )
++{
++    return WindowsCreateString( RuntimeClass_Windows_UI_Input_Inking_InkDrawingAttributes,
++                                wcslen( RuntimeClass_Windows_UI_Input_Inking_InkDrawingAttributes ), name );
++}
++
++static HRESULT WINAPI attrs_GetTrustLevel( IInkDrawingAttributes *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI attrs_get_Color( IInkDrawingAttributes *iface, Color *value )
++{
++    *value = impl_from_IInkDrawingAttributes( iface )->color;
++    return S_OK;
++}
++
++static HRESULT WINAPI attrs_put_Color( IInkDrawingAttributes *iface, Color value )
++{
++    impl_from_IInkDrawingAttributes( iface )->color = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI attrs_get_PenTip( IInkDrawingAttributes *iface, PenTipShape *value )
++{
++    *value = impl_from_IInkDrawingAttributes( iface )->tip;
++    return S_OK;
++}
++
++static HRESULT WINAPI attrs_put_PenTip( IInkDrawingAttributes *iface, PenTipShape value )
++{
++    impl_from_IInkDrawingAttributes( iface )->tip = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI attrs_get_Size( IInkDrawingAttributes *iface, Size *value )
++{
++    *value = impl_from_IInkDrawingAttributes( iface )->size;
++    return S_OK;
++}
++
++static HRESULT WINAPI attrs_put_Size( IInkDrawingAttributes *iface, Size value )
++{
++    if (!(value.Width >= 0) || !(value.Height >= 0)) return E_INVALIDARG;
++    impl_from_IInkDrawingAttributes( iface )->size = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI attrs_get_IgnorePressure( IInkDrawingAttributes *iface, boolean *value )
++{
++    *value = impl_from_IInkDrawingAttributes( iface )->ignore_pressure;
++    return S_OK;
++}
++
++static HRESULT WINAPI attrs_put_IgnorePressure( IInkDrawingAttributes *iface, boolean value )
++{
++    impl_from_IInkDrawingAttributes( iface )->ignore_pressure = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI attrs_get_FitToCurve( IInkDrawingAttributes *iface, boolean *value )
++{
++    *value = impl_from_IInkDrawingAttributes( iface )->fit_to_curve;
++    return S_OK;
++}
++
++static HRESULT WINAPI attrs_put_FitToCurve( IInkDrawingAttributes *iface, boolean value )
++{
++    impl_from_IInkDrawingAttributes( iface )->fit_to_curve = value;
++    return S_OK;
++}
++
++static const IInkDrawingAttributesVtbl attrs_vtbl =
++{
++    attrs_QueryInterface,
++    attrs_AddRef,
++    attrs_Release,
++    attrs_GetIids,
++    attrs_GetRuntimeClassName,
++    attrs_GetTrustLevel,
++    attrs_get_Color,
++    attrs_put_Color,
++    attrs_get_PenTip,
++    attrs_put_PenTip,
++    attrs_get_Size,
++    attrs_put_Size,
++    attrs_get_IgnorePressure,
++    attrs_put_IgnorePressure,
++    attrs_get_FitToCurve,
++    attrs_put_FitToCurve,
++};
++
++DEFINE_IINSPECTABLE( attrs2, IInkDrawingAttributes2, struct attrs, IInkDrawingAttributes_iface )
++
++static HRESULT WINAPI attrs2_get_PenTipTransform( IInkDrawingAttributes2 *iface, Matrix3x2 *value )
++{
++    *value = impl_from_IInkDrawingAttributes2( iface )->tip_transform;
++    return S_OK;
++}
++
++static HRESULT WINAPI attrs2_put_PenTipTransform( IInkDrawingAttributes2 *iface, Matrix3x2 value )
++{
++    impl_from_IInkDrawingAttributes2( iface )->tip_transform = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI attrs2_get_DrawAsHighlighter( IInkDrawingAttributes2 *iface, boolean *value )
++{
++    *value = impl_from_IInkDrawingAttributes2( iface )->highlighter;
++    return S_OK;
++}
++
++static HRESULT WINAPI attrs2_put_DrawAsHighlighter( IInkDrawingAttributes2 *iface, boolean value )
++{
++    impl_from_IInkDrawingAttributes2( iface )->highlighter = value;
++    return S_OK;
++}
++
++static const IInkDrawingAttributes2Vtbl attrs2_vtbl =
++{
++    attrs2_QueryInterface,
++    attrs2_AddRef,
++    attrs2_Release,
++    attrs2_GetIids,
++    attrs2_GetRuntimeClassName,
++    attrs2_GetTrustLevel,
++    attrs2_get_PenTipTransform,
++    attrs2_put_PenTipTransform,
++    attrs2_get_DrawAsHighlighter,
++    attrs2_put_DrawAsHighlighter,
++};
++
++DEFINE_IINSPECTABLE( attrs3, IInkDrawingAttributes3, struct attrs, IInkDrawingAttributes_iface )
++
++static HRESULT WINAPI attrs3_get_Kind( IInkDrawingAttributes3 *iface, InkDrawingAttributesKind *value )
++{
++    *value = impl_from_IInkDrawingAttributes3( iface )->kind;
++    return S_OK;
++}
++
++static HRESULT WINAPI attrs3_get_PencilProperties( IInkDrawingAttributes3 *iface, IInkDrawingAttributesPencilProperties **value )
++{
++    struct attrs *impl = impl_from_IInkDrawingAttributes3( iface );
++
++    *value = NULL;
++    if (impl->kind != InkDrawingAttributesKind_Pencil) return S_OK;   /* null for a pen */
++    *value = &impl->IInkDrawingAttributesPencilProperties_iface;
++    IInkDrawingAttributesPencilProperties_AddRef( *value );
++    return S_OK;
++}
++
++static const IInkDrawingAttributes3Vtbl attrs3_vtbl =
++{
++    attrs3_QueryInterface,
++    attrs3_AddRef,
++    attrs3_Release,
++    attrs3_GetIids,
++    attrs3_GetRuntimeClassName,
++    attrs3_GetTrustLevel,
++    attrs3_get_Kind,
++    attrs3_get_PencilProperties,
++};
++
++DEFINE_IINSPECTABLE( attrs4, IInkDrawingAttributes4, struct attrs, IInkDrawingAttributes_iface )
++
++static HRESULT WINAPI attrs4_get_IgnoreTilt( IInkDrawingAttributes4 *iface, boolean *value )
++{
++    *value = impl_from_IInkDrawingAttributes4( iface )->ignore_tilt;
++    return S_OK;
++}
++
++static HRESULT WINAPI attrs4_put_IgnoreTilt( IInkDrawingAttributes4 *iface, boolean value )
++{
++    impl_from_IInkDrawingAttributes4( iface )->ignore_tilt = value;
++    return S_OK;
++}
++
++static const IInkDrawingAttributes4Vtbl attrs4_vtbl =
++{
++    attrs4_QueryInterface,
++    attrs4_AddRef,
++    attrs4_Release,
++    attrs4_GetIids,
++    attrs4_GetRuntimeClassName,
++    attrs4_GetTrustLevel,
++    attrs4_get_IgnoreTilt,
++    attrs4_put_IgnoreTilt,
++};
++
++DEFINE_IINSPECTABLE( attrs5, IInkDrawingAttributes5, struct attrs, IInkDrawingAttributes_iface )
++
++static HRESULT WINAPI attrs5_get_ModelerAttributes( IInkDrawingAttributes5 *iface, IInkModelerAttributes **value )
++{
++    struct attrs *impl = impl_from_IInkDrawingAttributes5( iface );
++
++    if (!impl->modeler && !(impl->modeler = modeler_create( NULL ))) return E_OUTOFMEMORY;
++    *value = &impl->modeler->IInkModelerAttributes_iface;
++    IInkModelerAttributes_AddRef( *value );
++    return S_OK;
++}
++
++static const IInkDrawingAttributes5Vtbl attrs5_vtbl =
++{
++    attrs5_QueryInterface,
++    attrs5_AddRef,
++    attrs5_Release,
++    attrs5_GetIids,
++    attrs5_GetRuntimeClassName,
++    attrs5_GetTrustLevel,
++    attrs5_get_ModelerAttributes,
++};
++
++/* InkDrawingAttributesPencilProperties: the pencil's opacity, kept in its drawing attributes */
++static inline struct attrs *impl_from_IInkDrawingAttributesPencilProperties( IInkDrawingAttributesPencilProperties *iface )
++{
++    return CONTAINING_RECORD( iface, struct attrs, IInkDrawingAttributesPencilProperties_iface );
++}
++
++static HRESULT WINAPI pencil_QueryInterface( IInkDrawingAttributesPencilProperties *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IInkDrawingAttributesPencilProperties ))
++    {
++        IInkDrawingAttributesPencilProperties_AddRef( (*out = iface) );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI pencil_AddRef( IInkDrawingAttributesPencilProperties *iface )
++{
++    return attrs_AddRef( &impl_from_IInkDrawingAttributesPencilProperties( iface )->IInkDrawingAttributes_iface );
++}
++
++static ULONG WINAPI pencil_Release( IInkDrawingAttributesPencilProperties *iface )
++{
++    return attrs_Release( &impl_from_IInkDrawingAttributesPencilProperties( iface )->IInkDrawingAttributes_iface );
++}
++
++static HRESULT WINAPI pencil_GetIids( IInkDrawingAttributesPencilProperties *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI pencil_GetRuntimeClassName( IInkDrawingAttributesPencilProperties *iface, HSTRING *name )
++{
++    return WindowsCreateString( RuntimeClass_Windows_UI_Input_Inking_InkDrawingAttributesPencilProperties,
++                                wcslen( RuntimeClass_Windows_UI_Input_Inking_InkDrawingAttributesPencilProperties ), name );
++}
++
++static HRESULT WINAPI pencil_GetTrustLevel( IInkDrawingAttributesPencilProperties *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI pencil_get_Opacity( IInkDrawingAttributesPencilProperties *iface, DOUBLE *value )
++{
++    *value = impl_from_IInkDrawingAttributesPencilProperties( iface )->pencil_opacity;
++    return S_OK;
++}
++
++static HRESULT WINAPI pencil_put_Opacity( IInkDrawingAttributesPencilProperties *iface, DOUBLE value )
++{
++    if (value < 0.01 || value > 5.0) return E_INVALIDARG;
++    impl_from_IInkDrawingAttributesPencilProperties( iface )->pencil_opacity = value;
++    return S_OK;
++}
++
++static const IInkDrawingAttributesPencilPropertiesVtbl pencil_vtbl =
++{
++    pencil_QueryInterface,
++    pencil_AddRef,
++    pencil_Release,
++    pencil_GetIids,
++    pencil_GetRuntimeClassName,
++    pencil_GetTrustLevel,
++    pencil_get_Opacity,
++    pencil_put_Opacity,
++};
++
++static struct attrs *attrs_create( InkDrawingAttributesKind kind )
++{
++    struct attrs *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return NULL;
++    impl->IInkDrawingAttributes_iface.lpVtbl = &attrs_vtbl;
++    impl->IInkDrawingAttributes2_iface.lpVtbl = &attrs2_vtbl;
++    impl->IInkDrawingAttributes3_iface.lpVtbl = &attrs3_vtbl;
++    impl->IInkDrawingAttributes4_iface.lpVtbl = &attrs4_vtbl;
++    impl->IInkDrawingAttributes5_iface.lpVtbl = &attrs5_vtbl;
++    impl->IInkDrawingAttributesPencilProperties_iface.lpVtbl = &pencil_vtbl;
++    impl->ref = 1;
++    impl->color.A = 0xff;   /* black */
++    impl->tip = PenTipShape_Circle;
++    impl->size.Width = impl->size.Height = 2;
++    impl->fit_to_curve = TRUE;
++    impl->ignore_tilt = TRUE;
++    impl->tip_transform = identity;
++    impl->kind = kind;
++    impl->pencil_opacity = 1.0;
++    if (kind == InkDrawingAttributesKind_Pencil)
++    {
++        impl->tip = PenTipShape_Circle;
++        impl->ignore_tilt = FALSE;
++        impl->fit_to_curve = FALSE;
++    }
++    return impl;
++}
++
++/* a copy of the app's drawing attributes, ours or not */
++static struct attrs *attrs_copy( IInkDrawingAttributes *from )
++{
++    IInkDrawingAttributes2 *from2;
++    IInkDrawingAttributes4 *from4;
++    struct attrs *impl, *src;
++
++    if (from && from->lpVtbl == &attrs_vtbl)
++    {
++        src = impl_from_IInkDrawingAttributes( from );
++        if (!(impl = attrs_create( src->kind ))) return NULL;
++        impl->color = src->color;
++        impl->tip = src->tip;
++        impl->size = src->size;
++        impl->ignore_pressure = src->ignore_pressure;
++        impl->fit_to_curve = src->fit_to_curve;
++        impl->highlighter = src->highlighter;
++        impl->ignore_tilt = src->ignore_tilt;
++        impl->tip_transform = src->tip_transform;
++        impl->pencil_opacity = src->pencil_opacity;
++        if (src->modeler) impl->modeler = modeler_create( src->modeler );
++        return impl;
++    }
++    if (!(impl = attrs_create( InkDrawingAttributesKind_Default ))) return NULL;
++    if (!from) return impl;
++    IInkDrawingAttributes_get_Color( from, &impl->color );
++    IInkDrawingAttributes_get_PenTip( from, &impl->tip );
++    IInkDrawingAttributes_get_Size( from, &impl->size );
++    IInkDrawingAttributes_get_IgnorePressure( from, &impl->ignore_pressure );
++    IInkDrawingAttributes_get_FitToCurve( from, &impl->fit_to_curve );
++    if (SUCCEEDED(IInkDrawingAttributes_QueryInterface( from, &IID_IInkDrawingAttributes2, (void **)&from2 )))
++    {
++        IInkDrawingAttributes2_get_PenTipTransform( from2, &impl->tip_transform );
++        IInkDrawingAttributes2_get_DrawAsHighlighter( from2, &impl->highlighter );
++        IInkDrawingAttributes2_Release( from2 );
++    }
++    if (SUCCEEDED(IInkDrawingAttributes_QueryInterface( from, &IID_IInkDrawingAttributes4, (void **)&from4 )))
++    {
++        IInkDrawingAttributes4_get_IgnoreTilt( from4, &impl->ignore_tilt );
++        IInkDrawingAttributes4_Release( from4 );
++    }
++    return impl;
++}
++
++/* ---- InkStrokeRenderingSegment ---- */
++
++struct segment
++{
++    IInkStrokeRenderingSegment IInkStrokeRenderingSegment_iface;
++    LONG ref;
++    Point position, control1, control2;
++    FLOAT pressure, tilt_x, tilt_y;
++};
++
++static inline struct segment *impl_from_IInkStrokeRenderingSegment( IInkStrokeRenderingSegment *iface )
++{
++    return CONTAINING_RECORD( iface, struct segment, IInkStrokeRenderingSegment_iface );
++}
++
++static HRESULT WINAPI segment_QueryInterface( IInkStrokeRenderingSegment *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IInkStrokeRenderingSegment ))
++    {
++        IInkStrokeRenderingSegment_AddRef( (*out = iface) );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI segment_AddRef( IInkStrokeRenderingSegment *iface )
++{
++    return InterlockedIncrement( &impl_from_IInkStrokeRenderingSegment( iface )->ref );
++}
++
++static ULONG WINAPI segment_Release( IInkStrokeRenderingSegment *iface )
++{
++    struct segment *impl = impl_from_IInkStrokeRenderingSegment( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref) free( impl );
++    return ref;
++}
++
++static HRESULT WINAPI segment_GetIids( IInkStrokeRenderingSegment *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI segment_GetRuntimeClassName( IInkStrokeRenderingSegment *iface, HSTRING *name )
++{
++    return WindowsCreateString( RuntimeClass_Windows_UI_Input_Inking_InkStrokeRenderingSegment,
++                                wcslen( RuntimeClass_Windows_UI_Input_Inking_InkStrokeRenderingSegment ), name );
++}
++
++static HRESULT WINAPI segment_GetTrustLevel( IInkStrokeRenderingSegment *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI segment_get_Position( IInkStrokeRenderingSegment *iface, Point *value )
++{
++    *value = impl_from_IInkStrokeRenderingSegment( iface )->position;
++    return S_OK;
++}
++
++static HRESULT WINAPI segment_get_BezierControlPoint1( IInkStrokeRenderingSegment *iface, Point *value )
++{
++    *value = impl_from_IInkStrokeRenderingSegment( iface )->control1;
++    return S_OK;
++}
++
++static HRESULT WINAPI segment_get_BezierControlPoint2( IInkStrokeRenderingSegment *iface, Point *value )
++{
++    *value = impl_from_IInkStrokeRenderingSegment( iface )->control2;
++    return S_OK;
++}
++
++static HRESULT WINAPI segment_get_Pressure( IInkStrokeRenderingSegment *iface, FLOAT *value )
++{
++    *value = impl_from_IInkStrokeRenderingSegment( iface )->pressure;
++    return S_OK;
++}
++
++static HRESULT WINAPI segment_get_TiltX( IInkStrokeRenderingSegment *iface, FLOAT *value )
++{
++    *value = impl_from_IInkStrokeRenderingSegment( iface )->tilt_x;
++    return S_OK;
++}
++
++static HRESULT WINAPI segment_get_TiltY( IInkStrokeRenderingSegment *iface, FLOAT *value )
++{
++    *value = impl_from_IInkStrokeRenderingSegment( iface )->tilt_y;
++    return S_OK;
++}
++
++static HRESULT WINAPI segment_get_Twist( IInkStrokeRenderingSegment *iface, FLOAT *value )
++{
++    *value = 0;
++    return S_OK;
++}
++
++static const IInkStrokeRenderingSegmentVtbl segment_vtbl =
++{
++    segment_QueryInterface,
++    segment_AddRef,
++    segment_Release,
++    segment_GetIids,
++    segment_GetRuntimeClassName,
++    segment_GetTrustLevel,
++    segment_get_Position,
++    segment_get_BezierControlPoint1,
++    segment_get_BezierControlPoint2,
++    segment_get_Pressure,
++    segment_get_TiltX,
++    segment_get_TiltY,
++    segment_get_Twist,
++};
++
++/* ---- InkStroke ---- */
++
++struct ink_point
++{
++    Point position;
++    FLOAT pressure;
++    FLOAT tilt_x, tilt_y;
++    UINT64 timestamp;
++};
++
++struct stroke
++{
++    IInkStroke IInkStroke_iface;
++    IInkStroke2 IInkStroke2_iface;
++    IInkStroke3 IInkStroke3_iface;
++    IInkStroke4 IInkStroke4_iface;
++    LONG ref;
++    struct attrs *attrs;
++    struct ink_point *points;
++    UINT32 count;
++    boolean selected;
++    Matrix3x2 transform;
++    UINT32 id;
++    UINT32 pointer_id;
++    IReference_DateTime *started;
++    IReference_TimeSpan *duration;
++};
++
++static LONG next_stroke_id;
++static const IInkStrokeVtbl stroke_vtbl;
++static const IInkStroke2Vtbl stroke2_vtbl;
++static const IInkStroke3Vtbl stroke3_vtbl;
++static const IInkStroke4Vtbl stroke4_vtbl;
++
++static inline struct stroke *impl_from_IInkStroke( IInkStroke *iface )
++{
++    return CONTAINING_RECORD( iface, struct stroke, IInkStroke_iface );
++}
++
++static struct stroke *stroke_from_app( IInkStroke *iface )
++{
++    if (!iface || iface->lpVtbl != &stroke_vtbl) return NULL;
++    return impl_from_IInkStroke( iface );
++}
++
++/* takes the points and the attributes */
++static struct stroke *stroke_create( struct attrs *attrs, struct ink_point *points, UINT32 count )
++{
++    struct stroke *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) )))
++    {
++        free( points );
++        if (attrs) attrs_Release( &attrs->IInkDrawingAttributes_iface );
++        return NULL;
++    }
++    impl->IInkStroke_iface.lpVtbl = &stroke_vtbl;
++    impl->IInkStroke2_iface.lpVtbl = &stroke2_vtbl;
++    impl->IInkStroke3_iface.lpVtbl = &stroke3_vtbl;
++    impl->IInkStroke4_iface.lpVtbl = &stroke4_vtbl;
++    impl->ref = 1;
++    impl->attrs = attrs ? attrs : attrs_create( InkDrawingAttributesKind_Default );
++    impl->points = points;
++    impl->count = count;
++    impl->transform = identity;
++    impl->id = InterlockedIncrement( &next_stroke_id );
++    return impl;
++}
++
++static struct stroke *stroke_clone( struct stroke *src )
++{
++    struct ink_point *points = NULL;
++    struct stroke *impl;
++
++    if (src->count && !(points = malloc( src->count * sizeof(*points) ))) return NULL;
++    if (src->count) memcpy( points, src->points, src->count * sizeof(*points) );
++    if (!(impl = stroke_create( attrs_copy( &src->attrs->IInkDrawingAttributes_iface ), points, src->count ))) return NULL;
++    impl->transform = src->transform;
++    impl->pointer_id = src->pointer_id;
++    if ((impl->started = src->started)) IReference_DateTime_AddRef( impl->started );
++    if ((impl->duration = src->duration)) IReference_TimeSpan_AddRef( impl->duration );
++    return impl;
++}
++
++static Rect stroke_bounds( struct stroke *stroke )
++{
++    FLOAT left = 0, top = 0, right = 0, bottom = 0, half_w, half_h;
++    Rect rect = {0};
++    UINT32 i;
++
++    for (i = 0; i < stroke->count; i++)
++    {
++        Point p = transform_point( &stroke->transform, stroke->points[i].position );
++        if (!i || p.X < left) left = p.X;
++        if (!i || p.Y < top) top = p.Y;
++        if (!i || p.X > right) right = p.X;
++        if (!i || p.Y > bottom) bottom = p.Y;
++    }
++    if (!stroke->count) return rect;
++    half_w = stroke->attrs->size.Width / 2;
++    half_h = stroke->attrs->size.Height / 2;
++    rect.X = left - half_w;
++    rect.Y = top - half_h;
++    rect.Width = right - left + 2 * half_w;
++    rect.Height = bottom - top + 2 * half_h;
++    return rect;
++}
++
++static void stroke_translate( struct stroke *stroke, Point by )
++{
++    /* moving a stroke moves its points in the space they are shown in */
++    stroke->transform.M31 += by.X;
++    stroke->transform.M32 += by.Y;
++}
++
++static HRESULT WINAPI stroke_QueryInterface( IInkStroke *iface, REFIID iid, void **out )
++{
++    struct stroke *impl = impl_from_IInkStroke( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IInkStroke ))
++        *out = &impl->IInkStroke_iface;
++    else if (IsEqualGUID( iid, &IID_IInkStroke2 )) *out = &impl->IInkStroke2_iface;
++    else if (IsEqualGUID( iid, &IID_IInkStroke3 )) *out = &impl->IInkStroke3_iface;
++    else if (IsEqualGUID( iid, &IID_IInkStroke4 )) *out = &impl->IInkStroke4_iface;
++    else
++    {
++        if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IInspectable_AddRef( (IInspectable *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI stroke_AddRef( IInkStroke *iface )
++{
++    return InterlockedIncrement( &impl_from_IInkStroke( iface )->ref );
++}
++
++static ULONG WINAPI stroke_Release( IInkStroke *iface )
++{
++    struct stroke *impl = impl_from_IInkStroke( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        if (impl->attrs) attrs_Release( &impl->attrs->IInkDrawingAttributes_iface );
++        if (impl->started) IReference_DateTime_Release( impl->started );
++        if (impl->duration) IReference_TimeSpan_Release( impl->duration );
++        free( impl->points );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI stroke_GetIids( IInkStroke *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI stroke_GetRuntimeClassName( IInkStroke *iface, HSTRING *name )
++{
++    return WindowsCreateString( RuntimeClass_Windows_UI_Input_Inking_InkStroke,
++                                wcslen( RuntimeClass_Windows_UI_Input_Inking_InkStroke ), name );
++}
++
++static HRESULT WINAPI stroke_GetTrustLevel( IInkStroke *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI stroke_get_DrawingAttributes( IInkStroke *iface, IInkDrawingAttributes **value )
++{
++    struct attrs *copy;
++
++    if (!(copy = attrs_copy( &impl_from_IInkStroke( iface )->attrs->IInkDrawingAttributes_iface ))) return E_OUTOFMEMORY;
++    *value = &copy->IInkDrawingAttributes_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI stroke_put_DrawingAttributes( IInkStroke *iface, IInkDrawingAttributes *value )
++{
++    struct stroke *impl = impl_from_IInkStroke( iface );
++    struct attrs *copy;
++
++    if (!value) return E_INVALIDARG;
++    if (!(copy = attrs_copy( value ))) return E_OUTOFMEMORY;
++    attrs_Release( &impl->attrs->IInkDrawingAttributes_iface );
++    impl->attrs = copy;
++    return S_OK;
++}
++
++static HRESULT WINAPI stroke_get_BoundingRect( IInkStroke *iface, Rect *value )
++{
++    *value = stroke_bounds( impl_from_IInkStroke( iface ) );
++    return S_OK;
++}
++
++static HRESULT WINAPI stroke_get_Selected( IInkStroke *iface, boolean *value )
++{
++    *value = impl_from_IInkStroke( iface )->selected;
++    return S_OK;
++}
++
++static HRESULT WINAPI stroke_put_Selected( IInkStroke *iface, boolean value )
++{
++    impl_from_IInkStroke( iface )->selected = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI stroke_get_Recognized( IInkStroke *iface, boolean *value )
++{
++    *value = FALSE;
++    return S_OK;
++}
++
++/* one cubic Bézier segment per point after the first, through the points (Catmull-Rom control points) */
++static HRESULT WINAPI stroke_GetRenderingSegments( IInkStroke *iface, IVectorView_InkStrokeRenderingSegment **value )
++{
++    struct stroke *impl = impl_from_IInkStroke( iface );
++    IInspectable **items;
++    struct segment *seg;
++    Point *pos;
++    UINT32 i, n = 0;
++    HRESULT hr = S_OK;
++
++    if (!(items = calloc( max( impl->count, 1 ), sizeof(*items) ))) return E_OUTOFMEMORY;
++    if (!(pos = calloc( max( impl->count, 1 ), sizeof(*pos) ))) { free( items ); return E_OUTOFMEMORY; }
++    for (i = 0; i < impl->count; i++) pos[i] = transform_point( &impl->transform, impl->points[i].position );
++    for (i = 0; i < impl->count; i++)
++    {
++        Point p0, p1, p2, p3;
++
++        if (!(seg = calloc( 1, sizeof(*seg) ))) { hr = E_OUTOFMEMORY; break; }
++        seg->IInkStrokeRenderingSegment_iface.lpVtbl = &segment_vtbl;
++        seg->ref = 1;
++        seg->position = pos[i];
++        seg->pressure = impl->attrs->ignore_pressure ? 0.5f : impl->points[i].pressure;
++        seg->tilt_x = impl->points[i].tilt_x;
++        seg->tilt_y = impl->points[i].tilt_y;
++        if (!i || !impl->attrs->fit_to_curve)
++        {
++            p1 = i ? pos[i - 1] : pos[i];
++            seg->control1.X = p1.X + (pos[i].X - p1.X) / 3;
++            seg->control1.Y = p1.Y + (pos[i].Y - p1.Y) / 3;
++            seg->control2.X = p1.X + 2 * (pos[i].X - p1.X) / 3;
++            seg->control2.Y = p1.Y + 2 * (pos[i].Y - p1.Y) / 3;
++        }
++        else
++        {
++            p0 = pos[i >= 2 ? i - 2 : 0];
++            p1 = pos[i - 1];
++            p2 = pos[i];
++            p3 = pos[i + 1 < impl->count ? i + 1 : i];
++            seg->control1.X = p1.X + (p2.X - p0.X) / 6;
++            seg->control1.Y = p1.Y + (p2.Y - p0.Y) / 6;
++            seg->control2.X = p2.X - (p3.X - p1.X) / 6;
++            seg->control2.Y = p2.Y - (p3.Y - p1.Y) / 6;
++        }
++        items[n++] = (IInspectable *)&seg->IInkStrokeRenderingSegment_iface;
++    }
++    if (SUCCEEDED(hr)) hr = view_from_objects( &segment_iids, items, n, (void **)value );
++    for (i = 0; i < n; i++) IInspectable_Release( items[i] );
++    free( items );
++    free( pos );
++    return hr;
++}
++
++static HRESULT WINAPI stroke_Clone( IInkStroke *iface, IInkStroke **value )
++{
++    struct stroke *copy;
++
++    if (!(copy = stroke_clone( impl_from_IInkStroke( iface ) ))) return E_OUTOFMEMORY;
++    *value = &copy->IInkStroke_iface;
++    return S_OK;
++}
++
++static const IInkStrokeVtbl stroke_vtbl =
++{
++    stroke_QueryInterface,
++    stroke_AddRef,
++    stroke_Release,
++    stroke_GetIids,
++    stroke_GetRuntimeClassName,
++    stroke_GetTrustLevel,
++    stroke_get_DrawingAttributes,
++    stroke_put_DrawingAttributes,
++    stroke_get_BoundingRect,
++    stroke_get_Selected,
++    stroke_put_Selected,
++    stroke_get_Recognized,
++    stroke_GetRenderingSegments,
++    stroke_Clone,
++};
++
++DEFINE_IINSPECTABLE( stroke2, IInkStroke2, struct stroke, IInkStroke_iface )
++
++static HRESULT WINAPI stroke2_get_PointTransform( IInkStroke2 *iface, Matrix3x2 *value )
++{
++    *value = impl_from_IInkStroke2( iface )->transform;
++    return S_OK;
++}
++
++static HRESULT WINAPI stroke2_put_PointTransform( IInkStroke2 *iface, Matrix3x2 value )
++{
++    impl_from_IInkStroke2( iface )->transform = value;
++    return S_OK;
++}
++
++static HRESULT ink_point_create( const struct ink_point *point, IInspectable **out )
++{
++    static IInkPointFactory2 *factory2;
++    IInkPointFactory2 *factory;
++    HRESULT hr;
++
++    if (!(factory = factory2))
++    {
++        if (FAILED(hr = activation_factory( RuntimeClass_Windows_UI_Input_Inking_InkPoint, &IID_IInkPointFactory2,
++                                            (void **)&factory ))) return hr;
++        if (InterlockedCompareExchangePointer( (void **)&factory2, factory, NULL ))
++        {
++            IInkPointFactory2_Release( factory );
++            factory = factory2;
++        }
++    }
++    return IInkPointFactory2_CreateInkPointWithTiltAndTimestamp( factory, point->position, point->pressure, point->tilt_x,
++                                                                point->tilt_y, point->timestamp, (IInkPoint **)out );
++}
++
++static HRESULT WINAPI stroke2_GetInkPoints( IInkStroke2 *iface, IVectorView_InkPoint **value )
++{
++    struct stroke *impl = impl_from_IInkStroke2( iface );
++    IInspectable **items;
++    UINT32 i, n = 0;
++    HRESULT hr = S_OK;
++
++    if (!(items = calloc( max( impl->count, 1 ), sizeof(*items) ))) return E_OUTOFMEMORY;
++    for (i = 0; i < impl->count && SUCCEEDED(hr); i++)
++        if (SUCCEEDED(hr = ink_point_create( &impl->points[i], &items[n] ))) n++;
++    if (SUCCEEDED(hr)) hr = view_from_objects( &point_iids, items, n, (void **)value );
++    for (i = 0; i < n; i++) IInspectable_Release( items[i] );
++    free( items );
++    return hr;
++}
++
++static const IInkStroke2Vtbl stroke2_vtbl =
++{
++    stroke2_QueryInterface,
++    stroke2_AddRef,
++    stroke2_Release,
++    stroke2_GetIids,
++    stroke2_GetRuntimeClassName,
++    stroke2_GetTrustLevel,
++    stroke2_get_PointTransform,
++    stroke2_put_PointTransform,
++    stroke2_GetInkPoints,
++};
++
++DEFINE_IINSPECTABLE( stroke3, IInkStroke3, struct stroke, IInkStroke_iface )
++
++static HRESULT WINAPI stroke3_get_Id( IInkStroke3 *iface, UINT32 *value )
++{
++    *value = impl_from_IInkStroke3( iface )->id;
++    return S_OK;
++}
++
++static HRESULT WINAPI stroke3_get_StrokeStartedTime( IInkStroke3 *iface, IReference_DateTime **value )
++{
++    struct stroke *impl = impl_from_IInkStroke3( iface );
++    if ((*value = impl->started)) IReference_DateTime_AddRef( *value );
++    return S_OK;
++}
++
++static HRESULT WINAPI stroke3_put_StrokeStartedTime( IInkStroke3 *iface, IReference_DateTime *value )
++{
++    struct stroke *impl = impl_from_IInkStroke3( iface );
++    if (value) IReference_DateTime_AddRef( value );
++    if (impl->started) IReference_DateTime_Release( impl->started );
++    impl->started = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI stroke3_get_StrokeDuration( IInkStroke3 *iface, IReference_TimeSpan **value )
++{
++    struct stroke *impl = impl_from_IInkStroke3( iface );
++    if ((*value = impl->duration)) IReference_TimeSpan_AddRef( *value );
++    return S_OK;
++}
++
++static HRESULT WINAPI stroke3_put_StrokeDuration( IInkStroke3 *iface, IReference_TimeSpan *value )
++{
++    struct stroke *impl = impl_from_IInkStroke3( iface );
++    if (value) IReference_TimeSpan_AddRef( value );
++    if (impl->duration) IReference_TimeSpan_Release( impl->duration );
++    impl->duration = value;
++    return S_OK;
++}
++
++static const IInkStroke3Vtbl stroke3_vtbl =
++{
++    stroke3_QueryInterface,
++    stroke3_AddRef,
++    stroke3_Release,
++    stroke3_GetIids,
++    stroke3_GetRuntimeClassName,
++    stroke3_GetTrustLevel,
++    stroke3_get_Id,
++    stroke3_get_StrokeStartedTime,
++    stroke3_put_StrokeStartedTime,
++    stroke3_get_StrokeDuration,
++    stroke3_put_StrokeDuration,
++};
++
++DEFINE_IINSPECTABLE( stroke4, IInkStroke4, struct stroke, IInkStroke_iface )
++
++static HRESULT WINAPI stroke4_get_PointerId( IInkStroke4 *iface, UINT32 *value )
++{
++    *value = impl_from_IInkStroke4( iface )->pointer_id;
++    return S_OK;
++}
++
++static const IInkStroke4Vtbl stroke4_vtbl =
++{
++    stroke4_QueryInterface,
++    stroke4_AddRef,
++    stroke4_Release,
++    stroke4_GetIids,
++    stroke4_GetRuntimeClassName,
++    stroke4_GetTrustLevel,
++    stroke4_get_PointerId,
++};
++
++/* ---- stroke building, shared by InkStrokeBuilder and InkManager ---- */
++
++struct builder_state
++{
++    struct ink_point *points;
++    UINT32 count, capacity;
++    IPointerPoint *last;
++    UINT32 pointer_id;
++    BOOL active;
++};
++
++static BOOL points_append( struct ink_point **points, UINT32 *count, UINT32 *capacity, const struct ink_point *point )
++{
++    struct ink_point *grown;
++
++    if (*count == *capacity)
++    {
++        UINT32 size = max( 32, *capacity * 2 );
++        if (!(grown = realloc( *points, size * sizeof(**points) ))) return FALSE;
++        *points = grown;
++        *capacity = size;
++    }
++    (*points)[(*count)++] = *point;
++    return TRUE;
++}
++
++static void pointer_to_ink_point( IPointerPoint *pointer, struct ink_point *point )
++{
++    IPointerPointProperties *props;
++
++    memset( point, 0, sizeof(*point) );
++    point->pressure = 0.5f;
++    IPointerPoint_get_Position( pointer, &point->position );
++    IPointerPoint_get_Timestamp( pointer, &point->timestamp );
++    if (SUCCEEDED(IPointerPoint_get_Properties( pointer, &props )) && props)
++    {
++        FLOAT pressure;
++        if (SUCCEEDED(IPointerPointProperties_get_Pressure( props, &pressure )) && pressure > 0) point->pressure = pressure;
++        IPointerPointProperties_get_XTilt( props, &point->tilt_x );
++        IPointerPointProperties_get_YTilt( props, &point->tilt_y );
++        IPointerPointProperties_Release( props );
++    }
++}
++
++static void builder_reset( struct builder_state *state )
++{
++    free( state->points );
++    state->points = NULL;
++    state->count = state->capacity = 0;
++    if (state->last) IPointerPoint_Release( state->last );
++    state->last = NULL;
++    state->active = FALSE;
++}
++
++static HRESULT builder_begin( struct builder_state *state, IPointerPoint *pointer )
++{
++    struct ink_point point;
++
++    if (!pointer) return E_INVALIDARG;
++    builder_reset( state );
++    pointer_to_ink_point( pointer, &point );
++    if (!points_append( &state->points, &state->count, &state->capacity, &point )) return E_OUTOFMEMORY;
++    IPointerPoint_get_pointer_id( pointer, &state->pointer_id );
++    IPointerPoint_AddRef( (state->last = pointer) );
++    state->active = TRUE;
++    return S_OK;
++}
++
++static HRESULT builder_append( struct builder_state *state, IPointerPoint *pointer, IPointerPoint **previous )
++{
++    struct ink_point point;
++
++    if (previous) *previous = NULL;
++    if (!pointer) return E_INVALIDARG;
++    if (!state->active) return builder_begin( state, pointer );
++    pointer_to_ink_point( pointer, &point );
++    if (!points_append( &state->points, &state->count, &state->capacity, &point )) return E_OUTOFMEMORY;
++    if (previous) *previous = state->last;   /* the last point drawn: the app draws from it to this one */
++    else IPointerPoint_Release( state->last );
++    IPointerPoint_AddRef( (state->last = pointer) );
++    return S_OK;
++}
++
++static HRESULT builder_end( struct builder_state *state, IPointerPoint *pointer, struct attrs *defaults, struct stroke **out )
++{
++    struct stroke *stroke;
++    HRESULT hr;
++
++    *out = NULL;
++    if (pointer && FAILED(hr = builder_append( state, pointer, NULL ))) return hr;
++    if (!state->count) return E_ILLEGAL_METHOD_CALL;
++    stroke = stroke_create( attrs_copy( defaults ? &defaults->IInkDrawingAttributes_iface : NULL ), state->points, state->count );
++    state->points = NULL;
++    state->count = state->capacity = 0;
++    if (!stroke) { builder_reset( state ); return E_OUTOFMEMORY; }
++    stroke->pointer_id = state->pointer_id;
++    builder_reset( state );
++    *out = stroke;
++    return S_OK;
++}
++
++/* ---- InkStrokeBuilder ---- */
++
++struct builder
++{
++    IInkStrokeBuilder IInkStrokeBuilder_iface;
++    IInkStrokeBuilder2 IInkStrokeBuilder2_iface;
++    IInkStrokeBuilder3 IInkStrokeBuilder3_iface;
++    LONG ref;
++    struct attrs *defaults;
++    struct builder_state state;
++};
++
++static inline struct builder *impl_from_IInkStrokeBuilder( IInkStrokeBuilder *iface )
++{
++    return CONTAINING_RECORD( iface, struct builder, IInkStrokeBuilder_iface );
++}
++
++static HRESULT WINAPI builder_QueryInterface( IInkStrokeBuilder *iface, REFIID iid, void **out )
++{
++    struct builder *impl = impl_from_IInkStrokeBuilder( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IInkStrokeBuilder ))
++        *out = &impl->IInkStrokeBuilder_iface;
++    else if (IsEqualGUID( iid, &IID_IInkStrokeBuilder2 )) *out = &impl->IInkStrokeBuilder2_iface;
++    else if (IsEqualGUID( iid, &IID_IInkStrokeBuilder3 )) *out = &impl->IInkStrokeBuilder3_iface;
++    else
++    {
++        if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IInspectable_AddRef( (IInspectable *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI builder_AddRef( IInkStrokeBuilder *iface )
++{
++    return InterlockedIncrement( &impl_from_IInkStrokeBuilder( iface )->ref );
++}
++
++static ULONG WINAPI builder_Release( IInkStrokeBuilder *iface )
++{
++    struct builder *impl = impl_from_IInkStrokeBuilder( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        builder_reset( &impl->state );
++        attrs_Release( &impl->defaults->IInkDrawingAttributes_iface );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI builder_GetIids( IInkStrokeBuilder *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI builder_GetRuntimeClassName( IInkStrokeBuilder *iface, HSTRING *name )
++{
++    return WindowsCreateString( RuntimeClass_Windows_UI_Input_Inking_InkStrokeBuilder,
++                                wcslen( RuntimeClass_Windows_UI_Input_Inking_InkStrokeBuilder ), name );
++}
++
++static HRESULT WINAPI builder_GetTrustLevel( IInkStrokeBuilder *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI builder_BeginStroke( IInkStrokeBuilder *iface, IPointerPoint *pointer )
++{
++    return builder_begin( &impl_from_IInkStrokeBuilder( iface )->state, pointer );
++}
++
++static HRESULT WINAPI builder_AppendToStroke( IInkStrokeBuilder *iface, IPointerPoint *pointer, IPointerPoint **value )
++{
++    return builder_append( &impl_from_IInkStrokeBuilder( iface )->state, pointer, value );
++}
++
++static HRESULT WINAPI builder_EndStroke( IInkStrokeBuilder *iface, IPointerPoint *pointer, IInkStroke **value )
++{
++    struct builder *impl = impl_from_IInkStrokeBuilder( iface );
++    struct stroke *stroke;
++    HRESULT hr;
++
++    if (FAILED(hr = builder_end( &impl->state, pointer, impl->defaults, &stroke ))) return hr;
++    *value = &stroke->IInkStroke_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI builder_CreateStroke( IInkStrokeBuilder *iface, IIterable_Point *points, IInkStroke **value )
++{
++    struct builder *impl = impl_from_IInkStrokeBuilder( iface );
++    struct ink_point *list = NULL, point = {{0}};
++    UINT32 count = 0, capacity = 0;
++    IIterator_Point *it;
++    struct stroke *stroke;
++    boolean more = FALSE;
++    HRESULT hr;
++
++    *value = NULL;
++    if (!points) return E_INVALIDARG;
++    if (FAILED(hr = IIterable_Point_First( points, &it ))) return hr;
++    point.pressure = 0.5f;
++    IIterator_Point_get_HasCurrent( it, &more );
++    while (more)
++    {
++        if (FAILED(hr = IIterator_Point_get_Current( it, &point.position ))) break;
++        if (!points_append( &list, &count, &capacity, &point )) { hr = E_OUTOFMEMORY; break; }
++        if (FAILED(hr = IIterator_Point_MoveNext( it, &more ))) break;
++    }
++    IIterator_Point_Release( it );
++    if (FAILED(hr)) { free( list ); return hr; }
++    if (!(stroke = stroke_create( attrs_copy( &impl->defaults->IInkDrawingAttributes_iface ), list, count ))) return E_OUTOFMEMORY;
++    *value = &stroke->IInkStroke_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI builder_SetDefaultDrawingAttributes( IInkStrokeBuilder *iface, IInkDrawingAttributes *attrs )
++{
++    struct builder *impl = impl_from_IInkStrokeBuilder( iface );
++    struct attrs *copy;
++
++    if (!attrs) return E_INVALIDARG;
++    if (!(copy = attrs_copy( attrs ))) return E_OUTOFMEMORY;
++    attrs_Release( &impl->defaults->IInkDrawingAttributes_iface );
++    impl->defaults = copy;
++    return S_OK;
++}
++
++static const IInkStrokeBuilderVtbl builder_vtbl =
++{
++    builder_QueryInterface,
++    builder_AddRef,
++    builder_Release,
++    builder_GetIids,
++    builder_GetRuntimeClassName,
++    builder_GetTrustLevel,
++    builder_BeginStroke,
++    builder_AppendToStroke,
++    builder_EndStroke,
++    builder_CreateStroke,
++    builder_SetDefaultDrawingAttributes,
++};
++
++static HRESULT stroke_from_ink_points( struct builder *impl, IIterable_InkPoint *points, Matrix3x2 transform,
++                                       IReference_DateTime *started, IReference_TimeSpan *duration, IInkStroke **value )
++{
++    struct ink_point *list = NULL, point;
++    UINT32 count = 0, capacity = 0;
++    IIterator_InkPoint *it;
++    struct stroke *stroke;
++    boolean more = FALSE;
++    IInkPoint *ink;
++    IInkPoint2 *ink2;
++    HRESULT hr;
++
++    *value = NULL;
++    if (!points) return E_INVALIDARG;
++    if (FAILED(hr = IIterable_InkPoint_First( points, &it ))) return hr;
++    IIterator_InkPoint_get_HasCurrent( it, &more );
++    while (more)
++    {
++        if (FAILED(hr = IIterator_InkPoint_get_Current( it, &ink ))) break;
++        memset( &point, 0, sizeof(point) );
++        IInkPoint_get_Position( ink, &point.position );
++        IInkPoint_get_Pressure( ink, &point.pressure );
++        if (SUCCEEDED(IInkPoint_QueryInterface( ink, &IID_IInkPoint2, (void **)&ink2 )))
++        {
++            IInkPoint2_get_TiltX( ink2, &point.tilt_x );
++            IInkPoint2_get_TiltY( ink2, &point.tilt_y );
++            IInkPoint2_get_Timestamp( ink2, &point.timestamp );
++            IInkPoint2_Release( ink2 );
++        }
++        IInkPoint_Release( ink );
++        if (!points_append( &list, &count, &capacity, &point )) { hr = E_OUTOFMEMORY; break; }
++        if (FAILED(hr = IIterator_InkPoint_MoveNext( it, &more ))) break;
++    }
++    IIterator_InkPoint_Release( it );
++    if (FAILED(hr)) { free( list ); return hr; }
++    if (!(stroke = stroke_create( attrs_copy( &impl->defaults->IInkDrawingAttributes_iface ), list, count ))) return E_OUTOFMEMORY;
++    stroke->transform = transform;
++    if ((stroke->started = started)) IReference_DateTime_AddRef( started );
++    if ((stroke->duration = duration)) IReference_TimeSpan_AddRef( duration );
++    *value = &stroke->IInkStroke_iface;
++    return S_OK;
++}
++
++DEFINE_IINSPECTABLE( builder2, IInkStrokeBuilder2, struct builder, IInkStrokeBuilder_iface )
++
++static HRESULT WINAPI builder2_CreateStrokeFromInkPoints( IInkStrokeBuilder2 *iface, IIterable_InkPoint *points,
++                                                          Matrix3x2 transform, IInkStroke **value )
++{
++    return stroke_from_ink_points( impl_from_IInkStrokeBuilder2( iface ), points, transform, NULL, NULL, value );
++}
++
++static const IInkStrokeBuilder2Vtbl builder2_vtbl =
++{
++    builder2_QueryInterface,
++    builder2_AddRef,
++    builder2_Release,
++    builder2_GetIids,
++    builder2_GetRuntimeClassName,
++    builder2_GetTrustLevel,
++    builder2_CreateStrokeFromInkPoints,
++};
++
++DEFINE_IINSPECTABLE( builder3, IInkStrokeBuilder3, struct builder, IInkStrokeBuilder_iface )
++
++static HRESULT WINAPI builder3_CreateStrokeFromInkPoints( IInkStrokeBuilder3 *iface, IIterable_InkPoint *points,
++                                                          Matrix3x2 transform, IReference_DateTime *started,
++                                                          IReference_TimeSpan *duration, IInkStroke **value )
++{
++    return stroke_from_ink_points( impl_from_IInkStrokeBuilder3( iface ), points, transform, started, duration, value );
++}
++
++static const IInkStrokeBuilder3Vtbl builder3_vtbl =
++{
++    builder3_QueryInterface,
++    builder3_AddRef,
++    builder3_Release,
++    builder3_GetIids,
++    builder3_GetRuntimeClassName,
++    builder3_GetTrustLevel,
++    builder3_CreateStrokeFromInkPoints,
++};
++
++static HRESULT builder_create( IInspectable **out )
++{
++    struct builder *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IInkStrokeBuilder_iface.lpVtbl = &builder_vtbl;
++    impl->IInkStrokeBuilder2_iface.lpVtbl = &builder2_vtbl;
++    impl->IInkStrokeBuilder3_iface.lpVtbl = &builder3_vtbl;
++    impl->ref = 1;
++    if (!(impl->defaults = attrs_create( InkDrawingAttributesKind_Default )))
++    {
++        free( impl );
++        return E_OUTOFMEMORY;
++    }
++    *out = (IInspectable *)&impl->IInkStrokeBuilder_iface;
++    return S_OK;
++}
++
++/* ---- async operations: LoadAsync, SaveAsync, RecognizeAsync ---- */
++
++enum async_kind { ASYNC_LOAD, ASYNC_SAVE, ASYNC_RECOGNIZE };
++
++struct async
++{
++    IInspectable IInspectable_iface;   /* IAsyncActionWithProgress<UINT64>, IAsyncOperationWithProgress<UINT32, UINT32>
++                                        * or IAsyncOperation<IVectorView<InkRecognitionResult>> */
++    IAsyncInfo IAsyncInfo_iface;
++    LONG ref;
++    enum async_kind kind;
++    CRITICAL_SECTION cs;
++    AsyncStatus status;
++    HRESULT error;
++    struct completed_handler *completed;
++    IUnknown *progress;
++    BOOL completed_set;
++    UINT32 bytes;
++    IInspectable *result;
++};
++
++static const IInspectableVtbl *async_vtbl_for( enum async_kind kind );
++static const IAsyncInfoVtbl async_info_vtbl;
++
++static inline struct async *impl_from_async( IInspectable *iface )
++{
++    return CONTAINING_RECORD( iface, struct async, IInspectable_iface );
++}
++
++static const GUID *async_iid( enum async_kind kind )
++{
++    switch (kind)
++    {
++    case ASYNC_LOAD: return &IID_IAsyncActionWithProgress_UINT64;
++    case ASYNC_SAVE: return &IID_IAsyncOperationWithProgress_UINT32_UINT32;
++    default: return &IID_IAsyncOperation_IVectorView_InkRecognitionResult;
++    }
++}
++
++static HRESULT WINAPI async_QueryInterface( IInspectable *iface, REFIID iid, void **out )
++{
++    struct async *impl = impl_from_async( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, async_iid( impl->kind ) ))
++        *out = &impl->IInspectable_iface;
++    else if (IsEqualGUID( iid, &IID_IAsyncInfo ))
++        *out = &impl->IAsyncInfo_iface;
++    else
++    {
++        if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IInspectable_AddRef( (IInspectable *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI async_AddRef( IInspectable *iface )
++{
++    return InterlockedIncrement( &impl_from_async( iface )->ref );
++}
++
++static ULONG WINAPI async_Release( IInspectable *iface )
++{
++    struct async *impl = impl_from_async( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        if (impl->completed) impl->completed->lpVtbl->Release( impl->completed );
++        if (impl->progress) IUnknown_Release( impl->progress );
++        if (impl->result) IInspectable_Release( impl->result );
++        impl->cs.DebugInfo->Spare[0] = 0;
++        DeleteCriticalSection( &impl->cs );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI async_GetIids( IInspectable *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI async_GetRuntimeClassName( IInspectable *iface, HSTRING *name ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI async_GetTrustLevel( IInspectable *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI async_put_Progress( IInspectable *iface, IUnknown *handler )
++{
++    struct async *impl = impl_from_async( iface );
++
++    EnterCriticalSection( &impl->cs );
++    if (handler) IUnknown_AddRef( handler );
++    if (impl->progress) IUnknown_Release( impl->progress );
++    impl->progress = handler;
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI async_get_Progress( IInspectable *iface, IUnknown **handler )
++{
++    struct async *impl = impl_from_async( iface );
++
++    EnterCriticalSection( &impl->cs );
++    if ((*handler = impl->progress)) IUnknown_AddRef( *handler );
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI async_put_Completed( IInspectable *iface, struct completed_handler *handler )
++{
++    struct async *impl = impl_from_async( iface );
++    AsyncStatus status;
++
++    if (!handler) return E_POINTER;
++    EnterCriticalSection( &impl->cs );
++    if (impl->completed_set)
++    {
++        LeaveCriticalSection( &impl->cs );
++        return E_ILLEGAL_DELEGATE_ASSIGNMENT;
++    }
++    impl->completed_set = TRUE;
++    status = impl->status;
++    if (status == Started)
++    {
++        impl->completed = handler;
++        IUnknown_AddRef( (IUnknown *)handler );
++    }
++    LeaveCriticalSection( &impl->cs );
++    if (status != Started) handler->lpVtbl->Invoke( handler, &impl->IInspectable_iface, status );
++    return S_OK;
++}
++
++static HRESULT WINAPI async_get_Completed( IInspectable *iface, struct completed_handler **handler )
++{
++    struct async *impl = impl_from_async( iface );
++
++    EnterCriticalSection( &impl->cs );
++    if ((*handler = impl->completed)) IUnknown_AddRef( (IUnknown *)*handler );
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI async_load_GetResults( IInspectable *iface )
++{
++    struct async *impl = impl_from_async( iface );
++    HRESULT hr;
++
++    EnterCriticalSection( &impl->cs );
++    if (impl->status == Completed) hr = S_OK;
++    else if (impl->status == Error) hr = impl->error;
++    else hr = E_ILLEGAL_METHOD_CALL;
++    LeaveCriticalSection( &impl->cs );
++    return hr;
++}
++
++static HRESULT WINAPI async_save_GetResults( IInspectable *iface, UINT32 *value )
++{
++    struct async *impl = impl_from_async( iface );
++    HRESULT hr;
++
++    EnterCriticalSection( &impl->cs );
++    *value = impl->bytes;
++    if (impl->status == Completed) hr = S_OK;
++    else if (impl->status == Error) hr = impl->error;
++    else hr = E_ILLEGAL_METHOD_CALL;
++    LeaveCriticalSection( &impl->cs );
++    return hr;
++}
++
++static HRESULT WINAPI async_recognize_GetResults( IInspectable *iface, IInspectable **value )
++{
++    struct async *impl = impl_from_async( iface );
++    HRESULT hr;
++
++    EnterCriticalSection( &impl->cs );
++    *value = NULL;
++    if (impl->status == Completed)
++    {
++        if ((*value = impl->result)) IInspectable_AddRef( *value );
++        hr = S_OK;
++    }
++    else if (impl->status == Error) hr = impl->error;
++    else hr = E_ILLEGAL_METHOD_CALL;
++    LeaveCriticalSection( &impl->cs );
++    return hr;
++}
++
++static const struct
++{
++    IInspectableVtbl base;
++    void *put_Progress, *get_Progress, *put_Completed, *get_Completed, *GetResults;
++}
++async_load_vtbl =
++{
++    { async_QueryInterface, async_AddRef, async_Release, async_GetIids, async_GetRuntimeClassName, async_GetTrustLevel },
++    async_put_Progress, async_get_Progress, async_put_Completed, async_get_Completed, async_load_GetResults,
++},
++async_save_vtbl =
++{
++    { async_QueryInterface, async_AddRef, async_Release, async_GetIids, async_GetRuntimeClassName, async_GetTrustLevel },
++    async_put_Progress, async_get_Progress, async_put_Completed, async_get_Completed, async_save_GetResults,
++};
++
++static const struct
++{
++    IInspectableVtbl base;
++    void *put_Completed, *get_Completed, *GetResults;
++}
++async_recognize_vtbl =
++{
++    { async_QueryInterface, async_AddRef, async_Release, async_GetIids, async_GetRuntimeClassName, async_GetTrustLevel },
++    async_put_Completed, async_get_Completed, async_recognize_GetResults,
++};
++
++static const IInspectableVtbl *async_vtbl_for( enum async_kind kind )
++{
++    switch (kind)
++    {
++    case ASYNC_LOAD: return &async_load_vtbl.base;
++    case ASYNC_SAVE: return &async_save_vtbl.base;
++    default: return &async_recognize_vtbl.base;
++    }
++}
++
++static inline struct async *impl_from_IAsyncInfo( IAsyncInfo *iface )
++{
++    return CONTAINING_RECORD( iface, struct async, IAsyncInfo_iface );
++}
++
++static HRESULT WINAPI async_info_QueryInterface( IAsyncInfo *iface, REFIID iid, void **out )
++{
++    return async_QueryInterface( &impl_from_IAsyncInfo( iface )->IInspectable_iface, iid, out );
++}
++
++static ULONG WINAPI async_info_AddRef( IAsyncInfo *iface )
++{
++    return async_AddRef( &impl_from_IAsyncInfo( iface )->IInspectable_iface );
++}
++
++static ULONG WINAPI async_info_Release( IAsyncInfo *iface )
++{
++    return async_Release( &impl_from_IAsyncInfo( iface )->IInspectable_iface );
++}
++
++static HRESULT WINAPI async_info_GetIids( IAsyncInfo *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI async_info_GetRuntimeClassName( IAsyncInfo *iface, HSTRING *name ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI async_info_GetTrustLevel( IAsyncInfo *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI async_info_get_Id( IAsyncInfo *iface, UINT32 *id )
++{
++    *id = 1;
++    return S_OK;
++}
++
++static HRESULT WINAPI async_info_get_Status( IAsyncInfo *iface, AsyncStatus *status )
++{
++    struct async *impl = impl_from_IAsyncInfo( iface );
++
++    EnterCriticalSection( &impl->cs );
++    *status = impl->status;
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI async_info_get_ErrorCode( IAsyncInfo *iface, HRESULT *error )
++{
++    struct async *impl = impl_from_IAsyncInfo( iface );
++
++    EnterCriticalSection( &impl->cs );
++    *error = impl->status == Error ? impl->error : S_OK;
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI async_info_Cancel( IAsyncInfo *iface )
++{
++    return S_OK;   /* loading and saving are short; they finish */
++}
++
++static HRESULT WINAPI async_info_Close( IAsyncInfo *iface )
++{
++    return S_OK;
++}
++
++static const IAsyncInfoVtbl async_info_vtbl =
++{
++    async_info_QueryInterface,
++    async_info_AddRef,
++    async_info_Release,
++    async_info_GetIids,
++    async_info_GetRuntimeClassName,
++    async_info_GetTrustLevel,
++    async_info_get_Id,
++    async_info_get_Status,
++    async_info_get_ErrorCode,
++    async_info_Cancel,
++    async_info_Close,
++};
++
++static struct async *async_create( enum async_kind kind )
++{
++    struct async *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return NULL;
++    impl->IInspectable_iface.lpVtbl = async_vtbl_for( kind );
++    impl->IAsyncInfo_iface.lpVtbl = &async_info_vtbl;
++    impl->ref = 1;
++    impl->kind = kind;
++    impl->status = Started;
++    InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
++    impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": async.cs");
++    return impl;
++}
++
++static void async_finish( struct async *impl, HRESULT hr )
++{
++    struct completed_handler *handler;
++    AsyncStatus status;
++
++    EnterCriticalSection( &impl->cs );
++    impl->status = status = SUCCEEDED(hr) ? Completed : Error;
++    impl->error = hr;
++    handler = impl->completed;
++    impl->completed = NULL;
++    LeaveCriticalSection( &impl->cs );
++    if (handler)
++    {
++        handler->lpVtbl->Invoke( handler, &impl->IInspectable_iface, status );
++        handler->lpVtbl->Release( handler );
++    }
++}
++
++/* waits for a stream's IAsyncOperation / IAsyncOperationWithProgress, run on the worker thread */
++static HRESULT wait_operation( IUnknown *operation )
++{
++    AsyncStatus status = Started;
++    IAsyncInfo *info;
++    HRESULT hr;
++
++    if (FAILED(hr = IUnknown_QueryInterface( operation, &IID_IAsyncInfo, (void **)&info ))) return hr;
++    while (SUCCEEDED(hr = IAsyncInfo_get_Status( info, &status )) && status == Started) Sleep( 1 );
++    if (SUCCEEDED(hr) && status != Completed)
++    {
++        if (FAILED(IAsyncInfo_get_ErrorCode( info, &hr )) || SUCCEEDED(hr)) hr = E_FAIL;
++        if (status == Canceled) hr = HRESULT_FROM_WIN32( ERROR_CANCELLED );
++    }
++    IAsyncInfo_Release( info );
++    return hr;
++}
++
++/* ---- saved ink ----
++ * "WUINK1\0\0", UINT32 stroke count, then per stroke: Color (4 bytes), UINT32 pen tip, FLOAT width and height,
++ * BYTE ignore pressure, fit to curve, highlighter, pencil, FLOAT pencil opacity, 6 FLOAT point transform, UINT32
++ * pointer id, UINT32 point count and per point FLOAT x, y, pressure, tilt x, tilt y and UINT64 timestamp. In a GIF,
++ * it goes in an application extension "WINEUWP1INK" after a 1x1 transparent image. */
++
++static const BYTE ink_magic[8] = { 'W','U','I','N','K','1',0,0 };
++
++struct bytes
++{
++    BYTE *data;
++    SIZE_T size, capacity;
++};
++
++static BOOL bytes_add( struct bytes *b, const void *data, SIZE_T size )
++{
++    if (b->size + size > b->capacity)
++    {
++        SIZE_T capacity = max( b->capacity * 2, b->size + size + 256 );
++        BYTE *grown;
++        if (!(grown = realloc( b->data, capacity ))) return FALSE;
++        b->data = grown;
++        b->capacity = capacity;
++    }
++    memcpy( b->data + b->size, data, size );
++    b->size += size;
++    return TRUE;
++}
++
++static BOOL bytes_u32( struct bytes *b, UINT32 v ) { return bytes_add( b, &v, sizeof(v) ); }
++static BOOL bytes_f( struct bytes *b, FLOAT v ) { return bytes_add( b, &v, sizeof(v) ); }
++
++static BOOL serialize_strokes( struct stroke **strokes, UINT32 count, struct bytes *out )
++{
++    UINT32 i, j;
++    BOOL ok;
++
++    ok = bytes_add( out, ink_magic, sizeof(ink_magic) ) && bytes_u32( out, count );
++    for (i = 0; ok && i < count; i++)
++    {
++        struct stroke *s = strokes[i];
++        struct attrs *a = s->attrs;
++        BYTE flags[4] = { a->ignore_pressure, a->fit_to_curve, a->highlighter, a->kind == InkDrawingAttributesKind_Pencil };
++
++        ok = bytes_add( out, &a->color, sizeof(a->color) ) && bytes_u32( out, a->tip ) &&
++             bytes_f( out, a->size.Width ) && bytes_f( out, a->size.Height ) && bytes_add( out, flags, 4 ) &&
++             bytes_f( out, a->pencil_opacity ) && bytes_add( out, &s->transform, sizeof(s->transform) ) &&
++             bytes_u32( out, s->pointer_id ) && bytes_u32( out, s->count );
++        for (j = 0; ok && j < s->count; j++)
++        {
++            const struct ink_point *p = &s->points[j];
++            ok = bytes_f( out, p->position.X ) && bytes_f( out, p->position.Y ) && bytes_f( out, p->pressure ) &&
++                 bytes_f( out, p->tilt_x ) && bytes_f( out, p->tilt_y ) && bytes_add( out, &p->timestamp, 8 );
++        }
++    }
++    return ok;
++}
++
++struct reader
++{
++    const BYTE *data;
++    SIZE_T size, pos;
++};
++
++static BOOL read_bytes( struct reader *r, void *out, SIZE_T size )
++{
++    if (r->size - r->pos < size) return FALSE;
++    memcpy( out, r->data + r->pos, size );
++    r->pos += size;
++    return TRUE;
++}
++
++static HRESULT deserialize_strokes( const BYTE *data, SIZE_T size, struct stroke ***out, UINT32 *out_count )
++{
++    struct reader r = { data, size, 0 };
++    struct stroke **strokes;
++    BYTE magic[8];
++    UINT32 count, i, j;
++
++    *out = NULL;
++    *out_count = 0;
++    if (!read_bytes( &r, magic, 8 ) || memcmp( magic, ink_magic, 8 ) || !read_bytes( &r, &count, 4 )) return E_FAIL;
++    if (count > (size - r.pos) / 16) return E_FAIL;
++    if (!(strokes = calloc( max( count, 1 ), sizeof(*strokes) ))) return E_OUTOFMEMORY;
++    for (i = 0; i < count; i++)
++    {
++        struct ink_point *points = NULL;
++        UINT32 tip, pointer_id, points_count;
++        BYTE flags[4];
++        FLOAT opacity;
++        Matrix3x2 transform;
++        struct attrs *a;
++        Color color;
++        Size sz;
++
++        if (!read_bytes( &r, &color, 4 ) || !read_bytes( &r, &tip, 4 ) || !read_bytes( &r, &sz.Width, 4 ) ||
++            !read_bytes( &r, &sz.Height, 4 ) || !read_bytes( &r, flags, 4 ) || !read_bytes( &r, &opacity, 4 ) ||
++            !read_bytes( &r, &transform, sizeof(transform) ) || !read_bytes( &r, &pointer_id, 4 ) ||
++            !read_bytes( &r, &points_count, 4 ) || points_count > (size - r.pos) / 28)
++            goto fail;
++        if (points_count && !(points = calloc( points_count, sizeof(*points) ))) goto fail;
++        for (j = 0; j < points_count; j++)
++        {
++            struct ink_point *p = &points[j];
++            if (!read_bytes( &r, &p->position.X, 4 ) || !read_bytes( &r, &p->position.Y, 4 ) ||
++                !read_bytes( &r, &p->pressure, 4 ) || !read_bytes( &r, &p->tilt_x, 4 ) ||
++                !read_bytes( &r, &p->tilt_y, 4 ) || !read_bytes( &r, &p->timestamp, 8 ))
++            {
++                free( points );
++                goto fail;
++            }
++        }
++        if (!(a = attrs_create( flags[3] ? InkDrawingAttributesKind_Pencil : InkDrawingAttributesKind_Default )))
++        {
++            free( points );
++            goto fail;
++        }
++        a->color = color;
++        a->tip = tip;
++        a->size = sz;
++        a->ignore_pressure = !!flags[0];
++        a->fit_to_curve = !!flags[1];
++        a->highlighter = !!flags[2];
++        a->pencil_opacity = opacity;
++        if (!(strokes[i] = stroke_create( a, points, points_count ))) goto fail;
++        strokes[i]->transform = transform;
++        strokes[i]->pointer_id = pointer_id;
++    }
++    *out = strokes;
++    *out_count = count;
++    return S_OK;
++
++fail:
++    for (i = 0; i < count; i++) if (strokes[i]) stroke_Release( &strokes[i]->IInkStroke_iface );
++    free( strokes );
++    return E_FAIL;
++}
++
++static const BYTE gif_head[] =
++{
++    'G','I','F','8','9','a', 1,0, 1,0, 0x80, 0, 0,   /* 1x1, a 2-colour table */
++    0,0,0, 0xff,0xff,0xff,
++    0x21,0xf9, 4, 1, 0,0, 0, 0,                        /* colour 0 is transparent */
++    0x2c, 0,0, 0,0, 1,0, 1,0, 0,                       /* the image */
++    2, 2, 0x44, 0x01, 0,
++};
++
++static const BYTE gif_app[] = { 0x21, 0xff, 11, 'W','I','N','E','U','W','P','1','I','N','K' };
++
++static BOOL wrap_in_gif( const struct bytes *ink, struct bytes *out )
++{
++    SIZE_T pos;
++    BOOL ok = bytes_add( out, gif_head, sizeof(gif_head) ) && bytes_add( out, gif_app, sizeof(gif_app) );
++
++    for (pos = 0; ok && pos < ink->size; pos += 255)
++    {
++        BYTE len = min( 255, ink->size - pos );
++        ok = bytes_add( out, &len, 1 ) && bytes_add( out, ink->data + pos, len );
++    }
++    if (ok) ok = bytes_add( out, "\0\x3b", 2 );   /* block terminator, trailer */
++    return ok;
++}
++
++/* the ink in a GIF this module saved, or the data itself */
++static BOOL unwrap_gif( const BYTE *data, SIZE_T size, struct bytes *out )
++{
++    SIZE_T pos;
++
++    if (size < 6 || memcmp( data, "GIF8", 4 )) return bytes_add( out, data, size );
++    for (pos = 0; pos + sizeof(gif_app) <= size; pos++)
++    {
++        if (memcmp( data + pos, gif_app, sizeof(gif_app) )) continue;
++        pos += sizeof(gif_app);
++        while (pos < size && data[pos])
++        {
++            BYTE len = data[pos++];
++            if (pos + len > size || !bytes_add( out, data + pos, len )) return FALSE;
++            pos += len;
++        }
++        return TRUE;
++    }
++    return FALSE;
++}
++
++/* ---- InkStrokeContainer ---- */
++
++struct container
++{
++    IInkStrokeContainer IInkStrokeContainer_iface;
++    IInkStrokeContainer2 IInkStrokeContainer2_iface;
++    IInkStrokeContainer3 IInkStrokeContainer3_iface;
++    IInspectable *outer;   /* the InkManager it is part of, or NULL */
++    LONG ref;
++    CRITICAL_SECTION cs;
++    struct stroke **strokes;
++    UINT32 count, capacity;
++};
++
++static CRITICAL_SECTION clipboard_cs;
++static CRITICAL_SECTION_DEBUG clipboard_cs_debug =
++{
++    0, 0, &clipboard_cs,
++    { &clipboard_cs_debug.ProcessLocksList, &clipboard_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": clipboard_cs") }
++};
++static CRITICAL_SECTION clipboard_cs = { &clipboard_cs_debug, -1, 0, 0, 0, 0 };
++static struct stroke **clipboard;
++static UINT32 clipboard_count;
++
++static inline struct container *impl_from_IInkStrokeContainer( IInkStrokeContainer *iface )
++{
++    return CONTAINING_RECORD( iface, struct container, IInkStrokeContainer_iface );
++}
++
++static HRESULT WINAPI container_QueryInterface( IInkStrokeContainer *iface, REFIID iid, void **out )
++{
++    struct container *impl = impl_from_IInkStrokeContainer( iface );
++
++    if (impl->outer) return IInspectable_QueryInterface( impl->outer, iid, out );
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IInkStrokeContainer ))
++        *out = &impl->IInkStrokeContainer_iface;
++    else if (IsEqualGUID( iid, &IID_IInkStrokeContainer2 )) *out = &impl->IInkStrokeContainer2_iface;
++    else if (IsEqualGUID( iid, &IID_IInkStrokeContainer3 )) *out = &impl->IInkStrokeContainer3_iface;
++    else
++    {
++        if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IInspectable_AddRef( (IInspectable *)*out );
++    return S_OK;
++}
++
++static void container_clear( struct container *impl )
++{
++    UINT32 i;
++    for (i = 0; i < impl->count; i++) stroke_Release( &impl->strokes[i]->IInkStroke_iface );
++    impl->count = 0;
++}
++
++static void container_cleanup( struct container *impl )
++{
++    container_clear( impl );
++    free( impl->strokes );
++    impl->cs.DebugInfo->Spare[0] = 0;
++    DeleteCriticalSection( &impl->cs );
++}
++
++static ULONG WINAPI container_AddRef( IInkStrokeContainer *iface )
++{
++    struct container *impl = impl_from_IInkStrokeContainer( iface );
++    if (impl->outer) return IInspectable_AddRef( impl->outer );
++    return InterlockedIncrement( &impl->ref );
++}
++
++static ULONG WINAPI container_Release( IInkStrokeContainer *iface )
++{
++    struct container *impl = impl_from_IInkStrokeContainer( iface );
++    ULONG ref;
++
++    if (impl->outer) return IInspectable_Release( impl->outer );
++    if (!(ref = InterlockedDecrement( &impl->ref )))
++    {
++        container_cleanup( impl );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI container_GetIids( IInkStrokeContainer *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI container_GetRuntimeClassName( IInkStrokeContainer *iface, HSTRING *name )
++{
++    struct container *impl = impl_from_IInkStrokeContainer( iface );
++    if (impl->outer) return IInspectable_GetRuntimeClassName( impl->outer, name );
++    return WindowsCreateString( RuntimeClass_Windows_UI_Input_Inking_InkStrokeContainer,
++                                wcslen( RuntimeClass_Windows_UI_Input_Inking_InkStrokeContainer ), name );
++}
++
++static HRESULT WINAPI container_GetTrustLevel( IInkStrokeContainer *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++/* call with the container's lock held; takes a reference */
++static HRESULT container_add( struct container *impl, struct stroke *stroke )
++{
++    UINT32 i;
++
++    for (i = 0; i < impl->count; i++) if (impl->strokes[i] == stroke) return S_OK;   /* already in */
++    if (impl->count == impl->capacity)
++    {
++        UINT32 capacity = max( 16, impl->capacity * 2 );
++        struct stroke **grown;
++        if (!(grown = realloc( impl->strokes, capacity * sizeof(*grown) ))) return E_OUTOFMEMORY;
++        impl->strokes = grown;
++        impl->capacity = capacity;
++    }
++    stroke_AddRef( &stroke->IInkStroke_iface );
++    impl->strokes[impl->count++] = stroke;
++    return S_OK;
++}
++
++static Rect container_bounds( struct container *impl, BOOL selected_only )
++{
++    Rect rect = {0};
++    UINT32 i;
++
++    for (i = 0; i < impl->count; i++)
++        if (!selected_only || impl->strokes[i]->selected) rect = rect_union( rect, stroke_bounds( impl->strokes[i] ) );
++    return rect;
++}
++
++static HRESULT WINAPI container_get_BoundingRect( IInkStrokeContainer *iface, Rect *value )
++{
++    struct container *impl = impl_from_IInkStrokeContainer( iface );
++
++    EnterCriticalSection( &impl->cs );
++    *value = container_bounds( impl, FALSE );
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI container_AddStroke( IInkStrokeContainer *iface, IInkStroke *stroke )
++{
++    struct container *impl = impl_from_IInkStrokeContainer( iface );
++    struct stroke *s;
++    HRESULT hr;
++
++    if (!(s = stroke_from_app( stroke ))) return E_INVALIDARG;
++    EnterCriticalSection( &impl->cs );
++    hr = container_add( impl, s );
++    LeaveCriticalSection( &impl->cs );
++    return hr;
++}
++
++/* call with the lock held: removes the strokes for which remove() is true and gives their bounds */
++static Rect container_remove_if( struct container *impl, BOOL (*remove)( struct stroke *, const void * ), const void *arg )
++{
++    Rect rect = {0};
++    UINT32 i, n = 0;
++
++    for (i = 0; i < impl->count; i++)
++    {
++        struct stroke *s = impl->strokes[i];
++        if (remove( s, arg ))
++        {
++            rect = rect_union( rect, stroke_bounds( s ) );
++            stroke_Release( &s->IInkStroke_iface );
++        }
++        else impl->strokes[n++] = s;
++    }
++    impl->count = n;
++    return rect;
++}
++
++static BOOL is_selected( struct stroke *stroke, const void *arg )
++{
++    return stroke->selected;
++}
++
++static HRESULT WINAPI container_DeleteSelected( IInkStrokeContainer *iface, Rect *value )
++{
++    struct container *impl = impl_from_IInkStrokeContainer( iface );
++
++    EnterCriticalSection( &impl->cs );
++    *value = container_remove_if( impl, is_selected, NULL );
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI container_MoveSelected( IInkStrokeContainer *iface, Point translation, Rect *value )
++{
++    struct container *impl = impl_from_IInkStrokeContainer( iface );
++    Rect before;
++    UINT32 i;
++
++    EnterCriticalSection( &impl->cs );
++    before = container_bounds( impl, TRUE );
++    for (i = 0; i < impl->count; i++) if (impl->strokes[i]->selected) stroke_translate( impl->strokes[i], translation );
++    LeaveCriticalSection( &impl->cs );
++    *value = before;   /* the selection's bounds before the move */
++    return S_OK;
++}
++
++static BOOL point_in_polygon( Point p, const Point *poly, UINT32 n )
++{
++    BOOL inside = FALSE;
++    UINT32 i, j;
++
++    for (i = 0, j = n - 1; i < n; j = i++)
++    {
++        if ((poly[i].Y > p.Y) != (poly[j].Y > p.Y) &&
++            p.X < (poly[j].X - poly[i].X) * (p.Y - poly[i].Y) / (poly[j].Y - poly[i].Y) + poly[i].X)
++            inside = !inside;
++    }
++    return inside;
++}
++
++static HRESULT points_from_iterable( IIterable_Point *iterable, Point **out, UINT32 *out_count )
++{
++    UINT32 count = 0, capacity = 0;
++    IIterator_Point *it;
++    boolean more = FALSE;
++    Point *list = NULL, p;
++    HRESULT hr;
++
++    *out = NULL;
++    *out_count = 0;
++    if (!iterable) return E_INVALIDARG;
++    if (FAILED(hr = IIterable_Point_First( iterable, &it ))) return hr;
++    IIterator_Point_get_HasCurrent( it, &more );
++    while (more)
++    {
++        if (FAILED(hr = IIterator_Point_get_Current( it, &p ))) break;
++        if (count == capacity)
++        {
++            Point *grown;
++            capacity = max( 32, capacity * 2 );
++            if (!(grown = realloc( list, capacity * sizeof(*list) ))) { hr = E_OUTOFMEMORY; break; }
++            list = grown;
++        }
++        list[count++] = p;
++        if (FAILED(hr = IIterator_Point_MoveNext( it, &more ))) break;
++    }
++    IIterator_Point_Release( it );
++    if (FAILED(hr)) { free( list ); return hr; }
++    *out = list;
++    *out_count = count;
++    return S_OK;
++}
++
++static HRESULT WINAPI container_SelectWithPolyLine( IInkStrokeContainer *iface, IIterable_Point *polyline, Rect *value )
++{
++    struct container *impl = impl_from_IInkStrokeContainer( iface );
++    UINT32 n, i, j, inside;
++    Point *poly;
++    HRESULT hr;
++
++    if (FAILED(hr = points_from_iterable( polyline, &poly, &n ))) return hr;
++    EnterCriticalSection( &impl->cs );
++    for (i = 0; i < impl->count; i++)
++    {
++        struct stroke *s = impl->strokes[i];
++        for (j = inside = 0; n >= 3 && j < s->count; j++)
++            if (point_in_polygon( transform_point( &s->transform, s->points[j].position ), poly, n )) inside++;
++        s->selected = s->count && inside * 2 >= s->count;   /* most of the stroke is inside the lasso */
++    }
++    *value = container_bounds( impl, TRUE );
++    LeaveCriticalSection( &impl->cs );
++    free( poly );
++    return S_OK;
++}
++
++static BOOL segments_cross( Point a, Point b, Point c, Point d )
++{
++    FLOAT d1 = (b.X - a.X) * (c.Y - a.Y) - (b.Y - a.Y) * (c.X - a.X);
++    FLOAT d2 = (b.X - a.X) * (d.Y - a.Y) - (b.Y - a.Y) * (d.X - a.X);
++    FLOAT d3 = (d.X - c.X) * (a.Y - c.Y) - (d.Y - c.Y) * (a.X - c.X);
++    FLOAT d4 = (d.X - c.X) * (b.Y - c.Y) - (d.Y - c.Y) * (b.X - c.X);
++    return ((d1 > 0) != (d2 > 0)) && ((d3 > 0) != (d4 > 0));
++}
++
++static FLOAT distance_to_segment( Point p, Point a, Point b )
++{
++    FLOAT dx = b.X - a.X, dy = b.Y - a.Y, len = dx * dx + dy * dy, t;
++
++    t = len > 0 ? ((p.X - a.X) * dx + (p.Y - a.Y) * dy) / len : 0;
++    t = max( 0, min( 1, t ) );
++    dx = a.X + t * dx - p.X;
++    dy = a.Y + t * dy - p.Y;
++    return sqrtf( dx * dx + dy * dy );
++}
++
++/* does the line from a to b cross the stroke, or pass within its pen's reach */
++static BOOL stroke_hit( struct stroke *s, Point a, Point b, FLOAT reach )
++{
++    Point prev, p;
++    UINT32 j;
++
++    for (j = 0; j < s->count; j++)
++    {
++        p = transform_point( &s->transform, s->points[j].position );
++        if (distance_to_segment( p, a, b ) <= reach) return TRUE;
++        if (j && segments_cross( prev, p, a, b )) return TRUE;
++        prev = p;
++    }
++    return FALSE;
++}
++
++static HRESULT WINAPI container_SelectWithLine( IInkStrokeContainer *iface, Point from, Point to, Rect *value )
++{
++    struct container *impl = impl_from_IInkStrokeContainer( iface );
++    UINT32 i;
++
++    EnterCriticalSection( &impl->cs );
++    for (i = 0; i < impl->count; i++) impl->strokes[i]->selected = stroke_hit( impl->strokes[i], from, to, 0 );
++    *value = container_bounds( impl, TRUE );
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI container_CopySelectedToClipboard( IInkStrokeContainer *iface )
++{
++    struct container *impl = impl_from_IInkStrokeContainer( iface );
++    struct stroke **copies;
++    UINT32 i, n = 0;
++
++    EnterCriticalSection( &impl->cs );
++    if (!(copies = calloc( max( impl->count, 1 ), sizeof(*copies) )))
++    {
++        LeaveCriticalSection( &impl->cs );
++        return E_OUTOFMEMORY;
++    }
++    for (i = 0; i < impl->count; i++)
++        if (impl->strokes[i]->selected && (copies[n] = stroke_clone( impl->strokes[i] ))) n++;
++    LeaveCriticalSection( &impl->cs );
++
++    EnterCriticalSection( &clipboard_cs );
++    for (i = 0; i < clipboard_count; i++) stroke_Release( &clipboard[i]->IInkStroke_iface );
++    free( clipboard );
++    clipboard = copies;
++    clipboard_count = n;
++    LeaveCriticalSection( &clipboard_cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI container_PasteFromClipboard( IInkStrokeContainer *iface, Point position, Rect *value )
++{
++    struct container *impl = impl_from_IInkStrokeContainer( iface );
++    Rect bounds = {0}, pasted = {0};
++    struct stroke *copy;
++    Point offset;
++    UINT32 i;
++    HRESULT hr = S_OK;
++
++    EnterCriticalSection( &clipboard_cs );
++    for (i = 0; i < clipboard_count; i++) bounds = rect_union( bounds, stroke_bounds( clipboard[i] ) );
++    offset.X = position.X - bounds.X;
++    offset.Y = position.Y - bounds.Y;
++    EnterCriticalSection( &impl->cs );
++    for (i = 0; i < impl->count; i++) impl->strokes[i]->selected = FALSE;
++    for (i = 0; i < clipboard_count && SUCCEEDED(hr); i++)
++    {
++        if (!(copy = stroke_clone( clipboard[i] ))) { hr = E_OUTOFMEMORY; break; }
++        stroke_translate( copy, offset );
++        copy->selected = TRUE;
++        hr = container_add( impl, copy );
++        pasted = rect_union( pasted, stroke_bounds( copy ) );
++        stroke_Release( &copy->IInkStroke_iface );
++    }
++    LeaveCriticalSection( &impl->cs );
++    LeaveCriticalSection( &clipboard_cs );
++    *value = pasted;
++    return hr;
++}
++
++static HRESULT WINAPI container_CanPasteFromClipboard( IInkStrokeContainer *iface, boolean *value )
++{
++    EnterCriticalSection( &clipboard_cs );
++    *value = clipboard_count > 0;
++    LeaveCriticalSection( &clipboard_cs );
++    return S_OK;
++}
++
++struct io_job
++{
++    struct container *container;
++    struct async *async;
++    IUnknown *stream;   /* IInputStream or IOutputStream */
++    InkPersistenceFormat format;
++};
++
++static HRESULT make_buffer( UINT32 capacity, IBuffer **out )
++{
++    IBufferFactory *factory;
++    HRESULT hr;
++
++    if (FAILED(hr = activation_factory( L"Windows.Storage.Streams.Buffer", &IID_IBufferFactory, (void **)&factory ))) return hr;
++    hr = IBufferFactory_Create( factory, capacity, out );
++    IBufferFactory_Release( factory );
++    return hr;
++}
++
++static HRESULT buffer_bytes( IBuffer *buffer, BYTE **bytes )
++{
++    IBufferByteAccess *access;
++    HRESULT hr;
++
++    if (FAILED(hr = IBuffer_QueryInterface( buffer, &IID_IBufferByteAccess_ink, (void **)&access ))) return hr;
++    hr = IBufferByteAccess_Buffer( access, bytes );
++    IBufferByteAccess_Release( access );
++    return hr;
++}
++
++static HRESULT load_strokes( struct io_job *job )
++{
++    struct bytes data = {0}, ink = {0};
++    IAsyncOperationWithProgress_IBuffer_UINT32 *op;
++    IInputStream *stream = (IInputStream *)job->stream;
++    struct stroke **strokes;
++    IBuffer *buffer, *result;
++    UINT32 count, length, i;
++    BYTE *bytes;
++    HRESULT hr;
++
++    if (FAILED(hr = make_buffer( 65536, &buffer ))) return hr;
++    for (;;)
++    {
++        if (FAILED(hr = IInputStream_ReadAsync( stream, buffer, 65536, InputStreamOptions_None, &op ))) break;
++        if (SUCCEEDED(hr = wait_operation( (IUnknown *)op )))
++            hr = IAsyncOperationWithProgress_IBuffer_UINT32_GetResults( op, &result );
++        IAsyncOperationWithProgress_IBuffer_UINT32_Release( op );
++        if (FAILED(hr)) break;
++        length = 0;
++        IBuffer_get_Length( result, &length );
++        if (length && SUCCEEDED(hr = buffer_bytes( result, &bytes )) && !bytes_add( &data, bytes, length ))
++            hr = E_OUTOFMEMORY;
++        IBuffer_Release( result );
++        if (FAILED(hr) || !length) break;
++    }
++    IBuffer_Release( buffer );
++    if (SUCCEEDED(hr) && !unwrap_gif( data.data, data.size, &ink )) hr = E_FAIL;
++    if (SUCCEEDED(hr)) hr = deserialize_strokes( ink.data, ink.size, &strokes, &count );
++    free( data.data );
++    free( ink.data );
++    if (FAILED(hr))
++    {
++        WARN( "not ink this module can load, hr %#lx.\n", hr );
++        return hr == E_OUTOFMEMORY ? hr : E_FAIL;
++    }
++    EnterCriticalSection( &job->container->cs );
++    container_clear( job->container );
++    for (i = 0; i < count; i++)
++    {
++        container_add( job->container, strokes[i] );
++        stroke_Release( &strokes[i]->IInkStroke_iface );
++    }
++    LeaveCriticalSection( &job->container->cs );
++    free( strokes );
++    TRACE( "loaded %u strokes.\n", count );
++    return S_OK;
++}
++
++static HRESULT save_strokes( struct io_job *job, UINT32 *written )
++{
++    IOutputStream *stream = (IOutputStream *)job->stream;
++    struct bytes ink = {0}, file = {0}, *out;
++    IAsyncOperationWithProgress_UINT32_UINT32 *op;
++    IAsyncOperation_boolean *flush;
++    IBuffer *buffer;
++    boolean flushed;
++    BYTE *bytes;
++    BOOL ok;
++    HRESULT hr;
++
++    EnterCriticalSection( &job->container->cs );
++    ok = serialize_strokes( job->container->strokes, job->container->count, &ink );
++    LeaveCriticalSection( &job->container->cs );
++    if (ok && job->format == InkPersistenceFormat_GifWithEmbeddedIsf) ok = wrap_in_gif( &ink, &file );
++    out = job->format == InkPersistenceFormat_GifWithEmbeddedIsf ? &file : &ink;
++    if (!ok) hr = E_OUTOFMEMORY;
++    else if (SUCCEEDED(hr = make_buffer( out->size, &buffer )))
++    {
++        if (SUCCEEDED(hr = buffer_bytes( buffer, &bytes )))
++        {
++            memcpy( bytes, out->data, out->size );
++            IBuffer_put_Length( buffer, out->size );
++            if (SUCCEEDED(hr = IOutputStream_WriteAsync( stream, buffer, &op )))
++            {
++                if (SUCCEEDED(hr = wait_operation( (IUnknown *)op )))
++                    hr = IAsyncOperationWithProgress_UINT32_UINT32_GetResults( op, written );
++                IAsyncOperationWithProgress_UINT32_UINT32_Release( op );
++            }
++            if (SUCCEEDED(hr) && SUCCEEDED(IOutputStream_FlushAsync( stream, &flush )))
++            {
++                if (SUCCEEDED(wait_operation( (IUnknown *)flush ))) IAsyncOperation_boolean_GetResults( flush, &flushed );
++                IAsyncOperation_boolean_Release( flush );
++            }
++        }
++        IBuffer_Release( buffer );
++    }
++    free( ink.data );
++    free( file.data );
++    return hr;
++}
++
++static DWORD WINAPI io_thread( void *arg )
++{
++    struct io_job *job = arg;
++    UINT32 written = 0;
++    HRESULT hr;
++
++    CoInitializeEx( NULL, COINIT_MULTITHREADED );
++    if (job->async->kind == ASYNC_LOAD) hr = load_strokes( job );
++    else
++    {
++        hr = save_strokes( job, &written );
++        job->async->bytes = written;
++    }
++    async_finish( job->async, hr );
++    IUnknown_Release( job->stream );
++    container_Release( &job->container->IInkStrokeContainer_iface );
++    async_Release( &job->async->IInspectable_iface );
++    free( job );
++    CoUninitialize();
++    return 0;
++}
++
++static HRESULT start_io( struct container *impl, enum async_kind kind, IUnknown *stream, InkPersistenceFormat format,
++                         void **value )
++{
++    struct io_job *job;
++    HANDLE thread;
++
++    *value = NULL;
++    if (!stream) return E_INVALIDARG;
++    if (!(job = calloc( 1, sizeof(*job) ))) return E_OUTOFMEMORY;
++    if (!(job->async = async_create( kind ))) { free( job ); return E_OUTOFMEMORY; }
++    job->container = impl;
++    container_AddRef( &impl->IInkStrokeContainer_iface );
++    job->stream = stream;
++    IUnknown_AddRef( stream );
++    job->format = format;
++    async_AddRef( &job->async->IInspectable_iface );
++    *value = &job->async->IInspectable_iface;
++    if (!(thread = CreateThread( NULL, 0, io_thread, job, 0, NULL ))) io_thread( job );
++    else CloseHandle( thread );
++    return S_OK;
++}
++
++static HRESULT WINAPI container_LoadAsync( IInkStrokeContainer *iface, IInputStream *stream,
++                                           IAsyncActionWithProgress_UINT64 **value )
++{
++    return start_io( impl_from_IInkStrokeContainer( iface ), ASYNC_LOAD, (IUnknown *)stream, 0, (void **)value );
++}
++
++static HRESULT WINAPI container_SaveAsync( IInkStrokeContainer *iface, IOutputStream *stream,
++                                           IAsyncOperationWithProgress_UINT32_UINT32 **value )
++{
++    return start_io( impl_from_IInkStrokeContainer( iface ), ASYNC_SAVE, (IUnknown *)stream,
++                     InkPersistenceFormat_GifWithEmbeddedIsf, (void **)value );
++}
++
++static HRESULT WINAPI container_UpdateRecognitionResults( IInkStrokeContainer *iface, IVectorView_InkRecognitionResult *results )
++{
++    return S_OK;   /* results only come from a recognizer, and there is none */
++}
++
++static HRESULT WINAPI container_GetStrokes( IInkStrokeContainer *iface, IVectorView_InkStroke **value )
++{
++    struct container *impl = impl_from_IInkStrokeContainer( iface );
++    HRESULT hr;
++
++    EnterCriticalSection( &impl->cs );
++    hr = view_from_objects( &stroke_iids, (IInspectable **)impl->strokes, impl->count, (void **)value );
++    LeaveCriticalSection( &impl->cs );
++    return hr;
++}
++
++static HRESULT WINAPI container_GetRecognitionResults( IInkStrokeContainer *iface, IVectorView_InkRecognitionResult **value )
++{
++    return view_from_objects( &result_iids, NULL, 0, (void **)value );
++}
++
++static const IInkStrokeContainerVtbl container_vtbl =
++{
++    container_QueryInterface,
++    container_AddRef,
++    container_Release,
++    container_GetIids,
++    container_GetRuntimeClassName,
++    container_GetTrustLevel,
++    container_get_BoundingRect,
++    container_AddStroke,
++    container_DeleteSelected,
++    container_MoveSelected,
++    container_SelectWithPolyLine,
++    container_SelectWithLine,
++    container_CopySelectedToClipboard,
++    container_PasteFromClipboard,
++    container_CanPasteFromClipboard,
++    container_LoadAsync,
++    container_SaveAsync,
++    container_UpdateRecognitionResults,
++    container_GetStrokes,
++    container_GetRecognitionResults,
++};
++
++DEFINE_IINSPECTABLE( container2, IInkStrokeContainer2, struct container, IInkStrokeContainer_iface )
++
++static HRESULT WINAPI container2_AddStrokes( IInkStrokeContainer2 *iface, IIterable_InkStroke *strokes )
++{
++    struct container *impl = impl_from_IInkStrokeContainer2( iface );
++    IIterator_InkStroke *it;
++    boolean more = FALSE;
++    IInkStroke *stroke;
++    struct stroke *s;
++    HRESULT hr;
++
++    if (!strokes) return E_INVALIDARG;
++    if (FAILED(hr = IIterable_InkStroke_First( strokes, &it ))) return hr;
++    IIterator_InkStroke_get_HasCurrent( it, &more );
++    EnterCriticalSection( &impl->cs );
++    while (more)
++    {
++        if (FAILED(hr = IIterator_InkStroke_get_Current( it, &stroke ))) break;
++        if ((s = stroke_from_app( stroke ))) hr = container_add( impl, s );
++        IInkStroke_Release( stroke );
++        if (FAILED(hr) || FAILED(hr = IIterator_InkStroke_MoveNext( it, &more ))) break;
++    }
++    LeaveCriticalSection( &impl->cs );
++    IIterator_InkStroke_Release( it );
++    return hr;
++}
++
++static HRESULT WINAPI container2_Clear( IInkStrokeContainer2 *iface )
++{
++    struct container *impl = impl_from_IInkStrokeContainer2( iface );
++
++    EnterCriticalSection( &impl->cs );
++    container_clear( impl );
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static const IInkStrokeContainer2Vtbl container2_vtbl =
++{
++    container2_QueryInterface,
++    container2_AddRef,
++    container2_Release,
++    container2_GetIids,
++    container2_GetRuntimeClassName,
++    container2_GetTrustLevel,
++    container2_AddStrokes,
++    container2_Clear,
++};
++
++DEFINE_IINSPECTABLE( container3, IInkStrokeContainer3, struct container, IInkStrokeContainer_iface )
++
++static HRESULT WINAPI container3_SaveWithFormatAsync( IInkStrokeContainer3 *iface, IOutputStream *stream,
++                                                      InkPersistenceFormat format,
++                                                      IAsyncOperationWithProgress_UINT32_UINT32 **value )
++{
++    return start_io( impl_from_IInkStrokeContainer3( iface ), ASYNC_SAVE, (IUnknown *)stream, format, (void **)value );
++}
++
++static HRESULT WINAPI container3_GetStrokeById( IInkStrokeContainer3 *iface, UINT32 id, IInkStroke **value )
++{
++    struct container *impl = impl_from_IInkStrokeContainer3( iface );
++    UINT32 i;
++
++    *value = NULL;
++    EnterCriticalSection( &impl->cs );
++    for (i = 0; i < impl->count; i++)
++    {
++        if (impl->strokes[i]->id != id) continue;
++        IInkStroke_AddRef( (*value = &impl->strokes[i]->IInkStroke_iface) );
++        break;
++    }
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static const IInkStrokeContainer3Vtbl container3_vtbl =
++{
++    container3_QueryInterface,
++    container3_AddRef,
++    container3_Release,
++    container3_GetIids,
++    container3_GetRuntimeClassName,
++    container3_GetTrustLevel,
++    container3_SaveWithFormatAsync,
++    container3_GetStrokeById,
++};
++
++static void container_init( struct container *impl, IInspectable *outer )
++{
++    impl->IInkStrokeContainer_iface.lpVtbl = &container_vtbl;
++    impl->IInkStrokeContainer2_iface.lpVtbl = &container2_vtbl;
++    impl->IInkStrokeContainer3_iface.lpVtbl = &container3_vtbl;
++    impl->outer = outer;
++    impl->ref = 1;
++    InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
++    impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": container.cs");
++}
++
++static HRESULT container_create( IInspectable **out )
++{
++    struct container *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    container_init( impl, NULL );
++    *out = (IInspectable *)&impl->IInkStrokeContainer_iface;
++    return S_OK;
++}
++
++/* ---- recognition: no recognizer installed ---- */
++
++static HRESULT recognize_nothing( IAsyncOperation_IVectorView_InkRecognitionResult **value )
++{
++    struct async *async;
++    HRESULT hr;
++
++    if (!(async = async_create( ASYNC_RECOGNIZE ))) return E_OUTOFMEMORY;
++    hr = view_from_objects( &result_iids, NULL, 0, (void **)&async->result );
++    async_finish( async, hr );
++    *value = (IAsyncOperation_IVectorView_InkRecognitionResult *)&async->IInspectable_iface;
++    return S_OK;
++}
++
++struct recognizers
++{
++    IInkRecognizerContainer IInkRecognizerContainer_iface;
++    LONG ref;
++};
++
++static inline struct recognizers *impl_from_IInkRecognizerContainer( IInkRecognizerContainer *iface )
++{
++    return CONTAINING_RECORD( iface, struct recognizers, IInkRecognizerContainer_iface );
++}
++
++static HRESULT WINAPI recognizers_QueryInterface( IInkRecognizerContainer *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IInkRecognizerContainer ))
++    {
++        IInkRecognizerContainer_AddRef( (*out = iface) );
++        return S_OK;
++    }
++    if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI recognizers_AddRef( IInkRecognizerContainer *iface )
++{
++    return InterlockedIncrement( &impl_from_IInkRecognizerContainer( iface )->ref );
++}
++
++static ULONG WINAPI recognizers_Release( IInkRecognizerContainer *iface )
++{
++    struct recognizers *impl = impl_from_IInkRecognizerContainer( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref) free( impl );
++    return ref;
++}
++
++static HRESULT WINAPI recognizers_GetIids( IInkRecognizerContainer *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI recognizers_GetRuntimeClassName( IInkRecognizerContainer *iface, HSTRING *name )
++{
++    return WindowsCreateString( RuntimeClass_Windows_UI_Input_Inking_InkRecognizerContainer,
++                                wcslen( RuntimeClass_Windows_UI_Input_Inking_InkRecognizerContainer ), name );
++}
++
++static HRESULT WINAPI recognizers_GetTrustLevel( IInkRecognizerContainer *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI recognizers_SetDefaultRecognizer( IInkRecognizerContainer *iface, IInkRecognizer *recognizer )
++{
++    return S_OK;
++}
++
++static HRESULT WINAPI recognizers_RecognizeAsync( IInkRecognizerContainer *iface, IInkStrokeContainer *strokes,
++                                                  InkRecognitionTarget target,
++                                                  IAsyncOperation_IVectorView_InkRecognitionResult **value )
++{
++    return recognize_nothing( value );
++}
++
++static HRESULT WINAPI recognizers_GetRecognizers( IInkRecognizerContainer *iface, IVectorView_InkRecognizer **value )
++{
++    return view_from_objects( &recognizer_iids, NULL, 0, (void **)value );
++}
++
++static const IInkRecognizerContainerVtbl recognizers_vtbl =
++{
++    recognizers_QueryInterface,
++    recognizers_AddRef,
++    recognizers_Release,
++    recognizers_GetIids,
++    recognizers_GetRuntimeClassName,
++    recognizers_GetTrustLevel,
++    recognizers_SetDefaultRecognizer,
++    recognizers_RecognizeAsync,
++    recognizers_GetRecognizers,
++};
++
++static HRESULT recognizers_create( IInspectable **out )
++{
++    struct recognizers *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IInkRecognizerContainer_iface.lpVtbl = &recognizers_vtbl;
++    impl->ref = 1;
++    *out = (IInspectable *)&impl->IInkRecognizerContainer_iface;
++    return S_OK;
++}
++
++/* ---- InkManager: a stroke container that also draws, erases and selects from pointer input ---- */
++
++struct manager
++{
++    IInkManager IInkManager_iface;
++    IInkRecognizerContainer IInkRecognizerContainer_iface;
++    LONG ref;
++    struct container strokes;
++    InkManipulationMode mode;
++    struct attrs *defaults;
++    struct builder_state state;
++    Point *lasso;
++    UINT32 lasso_count, lasso_capacity;
++    Point last;
++    Rect erased;
++    BOOL down;
++};
++
++static inline struct manager *impl_from_IInkManager( IInkManager *iface )
++{
++    return CONTAINING_RECORD( iface, struct manager, IInkManager_iface );
++}
++
++static HRESULT WINAPI manager_QueryInterface( IInkManager *iface, REFIID iid, void **out )
++{
++    struct manager *impl = impl_from_IInkManager( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IInkManager ))
++        *out = &impl->IInkManager_iface;
++    else if (IsEqualGUID( iid, &IID_IInkStrokeContainer )) *out = &impl->strokes.IInkStrokeContainer_iface;
++    else if (IsEqualGUID( iid, &IID_IInkStrokeContainer2 )) *out = &impl->strokes.IInkStrokeContainer2_iface;
++    else if (IsEqualGUID( iid, &IID_IInkStrokeContainer3 )) *out = &impl->strokes.IInkStrokeContainer3_iface;
++    else if (IsEqualGUID( iid, &IID_IInkRecognizerContainer )) *out = &impl->IInkRecognizerContainer_iface;
++    else
++    {
++        if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IInspectable_AddRef( (IInspectable *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI manager_AddRef( IInkManager *iface )
++{
++    return InterlockedIncrement( &impl_from_IInkManager( iface )->ref );
++}
++
++static ULONG WINAPI manager_Release( IInkManager *iface )
++{
++    struct manager *impl = impl_from_IInkManager( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        builder_reset( &impl->state );
++        container_cleanup( &impl->strokes );
++        attrs_Release( &impl->defaults->IInkDrawingAttributes_iface );
++        free( impl->lasso );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI manager_GetIids( IInkManager *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI manager_GetRuntimeClassName( IInkManager *iface, HSTRING *name )
++{
++    return WindowsCreateString( RuntimeClass_Windows_UI_Input_Inking_InkManager,
++                                wcslen( RuntimeClass_Windows_UI_Input_Inking_InkManager ), name );
++}
++
++static HRESULT WINAPI manager_GetTrustLevel( IInkManager *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI manager_get_Mode( IInkManager *iface, InkManipulationMode *value )
++{
++    *value = impl_from_IInkManager( iface )->mode;
++    return S_OK;
++}
++
++static HRESULT WINAPI manager_put_Mode( IInkManager *iface, InkManipulationMode value )
++{
++    struct manager *impl = impl_from_IInkManager( iface );
++
++    if (value > InkManipulationMode_Selecting) return E_INVALIDARG;
++    impl->mode = value;
++    return S_OK;
++}
++
++static BOOL lasso_add( struct manager *impl, Point p )
++{
++    if (impl->lasso_count == impl->lasso_capacity)
++    {
++        UINT32 capacity = max( 32, impl->lasso_capacity * 2 );
++        Point *grown;
++        if (!(grown = realloc( impl->lasso, capacity * sizeof(*grown) ))) return FALSE;
++        impl->lasso = grown;
++        impl->lasso_capacity = capacity;
++    }
++    impl->lasso[impl->lasso_count++] = p;
++    return TRUE;
++}
++
++struct erase_args
++{
++    Point from, to;
++};
++
++static BOOL is_hit( struct stroke *stroke, const void *arg )
++{
++    const struct erase_args *line = arg;
++    FLOAT reach = max( 4, max( stroke->attrs->size.Width, stroke->attrs->size.Height ) / 2 );
++    return stroke_hit( stroke, line->from, line->to, reach );
++}
++
++static Rect manager_erase( struct manager *impl, Point to )
++{
++    struct erase_args line = { impl->last, to };
++    Rect rect;
++
++    EnterCriticalSection( &impl->strokes.cs );
++    rect = container_remove_if( &impl->strokes, is_hit, &line );
++    LeaveCriticalSection( &impl->strokes.cs );
++    impl->erased = rect_union( impl->erased, rect );
++    impl->last = to;
++    return rect;
++}
++
++static HRESULT WINAPI manager_ProcessPointerDown( IInkManager *iface, IPointerPoint *pointer )
++{
++    struct manager *impl = impl_from_IInkManager( iface );
++    Point p;
++
++    if (!pointer) return E_INVALIDARG;
++    IPointerPoint_get_Position( pointer, &p );
++    impl->down = TRUE;
++    impl->last = p;
++    memset( &impl->erased, 0, sizeof(impl->erased) );
++    impl->lasso_count = 0;
++    switch (impl->mode)
++    {
++    case InkManipulationMode_Inking: return builder_begin( &impl->state, pointer );
++    case InkManipulationMode_Erasing: manager_erase( impl, p ); return S_OK;
++    default: return lasso_add( impl, p ) ? S_OK : E_OUTOFMEMORY;
++    }
++}
++
++static HRESULT box_rect( Rect rect, IInspectable **out )
++{
++    IPropertyValueStatics *statics;
++    HRESULT hr;
++
++    if (FAILED(hr = activation_factory( RuntimeClass_Windows_Foundation_PropertyValue, &IID_IPropertyValueStatics,
++                                        (void **)&statics ))) return hr;
++    hr = IPropertyValueStatics_CreateRect( statics, rect, out );
++    IPropertyValueStatics_Release( statics );
++    return hr;
++}
++
++static HRESULT WINAPI manager_ProcessPointerUpdate( IInkManager *iface, IPointerPoint *pointer, IInspectable **value )
++{
++    struct manager *impl = impl_from_IInkManager( iface );
++    IPointerPoint *previous = NULL;
++    HRESULT hr;
++    Point p;
++
++    *value = NULL;
++    if (!pointer) return E_INVALIDARG;
++    if (!impl->down) return S_OK;
++    IPointerPoint_get_Position( pointer, &p );
++    switch (impl->mode)
++    {
++    case InkManipulationMode_Inking:
++        /* the point to draw from, as from InkStrokeBuilder.AppendToStroke */
++        if (FAILED(hr = builder_append( &impl->state, pointer, &previous ))) return hr;
++        *value = (IInspectable *)(previous ? previous : pointer);
++        if (!previous) IInspectable_AddRef( *value );
++        return S_OK;
++    case InkManipulationMode_Erasing:
++        return box_rect( manager_erase( impl, p ), value );   /* the area to redraw */
++    default:
++        if (!lasso_add( impl, p )) return E_OUTOFMEMORY;
++        IInspectable_AddRef( (*value = (IInspectable *)pointer) );
++        return S_OK;
++    }
++}
++
++static HRESULT WINAPI manager_ProcessPointerUp( IInkManager *iface, IPointerPoint *pointer, Rect *value )
++{
++    struct manager *impl = impl_from_IInkManager( iface );
++    struct stroke *stroke;
++    HRESULT hr = S_OK;
++    UINT32 i, j, inside;
++    Point p;
++
++    memset( value, 0, sizeof(*value) );
++    if (!pointer) return E_INVALIDARG;
++    if (!impl->down) return S_OK;
++    impl->down = FALSE;
++    IPointerPoint_get_Position( pointer, &p );
++    switch (impl->mode)
++    {
++    case InkManipulationMode_Inking:
++        if (FAILED(hr = builder_end( &impl->state, pointer, impl->defaults, &stroke ))) return hr;
++        EnterCriticalSection( &impl->strokes.cs );
++        hr = container_add( &impl->strokes, stroke );
++        LeaveCriticalSection( &impl->strokes.cs );
++        *value = stroke_bounds( stroke );
++        stroke_Release( &stroke->IInkStroke_iface );
++        return hr;
++    case InkManipulationMode_Erasing:
++        manager_erase( impl, p );
++        *value = impl->erased;
++        return S_OK;
++    default:
++        if (!lasso_add( impl, p )) return E_OUTOFMEMORY;
++        EnterCriticalSection( &impl->strokes.cs );
++        for (i = 0; i < impl->strokes.count; i++)
++        {
++            struct stroke *s = impl->strokes.strokes[i];
++            for (j = inside = 0; impl->lasso_count >= 3 && j < s->count; j++)
++                if (point_in_polygon( transform_point( &s->transform, s->points[j].position ), impl->lasso, impl->lasso_count ))
++                    inside++;
++            s->selected = s->count && inside * 2 >= s->count;
++        }
++        *value = container_bounds( &impl->strokes, TRUE );
++        LeaveCriticalSection( &impl->strokes.cs );
++        impl->lasso_count = 0;
++        return S_OK;
++    }
++}
++
++static HRESULT WINAPI manager_SetDefaultDrawingAttributes( IInkManager *iface, IInkDrawingAttributes *attrs )
++{
++    struct manager *impl = impl_from_IInkManager( iface );
++    struct attrs *copy;
++
++    if (!attrs) return E_INVALIDARG;
++    if (!(copy = attrs_copy( attrs ))) return E_OUTOFMEMORY;
++    attrs_Release( &impl->defaults->IInkDrawingAttributes_iface );
++    impl->defaults = copy;
++    return S_OK;
++}
++
++static HRESULT WINAPI manager_RecognizeAsync2( IInkManager *iface, InkRecognitionTarget target,
++                                               IAsyncOperation_IVectorView_InkRecognitionResult **value )
++{
++    return recognize_nothing( value );
++}
++
++static const IInkManagerVtbl manager_vtbl =
++{
++    manager_QueryInterface,
++    manager_AddRef,
++    manager_Release,
++    manager_GetIids,
++    manager_GetRuntimeClassName,
++    manager_GetTrustLevel,
++    manager_get_Mode,
++    manager_put_Mode,
++    manager_ProcessPointerDown,
++    manager_ProcessPointerUpdate,
++    manager_ProcessPointerUp,
++    manager_SetDefaultDrawingAttributes,
++    manager_RecognizeAsync2,
++};
++
++DEFINE_IINSPECTABLE_( manager_recognizers, IInkRecognizerContainer, struct manager, manager_from_IInkRecognizerContainer,
++                      IInkRecognizerContainer_iface, &impl->IInkManager_iface )
++
++static const IInkRecognizerContainerVtbl manager_recognizers_vtbl =
++{
++    manager_recognizers_QueryInterface,
++    manager_recognizers_AddRef,
++    manager_recognizers_Release,
++    manager_recognizers_GetIids,
++    manager_recognizers_GetRuntimeClassName,
++    manager_recognizers_GetTrustLevel,
++    recognizers_SetDefaultRecognizer,
++    recognizers_RecognizeAsync,
++    recognizers_GetRecognizers,
++};
++
++static HRESULT manager_create( IInspectable **out )
++{
++    struct manager *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IInkManager_iface.lpVtbl = &manager_vtbl;
++    impl->IInkRecognizerContainer_iface.lpVtbl = &manager_recognizers_vtbl;
++    impl->ref = 1;
++    if (!(impl->defaults = attrs_create( InkDrawingAttributesKind_Default )))
++    {
++        free( impl );
++        return E_OUTOFMEMORY;
++    }
++    container_init( &impl->strokes, (IInspectable *)&impl->IInkManager_iface );
++    *out = (IInspectable *)&impl->IInkManager_iface;
++    return S_OK;
++}
++
++/* ---- PenAndInkSettings ---- */
++
++struct settings
++{
++    IPenAndInkSettings IPenAndInkSettings_iface;
++    IPenAndInkSettings2 IPenAndInkSettings2_iface;
++};
++
++static PenHandedness handedness = PenHandedness_Right;
++
++static HRESULT WINAPI settings_QueryInterface( IPenAndInkSettings *iface, REFIID iid, void **out )
++{
++    struct settings *impl = CONTAINING_RECORD( iface, struct settings, IPenAndInkSettings_iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IPenAndInkSettings ))
++        *out = &impl->IPenAndInkSettings_iface;
++    else if (IsEqualGUID( iid, &IID_IPenAndInkSettings2 ))
++        *out = &impl->IPenAndInkSettings2_iface;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    return S_OK;
++}
++
++static ULONG WINAPI settings_AddRef( IPenAndInkSettings *iface ) { return 2; }
++static ULONG WINAPI settings_Release( IPenAndInkSettings *iface ) { return 1; }
++static HRESULT WINAPI settings_GetIids( IPenAndInkSettings *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI settings_GetRuntimeClassName( IPenAndInkSettings *iface, HSTRING *name )
++{
++    return WindowsCreateString( RuntimeClass_Windows_UI_Input_Inking_PenAndInkSettings,
++                                wcslen( RuntimeClass_Windows_UI_Input_Inking_PenAndInkSettings ), name );
++}
++
++static HRESULT WINAPI settings_GetTrustLevel( IPenAndInkSettings *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI settings_get_IsHandwritingDirectlyIntoTextFieldEnabled( IPenAndInkSettings *iface, boolean *value )
++{
++    *value = FALSE;
++    return S_OK;
++}
++
++static HRESULT WINAPI settings_get_PenHandedness( IPenAndInkSettings *iface, PenHandedness *value )
++{
++    *value = handedness;
++    return S_OK;
++}
++
++static HRESULT WINAPI settings_get_HandwritingLineHeight( IPenAndInkSettings *iface, HandwritingLineHeight *value )
++{
++    *value = HandwritingLineHeight_Medium;
++    return S_OK;
++}
++
++static HRESULT WINAPI settings_get_FontFamilyName( IPenAndInkSettings *iface, HSTRING *value )
++{
++    return WindowsCreateString( L"Ink Free", 8, value );
++}
++
++static HRESULT WINAPI settings_get_UserConsentsToHandwritingTelemetryCollection( IPenAndInkSettings *iface, boolean *value )
++{
++    *value = FALSE;
++    return S_OK;
++}
++
++static HRESULT WINAPI settings_get_IsTouchHandwritingEnabled( IPenAndInkSettings *iface, boolean *value )
++{
++    *value = FALSE;
++    return S_OK;
++}
++
++static const IPenAndInkSettingsVtbl settings_vtbl =
++{
++    settings_QueryInterface,
++    settings_AddRef,
++    settings_Release,
++    settings_GetIids,
++    settings_GetRuntimeClassName,
++    settings_GetTrustLevel,
++    settings_get_IsHandwritingDirectlyIntoTextFieldEnabled,
++    settings_get_PenHandedness,
++    settings_get_HandwritingLineHeight,
++    settings_get_FontFamilyName,
++    settings_get_UserConsentsToHandwritingTelemetryCollection,
++    settings_get_IsTouchHandwritingEnabled,
++};
++
++DEFINE_IINSPECTABLE( settings2, IPenAndInkSettings2, struct settings, IPenAndInkSettings_iface )
++
++static HRESULT WINAPI settings2_SetPenHandedness( IPenAndInkSettings2 *iface, PenHandedness value )
++{
++    if (value > PenHandedness_Left) return E_INVALIDARG;
++    handedness = value;
++    return S_OK;
++}
++
++static const IPenAndInkSettings2Vtbl settings2_vtbl =
++{
++    settings2_QueryInterface,
++    settings2_AddRef,
++    settings2_Release,
++    settings2_GetIids,
++    settings2_GetRuntimeClassName,
++    settings2_GetTrustLevel,
++    settings2_SetPenHandedness,
++};
++
++static struct settings settings = { {&settings_vtbl}, {&settings2_vtbl} };
++
++/* ---- activation factories ---- */
++
++struct ink_factory
++{
++    IActivationFactory IActivationFactory_iface;
++    struct { const void *lpVtbl; } statics;
++    const GUID *statics_iid;
++    HRESULT (*create)( IInspectable **out );
++};
++
++static inline struct ink_factory *impl_from_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct ink_factory, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct ink_factory *impl = impl_from_IActivationFactory( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++    {
++        *out = &impl->IActivationFactory_iface;
++        return S_OK;
++    }
++    if (impl->statics_iid && IsEqualGUID( iid, impl->statics_iid ))
++    {
++        *out = &impl->statics;
++        return S_OK;
++    }
++    if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface ) { return 2; }
++static ULONG WINAPI factory_Release( IActivationFactory *iface ) { return 1; }
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    struct ink_factory *impl = impl_from_IActivationFactory( iface );
++
++    *instance = NULL;
++    if (!impl->create) return E_NOTIMPL;
++    return impl->create( instance );
++}
++
++static const IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface,
++    factory_AddRef,
++    factory_Release,
++    factory_GetIids,
++    factory_GetRuntimeClassName,
++    factory_GetTrustLevel,
++    factory_ActivateInstance,
++};
++
++/* the statics interfaces: IInspectable on the factory, then the methods */
++static struct ink_factory *factory_from_statics( void *iface )
++{
++    return CONTAINING_RECORD( iface, struct ink_factory, statics );
++}
++
++static HRESULT WINAPI statics_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    return factory_QueryInterface( &factory_from_statics( iface )->IActivationFactory_iface, iid, out );
++}
++
++static ULONG WINAPI statics_AddRef( void *iface ) { return 2; }
++static ULONG WINAPI statics_Release( void *iface ) { return 1; }
++static HRESULT WINAPI statics_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI statics_GetRuntimeClassName( void *iface, HSTRING *name ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI statics_GetTrustLevel( void *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI attrs_statics_CreateForPencil( void *iface, IInkDrawingAttributes **value )
++{
++    struct attrs *impl;
++
++    if (!(impl = attrs_create( InkDrawingAttributesKind_Pencil ))) return E_OUTOFMEMORY;
++    *value = &impl->IInkDrawingAttributes_iface;
++    return S_OK;
++}
++
++static const struct
++{
++    void *QueryInterface, *AddRef, *Release, *GetIids, *GetRuntimeClassName, *GetTrustLevel;
++    void *CreateForPencil;
++}
++attrs_statics_vtbl =
++{
++    statics_QueryInterface, statics_AddRef, statics_Release, statics_GetIids, statics_GetRuntimeClassName,
++    statics_GetTrustLevel, attrs_statics_CreateForPencil,
++};
++
++static HRESULT WINAPI settings_statics_GetDefault( void *iface, IPenAndInkSettings **value )
++{
++    *value = &settings.IPenAndInkSettings_iface;
++    return S_OK;
++}
++
++static const struct
++{
++    void *QueryInterface, *AddRef, *Release, *GetIids, *GetRuntimeClassName, *GetTrustLevel;
++    void *GetDefault;
++}
++settings_statics_vtbl =
++{
++    statics_QueryInterface, statics_AddRef, statics_Release, statics_GetIids, statics_GetRuntimeClassName,
++    statics_GetTrustLevel, settings_statics_GetDefault,
++};
++
++static HRESULT attrs_activate( IInspectable **out )
++{
++    struct attrs *impl;
++
++    if (!(impl = attrs_create( InkDrawingAttributesKind_Default ))) return E_OUTOFMEMORY;
++    *out = (IInspectable *)&impl->IInkDrawingAttributes_iface;
++    return S_OK;
++}
++
++static struct ink_factory attrs_factory =
++    { {&factory_vtbl}, {&attrs_statics_vtbl}, &IID_IInkDrawingAttributesStatics, attrs_activate };
++static struct ink_factory builder_factory = { {&factory_vtbl}, {NULL}, NULL, builder_create };
++static struct ink_factory container_factory = { {&factory_vtbl}, {NULL}, NULL, container_create };
++static struct ink_factory manager_factory = { {&factory_vtbl}, {NULL}, NULL, manager_create };
++static struct ink_factory recognizers_factory = { {&factory_vtbl}, {NULL}, NULL, recognizers_create };
++static struct ink_factory settings_factory =
++    { {&factory_vtbl}, {&settings_statics_vtbl}, &IID_IPenAndInkSettingsStatics, NULL };
++
++IActivationFactory *ink_drawing_attributes_factory(void) { return &attrs_factory.IActivationFactory_iface; }
++IActivationFactory *ink_stroke_builder_factory(void) { return &builder_factory.IActivationFactory_iface; }
++IActivationFactory *ink_stroke_container_factory(void) { return &container_factory.IActivationFactory_iface; }
++IActivationFactory *ink_manager_factory(void) { return &manager_factory.IActivationFactory_iface; }
++IActivationFactory *ink_recognizer_container_factory(void) { return &recognizers_factory.IActivationFactory_iface; }
++IActivationFactory *pen_and_ink_settings_factory(void) { return &settings_factory.IActivationFactory_iface; }
+diff --git a/dlls/twinapi.appcore/main.c b/dlls/twinapi.appcore/main.c
+--- a/dlls/twinapi.appcore/main.c
++++ b/dlls/twinapi.appcore/main.c
+@@ -162,6 +162,24 @@
+     else if (!wcscmp( buffer, L"Windows.UI.Input.GamepadKeyRoutingConfiguration" ))
+         IActivationFactory_QueryInterface( gamepad_key_routing_factory(), &IID_IActivationFactory, (void **)factory );
+ 
++    else if (!wcscmp( buffer, L"Windows.UI.Input.Inking.InkStrokeBuilder" ))
++        IActivationFactory_QueryInterface( ink_stroke_builder_factory(), &IID_IActivationFactory, (void **)factory );
++
++    else if (!wcscmp( buffer, L"Windows.UI.Input.Inking.InkStrokeContainer" ))
++        IActivationFactory_QueryInterface( ink_stroke_container_factory(), &IID_IActivationFactory, (void **)factory );
++
++    else if (!wcscmp( buffer, L"Windows.UI.Input.Inking.InkManager" ))
++        IActivationFactory_QueryInterface( ink_manager_factory(), &IID_IActivationFactory, (void **)factory );
++
++    else if (!wcscmp( buffer, L"Windows.UI.Input.Inking.InkRecognizerContainer" ))
++        IActivationFactory_QueryInterface( ink_recognizer_container_factory(), &IID_IActivationFactory, (void **)factory );
++
++    else if (!wcscmp( buffer, L"Windows.UI.Input.Inking.PenAndInkSettings" ))
++        IActivationFactory_QueryInterface( pen_and_ink_settings_factory(), &IID_IActivationFactory, (void **)factory );
++
++    else if (!wcscmp( buffer, L"Windows.UI.Input.Inking.InkDrawingAttributes" ))
++        IActivationFactory_QueryInterface( ink_drawing_attributes_factory(), &IID_IActivationFactory, (void **)factory );
++
+     else if (!wcscmp( buffer, L"Windows.System.MemoryManager" ))
+         IActivationFactory_QueryInterface( memory_manager_factory, &IID_IActivationFactory, (void **)factory );
+ 
+diff --git a/dlls/twinapi.appcore/Makefile.in b/dlls/twinapi.appcore/Makefile.in
+--- a/dlls/twinapi.appcore/Makefile.in
++++ b/dlls/twinapi.appcore/Makefile.in
+@@ -22,6 +22,7 @@
+ 	core_gen.c \
+ 	core_input_gen.c \
+ 	edge_gesture.c \
++	ink.c \
+ 	input_controllers.c \
+ 	input_injector.c \
+ 	launcher.c \
+diff --git a/dlls/twinapi.appcore/private.h b/dlls/twinapi.appcore/private.h
+--- a/dlls/twinapi.appcore/private.h
++++ b/dlls/twinapi.appcore/private.h
+@@ -106,6 +106,12 @@
+ extern IActivationFactory *resize_manager_factory_get(void);   /* resize_manager.c */
+ extern IActivationFactory *search_pane_factory_get(void);   /* search_pane.c */   /* core_input_gen.c, gesture.c */
+ extern IActivationFactory *memory_manager_factory;   /* memory_manager.c */
++extern IActivationFactory *ink_drawing_attributes_factory(void);   /* ink.c */
++extern IActivationFactory *pen_and_ink_settings_factory(void);   /* ink.c */
++extern IActivationFactory *ink_recognizer_container_factory(void);   /* ink.c */
++extern IActivationFactory *ink_manager_factory(void);   /* ink.c */
++extern IActivationFactory *ink_stroke_container_factory(void);   /* ink.c */
++extern IActivationFactory *ink_stroke_builder_factory(void);   /* ink.c */
+ extern IActivationFactory *gamepad_key_routing_factory(void);   /* input_controllers.c */
+ extern IActivationFactory *touchpad_controller_factory(void);   /* input_controllers.c */
+ extern IActivationFactory *system_button_controller_factory(void);   /* input_controllers.c */
+diff --git a/dlls/twinapi.appcore/twinapi.appcore.rgs b/dlls/twinapi.appcore/twinapi.appcore.rgs
+--- a/dlls/twinapi.appcore/twinapi.appcore.rgs
++++ b/dlls/twinapi.appcore/twinapi.appcore.rgs
+@@ -200,6 +200,26 @@
+                     {
+                         val 'DllPath' = s '%MODULE%'
+                     }
++                    ForceRemove Windows.UI.Input.Inking.InkStrokeBuilder
++                    {
++                        val 'DllPath' = s '%MODULE%'
++                    }
++                    ForceRemove Windows.UI.Input.Inking.InkStrokeContainer
++                    {
++                        val 'DllPath' = s '%MODULE%'
++                    }
++                    ForceRemove Windows.UI.Input.Inking.InkManager
++                    {
++                        val 'DllPath' = s '%MODULE%'
++                    }
++                    ForceRemove Windows.UI.Input.Inking.InkRecognizerContainer
++                    {
++                        val 'DllPath' = s '%MODULE%'
++                    }
++                    ForceRemove Windows.UI.Input.Inking.PenAndInkSettings
++                    {
++                        val 'DllPath' = s '%MODULE%'
++                    }
+                     ForceRemove Windows.System.MemoryManager
+                     {
+                         val 'DllPath' = s '%MODULE%'
+diff --git a/include/Makefile.in b/include/Makefile.in
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -1115,6 +1115,7 @@
+ 	windows.ui.core.idl \
+ 	windows.ui.idl \
+ 	windows.ui.input.idl \
++	windows.ui.input.inking.idl \
+ 	windows.ui.input.preview.injection.idl \
+ 	windows.ui.applicationsettings.idl \
+ 	windows.ui.popups.idl \
+diff --git a/include/windows.ui.input.inking.idl b/include/windows.ui.input.inking.idl
+new file mode 100644
+--- /dev/null
++++ b/include/windows.ui.input.inking.idl
+@@ -0,0 +1,1155 @@
++/*
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifdef __WIDL__
++#pragma makedep header install
++#pragma winrt ns_prefix
++#endif
++import "inspectable.idl";
++import "asyncinfo.idl";
++import "eventtoken.idl";
++import "windowscontracts.idl";
++import "windows.foundation.idl";
++import "windows.foundation.numerics.idl";
++import "windows.storage.streams.idl";
++import "windows.ui.idl";
++import "windows.ui.core.idl";
++import "windows.ui.input.idl";
++import "windows.ui.xaml.idl";   /* Windows.UI.Core.CoreInputDeviceTypes */
++
++/* generated by scripts/winmd2idl.py: Windows.UI.Input.Inking */
++
++namespace Windows.UI.Input.Inking {
++    typedef enum HandwritingLineHeight HandwritingLineHeight;
++    interface IInkDrawingAttributes;
++    interface IInkDrawingAttributes2;
++    interface IInkDrawingAttributes3;
++    interface IInkDrawingAttributes4;
++    interface IInkDrawingAttributes5;
++    interface IInkDrawingAttributesPencilProperties;
++    interface IInkDrawingAttributesStatics;
++    interface IInkInputConfiguration;
++    interface IInkInputConfiguration2;
++    interface IInkInputProcessingConfiguration;
++    interface IInkManager;
++    interface IInkModelerAttributes;
++    interface IInkModelerAttributes2;
++    interface IInkPoint;
++    interface IInkPoint2;
++    interface IInkPointFactory;
++    interface IInkPointFactory2;
++    interface IInkPresenter;
++    interface IInkPresenter2;
++    interface IInkPresenter3;
++    interface IInkPresenterProtractor;
++    interface IInkPresenterProtractorFactory;
++    interface IInkPresenterRuler;
++    interface IInkPresenterRuler2;
++    interface IInkPresenterRulerFactory;
++    interface IInkPresenterStencil;
++    interface IInkRecognitionResult;
++    interface IInkRecognizer;
++    interface IInkRecognizerContainer;
++    interface IInkStroke;
++    interface IInkStroke2;
++    interface IInkStroke3;
++    interface IInkStroke4;
++    interface IInkStrokeBuilder;
++    interface IInkStrokeBuilder2;
++    interface IInkStrokeBuilder3;
++    interface IInkStrokeContainer;
++    interface IInkStrokeContainer2;
++    interface IInkStrokeContainer3;
++    interface IInkStrokeInput;
++    interface IInkStrokeRenderingSegment;
++    interface IInkStrokesCollectedEventArgs;
++    interface IInkStrokesErasedEventArgs;
++    interface IInkSynchronizer;
++    interface IInkUnprocessedInput;
++    interface IPenAndInkSettings;
++    interface IPenAndInkSettings2;
++    interface IPenAndInkSettingsStatics;
++    runtimeclass InkDrawingAttributes;
++    typedef enum InkDrawingAttributesKind InkDrawingAttributesKind;
++    runtimeclass InkDrawingAttributesPencilProperties;
++    typedef enum InkHighContrastAdjustment InkHighContrastAdjustment;
++    runtimeclass InkInputConfiguration;
++    runtimeclass InkInputProcessingConfiguration;
++    typedef enum InkInputProcessingMode InkInputProcessingMode;
++    typedef enum InkInputRightDragAction InkInputRightDragAction;
++    runtimeclass InkManager;
++    typedef enum InkManipulationMode InkManipulationMode;
++    runtimeclass InkModelerAttributes;
++    typedef enum InkPersistenceFormat InkPersistenceFormat;
++    runtimeclass InkPoint;
++    runtimeclass InkPresenter;
++    typedef enum InkPresenterPredefinedConfiguration InkPresenterPredefinedConfiguration;
++    runtimeclass InkPresenterProtractor;
++    runtimeclass InkPresenterRuler;
++    typedef enum InkPresenterStencilKind InkPresenterStencilKind;
++    runtimeclass InkRecognitionResult;
++    typedef enum InkRecognitionTarget InkRecognitionTarget;
++    runtimeclass InkRecognizer;
++    runtimeclass InkRecognizerContainer;
++    runtimeclass InkStroke;
++    runtimeclass InkStrokeBuilder;
++    runtimeclass InkStrokeContainer;
++    runtimeclass InkStrokeInput;
++    runtimeclass InkStrokeRenderingSegment;
++    runtimeclass InkStrokesCollectedEventArgs;
++    runtimeclass InkStrokesErasedEventArgs;
++    runtimeclass InkSynchronizer;
++    runtimeclass InkUnprocessedInput;
++    runtimeclass PenAndInkSettings;
++    typedef enum PenHandedness PenHandedness;
++    typedef enum PenTipShape PenTipShape;
++}
++
++namespace Windows.UI.Input.Inking {
++    declare {
++        interface Windows.Foundation.Collections.IIterator<Windows.UI.Input.Inking.InkStrokeRenderingSegment *>;
++        interface Windows.Foundation.Collections.IIterable<Windows.UI.Input.Inking.InkStrokeRenderingSegment *>;
++        interface Windows.Foundation.Collections.IVectorView<Windows.UI.Input.Inking.InkStrokeRenderingSegment *>;
++        interface Windows.Foundation.Collections.IVector<Windows.UI.Input.Inking.InkStrokeRenderingSegment *>;
++        interface Windows.Foundation.Collections.IIterator<Windows.UI.Input.Inking.InkPoint *>;
++        interface Windows.Foundation.Collections.IIterable<Windows.UI.Input.Inking.InkPoint *>;
++        interface Windows.Foundation.Collections.IVectorView<Windows.UI.Input.Inking.InkPoint *>;
++        interface Windows.Foundation.Collections.IVector<Windows.UI.Input.Inking.InkPoint *>;
++        interface Windows.Foundation.IReference<Windows.Foundation.DateTime>;
++        interface Windows.Foundation.IReference<Windows.Foundation.TimeSpan>;
++        interface Windows.Foundation.Collections.IIterator<Windows.Foundation.Point>;
++        interface Windows.Foundation.Collections.IIterable<Windows.Foundation.Point>;
++        interface Windows.Foundation.AsyncActionProgressHandler<UINT64>;
++        interface Windows.Foundation.AsyncActionWithProgressCompletedHandler<UINT64>;
++        interface Windows.Foundation.IAsyncActionWithProgress<UINT64>;
++        interface Windows.Foundation.IAsyncOperationWithProgress<UINT32, UINT32>;
++        interface Windows.Foundation.Collections.IIterator<HSTRING>;
++        interface Windows.Foundation.Collections.IIterable<HSTRING>;
++        interface Windows.Foundation.Collections.IVectorView<HSTRING>;
++        interface Windows.Foundation.Collections.IIterator<Windows.UI.Input.Inking.InkStroke *>;
++        interface Windows.Foundation.Collections.IIterable<Windows.UI.Input.Inking.InkStroke *>;
++        interface Windows.Foundation.Collections.IVectorView<Windows.UI.Input.Inking.InkStroke *>;
++        interface Windows.Foundation.Collections.IVector<Windows.UI.Input.Inking.InkStroke *>;
++        interface Windows.Foundation.Collections.IIterator<Windows.UI.Input.Inking.InkRecognitionResult *>;
++        interface Windows.Foundation.Collections.IIterable<Windows.UI.Input.Inking.InkRecognitionResult *>;
++        interface Windows.Foundation.Collections.IVectorView<Windows.UI.Input.Inking.InkRecognitionResult *>;
++        interface Windows.Foundation.Collections.IVector<Windows.UI.Input.Inking.InkRecognitionResult *>;
++        interface Windows.Foundation.AsyncOperationCompletedHandler<Windows.Foundation.Collections.IVectorView<Windows.UI.Input.Inking.InkRecognitionResult *> *>;
++        interface Windows.Foundation.IAsyncOperation<Windows.Foundation.Collections.IVectorView<Windows.UI.Input.Inking.InkRecognitionResult *> *>;
++        interface Windows.Foundation.Collections.IIterator<Windows.UI.Input.Inking.InkRecognizer *>;
++        interface Windows.Foundation.Collections.IIterable<Windows.UI.Input.Inking.InkRecognizer *>;
++        interface Windows.Foundation.Collections.IVectorView<Windows.UI.Input.Inking.InkRecognizer *>;
++        interface Windows.Foundation.Collections.IVector<Windows.UI.Input.Inking.InkRecognizer *>;
++        interface Windows.Foundation.TypedEventHandler<Windows.UI.Input.Inking.InkUnprocessedInput *, Windows.UI.Core.PointerEventArgs *>;
++        interface Windows.Foundation.TypedEventHandler<Windows.UI.Input.Inking.InkStrokeInput *, Windows.UI.Core.PointerEventArgs *>;
++        interface Windows.Foundation.TypedEventHandler<Windows.UI.Input.Inking.InkPresenter *, Windows.UI.Input.Inking.InkStrokesCollectedEventArgs *>;
++        interface Windows.Foundation.TypedEventHandler<Windows.UI.Input.Inking.InkPresenter *, Windows.UI.Input.Inking.InkStrokesErasedEventArgs *>;
++    }
++}
++
++namespace Windows.UI.Input.Inking {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 7.0)
++    ]
++    enum HandwritingLineHeight
++    {
++        Small = 0,
++        Medium = 1,
++        Large = 2
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0)
++    ]
++    enum InkDrawingAttributesKind
++    {
++        Default = 0,
++        Pencil = 1
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 4.0)
++    ]
++    enum InkHighContrastAdjustment
++    {
++        UseSystemColorsWhenNecessary = 0,
++        UseSystemColors = 1,
++        UseOriginalColors = 2
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum InkInputProcessingMode
++    {
++        None = 0,
++        Inking = 1,
++        Erasing = 2
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum InkInputRightDragAction
++    {
++        LeaveUnprocessed = 0,
++        AllowProcessing = 1
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum InkManipulationMode
++    {
++        Inking = 0,
++        Erasing = 1,
++        Selecting = 2
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 4.0)
++    ]
++    enum InkPersistenceFormat
++    {
++        GifWithEmbeddedIsf = 0,
++        Isf = 1
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum InkPresenterPredefinedConfiguration
++    {
++        SimpleSinglePointer = 0,
++        SimpleMultiplePointer = 1
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0)
++    ]
++    enum InkPresenterStencilKind
++    {
++        Other = 0,
++        Ruler = 1,
++        Protractor = 2
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum InkRecognitionTarget
++    {
++        All = 0,
++        Selected = 1,
++        Recent = 2
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 7.0)
++    ]
++    enum PenHandedness
++    {
++        Right = 0,
++        Left = 1
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum PenTipShape
++    {
++        Circle = 0,
++        Rectangle = 1
++    };
++
++}
++
++namespace Windows.UI.Input.Inking {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Input.Inking.InkDrawingAttributes),
++        uuid(97a2176c-6774-48ad-84f0-48f5a9be74f9)
++    ]
++    interface IInkDrawingAttributes : IInspectable
++    {
++        [propget] HRESULT Color([out, retval] Windows.UI.Color *value);
++        [propput] HRESULT Color([in] Windows.UI.Color value);
++        [propget] HRESULT PenTip([out, retval] Windows.UI.Input.Inking.PenTipShape *value);
++        [propput] HRESULT PenTip([in] Windows.UI.Input.Inking.PenTipShape value);
++        [propget] HRESULT Size([out, retval] Windows.Foundation.Size *value);
++        [propput] HRESULT Size([in] Windows.Foundation.Size value);
++        [propget] HRESULT IgnorePressure([out, retval] boolean *value);
++        [propput] HRESULT IgnorePressure([in] boolean value);
++        [propget] HRESULT FitToCurve([out, retval] boolean *value);
++        [propput] HRESULT FitToCurve([in] boolean value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Input.Inking.InkDrawingAttributes),
++        uuid(7cab6508-8ec4-42fd-a5a5-e4b7d1d5316d)
++    ]
++    interface IInkDrawingAttributes2 : IInspectable
++    {
++        [propget] HRESULT PenTipTransform([out, retval] Windows.Foundation.Numerics.Matrix3x2 *value);
++        [propput] HRESULT PenTipTransform([in] Windows.Foundation.Numerics.Matrix3x2 value);
++        [propget] HRESULT DrawAsHighlighter([out, retval] boolean *value);
++        [propput] HRESULT DrawAsHighlighter([in] boolean value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        exclusiveto(Windows.UI.Input.Inking.InkDrawingAttributes),
++        uuid(72020002-7d5b-4690-8af4-e664cbe2b74f)
++    ]
++    interface IInkDrawingAttributes3 : IInspectable
++    {
++        [propget] HRESULT Kind([out, retval] Windows.UI.Input.Inking.InkDrawingAttributesKind *value);
++        [propget] HRESULT PencilProperties([out, retval] Windows.UI.Input.Inking.InkDrawingAttributesPencilProperties * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 4.0),
++        exclusiveto(Windows.UI.Input.Inking.InkDrawingAttributes),
++        uuid(ef65dc25-9f19-456d-91a3-bc3a3d91c5fb)
++    ]
++    interface IInkDrawingAttributes4 : IInspectable
++    {
++        [propget] HRESULT IgnoreTilt([out, retval] boolean *value);
++        [propput] HRESULT IgnoreTilt([in] boolean value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 6.0),
++        exclusiveto(Windows.UI.Input.Inking.InkDrawingAttributes),
++        uuid(d11aa0bb-0775-4852-ae64-41143a7ae6c9)
++    ]
++    interface IInkDrawingAttributes5 : IInspectable
++    {
++        [propget] HRESULT ModelerAttributes([out, retval] Windows.UI.Input.Inking.InkModelerAttributes * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        exclusiveto(Windows.UI.Input.Inking.InkDrawingAttributesPencilProperties),
++        uuid(4f2534cb-2d86-41bb-b0e8-e4c2a0253c52)
++    ]
++    interface IInkDrawingAttributesPencilProperties : IInspectable
++    {
++        [propget] HRESULT Opacity([out, retval] DOUBLE *value);
++        [propput] HRESULT Opacity([in] DOUBLE value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        exclusiveto(Windows.UI.Input.Inking.InkDrawingAttributes),
++        uuid(f731e03f-1a65-4862-96cb-6e1665e17f6d)
++    ]
++    interface IInkDrawingAttributesStatics : IInspectable
++    {
++        HRESULT CreateForPencil([out, retval] Windows.UI.Input.Inking.InkDrawingAttributes * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 6.0),
++        exclusiveto(Windows.UI.Input.Inking.InkInputConfiguration),
++        uuid(93a68dc4-0b7b-49d7-b34f-9901e524dcf2)
++    ]
++    interface IInkInputConfiguration : IInspectable
++    {
++        [propget] HRESULT IsPrimaryBarrelButtonInputEnabled([out, retval] boolean *value);
++        [propput] HRESULT IsPrimaryBarrelButtonInputEnabled([in] boolean value);
++        [propget] HRESULT IsEraserInputEnabled([out, retval] boolean *value);
++        [propput] HRESULT IsEraserInputEnabled([in] boolean value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 13.0),
++        exclusiveto(Windows.UI.Input.Inking.InkInputConfiguration),
++        uuid(6ac2272e-81b4-5cc4-a36d-d057c387dfda)
++    ]
++    interface IInkInputConfiguration2 : IInspectable
++    {
++        [propget] HRESULT IsPenHapticFeedbackEnabled([out, retval] boolean *value);
++        [propput] HRESULT IsPenHapticFeedbackEnabled([in] boolean value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Input.Inking.InkInputProcessingConfiguration),
++        uuid(2778d85e-33ca-4b06-a6d3-ac3945116d37)
++    ]
++    interface IInkInputProcessingConfiguration : IInspectable
++    {
++        [propget] HRESULT Mode([out, retval] Windows.UI.Input.Inking.InkInputProcessingMode *value);
++        [propput] HRESULT Mode([in] Windows.UI.Input.Inking.InkInputProcessingMode value);
++        [propget] HRESULT RightDragAction([out, retval] Windows.UI.Input.Inking.InkInputRightDragAction *value);
++        [propput] HRESULT RightDragAction([in] Windows.UI.Input.Inking.InkInputRightDragAction value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Input.Inking.InkManager),
++        uuid(4744737d-671b-4163-9c95-4e8d7a035fe1)
++    ]
++    interface IInkManager : IInspectable
++        requires Windows.UI.Input.Inking.IInkStrokeContainer, Windows.UI.Input.Inking.IInkRecognizerContainer
++    {
++        [propget] HRESULT Mode([out, retval] Windows.UI.Input.Inking.InkManipulationMode *value);
++        [propput] HRESULT Mode([in] Windows.UI.Input.Inking.InkManipulationMode value);
++        HRESULT ProcessPointerDown([in] Windows.UI.Input.PointerPoint * pointerPoint);
++        HRESULT ProcessPointerUpdate([in] Windows.UI.Input.PointerPoint * pointerPoint, [out, retval] IInspectable * *value);
++        HRESULT ProcessPointerUp([in] Windows.UI.Input.PointerPoint * pointerPoint, [out, retval] Windows.Foundation.Rect *value);
++        HRESULT SetDefaultDrawingAttributes([in] Windows.UI.Input.Inking.InkDrawingAttributes * drawingAttributes);
++        [overload("RecognizeAsync")] HRESULT RecognizeAsync2([in] Windows.UI.Input.Inking.InkRecognitionTarget recognitionTarget, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Foundation.Collections.IVectorView<Windows.UI.Input.Inking.InkRecognitionResult *> *> * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 6.0),
++        exclusiveto(Windows.UI.Input.Inking.InkModelerAttributes),
++        uuid(bad31f27-0cd9-4bfd-b6f3-9e03ba8d7454)
++    ]
++    interface IInkModelerAttributes : IInspectable
++    {
++        [propget] HRESULT PredictionTime([out, retval] Windows.Foundation.TimeSpan *value);
++        [propput] HRESULT PredictionTime([in] Windows.Foundation.TimeSpan value);
++        [propget] HRESULT ScalingFactor([out, retval] FLOAT *value);
++        [propput] HRESULT ScalingFactor([in] FLOAT value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 10.0),
++        exclusiveto(Windows.UI.Input.Inking.InkModelerAttributes),
++        uuid(86d1d09a-4ef8-5e25-b7bc-b65424f16bb3)
++    ]
++    interface IInkModelerAttributes2 : IInspectable
++    {
++        [propget] HRESULT UseVelocityBasedPressure([out, retval] boolean *value);
++        [propput] HRESULT UseVelocityBasedPressure([in] boolean value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Input.Inking.InkPoint),
++        uuid(9f87272b-858c-46a5-9b41-d195970459fd)
++    ]
++    interface IInkPoint : IInspectable
++    {
++        [propget] HRESULT Position([out, retval] Windows.Foundation.Point *value);
++        [propget] HRESULT Pressure([out, retval] FLOAT *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 4.0),
++        exclusiveto(Windows.UI.Input.Inking.InkPoint),
++        uuid(fba9c3f7-ae56-4d5c-bd2f-0ac45f5e4af9)
++    ]
++    interface IInkPoint2 : IInspectable
++    {
++        [propget] HRESULT TiltX([out, retval] FLOAT *value);
++        [propget] HRESULT TiltY([out, retval] FLOAT *value);
++        [propget] HRESULT Timestamp([out, retval] UINT64 *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        uuid(29e5d51c-c98f-405d-9f3b-e53e31068d4d)
++    ]
++    interface IInkPointFactory : IInspectable
++    {
++        HRESULT CreateInkPoint([in] Windows.Foundation.Point position, [in] FLOAT pressure, [out, retval] Windows.UI.Input.Inking.InkPoint * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 4.0),
++        exclusiveto(Windows.UI.Input.Inking.InkPoint),
++        uuid(e0145e85-daff-45f2-ad69-050d8256a209)
++    ]
++    interface IInkPointFactory2 : IInspectable
++    {
++        HRESULT CreateInkPointWithTiltAndTimestamp([in] Windows.Foundation.Point position, [in] FLOAT pressure, [in] FLOAT tiltX, [in] FLOAT tiltY, [in] UINT64 timestamp, [out, retval] Windows.UI.Input.Inking.InkPoint * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Input.Inking.InkPresenter),
++        uuid(a69b70e2-887b-458f-b173-4fe4438930a3)
++    ]
++    interface IInkPresenter : IInspectable
++    {
++        [propget] HRESULT IsInputEnabled([out, retval] boolean *value);
++        [propput] HRESULT IsInputEnabled([in] boolean value);
++        [propget] HRESULT InputDeviceTypes([out, retval] Windows.UI.Core.CoreInputDeviceTypes *value);
++        [propput] HRESULT InputDeviceTypes([in] Windows.UI.Core.CoreInputDeviceTypes value);
++        [propget] HRESULT UnprocessedInput([out, retval] Windows.UI.Input.Inking.InkUnprocessedInput * *value);
++        [propget] HRESULT StrokeInput([out, retval] Windows.UI.Input.Inking.InkStrokeInput * *value);
++        [propget] HRESULT InputProcessingConfiguration([out, retval] Windows.UI.Input.Inking.InkInputProcessingConfiguration * *value);
++        [propget] HRESULT StrokeContainer([out, retval] Windows.UI.Input.Inking.InkStrokeContainer * *value);
++        [propput] HRESULT StrokeContainer([in] Windows.UI.Input.Inking.InkStrokeContainer * value);
++        HRESULT CopyDefaultDrawingAttributes([out, retval] Windows.UI.Input.Inking.InkDrawingAttributes * *value);
++        HRESULT UpdateDefaultDrawingAttributes([in] Windows.UI.Input.Inking.InkDrawingAttributes * value);
++        HRESULT ActivateCustomDrying([out, retval] Windows.UI.Input.Inking.InkSynchronizer * *value);
++        HRESULT SetPredefinedConfiguration([in] Windows.UI.Input.Inking.InkPresenterPredefinedConfiguration value);
++        [eventadd] HRESULT StrokesCollected([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.Inking.InkPresenter *, Windows.UI.Input.Inking.InkStrokesCollectedEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT StrokesCollected([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT StrokesErased([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.Inking.InkPresenter *, Windows.UI.Input.Inking.InkStrokesErasedEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT StrokesErased([in] Windows.Foundation.EventRegistrationToken token);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 4.0),
++        exclusiveto(Windows.UI.Input.Inking.InkPresenter),
++        uuid(cf53e612-9a34-11e6-9f33-a24fc0d9649c)
++    ]
++    interface IInkPresenter2 : IInspectable
++        requires Windows.UI.Input.Inking.IInkPresenter
++    {
++        [propget] HRESULT HighContrastAdjustment([out, retval] Windows.UI.Input.Inking.InkHighContrastAdjustment *value);
++        [propput] HRESULT HighContrastAdjustment([in] Windows.UI.Input.Inking.InkHighContrastAdjustment value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 6.0),
++        exclusiveto(Windows.UI.Input.Inking.InkPresenter),
++        uuid(51e1ce89-d37d-4a90-83fc-7f5e9dfbf217)
++    ]
++    interface IInkPresenter3 : IInspectable
++    {
++        [propget] HRESULT InputConfiguration([out, retval] Windows.UI.Input.Inking.InkInputConfiguration * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 4.0),
++        exclusiveto(Windows.UI.Input.Inking.InkPresenterProtractor),
++        uuid(7de3f2aa-ef6c-4e91-a73b-5b70d56fbd17)
++    ]
++    interface IInkPresenterProtractor : IInspectable
++        requires Windows.UI.Input.Inking.IInkPresenterStencil
++    {
++        [propget] HRESULT AreTickMarksVisible([out, retval] boolean *value);
++        [propput] HRESULT AreTickMarksVisible([in] boolean value);
++        [propget] HRESULT AreRaysVisible([out, retval] boolean *value);
++        [propput] HRESULT AreRaysVisible([in] boolean value);
++        [propget] HRESULT IsCenterMarkerVisible([out, retval] boolean *value);
++        [propput] HRESULT IsCenterMarkerVisible([in] boolean value);
++        [propget] HRESULT IsAngleReadoutVisible([out, retval] boolean *value);
++        [propput] HRESULT IsAngleReadoutVisible([in] boolean value);
++        [propget] HRESULT IsResizable([out, retval] boolean *value);
++        [propput] HRESULT IsResizable([in] boolean value);
++        [propget] HRESULT Radius([out, retval] DOUBLE *value);
++        [propput] HRESULT Radius([in] DOUBLE value);
++        [propget] HRESULT AccentColor([out, retval] Windows.UI.Color *value);
++        [propput] HRESULT AccentColor([in] Windows.UI.Color value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 4.0),
++        exclusiveto(Windows.UI.Input.Inking.InkPresenterProtractor),
++        uuid(320103c9-68fa-47e9-8127-8370711fc46c)
++    ]
++    interface IInkPresenterProtractorFactory : IInspectable
++    {
++        HRESULT Create([in] Windows.UI.Input.Inking.InkPresenter * inkPresenter, [out, retval] Windows.UI.Input.Inking.InkPresenterProtractor * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        exclusiveto(Windows.UI.Input.Inking.InkPresenterRuler),
++        uuid(6cda7d5a-dec7-4dd7-877a-2133f183d48a)
++    ]
++    interface IInkPresenterRuler : IInspectable
++        requires Windows.UI.Input.Inking.IInkPresenterStencil
++    {
++        [propget] HRESULT Length([out, retval] DOUBLE *value);
++        [propput] HRESULT Length([in] DOUBLE value);
++        [propget] HRESULT Width([out, retval] DOUBLE *value);
++        [propput] HRESULT Width([in] DOUBLE value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 4.0),
++        exclusiveto(Windows.UI.Input.Inking.InkPresenterRuler),
++        uuid(45130dc1-bc61-44d4-a423-54712ae671c4)
++    ]
++    interface IInkPresenterRuler2 : IInspectable
++    {
++        [propget] HRESULT AreTickMarksVisible([out, retval] boolean *value);
++        [propput] HRESULT AreTickMarksVisible([in] boolean value);
++        [propget] HRESULT IsCompassVisible([out, retval] boolean *value);
++        [propput] HRESULT IsCompassVisible([in] boolean value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        uuid(34361beb-9001-4a4b-a690-69dbaf63e501)
++    ]
++    interface IInkPresenterRulerFactory : IInspectable
++    {
++        HRESULT Create([in] Windows.UI.Input.Inking.InkPresenter * inkPresenter, [out, retval] Windows.UI.Input.Inking.InkPresenterRuler * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        uuid(30d12d6d-3e06-4d02-b116-277fb5d8addc)
++    ]
++    interface IInkPresenterStencil : IInspectable
++    {
++        [propget] HRESULT Kind([out, retval] Windows.UI.Input.Inking.InkPresenterStencilKind *value);
++        [propget] HRESULT IsVisible([out, retval] boolean *value);
++        [propput] HRESULT IsVisible([in] boolean value);
++        [propget] HRESULT BackgroundColor([out, retval] Windows.UI.Color *value);
++        [propput] HRESULT BackgroundColor([in] Windows.UI.Color value);
++        [propget] HRESULT ForegroundColor([out, retval] Windows.UI.Color *value);
++        [propput] HRESULT ForegroundColor([in] Windows.UI.Color value);
++        [propget] HRESULT Transform([out, retval] Windows.Foundation.Numerics.Matrix3x2 *value);
++        [propput] HRESULT Transform([in] Windows.Foundation.Numerics.Matrix3x2 value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Input.Inking.InkRecognitionResult),
++        uuid(36461a94-5068-40ef-8a05-2c2fb60908a2)
++    ]
++    interface IInkRecognitionResult : IInspectable
++    {
++        [propget] HRESULT BoundingRect([out, retval] Windows.Foundation.Rect *value);
++        HRESULT GetTextCandidates([out, retval] Windows.Foundation.Collections.IVectorView<HSTRING> * *value);
++        HRESULT GetStrokes([out, retval] Windows.Foundation.Collections.IVectorView<Windows.UI.Input.Inking.InkStroke *> * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Input.Inking.InkRecognizer),
++        uuid(077ccea3-904d-442a-b151-aaca3631c43b)
++    ]
++    interface IInkRecognizer : IInspectable
++    {
++        [propget] HRESULT Name([out, retval] HSTRING *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        uuid(a74d9a31-8047-4698-a912-f82a5085012f)
++    ]
++    interface IInkRecognizerContainer : IInspectable
++    {
++        HRESULT SetDefaultRecognizer([in] Windows.UI.Input.Inking.InkRecognizer * recognizer);
++        HRESULT RecognizeAsync([in] Windows.UI.Input.Inking.InkStrokeContainer * strokeCollection, [in] Windows.UI.Input.Inking.InkRecognitionTarget recognitionTarget, [out, retval] Windows.Foundation.IAsyncOperation<Windows.Foundation.Collections.IVectorView<Windows.UI.Input.Inking.InkRecognitionResult *> *> * *value);
++        HRESULT GetRecognizers([out, retval] Windows.Foundation.Collections.IVectorView<Windows.UI.Input.Inking.InkRecognizer *> * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Input.Inking.InkStroke),
++        uuid(15144d60-cce3-4fcf-9d52-11518ab6afd4)
++    ]
++    interface IInkStroke : IInspectable
++    {
++        [propget] HRESULT DrawingAttributes([out, retval] Windows.UI.Input.Inking.InkDrawingAttributes * *value);
++        [propput] HRESULT DrawingAttributes([in] Windows.UI.Input.Inking.InkDrawingAttributes * value);
++        [propget] HRESULT BoundingRect([out, retval] Windows.Foundation.Rect *value);
++        [propget] HRESULT Selected([out, retval] boolean *value);
++        [propput] HRESULT Selected([in] boolean value);
++        [propget] HRESULT Recognized([out, retval] boolean *value);
++        HRESULT GetRenderingSegments([out, retval] Windows.Foundation.Collections.IVectorView<Windows.UI.Input.Inking.InkStrokeRenderingSegment *> * *value);
++        HRESULT Clone([out, retval] Windows.UI.Input.Inking.InkStroke * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Input.Inking.InkStroke),
++        uuid(5db9e4f4-bafa-4de1-89d3-201b1ed7d89b)
++    ]
++    interface IInkStroke2 : IInspectable
++    {
++        [propget] HRESULT PointTransform([out, retval] Windows.Foundation.Numerics.Matrix3x2 *value);
++        [propput] HRESULT PointTransform([in] Windows.Foundation.Numerics.Matrix3x2 value);
++        HRESULT GetInkPoints([out, retval] Windows.Foundation.Collections.IVectorView<Windows.UI.Input.Inking.InkPoint *> * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 4.0),
++        exclusiveto(Windows.UI.Input.Inking.InkStroke),
++        uuid(4a807374-9499-411d-a1c4-68855d03d65f)
++    ]
++    interface IInkStroke3 : IInspectable
++    {
++        [propget] HRESULT Id([out, retval] UINT32 *value);
++        [propget] HRESULT StrokeStartedTime([out, retval] Windows.Foundation.IReference<Windows.Foundation.DateTime> * *value);
++        [propput] HRESULT StrokeStartedTime([in] Windows.Foundation.IReference<Windows.Foundation.DateTime> * value);
++        [propget] HRESULT StrokeDuration([out, retval] Windows.Foundation.IReference<Windows.Foundation.TimeSpan> * *value);
++        [propput] HRESULT StrokeDuration([in] Windows.Foundation.IReference<Windows.Foundation.TimeSpan> * value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 13.0),
++        exclusiveto(Windows.UI.Input.Inking.InkStroke),
++        uuid(cd5b62e5-b6e9-5b91-a577-1921d2348690)
++    ]
++    interface IInkStroke4 : IInspectable
++    {
++        [propget] HRESULT PointerId([out, retval] UINT32 *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Input.Inking.InkStrokeBuilder),
++        uuid(82bbd1dc-1c63-41dc-9e07-4b4a70ced801)
++    ]
++    interface IInkStrokeBuilder : IInspectable
++    {
++        HRESULT BeginStroke([in] Windows.UI.Input.PointerPoint * pointerPoint);
++        HRESULT AppendToStroke([in] Windows.UI.Input.PointerPoint * pointerPoint, [out, retval] Windows.UI.Input.PointerPoint * *value);
++        HRESULT EndStroke([in] Windows.UI.Input.PointerPoint * pointerPoint, [out, retval] Windows.UI.Input.Inking.InkStroke * *value);
++        HRESULT CreateStroke([in] Windows.Foundation.Collections.IIterable<Windows.Foundation.Point> * points, [out, retval] Windows.UI.Input.Inking.InkStroke * *value);
++        HRESULT SetDefaultDrawingAttributes([in] Windows.UI.Input.Inking.InkDrawingAttributes * drawingAttributes);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Input.Inking.InkStrokeBuilder),
++        uuid(bd82bc27-731f-4cbc-bbbf-6d468044f1e5)
++    ]
++    interface IInkStrokeBuilder2 : IInspectable
++    {
++        HRESULT CreateStrokeFromInkPoints([in] Windows.Foundation.Collections.IIterable<Windows.UI.Input.Inking.InkPoint *> * inkPoints, [in] Windows.Foundation.Numerics.Matrix3x2 transform, [out, retval] Windows.UI.Input.Inking.InkStroke * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 4.0),
++        exclusiveto(Windows.UI.Input.Inking.InkStrokeBuilder),
++        uuid(b2c71fcd-5472-46b1-a81d-c37a3d169441)
++    ]
++    interface IInkStrokeBuilder3 : IInspectable
++    {
++        HRESULT CreateStrokeFromInkPoints([in] Windows.Foundation.Collections.IIterable<Windows.UI.Input.Inking.InkPoint *> * inkPoints, [in] Windows.Foundation.Numerics.Matrix3x2 transform, [in] Windows.Foundation.IReference<Windows.Foundation.DateTime> * strokeStartedTime, [in] Windows.Foundation.IReference<Windows.Foundation.TimeSpan> * strokeDuration, [out, retval] Windows.UI.Input.Inking.InkStroke * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        uuid(22accbc6-faa9-4f14-b68c-f6cee670ae16)
++    ]
++    interface IInkStrokeContainer : IInspectable
++    {
++        [propget] HRESULT BoundingRect([out, retval] Windows.Foundation.Rect *value);
++        HRESULT AddStroke([in] Windows.UI.Input.Inking.InkStroke * stroke);
++        HRESULT DeleteSelected([out, retval] Windows.Foundation.Rect *value);
++        HRESULT MoveSelected([in] Windows.Foundation.Point translation, [out, retval] Windows.Foundation.Rect *value);
++        HRESULT SelectWithPolyLine([in] Windows.Foundation.Collections.IIterable<Windows.Foundation.Point> * polyline, [out, retval] Windows.Foundation.Rect *value);
++        HRESULT SelectWithLine([in] Windows.Foundation.Point from, [in] Windows.Foundation.Point to, [out, retval] Windows.Foundation.Rect *value);
++        HRESULT CopySelectedToClipboard();
++        HRESULT PasteFromClipboard([in] Windows.Foundation.Point position, [out, retval] Windows.Foundation.Rect *value);
++        HRESULT CanPasteFromClipboard([out, retval] boolean *value);
++        HRESULT LoadAsync([in] Windows.Storage.Streams.IInputStream * inputStream, [out, retval] Windows.Foundation.IAsyncActionWithProgress<UINT64> * *value);
++        [overload("SaveAsync")] HRESULT SaveAsync([in] Windows.Storage.Streams.IOutputStream * outputStream, [out, retval] Windows.Foundation.IAsyncOperationWithProgress<UINT32, UINT32> * *value);
++        HRESULT UpdateRecognitionResults([in] Windows.Foundation.Collections.IVectorView<Windows.UI.Input.Inking.InkRecognitionResult *> * recognitionResults);
++        HRESULT GetStrokes([out, retval] Windows.Foundation.Collections.IVectorView<Windows.UI.Input.Inking.InkStroke *> * *value);
++        HRESULT GetRecognitionResults([out, retval] Windows.Foundation.Collections.IVectorView<Windows.UI.Input.Inking.InkRecognitionResult *> * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Input.Inking.InkStrokeContainer),
++        uuid(8901d364-da36-4bcf-9e5c-d195825995b4)
++    ]
++    interface IInkStrokeContainer2 : IInspectable
++    {
++        HRESULT AddStrokes([in] Windows.Foundation.Collections.IIterable<Windows.UI.Input.Inking.InkStroke *> * strokes);
++        HRESULT Clear();
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 4.0),
++        exclusiveto(Windows.UI.Input.Inking.InkStrokeContainer),
++        uuid(3d07bea5-baea-4c82-a719-7b83da1067d2)
++    ]
++    interface IInkStrokeContainer3 : IInspectable
++    {
++        [overload("SaveAsync")] HRESULT SaveWithFormatAsync([in] Windows.Storage.Streams.IOutputStream * outputStream, [in] Windows.UI.Input.Inking.InkPersistenceFormat inkPersistenceFormat, [out, retval] Windows.Foundation.IAsyncOperationWithProgress<UINT32, UINT32> * *value);
++        HRESULT GetStrokeById([in] UINT32 id, [out, retval] Windows.UI.Input.Inking.InkStroke * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Input.Inking.InkStrokeInput),
++        uuid(cf2ffe7b-5e10-43c6-a080-88f26e1dc67d)
++    ]
++    interface IInkStrokeInput : IInspectable
++    {
++        [eventadd] HRESULT StrokeStarted([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.Inking.InkStrokeInput *, Windows.UI.Core.PointerEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT StrokeStarted([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT StrokeContinued([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.Inking.InkStrokeInput *, Windows.UI.Core.PointerEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT StrokeContinued([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT StrokeEnded([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.Inking.InkStrokeInput *, Windows.UI.Core.PointerEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT StrokeEnded([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT StrokeCanceled([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.Inking.InkStrokeInput *, Windows.UI.Core.PointerEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT StrokeCanceled([in] Windows.Foundation.EventRegistrationToken token);
++        [propget] HRESULT InkPresenter([out, retval] Windows.UI.Input.Inking.InkPresenter * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Input.Inking.InkStrokeRenderingSegment),
++        uuid(68510f1f-88e3-477a-a2fa-569f5f1f9bd5)
++    ]
++    interface IInkStrokeRenderingSegment : IInspectable
++    {
++        [propget] HRESULT Position([out, retval] Windows.Foundation.Point *value);
++        [propget] HRESULT BezierControlPoint1([out, retval] Windows.Foundation.Point *value);
++        [propget] HRESULT BezierControlPoint2([out, retval] Windows.Foundation.Point *value);
++        [propget] HRESULT Pressure([out, retval] FLOAT *value);
++        [propget] HRESULT TiltX([out, retval] FLOAT *value);
++        [propget] HRESULT TiltY([out, retval] FLOAT *value);
++        [propget] HRESULT Twist([out, retval] FLOAT *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Input.Inking.InkStrokesCollectedEventArgs),
++        uuid(c4f3f229-1938-495c-b4d9-6de4b08d4811)
++    ]
++    interface IInkStrokesCollectedEventArgs : IInspectable
++    {
++        [propget] HRESULT Strokes([out, retval] Windows.Foundation.Collections.IVectorView<Windows.UI.Input.Inking.InkStroke *> * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Input.Inking.InkStrokesErasedEventArgs),
++        uuid(a4216a22-1503-4ebf-8ff5-2de84584a8aa)
++    ]
++    interface IInkStrokesErasedEventArgs : IInspectable
++    {
++        [propget] HRESULT Strokes([out, retval] Windows.Foundation.Collections.IVectorView<Windows.UI.Input.Inking.InkStroke *> * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Input.Inking.InkSynchronizer),
++        uuid(9b9ea160-ae9b-45f9-8407-4b493b163661)
++    ]
++    interface IInkSynchronizer : IInspectable
++    {
++        HRESULT BeginDry([out, retval] Windows.Foundation.Collections.IVectorView<Windows.UI.Input.Inking.InkStroke *> * *value);
++        HRESULT EndDry();
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Input.Inking.InkUnprocessedInput),
++        uuid(db4445e0-8398-4921-ac3b-ab978c5ba256)
++    ]
++    interface IInkUnprocessedInput : IInspectable
++    {
++        [eventadd] HRESULT PointerEntered([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.Inking.InkUnprocessedInput *, Windows.UI.Core.PointerEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT PointerEntered([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT PointerHovered([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.Inking.InkUnprocessedInput *, Windows.UI.Core.PointerEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT PointerHovered([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT PointerExited([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.Inking.InkUnprocessedInput *, Windows.UI.Core.PointerEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT PointerExited([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT PointerPressed([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.Inking.InkUnprocessedInput *, Windows.UI.Core.PointerEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT PointerPressed([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT PointerMoved([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.Inking.InkUnprocessedInput *, Windows.UI.Core.PointerEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT PointerMoved([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT PointerReleased([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.Inking.InkUnprocessedInput *, Windows.UI.Core.PointerEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT PointerReleased([in] Windows.Foundation.EventRegistrationToken token);
++        [eventadd] HRESULT PointerLost([in] Windows.Foundation.TypedEventHandler<Windows.UI.Input.Inking.InkUnprocessedInput *, Windows.UI.Core.PointerEventArgs *> * handler, [out, retval] Windows.Foundation.EventRegistrationToken *value);
++        [eventremove] HRESULT PointerLost([in] Windows.Foundation.EventRegistrationToken token);
++        [propget] HRESULT InkPresenter([out, retval] Windows.UI.Input.Inking.InkPresenter * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 7.0),
++        exclusiveto(Windows.UI.Input.Inking.PenAndInkSettings),
++        uuid(bc2ceb8f-0066-44a8-bb7a-b839b3deb8f5)
++    ]
++    interface IPenAndInkSettings : IInspectable
++    {
++        [propget] HRESULT IsHandwritingDirectlyIntoTextFieldEnabled([out, retval] boolean *value);
++        [propget] HRESULT PenHandedness([out, retval] Windows.UI.Input.Inking.PenHandedness *value);
++        [propget] HRESULT HandwritingLineHeight([out, retval] Windows.UI.Input.Inking.HandwritingLineHeight *value);
++        [propget] HRESULT FontFamilyName([out, retval] HSTRING *value);
++        [propget] HRESULT UserConsentsToHandwritingTelemetryCollection([out, retval] boolean *value);
++        [propget] HRESULT IsTouchHandwritingEnabled([out, retval] boolean *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 12.0),
++        exclusiveto(Windows.UI.Input.Inking.PenAndInkSettings),
++        uuid(3262da53-1f44-55e2-9929-ebf77e5481b8)
++    ]
++    interface IPenAndInkSettings2 : IInspectable
++    {
++        HRESULT SetPenHandedness([in] Windows.UI.Input.Inking.PenHandedness value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 7.0),
++        exclusiveto(Windows.UI.Input.Inking.PenAndInkSettings),
++        uuid(ed6dd036-5708-5c3c-96db-f2f552eab641)
++    ]
++    interface IPenAndInkSettingsStatics : IInspectable
++    {
++        HRESULT GetDefault([out, retval] Windows.UI.Input.Inking.PenAndInkSettings * *value);
++    }
++
++}
++
++namespace Windows.UI.Input.Inking {
++    [
++        activatable(Windows.Foundation.UniversalApiContract, 1.0),
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        static(Windows.UI.Input.Inking.IInkDrawingAttributesStatics, Windows.Foundation.UniversalApiContract, 3.0),
++    ]
++    runtimeclass InkDrawingAttributes
++    {
++        [default] interface Windows.UI.Input.Inking.IInkDrawingAttributes;
++        [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.UI.Input.Inking.IInkDrawingAttributes2;
++        [contract(Windows.Foundation.UniversalApiContract, 3.0)] interface Windows.UI.Input.Inking.IInkDrawingAttributes3;
++        [contract(Windows.Foundation.UniversalApiContract, 4.0)] interface Windows.UI.Input.Inking.IInkDrawingAttributes4;
++        [contract(Windows.Foundation.UniversalApiContract, 6.0)] interface Windows.UI.Input.Inking.IInkDrawingAttributes5;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        marshaling_behavior(agile),
++    ]
++    runtimeclass InkDrawingAttributesPencilProperties
++    {
++        [default] interface Windows.UI.Input.Inking.IInkDrawingAttributesPencilProperties;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 6.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass InkInputConfiguration
++    {
++        [default] interface Windows.UI.Input.Inking.IInkInputConfiguration;
++        [contract(Windows.Foundation.UniversalApiContract, 13.0)] interface Windows.UI.Input.Inking.IInkInputConfiguration2;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass InkInputProcessingConfiguration
++    {
++        [default] interface Windows.UI.Input.Inking.IInkInputProcessingConfiguration;
++    }
++
++    [
++        activatable(Windows.Foundation.UniversalApiContract, 1.0),
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(none),
++    ]
++    runtimeclass InkManager
++    {
++        [default] interface Windows.UI.Input.Inking.IInkManager;
++        interface Windows.UI.Input.Inking.IInkRecognizerContainer;
++        interface Windows.UI.Input.Inking.IInkStrokeContainer;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 6.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass InkModelerAttributes
++    {
++        [default] interface Windows.UI.Input.Inking.IInkModelerAttributes;
++        [contract(Windows.Foundation.UniversalApiContract, 10.0)] interface Windows.UI.Input.Inking.IInkModelerAttributes2;
++    }
++
++    [
++        activatable(Windows.UI.Input.Inking.IInkPointFactory, Windows.Foundation.UniversalApiContract, 1.0),
++        activatable(Windows.UI.Input.Inking.IInkPointFactory2, Windows.Foundation.UniversalApiContract, 4.0),
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass InkPoint
++    {
++        [default] interface Windows.UI.Input.Inking.IInkPoint;
++        [contract(Windows.Foundation.UniversalApiContract, 4.0)] interface Windows.UI.Input.Inking.IInkPoint2;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass InkPresenter
++    {
++        [default] interface Windows.UI.Input.Inking.IInkPresenter;
++        [contract(Windows.Foundation.UniversalApiContract, 4.0)] interface Windows.UI.Input.Inking.IInkPresenter2;
++        [contract(Windows.Foundation.UniversalApiContract, 6.0)] interface Windows.UI.Input.Inking.IInkPresenter3;
++    }
++
++    [
++        activatable(Windows.UI.Input.Inking.IInkPresenterProtractorFactory, Windows.Foundation.UniversalApiContract, 4.0),
++        contract(Windows.Foundation.UniversalApiContract, 4.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass InkPresenterProtractor
++    {
++        [default] interface Windows.UI.Input.Inking.IInkPresenterProtractor;
++        interface Windows.UI.Input.Inking.IInkPresenterStencil;
++    }
++
++    [
++        activatable(Windows.UI.Input.Inking.IInkPresenterRulerFactory, Windows.Foundation.UniversalApiContract, 3.0),
++        contract(Windows.Foundation.UniversalApiContract, 3.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass InkPresenterRuler
++    {
++        [default] interface Windows.UI.Input.Inking.IInkPresenterRuler;
++        interface Windows.UI.Input.Inking.IInkPresenterStencil;
++        [contract(Windows.Foundation.UniversalApiContract, 4.0)] interface Windows.UI.Input.Inking.IInkPresenterRuler2;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass InkRecognitionResult
++    {
++        [default] interface Windows.UI.Input.Inking.IInkRecognitionResult;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(none)
++    ]
++    runtimeclass InkRecognizer
++    {
++        [default] interface Windows.UI.Input.Inking.IInkRecognizer;
++    }
++
++    [
++        activatable(Windows.Foundation.UniversalApiContract, 1.0),
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(none),
++    ]
++    runtimeclass InkRecognizerContainer
++    {
++        [default] interface Windows.UI.Input.Inking.IInkRecognizerContainer;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass InkStroke
++    {
++        [default] interface Windows.UI.Input.Inking.IInkStroke;
++        [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.UI.Input.Inking.IInkStroke2;
++        [contract(Windows.Foundation.UniversalApiContract, 4.0)] interface Windows.UI.Input.Inking.IInkStroke3;
++        [contract(Windows.Foundation.UniversalApiContract, 13.0)] interface Windows.UI.Input.Inking.IInkStroke4;
++    }
++
++    [
++        activatable(Windows.Foundation.UniversalApiContract, 1.0),
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(none),
++    ]
++    runtimeclass InkStrokeBuilder
++    {
++        [default] interface Windows.UI.Input.Inking.IInkStrokeBuilder;
++        [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.UI.Input.Inking.IInkStrokeBuilder2;
++        [contract(Windows.Foundation.UniversalApiContract, 4.0)] interface Windows.UI.Input.Inking.IInkStrokeBuilder3;
++    }
++
++    [
++        activatable(Windows.Foundation.UniversalApiContract, 1.0),
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(none),
++    ]
++    runtimeclass InkStrokeContainer
++    {
++        [default] interface Windows.UI.Input.Inking.IInkStrokeContainer;
++        [contract(Windows.Foundation.UniversalApiContract, 1.0)] interface Windows.UI.Input.Inking.IInkStrokeContainer2;
++        [contract(Windows.Foundation.UniversalApiContract, 4.0)] interface Windows.UI.Input.Inking.IInkStrokeContainer3;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass InkStrokeInput
++    {
++        [default] interface Windows.UI.Input.Inking.IInkStrokeInput;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass InkStrokeRenderingSegment
++    {
++        [default] interface Windows.UI.Input.Inking.IInkStrokeRenderingSegment;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(none)
++    ]
++    runtimeclass InkStrokesCollectedEventArgs
++    {
++        [default] interface Windows.UI.Input.Inking.IInkStrokesCollectedEventArgs;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(none)
++    ]
++    runtimeclass InkStrokesErasedEventArgs
++    {
++        [default] interface Windows.UI.Input.Inking.IInkStrokesErasedEventArgs;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(none)
++    ]
++    runtimeclass InkSynchronizer
++    {
++        [default] interface Windows.UI.Input.Inking.IInkSynchronizer;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass InkUnprocessedInput
++    {
++        [default] interface Windows.UI.Input.Inking.IInkUnprocessedInput;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 7.0),
++        marshaling_behavior(agile),
++        static(Windows.UI.Input.Inking.IPenAndInkSettingsStatics, Windows.Foundation.UniversalApiContract, 7.0),
++    ]
++    runtimeclass PenAndInkSettings
++    {
++        [default] interface Windows.UI.Input.Inking.IPenAndInkSettings;
++        [contract(Windows.Foundation.UniversalApiContract, 12.0)] interface Windows.UI.Input.Inking.IPenAndInkSettings2;
++    }
++
++}
++
