@@ -1,0 +1,3045 @@
+Subject: windows.ui.xaml: RichEditBox with a Document, DoubleCollection, UIElement.Projection.
+
+Paint 3D's 2D text tool crashed: its text box is a RichEditBox, which was a plain Control without a Document, and a
+dashed outline asked for Shape.StrokeDashArray, which failed.
+- RichEditBox is a TextBox (editing, caret, selection) with a Document (richedit.c): ITextDocument, ITextSelection,
+  ITextRange, ITextCharacterFormat and ITextParagraphFormat over its text. The formatting is one for all the text
+  (font name, size, weight, italic, colour, underline, alignment); paragraphs end in "\r" as RichEdit's; RTF in is
+  read as plain text and RTF out is a minimal document. TextChanged and SelectionChanged are raised as routed events.
+- Shape.StrokeDashArray and StrokeDashOffset are kept (a DoubleCollection, also activatable); dashes aren't drawn.
+- An app control's own bindings are evaluated before its OnApplyTemplate, as on Windows where the template that made
+  it resolves them: Paint 3D's RenderTextBox read its bound SelectionForeground there and crashed on null.
+- UIElement.Projection with a Matrix3DProjection: its ProjectionMatrix (set in markup, by a binding or from code)
+  is applied when drawing, hit-testing and in TransformToVisual, fitted as an affine transform around the element's
+  middle (exact without perspective).
+The text box is still placed away from where the user clicked.
+diff --git a/dlls/windows.ui.xaml/Makefile.in b/dlls/windows.ui.xaml/Makefile.in
+--- a/dlls/windows.ui.xaml/Makefile.in
++++ b/dlls/windows.ui.xaml/Makefile.in
+@@ -51,6 +51,7 @@
+ 	image.c \
+ 	icon.c \
+ 	ink_canvas.c \
++	richedit.c \
+ 	splitview.c \
+ 	items.c \
+ 	listview.c \
+diff --git a/dlls/windows.ui.xaml/control.h b/dlls/windows.ui.xaml/control.h
+--- a/dlls/windows.ui.xaml/control.h
++++ b/dlls/windows.ui.xaml/control.h
+@@ -195,6 +195,32 @@
+ BOOL textbox_key( struct button *impl, BOOL down, WPARAM vk );
+ BOOL textbox_char( struct button *impl, WCHAR ch );
+ void textbox_destroy( struct button *impl );
++/* textbox.c, for richedit.c: a RichEditBox's text */
++struct text_edit;
++struct text_edit *edit_from_object( IInspectable *object );
++void textbox_make_rich( struct button *impl );
++struct button *text_edit_button( struct text_edit *e );
++BOOL text_edit_is_rich( struct text_edit *e );
++void **text_edit_document( struct text_edit *e );
++const WCHAR *text_edit_text( struct text_edit *e, UINT32 *len );
++BOOL text_edit_read_only( struct text_edit *e );
++void text_edit_selection( struct text_edit *e, UINT32 *anchor, UINT32 *caret );
++void text_edit_select( struct text_edit *e, UINT32 anchor, UINT32 caret );
++void text_edit_replace( struct text_edit *e, UINT32 start, UINT32 end, const WCHAR *text, UINT32 len, BOOL keep_selection );
++BOOL text_edit_history( struct text_edit *e, BOOL undo, BOOL test );
++void text_edit_copy( struct text_edit *e );
++void text_edit_paste( struct text_edit *e );
++void text_edit_set_family( struct text_edit *e, const WCHAR *family );
++const WCHAR *text_edit_family( struct text_edit *e );
++void text_edit_set_color( struct text_edit *e, const Color *color );
++BOOL text_edit_color( struct text_edit *e, Color *color );
++INT32 *text_edit_underline( struct text_edit *e );
++INT32 *text_edit_strikethrough( struct text_edit *e );
++TextAlignment *text_edit_alignment( struct text_edit *e );
++void text_edit_point( struct text_edit *e, UINT32 index, float *x, float *y, float *height );
++UINT32 text_edit_hit( struct text_edit *e, float x, float y );
++/* richedit.c */
++void rich_edit_destroy( struct text_edit *e );
+ 
+ /* listview.c */
+ static inline BOOL is_item_kind( struct button *impl )
+diff --git a/dlls/windows.ui.xaml/element.c b/dlls/windows.ui.xaml/element.c
+--- a/dlls/windows.ui.xaml/element.c
++++ b/dlls/windows.ui.xaml/element.c
+@@ -131,6 +131,9 @@
+     HRESULT hr;
+ 
+     if (element->outer == &element->IInspectable_inner) return;   /* not an app class */
++    /* its own bindings ({RelativeSource TemplatedParent} ones from the template it is in) have their values first,
++     * as on Windows, where they are resolved as the template that made it is: OnApplyTemplate may read them */
++    if (element->bindings_dirty) element_bindings_refresh( element );
+     if (FAILED(IInspectable_QueryInterface( element->outer, &IID_IFrameworkElementOverrides, (void **)&overrides ))) return;
+     if (overrides != &element->IFrameworkElementOverrides_iface)
+     {
+@@ -477,15 +480,19 @@
+ 
+ static HRESULT WINAPI uielement_get_Projection(IUIElement *iface, __x_ABI_CWindows_CUI_CXaml_CMedia_CIProjection **value)
+ {
+-    TRACE( "iface %p: default.\n", iface );
++    struct bag_entry *e = element_bag_find( impl_from_IUIElement( iface ), BAG_PROJECTION );
++
++    TRACE( "iface %p.\n", iface );
+     if (!value) return E_POINTER;
+-    memset( value, 0, sizeof(*value) );
++    *value = NULL;
++    if (e && e->p) return IUnknown_QueryInterface( e->p, &IID_IProjection, (void **)value );
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI uielement_put_Projection(IUIElement *iface, __x_ABI_CWindows_CUI_CXaml_CMedia_CIProjection *value)
+ {
+-    FIXME( "iface %p: ignored.\n", iface );
++    TRACE( "iface %p, value %p.\n", iface, value );
++    element_set_projection( impl_from_IUIElement( iface ), (IInspectable *)value );
+     return S_OK;
+ }
+ 
+@@ -2499,10 +2506,83 @@
+     DeleteDC( mem );
+ }
+ 
++/* UIElement.Projection: kept in the element's bag */
++void element_set_projection( struct xaml_element *element, IInspectable *projection )
++{
++    element_bag_put_object( element, BAG_PROJECTION, (IUnknown *)projection );
++    window_invalidate();
++}
++
++/* IReference<Matrix3D> */
++static const GUID IID_IReference_Matrix3D = {0xe609698d,0x6aab,0x5adc,{0x8b,0x3f,0xa8,0x52,0xf9,0xe5,0x6f,0xd0}};
++
++/* a Matrix3DProjection's ProjectionMatrix, which maps the element's own coordinates (x, y, 0, 1) to where they are
++ * drawn, with a perspective divide; FALSE without one */
++static BOOL projection_matrix( IInspectable *projection, double *m )
++{
++    typedef HRESULT (WINAPI *get_value_fn)( IUnknown *iface, double *value );
++    IInspectable *boxed;
++    IUnknown *reference;
++    BOOL ret = FALSE;
++
++    if (!(boxed = markup_get_generated( projection, L"Matrix3DProjection", L"ProjectionMatrix" ))) return FALSE;
++    if (SUCCEEDED(IInspectable_QueryInterface( boxed, &IID_IReference_Matrix3D, (void **)&reference )))
++    {
++        ret = SUCCEEDED(((get_value_fn)(*(void ***)reference)[6])( reference, m ));
++        IUnknown_Release( reference );
++    }
++    IInspectable_Release( boxed );
++    return ret;
++}
++
++static void project_point( const double *m, double x, double y, float *out_x, float *out_y )
++{
++    double px = x * m[0] + y * m[4] + m[12], py = x * m[1] + y * m[5] + m[13], w = x * m[3] + y * m[7] + m[15];
++
++    if (fabs( w ) < 1e-9) w = 1e-9;
++    *out_x = px / w;
++    *out_y = py / w;
++}
++
++/* the element's projection as an affine transform in window coordinates: the 3D mapping is fitted around the
++ * element's middle, which is exact without perspective; FALSE if it has none */
++static BOOL element_projection( struct xaml_element *element, float *out )
++{
++    struct bag_entry *e = element_bag_find( element, BAG_PROJECTION );
++    float x0, y0, x1, y1, x2, y2, cx = element->bounds.width / 2, cy = element->bounds.height / 2;
++    double m[16];
++
++    if (!e || !e->p || !projection_matrix( (IInspectable *)e->p, m )) return FALSE;
++    project_point( m, cx, cy, &x0, &y0 );
++    project_point( m, cx + 100, cy, &x1, &y1 );
++    project_point( m, cx, cy + 100, &x2, &y2 );
++    out[0] = (x1 - x0) / 100;
++    out[1] = (y1 - y0) / 100;
++    out[2] = (x2 - x0) / 100;
++    out[3] = (y2 - y0) / 100;
++    /* local (x, y) = window - bounds origin; the result is local again */
++    out[4] = x0 - (out[0] * cx + out[2] * cy) + element->bounds.x - (out[0] * element->bounds.x + out[2] * element->bounds.y);
++    out[5] = y0 - (out[1] * cx + out[3] * cy) + element->bounds.y - (out[1] * element->bounds.x + out[3] * element->bounds.y);
++    return TRUE;
++}
++
+ /* the element's RenderTransform about its RenderTransformOrigin, then a Viewbox's scale of it, in window
+- * coordinates; FALSE for neither */
++ * coordinates, then its Projection; FALSE for none */
++static BOOL element_matrix_2d( struct xaml_element *element, float *m );
++
+ static BOOL element_matrix( struct xaml_element *element, float *m )
+ {
++    float p[6];
++    BOOL has = element_matrix_2d( element, m );
++
++    if (!element->bag_count || !element_projection( element, p )) return has;
++    if (has) matrix_multiply( m, p, m );
++    else memcpy( m, p, sizeof(p) );
++    return TRUE;
++}
++
++static BOOL element_matrix_2d( struct xaml_element *element, float *m )
++{
+     float ox = element->bounds.x + element->render_transform_origin.X * element->bounds.width;
+     float oy = element->bounds.y + element->render_transform_origin.Y * element->bounds.height;
+     float t[6] = { 1, 0, 0, 1, -ox, -oy }, back[6] = { 1, 0, 0, 1, ox, oy }, r[6];
+diff --git a/dlls/windows.ui.xaml/generic.c b/dlls/windows.ui.xaml/generic.c
+--- a/dlls/windows.ui.xaml/generic.c
++++ b/dlls/windows.ui.xaml/generic.c
+@@ -68,6 +68,19 @@
+     if (cls->base == GENERIC_DOBJECT) return dependency_object_create_class( cls->name, outer, inner, value );
+     switch (cls->base)
+     {
++    case GENERIC_CONTROL:
++        /* a RichEditBox is a TextBox with a Document (richedit.c) */
++        if (!wcscmp( cls->name, L"Windows.UI.Xaml.Controls.RichEditBox" ))
++        {
++            base = text_box_factory;
++            iid = &IID_ITextBoxFactory;
++        }
++        else
++        {
++            base = control_factory;
++            iid = &IID_IControlFactory;
++        }
++        break;
+     case GENERIC_CONTENT: base = content_control_factory; iid = &IID_IContentControlFactory; break;
+     case GENERIC_ITEMS: base = items_control_factory; iid = &IID_IItemsControlFactory; break;
+     case GENERIC_SELECTOR: base = list_view_factory; iid = &IID_IListViewFactory; break;
+@@ -83,6 +96,7 @@
+         element->class_name = cls->name;
+         if (!wcscmp( cls->name, L"Windows.UI.Xaml.Controls.InkCanvas" )) ink_canvas_attach( element );
+         else if (!wcscmp( cls->name, L"Windows.UI.Xaml.Controls.SplitView" )) split_view_attach( element );
++        else if (!wcscmp( cls->name, L"Windows.UI.Xaml.Controls.RichEditBox" )) rich_edit_attach( element );
+     }
+     return hr;
+ }
+diff --git a/dlls/windows.ui.xaml/main.c b/dlls/windows.ui.xaml/main.c
+--- a/dlls/windows.ui.xaml/main.c
++++ b/dlls/windows.ui.xaml/main.c
+@@ -259,6 +259,8 @@
+         IActivationFactory_QueryInterface( polyline_factory, &IID_IActivationFactory, (void **)factory );
+     if (!wcscmp( buffer, L"Windows.UI.Xaml.Media.PointCollection" ))
+         IActivationFactory_QueryInterface( point_collection_factory, &IID_IActivationFactory, (void **)factory );
++    if (!wcscmp( buffer, L"Windows.UI.Xaml.Media.DoubleCollection" ))
++        IActivationFactory_QueryInterface( double_collection_factory, &IID_IActivationFactory, (void **)factory );
+     if (!wcscmp( buffer, L"Windows.UI.Xaml.RoutedEventArgs" ))
+         IActivationFactory_QueryInterface( routed_event_args_factory, &IID_IActivationFactory, (void **)factory );
+     if (!wcscmp( buffer, L"Windows.UI.Xaml.DependencyObject" ))
+diff --git a/dlls/windows.ui.xaml/private.h b/dlls/windows.ui.xaml/private.h
+--- a/dlls/windows.ui.xaml/private.h
++++ b/dlls/windows.ui.xaml/private.h
+@@ -188,7 +188,8 @@
+ extern IActivationFactory *path_factory;
+ BOOL path_set_data( IInspectable *object, const WCHAR *data );   /* shapes.c: Path.Data from path markup */
+ BOOL geometry_set_property( IInspectable *object, const WCHAR *name, const WCHAR *str, double number );
+-extern IActivationFactory *line_factory, *polygon_factory, *polyline_factory, *point_collection_factory;
++extern IActivationFactory *line_factory, *polygon_factory, *polyline_factory, *point_collection_factory,
++    *double_collection_factory;
+ extern IActivationFactory *element_sound_player_factory;   /* framework_statics.c */
+ BOOL shape_set_markup( IInspectable *object, const WCHAR *name, const WCHAR *str, BOOL has_number, double number );
+ extern IActivationFactory *rectangle_geometry_factory;
+@@ -652,6 +653,8 @@
+ HRESULT connected_get( IInspectable *object, HSTRING key, IInspectable **value );
+ HRESULT connected_try_start( IInspectable *object, IInspectable *destination, boolean *value );
+ HRESULT connected_cancel( IInspectable *object );
++HRESULT rich_edit_get_document( IInspectable *object, IInspectable **value );
++void rich_edit_attach( struct xaml_element *element );   /* richedit.c: RichEditBox.Document */
+ HRESULT textbox_undo( IInspectable *object );
+ HRESULT textbox_redo( IInspectable *object );
+ HRESULT textbox_paste( IInspectable *object );
+@@ -855,6 +858,9 @@
+ };
+ 
+ struct bag_entry { UINT32 id; INT64 i; double d; IUnknown *p; };
++#define BAG_PROJECTION 160   /* UIElement.Projection */
++void element_set_projection( struct xaml_element *element, IInspectable *projection );
++void markup_set_generated( IInspectable *target, const WCHAR *owner, const WCHAR *name, IInspectable *value );
+ struct bag_entry *element_bag_find( struct xaml_element *element, UINT32 id );
+ void element_bag_put( struct xaml_element *element, UINT32 id, INT64 i, double d );
+ void element_bag_put_object( struct xaml_element *element, UINT32 id, IUnknown *object );
+diff --git a/dlls/windows.ui.xaml/richedit.c b/dlls/windows.ui.xaml/richedit.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.ui.xaml/richedit.c
+@@ -0,0 +1,1939 @@
++/* RichEditBox: a TextBox (textbox.c) with a Document, Windows.UI.Text's ITextDocument
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* The text is plain, one formatting for all of it: a range's CharacterFormat and ParagraphFormat (font name, size,
++ * weight, italic, colour, underline, alignment) are the control's. Paragraphs end in "\r" as RichEdit's do (the
++ * TextBox keeps "\n"), and the story ends with one more "\r", which GetText gives out. RTF in is read as its plain
++ * text, RTF out is the plain text in a minimal document. */
++
++#include <math.h>
++
++#include "private.h"
++#include "control.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(xaml);
++
++static const GUID IID_ITextDocument_ = {0xbeee4ddb,0x90b2,0x408c,{0xa2,0xf6,0x0a,0x0a,0xc3,0x1e,0x33,0xe4}};
++static const GUID IID_ITextRange_ = {0x5b9e4e57,0xc072,0x42a0,{0x89,0x45,0xaf,0x50,0x3e,0xe5,0x47,0x68}};
++static const GUID IID_ITextSelection_ = {0xa6d36724,0xf28f,0x430a,{0xb2,0xcf,0xc3,0x43,0x67,0x1e,0xc0,0xe9}};
++static const GUID IID_ITextCharacterFormat_ = {0x5adef3db,0x05fb,0x442d,{0x80,0x65,0x64,0x2a,0xfe,0xa0,0x2c,0xed}};
++static const GUID IID_ITextParagraphFormat_ = {0x2cf8cfa6,0x4676,0x498a,{0x93,0xf5,0xbb,0xdb,0xfc,0x0b,0xd8,0x83}};
++
++/* Windows.UI.Text enumerations */
++enum { EFFECT_OFF, EFFECT_ON, EFFECT_TOGGLE, EFFECT_UNDEFINED };
++enum { UNIT_CHARACTER, UNIT_WORD, UNIT_SENTENCE, UNIT_PARAGRAPH, UNIT_LINE, UNIT_STORY };
++enum { PARA_UNDEFINED, PARA_LEFT, PARA_CENTER, PARA_RIGHT, PARA_JUSTIFY };
++#define GET_FORMAT_RTF 0x2000
++#define SET_FORMAT_RTF 0x2000
++#define UNDERLINE_NONE 1
++
++#define PT_TO_DIP (96.0 / 72.0)
++
++typedef struct { const void *const *lpVtbl; } untyped;
++
++/* ---- the text as the Document sees it: "\r" ending paragraphs ---- */
++
++static HRESULT make_text( struct text_edit *e, UINT32 start, UINT32 end, BOOL final, UINT32 options, HSTRING *value )
++{
++    UINT32 len, i, n;
++    const WCHAR *text = text_edit_text( e, &len );
++    WCHAR *buf, *p;
++    HRESULT hr;
++
++    start = min( start, len );
++    end = min( max( start, end ), len );
++    n = end - start;
++    if (options & GET_FORMAT_RTF)
++    {
++        /* a minimal RTF document with the text */
++        static const WCHAR head[] = L"{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Segoe UI;}}\\f0 ";
++        if (!(buf = malloc( (wcslen( head ) + n * 10 + 4) * sizeof(WCHAR) ))) return E_OUTOFMEMORY;
++        wcscpy( buf, head );
++        p = buf + wcslen( buf );
++        for (i = start; i < end; i++)
++        {
++            if (text[i] == '\n') { wcscpy( p, L"\\par " ); p += 5; }
++            else if (text[i] == '\\' || text[i] == '{' || text[i] == '}') { *p++ = '\\'; *p++ = text[i]; }
++            else if (text[i] > 0x7f) p += swprintf( p, 10, L"\\u%d?", (INT16)text[i] );
++            else *p++ = text[i];
++        }
++        *p++ = '}';
++        hr = WindowsCreateString( buf, p - buf, value );
++        free( buf );
++        return hr;
++    }
++    if (!(buf = malloc( (n + 2) * sizeof(WCHAR) ))) return E_OUTOFMEMORY;
++    for (i = 0; i < n; i++) buf[i] = text[start + i] == '\n' ? '\r' : text[start + i];
++    if (final) buf[n++] = '\r';
++    hr = WindowsCreateString( buf, n, value );
++    free( buf );
++    return hr;
++}
++
++/* the plain text of RTF: its text and \par, \line, \tab, \'xx, \uN; groups of destinations left out */
++static WCHAR *rtf_to_text( const WCHAR *rtf, UINT32 len, UINT32 *out_len )
++{
++    WCHAR *buf = malloc( (len + 1) * sizeof(WCHAR) ), word[32];
++    UINT32 i = 0, n = 0, w, skip_depth = 0, depth = 0;
++    BOOL star = FALSE;
++    int param, uc_skip = 0;
++
++    if (!buf) return NULL;
++    while (i < len)
++    {
++        WCHAR c = rtf[i++];
++        if (c == '{') { depth++; star = FALSE; continue; }
++        if (c == '}') { if (depth && depth-- == skip_depth) skip_depth = 0; continue; }
++        if (c == '\r' || c == '\n') continue;
++        if (c != '\\')
++        {
++            if (uc_skip > 0) { uc_skip--; continue; }
++            if (!skip_depth) buf[n++] = c;
++            continue;
++        }
++        if (i >= len) break;
++        c = rtf[i];
++        if (c == '\\' || c == '{' || c == '}') { i++; if (!skip_depth) buf[n++] = c; continue; }
++        if (c == '*') { i++; star = TRUE; if (!skip_depth) skip_depth = depth; continue; }
++        if (c == '\'' && i + 2 < len)
++        {
++            WCHAR hex[3] = { rtf[i + 1], rtf[i + 2], 0 };
++            i += 3;
++            if (uc_skip > 0) { uc_skip--; continue; }
++            if (!skip_depth) buf[n++] = wcstol( hex, NULL, 16 );
++            continue;
++        }
++        if (!iswalpha( c )) { i++; continue; }
++        for (w = 0; i < len && iswalpha( rtf[i] ) && w < ARRAY_SIZE(word) - 1; i++) word[w++] = rtf[i];
++        word[w] = 0;
++        param = 0;
++        if (i < len && (rtf[i] == '-' || iswdigit( rtf[i] )))
++        {
++            WCHAR *end;
++            param = wcstol( rtf + i, &end, 10 );
++            i = end - rtf;
++        }
++        if (i < len && rtf[i] == ' ') i++;
++        if (skip_depth) continue;
++        if (!wcscmp( word, L"par" ) || !wcscmp( word, L"line" )) buf[n++] = '\n';
++        else if (!wcscmp( word, L"tab" )) buf[n++] = '\t';
++        else if (!wcscmp( word, L"u" )) { buf[n++] = (WCHAR)param; uc_skip = 1; }
++        else if (!wcscmp( word, L"fonttbl" ) || !wcscmp( word, L"colortbl" ) || !wcscmp( word, L"stylesheet" ) ||
++                 !wcscmp( word, L"info" ) || !wcscmp( word, L"pict" ) || star)
++            skip_depth = depth;
++    }
++    /* the story's final paragraph mark isn't text */
++    if (n && buf[n - 1] == '\n') n--;
++    *out_len = n;
++    return buf;
++}
++
++/* text from the app: "\r\n", "\r" and "\n" become the TextBox's "\n"; RTF its plain text */
++static WCHAR *text_from_app( HSTRING value, UINT32 options, UINT32 *out_len )
++{
++    UINT32 len, i, n = 0;
++    const WCHAR *str = WindowsGetStringRawBuffer( value, &len );
++    WCHAR *buf;
++
++    if ((options & SET_FORMAT_RTF) || (len > 5 && !wcsncmp( str, L"{\\rtf", 5 ))) return rtf_to_text( str, len, out_len );
++    if (!(buf = malloc( (len + 1) * sizeof(WCHAR) ))) return NULL;
++    for (i = 0; i < len; i++)
++    {
++        if (str[i] == '\r') { buf[n++] = '\n'; if (i + 1 < len && str[i + 1] == '\n') i++; }
++        else buf[n++] = str[i];
++    }
++    *out_len = n;
++    return buf;
++}
++
++/* ---- CharacterFormat and ParagraphFormat: the control's, or a detached copy ---- */
++
++struct char_values
++{
++    WCHAR name[64];
++    float size;           /* points */
++    INT32 weight, style, underline, strikethrough;
++    BOOL has_color;
++    Color color;
++};
++
++struct char_format
++{
++    untyped ITextCharacterFormat_iface;
++    LONG ref;
++    struct text_edit *e;          /* the control's (its outer referenced), or NULL for a copy */
++    IInspectable *outer;
++    struct char_values values;    /* a copy's */
++};
++
++static const void *const char_format_vtbl[];
++
++static void char_values_read( struct text_edit *e, struct char_values *v )
++{
++    struct button *button = text_edit_button( e );
++    const WCHAR *family = text_edit_family( e );
++
++    lstrcpynW( v->name, family ? family : L"Segoe UI", ARRAY_SIZE(v->name) );
++    v->size = button->font_size / PT_TO_DIP;
++    v->weight = button->font_weight.Weight;
++    v->style = button->font_style;
++    v->underline = *text_edit_underline( e );
++    v->strikethrough = *text_edit_strikethrough( e );
++    v->has_color = text_edit_color( e, &v->color );
++}
++
++static void char_values_write( struct text_edit *e, const struct char_values *v )
++{
++    struct button *button = text_edit_button( e );
++
++    text_edit_set_family( e, v->name );
++    if (v->size > 0) button->font_size = v->size * PT_TO_DIP;
++    button->font_weight.Weight = v->weight;
++    button->font_style = v->style;
++    *text_edit_underline( e ) = v->underline;
++    *text_edit_strikethrough( e ) = v->strikethrough;
++    text_edit_set_color( e, v->has_color ? &v->color : NULL );
++    window_invalidate();
++}
++
++static HRESULT char_format_create( struct text_edit *e, const struct char_values *values, void **out )
++{
++    struct char_format *impl;
++
++    if (!out) return E_POINTER;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->ITextCharacterFormat_iface.lpVtbl = char_format_vtbl;
++    impl->ref = 1;
++    if (e)
++    {
++        impl->e = e;
++        impl->outer = text_edit_button( e )->element.outer;
++        IInspectable_AddRef( impl->outer );
++    }
++    else if (values) impl->values = *values;
++    else
++    {
++        wcscpy( impl->values.name, L"Segoe UI" );
++        impl->values.size = 10.5f;
++        impl->values.weight = 400;
++        impl->values.underline = UNDERLINE_NONE;
++    }
++    *out = &impl->ITextCharacterFormat_iface;
++    return S_OK;
++}
++
++static inline struct char_format *impl_from_char_format( void *iface )
++{
++    return CONTAINING_RECORD( iface, struct char_format, ITextCharacterFormat_iface );
++}
++
++/* the values to read, and after a change, written back to the control */
++static struct char_values *cf_values( struct char_format *impl, struct char_values *tmp )
++{
++    if (!impl->e) return &impl->values;
++    char_values_read( impl->e, tmp );
++    return tmp;
++}
++
++static void cf_changed( struct char_format *impl, struct char_values *v )
++{
++    if (impl->e) char_values_write( impl->e, v );
++}
++
++static struct char_format *char_format_from( void *iface )
++{
++    if (!iface || ((untyped *)iface)->lpVtbl != char_format_vtbl) return NULL;
++    return impl_from_char_format( iface );
++}
++
++static HRESULT WINAPI cf_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    struct char_format *impl = impl_from_char_format( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_ITextCharacterFormat_ ))
++    {
++        *out = &impl->ITextCharacterFormat_iface;
++        InterlockedIncrement( &impl->ref );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI cf_AddRef( void *iface )
++{
++    return InterlockedIncrement( &impl_from_char_format( iface )->ref );
++}
++
++static ULONG WINAPI cf_Release( void *iface )
++{
++    struct char_format *impl = impl_from_char_format( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        if (impl->outer) IInspectable_Release( impl->outer );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI cf_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI cf_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    return WindowsCreateString( L"Windows.UI.Text.ITextCharacterFormat", 36, name );
++}
++
++static HRESULT WINAPI cf_GetTrustLevel( void *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++#define CF_EFFECT_STUB( name ) \
++    static HRESULT WINAPI cf_get_##name( void *iface, INT32 *value ) { *value = EFFECT_OFF; return S_OK; } \
++    static HRESULT WINAPI cf_put_##name( void *iface, INT32 value ) { TRACE( "%s %d ignored.\n", #name, value ); return S_OK; }
++#define CF_FLOAT_STUB( name ) \
++    static HRESULT WINAPI cf_get_##name( void *iface, FLOAT *value ) { *value = 0; return S_OK; } \
++    static HRESULT WINAPI cf_put_##name( void *iface, FLOAT value ) { TRACE( "%s %f ignored.\n", #name, value ); return S_OK; }
++
++CF_EFFECT_STUB( AllCaps )
++CF_EFFECT_STUB( Hidden )
++CF_EFFECT_STUB( Outline )
++CF_EFFECT_STUB( ProtectedText )
++CF_EFFECT_STUB( SmallCaps )
++CF_EFFECT_STUB( Subscript )
++CF_EFFECT_STUB( Superscript )
++CF_FLOAT_STUB( Kerning )
++CF_FLOAT_STUB( Position )
++CF_FLOAT_STUB( Spacing )
++
++static HRESULT WINAPI cf_get_BackgroundColor( void *iface, Color *value )
++{
++    Color transparent = { 0 };
++    *value = transparent;
++    return S_OK;
++}
++
++static HRESULT WINAPI cf_put_BackgroundColor( void *iface, Color value )
++{
++    TRACE( "BackgroundColor ignored.\n" );
++    return S_OK;
++}
++
++static INT32 effect_apply( INT32 old, INT32 value )
++{
++    if (value == EFFECT_TOGGLE) return old == EFFECT_ON ? EFFECT_OFF : EFFECT_ON;
++    return value == EFFECT_ON ? EFFECT_ON : EFFECT_OFF;
++}
++
++static HRESULT WINAPI cf_get_Bold( void *iface, INT32 *value )
++{
++    struct char_values tmp, *v = cf_values( impl_from_char_format( iface ), &tmp );
++    *value = v->weight >= 600 ? EFFECT_ON : EFFECT_OFF;
++    return S_OK;
++}
++
++static HRESULT WINAPI cf_put_Bold( void *iface, INT32 value )
++{
++    struct char_format *impl = impl_from_char_format( iface );
++    struct char_values tmp, *v = cf_values( impl, &tmp );
++
++    if (value == EFFECT_UNDEFINED) return S_OK;
++    v->weight = effect_apply( v->weight >= 600 ? EFFECT_ON : EFFECT_OFF, value ) == EFFECT_ON ? 700 : 400;
++    cf_changed( impl, v );
++    return S_OK;
++}
++
++static HRESULT WINAPI cf_get_FontStretch( void *iface, INT32 *value ) { *value = 5; return S_OK; }   /* Normal */
++static HRESULT WINAPI cf_put_FontStretch( void *iface, INT32 value ) { return S_OK; }
++
++static HRESULT WINAPI cf_get_FontStyle( void *iface, INT32 *value )
++{
++    struct char_values tmp, *v = cf_values( impl_from_char_format( iface ), &tmp );
++    *value = v->style;
++    return S_OK;
++}
++
++static HRESULT WINAPI cf_put_FontStyle( void *iface, INT32 value )
++{
++    struct char_format *impl = impl_from_char_format( iface );
++    struct char_values tmp, *v = cf_values( impl, &tmp );
++    v->style = value;
++    cf_changed( impl, v );
++    return S_OK;
++}
++
++static HRESULT WINAPI cf_get_ForegroundColor( void *iface, Color *value )
++{
++    struct char_values tmp, *v = cf_values( impl_from_char_format( iface ), &tmp );
++    Color black = { 0xff, 0, 0, 0 };
++    *value = v->has_color ? v->color : black;
++    return S_OK;
++}
++
++static HRESULT WINAPI cf_put_ForegroundColor( void *iface, Color value )
++{
++    struct char_format *impl = impl_from_char_format( iface );
++    struct char_values tmp, *v = cf_values( impl, &tmp );
++    v->has_color = TRUE;
++    v->color = value;
++    cf_changed( impl, v );
++    return S_OK;
++}
++
++static HRESULT WINAPI cf_get_Italic( void *iface, INT32 *value )
++{
++    struct char_values tmp, *v = cf_values( impl_from_char_format( iface ), &tmp );
++    *value = v->style != FontStyle_Normal ? EFFECT_ON : EFFECT_OFF;
++    return S_OK;
++}
++
++static HRESULT WINAPI cf_put_Italic( void *iface, INT32 value )
++{
++    struct char_format *impl = impl_from_char_format( iface );
++    struct char_values tmp, *v = cf_values( impl, &tmp );
++
++    if (value == EFFECT_UNDEFINED) return S_OK;
++    v->style = effect_apply( v->style != FontStyle_Normal ? EFFECT_ON : EFFECT_OFF, value ) == EFFECT_ON
++               ? FontStyle_Italic : FontStyle_Normal;
++    cf_changed( impl, v );
++    return S_OK;
++}
++
++static HRESULT WINAPI cf_get_LanguageTag( void *iface, HSTRING *value )
++{
++    return WindowsCreateString( L"en-US", 5, value );
++}
++
++static HRESULT WINAPI cf_put_LanguageTag( void *iface, HSTRING value ) { return S_OK; }
++static HRESULT WINAPI cf_get_LinkType( void *iface, INT32 *value ) { *value = 1; return S_OK; }   /* NotALink */
++
++static HRESULT WINAPI cf_get_Name( void *iface, HSTRING *value )
++{
++    struct char_values tmp, *v = cf_values( impl_from_char_format( iface ), &tmp );
++    return WindowsCreateString( v->name, wcslen( v->name ), value );
++}
++
++static HRESULT WINAPI cf_put_Name( void *iface, HSTRING value )
++{
++    struct char_format *impl = impl_from_char_format( iface );
++    struct char_values tmp, *v = cf_values( impl, &tmp );
++    lstrcpynW( v->name, WindowsGetStringRawBuffer( value, NULL ), ARRAY_SIZE(v->name) );
++    cf_changed( impl, v );
++    return S_OK;
++}
++
++static HRESULT WINAPI cf_get_Size( void *iface, FLOAT *value )
++{
++    struct char_values tmp, *v = cf_values( impl_from_char_format( iface ), &tmp );
++    *value = v->size;
++    return S_OK;
++}
++
++static HRESULT WINAPI cf_put_Size( void *iface, FLOAT value )
++{
++    struct char_format *impl = impl_from_char_format( iface );
++    struct char_values tmp, *v = cf_values( impl, &tmp );
++
++    if (!(value > 0)) return E_INVALIDARG;
++    v->size = value;
++    cf_changed( impl, v );
++    return S_OK;
++}
++
++static HRESULT WINAPI cf_get_Strikethrough( void *iface, INT32 *value )
++{
++    struct char_values tmp, *v = cf_values( impl_from_char_format( iface ), &tmp );
++    *value = v->strikethrough == EFFECT_ON ? EFFECT_ON : EFFECT_OFF;
++    return S_OK;
++}
++
++static HRESULT WINAPI cf_put_Strikethrough( void *iface, INT32 value )
++{
++    struct char_format *impl = impl_from_char_format( iface );
++    struct char_values tmp, *v = cf_values( impl, &tmp );
++    if (value == EFFECT_UNDEFINED) return S_OK;
++    v->strikethrough = effect_apply( v->strikethrough, value );
++    cf_changed( impl, v );
++    return S_OK;
++}
++
++static HRESULT WINAPI cf_get_TextScript( void *iface, INT32 *value ) { *value = 1; return S_OK; }   /* Ansi */
++static HRESULT WINAPI cf_put_TextScript( void *iface, INT32 value ) { return S_OK; }
++
++static HRESULT WINAPI cf_get_Underline( void *iface, INT32 *value )
++{
++    struct char_values tmp, *v = cf_values( impl_from_char_format( iface ), &tmp );
++    *value = v->underline ? v->underline : UNDERLINE_NONE;
++    return S_OK;
++}
++
++static HRESULT WINAPI cf_put_Underline( void *iface, INT32 value )
++{
++    struct char_format *impl = impl_from_char_format( iface );
++    struct char_values tmp, *v = cf_values( impl, &tmp );
++    if (!value) return S_OK;   /* Undefined */
++    v->underline = value;
++    cf_changed( impl, v );
++    return S_OK;
++}
++
++static HRESULT WINAPI cf_get_Weight( void *iface, INT32 *value )
++{
++    struct char_values tmp, *v = cf_values( impl_from_char_format( iface ), &tmp );
++    *value = v->weight;
++    return S_OK;
++}
++
++static HRESULT WINAPI cf_put_Weight( void *iface, INT32 value )
++{
++    struct char_format *impl = impl_from_char_format( iface );
++    struct char_values tmp, *v = cf_values( impl, &tmp );
++    if (value < 1 || value > 999) return E_INVALIDARG;
++    v->weight = value;
++    cf_changed( impl, v );
++    return S_OK;
++}
++
++static HRESULT WINAPI cf_SetClone( void *iface, void *value )
++{
++    struct char_format *impl = impl_from_char_format( iface ), *src = char_format_from( value );
++    struct char_values tmp, *v;
++
++    if (!src) return E_INVALIDARG;
++    v = cf_values( src, &tmp );
++    if (impl->e) char_values_write( impl->e, v );
++    else impl->values = *v;
++    return S_OK;
++}
++
++static HRESULT WINAPI cf_GetClone( void *iface, void **value )
++{
++    struct char_values tmp, *v = cf_values( impl_from_char_format( iface ), &tmp );
++    return char_format_create( NULL, v, value );
++}
++
++static HRESULT WINAPI cf_IsEqual( void *iface, void *format, boolean *value )
++{
++    struct char_format *other = char_format_from( format );
++    struct char_values a, b, *va = cf_values( impl_from_char_format( iface ), &a ), *vb;
++
++    if (!value) return E_POINTER;
++    if (!other) { *value = FALSE; return S_OK; }
++    vb = cf_values( other, &b );
++    *value = !wcscmp( va->name, vb->name ) && va->size == vb->size && va->weight == vb->weight &&
++             va->style == vb->style && va->underline == vb->underline && va->strikethrough == vb->strikethrough &&
++             va->has_color == vb->has_color && (!va->has_color || !memcmp( &va->color, &vb->color, sizeof(Color) ));
++    return S_OK;
++}
++
++static const void *const char_format_vtbl[] =
++{
++    cf_QueryInterface, cf_AddRef, cf_Release, cf_GetIids, cf_GetRuntimeClassName, cf_GetTrustLevel,
++    cf_get_AllCaps, cf_put_AllCaps, cf_get_BackgroundColor, cf_put_BackgroundColor, cf_get_Bold, cf_put_Bold,
++    cf_get_FontStretch, cf_put_FontStretch, cf_get_FontStyle, cf_put_FontStyle, cf_get_ForegroundColor,
++    cf_put_ForegroundColor, cf_get_Hidden, cf_put_Hidden, cf_get_Italic, cf_put_Italic, cf_get_Kerning, cf_put_Kerning,
++    cf_get_LanguageTag, cf_put_LanguageTag, cf_get_LinkType, cf_get_Name, cf_put_Name, cf_get_Outline, cf_put_Outline,
++    cf_get_Position, cf_put_Position, cf_get_ProtectedText, cf_put_ProtectedText, cf_get_Size, cf_put_Size,
++    cf_get_SmallCaps, cf_put_SmallCaps, cf_get_Spacing, cf_put_Spacing, cf_get_Strikethrough, cf_put_Strikethrough,
++    cf_get_Subscript, cf_put_Subscript, cf_get_Superscript, cf_put_Superscript, cf_get_TextScript, cf_put_TextScript,
++    cf_get_Underline, cf_put_Underline, cf_get_Weight, cf_put_Weight, cf_SetClone, cf_GetClone, cf_IsEqual,
++};
++
++struct para_format
++{
++    untyped ITextParagraphFormat_iface;
++    LONG ref;
++    struct text_edit *e;     /* the control's (its outer referenced), or NULL for a copy */
++    IInspectable *outer;
++    INT32 alignment;         /* a copy's ParagraphAlignment */
++    float space_before, space_after, line_spacing;
++};
++
++static const void *const para_format_vtbl[];
++
++static INT32 para_from_text_alignment( TextAlignment a )
++{
++    switch (a)
++    {
++    case TextAlignment_Center: return PARA_CENTER;
++    case TextAlignment_Right: return PARA_RIGHT;
++    case TextAlignment_Justify: return PARA_JUSTIFY;
++    default: return PARA_LEFT;
++    }
++}
++
++static TextAlignment text_alignment_from_para( INT32 a )
++{
++    switch (a)
++    {
++    case PARA_CENTER: return TextAlignment_Center;
++    case PARA_RIGHT: return TextAlignment_Right;
++    case PARA_JUSTIFY: return TextAlignment_Justify;
++    default: return TextAlignment_Left;
++    }
++}
++
++static HRESULT para_format_create( struct text_edit *e, INT32 alignment, void **out )
++{
++    struct para_format *impl;
++
++    if (!out) return E_POINTER;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->ITextParagraphFormat_iface.lpVtbl = para_format_vtbl;
++    impl->ref = 1;
++    impl->alignment = alignment;
++    impl->line_spacing = 1;
++    if (e)
++    {
++        impl->e = e;
++        impl->outer = text_edit_button( e )->element.outer;
++        IInspectable_AddRef( impl->outer );
++    }
++    *out = &impl->ITextParagraphFormat_iface;
++    return S_OK;
++}
++
++static inline struct para_format *impl_from_para_format( void *iface )
++{
++    return CONTAINING_RECORD( iface, struct para_format, ITextParagraphFormat_iface );
++}
++
++static INT32 pf_alignment( struct para_format *impl )
++{
++    return impl->e ? para_from_text_alignment( *text_edit_alignment( impl->e ) ) : impl->alignment;
++}
++
++static HRESULT WINAPI pf_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    struct para_format *impl = impl_from_para_format( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_ITextParagraphFormat_ ))
++    {
++        *out = &impl->ITextParagraphFormat_iface;
++        InterlockedIncrement( &impl->ref );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI pf_AddRef( void *iface )
++{
++    return InterlockedIncrement( &impl_from_para_format( iface )->ref );
++}
++
++static ULONG WINAPI pf_Release( void *iface )
++{
++    struct para_format *impl = impl_from_para_format( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        if (impl->outer) IInspectable_Release( impl->outer );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI pf_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI pf_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    return WindowsCreateString( L"Windows.UI.Text.ITextParagraphFormat", 36, name );
++}
++
++static HRESULT WINAPI pf_GetTrustLevel( void *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI pf_get_Alignment( void *iface, INT32 *value )
++{
++    *value = pf_alignment( impl_from_para_format( iface ) );
++    return S_OK;
++}
++
++static HRESULT WINAPI pf_put_Alignment( void *iface, INT32 value )
++{
++    struct para_format *impl = impl_from_para_format( iface );
++
++    if (value == PARA_UNDEFINED) return S_OK;
++    if (impl->e)
++    {
++        *text_edit_alignment( impl->e ) = text_alignment_from_para( value );
++        window_invalidate();
++    }
++    else impl->alignment = value;
++    return S_OK;
++}
++
++#define PF_GET( name, type, expr ) static HRESULT WINAPI pf_get_##name( void *iface, type *value ) { *value = expr; return S_OK; }
++#define PF_PUT( name, type ) static HRESULT WINAPI pf_put_##name( void *iface, type value ) { return S_OK; }
++#define PF_PROP( name, type, expr ) PF_GET( name, type, expr ) PF_PUT( name, type )
++
++PF_GET( FirstLineIndent, FLOAT, 0 )
++PF_PROP( KeepTogether, INT32, EFFECT_OFF )
++PF_PROP( KeepWithNext, INT32, EFFECT_OFF )
++PF_GET( LeftIndent, FLOAT, 0 )
++PF_GET( LineSpacing, FLOAT, impl_from_para_format( iface )->line_spacing )
++PF_GET( LineSpacingRule, INT32, 0 )   /* Undefined */
++PF_PROP( ListAlignment, INT32, 1 )
++PF_PROP( ListLevelIndex, INT32, 0 )
++PF_PROP( ListStart, INT32, 1 )
++PF_PROP( ListStyle, INT32, 0 )
++PF_PROP( ListTab, FLOAT, 0 )
++PF_PROP( ListType, INT32, 1 )        /* None */
++PF_PROP( NoLineNumber, INT32, EFFECT_OFF )
++PF_PROP( PageBreakBefore, INT32, EFFECT_OFF )
++PF_PROP( RightIndent, FLOAT, 0 )
++PF_PROP( RightToLeft, INT32, EFFECT_OFF )
++PF_PROP( Style, INT32, 2 )           /* Normal */
++PF_PROP( WidowControl, INT32, EFFECT_OFF )
++PF_GET( TabCount, INT32, 0 )
++
++static HRESULT WINAPI pf_get_SpaceAfter( void *iface, FLOAT *value ) { *value = impl_from_para_format( iface )->space_after; return S_OK; }
++static HRESULT WINAPI pf_put_SpaceAfter( void *iface, FLOAT value ) { impl_from_para_format( iface )->space_after = value; return S_OK; }
++static HRESULT WINAPI pf_get_SpaceBefore( void *iface, FLOAT *value ) { *value = impl_from_para_format( iface )->space_before; return S_OK; }
++static HRESULT WINAPI pf_put_SpaceBefore( void *iface, FLOAT value ) { impl_from_para_format( iface )->space_before = value; return S_OK; }
++
++static HRESULT WINAPI pf_AddTab( void *iface, FLOAT position, INT32 align, INT32 leader ) { return S_OK; }
++static HRESULT WINAPI pf_ClearAllTabs( void *iface ) { return S_OK; }
++static HRESULT WINAPI pf_DeleteTab( void *iface, FLOAT position ) { return S_OK; }
++
++static HRESULT WINAPI pf_GetClone( void *iface, void **value )
++{
++    return para_format_create( NULL, pf_alignment( impl_from_para_format( iface ) ), value );
++}
++
++static HRESULT WINAPI pf_GetTab( void *iface, INT32 index, FLOAT *position, INT32 *align, INT32 *leader )
++{
++    return E_INVALIDARG;
++}
++
++static HRESULT WINAPI pf_IsEqual( void *iface, void *format, boolean *value )
++{
++    if (!value) return E_POINTER;
++    *value = format && ((untyped *)format)->lpVtbl == para_format_vtbl &&
++             pf_alignment( impl_from_para_format( iface ) ) == pf_alignment( impl_from_para_format( format ) );
++    return S_OK;
++}
++
++static HRESULT WINAPI pf_SetClone( void *iface, void *format )
++{
++    if (!format || ((untyped *)format)->lpVtbl != para_format_vtbl) return E_INVALIDARG;
++    return pf_put_Alignment( iface, pf_alignment( impl_from_para_format( format ) ) );
++}
++
++static HRESULT WINAPI pf_SetIndents( void *iface, FLOAT start, FLOAT left, FLOAT right ) { return S_OK; }
++
++static HRESULT WINAPI pf_SetLineSpacing( void *iface, INT32 rule, FLOAT spacing )
++{
++    impl_from_para_format( iface )->line_spacing = spacing;
++    return S_OK;
++}
++
++static const void *const para_format_vtbl[] =
++{
++    pf_QueryInterface, pf_AddRef, pf_Release, pf_GetIids, pf_GetRuntimeClassName, pf_GetTrustLevel,
++    pf_get_Alignment, pf_put_Alignment, pf_get_FirstLineIndent, pf_get_KeepTogether, pf_put_KeepTogether,
++    pf_get_KeepWithNext, pf_put_KeepWithNext, pf_get_LeftIndent, pf_get_LineSpacing, pf_get_LineSpacingRule,
++    pf_get_ListAlignment, pf_put_ListAlignment, pf_get_ListLevelIndex, pf_put_ListLevelIndex, pf_get_ListStart,
++    pf_put_ListStart, pf_get_ListStyle, pf_put_ListStyle, pf_get_ListTab, pf_put_ListTab, pf_get_ListType,
++    pf_put_ListType, pf_get_NoLineNumber, pf_put_NoLineNumber, pf_get_PageBreakBefore, pf_put_PageBreakBefore,
++    pf_get_RightIndent, pf_put_RightIndent, pf_get_RightToLeft, pf_put_RightToLeft, pf_get_Style, pf_put_Style,
++    pf_get_SpaceAfter, pf_put_SpaceAfter, pf_get_SpaceBefore, pf_put_SpaceBefore, pf_get_WidowControl,
++    pf_put_WidowControl, pf_get_TabCount, pf_AddTab, pf_ClearAllTabs, pf_DeleteTab, pf_GetClone, pf_GetTab, pf_IsEqual,
++    pf_SetClone, pf_SetIndents, pf_SetLineSpacing,
++};
++
++/* ---- ranges, and the selection, a range that is the control's selection ---- */
++
++struct text_range
++{
++    untyped ITextRange_iface;
++    untyped ITextSelection_iface;
++    LONG ref;
++    struct text_edit *e;
++    IInspectable *outer;          /* the control's, referenced */
++    BOOL selection;
++    UINT32 start, end;            /* a range's; the selection's are the control's */
++    INT32 gravity, options;
++};
++
++static const void *const range_vtbl[];
++static const void *const selection_vtbl[];
++
++static HRESULT range_create( struct text_edit *e, BOOL selection, UINT32 start, UINT32 end, void **out );
++
++static inline struct text_range *impl_from_range( void *iface )
++{
++    return CONTAINING_RECORD( iface, struct text_range, ITextRange_iface );
++}
++
++static inline struct text_range *impl_from_selection( void *iface )
++{
++    return CONTAINING_RECORD( iface, struct text_range, ITextSelection_iface );
++}
++
++static UINT32 story_len( struct text_range *r )
++{
++    UINT32 len;
++    text_edit_text( r->e, &len );
++    return len;
++}
++
++static void range_get( struct text_range *r, UINT32 *start, UINT32 *end )
++{
++    UINT32 len = story_len( r ), anchor, caret;
++
++    if (r->selection)
++    {
++        text_edit_selection( r->e, &anchor, &caret );
++        *start = min( anchor, caret );
++        *end = max( anchor, caret );
++        return;
++    }
++    *start = min( r->start, len );
++    *end = min( max( r->start, r->end ), len );
++}
++
++/* positions past the text (its final "\r") are kept at its end */
++static void range_set( struct text_range *r, INT32 start, INT32 end )
++{
++    UINT32 len = story_len( r ), s, t;
++
++    if (start > end) { INT32 tmp = start; start = end; end = tmp; }
++    s = min( (UINT32)max( start, 0 ), len );
++    t = min( (UINT32)max( end, 0 ), len );
++    if (r->selection) text_edit_select( r->e, s, t );
++    else { r->start = s; r->end = t; }
++}
++
++static struct text_range *range_from( void *iface )
++{
++    if (!iface) return NULL;
++    if (((untyped *)iface)->lpVtbl == range_vtbl) return impl_from_range( iface );
++    if (((untyped *)iface)->lpVtbl == selection_vtbl) return impl_from_selection( iface );
++    return NULL;
++}
++
++/* the boundaries of a unit around pos */
++static UINT32 unit_start( struct text_range *r, INT32 unit, UINT32 pos )
++{
++    UINT32 len;
++    const WCHAR *text = text_edit_text( r->e, &len );
++
++    pos = min( pos, len );
++    switch (unit)
++    {
++    case UNIT_WORD:
++        while (pos && (iswalnum( text[pos - 1] ) || text[pos - 1] == '_')) pos--;
++        return pos;
++    case UNIT_PARAGRAPH: case UNIT_LINE: case UNIT_SENTENCE:
++        while (pos && text[pos - 1] != '\n') pos--;
++        return pos;
++    case UNIT_STORY:
++        return 0;
++    default:
++        return pos;
++    }
++}
++
++static UINT32 unit_end( struct text_range *r, INT32 unit, UINT32 pos )
++{
++    UINT32 len;
++    const WCHAR *text = text_edit_text( r->e, &len );
++
++    pos = min( pos, len );
++    switch (unit)
++    {
++    case UNIT_WORD:
++        while (pos < len && (iswalnum( text[pos] ) || text[pos] == '_')) pos++;
++        while (pos < len && text[pos] == ' ') pos++;
++        return pos;
++    case UNIT_PARAGRAPH: case UNIT_LINE: case UNIT_SENTENCE:
++        while (pos < len && text[pos] != '\n') pos++;
++        return pos < len ? pos + 1 : pos;
++    case UNIT_STORY:
++        return len;
++    default:
++        return min( pos + 1, len );
++    }
++}
++
++/* pos moved count units forward (or back); how many it moved */
++static INT32 unit_move( struct text_range *r, INT32 unit, UINT32 *pos, INT32 count )
++{
++    UINT32 len = story_len( r ), p = *pos, q;
++    INT32 moved = 0;
++
++    while (count > 0 && p < len)
++    {
++        q = unit == UNIT_CHARACTER ? p + 1 : unit_end( r, unit, p );
++        if (q == p) break;
++        p = q;
++        count--;
++        moved++;
++    }
++    while (count < 0 && p > 0)
++    {
++        q = unit == UNIT_CHARACTER ? p - 1 : unit_start( r, unit, p - 1 );
++        p = q;
++        count++;
++        moved--;
++    }
++    *pos = p;
++    return moved;
++}
++
++static HRESULT WINAPI range_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    struct text_range *impl = impl_from_range( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_ITextRange_ ))
++        *out = &impl->ITextRange_iface;
++    else if (impl->selection && IsEqualGUID( iid, &IID_ITextSelection_ ))
++        *out = &impl->ITextSelection_iface;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    InterlockedIncrement( &impl->ref );
++    return S_OK;
++}
++
++static ULONG WINAPI range_AddRef( void *iface )
++{
++    return InterlockedIncrement( &impl_from_range( iface )->ref );
++}
++
++static ULONG WINAPI range_Release( void *iface )
++{
++    struct text_range *impl = impl_from_range( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        IInspectable_Release( impl->outer );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI range_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI range_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    if (impl_from_range( iface )->selection) return WindowsCreateString( L"Windows.UI.Text.ITextSelection", 30, name );
++    return WindowsCreateString( L"Windows.UI.Text.ITextRange", 26, name );
++}
++
++static HRESULT WINAPI range_GetTrustLevel( void *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI range_get_Character( void *iface, WCHAR *value )
++{
++    struct text_range *r = impl_from_range( iface );
++    UINT32 start, end, len;
++    const WCHAR *text = text_edit_text( r->e, &len );
++
++    range_get( r, &start, &end );
++    *value = start < len ? (text[start] == '\n' ? '\r' : text[start]) : '\r';
++    return S_OK;
++}
++
++static HRESULT WINAPI range_put_Character( void *iface, WCHAR value )
++{
++    struct text_range *r = impl_from_range( iface );
++    UINT32 start, end;
++    WCHAR c = value == '\r' ? '\n' : value;
++
++    range_get( r, &start, &end );
++    text_edit_replace( r->e, start, min( start + 1, story_len( r ) ), &c, 1, TRUE );
++    range_set( r, start, start + 1 );
++    return S_OK;
++}
++
++static HRESULT WINAPI range_get_CharacterFormat( void *iface, void **value )
++{
++    return char_format_create( impl_from_range( iface )->e, NULL, value );
++}
++
++static HRESULT WINAPI range_put_CharacterFormat( void *iface, void *value )
++{
++    struct char_format *src = char_format_from( value );
++    struct char_values tmp, *v;
++
++    if (!src) return E_INVALIDARG;
++    v = cf_values( src, &tmp );
++    char_values_write( impl_from_range( iface )->e, v );
++    return S_OK;
++}
++
++static HRESULT WINAPI range_get_FormattedText( void *iface, void **value )
++{
++    struct text_range *r = impl_from_range( iface );
++    UINT32 start, end;
++
++    range_get( r, &start, &end );
++    return range_create( r->e, FALSE, start, end, value );
++}
++
++static HRESULT WINAPI range_put_FormattedText( void *iface, void *value )
++{
++    struct text_range *r = impl_from_range( iface ), *src = range_from( value );
++    UINT32 start, end, s, t, len;
++    const WCHAR *text;
++    WCHAR *copy;
++
++    if (!src) return E_INVALIDARG;
++    range_get( src, &s, &t );
++    text = text_edit_text( src->e, &len );
++    if (!(copy = malloc( (t - s + 1) * sizeof(WCHAR) ))) return E_OUTOFMEMORY;
++    memcpy( copy, text + s, (t - s) * sizeof(WCHAR) );
++    range_get( r, &start, &end );
++    text_edit_replace( r->e, start, end, copy, t - s, !r->selection );
++    if (!r->selection) range_set( r, start, start + (t - s) );
++    free( copy );
++    return S_OK;
++}
++
++static HRESULT WINAPI range_get_EndPosition( void *iface, INT32 *value )
++{
++    UINT32 start, end;
++    range_get( impl_from_range( iface ), &start, &end );
++    *value = end;
++    return S_OK;
++}
++
++static HRESULT WINAPI range_put_EndPosition( void *iface, INT32 value )
++{
++    struct text_range *r = impl_from_range( iface );
++    UINT32 start, end;
++    range_get( r, &start, &end );
++    range_set( r, min( (INT32)start, value ), value );
++    return S_OK;
++}
++
++static HRESULT WINAPI range_get_Gravity( void *iface, INT32 *value ) { *value = impl_from_range( iface )->gravity; return S_OK; }
++static HRESULT WINAPI range_put_Gravity( void *iface, INT32 value ) { impl_from_range( iface )->gravity = value; return S_OK; }
++
++static HRESULT WINAPI range_get_Length( void *iface, INT32 *value )
++{
++    UINT32 start, end;
++    range_get( impl_from_range( iface ), &start, &end );
++    *value = end - start;
++    return S_OK;
++}
++
++static HRESULT WINAPI range_get_Link( void *iface, HSTRING *value ) { *value = NULL; return S_OK; }
++static HRESULT WINAPI range_put_Link( void *iface, HSTRING value ) { return S_OK; }
++
++static HRESULT WINAPI range_get_ParagraphFormat( void *iface, void **value )
++{
++    return para_format_create( impl_from_range( iface )->e, 0, value );
++}
++
++static HRESULT WINAPI range_put_ParagraphFormat( void *iface, void *value )
++{
++    void *format;
++    HRESULT hr;
++
++    if (FAILED(hr = para_format_create( impl_from_range( iface )->e, 0, &format ))) return hr;
++    hr = pf_SetClone( format, value );
++    pf_Release( format );
++    return hr;
++}
++
++static HRESULT WINAPI range_get_StartPosition( void *iface, INT32 *value )
++{
++    UINT32 start, end;
++    range_get( impl_from_range( iface ), &start, &end );
++    *value = start;
++    return S_OK;
++}
++
++static HRESULT WINAPI range_put_StartPosition( void *iface, INT32 value )
++{
++    struct text_range *r = impl_from_range( iface );
++    UINT32 start, end;
++    range_get( r, &start, &end );
++    range_set( r, value, max( (INT32)end, value ) );
++    return S_OK;
++}
++
++static HRESULT WINAPI range_get_StoryLength( void *iface, INT32 *value )
++{
++    *value = story_len( impl_from_range( iface ) ) + 1;
++    return S_OK;
++}
++
++static HRESULT WINAPI range_get_Text( void *iface, HSTRING *value )
++{
++    struct text_range *r = impl_from_range( iface );
++    UINT32 start, end;
++
++    range_get( r, &start, &end );
++    return make_text( r->e, start, end, FALSE, 0, value );
++}
++
++static HRESULT WINAPI range_SetText( void *iface, INT32 options, HSTRING value );
++
++static HRESULT WINAPI range_put_Text( void *iface, HSTRING value )
++{
++    return range_SetText( iface, 0, value );
++}
++
++static HRESULT WINAPI range_CanPaste( void *iface, INT32 format, boolean *value )
++{
++    *value = !text_edit_read_only( impl_from_range( iface )->e ) && IsClipboardFormatAvailable( CF_UNICODETEXT );
++    return S_OK;
++}
++
++static HRESULT WINAPI range_ChangeCase( void *iface, INT32 value )
++{
++    struct text_range *r = impl_from_range( iface );
++    UINT32 start, end, len, i;
++    const WCHAR *text = text_edit_text( r->e, &len );
++    WCHAR *copy;
++
++    range_get( r, &start, &end );
++    if (start == end) return S_OK;
++    if (!(copy = malloc( (end - start) * sizeof(WCHAR) ))) return E_OUTOFMEMORY;
++    for (i = start; i < end; i++)
++    {
++        WCHAR c = text[i];
++        switch (value)
++        {
++        case 1: c = towlower( c ); break;   /* Lower */
++        case 2: c = towupper( c ); break;   /* Upper */
++        default: break;
++        }
++        copy[i - start] = c;
++    }
++    text_edit_replace( r->e, start, end, copy, end - start, TRUE );
++    range_set( r, start, end );
++    free( copy );
++    return S_OK;
++}
++
++static HRESULT WINAPI range_Collapse( void *iface, boolean value )
++{
++    struct text_range *r = impl_from_range( iface );
++    UINT32 start, end;
++
++    range_get( r, &start, &end );
++    if (value) range_set( r, start, start );
++    else range_set( r, end, end );
++    return S_OK;
++}
++
++static HRESULT WINAPI range_Copy( void *iface )
++{
++    struct text_range *r = impl_from_range( iface );
++    UINT32 anchor, caret, start, end;
++
++    text_edit_selection( r->e, &anchor, &caret );
++    range_get( r, &start, &end );
++    text_edit_select( r->e, start, end );
++    text_edit_copy( r->e );
++    if (!r->selection) text_edit_select( r->e, anchor, caret );
++    return S_OK;
++}
++
++static HRESULT WINAPI range_Cut( void *iface )
++{
++    struct text_range *r = impl_from_range( iface );
++    UINT32 start, end;
++
++    range_Copy( iface );
++    range_get( r, &start, &end );
++    text_edit_replace( r->e, start, end, NULL, 0, !r->selection );
++    range_set( r, start, start );
++    return S_OK;
++}
++
++static HRESULT WINAPI range_Delete( void *iface, INT32 unit, INT32 count, INT32 *value )
++{
++    struct text_range *r = impl_from_range( iface );
++    UINT32 start, end, pos;
++    INT32 moved = 0;
++
++    range_get( r, &start, &end );
++    if (start == end)
++    {
++        if (!count) count = 1;
++        pos = start;
++        moved = unit_move( r, unit, &pos, count );
++        if (pos < start) { end = start; start = pos; }
++        else end = pos;
++    }
++    else moved = 1;
++    text_edit_replace( r->e, start, end, NULL, 0, !r->selection );
++    range_set( r, start, start );
++    if (value) *value = moved;
++    return S_OK;
++}
++
++static HRESULT WINAPI range_EndOf( void *iface, INT32 unit, boolean extend, INT32 *value )
++{
++    struct text_range *r = impl_from_range( iface );
++    UINT32 start, end, pos;
++
++    range_get( r, &start, &end );
++    pos = unit == UNIT_CHARACTER ? end : unit_end( r, unit, end > start ? end - 1 : end );
++    if (value) *value = pos - end;
++    if (extend) range_set( r, start, pos );
++    else range_set( r, pos, pos );
++    return S_OK;
++}
++
++static HRESULT WINAPI range_Expand( void *iface, INT32 unit, INT32 *value )
++{
++    struct text_range *r = impl_from_range( iface );
++    UINT32 start, end, s, t;
++
++    range_get( r, &start, &end );
++    s = unit_start( r, unit, start );
++    t = unit == UNIT_CHARACTER ? max( end, min( start + 1, story_len( r ) ) ) : unit_end( r, unit, end > start ? end - 1 : end );
++    range_set( r, s, t );
++    if (value) *value = (start - s) + (t - end);
++    return S_OK;
++}
++
++static HRESULT WINAPI range_FindText( void *iface, HSTRING value, INT32 scan, INT32 options, INT32 *result )
++{
++    struct text_range *r = impl_from_range( iface );
++    UINT32 len, n, start, end, i;
++    const WCHAR *text = text_edit_text( r->e, &len ), *find = WindowsGetStringRawBuffer( value, &n );
++    BOOL match_case = options & 4;
++
++    if (result) *result = 0;
++    range_get( r, &start, &end );
++    if (!n) return S_OK;
++    for (i = scan < 0 ? 0 : end; i + n <= len; i++)
++    {
++        if (match_case ? wcsncmp( text + i, find, n ) : wcsnicmp( text + i, find, n )) continue;
++        range_set( r, i, i + n );
++        if (result) *result = n;
++        return S_OK;
++    }
++    return S_FALSE;
++}
++
++static HRESULT WINAPI range_GetCharacterUtf32( void *iface, UINT32 *value, INT32 offset )
++{
++    struct text_range *r = impl_from_range( iface );
++    UINT32 start, end, len;
++    const WCHAR *text = text_edit_text( r->e, &len );
++    INT64 pos;
++
++    range_get( r, &start, &end );
++    pos = (INT64)start + offset;
++    if (pos < 0 || pos > len) { *value = 0; return S_OK; }
++    *value = pos == len || text[pos] == '\n' ? '\r' : text[pos];
++    return S_OK;
++}
++
++static HRESULT WINAPI range_GetClone( void *iface, void **value )
++{
++    struct text_range *r = impl_from_range( iface );
++    UINT32 start, end;
++
++    range_get( r, &start, &end );
++    return range_create( r->e, FALSE, start, end, value );
++}
++
++static HRESULT WINAPI range_GetIndex( void *iface, INT32 unit, INT32 *value )
++{
++    struct text_range *r = impl_from_range( iface );
++    UINT32 start, end, pos = 0;
++    INT32 index = 1;
++
++    range_get( r, &start, &end );
++    if (unit == UNIT_CHARACTER) { *value = start + 1; return S_OK; }
++    if (unit == UNIT_STORY) { *value = 1; return S_OK; }
++    while (pos < start)
++    {
++        UINT32 next = unit_end( r, unit, pos );
++        if (next <= pos || next > start) break;
++        pos = next;
++        index++;
++    }
++    *value = index;
++    return S_OK;
++}
++
++static HRESULT WINAPI range_GetPoint( void *iface, INT32 horizontal, INT32 vertical, INT32 options, Point *point )
++{
++    struct text_range *r = impl_from_range( iface );
++    UINT32 start, end;
++    float x, y, h;
++
++    range_get( r, &start, &end );
++    text_edit_point( r->e, horizontal == 2 ? end : start, &x, &y, &h );   /* HorizontalCharacterAlignment Right = 2 */
++    point->X = x;
++    point->Y = vertical == 2 ? y + h : vertical == 1 ? y + h * 0.8f : y;   /* Bottom, Baseline, Top */
++    return S_OK;
++}
++
++static HRESULT WINAPI range_GetRect( void *iface, INT32 options, Rect *rect, INT32 *hit )
++{
++    struct text_range *r = impl_from_range( iface );
++    UINT32 start, end;
++    float x1, y1, h1, x2, y2, h2;
++
++    range_get( r, &start, &end );
++    text_edit_point( r->e, start, &x1, &y1, &h1 );
++    text_edit_point( r->e, end, &x2, &y2, &h2 );
++    rect->X = min( x1, x2 );
++    rect->Y = y1;
++    rect->Width = y2 > y1 ? text_edit_button( r->e )->element.bounds.width - rect->X : fabsf( x2 - x1 );
++    rect->Height = y2 + h2 - y1;
++    if (hit) *hit = 0;
++    return S_OK;
++}
++
++static HRESULT WINAPI range_GetText( void *iface, INT32 options, HSTRING *value )
++{
++    struct text_range *r = impl_from_range( iface );
++    UINT32 start, end;
++
++    range_get( r, &start, &end );
++    return make_text( r->e, start, end, FALSE, options, value );
++}
++
++static HRESULT WINAPI range_GetTextViaStream( void *iface, INT32 options, IInspectable *stream )
++{
++    FIXME( "iface %p, options %#x, stream %p: no streams.\n", iface, options, stream );
++    return S_OK;
++}
++
++static HRESULT WINAPI range_InRange( void *iface, void *range, boolean *value )
++{
++    struct text_range *r = impl_from_range( iface ), *other = range_from( range );
++    UINT32 s1, e1, s2, e2;
++
++    *value = FALSE;
++    if (!other) return S_OK;
++    range_get( r, &s1, &e1 );
++    range_get( other, &s2, &e2 );
++    *value = s1 >= s2 && e1 <= e2;
++    return S_OK;
++}
++
++static HRESULT WINAPI range_InsertImage( void *iface, INT32 width, INT32 height, INT32 ascent, INT32 align, HSTRING alt,
++                                         IInspectable *stream )
++{
++    FIXME( "iface %p: no images, the alternate text instead.\n", iface );
++    return range_SetText( iface, 0, alt );
++}
++
++static HRESULT WINAPI range_InStory( void *iface, void *range, boolean *value )
++{
++    struct text_range *other = range_from( range );
++    *value = other && other->e == impl_from_range( iface )->e;
++    return S_OK;
++}
++
++static HRESULT WINAPI range_IsEqual( void *iface, void *range, boolean *value )
++{
++    struct text_range *r = impl_from_range( iface ), *other = range_from( range );
++    UINT32 s1, e1, s2, e2;
++
++    *value = FALSE;
++    if (!other || other->e != r->e) return S_OK;
++    range_get( r, &s1, &e1 );
++    range_get( other, &s2, &e2 );
++    *value = s1 == s2 && e1 == e2;
++    return S_OK;
++}
++
++static HRESULT WINAPI range_Move( void *iface, INT32 unit, INT32 count, INT32 *value )
++{
++    struct text_range *r = impl_from_range( iface );
++    UINT32 start, end, pos;
++    INT32 moved;
++
++    range_get( r, &start, &end );
++    pos = count >= 0 ? end : start;
++    if (start != end && count) count += count > 0 ? -1 : 1;   /* collapsing is the first move */
++    moved = unit_move( r, unit, &pos, count );
++    if (start != end) moved += moved >= 0 ? 1 : -1;
++    range_set( r, pos, pos );
++    if (value) *value = moved;
++    return S_OK;
++}
++
++static HRESULT WINAPI range_MoveEnd( void *iface, INT32 unit, INT32 count, INT32 *value )
++{
++    struct text_range *r = impl_from_range( iface );
++    UINT32 start, end;
++    INT32 moved;
++
++    range_get( r, &start, &end );
++    moved = unit_move( r, unit, &end, count );
++    range_set( r, min( start, end ), end );
++    if (value) *value = moved;
++    return S_OK;
++}
++
++static HRESULT WINAPI range_MoveStart( void *iface, INT32 unit, INT32 count, INT32 *value )
++{
++    struct text_range *r = impl_from_range( iface );
++    UINT32 start, end;
++    INT32 moved;
++
++    range_get( r, &start, &end );
++    moved = unit_move( r, unit, &start, count );
++    range_set( r, start, max( start, end ) );
++    if (value) *value = moved;
++    return S_OK;
++}
++
++static HRESULT WINAPI range_Paste( void *iface, INT32 format )
++{
++    struct text_range *r = impl_from_range( iface );
++    UINT32 start, end;
++
++    range_get( r, &start, &end );
++    text_edit_select( r->e, start, end );
++    text_edit_paste( r->e );
++    return S_OK;
++}
++
++static HRESULT WINAPI range_ScrollIntoView( void *iface, INT32 value ) { return S_OK; }
++
++static HRESULT WINAPI range_MatchSelection( void *iface )
++{
++    struct text_range *r = impl_from_range( iface );
++    UINT32 anchor, caret;
++
++    text_edit_selection( r->e, &anchor, &caret );
++    range_set( r, min( anchor, caret ), max( anchor, caret ) );
++    return S_OK;
++}
++
++static HRESULT WINAPI range_SetIndex( void *iface, INT32 unit, INT32 index, boolean extend )
++{
++    struct text_range *r = impl_from_range( iface );
++    UINT32 pos = 0, start, end;
++
++    if (index < 1) return E_INVALIDARG;
++    unit_move( r, unit, &pos, index - 1 );
++    end = unit == UNIT_CHARACTER ? min( pos + 1, story_len( r ) ) : unit_end( r, unit, pos );
++    start = pos;
++    if (!extend) end = start;
++    range_set( r, start, end );
++    return S_OK;
++}
++
++static HRESULT WINAPI range_SetPoint( void *iface, Point point, INT32 options, boolean extend )
++{
++    struct text_range *r = impl_from_range( iface );
++    UINT32 start, end, pos = text_edit_hit( r->e, point.X, point.Y );
++
++    range_get( r, &start, &end );
++    if (extend) range_set( r, min( start, pos ), max( end, pos ) );
++    else range_set( r, pos, pos );
++    return S_OK;
++}
++
++static HRESULT WINAPI range_SetRange( void *iface, INT32 start, INT32 end )
++{
++    range_set( impl_from_range( iface ), start, end );
++    return S_OK;
++}
++
++static HRESULT WINAPI range_SetText( void *iface, INT32 options, HSTRING value )
++{
++    struct text_range *r = impl_from_range( iface );
++    UINT32 start, end, len = 0;
++    WCHAR *text;
++
++    range_get( r, &start, &end );
++    if (!(text = text_from_app( value, options, &len ))) return E_OUTOFMEMORY;
++    text_edit_replace( r->e, start, end, text, len, !r->selection );
++    free( text );
++    range_set( r, start, start + len );   /* the range is the new text */
++    return S_OK;
++}
++
++static HRESULT WINAPI range_SetTextViaStream( void *iface, INT32 options, IInspectable *stream )
++{
++    FIXME( "iface %p, options %#x, stream %p: no streams.\n", iface, options, stream );
++    return S_OK;
++}
++
++static HRESULT WINAPI range_StartOf( void *iface, INT32 unit, boolean extend, INT32 *value )
++{
++    struct text_range *r = impl_from_range( iface );
++    UINT32 start, end, pos;
++
++    range_get( r, &start, &end );
++    pos = unit_start( r, unit, start );
++    if (value) *value = (INT32)pos - (INT32)start;
++    if (extend) range_set( r, pos, end );
++    else range_set( r, pos, pos );
++    return S_OK;
++}
++
++static const void *const range_vtbl[] =
++{
++    range_QueryInterface, range_AddRef, range_Release, range_GetIids, range_GetRuntimeClassName, range_GetTrustLevel,
++    range_get_Character, range_put_Character, range_get_CharacterFormat, range_put_CharacterFormat,
++    range_get_FormattedText, range_put_FormattedText, range_get_EndPosition, range_put_EndPosition, range_get_Gravity,
++    range_put_Gravity, range_get_Length, range_get_Link, range_put_Link, range_get_ParagraphFormat,
++    range_put_ParagraphFormat, range_get_StartPosition, range_put_StartPosition, range_get_StoryLength, range_get_Text,
++    range_put_Text, range_CanPaste, range_ChangeCase, range_Collapse, range_Copy, range_Cut, range_Delete, range_EndOf,
++    range_Expand, range_FindText, range_GetCharacterUtf32, range_GetClone, range_GetIndex, range_GetPoint, range_GetRect,
++    range_GetText, range_GetTextViaStream, range_InRange, range_InsertImage, range_InStory, range_IsEqual, range_Move,
++    range_MoveEnd, range_MoveStart, range_Paste, range_ScrollIntoView, range_MatchSelection, range_SetIndex,
++    range_SetPoint, range_SetRange, range_SetText, range_SetTextViaStream, range_StartOf,
++};
++
++/* ITextSelection */
++
++static HRESULT WINAPI sel_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    return range_QueryInterface( &impl_from_selection( iface )->ITextRange_iface, iid, out );
++}
++
++static ULONG WINAPI sel_AddRef( void *iface ) { return range_AddRef( &impl_from_selection( iface )->ITextRange_iface ); }
++static ULONG WINAPI sel_Release( void *iface ) { return range_Release( &impl_from_selection( iface )->ITextRange_iface ); }
++static HRESULT WINAPI sel_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI sel_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    return WindowsCreateString( L"Windows.UI.Text.ITextSelection", 30, name );
++}
++
++static HRESULT WINAPI sel_GetTrustLevel( void *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI sel_get_Options( void *iface, INT32 *value ) { *value = impl_from_selection( iface )->options; return S_OK; }
++static HRESULT WINAPI sel_put_Options( void *iface, INT32 value ) { impl_from_selection( iface )->options = value; return S_OK; }
++
++static HRESULT WINAPI sel_get_Type( void *iface, INT32 *value )
++{
++    UINT32 start, end;
++    range_get( impl_from_selection( iface ), &start, &end );
++    *value = start == end ? 1 : 2;   /* InsertionPoint, Normal */
++    return S_OK;
++}
++
++/* the caret moved count units, the anchor too unless extending */
++static INT32 sel_move( struct text_range *r, INT32 unit, INT32 count, boolean extend )
++{
++    UINT32 anchor, caret, start, end;
++    INT32 moved;
++
++    text_edit_selection( r->e, &anchor, &caret );
++    start = min( anchor, caret );
++    end = max( anchor, caret );
++    if (!extend && start != end && (unit == UNIT_CHARACTER))
++    {
++        /* a selection collapses to the side it moves to, which is the first move */
++        caret = count > 0 ? end : start;
++        if (count > 0) count--; else if (count < 0) count++;
++        moved = unit_move( r, unit, &caret, count ) + (count >= 0 ? 1 : -1);
++    }
++    else moved = unit_move( r, unit, &caret, count );
++    text_edit_select( r->e, extend ? anchor : caret, caret );
++    return moved;
++}
++
++static HRESULT WINAPI sel_EndKey( void *iface, INT32 unit, boolean extend, INT32 *value )
++{
++    struct text_range *r = impl_from_selection( iface );
++    UINT32 anchor, caret, pos, len;
++    const WCHAR *text = text_edit_text( r->e, &len );
++
++    text_edit_selection( r->e, &anchor, &caret );
++    if (unit == UNIT_STORY) pos = len;
++    else for (pos = caret; pos < len && text[pos] != '\n'; pos++);   /* the end of the line, before its break */
++    if (value) *value = pos - caret;
++    text_edit_select( r->e, extend ? anchor : pos, pos );
++    return S_OK;
++}
++
++static HRESULT WINAPI sel_HomeKey( void *iface, INT32 unit, boolean extend, INT32 *value )
++{
++    struct text_range *r = impl_from_selection( iface );
++    UINT32 anchor, caret, pos;
++
++    text_edit_selection( r->e, &anchor, &caret );
++    pos = unit == UNIT_STORY ? 0 : unit_start( r, UNIT_LINE, caret );
++    if (value) *value = caret - pos;
++    text_edit_select( r->e, extend ? anchor : pos, pos );
++    return S_OK;
++}
++
++static HRESULT WINAPI sel_MoveDown( void *iface, INT32 unit, INT32 count, boolean extend, INT32 *value )
++{
++    INT32 moved = sel_move( impl_from_selection( iface ), UNIT_LINE, count, extend );
++    if (value) *value = moved;
++    return S_OK;
++}
++
++static HRESULT WINAPI sel_MoveLeft( void *iface, INT32 unit, INT32 count, boolean extend, INT32 *value )
++{
++    INT32 moved = sel_move( impl_from_selection( iface ), unit, -count, extend );
++    if (value) *value = -moved;
++    return S_OK;
++}
++
++static HRESULT WINAPI sel_MoveRight( void *iface, INT32 unit, INT32 count, boolean extend, INT32 *value )
++{
++    INT32 moved = sel_move( impl_from_selection( iface ), unit, count, extend );
++    if (value) *value = moved;
++    return S_OK;
++}
++
++static HRESULT WINAPI sel_MoveUp( void *iface, INT32 unit, INT32 count, boolean extend, INT32 *value )
++{
++    INT32 moved = sel_move( impl_from_selection( iface ), UNIT_LINE, -count, extend );
++    if (value) *value = -moved;
++    return S_OK;
++}
++
++static HRESULT WINAPI sel_TypeText( void *iface, HSTRING value )
++{
++    struct text_range *r = impl_from_selection( iface );
++    UINT32 start, end, len = 0;
++    WCHAR *text;
++
++    range_get( r, &start, &end );
++    if (!(text = text_from_app( value, 0, &len ))) return E_OUTOFMEMORY;
++    text_edit_replace( r->e, start, end, text, len, FALSE );   /* the caret after the text */
++    free( text );
++    return S_OK;
++}
++
++static const void *const selection_vtbl[] =
++{
++    sel_QueryInterface, sel_AddRef, sel_Release, sel_GetIids, sel_GetRuntimeClassName, sel_GetTrustLevel,
++    sel_get_Options, sel_put_Options, sel_get_Type, sel_EndKey, sel_HomeKey, sel_MoveDown, sel_MoveLeft, sel_MoveRight,
++    sel_MoveUp, sel_TypeText,
++};
++
++static HRESULT range_create( struct text_edit *e, BOOL selection, UINT32 start, UINT32 end, void **out )
++{
++    struct text_range *impl;
++
++    if (!out) return E_POINTER;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->ITextRange_iface.lpVtbl = range_vtbl;
++    impl->ITextSelection_iface.lpVtbl = selection_vtbl;
++    impl->ref = 1;
++    impl->e = e;
++    impl->outer = text_edit_button( e )->element.outer;
++    IInspectable_AddRef( impl->outer );
++    impl->selection = selection;
++    impl->start = start;
++    impl->end = end;
++    *out = selection ? (void *)&impl->ITextSelection_iface : (void *)&impl->ITextRange_iface;
++    return S_OK;
++}
++
++/* ---- the Document: one per control, a part of it (its references are the control's) ---- */
++
++struct document
++{
++    untyped ITextDocument_iface;
++    struct text_edit *e;
++    INT32 caret_type, batch;
++    float tab_stop;
++    UINT32 undo_limit;
++    struct char_values default_char;
++    INT32 default_alignment;
++};
++
++static inline struct document *impl_from_document( void *iface )
++{
++    return CONTAINING_RECORD( iface, struct document, ITextDocument_iface );
++}
++
++static IInspectable *doc_outer( struct document *doc )
++{
++    return text_edit_button( doc->e )->element.outer;
++}
++
++static HRESULT WINAPI doc_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    struct document *impl = impl_from_document( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_ITextDocument_ ))
++    {
++        *out = &impl->ITextDocument_iface;
++        IInspectable_AddRef( doc_outer( impl ) );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI doc_AddRef( void *iface ) { return IInspectable_AddRef( doc_outer( impl_from_document( iface ) ) ); }
++static ULONG WINAPI doc_Release( void *iface ) { return IInspectable_Release( doc_outer( impl_from_document( iface ) ) ); }
++static HRESULT WINAPI doc_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI doc_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    return WindowsCreateString( L"Windows.UI.Text.RichEditTextDocument", 36, name );
++}
++
++static HRESULT WINAPI doc_GetTrustLevel( void *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI doc_get_CaretType( void *iface, INT32 *value ) { *value = impl_from_document( iface )->caret_type; return S_OK; }
++static HRESULT WINAPI doc_put_CaretType( void *iface, INT32 value ) { impl_from_document( iface )->caret_type = value; return S_OK; }
++static HRESULT WINAPI doc_get_DefaultTabStop( void *iface, FLOAT *value ) { *value = impl_from_document( iface )->tab_stop; return S_OK; }
++static HRESULT WINAPI doc_put_DefaultTabStop( void *iface, FLOAT value ) { impl_from_document( iface )->tab_stop = value; return S_OK; }
++
++static HRESULT WINAPI doc_get_Selection( void *iface, void **value )
++{
++    return range_create( impl_from_document( iface )->e, TRUE, 0, 0, value );
++}
++
++static HRESULT WINAPI doc_get_UndoLimit( void *iface, UINT32 *value ) { *value = impl_from_document( iface )->undo_limit; return S_OK; }
++static HRESULT WINAPI doc_put_UndoLimit( void *iface, UINT32 value ) { impl_from_document( iface )->undo_limit = value; return S_OK; }
++
++static HRESULT WINAPI doc_CanCopy( void *iface, boolean *value )
++{
++    struct document *impl = impl_from_document( iface );
++    UINT32 anchor, caret;
++
++    text_edit_selection( impl->e, &anchor, &caret );
++    *value = anchor != caret;
++    return S_OK;
++}
++
++static HRESULT WINAPI doc_CanPaste( void *iface, boolean *value )
++{
++    *value = !text_edit_read_only( impl_from_document( iface )->e ) && IsClipboardFormatAvailable( CF_UNICODETEXT );
++    return S_OK;
++}
++
++static HRESULT WINAPI doc_CanRedo( void *iface, boolean *value )
++{
++    *value = text_edit_history( impl_from_document( iface )->e, FALSE, TRUE );
++    return S_OK;
++}
++
++static HRESULT WINAPI doc_CanUndo( void *iface, boolean *value )
++{
++    *value = text_edit_history( impl_from_document( iface )->e, TRUE, TRUE );
++    return S_OK;
++}
++
++static HRESULT WINAPI doc_ApplyDisplayUpdates( void *iface, INT32 *value )
++{
++    struct document *impl = impl_from_document( iface );
++    if (impl->batch > 0) impl->batch--;
++    *value = impl->batch;
++    window_invalidate();
++    return S_OK;
++}
++
++static HRESULT WINAPI doc_BatchDisplayUpdates( void *iface, INT32 *value )
++{
++    *value = ++impl_from_document( iface )->batch;
++    return S_OK;
++}
++
++static HRESULT WINAPI doc_BeginUndoGroup( void *iface ) { return S_OK; }
++static HRESULT WINAPI doc_EndUndoGroup( void *iface ) { return S_OK; }
++
++static HRESULT WINAPI doc_GetDefaultCharacterFormat( void *iface, void **value )
++{
++    struct document *impl = impl_from_document( iface );
++    char_values_read( impl->e, &impl->default_char );
++    return char_format_create( NULL, &impl->default_char, value );
++}
++
++static HRESULT WINAPI doc_GetDefaultParagraphFormat( void *iface, void **value )
++{
++    struct document *impl = impl_from_document( iface );
++    return para_format_create( NULL, para_from_text_alignment( *text_edit_alignment( impl->e ) ), value );
++}
++
++static HRESULT WINAPI doc_GetRange( void *iface, INT32 start, INT32 end, void **value )
++{
++    struct document *impl = impl_from_document( iface );
++    UINT32 len;
++    INT32 tmp;
++
++    text_edit_text( impl->e, &len );
++    if (start > end) { tmp = start; start = end; end = tmp; }
++    start = min( max( start, 0 ), (INT32)len );
++    end = min( max( end, 0 ), (INT32)len );
++    return range_create( impl->e, FALSE, start, end, value );
++}
++
++static HRESULT WINAPI doc_GetRangeFromPoint( void *iface, Point point, INT32 options, void **value )
++{
++    struct document *impl = impl_from_document( iface );
++    UINT32 pos = text_edit_hit( impl->e, point.X, point.Y );
++    return range_create( impl->e, FALSE, pos, pos, value );
++}
++
++static HRESULT WINAPI doc_GetText( void *iface, INT32 options, HSTRING *value )
++{
++    struct document *impl = impl_from_document( iface );
++    UINT32 len;
++
++    text_edit_text( impl->e, &len );
++    return make_text( impl->e, 0, len, TRUE, options, value );
++}
++
++static HRESULT WINAPI doc_LoadFromStream( void *iface, INT32 options, IInspectable *stream )
++{
++    FIXME( "iface %p, options %#x, stream %p: no streams.\n", iface, options, stream );
++    return S_OK;
++}
++
++static HRESULT WINAPI doc_Redo( void *iface )
++{
++    text_edit_history( impl_from_document( iface )->e, FALSE, FALSE );
++    return S_OK;
++}
++
++static HRESULT WINAPI doc_SaveToStream( void *iface, INT32 options, IInspectable *stream )
++{
++    FIXME( "iface %p, options %#x, stream %p: no streams.\n", iface, options, stream );
++    return S_OK;
++}
++
++static HRESULT WINAPI doc_SetDefaultCharacterFormat( void *iface, void *value )
++{
++    struct document *impl = impl_from_document( iface );
++    struct char_format *src = char_format_from( value );
++    struct char_values tmp, *v;
++
++    if (!src) return E_INVALIDARG;
++    v = cf_values( src, &tmp );
++    impl->default_char = *v;
++    char_values_write( impl->e, v );
++    return S_OK;
++}
++
++static HRESULT WINAPI doc_SetDefaultParagraphFormat( void *iface, void *value )
++{
++    struct document *impl = impl_from_document( iface );
++    void *format;
++    HRESULT hr;
++
++    if (FAILED(hr = para_format_create( impl->e, 0, &format ))) return hr;
++    hr = pf_SetClone( format, value );
++    pf_Release( format );
++    return hr;
++}
++
++static HRESULT WINAPI doc_SetText( void *iface, INT32 options, HSTRING value )
++{
++    struct document *impl = impl_from_document( iface );
++    UINT32 len, new_len = 0;
++    WCHAR *text;
++
++    TRACE( "iface %p, options %#x, value %s.\n", iface, options, debugstr_hstring( value ) );
++    text_edit_text( impl->e, &len );
++    if (!(text = text_from_app( value, options, &new_len ))) return E_OUTOFMEMORY;
++    text_edit_replace( impl->e, 0, len, text, new_len, FALSE );
++    text_edit_select( impl->e, 0, 0 );
++    free( text );
++    return S_OK;
++}
++
++static HRESULT WINAPI doc_Undo( void *iface )
++{
++    text_edit_history( impl_from_document( iface )->e, TRUE, FALSE );
++    return S_OK;
++}
++
++static const void *const document_vtbl[] =
++{
++    doc_QueryInterface, doc_AddRef, doc_Release, doc_GetIids, doc_GetRuntimeClassName, doc_GetTrustLevel,
++    doc_get_CaretType, doc_put_CaretType, doc_get_DefaultTabStop, doc_put_DefaultTabStop, doc_get_Selection,
++    doc_get_UndoLimit, doc_put_UndoLimit, doc_CanCopy, doc_CanPaste, doc_CanRedo, doc_CanUndo, doc_ApplyDisplayUpdates,
++    doc_BatchDisplayUpdates, doc_BeginUndoGroup, doc_EndUndoGroup, doc_GetDefaultCharacterFormat,
++    doc_GetDefaultParagraphFormat, doc_GetRange, doc_GetRangeFromPoint, doc_GetText, doc_LoadFromStream, doc_Redo,
++    doc_SaveToStream, doc_SetDefaultCharacterFormat, doc_SetDefaultParagraphFormat, doc_SetText, doc_Undo,
++};
++
++HRESULT rich_edit_get_document( IInspectable *object, IInspectable **value )
++{
++    struct text_edit *e = edit_from_object( object );
++    struct document *doc;
++    void **slot;
++
++    if (!value) return E_POINTER;
++    *value = NULL;
++    if (!e || !text_edit_is_rich( e ))
++    {
++        WARN( "%p is not a RichEditBox.\n", object );
++        return S_OK;
++    }
++    slot = text_edit_document( e );
++    if (!(doc = *slot))
++    {
++        if (!(doc = calloc( 1, sizeof(*doc) ))) return E_OUTOFMEMORY;
++        doc->ITextDocument_iface.lpVtbl = document_vtbl;
++        doc->e = e;
++        doc->tab_stop = 36;
++        doc->undo_limit = 100;
++        *slot = doc;
++    }
++    *value = (IInspectable *)&doc->ITextDocument_iface;
++    IInspectable_AddRef( doc_outer( doc ) );
++    return S_OK;
++}
++
++void rich_edit_destroy( struct text_edit *e )
++{
++    void **slot = text_edit_document( e );
++    free( *slot );
++    *slot = NULL;
++}
++
++/* the generic RichEditBox (generic.c) made from a TextBox: a multi-line one with a Document */
++void rich_edit_attach( struct xaml_element *element )
++{
++    struct button *impl = CONTAINING_RECORD( element, struct button, element );
++
++    if (!is_text_kind( impl )) return;
++    textbox_make_rich( impl );
++}
+diff --git a/dlls/windows.ui.xaml/shapes.c b/dlls/windows.ui.xaml/shapes.c
+--- a/dlls/windows.ui.xaml/shapes.c
++++ b/dlls/windows.ui.xaml/shapes.c
+@@ -53,6 +53,17 @@
+ static const GUID IID_point_vector = {0xc0d513a9,0xec4a,0x5a5d,{0xb6,0xd5,0xb7,0x07,0xde,0xfd,0xb9,0xf7}};
+ static const GUID IID_point_iterable = {0xc192280d,0x3a09,0x5423,{0x9d,0xc5,0x67,0xb8,0x3e,0xbd,0xe4,0x1d}};
+ static const GUID IID_point_iterator = {0xc602b59e,0x0a8e,0x5e99,{0xb4,0x78,0x2b,0x56,0x45,0x85,0x27,0x8d}};
++/* IVector<double>, IIterable<double>, IIterator<double>: a DoubleCollection (Shape.StrokeDashArray) */
++static const GUID IID_double_vector = {0xf452d23c,0xbf05,0x5f3e,{0x88,0xe7,0xd1,0x7a,0x67,0x16,0xb9,0x11}};
++static const GUID IID_double_iterable = {0xc738964e,0x9c64,0x5bce,{0xb5,0xce,0x61,0xe9,0xa2,0x82,0xec,0x4a}};
++static const GUID IID_double_iterator = {0x638a2cf4,0xf474,0x5318,{0x90,0x55,0x14,0x1c,0xb9,0x09,0xac,0x4b}};
++
++struct double_collection;
++static struct double_collection *double_collection_new(void);
++static IInspectable *double_collection_object( struct double_collection *impl );
++static HRESULT double_collection_copy( struct double_collection *impl, IInspectable *source );
++static void double_collection_parse( struct double_collection *impl, const WCHAR *str );
++static struct double_collection *double_collection_from_object( IInspectable *object );
+ 
+ struct point_collection;
+ static struct point_collection *point_collection_new(void);
+@@ -88,6 +99,8 @@
+     double x1, y1, x2, y2;     /* Line */
+     INT32 fill_rule;           /* Polygon, Polyline */
+     struct point_collection *points;   /* Polygon, Polyline: their Points, referenced, or NULL */
++    struct double_collection *dashes;  /* StrokeDashArray, referenced, or NULL (made when asked for) */
++    double dash_offset;
+ };
+ 
+ static const struct element_ops shape_ops;
+@@ -301,6 +314,7 @@
+     if (impl->stroke) IBrush_Release( impl->stroke );
+     if (impl->data) IGeometry_Release( impl->data );
+     if (impl->points) IInspectable_Release( point_collection_object( impl->points ) );
++    if (impl->dashes) IInspectable_Release( double_collection_object( impl->dashes ) );
+     free_figures( impl );
+     free( impl );
+ }
+@@ -661,27 +675,47 @@
+ 
+ static HRESULT WINAPI shape_iface_get_StrokeDashOffset( IShape *iface, DOUBLE *value )
+ {
+-    *value = 0;
++    *value = impl_from_IShape( iface )->dash_offset;
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI shape_iface_put_StrokeDashOffset( IShape *iface, DOUBLE value )
+ {
+-    FIXME( "iface %p, value %f stub!\n", iface, value );
++    impl_from_IShape( iface )->dash_offset = value;
++    window_invalidate();
+     return S_OK;
+ }
+ 
++static struct double_collection *shape_dashes( struct shape *impl )
++{
++    if (!impl->dashes) impl->dashes = double_collection_new();
++    return impl->dashes;
++}
++
+ static HRESULT WINAPI shape_iface_get_StrokeDashArray( IShape *iface, __FIVector_1_DOUBLE **value )
+ {
+-    FIXME( "iface %p stub!\n", iface );
++    struct double_collection *dashes = shape_dashes( impl_from_IShape( iface ) );
++
+     *value = NULL;
+-    return E_NOTIMPL;
++    if (!dashes) return E_OUTOFMEMORY;
++    return IInspectable_QueryInterface( double_collection_object( dashes ), &IID_double_vector, (void **)value );
+ }
+ 
+ static HRESULT WINAPI shape_iface_put_StrokeDashArray( IShape *iface, __FIVector_1_DOUBLE *value )
+ {
+-    FIXME( "iface %p stub!\n", iface );
+-    return E_NOTIMPL;
++    struct shape *impl = impl_from_IShape( iface );
++    struct double_collection *dashes;
++
++    if (value && (dashes = double_collection_from_object( (IInspectable *)value )))
++    {
++        IInspectable_AddRef( double_collection_object( dashes ) );
++        if (impl->dashes) IInspectable_Release( double_collection_object( impl->dashes ) );
++        impl->dashes = dashes;
++        window_invalidate();
++        return S_OK;
++    }
++    if (!(dashes = shape_dashes( impl ))) return E_OUTOFMEMORY;
++    return double_collection_copy( dashes, (IInspectable *)value );   /* another IVector<double>, or NULL to empty it */
+ }
+ 
+ static HRESULT WINAPI shape_iface_get_Stretch( IShape *iface, Stretch *value )
+@@ -957,6 +991,18 @@
+     double *coord = NULL;
+ 
+     if (!impl) return FALSE;
++    if (!wcscmp( name, L"StrokeDashArray" ) && str)
++    {
++        if (shape_dashes( impl )) double_collection_parse( impl->dashes, str );
++        window_invalidate();
++        return TRUE;
++    }
++    if (!wcscmp( name, L"StrokeDashOffset" ) && (str || has_number))
++    {
++        impl->dash_offset = str ? wcstod( str, NULL ) : number;
++        window_invalidate();
++        return TRUE;
++    }
+     if (impl->kind == SHAPE_LINE)
+     {
+         if (!wcscmp( name, L"X1" )) coord = &impl->x1;
+@@ -2466,6 +2512,395 @@
+     point_iterator_get_Current, point_iterator_get_HasCurrent, point_iterator_MoveNext, point_iterator_GetMany,
+ };
+ 
++/* ---- DoubleCollection: IVector<double>, a Shape's StrokeDashArray ---- */
++
++struct double_collection
++{
++    untyped_iface IVector_iface;
++    untyped_iface IIterable_iface;
++    LONG ref;
++    double *values;
++    UINT32 count, capacity;
++};
++
++struct double_iterator
++{
++    untyped_iface IIterator_iface;
++    LONG ref;
++    struct double_collection *collection;   /* referenced */
++    UINT32 index;
++};
++
++static const void *const double_vector_vtbl[];
++static const void *const double_iterable_vtbl[];
++static const void *const double_iterator_vtbl[];
++
++static inline struct double_collection *impl_from_double_vector( untyped_iface *iface )
++{
++    return CONTAINING_RECORD( iface, struct double_collection, IVector_iface );
++}
++
++static IInspectable *double_collection_object( struct double_collection *impl )
++{
++    return (IInspectable *)&impl->IVector_iface;
++}
++
++static struct double_collection *double_collection_from_object( IInspectable *object )
++{
++    untyped_iface *vector;
++    struct double_collection *impl = NULL;
++
++    if (!object || FAILED(IInspectable_QueryInterface( object, &IID_double_vector, (void **)&vector ))) return NULL;
++    if (vector->lpVtbl == double_vector_vtbl) impl = impl_from_double_vector( vector );
++    IUnknown_Release( (IUnknown *)vector );
++    return impl;
++}
++
++static struct double_collection *double_collection_new(void)
++{
++    struct double_collection *impl = calloc( 1, sizeof(*impl) );
++
++    if (!impl) return NULL;
++    impl->IVector_iface.lpVtbl = double_vector_vtbl;
++    impl->IIterable_iface.lpVtbl = double_iterable_vtbl;
++    impl->ref = 1;
++    return impl;
++}
++
++static HRESULT double_collection_insert( struct double_collection *impl, UINT32 index, double value )
++{
++    if (index > impl->count) return E_BOUNDS;
++    if (impl->count == impl->capacity)
++    {
++        UINT32 capacity = max( 8, impl->capacity * 2 );
++        double *values = realloc( impl->values, capacity * sizeof(*values) );
++        if (!values) return E_OUTOFMEMORY;
++        impl->values = values;
++        impl->capacity = capacity;
++    }
++    memmove( &impl->values[index + 1], &impl->values[index], (impl->count - index) * sizeof(*impl->values) );
++    impl->values[index] = value;
++    impl->count++;
++    window_invalidate();
++    return S_OK;
++}
++
++/* "4 2" or "4,2" */
++static void double_collection_parse( struct double_collection *impl, const WCHAR *str )
++{
++    WCHAR *end;
++    double v;
++
++    impl->count = 0;
++    for (;;)
++    {
++        while (*str == ' ' || *str == ',' || *str == '\t' || *str == '\r' || *str == '\n') str++;
++        if (!*str) break;
++        v = wcstod( str, &end );
++        if (end == str || FAILED(double_collection_insert( impl, impl->count, v ))) break;
++        str = end;
++    }
++}
++
++/* the values of any IVector<double> (NULL: none) */
++static HRESULT double_collection_copy( struct double_collection *impl, IInspectable *source )
++{
++    HRESULT (WINAPI *get_at)( void *, UINT32, double * );
++    HRESULT (WINAPI *get_size)( void *, UINT32 * );
++    untyped_iface *vector;
++    UINT32 i, size = 0;
++    double v;
++
++    impl->count = 0;
++    window_invalidate();
++    if (!source) return S_OK;
++    if (FAILED(IInspectable_QueryInterface( source, &IID_double_vector, (void **)&vector ))) return E_INVALIDARG;
++    get_at = vector->lpVtbl[6];
++    get_size = vector->lpVtbl[7];
++    get_size( vector, &size );
++    for (i = 0; i < size; i++) if (SUCCEEDED(get_at( vector, i, &v ))) double_collection_insert( impl, impl->count, v );
++    IUnknown_Release( (IUnknown *)vector );
++    return S_OK;
++}
++
++static HRESULT WINAPI double_vector_QueryInterface( untyped_iface *iface, REFIID iid, void **out )
++{
++    struct double_collection *impl = impl_from_double_vector( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_double_vector ))
++        *out = &impl->IVector_iface;
++    else if (IsEqualGUID( iid, &IID_double_iterable ))
++        *out = &impl->IIterable_iface;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    InterlockedIncrement( &impl->ref );
++    return S_OK;
++}
++
++static ULONG WINAPI double_vector_AddRef( untyped_iface *iface )
++{
++    return InterlockedIncrement( &impl_from_double_vector( iface )->ref );
++}
++
++static ULONG WINAPI double_vector_Release( untyped_iface *iface )
++{
++    struct double_collection *impl = impl_from_double_vector( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        free( impl->values );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI double_vector_GetIids( untyped_iface *iface, ULONG *count, IID **iids )
++{
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI double_vector_GetRuntimeClassName( untyped_iface *iface, HSTRING *name )
++{
++    return WindowsCreateString( L"Windows.UI.Xaml.Media.DoubleCollection", 38, name );
++}
++
++static HRESULT WINAPI double_vector_GetTrustLevel( untyped_iface *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI double_vector_GetAt( untyped_iface *iface, UINT32 index, double *value )
++{
++    struct double_collection *impl = impl_from_double_vector( iface );
++
++    if (!value) return E_POINTER;
++    if (index >= impl->count) return E_BOUNDS;
++    *value = impl->values[index];
++    return S_OK;
++}
++
++static HRESULT WINAPI double_vector_get_Size( untyped_iface *iface, UINT32 *value )
++{
++    if (!value) return E_POINTER;
++    *value = impl_from_double_vector( iface )->count;
++    return S_OK;
++}
++
++static HRESULT WINAPI double_vector_GetView( untyped_iface *iface, IInspectable **value )
++{
++    FIXME( "iface %p: no view of a DoubleCollection.\n", iface );
++    *value = NULL;
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI double_vector_IndexOf( untyped_iface *iface, double value, UINT32 *index, boolean *found )
++{
++    struct double_collection *impl = impl_from_double_vector( iface );
++    UINT32 i;
++
++    for (i = 0; i < impl->count; i++) if (impl->values[i] == value) break;
++    *found = i < impl->count;
++    *index = *found ? i : 0;
++    return S_OK;
++}
++
++static HRESULT WINAPI double_vector_SetAt( untyped_iface *iface, UINT32 index, double value )
++{
++    struct double_collection *impl = impl_from_double_vector( iface );
++
++    if (index >= impl->count) return E_BOUNDS;
++    impl->values[index] = value;
++    window_invalidate();
++    return S_OK;
++}
++
++static HRESULT WINAPI double_vector_InsertAt( untyped_iface *iface, UINT32 index, double value )
++{
++    return double_collection_insert( impl_from_double_vector( iface ), index, value );
++}
++
++static HRESULT WINAPI double_vector_RemoveAt( untyped_iface *iface, UINT32 index )
++{
++    struct double_collection *impl = impl_from_double_vector( iface );
++
++    if (index >= impl->count) return E_BOUNDS;
++    memmove( &impl->values[index], &impl->values[index + 1], (impl->count - index - 1) * sizeof(*impl->values) );
++    impl->count--;
++    window_invalidate();
++    return S_OK;
++}
++
++static HRESULT WINAPI double_vector_Append( untyped_iface *iface, double value )
++{
++    struct double_collection *impl = impl_from_double_vector( iface );
++    return double_collection_insert( impl, impl->count, value );
++}
++
++static HRESULT WINAPI double_vector_RemoveAtEnd( untyped_iface *iface )
++{
++    struct double_collection *impl = impl_from_double_vector( iface );
++
++    if (!impl->count) return E_BOUNDS;
++    impl->count--;
++    window_invalidate();
++    return S_OK;
++}
++
++static HRESULT WINAPI double_vector_Clear( untyped_iface *iface )
++{
++    impl_from_double_vector( iface )->count = 0;
++    window_invalidate();
++    return S_OK;
++}
++
++static HRESULT WINAPI double_vector_GetMany( untyped_iface *iface, UINT32 start, UINT32 size, double *items, UINT32 *count )
++{
++    struct double_collection *impl = impl_from_double_vector( iface );
++    UINT32 i;
++
++    for (i = 0; start + i < impl->count && i < size; i++) items[i] = impl->values[start + i];
++    *count = i;
++    return S_OK;
++}
++
++static HRESULT WINAPI double_vector_ReplaceAll( untyped_iface *iface, UINT32 count, double *items )
++{
++    struct double_collection *impl = impl_from_double_vector( iface );
++    UINT32 i;
++
++    impl->count = 0;
++    for (i = 0; i < count; i++) double_collection_insert( impl, impl->count, items[i] );
++    window_invalidate();
++    return S_OK;
++}
++
++static const void *const double_vector_vtbl[] =
++{
++    double_vector_QueryInterface, double_vector_AddRef, double_vector_Release,
++    double_vector_GetIids, double_vector_GetRuntimeClassName, double_vector_GetTrustLevel,
++    double_vector_GetAt, double_vector_get_Size, double_vector_GetView, double_vector_IndexOf, double_vector_SetAt,
++    double_vector_InsertAt, double_vector_RemoveAt, double_vector_Append, double_vector_RemoveAtEnd, double_vector_Clear,
++    double_vector_GetMany, double_vector_ReplaceAll,
++};
++
++DEFINE_IINSPECTABLE_( double_iterable, untyped_iface, struct double_collection, impl_from_double_iterable, IIterable_iface,
++                      &impl->IVector_iface )
++
++static HRESULT WINAPI double_iterable_First( untyped_iface *iface, untyped_iface **value )
++{
++    struct double_collection *impl = impl_from_double_iterable( iface );
++    struct double_iterator *iter;
++
++    if (!(iter = calloc( 1, sizeof(*iter) ))) return E_OUTOFMEMORY;
++    iter->IIterator_iface.lpVtbl = double_iterator_vtbl;
++    iter->ref = 1;
++    iter->collection = impl;
++    InterlockedIncrement( &impl->ref );
++    *value = &iter->IIterator_iface;
++    return S_OK;
++}
++
++static const void *const double_iterable_vtbl[] =
++{
++    double_iterable_QueryInterface, double_iterable_AddRef, double_iterable_Release,
++    double_iterable_GetIids, double_iterable_GetRuntimeClassName, double_iterable_GetTrustLevel,
++    double_iterable_First,
++};
++
++static inline struct double_iterator *impl_from_double_iterator( untyped_iface *iface )
++{
++    return CONTAINING_RECORD( iface, struct double_iterator, IIterator_iface );
++}
++
++static HRESULT WINAPI double_iterator_QueryInterface( untyped_iface *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_double_iterator ))
++    {
++        *out = iface;
++        InterlockedIncrement( &impl_from_double_iterator( iface )->ref );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI double_iterator_AddRef( untyped_iface *iface )
++{
++    return InterlockedIncrement( &impl_from_double_iterator( iface )->ref );
++}
++
++static ULONG WINAPI double_iterator_Release( untyped_iface *iface )
++{
++    struct double_iterator *impl = impl_from_double_iterator( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        IInspectable_Release( double_collection_object( impl->collection ) );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI double_iterator_GetIids( untyped_iface *iface, ULONG *count, IID **iids )
++{
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI double_iterator_GetRuntimeClassName( untyped_iface *iface, HSTRING *name )
++{
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI double_iterator_GetTrustLevel( untyped_iface *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI double_iterator_get_Current( untyped_iface *iface, double *value )
++{
++    struct double_iterator *impl = impl_from_double_iterator( iface );
++    return double_vector_GetAt( &impl->collection->IVector_iface, impl->index, value );
++}
++
++static HRESULT WINAPI double_iterator_get_HasCurrent( untyped_iface *iface, boolean *value )
++{
++    struct double_iterator *impl = impl_from_double_iterator( iface );
++    *value = impl->index < impl->collection->count;
++    return S_OK;
++}
++
++static HRESULT WINAPI double_iterator_MoveNext( untyped_iface *iface, boolean *value )
++{
++    struct double_iterator *impl = impl_from_double_iterator( iface );
++    if (impl->index < impl->collection->count) impl->index++;
++    *value = impl->index < impl->collection->count;
++    return S_OK;
++}
++
++static HRESULT WINAPI double_iterator_GetMany( untyped_iface *iface, UINT32 size, double *items, UINT32 *count )
++{
++    struct double_iterator *impl = impl_from_double_iterator( iface );
++    HRESULT hr = double_vector_GetMany( &impl->collection->IVector_iface, impl->index, size, items, count );
++    if (SUCCEEDED(hr)) impl->index += *count;
++    return hr;
++}
++
++static const void *const double_iterator_vtbl[] =
++{
++    double_iterator_QueryInterface, double_iterator_AddRef, double_iterator_Release,
++    double_iterator_GetIids, double_iterator_GetRuntimeClassName, double_iterator_GetTrustLevel,
++    double_iterator_get_Current, double_iterator_get_HasCurrent, double_iterator_MoveNext, double_iterator_GetMany,
++};
++
+ /* activation factories */
+ 
+ #define GEOMETRY_FACTORY 16   /* kinds from here on are geometries */
+@@ -2530,13 +2965,21 @@
+ #define FIGURE_FACTORY 33
+ #define FIGURES_FACTORY 34
+ #define SEGMENTS_FACTORY 35
++#define DOUBLE_COLLECTION_FACTORY 36
+ #define SEGMENT_FACTORY 40    /* kinds from here on are segments */
+ 
+ static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
+ {
+     int kind = impl_from_IActivationFactory( iface )->kind;
+     struct point_collection *points;
++    struct double_collection *values;
+ 
++    if (kind == DOUBLE_COLLECTION_FACTORY)
++    {
++        if (!(values = double_collection_new())) return E_OUTOFMEMORY;
++        *instance = double_collection_object( values );
++        return S_OK;
++    }
+     if (kind == POINT_COLLECTION_FACTORY)
+     {
+         if (!(points = point_collection_new())) return E_OUTOFMEMORY;
+@@ -2602,6 +3045,8 @@
+ IActivationFactory *polygon_factory = &polygon_statics.IActivationFactory_iface;
+ IActivationFactory *polyline_factory = &polyline_statics.IActivationFactory_iface;
+ IActivationFactory *point_collection_factory = &point_collection_statics.IActivationFactory_iface;
++static struct shape_statics double_collection_statics = { {&factory_vtbl}, {&path_factory_vtbl}, DOUBLE_COLLECTION_FACTORY };
++IActivationFactory *double_collection_factory = &double_collection_statics.IActivationFactory_iface;
+ 
+ static struct shape_statics rectangle_geometry_statics = { {&factory_vtbl}, {&path_factory_vtbl}, GEOMETRY_FACTORY + GEOMETRY_RECTANGLE };
+ static struct shape_statics ellipse_geometry_statics = { {&factory_vtbl}, {&path_factory_vtbl}, GEOMETRY_FACTORY + GEOMETRY_ELLIPSE };
+diff --git a/dlls/windows.ui.xaml/statics_gen.c b/dlls/windows.ui.xaml/statics_gen.c
+--- a/dlls/windows.ui.xaml/statics_gen.c
++++ b/dlls/windows.ui.xaml/statics_gen.c
+@@ -17553,7 +17553,10 @@
+ 
+ GEN_M_PUT( gen_IRichEditBox_put_IsTextPredictionEnabled, RichEditBox, IsTextPredictionEnabled, boolean, Boolean )
+ 
+-GEN_M_GET_OBJ( gen_IRichEditBox_get_Document, RichEditBox, Document, &gen_IID_Windows_UI_Text_ITextDocument )
++static HRESULT WINAPI gen_IRichEditBox_get_Document( void *iface, IInspectable * *result )
++{
++    return rich_edit_get_document( GEN_TARGET, result );
++}
+ 
+ GEN_M_GET_OBJ( gen_IRichEditBox_get_InputScope, RichEditBox, InputScope, &gen_IID_Windows_UI_Xaml_Input_IInputScope )
+ 
+@@ -17693,7 +17696,10 @@
+ 
+ GEN_M_REMOVE( gen_IRichEditBox7_remove_ContentLinkInvoked, ContentLinkInvoked )
+ 
+-GEN_M_GET_OBJ( gen_IRichEditBox8_get_TextDocument, RichEditBox, TextDocument, &gen_IID_Windows_UI_Text_ITextDocument )
++static HRESULT WINAPI gen_IRichEditBox8_get_TextDocument( void *iface, IInspectable * *result )
++{
++    return rich_edit_get_document( GEN_TARGET, result );
++}
+ 
+ GEN_M_GET_OBJ( gen_IRichEditBox8_get_SelectionFlyout, RichEditBox, SelectionFlyout, &gen_IID_Windows_UI_Xaml_Controls_Primitives_IFlyoutBase )
+ 
+diff --git a/dlls/windows.ui.xaml/textbox.c b/dlls/windows.ui.xaml/textbox.c
+--- a/dlls/windows.ui.xaml/textbox.c
++++ b/dlls/windows.ui.xaml/textbox.c
+@@ -72,6 +72,14 @@
+     /* the user's edits: what the text was before each one, to undo, and what undo took back, to redo */
+     struct text_state { WCHAR *text; UINT32 len, caret, anchor; } undo[100], redo[100];
+     UINT32 undo_count, redo_count;
++
++    /* a RichEditBox (richedit.c): its Document's formatting, the same for all its text */
++    BOOL rich;
++    WCHAR *family;               /* CharacterFormat.Name, or NULL for the control's */
++    BOOL has_color;
++    Color color;                 /* CharacterFormat.ForegroundColor, if has_color */
++    INT32 underline, strikethrough;
++    void *document;              /* richedit.c's Document, made when asked for */
+ };
+ 
+ #define HISTORY_SIZE 100
+@@ -109,6 +117,7 @@
+     format->italic = impl->font_style != FontStyle_Normal;
+     format->wrap = multiline( e ) && e->wrapping != TextWrapping_NoWrap;
+     format->alignment = e->alignment;
++    format->family = e->family;
+ }
+ 
+ /* ---- events ---- */
+@@ -219,6 +228,16 @@
+         raise_event( impl, &e->password_changed, "PasswordChanged" );
+         return;
+     }
++    if (e->rich)
++    {
++        IRoutedEventArgs *routed;
++        if (SUCCEEDED(routed_event_args_create( impl->element.outer, &routed )))
++        {
++            element_event_raise( &impl->element, L"TextChanged", (IInspectable *)routed, FALSE );
++            IRoutedEventArgs_Release( routed );
++        }
++        return;
++    }
+     text_property_changed( e );
+     if (!(count = e->text_changed.count) || !(args = calloc( 1, sizeof(*args) ))) return;
+     args->ITextChangedEventArgs_iface.lpVtbl = &tc_args_vtbl;
+@@ -242,6 +261,19 @@
+ 
+ /* ---- editing ---- */
+ 
++static void raise_selection_changed( struct text_edit *e )
++{
++    IRoutedEventArgs *routed;
++
++    if (is_password( e )) return;
++    raise_event( e->button, &e->selection_changed, "SelectionChanged" );
++    if (e->rich && SUCCEEDED(routed_event_args_create( e->button->element.outer, &routed )))
++    {
++        element_event_raise( &e->button->element, L"SelectionChanged", (IInspectable *)routed, FALSE );
++        IRoutedEventArgs_Release( routed );
++    }
++}
++
+ static void set_selection( struct text_edit *e, UINT32 anchor, UINT32 caret )
+ {
+     anchor = min( anchor, e->len );
+@@ -250,7 +282,7 @@
+     e->anchor = anchor;
+     e->caret = caret;
+     window_invalidate();
+-    if (!is_password( e )) raise_event( e->button, &e->selection_changed, "SelectionChanged" );
++    raise_selection_changed( e );
+ }
+ 
+ /* replace the selection with text (which may be empty); FALSE if nothing could change */
+@@ -335,7 +367,7 @@
+     e->text[e->len] = 0;
+     e->anchor = e->caret = start + len;
+     raise_text_changed( e );
+-    if (!is_password( e )) raise_event( e->button, &e->selection_changed, "SelectionChanged" );
++    raise_selection_changed( e );
+     return TRUE;
+ }
+ 
+@@ -656,9 +688,10 @@
+     set_look( &fg, ctx->dark ? RGB(255, 255, 255) : RGB(0, 0, 0) );
+     set_look( &placeholder, ctx->dark ? RGB(153, 153, 153) : RGB(102, 102, 102) );
+     if (!impl->enabled) set_look( &fg, ctx->dark ? RGB(102, 102, 102) : RGB(153, 153, 153) );
+-    if (impl->background && !focused) brush_look( impl->background, &background );
+-    if (impl->border_brush && !focused) brush_look( impl->border_brush, &border );
++    if (impl->background && (!focused || e->rich)) brush_look( impl->background, &background );
++    if (impl->border_brush && (!focused || e->rich)) brush_look( impl->border_brush, &border );
+     if (impl->foreground) brush_look( impl->foreground, &fg );
++    if (e->has_color) set_look( &fg, RGB( e->color.R, e->color.G, e->color.B ) );
+     if (background.paint) element_fill_color( ctx, &box, background.color );
+     if (border.paint) element_frame_color( ctx, &box, &impl->border_thickness, border.color );
+ 
+@@ -1150,7 +1183,8 @@
+ 
+     if (!element || element->ops->focusable == NULL) return FALSE;
+     if (!element->class_name || (wcscmp( element->class_name, RuntimeClass_Windows_UI_Xaml_Controls_TextBox ) &&
+-                                 wcscmp( element->class_name, RuntimeClass_Windows_UI_Xaml_Controls_PasswordBox )))
++                                 wcscmp( element->class_name, RuntimeClass_Windows_UI_Xaml_Controls_PasswordBox ) &&
++                                 wcscmp( element->class_name, L"Windows.UI.Xaml.Controls.RichEditBox" )))
+         return FALSE;
+     e = edit_of( impl_from_element( element ) );
+     if (str && (!wcscmp( name, L"Text" ) || !wcscmp( name, L"Password" ))) set_text( e, str, wcslen( str ) );
+@@ -1186,13 +1220,14 @@
+ 
+ /* TextBox.Undo, Redo, PasteFromClipboard, CopySelectionToClipboard, CutSelectionToClipboard and
+  * ClearUndoRedoHistory, and PasswordBox.PasteFromClipboard (statics_gen.c) */
+-static struct text_edit *edit_from_object( IInspectable *object )
++struct text_edit *edit_from_object( IInspectable *object )
+ {
+     struct xaml_element *element = element_from_object( object );
+     struct button *impl;
+ 
+     if (!element || !element->class_name || (wcscmp( element->class_name, RuntimeClass_Windows_UI_Xaml_Controls_TextBox ) &&
+-                                              wcscmp( element->class_name, RuntimeClass_Windows_UI_Xaml_Controls_PasswordBox )))
++                                              wcscmp( element->class_name, RuntimeClass_Windows_UI_Xaml_Controls_PasswordBox ) &&
++                                              wcscmp( element->class_name, L"Windows.UI.Xaml.Controls.RichEditBox" )))
+         return NULL;
+     impl = CONTAINING_RECORD( element, struct button, element );
+     return is_text_kind( impl ) ? impl->edit : NULL;
+@@ -1260,6 +1295,106 @@
+     return S_OK;
+ }
+ 
++/* ---- for richedit.c: a RichEditBox is a TextBox with a Document ---- */
++
++void textbox_make_rich( struct button *impl )
++{
++    struct text_edit *e = impl->edit;
++
++    if (!e) return;
++    e->rich = TRUE;
++    e->accepts_return = TRUE;
++    e->wrapping = TextWrapping_Wrap;
++}
++
++struct button *text_edit_button( struct text_edit *e ) { return e->button; }
++BOOL text_edit_is_rich( struct text_edit *e ) { return e->rich; }
++void **text_edit_document( struct text_edit *e ) { return &e->document; }
++const WCHAR *text_edit_text( struct text_edit *e, UINT32 *len ) { *len = e->len; return e->text ? e->text : L""; }
++BOOL text_edit_read_only( struct text_edit *e ) { return e->read_only; }
++
++void text_edit_selection( struct text_edit *e, UINT32 *anchor, UINT32 *caret )
++{
++    *anchor = min( e->anchor, e->len );
++    *caret = min( e->caret, e->len );
++}
++
++void text_edit_select( struct text_edit *e, UINT32 anchor, UINT32 caret )
++{
++    set_selection( e, anchor, caret );
++}
++
++/* the text from start to end replaced; the selection is left after the new text when it was there */
++void text_edit_replace( struct text_edit *e, UINT32 start, UINT32 end, const WCHAR *text, UINT32 len, BOOL keep_selection )
++{
++    UINT32 anchor = e->anchor, caret = e->caret;
++
++    start = min( start, e->len );
++    end = min( max( start, end ), e->len );
++    e->anchor = start;
++    e->caret = end;
++    if (!replace_selection( e, text, len, !e->read_only && !is_password( e ) )) { e->anchor = anchor; e->caret = caret; return; }
++    if (keep_selection)
++    {
++        e->anchor = min( anchor, e->len );
++        e->caret = min( caret, e->len );
++    }
++}
++
++BOOL text_edit_history( struct text_edit *e, BOOL undo, BOOL test )
++{
++    if (test) return !e->read_only && (undo ? e->undo_count : e->redo_count);
++    return history_step( e, undo );
++}
++
++void text_edit_copy( struct text_edit *e ) { copy_selection( e ); }
++void text_edit_paste( struct text_edit *e ) { paste( e ); }
++
++void text_edit_set_family( struct text_edit *e, const WCHAR *family )
++{
++    free( e->family );
++    e->family = family && *family ? wcsdup( family ) : NULL;
++    window_invalidate();
++}
++
++const WCHAR *text_edit_family( struct text_edit *e ) { return e->family; }
++
++void text_edit_set_color( struct text_edit *e, const Color *color )
++{
++    if ((e->has_color = color != NULL)) e->color = *color;
++    window_invalidate();
++}
++
++BOOL text_edit_color( struct text_edit *e, Color *color )
++{
++    if (e->has_color) *color = e->color;
++    return e->has_color;
++}
++
++INT32 *text_edit_underline( struct text_edit *e ) { return &e->underline; }
++INT32 *text_edit_strikethrough( struct text_edit *e ) { return &e->strikethrough; }
++TextAlignment *text_edit_alignment( struct text_edit *e ) { return &e->alignment; }
++
++/* where an index of the text is drawn, in the element's coordinates, with the line's height */
++void text_edit_point( struct text_edit *e, UINT32 index, float *x, float *y, float *height )
++{
++    struct layout_rect box, text;
++
++    edit_rects( e->button, NULL, &box, &text );
++    caret_pos( e, &text, min( index, e->len ), x, y, height );
++    *x += text.x - e->scroll_x - e->button->element.bounds.x;
++    *y += text.y - e->button->element.bounds.y;
++}
++
++/* the index of the text at a point in the element's coordinates */
++UINT32 text_edit_hit( struct text_edit *e, float x, float y )
++{
++    struct layout_rect box, text;
++
++    edit_rects( e->button, NULL, &box, &text );
++    return hit_index( e, &text, x + e->button->element.bounds.x, y + e->button->element.bounds.y );
++}
++
+ HRESULT textbox_init( struct button *impl )
+ {
+     struct text_edit *e;
+@@ -1306,6 +1441,8 @@
+     struct text_edit *e = impl->edit;
+ 
+     if (!e) return;
++    rich_edit_destroy( e );
++    free( e->family );
+     history_clear( e );
+     if (e->text)
+     {
+diff --git a/dlls/windows.ui.xaml/xbf.c b/dlls/windows.ui.xaml/xbf.c
+--- a/dlls/windows.ui.xaml/xbf.c
++++ b/dlls/windows.ui.xaml/xbf.c
+@@ -3320,6 +3320,18 @@
+         if (done) return S_OK;
+     }
+ 
++    /* UIElement.Projection, and a Matrix3DProjection's ProjectionMatrix (from a binding, whose owner isn't named) */
++    if (prop_is( prop, L"Projection" ) && value->kind == XV_OBJECT && (element = element_from_object( target )))
++    {
++        element_set_projection( element, value->object );
++        return S_OK;
++    }
++    if (prop_is( prop, L"ProjectionMatrix" ) && (value->kind == XV_OBJECT || value->kind == XV_NULL))
++    {
++        markup_set_generated( target, L"Matrix3DProjection", L"ProjectionMatrix", value->kind == XV_OBJECT ? value->object : NULL );
++        window_invalidate();
++        return S_OK;
++    }
+     /* Grid attached properties */
+     if (!wcscmp( prop->owner, L"Canvas" ) && (prop_is( prop, L"Left" ) || prop_is( prop, L"Top" ) || prop_is( prop, L"ZIndex" )))
+     {
+@@ -6807,6 +6819,18 @@
+ 
+ /* a value the markup engine keeps as a generated class's property (statics_gen.c: owner is the class declaring
+  * it, as SplitView.Pane or ContentControl.ContentTemplateSelector), referenced, or NULL */
++void markup_set_generated( IInspectable *target, const WCHAR *owner, const WCHAR *name, IInspectable *value )
++{
++    IDependencyProperty *dp;
++    IDependencyObject *key;
++    WCHAR buf[128];
++
++    if (!target || FAILED(IInspectable_QueryInterface( target, &IID_IDependencyObject, (void **)&key ))) return;
++    swprintf( buf, ARRAY_SIZE(buf), L"wine.generated.%s", owner );
++    if ((dp = dp_attached( buf, name, NULL ))) dp_set_value( key, dp, value );
++    IDependencyObject_Release( key );
++}
++
+ IInspectable *markup_get_generated( IInspectable *target, const WCHAR *owner, const WCHAR *name )
+ {
+     IInspectable *value = NULL;

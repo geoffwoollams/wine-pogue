@@ -38,6 +38,8 @@ MEMBER_HAND = {('IControl', 'Focus'): 'control_focus', ('IControl', 'get_FocusSt
                ('ITextBox8', 'CutSelectionToClipboard'): 'textbox_cut', ('ITextBox8', 'ClearUndoRedoHistory'): 'textbox_clear_history',
                ('ITextBox8', 'get_CanUndo'): 'textbox_can_undo', ('ITextBox8', 'get_CanRedo'): 'textbox_can_redo',
                ('IPasswordBox5', 'PasteFromClipboard'): 'textbox_paste',
+               ('IRichEditBox', 'get_Document'): 'rich_edit_get_document',
+               ('IRichEditBox8', 'get_TextDocument'): 'rich_edit_get_document',
                ('IListBox', 'ScrollIntoView'): 'list_box_scroll_into_view', ('IListBox', 'SelectAll'): 'list_box_select_all',
                ('IListViewBase4', 'SelectRange'): 'list_view_select_range',
                ('IListViewBase4', 'DeselectRange'): 'list_view_deselect_range',
