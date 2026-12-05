@@ -31,7 +31,8 @@ HAND = {('IStoryboardStatics', 'SetTarget'): 'storyboard_set_target',
         ('IItemsControlStatics', 'ItemsControlFromItemContainer'): 'items_from_container'}
 # instance methods a file of the DLL does: (interface, method) -> its function, which takes the object (the tear-off's
 # outer) and the method's arguments
-MEMBER_HAND = {('IControl', 'Focus'): 'control_focus', ('IControl', 'ApplyTemplate'): 'control_apply_template',
+MEMBER_HAND = {('IControl', 'Focus'): 'control_focus', ('IControl', 'get_FocusState'): 'control_get_focus_state',
+               ('IControl', 'ApplyTemplate'): 'control_apply_template',
                ('ITextBox8', 'Undo'): 'textbox_undo', ('ITextBox8', 'Redo'): 'textbox_redo',
                ('ITextBox8', 'PasteFromClipboard'): 'textbox_paste', ('ITextBox8', 'CopySelectionToClipboard'): 'textbox_copy',
                ('ITextBox8', 'CutSelectionToClipboard'): 'textbox_cut', ('ITextBox8', 'ClearUndoRedoHistory'): 'textbox_clear_history',
