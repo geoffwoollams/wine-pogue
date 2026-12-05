@@ -328,7 +328,7 @@ def compile_xaml(src, out):
              'ObjectAnimationUsingKeyFrames': ['Timeline'], 'Storyboard': ['Timeline'],
              'Button': ['ButtonBase', 'ContentControl', 'Control'], 'Frame': ['ContentControl', 'Control'],
              'Page': ['UserControl', 'Control'], 'UserControl': ['Control'], 'Grid': ['Panel'], 'StackPanel': ['Panel'],
-             'ContentControl': ['Control'],
+             'ContentControl': ['Control'], 'Rectangle': ['Shape'], 'Ellipse': ['Shape'], 'Path': ['Shape'],
              'ToggleButton': ['ButtonBase', 'ContentControl', 'Control'],
              'CheckBox': ['ToggleButton', 'ButtonBase', 'ContentControl', 'Control'],
              'RadioButton': ['ToggleButton', 'ButtonBase', 'ContentControl', 'Control']}
