@@ -1,10 +1,10 @@
 # wine-uwp
 
-Run **UWP (Microsoft Store) apps and games** on Linux with a patched Wine 11.23 (development release).
+Run **UWP (Microsoft Store) apps and games** on Linux with a patched Wine 12.0 (12.0-rc1, a release candidate).
 
 <p align="center"><img src=".github/winrt-methods.svg" width="800" alt="15,952 of 33,757 Windows Runtime methods implemented (47.3%), written in Wine's C, no Microsoft DLLs"></p>
 
-UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplication`, get a `CoreWindow`, and read their identity, storage, licence and sign-in from WinRT classes that Wine 11.23 mostly lacks. This project adds the missing pieces, without touching the app's files:
+UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplication`, get a `CoreWindow`, and read their identity, storage, licence and sign-in from WinRT classes that Wine 12.0 mostly lacks. This project adds the missing pieces, without touching the app's files:
 
 - a `CoreApplication`/`CoreWindow` host (window with the app's own icon, fullscreen, lifecycle, keyboard, and mouse input including pointer events, raw mouse motion for mouse look and a hideable cursor)
 - package identity read from the app's `AppxManifest.xml`
@@ -66,7 +66,7 @@ mkdir -p ~/.config/heroic/tools/wine
 tar -xJf wine-uwp-runner-x86_64.tar.xz -C ~/.config/heroic/tools/wine             # Heroic
 ```
 
-The archive holds one folder, `wine-<version>` (for example `wine-11.23-uwp12`), which is the name Lutris and Heroic list it under; restart the launcher so it lists the new version. Step by step:
+The archive holds one folder, `wine-<version>` (for example `wine-12.0-uwp13`), which is the name Lutris and Heroic list it under; restart the launcher so it lists the new version. Step by step:
 
 **Lutris**
 
@@ -149,7 +149,7 @@ scripts/run-app.sh /path/to/MyGame.appx
 
 ## Build from source instead
 
-Needs Docker (the build runs in a Debian container, so you don't need Wine's build dependencies), about 10 GB of disk, and **GE-Proton 11-15** (for vkd3d-proton and two WinRT DLLs) installed where Steam or Lutris keeps compatibility tools, for example with ProtonUp-Qt, or anywhere if you set `GE_PROTON=/path/to/GE-Proton11-15`.
+Needs Docker (the build runs in a Debian container, so you don't need Wine's build dependencies), about 10 GB of disk, and **GE-Proton 11-16** (for vkd3d-proton and two WinRT DLLs) installed where Steam or Lutris keeps compatibility tools, for example with ProtonUp-Qt, or anywhere if you set `GE_PROTON=/path/to/GE-Proton11-16`.
 
 ```bash
 git clone https://github.com/geoffwoollams/wine-uwp.git
@@ -292,7 +292,7 @@ tests/xaml/run.sh
 | `UWP_LAUNCHER_EXEC=...` | The command launchers made by `setup-prefix.sh` run, followed by the package name (default: this repo's `run-app.sh`); Pogue sets it to its own `--run` |
 | `UWP_PREFIX`, `UWP_DATA_DIR`, `UWP_LOGS`, `UWP_BUILD_DIR` | Move the shared prefix, data, logs or build folders |
 | `UWP_RELEASE_REPO` | GitHub `owner/repo` that `fetch-release.sh` downloads from (default: this project) |
-| `GE_PROTON` | Path to GE-Proton 11-15 when building from source, if it isn't found automatically |
+| `GE_PROTON` | Path to GE-Proton 11-16 when building from source, if it isn't found automatically |
 
 To set any of these for one app only, put `export` lines in `~/.local/share/wine-uwp/apps/<package name>.env` (or `<package name>@<slot>.env` for a [version kept apart](#set-up-an-app)): `run-app.sh` reads it after the repo's [`apps/<package name>.conf`](apps/README.md), so it wins, and launchers use it too. For example `export WINE_CORE_WINDOWED=1`.
 
@@ -307,7 +307,7 @@ Local files and settings are written where Windows would put them, inside the pr
 - **No real Xbox Live.** You are signed in as your Linux user name, and Xbox Live is faked inside the process: it looks online, with an empty history, but nothing reaches Microsoft's services. Multiplayer and LAN may work for some games. `Windows.Networking.Sockets` is real: `StreamSocket`, `StreamSocketListener` and `DatagramSocket` use the computer's own network (not with `WINE_UWP_BLOCK_NET`), so a game with its own LAN or direct-connect multiplayer can work. `IXMLHTTPRequest2` (the HTTP client of C++ apps and Xbox Live's SDK) is real as well, over WinHTTP, so apps reach their own servers, or a community server emulator running on this computer. `MessageWebSocket` is real too, except towards Microsoft's own services (Xbox Live, PlayFab, `live.com`, `microsoft.com`), which always look unreachable, apart from Xbox Live's real-time activity service (`rta.xboxlive.com`), answered in the process like the rest of the fake Xbox Live; with `WINE_UWP_OFFLINE` only this computer can be reached. `tests/sockets` and `tests/uwp` check them over loopback.
 - **Only free add-ons.** Wine has no Store client: the app's own licence and the free add-ons listed in its `apps/` file (`WINE_APP_STORE_PACKAGES`) are reported as owned; paid add-ons and DLC are unavailable.
 - **Xbox cloud saves stay on this PC.** Nothing is synchronised with Xbox Live, so saves from Windows or Xbox do not appear, and the reverse.
-- **The screen can still blank.** `DisplayRequest` asks Wine to keep the display on, but Wine 11.23 does not pass that on to the desktop, so a screensaver or display power-off may still happen.
+- **The screen can still blank.** `DisplayRequest` asks Wine to keep the display on, but Wine 12.0 does not pass that on to the desktop, so a screensaver or display power-off may still happen.
 - **Fullscreen or windowed is chosen at launch.** The window is created borderless at your screen's resolution, or, when the app last asked to launch windowed, at the size it asked for with `PreferredLaunchViewSize` (kept in the registry as Windows keeps it) or else 1280x720 (its `PreferredLaunchWindowingMode`, which casual games such as Minesweeper set; it is kept per app in `HKCU\Software\Wine\WindowsRuntime\Packages\<package name>`), or with a real title bar with `WINE_CORE_WINDOWED=1`. In a borderless window, moving the pointer (or swiping) to the top edge slides down a title bar like the one Windows gives Store apps (app name, minimise, full screen/restore, close; drag the name to move a windowed app, partly off screen too; the bar stays away until the drag ends and then slides down again). Dragging the name of a full screen app takes it out of full screen at its windowed size and goes on moving it, as dragging a maximised window does on Windows. Leaving full screen gives back the size you last gave the window, or the one the app asked for with `TryResizeView`, never the screen's (a window your desktop maximised, dropped at the top of the screen say, doesn't count). A windowed app can be resized by its left, right and bottom edges and corners, down to 320x240 or the app's `SetPreferredMinSize`, which is how to close a game with no exit button. Its style is not changed while you play, because resizing a mapped window under its Vulkan swapchain can leave it without mouse input under XWayland. An app's own windowed-mode option may lose the mouse the same way; set `WINE_CORE_WINDOWED=1` instead.
 - **MediaPlayer video and composition are partial.** `Windows.UI.Composition` draws its visual trees in software into a popup over the window: visuals have position, size, scale and opacity but no rotation, effects or drawing surfaces. Animations give their property the value they end on at once, and gradient, mask and backdrop brushes, clips, shadows, lights and shapes are made but not drawn. A playback rate changes the pitch as well as the speed, and reverse play isn't supported. Timed text and subtitles, timed metadata tracks, media breaks, `MediaTimelineController`, adaptive streaming, `MediaStreamSource`, audio and video effects, custom `MediaTransportControls` (the built-in bar is drawn instead) and full-window mode are not supported. Codecs come from the host's GStreamer plugins (H.264 needs gst-libav).
 - **D3D12 and D3D11 only.** The graphics setup covers D3D12 (vkd3d-proton) and D3D11 (DXVK, tested with Minecraft and the Unity games); other renderers on a CoreWindow are untested.
@@ -360,18 +360,18 @@ Each run writes `~/.local/share/wine-uwp/logs/run-<package>-<time>.log` (`run-<p
 
 ## Publishing a release
 
-For maintainers. After building (see above) and committing, with GE-Proton 11-15 installed:
+For maintainers. After building (see above) and committing, with GE-Proton 11-16 installed:
 
 ```bash
 scripts/build-wine.sh
 scripts/package-release.sh
-gh release create 11.23-uwp12 --title wine-11.23-uwp12 dist/wine-uwp-x86_64.tar.xz dist/wine-uwp-x86_64.tar.xz.sha256 \
+gh release create 12.0-uwp13 --title wine-12.0-uwp13 dist/wine-uwp-x86_64.tar.xz dist/wine-uwp-x86_64.tar.xz.sha256 \
     dist/wine-uwp-runner-x86_64.tar.xz dist/wine-uwp-runner-x86_64.tar.xz.sha256 \
     dist/wine-uwp-runner-gecko-x86_64.tar.xz dist/wine-uwp-runner-gecko-x86_64.tar.xz.sha256 \
     dist/wine-uwp-runner-64only-x86_64.tar.xz dist/wine-uwp-runner-64only-x86_64.tar.xz.sha256 --notes-file dist/NOTES.md
 ```
 
-**Version numbers** look like `11.23-uwp9`: the Wine release the patches are based on, then wine-uwp's own version, a whole number. Raise `UWP_VERSION` in `scripts/common.sh` by one for each GitHub release (`4`, `5`, ...; releases before 4 were `3.0`, `v2.1` and so on) and change `WINE_TAG` when moving to a newer Wine; `RELEASE_VERSION` is made from both. `build-wine.sh` tags its source checkout so that `wine --version` reports `wine-11.23-uwp9`, and `package-release.sh` refuses a build whose version doesn't match. The download keeps the same file name, `wine-uwp-x86_64.tar.xz`, in every release, which is what lets `fetch-release.sh` find the latest one.
+**Version numbers** look like `12.0-uwp13`: the Wine release the patches are based on (`WINE_VERSION`: a release candidate such as `wine-12.0-rc1` counts as `12.0`, so 12.0-rc1 and 12.0-rc2 builds are `12.0-uwp13` and `12.0-uwp14`), then wine-uwp's own version, a whole number that keeps counting when Wine changes. Raise `UWP_VERSION` in `scripts/common.sh` by one for each GitHub release (`4`, `5`, ...; releases before 4 were `3.0`, `v2.1` and so on) and change `WINE_TAG` (the upstream tag) and `WINE_VERSION` when moving to a newer Wine; `RELEASE_VERSION` is made from `WINE_VERSION` and `UWP_VERSION`. `build-wine.sh` tags its source checkout so that `wine --version` reports `wine-12.0-uwp13`, and `package-release.sh` refuses a build whose version doesn't match. The download keeps the same file name, `wine-uwp-x86_64.tar.xz`, in every release, which is what lets `fetch-release.sh` find the latest one.
 
 The archive contains the Wine install tree, DXVK's `dxgi.dll`, `d3d11.dll` and `d3d10core.dll` (D3D11 games and XAML's Direct2D drawing need them with that dxgi), the four component DLLs (`d3d12.dll`, `d3d12core.dll`, `wintypes.dll`, `windows.storage.dll`), the licence texts, `SOURCE.txt` (where to get every part's source) and a copy of `patches/`, `docker/` and `scripts/` (the recipe that built it). All archives are stripped (the Linux libraries' unneeded symbols, the Windows DLLs' debug information). `wine-uwp-runner-x86_64.tar.xz` is the runner for other launchers (`scripts/make-runner.sh`): one folder, `wine-<version>` (`RUNNER_NAME` in `scripts/common.sh`), with DXVK and vkd3d-proton in Wine's own DLL folders and `share/wine/uwp` (the apps' defaults and the framework helper). The script refuses to run with uncommitted changes in those folders, and refuses a Wine build containing add-on unlocking code.
 
