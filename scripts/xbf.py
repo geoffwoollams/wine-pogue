@@ -2,6 +2,7 @@
 """XBF (compiled XAML, version 2) tool for wine-uwp's Windows.UI.Xaml work.
 
   xbf.py dump FILE.xbf            print the metadata tables and the node streams
+  xbf.py decompile FILE.xbf [OUT]  write it back as XAML text (to read compiled markup, such as Windows' themes)
   xbf.py compile FILE.xaml OUT    compile a small XAML subset to XBF 2.1 (for test apps; see compile_xaml)
 
 The format follows the MIT-licensed reader in github.com/microsoft/microsoft-ui-xaml
@@ -165,19 +166,35 @@ class Xbf:
                     conditional()
             return ('ResourceDictionary', keys)
         if kind in (2, 8, 11):          # Style v1..v3
+            structured = []
             def setter():
                 flags = r.u7()
                 desc = ['flags=%#x' % flags]
+                prop = None
                 if not flags & 0x40:
-                    if flags & 0x10: desc.append(self.property_name(r.take('H')))       # resolved property
-                    else: desc += [self.strings[sstr()], self.type_name(r.take('H'))]  # name, declaring type
-                if flags & 0x04: desc.append('string=' + self.strings[sstr()])
-                elif flags & 0x20: desc.append('constant=%r' % (self.constant(r),))
-                elif flags & (0x01 | 0x02 | 0x08 | 0x40): desc.append('token=%d' % tok())   # theme/static/object/self
+                    if flags & 0x10:                                                # resolved property
+                        prop = self.property_name(r.take('H'))
+                        desc.append(prop)
+                    else:                                                           # name, declaring type
+                        name = self.strings[sstr()]
+                        decl = self.type_name(r.take('H'))
+                        desc += [name, decl]
+                        prop = decl.split('.')[-1].split(':')[-1] + '_' + name
+                value = None
+                if flags & 0x04:
+                    value = ('string', self.strings[sstr()])
+                    desc.append('string=' + value[1])
+                elif flags & 0x20:
+                    value = ('constant', self.constant(r))
+                    desc.append('constant=%r' % (value[1],))
+                elif flags & (0x01 | 0x02 | 0x08 | 0x40):                          # theme/static/object/self
+                    value = ('token', tok())
+                    desc.append('token=%d' % value[1])
+                structured.append((flags, prop, value))
                 return ' '.join(desc)
             setters = vec(setter)
             if kind == 11: conditional()
-            return ('Style', setters)
+            return ('Style', setters, structured)
         if kind in (420, 1, 3, 4, 5):    # VisualStateGroupCollection v1..v5
             vec(r.u7)
             def state():
@@ -625,9 +642,349 @@ def compile_xaml(src, out):
     return connections
 
 
+# ---------------------------------------------------------------- XBF -> XAML text, for reading compiled markup
+
+# owners of attached properties: their properties are written Owner.Name; others by name only
+ATTACHED_OWNERS = {'VisualStateManager', 'AutomationProperties', 'Grid', 'Canvas', 'ToolTipService', 'ScrollViewer',
+                   'Storyboard', 'RelativePanel', 'Typography', 'FlyoutBase', 'ToolTip', 'AutomationProperties',
+                   'Control', 'Windows.UI.Xaml.Controls.Control', 'TextOptions', 'XamlRoot', 'ElementCompositionPreview',
+                   'NavigationViewItem', 'BackdropMaterial', 'Interaction', 'UIElement_Attached', 'VariableSizedWrapGrid',
+                   'KeyboardNavigation', 'Validation', 'ScrollViewer'}
+# properties that are attached even though their owner also has members applied directly (Control.IsTemplateFocusTarget)
+ATTACHED_PROPS = {'Control_IsTemplateFocusTarget', 'Control_IsTemplateKeyTipTarget'}
+
+
+class Obj:
+    def __init__(self, type_name, value=None):
+        self.type = type_name
+        self.value = value            # a type-converted or constant construction value
+        self.props = {}               # property -> value (str, Obj or list)
+        self.items = []               # content: (key or None, value)
+        self.name = None
+        self.key = None
+
+
+class Markup:
+    """A markup extension value: {ThemeResource X}, {StaticResource X}, {TemplateBinding X}"""
+    def __init__(self, text):
+        self.text = text
+
+    def __repr__(self):
+        return self.text
+
+
+ENUM_NAMES = {}
+
+
+def enum_name(type_name, value):
+    """an enum value's name, from Windows.winmd (build/winmd/Windows.winmd or XBF_WINMD)"""
+    if not ENUM_NAMES:
+        try:
+            sys.path.insert(0, HERE)
+            from winmd2idl import Metadata, WinRT
+            md = os.environ.get('XBF_WINMD', os.path.join(HERE, '..', 'build', 'winmd', 'Windows.winmd'))
+            w = WinRT(Metadata(md))
+            consts = {}
+            for typ, parent, blob in w.md.tables.get(0x0B, []):
+                if parent[0] == 0x04: consts[parent[1]] = struct.unpack('<i' if (typ & 0xff) == 0x08 else '<I', blob[:4])[0]
+            for full, idx in w.types.items():
+                if not full.startswith('Windows.UI') or w.kind(idx) != 'enum': continue
+                short = full.split('.')[-1]
+                names = {}
+                for flags, fname, t, f in w.fields(idx):
+                    if flags & 0x10 and f in consts: names.setdefault(consts[f], fname)
+                ENUM_NAMES.setdefault(short, names)
+        except Exception as e:
+            ENUM_NAMES['?'] = {}
+            sys.stderr.write('enum names unavailable: %s\n' % e)
+    return ENUM_NAMES.get(type_name, {}).get(value, str(value))
+
+
+def format_constant(c):
+    if c is None: return Markup('{x:Null}')
+    if c is True: return 'True'
+    if c is False: return 'False'
+    if isinstance(c, float): return ('%.6g' % c)
+    if isinstance(c, int): return str(c)
+    if isinstance(c, str):
+        if re.fullmatch(r'#[0-9a-f]{8}', c): return c.upper().replace('#', '#')
+        return c
+    if c[0] == 'Thickness':
+        l, t, r, b = ('%g' % v for v in c[1:])
+        return l if l == t == r == b else '%s,%s' % (l, t) if (l, t) == (r, b) else '%s,%s,%s,%s' % (l, t, r, b)
+    if c[0] == 'GridLength':
+        kind, v = c[1], c[2]
+        return 'Auto' if kind == 0 else ('%g' % v) if kind == 1 else ('*' if v == 1 else '%g*' % v)
+    if c[0] == 'Enum': return enum_name(c[1], c[2])
+    return repr(c)
+
+
+class Decompiler:
+    def __init__(self, data):
+        self.data = data
+        self.x = Xbf(data)
+        self.nodes = {}
+
+    def stream(self, index):
+        if index not in self.nodes: self.nodes[index] = self.x.decode(self.data, index)
+        return self.nodes[index]
+
+    def run(self, index, start=0, state=None, until=None):
+        """Run the nodes of a stream from node offset start; returns the last completed value."""
+        nodes = self.stream(index)
+        i = next(k for k, n in enumerate(nodes) if n[0] >= start)
+        st = state if state is not None else {'objects': [], 'scopes': [], 'pending': None, 'root': None}
+        objects, scopes = st['objects'], st['scopes']
+
+        def target():
+            return objects[-1] if objects else None
+
+        def put(prop, value, obj=None):
+            obj = obj or target()
+            if obj is None:
+                st['root'] = value
+                return
+            obj.props[prop] = value
+
+        def add(value, key=None):
+            if key is not None and isinstance(value, Obj): value.key = key
+            if scopes and scopes[-1][0] == 'get':
+                _, owner, prop = scopes[-1]
+                lst = owner.props.setdefault(prop, [])
+                if not isinstance(lst, list):
+                    lst = owner.props[prop] = [lst]
+                lst.append((key, value))
+            elif target() is not None:
+                target().items.append((key, value))
+
+        while i < len(nodes):
+            off, op, args = nodes[i]
+            i += 1
+            if op in ('PushScope', 'PushScopeAddNamespace'):
+                scopes.append(('ns',))
+            elif op == 'AddNamespace' or op in ('SetConnectionId', 'CheckPeerType', 'BeginConditionalScope',
+                                                'EndConditionalScope', 'GetResourcePropertyBag'):
+                pass
+            elif op == 'PopScope':
+                if scopes: scopes.pop()
+                if until == 'scope' and not scopes: return st
+            elif op == 'PushScopeGetValue':
+                scopes.append(('get', target(), args[0]))
+            elif op in ('PushScopeCreateTypeBeginInit', 'CreateTypeBeginInit', 'PushScopeCreateTypeWithConstantBeginInit',
+                        'CreateTypeWithConstantBeginInit', 'PushScopeCreateTypeWithTypeConvertedConstantBeginInit',
+                        'CreateTypeWithTypeConvertedConstantBeginInit'):
+                obj = Obj(args[0], format_constant(args[1]) if len(args) > 1 else None)
+                objects.append(obj)
+                if op.startswith('PushScope'): scopes.append(('obj',))
+            elif op in ('EndInitPopScope', 'EndInitProvideValuePopScope'):
+                obj = objects.pop() if objects else None
+                if scopes: scopes.pop()
+                st['pending'] = obj
+                if not objects: st['root'] = obj
+                if until == 'value' and len(objects) == st.get('base_depth', 0): return st
+            elif op == 'SetValue' or op == 'SetValueFromMarkupExtension':
+                put(args[0], st['pending'])
+                if until == 'setter' and args[0] == 'Setter_Value': return st
+            elif op == 'AddToCollection':
+                add(st['pending'])
+            elif op in ('AddToDictionary', 'AddToDictionaryWithKey'):
+                key = args[0] if args else None
+                add(st['pending'], key if key is not None else getattr(st['pending'], 'key', None))
+            elif op in ('SetValueConstant', 'SetValueTypeConvertedConstant'):
+                put(args[0], format_constant(args[1]))
+                if until == 'setter' and args[0] == 'Setter_Value': return st
+            elif op == 'SetValueTypeConvertedResolvedType':
+                put(args[0], args[1].rpartition(':')[2].split('.')[-1] if '/' in args[1] else args[1].split('.')[-1])
+            elif op == 'SetValueTypeConvertedResolvedProperty':
+                put(args[0], prop_short(args[1]))
+            elif op in ('SetValueFromThemeResource', 'SetValueFromStaticResource'):
+                kind = 'ThemeResource' if op == 'SetValueFromThemeResource' else 'StaticResource'
+                put(args[0], Markup('{%s %s}' % (kind, args[1])))
+                if until == 'setter' and args[0] == 'Setter_Value': return st
+            elif op == 'SetValueFromTemplateBinding':
+                put(args[0], Markup('{TemplateBinding %s}' % prop_short(args[1])))
+            elif op in ('ProvideThemeResourceValue', 'ProvideStaticResourceValue'):
+                kind = 'ThemeResource' if op == 'ProvideThemeResourceValue' else 'StaticResource'
+                st['pending'] = Markup('{%s %s}' % (kind, args[0]))
+                if until == 'single': return st
+            elif op == 'PushConstant':
+                st['pending'] = format_constant(args[0])
+                if until == 'single': return st
+            elif op == 'SetName':
+                if target() is not None: target().name = args[0]
+            elif op == 'SetDeferredProperty':
+                sub = int(args[1].split()[1])
+                put(args[0], self.run(sub)['root'])
+            elif op == 'SetCustomRuntimeData':
+                sub = int(args[0].split()[1])
+                summary = args[1]
+                if summary[0] == 'Style':
+                    self.style_setters(sub, summary[2], target())
+                elif summary[0] == 'ResourceDictionary':
+                    # each entry from its node offset in the sub-stream; an implicit style's key is its TargetType
+                    owner = target()
+                    if owner is not None:
+                        for key, token, implicit in sorted(summary[1], key=lambda e: e[1]):
+                            value = self.value_at(sub, token)
+                            if isinstance(value, Obj): value.key = None if implicit else key
+                            owner.items.append((None if implicit else key, value))
+                elif summary[0] == 'VisualStateGroupCollection':
+                    self.run(sub, 0, {'objects': [target()] if target() else [], 'scopes': [], 'pending': None, 'root': None})
+                elif summary[0] == 'DeferredElement':
+                    inner = self.run(sub)['root']
+                    if inner is not None and target() is not None:
+                        target().items.append((None, inner))
+            else:
+                sys.stderr.write('decompile: node %s not handled\n' % op)
+        return st
+
+    def value_at(self, sub, token):
+        """the value whose nodes start at offset token of stream sub"""
+        st = {'objects': [], 'scopes': [], 'pending': None, 'root': None, 'base_depth': 0}
+        nodes = self.stream(sub)
+        i = next(k for k, n in enumerate(nodes) if n[0] >= token)
+        op = nodes[i][1]
+        if op in ('ProvideThemeResourceValue', 'ProvideStaticResourceValue', 'PushConstant'):
+            self.run(sub, token, st, until='single')
+            return st['pending']
+        self.run(sub, token, st, until='value')
+        return st['pending']
+
+    def style_setters(self, sub, setters, style):
+        if style is None: return
+        out = []
+        for flags, prop, value in setters:
+            if value is None: continue
+            if value[0] == 'string': v = value[1]
+            elif value[0] == 'constant': v = format_constant(value[1])
+            else:
+                setter = Obj('Setter')
+                st = {'objects': [setter], 'scopes': [], 'pending': None, 'root': None, 'base_depth': 1}
+                try:
+                    self.run(sub, value[1], st, until='setter')
+                except StopIteration:
+                    pass
+                v = setter.props.get('Setter_Value', st['pending'])
+            out.append((prop, v))
+        style.props['Style_Setters'] = [(None, ('Setter', p, v)) for p, v in out]
+
+
+def prop_short(prop):
+    """Control_Background -> Background; VisualStateManager_VisualStateGroups -> VisualStateManager.VisualStateGroups"""
+    if prop is None: return '?'
+    if '/' in prop: prop = prop.rpartition(':')[2]           # a non-built-in type's: uri:Owner.Name
+    if '_' not in prop and '.' in prop: prop = prop.replace('.', '_', 1)
+    owner, _, name = prop.rpartition('_')
+    if not owner: return prop
+    if name.startswith('Deleted') and '_' in owner:   # Control_UseSystemFocusVisuals_Deleted0
+        owner, _, name = owner.rpartition('_')
+    if owner in ATTACHED_OWNERS and prop not in ('Control_Background',) and owner != 'Control' or prop in ATTACHED_PROPS:
+        return owner + '.' + name
+    return name
+
+
+def xaml_escape(s):
+    return str(s).replace('&', '&amp;').replace('<', '&lt;').replace('"', '&quot;')
+
+
+NS_PREFIX = {}   # namespace URI -> prefix, for types in namespaces other than the presentation one
+
+
+def xml_tag(type_name):
+    if type_name.startswith('x:'): return type_name
+    uri, sep, name = type_name.rpartition(':')
+    if sep and ('/' in uri or uri.startswith('using')):
+        if uri == PRESENTATION: return name
+        if uri == XAML: return 'x:' + name
+        if uri not in NS_PREFIX: NS_PREFIX[uri] = 'ns%d' % (len(NS_PREFIX) + 1)
+        return NS_PREFIX[uri] + ':' + name
+    return type_name.split('.')[-1]
+
+
+def write_xaml(value, out, indent=0, key=None, prop_owner=None):
+    pad = '    ' * indent
+    if isinstance(value, tuple) and value and value[0] == 'Setter':
+        _, prop, v = value
+        name = prop_short(prop) if prop else '?'
+        if isinstance(v, Obj):
+            out.append('%s<Setter Property="%s">' % (pad, name))
+            out.append('%s    <Setter.Value>' % pad)
+            write_xaml(v, out, indent + 2)
+            out.append('%s    </Setter.Value>' % pad)
+            out.append('%s</Setter>' % pad)
+        else:
+            out.append('%s<Setter Property="%s" Value="%s" />' % (pad, name, xaml_escape(v)))
+        return
+    if not isinstance(value, Obj):
+        text = xaml_escape(value)
+        keyattr = ' x:Key="%s"' % xaml_escape(key) if key is not None else ''
+        m = re.fullmatch(r'\{(StaticResource|ThemeResource) (.*)\}', value.text) if isinstance(value, Markup) else None
+        if m: out.append('%s<%s%s ResourceKey="%s" />' % (pad, m.group(1), keyattr, xaml_escape(m.group(2))))
+        elif isinstance(value, Markup): out.append('%s<!-- %s%s -->' % (pad, keyattr, text))
+        else: out.append('%s<x:String%s>%s</x:String>' % (pad, keyattr, text))
+        return
+    tag = xml_tag(value.type)
+    attrs = []
+    k = key if key is not None else value.key
+    if k is not None: attrs.append('x:Key="%s"' % xaml_escape(k))
+    if value.name: attrs.append('x:Name="%s"' % xaml_escape(value.name))
+    children = []
+    for prop, v in value.props.items():
+        if isinstance(v, (str, Markup)) and not isinstance(v, list):
+            attrs.append('%s="%s"' % (prop_short(prop), xaml_escape(v)))
+        else:
+            children.append((prop, v))
+    head = '%s<%s%s' % (pad, tag, ''.join(' ' + a for a in attrs))
+    if value.value is not None and not children and not value.items:
+        out.append('%s>%s</%s>' % (head, xaml_escape(value.value), tag))
+        return
+    if not children and not value.items:
+        out.append(head + ' />')
+        return
+    out.append(head + '>')
+    if value.value is not None: out.append('%s    %s' % (pad, xaml_escape(value.value)))
+    for prop, v in children:
+        ptag = '%s.%s' % (tag, prop_short(prop)) if '.' not in prop_short(prop) else prop_short(prop)
+        out.append('%s    <%s>' % (pad, ptag))
+        if isinstance(v, list):
+            for k2, item in v: write_xaml(item, out, indent + 2, k2)
+        else:
+            write_xaml(v, out, indent + 2)
+        out.append('%s    </%s>' % (pad, ptag))
+    for k2, item in value.items: write_xaml(item, out, indent + 1, k2)
+    out.append('%s</%s>' % (pad, tag))
+
+
+def decompile(path):
+    """the XBF as an Obj tree"""
+    return Decompiler(open(path, 'rb').read()).run(0)['root']
+
+
+def decompile_text(path):
+    data = open(path, 'rb').read()
+    d = Decompiler(data)
+    out = ['<!-- decompiled from %s by scripts/xbf.py -->' % os.path.basename(path)]
+    spaces = {'': PRESENTATION, 'x': XAML}
+    NS_PREFIX.clear()
+    for _, op, args in d.stream(0):
+        if op in ('AddNamespace', 'PushScopeAddNamespace'):
+            spaces.setdefault(args[0], args[1])
+            if args[0]: NS_PREFIX.setdefault(args[1], args[0])
+    write_xaml(d.run(0)['root'], out)
+    # the namespaces, on the root element
+    for uri, prefix in NS_PREFIX.items(): spaces.setdefault(prefix, uri)
+    decl = ''.join(' xmlns%s="%s"' % (':' + p if p else '', u) for p, u in spaces.items())
+    out[1] = re.sub(r'^(\s*<[\w:.]+)', lambda m: m.group(1) + decl, out[1], count=1)
+    return '\n'.join(out) + '\n'
+
+
 def main():
     if len(sys.argv) >= 3 and sys.argv[1] == 'dump':
         dump(sys.argv[2])
+    elif len(sys.argv) in (3, 4) and sys.argv[1] == 'decompile':
+        text = decompile_text(sys.argv[2])
+        if len(sys.argv) == 4: open(sys.argv[3], 'w').write(text)
+        else: sys.stdout.write(text)
     elif len(sys.argv) == 4 and sys.argv[1] == 'compile':
         for cid, name, events in compile_xaml(sys.argv[2], sys.argv[3]):
             print('connection %d: name %s, events %s' % (cid, name, events))
