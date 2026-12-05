@@ -16,13 +16,16 @@ xgen = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(xgen)
 
 NS = 'Windows.UI.Xaml.Automation.Peers.'
+CONTROLS = 'Windows.UI.Xaml.Controls.'
 MARKER = '/* automation peer classes, peer_gen.c */'
 
 
 def peer_classes(g):
     out = []
     for full, idx in sorted(g.w.types.items()):
-        if not full.startswith(NS) or g.w.kind(idx) != 'runtimeclass': continue
+        # a few peers (DropDownButton, SplitButton, ToggleSplitButton) are in Windows.UI.Xaml.Controls
+        if not full.startswith(NS) and not (full.startswith(CONTROLS) and full.endswith('AutomationPeer')): continue
+        if g.w.kind(idx) != 'runtimeclass': continue
         for v in g.w.attr((0x02, idx + 1), 'ComposableAttribute'):
             try: f, _ = xgen.attr_string(v, 2)
             except Exception: continue

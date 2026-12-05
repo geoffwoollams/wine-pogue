@@ -1,0 +1,1208 @@
+Subject: wintypes: ValueSet, PropertySet.MapChanged, Deferral, MemoryBuffer and GuidHelper.
+
+Found by comparing with Windows' WinTypes.dll class by class (scripts/winrt-difftest.py). PropertySet raises MapChanged
+when an item is inserted, changed or removed and when it is cleared, and ValueSet is the same map under its own class
+name. Deferral runs its handler once on Complete. MemoryBuffer gives references with IMemoryBufferByteAccess over its
+bytes, closing them with the buffer. GuidHelper makes, compares and gives the empty GUID.
+diff --git a/dlls/wintypes/Makefile.in b/dlls/wintypes/Makefile.in
+--- a/dlls/wintypes/Makefile.in
++++ b/dlls/wintypes/Makefile.in
+@@ -5,6 +5,7 @@
+ SOURCES = \
+ 	buffer.c \
+ 	datareader.c \
++	foundation.c \
+ 	classes.idl \
+ 	main.c \
+ 	map.c \
+diff --git a/dlls/wintypes/classes.idl b/dlls/wintypes/classes.idl
+--- a/dlls/wintypes/classes.idl
++++ b/dlls/wintypes/classes.idl
+@@ -26,10 +26,18 @@
+ import "windows.storage.streams.idl";
+ 
+ namespace Windows.Foundation {
++    runtimeclass Deferral;
++    [activatable(Windows.Foundation.UniversalApiContract, 1.0), contract(Windows.Foundation.UniversalApiContract, 1.0)]
++    runtimeclass GuidHelper
++    {
++        [default] interface IInspectable;
++    }
++    runtimeclass MemoryBuffer;
+     runtimeclass PropertyValue;
+ }
+ namespace Windows.Foundation.Collections {
+     runtimeclass PropertySet;
++    runtimeclass ValueSet;
+ }
+ namespace Windows.Storage.Streams {
+     runtimeclass Buffer;
+diff --git a/dlls/wintypes/foundation.c b/dlls/wintypes/foundation.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/wintypes/foundation.c
+@@ -0,0 +1,739 @@
++/* Windows.Foundation.Deferral, MemoryBuffer and GuidHelper
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL( wintypes );
++
++/* a static factory: no reference counting */
++#define STATIC_FACTORY_UNKNOWN( pfx, iface_type )                                                            \
++    static ULONG WINAPI pfx##_AddRef( iface_type *iface ) { return 2; }                                      \
++    static ULONG WINAPI pfx##_Release( iface_type *iface ) { return 1; }                                     \
++    static HRESULT WINAPI pfx##_GetIids( iface_type *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; } \
++    static HRESULT WINAPI pfx##_GetTrustLevel( iface_type *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT create_class_name( const WCHAR *name, HSTRING *out )
++{
++    return WindowsCreateString( name, wcslen( name ), out );
++}
++
++/* ---- Deferral ---- */
++
++struct deferral
++{
++    IDeferral IDeferral_iface;
++    IClosable IClosable_iface;
++    LONG ref;
++    IDeferralCompletedHandler *handler;   /* until completed */
++};
++
++static inline struct deferral *impl_from_IDeferral( IDeferral *iface )
++{
++    return CONTAINING_RECORD( iface, struct deferral, IDeferral_iface );
++}
++
++static HRESULT WINAPI deferral_QueryInterface( IDeferral *iface, REFIID iid, void **out )
++{
++    struct deferral *impl = impl_from_IDeferral( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IDeferral ))
++        *out = &impl->IDeferral_iface;
++    else if (IsEqualGUID( iid, &IID_IClosable ))
++        *out = &impl->IClosable_iface;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI deferral_AddRef( IDeferral *iface )
++{
++    return InterlockedIncrement( &impl_from_IDeferral( iface )->ref );
++}
++
++static ULONG WINAPI deferral_Release( IDeferral *iface )
++{
++    struct deferral *impl = impl_from_IDeferral( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        if (impl->handler) IDeferralCompletedHandler_Release( impl->handler );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI deferral_GetIids( IDeferral *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI deferral_GetRuntimeClassName( IDeferral *iface, HSTRING *name )
++{
++    return create_class_name( L"Windows.Foundation.Deferral", name );
++}
++
++static HRESULT WINAPI deferral_GetTrustLevel( IDeferral *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++/* the handler runs once, on the first Complete */
++static HRESULT WINAPI deferral_Complete( IDeferral *iface )
++{
++    struct deferral *impl = impl_from_IDeferral( iface );
++    IDeferralCompletedHandler *handler;
++    HRESULT hr;
++
++    TRACE( "iface %p.\n", iface );
++    if (!(handler = InterlockedExchangePointer( (void **)&impl->handler, NULL ))) return S_OK;
++    hr = IDeferralCompletedHandler_Invoke( handler );
++    IDeferralCompletedHandler_Release( handler );
++    return hr;
++}
++
++static const IDeferralVtbl deferral_vtbl =
++{
++    deferral_QueryInterface, deferral_AddRef, deferral_Release,
++    deferral_GetIids, deferral_GetRuntimeClassName, deferral_GetTrustLevel,
++    deferral_Complete,
++};
++
++DEFINE_IINSPECTABLE_( deferral_closable, IClosable, struct deferral, deferral_from_IClosable, IClosable_iface, &impl->IDeferral_iface )
++
++/* closing without completing drops the handler */
++static HRESULT WINAPI deferral_closable_Close( IClosable *iface )
++{
++    struct deferral *impl = deferral_from_IClosable( iface );
++    IDeferralCompletedHandler *handler;
++
++    TRACE( "iface %p.\n", iface );
++    if ((handler = InterlockedExchangePointer( (void **)&impl->handler, NULL ))) IDeferralCompletedHandler_Release( handler );
++    return S_OK;
++}
++
++static const IClosableVtbl deferral_closable_vtbl =
++{
++    deferral_closable_QueryInterface, deferral_closable_AddRef, deferral_closable_Release,
++    deferral_closable_GetIids, deferral_closable_GetRuntimeClassName, deferral_closable_GetTrustLevel,
++    deferral_closable_Close,
++};
++
++struct deferral_statics
++{
++    IActivationFactory IActivationFactory_iface;
++    IDeferralFactory IDeferralFactory_iface;
++};
++
++static inline struct deferral_statics *deferral_statics_from_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct deferral_statics, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI deferral_factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct deferral_statics *impl = deferral_statics_from_IActivationFactory( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++        *out = &impl->IActivationFactory_iface;
++    else if (IsEqualGUID( iid, &IID_IDeferralFactory ))
++        *out = &impl->IDeferralFactory_iface;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    return S_OK;
++}
++
++STATIC_FACTORY_UNKNOWN( deferral_factory, IActivationFactory )
++
++static HRESULT WINAPI deferral_factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name )
++{
++    return create_class_name( L"Windows.Foundation.Deferral", name );
++}
++
++static HRESULT WINAPI deferral_factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    *instance = NULL;
++    return E_NOTIMPL;   /* only made with a handler */
++}
++
++static const IActivationFactoryVtbl deferral_factory_vtbl =
++{
++    deferral_factory_QueryInterface, deferral_factory_AddRef, deferral_factory_Release,
++    deferral_factory_GetIids, deferral_factory_GetRuntimeClassName, deferral_factory_GetTrustLevel,
++    deferral_factory_ActivateInstance,
++};
++
++DEFINE_IINSPECTABLE( deferral_create, IDeferralFactory, struct deferral_statics, IActivationFactory_iface )
++
++static HRESULT WINAPI deferral_create_Create( IDeferralFactory *iface, IDeferralCompletedHandler *handler, IDeferral **result )
++{
++    struct deferral *impl;
++
++    TRACE( "iface %p, handler %p, result %p.\n", iface, handler, result );
++    if (!result) return E_POINTER;
++    if (!handler) return E_INVALIDARG;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IDeferral_iface.lpVtbl = &deferral_vtbl;
++    impl->IClosable_iface.lpVtbl = &deferral_closable_vtbl;
++    impl->ref = 1;
++    IDeferralCompletedHandler_AddRef( (impl->handler = handler) );
++    *result = &impl->IDeferral_iface;
++    return S_OK;
++}
++
++static const IDeferralFactoryVtbl deferral_create_vtbl =
++{
++    deferral_create_QueryInterface, deferral_create_AddRef, deferral_create_Release,
++    deferral_create_GetIids, deferral_create_GetRuntimeClassName, deferral_create_GetTrustLevel,
++    deferral_create_Create,
++};
++
++static struct deferral_statics deferral_statics = { {&deferral_factory_vtbl}, {&deferral_create_vtbl} };
++IActivationFactory *deferral_factory = &deferral_statics.IActivationFactory_iface;
++
++/* ---- MemoryBuffer ---- */
++
++/* IMemoryBufferByteAccess (memorybuffer.h), the C++ way to the bytes of a reference */
++typedef struct IMemoryBufferByteAccess IMemoryBufferByteAccess;
++struct IMemoryBufferByteAccessVtbl
++{
++    HRESULT (WINAPI *QueryInterface)( IMemoryBufferByteAccess *iface, REFIID iid, void **out );
++    ULONG (WINAPI *AddRef)( IMemoryBufferByteAccess *iface );
++    ULONG (WINAPI *Release)( IMemoryBufferByteAccess *iface );
++    HRESULT (WINAPI *GetBuffer)( IMemoryBufferByteAccess *iface, BYTE **value, UINT32 *capacity );
++};
++struct IMemoryBufferByteAccess { const struct IMemoryBufferByteAccessVtbl *lpVtbl; };
++static const GUID IID_IMemoryBufferByteAccess = {0x5b0d3235, 0x4dba, 0x4d44, {0x86, 0x5e, 0x8f, 0x1d, 0x0e, 0x4f, 0xd0, 0x4d}};
++
++struct memory_buffer
++{
++    IMemoryBuffer IMemoryBuffer_iface;
++    IClosable IClosable_iface;
++    LONG ref;
++    CRITICAL_SECTION cs;
++    BYTE *data;
++    UINT32 capacity;
++    BOOL closed;
++    struct list references;     /* the open references */
++};
++
++struct buffer_reference
++{
++    IMemoryBufferReference IMemoryBufferReference_iface;
++    IClosable IClosable_iface;
++    IMemoryBufferByteAccess IMemoryBufferByteAccess_iface;
++    LONG ref;
++    struct memory_buffer *buffer;   /* referenced */
++    struct list entry;              /* in buffer->references while open */
++    BOOL closed;
++    struct { ITypedEventHandler_IMemoryBufferReference_IInspectable *handler; INT64 token; } handlers[8];
++    UINT32 handler_count;
++    INT64 next_token;
++};
++
++static void reference_close( struct buffer_reference *ref );
++
++static inline struct memory_buffer *impl_from_IMemoryBuffer( IMemoryBuffer *iface )
++{
++    return CONTAINING_RECORD( iface, struct memory_buffer, IMemoryBuffer_iface );
++}
++
++static HRESULT WINAPI memory_buffer_QueryInterface( IMemoryBuffer *iface, REFIID iid, void **out )
++{
++    struct memory_buffer *impl = impl_from_IMemoryBuffer( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IMemoryBuffer ))
++        *out = &impl->IMemoryBuffer_iface;
++    else if (IsEqualGUID( iid, &IID_IClosable ))
++        *out = &impl->IClosable_iface;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI memory_buffer_AddRef( IMemoryBuffer *iface )
++{
++    return InterlockedIncrement( &impl_from_IMemoryBuffer( iface )->ref );
++}
++
++static ULONG WINAPI memory_buffer_Release( IMemoryBuffer *iface )
++{
++    struct memory_buffer *impl = impl_from_IMemoryBuffer( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        impl->cs.DebugInfo->Spare[0] = 0;
++        DeleteCriticalSection( &impl->cs );
++        free( impl->data );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI memory_buffer_GetIids( IMemoryBuffer *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI memory_buffer_GetRuntimeClassName( IMemoryBuffer *iface, HSTRING *name )
++{
++    return create_class_name( L"Windows.Foundation.MemoryBuffer", name );
++}
++
++static HRESULT WINAPI memory_buffer_GetTrustLevel( IMemoryBuffer *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static const IMemoryBufferReferenceVtbl reference_vtbl;
++static const IClosableVtbl reference_closable_vtbl;
++static const struct IMemoryBufferByteAccessVtbl reference_access_vtbl;
++
++static HRESULT WINAPI memory_buffer_CreateReference( IMemoryBuffer *iface, IMemoryBufferReference **reference )
++{
++    struct memory_buffer *impl = impl_from_IMemoryBuffer( iface );
++    struct buffer_reference *ref;
++
++    TRACE( "iface %p, reference %p.\n", iface, reference );
++    if (!reference) return E_POINTER;
++    if (!(ref = calloc( 1, sizeof(*ref) ))) return E_OUTOFMEMORY;
++    ref->IMemoryBufferReference_iface.lpVtbl = &reference_vtbl;
++    ref->IClosable_iface.lpVtbl = &reference_closable_vtbl;
++    ref->IMemoryBufferByteAccess_iface.lpVtbl = &reference_access_vtbl;
++    ref->ref = 1;
++    IMemoryBuffer_AddRef( &(ref->buffer = impl)->IMemoryBuffer_iface );
++    EnterCriticalSection( &impl->cs );
++    if (impl->closed) ref->closed = TRUE;   /* a reference to a closed buffer has no bytes */
++    else list_add_tail( &impl->references, &ref->entry );
++    LeaveCriticalSection( &impl->cs );
++    *reference = &ref->IMemoryBufferReference_iface;
++    return S_OK;
++}
++
++static const IMemoryBufferVtbl memory_buffer_vtbl =
++{
++    memory_buffer_QueryInterface, memory_buffer_AddRef, memory_buffer_Release,
++    memory_buffer_GetIids, memory_buffer_GetRuntimeClassName, memory_buffer_GetTrustLevel,
++    memory_buffer_CreateReference,
++};
++
++DEFINE_IINSPECTABLE_( memory_buffer_closable, IClosable, struct memory_buffer, memory_buffer_from_IClosable, IClosable_iface, &impl->IMemoryBuffer_iface )
++
++/* closing the buffer closes its references (they raise Closed) */
++static HRESULT WINAPI memory_buffer_closable_Close( IClosable *iface )
++{
++    struct memory_buffer *impl = memory_buffer_from_IClosable( iface );
++    struct buffer_reference *ref;
++
++    TRACE( "iface %p.\n", iface );
++    EnterCriticalSection( &impl->cs );
++    impl->closed = TRUE;
++    LeaveCriticalSection( &impl->cs );
++    for (;;)
++    {
++        EnterCriticalSection( &impl->cs );
++        if (list_empty( &impl->references ))
++        {
++            LeaveCriticalSection( &impl->cs );
++            break;
++        }
++        ref = LIST_ENTRY( list_head( &impl->references ), struct buffer_reference, entry );
++        IMemoryBufferReference_AddRef( &ref->IMemoryBufferReference_iface );
++        LeaveCriticalSection( &impl->cs );
++        reference_close( ref );
++        IMemoryBufferReference_Release( &ref->IMemoryBufferReference_iface );
++    }
++    return S_OK;
++}
++
++static const IClosableVtbl memory_buffer_closable_vtbl =
++{
++    memory_buffer_closable_QueryInterface, memory_buffer_closable_AddRef, memory_buffer_closable_Release,
++    memory_buffer_closable_GetIids, memory_buffer_closable_GetRuntimeClassName, memory_buffer_closable_GetTrustLevel,
++    memory_buffer_closable_Close,
++};
++
++static inline struct buffer_reference *impl_from_IMemoryBufferReference( IMemoryBufferReference *iface )
++{
++    return CONTAINING_RECORD( iface, struct buffer_reference, IMemoryBufferReference_iface );
++}
++
++static HRESULT WINAPI reference_QueryInterface( IMemoryBufferReference *iface, REFIID iid, void **out )
++{
++    struct buffer_reference *impl = impl_from_IMemoryBufferReference( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IMemoryBufferReference ))
++        *out = &impl->IMemoryBufferReference_iface;
++    else if (IsEqualGUID( iid, &IID_IClosable ))
++        *out = &impl->IClosable_iface;
++    else if (IsEqualGUID( iid, &IID_IMemoryBufferByteAccess ))
++        *out = &impl->IMemoryBufferByteAccess_iface;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI reference_AddRef( IMemoryBufferReference *iface )
++{
++    return InterlockedIncrement( &impl_from_IMemoryBufferReference( iface )->ref );
++}
++
++static ULONG WINAPI reference_Release( IMemoryBufferReference *iface )
++{
++    struct buffer_reference *impl = impl_from_IMemoryBufferReference( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    UINT32 i;
++
++    if (!ref)
++    {
++        EnterCriticalSection( &impl->buffer->cs );
++        if (!impl->closed) list_remove( &impl->entry );
++        LeaveCriticalSection( &impl->buffer->cs );
++        for (i = 0; i < impl->handler_count; i++)
++            ITypedEventHandler_IMemoryBufferReference_IInspectable_Release( impl->handlers[i].handler );
++        IMemoryBuffer_Release( &impl->buffer->IMemoryBuffer_iface );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI reference_GetIids( IMemoryBufferReference *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI reference_GetRuntimeClassName( IMemoryBufferReference *iface, HSTRING *name )
++{
++    return create_class_name( L"Windows.Foundation.IMemoryBufferReference", name );
++}
++
++static HRESULT WINAPI reference_GetTrustLevel( IMemoryBufferReference *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI reference_get_Capacity( IMemoryBufferReference *iface, UINT32 *value )
++{
++    struct buffer_reference *impl = impl_from_IMemoryBufferReference( iface );
++    *value = impl->closed ? 0 : impl->buffer->capacity;
++    return S_OK;
++}
++
++static HRESULT WINAPI reference_add_Closed( IMemoryBufferReference *iface, ITypedEventHandler_IMemoryBufferReference_IInspectable *handler,
++                                            EventRegistrationToken *token )
++{
++    struct buffer_reference *impl = impl_from_IMemoryBufferReference( iface );
++    HRESULT hr = S_OK;
++
++    if (!handler || !token) return E_INVALIDARG;
++    EnterCriticalSection( &impl->buffer->cs );
++    if (impl->handler_count == ARRAY_SIZE(impl->handlers)) hr = E_OUTOFMEMORY;
++    else
++    {
++        ITypedEventHandler_IMemoryBufferReference_IInspectable_AddRef( handler );
++        impl->handlers[impl->handler_count].handler = handler;
++        impl->handlers[impl->handler_count++].token = token->value = ++impl->next_token;
++    }
++    LeaveCriticalSection( &impl->buffer->cs );
++    return hr;
++}
++
++static HRESULT WINAPI reference_remove_Closed( IMemoryBufferReference *iface, EventRegistrationToken token )
++{
++    struct buffer_reference *impl = impl_from_IMemoryBufferReference( iface );
++    ITypedEventHandler_IMemoryBufferReference_IInspectable *removed = NULL;
++    UINT32 i;
++
++    EnterCriticalSection( &impl->buffer->cs );
++    for (i = 0; i < impl->handler_count; i++)
++    {
++        if (impl->handlers[i].token != token.value) continue;
++        removed = impl->handlers[i].handler;
++        memmove( &impl->handlers[i], &impl->handlers[i + 1], (impl->handler_count - i - 1) * sizeof(impl->handlers[0]) );
++        impl->handler_count--;
++        break;
++    }
++    LeaveCriticalSection( &impl->buffer->cs );
++    if (removed) ITypedEventHandler_IMemoryBufferReference_IInspectable_Release( removed );
++    return S_OK;
++}
++
++static const IMemoryBufferReferenceVtbl reference_vtbl =
++{
++    reference_QueryInterface, reference_AddRef, reference_Release,
++    reference_GetIids, reference_GetRuntimeClassName, reference_GetTrustLevel,
++    reference_get_Capacity, reference_add_Closed, reference_remove_Closed,
++};
++
++/* the reference raises Closed once, then has no bytes */
++static void reference_close( struct buffer_reference *ref )
++{
++    ITypedEventHandler_IMemoryBufferReference_IInspectable *handlers[ARRAY_SIZE(ref->handlers)];
++    UINT32 i, count;
++
++    EnterCriticalSection( &ref->buffer->cs );
++    if (ref->closed)
++    {
++        LeaveCriticalSection( &ref->buffer->cs );
++        return;
++    }
++    ref->closed = TRUE;
++    list_remove( &ref->entry );
++    for (i = 0, count = ref->handler_count; i < count; i++)
++        ITypedEventHandler_IMemoryBufferReference_IInspectable_AddRef( (handlers[i] = ref->handlers[i].handler) );
++    LeaveCriticalSection( &ref->buffer->cs );
++    for (i = 0; i < count; i++)
++    {
++        ITypedEventHandler_IMemoryBufferReference_IInspectable_Invoke( handlers[i], &ref->IMemoryBufferReference_iface, NULL );
++        ITypedEventHandler_IMemoryBufferReference_IInspectable_Release( handlers[i] );
++    }
++}
++
++DEFINE_IINSPECTABLE_( reference_closable, IClosable, struct buffer_reference, reference_from_IClosable, IClosable_iface, &impl->IMemoryBufferReference_iface )
++
++static HRESULT WINAPI reference_closable_Close( IClosable *iface )
++{
++    TRACE( "iface %p.\n", iface );
++    reference_close( reference_from_IClosable( iface ) );
++    return S_OK;
++}
++
++static const IClosableVtbl reference_closable_vtbl =
++{
++    reference_closable_QueryInterface, reference_closable_AddRef, reference_closable_Release,
++    reference_closable_GetIids, reference_closable_GetRuntimeClassName, reference_closable_GetTrustLevel,
++    reference_closable_Close,
++};
++
++static inline struct buffer_reference *impl_from_IMemoryBufferByteAccess( IMemoryBufferByteAccess *iface )
++{
++    return CONTAINING_RECORD( iface, struct buffer_reference, IMemoryBufferByteAccess_iface );
++}
++
++static HRESULT WINAPI reference_access_QueryInterface( IMemoryBufferByteAccess *iface, REFIID iid, void **out )
++{
++    return reference_QueryInterface( &impl_from_IMemoryBufferByteAccess( iface )->IMemoryBufferReference_iface, iid, out );
++}
++
++static ULONG WINAPI reference_access_AddRef( IMemoryBufferByteAccess *iface )
++{
++    return reference_AddRef( &impl_from_IMemoryBufferByteAccess( iface )->IMemoryBufferReference_iface );
++}
++
++static ULONG WINAPI reference_access_Release( IMemoryBufferByteAccess *iface )
++{
++    return reference_Release( &impl_from_IMemoryBufferByteAccess( iface )->IMemoryBufferReference_iface );
++}
++
++static HRESULT WINAPI reference_access_GetBuffer( IMemoryBufferByteAccess *iface, BYTE **value, UINT32 *capacity )
++{
++    struct buffer_reference *impl = impl_from_IMemoryBufferByteAccess( iface );
++
++    if (!value || !capacity) return E_POINTER;
++    if (impl->closed)
++    {
++        *value = NULL;
++        *capacity = 0;
++        return RO_E_CLOSED;
++    }
++    *value = impl->buffer->data;
++    *capacity = impl->buffer->capacity;
++    return S_OK;
++}
++
++static const struct IMemoryBufferByteAccessVtbl reference_access_vtbl =
++{
++    reference_access_QueryInterface, reference_access_AddRef, reference_access_Release, reference_access_GetBuffer,
++};
++
++struct memory_buffer_statics
++{
++    IActivationFactory IActivationFactory_iface;
++    IMemoryBufferFactory IMemoryBufferFactory_iface;
++};
++
++static inline struct memory_buffer_statics *memory_buffer_statics_from_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct memory_buffer_statics, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI memory_buffer_factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct memory_buffer_statics *impl = memory_buffer_statics_from_IActivationFactory( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++        *out = &impl->IActivationFactory_iface;
++    else if (IsEqualGUID( iid, &IID_IMemoryBufferFactory ))
++        *out = &impl->IMemoryBufferFactory_iface;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    return S_OK;
++}
++
++STATIC_FACTORY_UNKNOWN( memory_buffer_factory, IActivationFactory )
++
++static HRESULT WINAPI memory_buffer_factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name )
++{
++    return create_class_name( L"Windows.Foundation.MemoryBuffer", name );
++}
++
++static HRESULT WINAPI memory_buffer_factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    *instance = NULL;
++    return E_NOTIMPL;   /* only made with a capacity */
++}
++
++static const IActivationFactoryVtbl memory_buffer_factory_vtbl =
++{
++    memory_buffer_factory_QueryInterface, memory_buffer_factory_AddRef, memory_buffer_factory_Release,
++    memory_buffer_factory_GetIids, memory_buffer_factory_GetRuntimeClassName, memory_buffer_factory_GetTrustLevel,
++    memory_buffer_factory_ActivateInstance,
++};
++
++DEFINE_IINSPECTABLE( memory_buffer_create, IMemoryBufferFactory, struct memory_buffer_statics, IActivationFactory_iface )
++
++static HRESULT WINAPI memory_buffer_create_Create( IMemoryBufferFactory *iface, UINT32 capacity, IMemoryBuffer **value )
++{
++    struct memory_buffer *impl;
++
++    TRACE( "iface %p, capacity %u, value %p.\n", iface, capacity, value );
++    if (!value) return E_POINTER;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    if (capacity && !(impl->data = calloc( 1, capacity )))
++    {
++        free( impl );
++        return E_OUTOFMEMORY;
++    }
++    impl->IMemoryBuffer_iface.lpVtbl = &memory_buffer_vtbl;
++    impl->IClosable_iface.lpVtbl = &memory_buffer_closable_vtbl;
++    impl->ref = 1;
++    impl->capacity = capacity;
++    list_init( &impl->references );
++    InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
++    impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": memory_buffer.cs");
++    *value = &impl->IMemoryBuffer_iface;
++    return S_OK;
++}
++
++static const IMemoryBufferFactoryVtbl memory_buffer_create_vtbl =
++{
++    memory_buffer_create_QueryInterface, memory_buffer_create_AddRef, memory_buffer_create_Release,
++    memory_buffer_create_GetIids, memory_buffer_create_GetRuntimeClassName, memory_buffer_create_GetTrustLevel,
++    memory_buffer_create_Create,
++};
++
++static struct memory_buffer_statics memory_buffer_statics = { {&memory_buffer_factory_vtbl}, {&memory_buffer_create_vtbl} };
++IActivationFactory *memory_buffer_factory = &memory_buffer_statics.IActivationFactory_iface;
++
++/* ---- GuidHelper ---- */
++
++static const GUID IID_IGuidHelperStatics = {0x59c7966b, 0xae52, 0x5283, {0xad, 0x7f, 0xa1, 0xb9, 0xe9, 0x67, 0x8a, 0xdd}};
++
++struct guid_helper_statics
++{
++    IActivationFactory IActivationFactory_iface;
++    const void *const *IGuidHelperStatics_vtbl;
++};
++
++static struct guid_helper_statics guid_helper_statics;
++
++static HRESULT WINAPI guid_factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++        *out = &guid_helper_statics.IActivationFactory_iface;
++    else if (IsEqualGUID( iid, &IID_IGuidHelperStatics ))
++        *out = &guid_helper_statics.IGuidHelperStatics_vtbl;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    return S_OK;
++}
++
++STATIC_FACTORY_UNKNOWN( guid_factory, IActivationFactory )
++
++static HRESULT WINAPI guid_factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name )
++{
++    return create_class_name( L"Windows.Foundation.GuidHelper", name );
++}
++
++static HRESULT WINAPI guid_factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    *instance = NULL;
++    return E_NOTIMPL;   /* static only */
++}
++
++static const IActivationFactoryVtbl guid_factory_vtbl =
++{
++    guid_factory_QueryInterface, guid_factory_AddRef, guid_factory_Release,
++    guid_factory_GetIids, guid_factory_GetRuntimeClassName, guid_factory_GetTrustLevel,
++    guid_factory_ActivateInstance,
++};
++
++static HRESULT WINAPI guid_statics_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    return guid_factory_QueryInterface( &guid_helper_statics.IActivationFactory_iface, iid, out );
++}
++static ULONG WINAPI guid_statics_AddRef( void *iface ) { return 2; }
++static ULONG WINAPI guid_statics_Release( void *iface ) { return 1; }
++static HRESULT WINAPI guid_statics_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI guid_statics_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    return create_class_name( L"Windows.Foundation.GuidHelper", name );
++}
++static HRESULT WINAPI guid_statics_GetTrustLevel( void *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI guid_statics_CreateNewGuid( void *iface, GUID *value )
++{
++    if (!value) return E_POINTER;
++    return CoCreateGuid( value );
++}
++
++static HRESULT WINAPI guid_statics_get_Empty( void *iface, GUID *value )
++{
++    if (!value) return E_POINTER;
++    memset( value, 0, sizeof(*value) );
++    return S_OK;
++}
++
++static HRESULT WINAPI guid_statics_Equals( void *iface, const GUID *target, const GUID *value, boolean *result )
++{
++    if (!target || !value || !result) return E_POINTER;
++    *result = IsEqualGUID( target, value );
++    return S_OK;
++}
++
++/* implements Windows.Foundation.IGuidHelperStatics */
++static const void *const guid_statics_vtbl[] =
++{
++    guid_statics_QueryInterface, guid_statics_AddRef, guid_statics_Release,
++    guid_statics_GetIids, guid_statics_GetRuntimeClassName, guid_statics_GetTrustLevel,
++    guid_statics_CreateNewGuid, guid_statics_get_Empty, guid_statics_Equals,
++};
++
++static struct guid_helper_statics guid_helper_statics = { {&guid_factory_vtbl}, guid_statics_vtbl };
++IActivationFactory *guid_helper_factory = &guid_helper_statics.IActivationFactory_iface;
+diff --git a/dlls/wintypes/main.c b/dlls/wintypes/main.c
+--- a/dlls/wintypes/main.c
++++ b/dlls/wintypes/main.c
+@@ -1988,6 +1988,14 @@
+         IActivationFactory_AddRef((*factory = &property_value_statics.IActivationFactory_iface));
+     if (!wcscmp(buffer, L"Windows.Foundation.Collections.PropertySet"))
+         IActivationFactory_AddRef((*factory = property_set_factory));
++    if (!wcscmp(buffer, L"Windows.Foundation.Collections.ValueSet"))
++        IActivationFactory_AddRef((*factory = value_set_factory));
++    if (!wcscmp(buffer, L"Windows.Foundation.Deferral"))
++        IActivationFactory_AddRef((*factory = deferral_factory));
++    if (!wcscmp(buffer, L"Windows.Foundation.MemoryBuffer"))
++        IActivationFactory_AddRef((*factory = memory_buffer_factory));
++    if (!wcscmp(buffer, L"Windows.Foundation.GuidHelper"))
++        IActivationFactory_AddRef((*factory = guid_helper_factory));
+     if (!wcscmp(buffer, L"Windows.Storage.Streams.Buffer"))
+         IActivationFactory_AddRef((*factory = buffer_activation_factory));
+     if (!wcscmp(buffer, L"Windows.Storage.Streams.DataReader"))
+diff --git a/dlls/wintypes/private.h b/dlls/wintypes/private.h
+--- a/dlls/wintypes/private.h
++++ b/dlls/wintypes/private.h
+@@ -24,6 +24,7 @@
+ #include "winbase.h"
+ #include "winstring.h"
+ #include "wine/debug.h"
++#include "wine/list.h"
+ #include "objbase.h"
+ 
+ #include "activation.h"
+@@ -54,6 +55,10 @@
+ extern IActivationFactory *data_reader_activation_factory;
+ extern IActivationFactory *buffer_activation_factory;
+ extern IActivationFactory *property_set_factory;
++extern IActivationFactory *value_set_factory;
++extern IActivationFactory *deferral_factory;
++extern IActivationFactory *memory_buffer_factory;
++extern IActivationFactory *guid_helper_factory;
+ 
+ #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
+     static inline impl_type *impl_from( iface_type *iface )                                        \
+diff --git a/dlls/wintypes/propertyset.c b/dlls/wintypes/propertyset.c
+--- a/dlls/wintypes/propertyset.c
++++ b/dlls/wintypes/propertyset.c
+@@ -31,9 +31,17 @@
+ {
+     IPropertySet IPropertySet_iface;
+     IObservableMap_HSTRING_IInspectable IObservableMap_HSTRING_IInspectable_iface;
++    IMap_HSTRING_IInspectable IMap_HSTRING_IInspectable_iface;
+     LONG ref;
+ 
+     IInspectable *map_inner;
++    IMap_HSTRING_IInspectable *map;    /* map_inner's, not referenced (it would reference us) */
++    const WCHAR *class_name;
++
++    CRITICAL_SECTION cs;
++    struct handler { IMapChangedEventHandler_HSTRING_IInspectable *handler; INT64 token; } *handlers;
++    UINT32 handler_count, handler_capacity;
++    INT64 next_token;
+ };
+ 
+ static inline struct propertyset *impl_from_IPropertySet( IPropertySet *iface )
+@@ -50,15 +58,15 @@
+     *out = NULL;
+     if (IsEqualGUID( iid, &IID_IUnknown ) ||
+         IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) ||
+         IsEqualGUID( iid, &IID_IPropertySet ))
+-    {
+         *out = iface;
+-        IUnknown_AddRef( (IUnknown *)*out );
+-        return S_OK;
+-    }
+     else if (IsEqualGUID( iid, &IID_IObservableMap_HSTRING_IInspectable ))
+-    {
+         *out = &impl->IObservableMap_HSTRING_IInspectable_iface;
++    else if (IsEqualGUID( iid, &IID_IMap_HSTRING_IInspectable ))
++        *out = &impl->IMap_HSTRING_IInspectable_iface;
++    if (*out)
++    {
+         IUnknown_AddRef( (IUnknown *)*out );
+         return S_OK;
+     }
+@@ -81,6 +89,7 @@
+ {
+     struct propertyset *impl = impl_from_IPropertySet( iface );
+     ULONG ref = InterlockedDecrement( &impl->ref );
++    UINT32 i;
+ 
+     TRACE( "iface %p decreasing refcount to %lu.\n", iface, ref );
+ 
+@@ -89,6 +98,10 @@
+         /* guard against re-entry if inner releases an outer iface */
+         InterlockedIncrement( &impl->ref );
+         IInspectable_Release( impl->map_inner );
++        for (i = 0; i < impl->handler_count; i++) IMapChangedEventHandler_HSTRING_IInspectable_Release( impl->handlers[i].handler );
++        free( impl->handlers );
++        impl->cs.DebugInfo->Spare[0] = 0;
++        DeleteCriticalSection( &impl->cs );
+         free( impl );
+     }
+ 
+@@ -103,14 +116,14 @@
+ 
+ static HRESULT STDMETHODCALLTYPE propertyset_GetRuntimeClassName( IPropertySet *iface, HSTRING *class_name )
+ {
+-    static const WCHAR name[] = L"Windows.Foundation.Collections.PropertySet";
+-    return WindowsCreateString( name, ARRAY_SIZE(name) - 1, class_name );
++    const WCHAR *name = impl_from_IPropertySet( iface )->class_name;
++    return WindowsCreateString( name, wcslen( name ), class_name );
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE propertyset_GetTrustLevel( IPropertySet *iface, TrustLevel *trust_level )
+ {
+-    FIXME( "(%p, %p) stub!\n", iface, trust_level );
+-    return E_NOTIMPL;
++    *trust_level = BaseTrust;
++    return S_OK;
+ }
+ 
+ static const IPropertySetVtbl propertyset_vtbl =
+@@ -125,20 +138,156 @@
+     propertyset_GetTrustLevel,
+ };
+ 
++/* ---- IMapChangedEventArgs<HSTRING> ---- */
++
++struct map_changed_args
++{
++    IMapChangedEventArgs_HSTRING IMapChangedEventArgs_HSTRING_iface;
++    LONG ref;
++    CollectionChange change;
++    HSTRING key;
++};
++
++static inline struct map_changed_args *impl_from_IMapChangedEventArgs_HSTRING( IMapChangedEventArgs_HSTRING *iface )
++{
++    return CONTAINING_RECORD( iface, struct map_changed_args, IMapChangedEventArgs_HSTRING_iface );
++}
++
++static HRESULT STDMETHODCALLTYPE args_QueryInterface( IMapChangedEventArgs_HSTRING *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IMapChangedEventArgs_HSTRING ))
++    {
++        IMapChangedEventArgs_HSTRING_AddRef( (*out = iface) );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG STDMETHODCALLTYPE args_AddRef( IMapChangedEventArgs_HSTRING *iface )
++{
++    return InterlockedIncrement( &impl_from_IMapChangedEventArgs_HSTRING( iface )->ref );
++}
++
++static ULONG STDMETHODCALLTYPE args_Release( IMapChangedEventArgs_HSTRING *iface )
++{
++    struct map_changed_args *impl = impl_from_IMapChangedEventArgs_HSTRING( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref)
++    {
++        WindowsDeleteString( impl->key );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT STDMETHODCALLTYPE args_GetIids( IMapChangedEventArgs_HSTRING *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT STDMETHODCALLTYPE args_GetRuntimeClassName( IMapChangedEventArgs_HSTRING *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT STDMETHODCALLTYPE args_GetTrustLevel( IMapChangedEventArgs_HSTRING *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT STDMETHODCALLTYPE args_get_CollectionChange( IMapChangedEventArgs_HSTRING *iface, CollectionChange *value )
++{
++    *value = impl_from_IMapChangedEventArgs_HSTRING( iface )->change;
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE args_get_Key( IMapChangedEventArgs_HSTRING *iface, HSTRING *value )
++{
++    return WindowsDuplicateString( impl_from_IMapChangedEventArgs_HSTRING( iface )->key, value );
++}
++
++static const IMapChangedEventArgs_HSTRINGVtbl args_vtbl =
++{
++    args_QueryInterface, args_AddRef, args_Release, args_GetIids, args_GetRuntimeClassName, args_GetTrustLevel,
++    args_get_CollectionChange, args_get_Key,
++};
++
++/* calls the MapChanged handlers, outside the lock */
++static void raise_map_changed( struct propertyset *impl, CollectionChange change, HSTRING key )
++{
++    IMapChangedEventHandler_HSTRING_IInspectable **handlers;
++    struct map_changed_args *args;
++    UINT32 i, count;
++
++    EnterCriticalSection( &impl->cs );
++    if (!(count = impl->handler_count) || !(handlers = malloc( count * sizeof(*handlers) )))
++    {
++        LeaveCriticalSection( &impl->cs );
++        return;
++    }
++    for (i = 0; i < count; i++)
++        IMapChangedEventHandler_HSTRING_IInspectable_AddRef( (handlers[i] = impl->handlers[i].handler) );
++    LeaveCriticalSection( &impl->cs );
++
++    if ((args = calloc( 1, sizeof(*args) )))
++    {
++        args->IMapChangedEventArgs_HSTRING_iface.lpVtbl = &args_vtbl;
++        args->ref = 1;
++        args->change = change;
++        WindowsDuplicateString( key, &args->key );
++        for (i = 0; i < count; i++)
++            IMapChangedEventHandler_HSTRING_IInspectable_Invoke( handlers[i], &impl->IObservableMap_HSTRING_IInspectable_iface,
++                                                                 &args->IMapChangedEventArgs_HSTRING_iface );
++        IMapChangedEventArgs_HSTRING_Release( &args->IMapChangedEventArgs_HSTRING_iface );
++    }
++    for (i = 0; i < count; i++) IMapChangedEventHandler_HSTRING_IInspectable_Release( handlers[i] );
++    free( handlers );
++}
++
+ DEFINE_IINSPECTABLE( propertyset_IObservableMap, IObservableMap_HSTRING_IInspectable, struct propertyset, IPropertySet_iface );
+ 
+ static HRESULT STDMETHODCALLTYPE propertyset_IObservableMap_add_MapChanged( IObservableMap_HSTRING_IInspectable *iface,
+                                                                             IMapChangedEventHandler_HSTRING_IInspectable *handler,
+                                                                             EventRegistrationToken *token )
+ {
+-    FIXME( "(%p, %p, %p) stub!\n", iface, handler, token );
+-    return E_NOTIMPL;
++    struct propertyset *impl = impl_from_IObservableMap_HSTRING_IInspectable( iface );
++    HRESULT hr = S_OK;
++
++    TRACE( "(%p, %p, %p)\n", iface, handler, token );
++    if (!handler || !token) return E_INVALIDARG;
++    EnterCriticalSection( &impl->cs );
++    if (impl->handler_count == impl->handler_capacity)
++    {
++        UINT32 capacity = max( 4, impl->handler_capacity * 2 );
++        struct handler *handlers = realloc( impl->handlers, capacity * sizeof(*handlers) );
++        if (!handlers) hr = E_OUTOFMEMORY;
++        else
++        {
++            impl->handlers = handlers;
++            impl->handler_capacity = capacity;
++        }
++    }
++    if (SUCCEEDED(hr))
++    {
++        IMapChangedEventHandler_HSTRING_IInspectable_AddRef( handler );
++        impl->handlers[impl->handler_count].handler = handler;
++        impl->handlers[impl->handler_count].token = token->value = ++impl->next_token;
++        impl->handler_count++;
++    }
++    LeaveCriticalSection( &impl->cs );
++    return hr;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE propertyset_IObservableMap_remove_MapChanged( IObservableMap_HSTRING_IInspectable *iface, EventRegistrationToken token )
+ {
+-    FIXME( "(%p, %I64d) stub!\n", iface, token.value );
+-    return E_NOTIMPL;
++    struct propertyset *impl = impl_from_IObservableMap_HSTRING_IInspectable( iface );
++    IMapChangedEventHandler_HSTRING_IInspectable *removed = NULL;
++    UINT32 i;
++
++    TRACE( "(%p, %I64d)\n", iface, token.value );
++    EnterCriticalSection( &impl->cs );
++    for (i = 0; i < impl->handler_count; i++)
++    {
++        if (impl->handlers[i].token != token.value) continue;
++        removed = impl->handlers[i].handler;
++        memmove( &impl->handlers[i], &impl->handlers[i + 1], (impl->handler_count - i - 1) * sizeof(*impl->handlers) );
++        impl->handler_count--;
++        break;
++    }
++    LeaveCriticalSection( &impl->cs );
++    if (removed) IMapChangedEventHandler_HSTRING_IInspectable_Release( removed );
++    return S_OK;
+ }
+ 
+ const static IObservableMap_HSTRING_IInspectableVtbl propertyset_IObservableMap_vtbl =
+@@ -156,10 +305,82 @@
+     propertyset_IObservableMap_remove_MapChanged,
+ };
+ 
++/* ---- IMap<HSTRING, IInspectable *>: the inner map's, raising MapChanged ---- */
++
++DEFINE_IINSPECTABLE( propertyset_IMap, IMap_HSTRING_IInspectable, struct propertyset, IPropertySet_iface );
++
++static HRESULT STDMETHODCALLTYPE propertyset_IMap_Lookup( IMap_HSTRING_IInspectable *iface, HSTRING key, IInspectable **value )
++{
++    return IMap_HSTRING_IInspectable_Lookup( impl_from_IMap_HSTRING_IInspectable( iface )->map, key, value );
++}
++
++static HRESULT STDMETHODCALLTYPE propertyset_IMap_get_Size( IMap_HSTRING_IInspectable *iface, UINT32 *size )
++{
++    return IMap_HSTRING_IInspectable_get_Size( impl_from_IMap_HSTRING_IInspectable( iface )->map, size );
++}
++
++static HRESULT STDMETHODCALLTYPE propertyset_IMap_HasKey( IMap_HSTRING_IInspectable *iface, HSTRING key, boolean *found )
++{
++    return IMap_HSTRING_IInspectable_HasKey( impl_from_IMap_HSTRING_IInspectable( iface )->map, key, found );
++}
++
++static HRESULT STDMETHODCALLTYPE propertyset_IMap_GetView( IMap_HSTRING_IInspectable *iface, IMapView_HSTRING_IInspectable **view )
++{
++    return IMap_HSTRING_IInspectable_GetView( impl_from_IMap_HSTRING_IInspectable( iface )->map, view );
++}
++
++static HRESULT STDMETHODCALLTYPE propertyset_IMap_Insert( IMap_HSTRING_IInspectable *iface, HSTRING key, IInspectable *value, boolean *replaced )
++{
++    struct propertyset *impl = impl_from_IMap_HSTRING_IInspectable( iface );
++    HRESULT hr;
++
++    if (FAILED(hr = IMap_HSTRING_IInspectable_Insert( impl->map, key, value, replaced ))) return hr;
++    raise_map_changed( impl, *replaced ? CollectionChange_ItemChanged : CollectionChange_ItemInserted, key );
++    return hr;
++}
++
++static HRESULT STDMETHODCALLTYPE propertyset_IMap_Remove( IMap_HSTRING_IInspectable *iface, HSTRING key )
++{
++    struct propertyset *impl = impl_from_IMap_HSTRING_IInspectable( iface );
++    HRESULT hr;
++
++    if (FAILED(hr = IMap_HSTRING_IInspectable_Remove( impl->map, key ))) return hr;
++    raise_map_changed( impl, CollectionChange_ItemRemoved, key );
++    return hr;
++}
++
++static HRESULT STDMETHODCALLTYPE propertyset_IMap_Clear( IMap_HSTRING_IInspectable *iface )
++{
++    struct propertyset *impl = impl_from_IMap_HSTRING_IInspectable( iface );
++    HRESULT hr;
++
++    if (FAILED(hr = IMap_HSTRING_IInspectable_Clear( impl->map ))) return hr;
++    raise_map_changed( impl, CollectionChange_Reset, NULL );
++    return hr;
++}
++
++const static IMap_HSTRING_IInspectableVtbl propertyset_IMap_vtbl =
++{
++    propertyset_IMap_QueryInterface,
++    propertyset_IMap_AddRef,
++    propertyset_IMap_Release,
++    propertyset_IMap_GetIids,
++    propertyset_IMap_GetRuntimeClassName,
++    propertyset_IMap_GetTrustLevel,
++    propertyset_IMap_Lookup,
++    propertyset_IMap_get_Size,
++    propertyset_IMap_HasKey,
++    propertyset_IMap_GetView,
++    propertyset_IMap_Insert,
++    propertyset_IMap_Remove,
++    propertyset_IMap_Clear,
++};
++
+ struct propertyset_factory
+ {
+     IActivationFactory IActivationFactory_iface;
+     LONG ref;
++    const WCHAR *class_name;
+ };
+ 
+ static inline struct propertyset_factory *impl_from_IActivationFactory( IActivationFactory *iface )
+@@ -207,14 +428,14 @@
+ 
+ static HRESULT STDMETHODCALLTYPE factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *class_name )
+ {
+-    FIXME( "(%p, %p) stub!\n", iface, class_name );
+-    return E_NOTIMPL;
++    const WCHAR *name = impl_from_IActivationFactory( iface )->class_name;
++    return WindowsCreateString( name, wcslen( name ), class_name );
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *trust_level )
+ {
+-    FIXME( "(%p, %p) stub!\n", iface, trust_level );
+-    return E_NOTIMPL;
++    *trust_level = BaseTrust;
++    return S_OK;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
+@@ -239,13 +460,21 @@
+ 
+     impl->IPropertySet_iface.lpVtbl = &propertyset_vtbl;
+     impl->IObservableMap_HSTRING_IInspectable_iface.lpVtbl = &propertyset_IObservableMap_vtbl;
++    impl->IMap_HSTRING_IInspectable_iface.lpVtbl = &propertyset_IMap_vtbl;
+     impl->ref = 1;
++    impl->class_name = impl_from_IActivationFactory( iface )->class_name;
++    InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
++    impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": propertyset.cs");
+ 
+-    if (FAILED(hr = multi_threaded_map_create( &iids, (IInspectable *)&impl->IPropertySet_iface, &impl->map_inner )))
++    if (FAILED(hr = multi_threaded_map_create( &iids, (IInspectable *)&impl->IPropertySet_iface, &impl->map_inner )) ||
++        FAILED(hr = IInspectable_QueryInterface( impl->map_inner, &IID_IMap_HSTRING_IInspectable, (void **)&impl->map )))
+     {
++        if (impl->map_inner) IInspectable_Release( impl->map_inner );
++        DeleteCriticalSection( &impl->cs );
+         free( impl );
+         return hr;
+     }
++    IPropertySet_Release( &impl->IPropertySet_iface );   /* the inner map's QueryInterface referenced us */
+ 
+     *instance = (IInspectable *)&impl->IPropertySet_iface;
+     return S_OK;
+@@ -268,7 +497,17 @@
+ static struct propertyset_factory propertyset_factory =
+ {
+     {&propertyset_factory_vtbl},
+-    1
++    1,
++    L"Windows.Foundation.Collections.PropertySet",
++};
++
++/* a ValueSet is a PropertySet for values that can be sent to other apps */
++static struct propertyset_factory valueset_factory =
++{
++    {&propertyset_factory_vtbl},
++    1,
++    L"Windows.Foundation.Collections.ValueSet",
+ };
+ 
+ IActivationFactory *property_set_factory = &propertyset_factory.IActivationFactory_iface;
++IActivationFactory *value_set_factory = &valueset_factory.IActivationFactory_iface;
