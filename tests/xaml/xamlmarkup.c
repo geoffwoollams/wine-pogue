@@ -3201,6 +3201,74 @@ static void check_api_surface(void)
         IUnknown_Release((IUnknown *)factory);
     }
 
+    /* option objects apps fill in: FlyoutShowOptions' composable factory gives its default interface */
+    {
+        static const GUID IID_IFlyoutShowOptionsFactory_ = {0xce596f61,0x2eb4,0x5b4e,{0xaf,0x69,0xf9,0xaf,0x42,0x32,0x0e,0xee}};
+        IInspectable *inner = NULL;
+        IFlyoutShowOptions *options = NULL;
+        FlyoutPlacementMode placement = 0;
+
+        if ((factory = get_factory(L"Windows.UI.Xaml.Controls.Primitives.FlyoutShowOptions", &IID_IFlyoutShowOptionsFactory_)))
+        {
+            HRESULT (WINAPI *create)(void *, IInspectable *, IInspectable **, IFlyoutShowOptions **) = (*(void ***)factory)[6];
+            hr = create(factory, NULL, &inner, &options);
+            check(hr == S_OK && options, "IFlyoutShowOptionsFactory.CreateInstance, hr %#lx", hr);
+            if (options)
+            {
+                /* called as the IFlyoutShowOptions it is declared to be, as C++ does */
+                hr = IFlyoutShowOptions_put_Placement(options, FlyoutPlacementMode_Left);
+                IFlyoutShowOptions_get_Placement(options, &placement);
+                check(hr == S_OK && placement == FlyoutPlacementMode_Left, "its Placement is kept (%d)", placement);
+                IFlyoutShowOptions_Release(options);
+            }
+            IUnknown_Release((IUnknown *)factory);
+        }
+        if ((unk = (IUnknown *)activate(L"Windows.UI.Xaml.Navigation.FrameNavigationOptions"))) IUnknown_Release(unk);
+        if ((unk = (IUnknown *)activate(L"Windows.UI.Xaml.Input.FindNextElementOptions"))) IUnknown_Release(unk);
+    }
+
+    /* ElementSoundPlayer.State, new InputScopeName(value), VisualTreeHelper.GetOpenPopupsForXamlRoot */
+    {
+        static const GUID IID_IElementSoundPlayerStatics_ = {0x217a9004,0x981d,0x41c9,{0xb1,0x52,0xad,0xa9,0x11,0xa4,0xb1,0x3a}};
+        static const GUID IID_IInputScopeNameFactory_ = {0x4a40bb52,0x4bd7,0x4e54,{0x86,0x17,0x1c,0xda,0x8a,0x1e,0xda,0x7f}};
+        INT32 state = -1;
+        IInputScopeName *name = NULL;
+        InputScopeNameValue value = 0;
+        IVisualTreeHelperStatics3 *tree;
+        IVectorView_Popup *popups = NULL;
+        UINT32 size = 1;
+
+        if ((factory = get_factory(L"Windows.UI.Xaml.ElementSoundPlayer", &IID_IElementSoundPlayerStatics_)))
+        {
+            ((HRESULT (WINAPI *)(void *, INT32))(*(void ***)factory)[9])(factory, 1);   /* put_State(On) */
+            ((HRESULT (WINAPI *)(void *, INT32 *))(*(void ***)factory)[8])(factory, &state);
+            check(state == 1, "ElementSoundPlayer.State keeps On (%d)", state);
+            ((HRESULT (WINAPI *)(void *, INT32))(*(void ***)factory)[9])(factory, 0);
+            IUnknown_Release((IUnknown *)factory);
+        }
+        if ((factory = get_factory(L"Windows.UI.Xaml.Input.InputScopeName", &IID_IInputScopeNameFactory_)))
+        {
+            hr = ((HRESULT (WINAPI *)(void *, INT32, IInputScopeName **))(*(void ***)factory)[6])(factory,
+                    InputScopeNameValue_Number, &name);
+            check(hr == S_OK && name, "IInputScopeNameFactory.CreateInstance, hr %#lx", hr);
+            if (name)
+            {
+                IInputScopeName_get_NameValue(name, &value);
+                check(value == InputScopeNameValue_Number, "with its NameValue (%d)", value);
+                IInputScopeName_Release(name);
+            }
+            IUnknown_Release((IUnknown *)factory);
+        }
+        if ((tree = get_factory(L"Windows.UI.Xaml.Media.VisualTreeHelper", &IID_IVisualTreeHelperStatics3)))
+        {
+            hr = IVisualTreeHelperStatics3_GetOpenPopupsForXamlRoot(tree, NULL, &popups);
+            if (popups) IVectorView_Popup_get_Size(popups, &size);
+            check(hr == S_OK && popups && !size, "GetOpenPopupsForXamlRoot lists no popups, hr %#lx", hr);
+            if (popups) IVectorView_Popup_Release(popups);
+            IVisualTreeHelperStatics3_Release(tree);
+        }
+    }
+
     /* FrameworkElement.DataContextChanged */
     panel = activate(L"Windows.UI.Xaml.Controls.StackPanel");
     text = activate(L"Windows.UI.Xaml.Controls.TextBlock");
