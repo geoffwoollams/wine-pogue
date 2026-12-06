@@ -35,6 +35,11 @@ BODIES = {
     _BD + 'IBackgroundDownloaderStaticMethods_GetCurrentDownloadsForGroupAsync': '    return background_current_downloads( result );\n',
     _BD + 'IBackgroundDownloaderStaticMethods2_GetCurrentDownloadsForTransferGroupAsync':
         '    return background_current_downloads( result );\n',
+    'gen_Windows_UI_StartScreen_SecondaryTile_ISecondaryTileStatics_FindAllAsync': '    return secondary_tiles_none( result );\n',
+    'gen_Windows_UI_StartScreen_SecondaryTile_ISecondaryTileStatics_FindAllForApplicationAsync':
+        '    return secondary_tiles_none( result );\n',
+    'gen_Windows_UI_StartScreen_SecondaryTile_ISecondaryTileStatics_FindAllForPackageAsync':
+        '    return secondary_tiles_none( result );\n',
     'gen_Windows_UI_ViewManagement_ApplicationViewTransferContext_IApplicationViewTransferContextStatics_get_DataPackageFormatId':
         '    return WindowsCreateString( L"ApplicationViewTransferContext", 30, result );\n',
 }
@@ -441,6 +446,7 @@ extern HRESULT completed_bool_operation( BOOL result, void **out );   /* extende
 extern HRESULT completed_action( void **out );   /* current_app.c */
 extern HRESULT background_download_create( IInspectable *uri, IInspectable *file, IInspectable **result );   /* background_transfer.c */
 extern HRESULT background_current_downloads( IInspectable **result );
+extern HRESULT secondary_tiles_none( IInspectable **result );   /* launcher.c */
 
 #include "wine/debug.h"
 
