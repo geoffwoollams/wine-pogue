@@ -261,6 +261,8 @@ def main():
                 if direct and direct[0] == 'factory 0': unregistered, ours = ours_by_name[c], direct
             # a static Windows' DLL only answers on a XAML thread (RPC_E_WRONG_THREAD): unknown, not compared
             wrong_thread = {l.split(' = ')[0] for l in theirs if l.endswith(' = hr 0x8001010e')}
+            # a static that crashes Windows' DLL here (a service it calls isn't there): unknown, not compared
+            wrong_thread |= {l.split(' = ')[0] for l in theirs if ' = CRASH ' in l}
             theirs = [l for l in theirs if ' = ' not in l or l.split(' = ')[0] not in wrong_thread]
             got = {l.split(' = ')[0] for l in theirs if ' = ' in l}
             ours = [l for l in ours if ' = ' not in l or l.split(' = ')[0] in got]
