@@ -1,0 +1,957 @@
+Subject: windows.media.devices: Video recording to MP4 (H.264), with pause and resume
+
+Camera's shutter in video mode called StartRecordToStorageFileAsync, a stub, and showed
+VideoCaptureStartFailed. The camera's frames now go, as NV12, through Media
+Foundation's H.264 encoder MFT into the MPEG-4 media sink, on a worker thread, at a
+constant frame rate (the muxer times frames by it; a camera frame fills every slot until
+the next one, as cameras give fewer frames in the dark). StopRecordAsync drains the
+encoder and finalizes the file. PauseRecordAsync / ResumeRecordAsync leave frames and
+time out, and PauseRecordWithResultAsync / StopRecordWithResultAsync give the recorded
+duration. There is no sound yet. The photo objects get the free-threaded marshaler too,
+as the app passes these results between threads.
+diff --git a/dlls/windows.media.devices/capture.c b/dlls/windows.media.devices/capture.c
+--- a/dlls/windows.media.devices/capture.c
++++ b/dlls/windows.media.devices/capture.c
+@@ -342,6 +342,8 @@
+     UINT32 want_width, want_height;  /* the format the app chose */
+     BYTE *frame;                     /* newest frame, top-down BGRA */
+     UINT64 serial;
++    struct recorder *recorder;       /* a video recording (recording.c), under cs */
++    BOOL recorder_runs_camera;       /* the camera was started for it */
+ };
+ 
+ DEFINE_IINSPECTABLE( capture2, IMediaCapture2, struct media_capture, IMediaCapture_iface )
+@@ -414,6 +416,7 @@
+         }
+     }
+     impl->serial++;
++    if (impl->recorder) recorder_frame( impl->recorder, impl->frame, w );
+     LeaveCriticalSection( &impl->cs );
+ 
+     handlers_invoke( &impl->frame_handlers, &impl->cs, (IInspectable *)&impl->IMediaCapture_iface, NULL );
+@@ -623,8 +626,11 @@
+     return hr;
+ }
+ 
++static HRESULT stop_recording( struct media_capture *impl );
++
+ static void close_camera( struct media_capture *impl )
+ {
++    stop_recording( impl );
+     if (impl->control)
+     {
+         IMediaControl_Stop( impl->control );
+@@ -1662,16 +1668,32 @@
+     return add_effect( (IInspectable *)definition, (void **)value );
+ }
+ 
++static HRESULT pause_recording( struct media_capture *impl, BOOL pause )
++{
++    HRESULT hr = S_OK;
++
++    EnterCriticalSection( &impl->cs );
++    if (impl->recorder) recorder_pause( impl->recorder, pause );
++    else hr = HRESULT_FROM_WIN32( ERROR_INVALID_STATE );
++    LeaveCriticalSection( &impl->cs );
++    return hr;
++}
++
++/* the preview goes on either way (MediaCapturePauseBehavior only says whether the hardware may stop) */
+ static HRESULT WINAPI capture4_PauseRecordAsync( IMediaCapture4 *iface, MediaCapturePauseBehavior behavior, IAsyncAction **value )
+ {
+-    FIXME( "iface %p stub!\n", iface );
+-    return E_NOTIMPL;
++    struct media_capture *impl = impl_from_IMediaCapture4( iface );
++
++    TRACE( "iface %p, behavior %d, value %p.\n", iface, behavior, value );
++    return done_action( pause_recording( impl, TRUE ), value );
+ }
+ 
+ static HRESULT WINAPI capture4_ResumeRecordAsync( IMediaCapture4 *iface, IAsyncAction **value )
+ {
+-    FIXME( "iface %p stub!\n", iface );
+-    return E_NOTIMPL;
++    struct media_capture *impl = impl_from_IMediaCapture4( iface );
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++    return done_action( pause_recording( impl, FALSE ), value );
+ }
+ 
+ static HRESULT WINAPI capture4_GetPreviewFrameAsync( IMediaCapture4 *iface, __FIAsyncOperation_1_Windows__CMedia__CVideoFrame **value )
+@@ -1726,14 +1748,31 @@
+ 
+ static HRESULT WINAPI capture5_PauseRecordWithResultAsync( IMediaCapture5 *iface, MediaCapturePauseBehavior behavior, __FIAsyncOperation_1_Windows__CMedia__CCapture__CMediaCapturePauseResult **value )
+ {
+-    FIXME( "iface %p stub!\n", iface );
+-    return E_NOTIMPL;
++    struct media_capture *impl = impl_from_IMediaCapture5( iface );
++    LONGLONG duration = 0;
++    HRESULT hr;
++
++    TRACE( "iface %p, behavior %d, value %p.\n", iface, behavior, value );
++    if (SUCCEEDED(hr = pause_recording( impl, TRUE )))
++    {
++        EnterCriticalSection( &impl->cs );
++        if (impl->recorder) duration = recorder_duration( impl->recorder );
++        LeaveCriticalSection( &impl->cs );
++    }
++    return record_result_async( FALSE, hr, duration, (void **)value );
+ }
+ 
++static HRESULT stop_recording_duration( struct media_capture *impl, LONGLONG *duration );
++
+ static HRESULT WINAPI capture5_StopRecordWithResultAsync( IMediaCapture5 *iface, __FIAsyncOperation_1_Windows__CMedia__CCapture__CMediaCaptureStopResult **value )
+ {
+-    FIXME( "iface %p stub!\n", iface );
+-    return E_NOTIMPL;
++    struct media_capture *impl = impl_from_IMediaCapture5( iface );
++    LONGLONG duration = 0;
++    HRESULT hr;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++    hr = stop_recording_duration( impl, &duration );
++    return record_result_async( TRUE, hr, duration, (void **)value );
+ }
+ 
+ static HRESULT WINAPI capture5_get_FrameSources( IMediaCapture5 *iface, IInspectable **value )
+@@ -1854,10 +1893,94 @@
+ };
+ 
+ 
++/* ---- video recordings (recording.c) ---- */
++
++static HRESULT start_recording( struct media_capture *impl, IMediaEncodingProfile *profile, const WCHAR *path )
++{
++    UINT32 fps = 30, bitrate = 0, numerator = 0, denominator = 0;
++    IVideoEncodingProperties *video = NULL;
++    IAudioEncodingProperties *audio = NULL;
++    struct recorder *recorder;
++    IMediaRatio *ratio;
++    BOOL started = FALSE;
++    HRESULT hr;
++
++    if (!impl->initialized || !impl->control) return HRESULT_FROM_WIN32( ERROR_INVALID_STATE );
++    if (impl->recorder) return HRESULT_FROM_WIN32( ERROR_INVALID_STATE );
++    if (profile && SUCCEEDED(IMediaEncodingProfile_get_Video( profile, &video )) && video)
++    {
++        IVideoEncodingProperties_get_Bitrate( video, &bitrate );
++        if (SUCCEEDED(IVideoEncodingProperties_get_FrameRate( video, &ratio )) && ratio)
++        {
++            IMediaRatio_get_Numerator( ratio, &numerator );
++            IMediaRatio_get_Denominator( ratio, &denominator );
++            if (numerator && denominator) fps = min( 60, max( 1, numerator / denominator ) );
++            IMediaRatio_Release( ratio );
++        }
++        IVideoEncodingProperties_Release( video );
++    }
++    if (profile && SUCCEEDED(IMediaEncodingProfile_get_Audio( profile, &audio )) && audio)
++    {
++        FIXME( "no sound in the recording.\n" );
++        IAudioEncodingProperties_Release( audio );
++    }
++    /* the camera's own size: the frames aren't scaled */
++    if (!impl->previewing && !impl->streaming)
++    {
++        if (FAILED(hr = run_camera( impl ))) return hr;
++        started = TRUE;
++    }
++    if (FAILED(hr = recorder_start( path, impl->width, impl->height, fps, bitrate, &recorder )))
++    {
++        if (started) IMediaControl_Stop( impl->control );
++        return hr;
++    }
++    EnterCriticalSection( &impl->cs );
++    impl->recorder = recorder;
++    impl->recorder_runs_camera = started;
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT stop_recording_duration( struct media_capture *impl, LONGLONG *duration )
++{
++    struct recorder *recorder;
++    BOOL started;
++
++    EnterCriticalSection( &impl->cs );
++    recorder = impl->recorder;
++    if (recorder && duration) *duration = recorder_duration( recorder );
++    started = impl->recorder_runs_camera;
++    impl->recorder = NULL;
++    impl->recorder_runs_camera = FALSE;
++    LeaveCriticalSection( &impl->cs );
++    if (!recorder) return S_OK;
++    if (started && !impl->previewing && !impl->streaming && impl->control) IMediaControl_Stop( impl->control );
++    return recorder_stop( recorder );
++}
++
++static HRESULT stop_recording( struct media_capture *impl )
++{
++    return stop_recording_duration( impl, NULL );
++}
++
+ static HRESULT WINAPI capture_StartRecordToStorageFileAsync( IMediaCapture *iface, IMediaEncodingProfile *encodingProfile, IStorageFile *file, IAsyncAction **value )
+ {
+-    FIXME( "iface %p stub!\n", iface );
+-    return E_NOTIMPL;
++    struct media_capture *impl = impl_from_IMediaCapture( iface );
++    IStorageItem *item;
++    HSTRING path = NULL;
++    HRESULT hr;
++
++    TRACE( "iface %p, profile %p, file %p, value %p.\n", iface, encodingProfile, file, value );
++    if (!file || !value) return E_POINTER;
++    if (SUCCEEDED(hr = IStorageFile_QueryInterface( file, &IID_IStorageItem, (void **)&item )))
++    {
++        hr = IStorageItem_get_Path( item, &path );
++        IStorageItem_Release( item );
++    }
++    if (SUCCEEDED(hr)) hr = start_recording( impl, encodingProfile, WindowsGetStringRawBuffer( path, NULL ) );
++    WindowsDeleteString( path );
++    return done_action( hr, value );
+ }
+ 
+ static HRESULT WINAPI capture_StartRecordToStreamAsync( IMediaCapture *iface, IMediaEncodingProfile *encodingProfile, IRandomAccessStream *stream, IAsyncAction **value )
+@@ -1880,8 +2003,10 @@
+ 
+ static HRESULT WINAPI capture_StopRecordAsync( IMediaCapture *iface, IAsyncAction **value )
+ {
+-    FIXME( "iface %p stub!\n", iface );
+-    return E_NOTIMPL;
++    struct media_capture *impl = impl_from_IMediaCapture( iface );
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++    return done_action( stop_recording( impl ), value );
+ }
+ 
+ static HRESULT WINAPI capture_CapturePhotoToStorageFileAsync( IMediaCapture *iface, IImageEncodingProperties *type, IStorageFile *file, IAsyncAction **value )
+diff --git a/dlls/windows.media.devices/capture_private.h b/dlls/windows.media.devices/capture_private.h
+--- a/dlls/windows.media.devices/capture_private.h
++++ b/dlls/windows.media.devices/capture_private.h
+@@ -109,6 +109,14 @@
+                                 IAsyncAction **value );
+ extern HRESULT photo_to_file( IMediaCapture *capture, IImageEncodingProperties *type, IStorageFile *file,
+                               IAsyncAction **value );
++struct recorder;
++extern HRESULT recorder_start( const WCHAR *path, UINT32 width, UINT32 height, UINT32 fps, UINT32 bitrate,
++                               struct recorder **out );
++extern void recorder_frame( struct recorder *recorder, const BYTE *bgra, UINT32 frame_width );
++extern void recorder_pause( struct recorder *recorder, BOOL pause );
++extern LONGLONG recorder_duration( struct recorder *recorder );
++extern HRESULT record_result_async( BOOL stop, HRESULT error, LONGLONG duration, void **operation );
++extern HRESULT recorder_stop( struct recorder *recorder );
+ extern HRESULT low_lag_photo_create( IMediaCapture *capture, IImageEncodingProperties *type,
+                                      IAsyncOperation_LowLagPhotoCapture **value );
+ extern HRESULT empty_vector_create( const IID *view_iid, const IID *iterable_iid, void **out );
+diff --git a/dlls/windows.media.devices/Makefile.in b/dlls/windows.media.devices/Makefile.in
+--- a/dlls/windows.media.devices/Makefile.in
++++ b/dlls/windows.media.devices/Makefile.in
+@@ -1,5 +1,5 @@
+ MODULE = windows.media.devices.dll
+-IMPORTS = combase ole32 oleaut32 shcore mfuuid strmiids uuid
++IMPORTS = combase ole32 oleaut32 shcore mf mfplat mfuuid strmiids uuid
+ 
+ SOURCES = \
+ 	audio.c \
+@@ -10,6 +10,7 @@
+ 	frames.c \
+ 	image.c \
+ 	photo.c \
++	recording.c \
+ 	frames.idl \
+ 	classes.idl \
+ 	main.c
+diff --git a/dlls/windows.media.devices/photo.c b/dlls/windows.media.devices/photo.c
+--- a/dlls/windows.media.devices/photo.c
++++ b/dlls/windows.media.devices/photo.c
+@@ -239,6 +239,7 @@
+     IRandomAccessStream *stream;   /* an InMemoryRandomAccessStream holding the encoded photo */
+     struct photo photo;            /* its bytes, for clones */
+     HSTRING content_type;
++    IUnknown *marshal;             /* agile: the free-threaded marshaler */
+ };
+ 
+ static inline struct captured_frame *impl_from_ICapturedFrame( ICapturedFrame *iface )
+@@ -263,6 +264,7 @@
+     else if (IsEqualGUID( iid, &IID_IOutputStream )) *out = &impl->IOutputStream_iface;
+     else if (IsEqualGUID( iid, &IID_IClosable )) *out = &impl->IClosable_iface;
+     else if (IsEqualGUID( iid, &IID_IContentTypeProvider )) *out = &impl->IContentTypeProvider_iface;
++    else if (IsEqualGUID( iid, &IID_IMarshal ) && impl->marshal) return IUnknown_QueryInterface( impl->marshal, iid, out );
+     else
+     {
+         FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+@@ -287,6 +289,7 @@
+     {
+         IRandomAccessStream_Release( impl->stream );
+         WindowsDeleteString( impl->content_type );
++        if (impl->marshal) IUnknown_Release( impl->marshal );
+         free( impl->photo.data );
+         free( impl );
+     }
+@@ -563,6 +566,7 @@
+     }
+     impl->photo = *photo;
+     photo->data = NULL;
++    CoCreateFreeThreadedMarshaler( (IUnknown *)&impl->ICapturedFrame_iface, &impl->marshal );
+     *out = &impl->ICapturedFrame_iface;
+     return S_OK;
+ }
+@@ -574,6 +578,7 @@
+     ICapturedPhoto ICapturedPhoto_iface;
+     LONG ref;
+     ICapturedFrame *frame;
++    IUnknown *marshal;
+ };
+ 
+ static inline struct captured_photo *impl_from_ICapturedPhoto( ICapturedPhoto *iface )
+@@ -583,6 +588,9 @@
+ 
+ static HRESULT WINAPI captured_photo_QueryInterface( ICapturedPhoto *iface, REFIID iid, void **out )
+ {
++    struct captured_photo *impl = impl_from_ICapturedPhoto( iface );
++
++    if (IsEqualGUID( iid, &IID_IMarshal ) && impl->marshal) return IUnknown_QueryInterface( impl->marshal, iid, out );
+     if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
+         IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_ICapturedPhoto ))
+     {
+@@ -608,6 +616,7 @@
+     if (!ref)
+     {
+         ICapturedFrame_Release( impl->frame );
++        if (impl->marshal) IUnknown_Release( impl->marshal );
+         free( impl );
+     }
+     return ref;
+@@ -660,6 +669,7 @@
+     LONG ref;
+     IMediaCapture *capture;
+     IImageEncodingProperties *type;
++    IUnknown *marshal;
+ };
+ 
+ static inline struct low_lag *impl_from_ILowLagPhotoCapture( ILowLagPhotoCapture *iface )
+@@ -669,6 +679,9 @@
+ 
+ static HRESULT WINAPI low_lag_QueryInterface( ILowLagPhotoCapture *iface, REFIID iid, void **out )
+ {
++    struct low_lag *impl = impl_from_ILowLagPhotoCapture( iface );
++
++    if (IsEqualGUID( iid, &IID_IMarshal ) && impl->marshal) return IUnknown_QueryInterface( impl->marshal, iid, out );
+     if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
+         IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_ILowLagPhotoCapture ))
+     {
+@@ -695,6 +708,7 @@
+     {
+         IMediaCapture_Release( impl->capture );
+         if (impl->type) IImageEncodingProperties_Release( impl->type );
++        if (impl->marshal) IUnknown_Release( impl->marshal );
+         free( impl );
+     }
+     return ref;
+@@ -741,6 +755,7 @@
+             captured->ICapturedPhoto_iface.lpVtbl = &captured_photo_vtbl;
+             captured->ref = 1;
+             captured->frame = frame;
++            CoCreateFreeThreadedMarshaler( (IUnknown *)&captured->ICapturedPhoto_iface, &captured->marshal );
+         }
+     }
+     free( photo.data );
+@@ -774,6 +789,7 @@
+     impl->ref = 1;
+     IMediaCapture_AddRef( (impl->capture = capture) );
+     if ((impl->type = type)) IImageEncodingProperties_AddRef( type );
++    CoCreateFreeThreadedMarshaler( (IUnknown *)&impl->ILowLagPhotoCapture_iface, &impl->marshal );
+     hr = done_async_create( &IID_IAsyncOperation_LowLagPhotoCapture, TRUE, S_OK,
+                             (IUnknown *)&impl->ILowLagPhotoCapture_iface, (void **)value );
+     ILowLagPhotoCapture_Release( &impl->ILowLagPhotoCapture_iface );
+diff --git a/dlls/windows.media.devices/recording.c b/dlls/windows.media.devices/recording.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.media.devices/recording.c
+@@ -0,0 +1,587 @@
++/* Video recordings from a MediaCapture: H.264 in MP4 through Media Foundation
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "capture_private.h"
++#include "mfapi.h"
++#include "mfidl.h"
++#include "mferror.h"
++#include "mftransform.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(capture);
++
++/* The camera's frames (BGRA, from the sample grabber) are turned into NV12 and handed to a worker thread, which
++ * runs them through the H.264 encoder MFT (winegstreamer) and gives the encoded samples to the MPEG-4 media sink on
++ * a presentation clock of its own, at a constant frame rate. A frame that comes while the worker is busy replaces the
++ * one waiting. Stopping drains the encoder and finalizes the file. There is no sound yet. */
++
++struct recorder
++{
++    IMFAsyncCallback IMFAsyncCallback_iface;   /* the sink's BeginFinalize */
++    IMFTransform *encoder;
++    IMFMediaSink *sink;
++    IMFStreamSink *stream;
++    IMFPresentationClock *clock;
++    IMFByteStream *bytestream;
++    UINT32 width, height, output_size, fps;
++    LARGE_INTEGER start, frequency;
++    LONGLONG base;                /* the encoder's first output time (its outputs are offset) */
++    BOOL based;
++    UINT64 slot;                  /* the next frame's number: frames are 1 / fps apart */
++
++    CRITICAL_SECTION cs;
++    HANDLE thread, wake, finalized;
++    BYTE *nv12;                   /* the waiting frame */
++    LONGLONG nv12_time;
++    BOOL waiting, stopping;
++    BOOL paused;
++    LARGE_INTEGER paused_at;
++    IMFAsyncResult *finalize_result;
++    UINT64 frames;
++};
++
++static inline struct recorder *impl_from_IMFAsyncCallback( IMFAsyncCallback *iface )
++{
++    return CONTAINING_RECORD( iface, struct recorder, IMFAsyncCallback_iface );
++}
++
++static HRESULT WINAPI finalize_callback_QueryInterface( IMFAsyncCallback *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IMFAsyncCallback ))
++    {
++        *out = iface;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++/* the recorder lives until recorder_stop() returns, which waits for the callback */
++static ULONG WINAPI finalize_callback_AddRef( IMFAsyncCallback *iface ) { return 2; }
++static ULONG WINAPI finalize_callback_Release( IMFAsyncCallback *iface ) { return 1; }
++
++static HRESULT WINAPI finalize_callback_GetParameters( IMFAsyncCallback *iface, DWORD *flags, DWORD *queue )
++{
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI finalize_callback_Invoke( IMFAsyncCallback *iface, IMFAsyncResult *result )
++{
++    struct recorder *impl = impl_from_IMFAsyncCallback( iface );
++
++    IMFAsyncResult_AddRef( (impl->finalize_result = result) );
++    SetEvent( impl->finalized );
++    return S_OK;
++}
++
++static const IMFAsyncCallbackVtbl finalize_callback_vtbl =
++{
++    finalize_callback_QueryInterface, finalize_callback_AddRef, finalize_callback_Release,
++    finalize_callback_GetParameters, finalize_callback_Invoke,
++};
++
++static HRESULT set_size( IMFMediaType *type, const GUID *key, UINT32 high, UINT32 low )
++{
++    return IMFMediaType_SetUINT64( type, key, ((UINT64)high << 32) | low );
++}
++
++static HRESULT video_type( const GUID *subtype, UINT32 width, UINT32 height, UINT32 fps, UINT32 bitrate,
++                           IMFMediaType **out )
++{
++    IMFMediaType *type;
++    HRESULT hr;
++
++    if (FAILED(hr = MFCreateMediaType( &type ))) return hr;
++    IMFMediaType_SetGUID( type, &MF_MT_MAJOR_TYPE, &MFMediaType_Video );
++    IMFMediaType_SetGUID( type, &MF_MT_SUBTYPE, subtype );
++    set_size( type, &MF_MT_FRAME_SIZE, width, height );
++    set_size( type, &MF_MT_FRAME_RATE, fps, 1 );
++    set_size( type, &MF_MT_PIXEL_ASPECT_RATIO, 1, 1 );
++    IMFMediaType_SetUINT32( type, &MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive );
++    if (bitrate) IMFMediaType_SetUINT32( type, &MF_MT_AVG_BITRATE, bitrate );
++    *out = type;
++    return S_OK;
++}
++
++/* encoded samples to the sink, until the encoder wants more */
++static HRESULT write_output( struct recorder *impl )
++{
++    MFT_OUTPUT_DATA_BUFFER output;
++    IMFMediaBuffer *buffer;
++    IMFSample *sample;
++    LONGLONG time;
++    DWORD status;
++    HRESULT hr;
++
++    for (;;)
++    {
++        if (FAILED(hr = MFCreateMemoryBuffer( impl->output_size, &buffer ))) return hr;
++        if (FAILED(hr = MFCreateSample( &sample )))
++        {
++            IMFMediaBuffer_Release( buffer );
++            return hr;
++        }
++        IMFSample_AddBuffer( sample, buffer );
++        IMFMediaBuffer_Release( buffer );
++        memset( &output, 0, sizeof(output) );
++        output.pSample = sample;
++        hr = IMFTransform_ProcessOutput( impl->encoder, 0, 1, &output, &status );
++        if (output.pEvents) IMFCollection_Release( output.pEvents );
++        if (SUCCEEDED(hr) && SUCCEEDED(IMFSample_GetSampleTime( sample, &time )))
++        {
++            /* GStreamer's encoders start their times 1000 hours in */
++            if (!impl->based)
++            {
++                impl->base = time;
++                impl->based = TRUE;
++            }
++            IMFSample_SetSampleTime( sample, time - impl->base );
++            hr = IMFStreamSink_ProcessSample( impl->stream, sample );
++        }
++        IMFSample_Release( sample );
++        if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) return S_OK;
++        if (FAILED(hr))
++        {
++            WARN( "hr %#lx.\n", hr );
++            return hr;
++        }
++    }
++}
++
++static HRESULT encode_frame( struct recorder *impl, const BYTE *nv12 )
++{
++    LONGLONG duration = 10000000 / impl->fps;
++    UINT32 size = impl->width * impl->height * 3 / 2;
++    IMFMediaBuffer *buffer;
++    IMFSample *sample;
++    BYTE *data;
++    HRESULT hr;
++
++    if (FAILED(hr = MFCreateMemoryBuffer( size, &buffer ))) return hr;
++    if (SUCCEEDED(hr = IMFMediaBuffer_Lock( buffer, &data, NULL, NULL )))
++    {
++        memcpy( data, nv12, size );
++        IMFMediaBuffer_Unlock( buffer );
++        IMFMediaBuffer_SetCurrentLength( buffer, size );
++    }
++    if (SUCCEEDED(hr) && SUCCEEDED(hr = MFCreateSample( &sample )))
++    {
++        IMFSample_AddBuffer( sample, buffer );
++        IMFSample_SetSampleTime( sample, impl->slot * duration );
++        IMFSample_SetSampleDuration( sample, duration );
++        impl->slot++;
++        impl->frames++;
++        if (SUCCEEDED(hr = IMFTransform_ProcessInput( impl->encoder, 0, sample, 0 ))) hr = write_output( impl );
++        IMFSample_Release( sample );
++    }
++    IMFMediaBuffer_Release( buffer );
++    return hr;
++}
++
++static DWORD WINAPI recorder_thread( void *arg )
++{
++    struct recorder *impl = arg;
++    UINT32 size = impl->width * impl->height * 3 / 2;
++    LONGLONG time;
++    BYTE *frame;
++    BOOL stop;
++
++    SetThreadDescription( GetCurrentThread(), L"wine_media_capture_recorder" );
++    if (!(frame = malloc( size ))) return 0;
++    for (;;)
++    {
++        WaitForSingleObject( impl->wake, INFINITE );
++        EnterCriticalSection( &impl->cs );
++        stop = impl->stopping;
++        if (!impl->waiting)
++        {
++            LeaveCriticalSection( &impl->cs );
++            if (stop) break;
++            continue;
++        }
++        memcpy( frame, impl->nv12, size );
++        time = impl->nv12_time;
++        impl->waiting = FALSE;
++        LeaveCriticalSection( &impl->cs );
++        /* a constant frame rate, as the MP4 muxer times frames by it: a camera frame fills every slot until the
++         * next one (cameras give fewer frames in the dark), one that comes before its slot is dropped */
++        while (impl->slot * 10000000 / impl->fps <= time)
++            if (FAILED(encode_frame( impl, frame ))) break;
++        if (stop) break;
++    }
++    free( frame );
++    return 0;
++}
++
++/* BGRA (top-down, width x height of the camera) to the recorder's NV12 (BT.601, limited range) */
++static void bgra_to_nv12( const BYTE *bgra, UINT32 stride, BYTE *nv12, UINT32 width, UINT32 height )
++{
++    BYTE *uv = nv12 + width * height;
++    UINT32 x, y;
++
++    for (y = 0; y < height; y++)
++    {
++        const BYTE *src = bgra + y * stride;
++        BYTE *dst = nv12 + y * width;
++        for (x = 0; x < width; x++, src += 4)
++            dst[x] = (66 * src[2] + 129 * src[1] + 25 * src[0] + 128 + (16 << 8)) >> 8;
++    }
++    for (y = 0; y < height; y += 2)
++    {
++        const BYTE *row0 = bgra + y * stride, *row1 = row0 + stride;
++        BYTE *dst = uv + (y / 2) * width;
++        for (x = 0; x < width; x += 2, row0 += 8, row1 += 8)
++        {
++            int b = row0[0] + row0[4] + row1[0] + row1[4];
++            int g = row0[1] + row0[5] + row1[1] + row1[5];
++            int r = row0[2] + row0[6] + row1[2] + row1[6];
++            dst[x] = ((-38 * r - 74 * g + 112 * b + 512) >> 10) + 128;
++            dst[x + 1] = ((112 * r - 94 * g - 18 * b + 512) >> 10) + 128;
++        }
++    }
++}
++
++/* a frame from the camera (top-down BGRA, frame_width wide) */
++void recorder_frame( struct recorder *impl, const BYTE *bgra, UINT32 frame_width )
++{
++    LARGE_INTEGER now;
++
++    QueryPerformanceCounter( &now );
++    EnterCriticalSection( &impl->cs );
++    if (!impl->stopping && !impl->paused)
++    {
++        bgra_to_nv12( bgra, frame_width * 4, impl->nv12, impl->width, impl->height );
++        impl->nv12_time = (now.QuadPart - impl->start.QuadPart) * 10000000 / impl->frequency.QuadPart;
++        impl->waiting = TRUE;
++        SetEvent( impl->wake );
++    }
++    LeaveCriticalSection( &impl->cs );
++}
++
++static HRESULT create_encoder( struct recorder *impl, UINT32 bitrate, IMFMediaType **output_type )
++{
++    MFT_REGISTER_TYPE_INFO input = {MFMediaType_Video, MFVideoFormat_NV12}, output = {MFMediaType_Video, MFVideoFormat_H264};
++    MFT_OUTPUT_STREAM_INFO info;
++    IMFMediaType *in_type;
++    IMFActivate **activates;
++    UINT32 count = 0, i;
++    HRESULT hr;
++
++    if (FAILED(hr = MFTEnumEx( MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
++                               &input, &output, &activates, &count ))) return hr;
++    if (!count)
++    {
++        ERR( "no H.264 encoder (GStreamer's x264 or openh264 plugin).\n" );
++        return MF_E_TOPO_CODEC_NOT_FOUND;
++    }
++    hr = IMFActivate_ActivateObject( activates[0], &IID_IMFTransform, (void **)&impl->encoder );
++    for (i = 0; i < count; i++) IMFActivate_Release( activates[i] );
++    CoTaskMemFree( activates );
++    if (FAILED(hr)) return hr;
++
++    if (FAILED(hr = video_type( &MFVideoFormat_H264, impl->width, impl->height, impl->fps, bitrate, output_type )))
++        return hr;
++    if (FAILED(hr = IMFTransform_SetOutputType( impl->encoder, 0, *output_type, 0 ))) return hr;
++    if (FAILED(hr = video_type( &MFVideoFormat_NV12, impl->width, impl->height, impl->fps, 0, &in_type ))) return hr;
++    hr = IMFTransform_SetInputType( impl->encoder, 0, in_type, 0 );
++    IMFMediaType_Release( in_type );
++    if (FAILED(hr)) return hr;
++    if (FAILED(hr = IMFTransform_GetOutputStreamInfo( impl->encoder, 0, &info ))) return hr;
++    impl->output_size = max( info.cbSize, impl->width * impl->height * 3 / 2 );
++    IMFTransform_ProcessMessage( impl->encoder, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0 );
++    IMFTransform_ProcessMessage( impl->encoder, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0 );
++    return S_OK;
++}
++
++static HRESULT create_sink( struct recorder *impl, IMFMediaType *type )
++{
++    IMFPresentationTimeSource *source;
++    HRESULT hr;
++
++    if (FAILED(hr = MFCreateMPEG4MediaSink( impl->bytestream, type, NULL, &impl->sink ))) return hr;
++    if (FAILED(hr = MFCreatePresentationClock( &impl->clock ))) return hr;
++    if (FAILED(hr = MFCreateSystemTimeSource( &source ))) return hr;
++    hr = IMFPresentationClock_SetTimeSource( impl->clock, source );
++    IMFPresentationTimeSource_Release( source );
++    if (FAILED(hr)) return hr;
++    if (FAILED(hr = IMFMediaSink_SetPresentationClock( impl->sink, impl->clock ))) return hr;
++    if (FAILED(hr = IMFPresentationClock_Start( impl->clock, 0 ))) return hr;
++    return IMFMediaSink_GetStreamSinkByIndex( impl->sink, 0, &impl->stream );
++}
++
++static void recorder_free( struct recorder *impl )
++{
++    if (impl->stream) IMFStreamSink_Release( impl->stream );
++    if (impl->sink)
++    {
++        IMFMediaSink_Shutdown( impl->sink );
++        IMFMediaSink_Release( impl->sink );
++    }
++    if (impl->clock)
++    {
++        IMFPresentationClock_Stop( impl->clock );
++        IMFPresentationClock_Release( impl->clock );
++    }
++    if (impl->bytestream)
++    {
++        IMFByteStream_Close( impl->bytestream );
++        IMFByteStream_Release( impl->bytestream );
++    }
++    if (impl->encoder) IMFTransform_Release( impl->encoder );
++    if (impl->finalize_result) IMFAsyncResult_Release( impl->finalize_result );
++    if (impl->wake) CloseHandle( impl->wake );
++    if (impl->finalized) CloseHandle( impl->finalized );
++    impl->cs.DebugInfo->Spare[0] = 0;
++    DeleteCriticalSection( &impl->cs );
++    free( impl->nv12 );
++    free( impl );
++    MFShutdown();
++}
++
++/* a recording of frames width x height (made even) to the MP4 file at path */
++HRESULT recorder_start( const WCHAR *path, UINT32 width, UINT32 height, UINT32 fps, UINT32 bitrate,
++                        struct recorder **out )
++{
++    IMFMediaType *type = NULL;
++    struct recorder *impl;
++    HRESULT hr;
++
++    if (FAILED(hr = MFStartup( MF_VERSION, MFSTARTUP_FULL ))) return hr;
++    if (!(impl = calloc( 1, sizeof(*impl) )))
++    {
++        MFShutdown();
++        return E_OUTOFMEMORY;
++    }
++    impl->IMFAsyncCallback_iface.lpVtbl = &finalize_callback_vtbl;
++    impl->width = width & ~1;
++    impl->height = height & ~1;
++    impl->fps = fps ? fps : 30;
++    if (!bitrate) bitrate = max( 1000000, impl->width * impl->height * impl->fps / 5 );
++    InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
++    impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": recorder.cs");
++    impl->wake = CreateEventW( NULL, FALSE, FALSE, NULL );
++    impl->finalized = CreateEventW( NULL, TRUE, FALSE, NULL );
++
++    if (!(impl->nv12 = malloc( impl->width * impl->height * 3 / 2 ))) hr = E_OUTOFMEMORY;
++    else if (SUCCEEDED(hr = create_encoder( impl, bitrate, &type )) &&
++             SUCCEEDED(hr = MFCreateFile( MF_ACCESSMODE_WRITE, MF_OPENMODE_DELETE_IF_EXIST, MF_FILEFLAGS_NONE, path,
++                                          &impl->bytestream )))
++        hr = create_sink( impl, type );
++    if (type) IMFMediaType_Release( type );
++    if (SUCCEEDED(hr) && !(impl->thread = CreateThread( NULL, 0, recorder_thread, impl, 0, NULL )))
++        hr = HRESULT_FROM_WIN32( GetLastError() );
++    if (FAILED(hr))
++    {
++        ERR( "could not record to %s: %#lx.\n", debugstr_w(path), hr );
++        recorder_free( impl );
++        return hr;
++    }
++    QueryPerformanceFrequency( &impl->frequency );
++    QueryPerformanceCounter( &impl->start );
++    TRACE( "recording %ux%u at %u fps, %u bit/s, to %s.\n", impl->width, impl->height, impl->fps, bitrate,
++           debugstr_w(path) );
++    *out = impl;
++    return S_OK;
++}
++
++/* while paused, frames are left out and the time stands still */
++void recorder_pause( struct recorder *impl, BOOL pause )
++{
++    LARGE_INTEGER now;
++
++    QueryPerformanceCounter( &now );
++    EnterCriticalSection( &impl->cs );
++    if (pause && !impl->paused) impl->paused_at = now;
++    else if (!pause && impl->paused) impl->start.QuadPart += now.QuadPart - impl->paused_at.QuadPart;
++    impl->paused = pause;
++    LeaveCriticalSection( &impl->cs );
++}
++
++/* the last frames are encoded and the file finished; the recorder is freed */
++HRESULT recorder_stop( struct recorder *impl )
++{
++    IMFFinalizableMediaSink *finalizable;
++    HRESULT hr;
++
++    EnterCriticalSection( &impl->cs );
++    impl->stopping = TRUE;
++    SetEvent( impl->wake );
++    LeaveCriticalSection( &impl->cs );
++    WaitForSingleObject( impl->thread, INFINITE );
++    CloseHandle( impl->thread );
++
++    IMFTransform_ProcessMessage( impl->encoder, MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0 );
++    if (SUCCEEDED(hr = IMFTransform_ProcessMessage( impl->encoder, MFT_MESSAGE_COMMAND_DRAIN, 0 )))
++        write_output( impl );
++    if (SUCCEEDED(hr = IMFMediaSink_QueryInterface( impl->sink, &IID_IMFFinalizableMediaSink, (void **)&finalizable )))
++    {
++        if (SUCCEEDED(hr = IMFFinalizableMediaSink_BeginFinalize( finalizable, &impl->IMFAsyncCallback_iface, NULL )))
++        {
++            if (WaitForSingleObject( impl->finalized, 10000 )) hr = HRESULT_FROM_WIN32( ERROR_TIMEOUT );
++            else hr = IMFFinalizableMediaSink_EndFinalize( finalizable, impl->finalize_result );
++        }
++        IMFFinalizableMediaSink_Release( finalizable );
++    }
++    TRACE( "%I64u frames, hr %#lx.\n", impl->frames, hr );
++    recorder_free( impl );
++    return hr;
++}
++
++/* the time recorded so far, pauses left out */
++LONGLONG recorder_duration( struct recorder *impl )
++{
++    LARGE_INTEGER now;
++    LONGLONG duration;
++
++    QueryPerformanceCounter( &now );
++    EnterCriticalSection( &impl->cs );
++    if (impl->paused) now = impl->paused_at;
++    duration = (now.QuadPart - impl->start.QuadPart) * 10000000 / impl->frequency.QuadPart;
++    LeaveCriticalSection( &impl->cs );
++    return duration;
++}
++
++/* ---- MediaCapturePauseResult and MediaCaptureStopResult, which have the same interface ---- */
++
++struct record_result
++{
++    IMediaCapturePauseResult IMediaCapturePauseResult_iface;
++    IClosable IClosable_iface;
++    LONG ref;
++    BOOL stop;
++    LONGLONG duration;
++    IUnknown *marshal;            /* agile: the free-threaded marshaler (the app passes it between threads) */
++};
++
++static inline struct record_result *impl_from_IMediaCapturePauseResult( IMediaCapturePauseResult *iface )
++{
++    return CONTAINING_RECORD( iface, struct record_result, IMediaCapturePauseResult_iface );
++}
++
++static HRESULT WINAPI record_result_QueryInterface( IMediaCapturePauseResult *iface, REFIID iid, void **out )
++{
++    struct record_result *impl = impl_from_IMediaCapturePauseResult( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, impl->stop ? &IID_IMediaCaptureStopResult : &IID_IMediaCapturePauseResult ))
++        *out = &impl->IMediaCapturePauseResult_iface;
++    else if (IsEqualGUID( iid, &IID_IClosable )) *out = &impl->IClosable_iface;
++    else if (IsEqualGUID( iid, &IID_IMarshal ) && impl->marshal) return IUnknown_QueryInterface( impl->marshal, iid, out );
++    else
++    {
++        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IInspectable_AddRef( (IInspectable *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI record_result_AddRef( IMediaCapturePauseResult *iface )
++{
++    return InterlockedIncrement( &impl_from_IMediaCapturePauseResult( iface )->ref );
++}
++
++static ULONG WINAPI record_result_Release( IMediaCapturePauseResult *iface )
++{
++    struct record_result *impl = impl_from_IMediaCapturePauseResult( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref)
++    {
++        if (impl->marshal) IUnknown_Release( impl->marshal );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI record_result_GetIids( IMediaCapturePauseResult *iface, ULONG *count, IID **iids )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI record_result_GetRuntimeClassName( IMediaCapturePauseResult *iface, HSTRING *name )
++{
++    struct record_result *impl = impl_from_IMediaCapturePauseResult( iface );
++    const WCHAR *class_name = impl->stop ? L"Windows.Media.Capture.MediaCaptureStopResult"
++                                         : L"Windows.Media.Capture.MediaCapturePauseResult";
++    return WindowsCreateString( class_name, wcslen( class_name ), name );
++}
++
++static HRESULT WINAPI record_result_GetTrustLevel( IMediaCapturePauseResult *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++/* no VideoFrame of the last frame (apps take it for a thumbnail when there is one) */
++static HRESULT WINAPI record_result_get_LastFrame( IMediaCapturePauseResult *iface, IVideoFrame **value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    *value = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI record_result_get_RecordDuration( IMediaCapturePauseResult *iface, TimeSpan *value )
++{
++    value->Duration = impl_from_IMediaCapturePauseResult( iface )->duration;
++    return S_OK;
++}
++
++static const struct IMediaCapturePauseResultVtbl record_result_vtbl =
++{
++    record_result_QueryInterface, record_result_AddRef, record_result_Release, record_result_GetIids,
++    record_result_GetRuntimeClassName, record_result_GetTrustLevel, record_result_get_LastFrame,
++    record_result_get_RecordDuration,
++};
++
++DEFINE_IINSPECTABLE( record_result_closable, IClosable, struct record_result, IMediaCapturePauseResult_iface )
++
++static HRESULT WINAPI record_result_closable_Close( IClosable *iface )
++{
++    return S_OK;
++}
++
++static const struct IClosableVtbl record_result_closable_vtbl =
++{
++    record_result_closable_QueryInterface, record_result_closable_AddRef, record_result_closable_Release,
++    record_result_closable_GetIids, record_result_closable_GetRuntimeClassName, record_result_closable_GetTrustLevel,
++    record_result_closable_Close,
++};
++
++/* a completed IAsyncOperation<MediaCapturePauseResult> or <MediaCaptureStopResult>, or the error */
++HRESULT record_result_async( BOOL stop, HRESULT error, LONGLONG duration, void **operation )
++{
++    const IID *iid = stop ? &IID_IAsyncOperation_MediaCaptureStopResult : &IID_IAsyncOperation_MediaCapturePauseResult;
++    struct record_result *impl = NULL;
++    HRESULT hr;
++
++    if (SUCCEEDED(error))
++    {
++        if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++        impl->IMediaCapturePauseResult_iface.lpVtbl = &record_result_vtbl;
++        impl->IClosable_iface.lpVtbl = &record_result_closable_vtbl;
++        impl->ref = 1;
++        impl->stop = stop;
++        impl->duration = duration;
++        CoCreateFreeThreadedMarshaler( (IUnknown *)&impl->IMediaCapturePauseResult_iface, &impl->marshal );
++    }
++    hr = done_async_create( iid, TRUE, error, impl ? (IUnknown *)&impl->IMediaCapturePauseResult_iface : NULL, operation );
++    if (impl) IMediaCapturePauseResult_Release( &impl->IMediaCapturePauseResult_iface );
++    return hr;
++}
