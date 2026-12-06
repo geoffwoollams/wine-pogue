@@ -1,0 +1,300 @@
+Subject: windows.ui.xaml: ContentPresenter.ContentTemplateSelector, templates as DependencyObjects, System.Type values from markup
+
+Camera's shutter button is a ContentPresenter whose template comes from the
+app's DataTemplateSelector, and its templates carry an attached
+DataTemplateEx.DataType (a System.Type) set in markup as "local:IScene".
+A ContentPresenter now asks its ContentTemplateSelector when it has no
+ContentTemplate; DataTemplates and ControlTemplates are DependencyObjects, so
+attached properties set on them reach the app; and a markup value for a
+System.Type or TypeName member is resolved through the page's xmlns prefixes
+and boxed as the TypeName the app's metadata provider gives (the
+assembly-qualified name .NET expects), as Windows does.
+diff --git a/dlls/windows.ui.xaml/presenter.c b/dlls/windows.ui.xaml/presenter.c
+--- a/dlls/windows.ui.xaml/presenter.c
++++ b/dlls/windows.ui.xaml/presenter.c
+@@ -208,9 +208,34 @@
+     return impl_from_element( element )->background != NULL || impl_from_element( element )->text != NULL;
+ }
+ 
++/* ContentTemplate, or what ContentTemplateSelector picks for the content (referenced), or NULL */
++static IDataTemplate *presenter_template( struct presenter *impl, IInspectable *value )
++{
++    struct bag_entry *e = element_bag_find( &impl->element, 121 );
++    IDataTemplateSelector *selector;
++    IDependencyObject *dobj = NULL;
++    IDataTemplate *template = NULL;
++
++    if (impl->content_template)
++    {
++        IDataTemplate_AddRef( impl->content_template );
++        return impl->content_template;
++    }
++    if (!value || !e || !e->p ||
++        FAILED(IUnknown_QueryInterface( (IUnknown *)e->p, &IID_IDataTemplateSelector, (void **)&selector )))
++        return NULL;
++    IInspectable_QueryInterface( impl->element.outer, &IID_IDependencyObject, (void **)&dobj );
++    if (FAILED(IDataTemplateSelector_SelectTemplate( selector, value, dobj, &template ))) template = NULL;
++    TRACE( "selector %p chose %p for %p.\n", selector, template, value );
++    if (dobj) IDependencyObject_Release( dobj );
++    IDataTemplateSelector_Release( selector );
++    return template;
++}
++
+ static void presenter_set_content( struct presenter *impl, IInspectable *value )
+ {
+     struct xaml_element *child = value ? element_from_object( value ) : NULL;
++    IDataTemplate *template;
+ 
+     if (impl->child && impl->child->parent == &impl->element) element_set_parent( impl->child, NULL );
+     if (impl->templated_child) IInspectable_Release( impl->templated_child );
+@@ -221,8 +246,10 @@
+     impl->child = NULL;
+     WindowsDeleteString( impl->text );
+     impl->text = NULL;
+-    if (!child && impl->content_template &&
+-        (impl->templated_child = template_load_content( (IInspectable *)impl->content_template )))
++    template = child ? NULL : presenter_template( impl, value );
++    if (template) impl->templated_child = template_load_content( (IInspectable *)template );
++    if (template) IDataTemplate_Release( template );
++    if (impl->templated_child)
+     {
+         /* ContentTemplate: the template's content shows the item, which is its DataContext; with no content the
+          * template still shows, with the DataContext it inherits */
+@@ -406,7 +433,19 @@
+ 
+ static HRESULT WINAPI content_presenter_put_ContentTemplateSelector(IContentPresenter *iface, __x_ABI_CWindows_CUI_CXaml_CControls_CIDataTemplateSelector *value)
+ {
+-    element_bag_put_object( &impl_from_IContentPresenter( iface )->element, 121, (IUnknown *)value );
++    struct presenter *impl = impl_from_IContentPresenter( iface );
++    IInspectable *content = impl->content;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++    element_bag_put_object( &impl->element, 121, (IUnknown *)value );
++    if (content && !impl->content_template)
++    {
++        /* the selector picks the content's template now */
++        IInspectable_AddRef( content );
++        presenter_set_content( impl, NULL );
++        presenter_set_content( impl, content );
++        IInspectable_Release( content );
++    }
+     return S_OK;
+ }
+ 
+diff --git a/dlls/windows.ui.xaml/xbf.c b/dlls/windows.ui.xaml/xbf.c
+--- a/dlls/windows.ui.xaml/xbf.c
++++ b/dlls/windows.ui.xaml/xbf.c
+@@ -106,6 +106,8 @@
+     UINT32 property_count;
+     UINT32 *xmlns;             /* URI string of each XML namespace */
+     UINT32 xmlns_count;
++    struct xbf_prefix { WCHAR *prefix; UINT32 xmlns; } *prefixes;   /* the prefixes the markup declares */
++    UINT32 prefix_count;
+     struct xbf_stream *streams;
+     UINT32 stream_count;
+     SIZE_T synth_size;
+@@ -190,6 +192,8 @@
+     free( xbf->types );
+     free( xbf->properties );
+     free( xbf->xmlns );
++    for (i = 0; i < xbf->prefix_count; i++) free( xbf->prefixes[i].prefix );
++    free( xbf->prefixes );
+     free( xbf->streams );
+     free( xbf->synth );
+     free( (void *)xbf->data );
+@@ -1116,6 +1120,42 @@
+  * (Paint 3D's merged dictionaries use App.xaml's ViewModelLocator, which the application gets only at the end) */
+ static struct writer *loading_writers;
+ 
++/* remember a prefix the markup declares (xmlns:local="using:Microsoft.CameraApp"), for type names in text */
++static void xbf_add_prefix( struct xbf *xbf, const WCHAR *prefix, UINT32 xmlns )
++{
++    struct xbf_prefix *grow;
++    UINT32 i;
++
++    if (!xbf || !prefix || !prefix[0] || xmlns >= xbf->xmlns_count) return;
++    for (i = 0; i < xbf->prefix_count; i++) if (!wcscmp( xbf->prefixes[i].prefix, prefix )) return;
++    if (!(grow = realloc( xbf->prefixes, (xbf->prefix_count + 1) * sizeof(*grow) ))) return;
++    xbf->prefixes = grow;
++    grow[xbf->prefix_count].prefix = wcsdup( prefix );
++    grow[xbf->prefix_count++].xmlns = xmlns;
++}
++
++/* "local:IScene" in the markup being loaded, a value for a property of type System.Type: the type's full name
++ * ("Microsoft.CameraApp.IScene"), by the prefix's "using:" namespace */
++BOOL markup_type_full_name( const WCHAR *text, WCHAR *out, SIZE_T len )
++{
++    struct xbf *xbf = loading_writers ? loading_writers->xbf : NULL;
++    const WCHAR *colon = wcschr( text, ':' ), *uri;
++    UINT32 i, index;
++
++    if (!colon || !xbf) return FALSE;
++    for (i = 0; i < xbf->prefix_count; i++)
++    {
++        if (wcslen( xbf->prefixes[i].prefix ) != colon - text || wcsncmp( xbf->prefixes[i].prefix, text, colon - text ))
++            continue;
++        if ((index = xbf->xmlns[xbf->prefixes[i].xmlns]) >= xbf->string_count) return FALSE;
++        uri = xbf->strings[index];
++        if (wcsncmp( uri, L"using:", 6 )) return FALSE;
++        swprintf( out, len, L"%s.%s", uri + 6, colon + 1 );
++        return TRUE;
++    }
++    return FALSE;
++}
++
+ static void register_name( struct writer *w, const WCHAR *name, IInspectable *object )
+ {
+     struct writer *owner = w->names_owner;
+@@ -2267,6 +2307,7 @@
+     IDataTemplate IDataTemplate_iface;
+     IFrameworkTemplate IFrameworkTemplate_iface;
+     IItemsPanelTemplate IItemsPanelTemplate_iface;
++    struct xaml_dobject dobject;   /* templates are DependencyObjects: apps attach their properties to them */
+     LONG ref;
+     WCHAR kind[32];      /* ControlTemplate, DataTemplate or ItemsPanelTemplate */
+     WCHAR target[96];
+@@ -2378,6 +2419,8 @@
+         *out = &impl->IItemsPanelTemplate_iface;
+     else if (IsEqualGUID( iid, &IID_IFrameworkTemplate ))
+         *out = &impl->IFrameworkTemplate_iface;
++    else if (IsEqualGUID( iid, &IID_IDependencyObject ))
++        *out = &impl->dobject.IDependencyObject_iface;
+     else
+     {
+         *out = NULL;
+@@ -2404,6 +2447,7 @@
+         if (impl->scope) IWeakReference_Release( impl->scope );
+         if (impl->dictionary) IWeakReference_Release( impl->dictionary );
+         if (impl->component) IWeakReference_Release( impl->component );
++        xaml_dobject_free( &impl->dobject );
+         free( impl );
+     }
+     return ref;
+@@ -2514,6 +2558,7 @@
+     impl->IDataTemplate_iface.lpVtbl = &data_template_vtbl;
+     impl->IFrameworkTemplate_iface.lpVtbl = &framework_template_vtbl;
+     impl->IItemsPanelTemplate_iface.lpVtbl = &items_panel_template_vtbl;
++    xaml_dobject_init( &impl->dobject, (IInspectable *)&impl->IControlTemplate_iface );
+     impl->ref = 1;
+     lstrcpyW( impl->kind, L"ControlTemplate" );
+     return (IInspectable *)&impl->IControlTemplate_iface;
+@@ -3495,12 +3540,16 @@
+         else bag_set( bag, prop->name, value );
+         return S_OK;
+     }
+-    if (template_from_object( target ))
++    if (template_from_object( target ) && (prop_is( prop, L"TargetType" ) || !prop->owner[0] ||
++                                           !wcscmp( prop->owner, L"FrameworkTemplate" ) ||
++                                           !wcscmp( prop->owner, L"DataTemplate" ) || !wcscmp( prop->owner, L"ControlTemplate" )))
+     {
+         if (prop_is( prop, L"TargetType" ) && value->kind == XV_STRING)
+             lstrcpynW( template_from_object( target )->target, wcsrchr( value->s, '.' ) ? wcsrchr( value->s, '.' ) + 1 : value->s, 96 );
+         return S_OK;
+     }
++    /* another class's attached property on a template (DataTemplateEx.DataType, Camera's template selector) is set
++     * on its DependencyObject below */
+     if (prop_is( prop, L"Template" ) && (element = element_from_object( target )))
+     {
+         if (precedence_skip( element, prop->name, mode )) return S_OK;
+@@ -5660,10 +5709,14 @@
+             break;
+         case NODE_ADD_NAMESPACE:
+         case NODE_PUSH_SCOPE_ADD_NAMESPACE:
+-            read_u16( &r );
+-            free( read_string( &r ) );
++        {
++            UINT16 xmlns = read_u16( &r );
++            WCHAR *prefix = read_string( &r );
++            xbf_add_prefix( w->xbf, prefix, xmlns );
++            free( prefix );
+             if (node == NODE_PUSH_SCOPE_ADD_NAMESPACE) scope_push( w, SCOPE_PLAIN );
+             break;
++        }
+         case NODE_PUSH_CONSTANT:
+             read_constant( &r, &value );
+             push( w, &value );
+@@ -5765,7 +5818,9 @@
+         case NODE_PUSH_SCOPE_GET_VALUE:
+             read_property( &r, &prop );
+             scope_push( w, SCOPE_GET_VALUE );
+-            push_object( w, get_property( top_object( w ), &prop ) );
++            object = get_property( top_object( w ), &prop );
++            TRACE( "get %s.%s -> %p.\n", debugstr_w(prop.owner), debugstr_w(prop.name), object );
++            push_object( w, object );
+             break;
+         case NODE_PUSH_SCOPE_CREATE_TYPE:
+         case NODE_CREATE_TYPE:
+diff --git a/dlls/windows.ui.xaml/binding.c b/dlls/windows.ui.xaml/binding.c
+--- a/dlls/windows.ui.xaml/binding.c
++++ b/dlls/windows.ui.xaml/binding.c
+@@ -501,7 +501,14 @@
+         if (end == start) break;
+         while (*end == ',' || *end == ' ') end++;
+     }
+-    if (!wcscmp( type, L"Windows.Foundation.Uri" ) || !wcscmp( type, L"System.Uri" ))
++    if (!wcscmp( type, L"System.Type" ) || !wcscmp( type, L"Windows.UI.Xaml.Interop.TypeName" ))
++    {
++        /* "local:IScene": the type of that name, as a TypeName (what a .NET System.Type marshals as) */
++        WCHAR full_name[256];
++        if (!markup_type_full_name( str, full_name, ARRAY_SIZE(full_name) )) lstrcpynW( full_name, str, ARRAY_SIZE(full_name) );
++        box_type_name( full_name, &result );
++    }
++    else if (!wcscmp( type, L"Windows.Foundation.Uri" ) || !wcscmp( type, L"System.Uri" ))
+     {
+         IUriRuntimeClassFactory *factory;
+         IUriRuntimeClass *uri = NULL;
+diff --git a/dlls/windows.ui.xaml/box.c b/dlls/windows.ui.xaml/box.c
+--- a/dlls/windows.ui.xaml/box.c
++++ b/dlls/windows.ui.xaml/box.c
+@@ -249,6 +249,39 @@
+                        sizeof(*value), out );
+ }
+ 
++/* IReference<TypeName>: Windows types are Metadata, an app's own (.NET) types Custom. The name's string stays for
++ * the box's life (boxes copy the struct as it is). */
++HRESULT box_type_name( const WCHAR *full_name, IInspectable **out )
++{
++    IXamlMetadataProvider *provider;
++    IXamlType *type = NULL;
++    TypeName value = {0};
++    HSTRING name;
++
++    /* an app's type: as its metadata names it (.NET wants its assembly-qualified name), as Windows does */
++    if (wcsncmp( full_name, L"Windows.", 8 ) && (provider = app_metadata_provider()))
++    {
++        if (SUCCEEDED(WindowsCreateString( full_name, wcslen( full_name ), &name )))
++        {
++            if (SUCCEEDED(IXamlMetadataProvider_GetXamlTypeByFullName( provider, name, &type )) && type)
++            {
++                if (FAILED(IXamlType_get_UnderlyingType( type, &value ))) memset( &value, 0, sizeof(value) );
++                IXamlType_Release( type );
++            }
++            WindowsDeleteString( name );
++        }
++        IXamlMetadataProvider_Release( provider );
++    }
++    if (!value.Name)
++    {
++        if (FAILED(WindowsCreateString( full_name, wcslen( full_name ), &value.Name ))) return E_OUTOFMEMORY;
++        value.Kind = !wcsncmp( full_name, L"Windows.", 8 ) ? TypeKind_Metadata : TypeKind_Custom;
++    }
++    TRACE( "%s -> %s, kind %d.\n", debugstr_w(full_name), debugstr_hstring(value.Name), value.Kind );
++    return box_create( "struct(Windows.UI.Xaml.Interop.TypeName;string;enum(Windows.UI.Xaml.Interop.TypeKind;i4))",
++                       L"Windows.UI.Xaml.Interop.TypeName", &value, sizeof(value), out );
++}
++
+ HRESULT box_corner_radius( const CornerRadius *value, IInspectable **out )
+ {
+     return box_create( "struct(Windows.UI.Xaml.CornerRadius;f8;f8;f8;f8)", L"Windows.UI.Xaml.CornerRadius", value,
+diff --git a/dlls/windows.ui.xaml/private.h b/dlls/windows.ui.xaml/private.h
+--- a/dlls/windows.ui.xaml/private.h
++++ b/dlls/windows.ui.xaml/private.h
+@@ -421,6 +421,8 @@
+ BOOL unbox_time_text( IInspectable *object, WCHAR *buf, SIZE_T len );
+ HRESULT dependency_object2_query( IDependencyObject *object, void **out );
+ HRESULT box_thickness( const Thickness *value, IInspectable **out );
++HRESULT box_type_name( const WCHAR *full_name, IInspectable **out );
++BOOL markup_type_full_name( const WCHAR *text, WCHAR *out, SIZE_T len );   /* xbf.c */
+ BOOL unbox_thickness( IInspectable *object, Thickness *value );
+ HRESULT box_corner_radius( const CornerRadius *value, IInspectable **out );
+ HRESULT box_color( const Color *value, IInspectable **out );
