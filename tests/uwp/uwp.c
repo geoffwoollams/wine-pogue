@@ -2637,6 +2637,81 @@ static void test_data_text(void)
     IUnknown_Release( (IUnknown *)reverse_factory );
 }
 
+/* Windows.System.Threading.Core: a preallocated work item, and a notifier on a named event */
+static LONG work_runs, signal_calls, signal_timeouts;
+static HANDLE signal_done;
+static HRESULT WINAPI core_handler_QueryInterface( IUnknown *iface, REFIID iid, void **out ) { *out = iface; return S_OK; }
+static ULONG WINAPI core_handler_AddRef( IUnknown *iface ) { return 2; }
+static ULONG WINAPI core_handler_Release( IUnknown *iface ) { return 1; }
+static HRESULT WINAPI work_handler_Invoke( IUnknown *iface, IInspectable *action ) { InterlockedIncrement( &work_runs ); return S_OK; }
+static HRESULT WINAPI signal_handler_Invoke( IUnknown *iface, IInspectable *notifier, boolean timed_out )
+{
+    InterlockedIncrement( timed_out ? &signal_timeouts : &signal_calls );
+    SetEvent( signal_done );
+    return S_OK;
+}
+static const void *work_handler_vtbl[] = { core_handler_QueryInterface, core_handler_AddRef, core_handler_Release, work_handler_Invoke };
+static const void *signal_handler_vtbl[] = { core_handler_QueryInterface, core_handler_AddRef, core_handler_Release, signal_handler_Invoke };
+static struct { const void **vtbl; } work_handler = { work_handler_vtbl }, signal_handler = { signal_handler_vtbl };
+
+static void test_threading_core(void)
+{
+    static const GUID IID_IPreallocatedWorkItemFactory_t = {0xe3d32b45,0xdfea,0x469b,{0x82,0xc5,0xf6,0xe3,0xce,0xfd,0xea,0xfb}};
+    static const GUID IID_ISignalNotifierStatics_t = {0x1c4e4566,0x8400,0x46d3,{0xa1,0x15,0x7d,0x0c,0x0d,0xfc,0x9f,0x62}};
+    typedef HRESULT (WINAPI *create_fn)(void *, void *, void **);
+    typedef HRESULT (WINAPI *run_fn)(void *, void **);
+    typedef HRESULT (WINAPI *attach_fn)(void *, HSTRING, void *, void **);
+    typedef HRESULT (WINAPI *attach_timeout_fn)(void *, HSTRING, void *, INT64, void **);
+    typedef HRESULT (WINAPI *call_fn)(void *);
+    void *items = factory( L"Windows.System.Threading.Core.PreallocatedWorkItem", &IID_IPreallocatedWorkItemFactory_t );
+    void *notifiers = factory( L"Windows.System.Threading.Core.SignalNotifier", &IID_ISignalNotifierStatics_t );
+    void *item = NULL, *action = NULL, *notifier = NULL;
+    HANDLE event = CreateEventW( NULL, FALSE, FALSE, L"uwp-test-signal" );
+    int i;
+
+    signal_done = CreateEventW( NULL, FALSE, FALSE, NULL );
+
+    /* a work item runs each time it is asked */
+    OK( VCALL( items, 6, create_fn, &work_handler, &item ) );
+    for (i = 0; item && i < 2; i++)
+    {
+        OK( VCALL( item, 6, run_fn, &action ) );
+        if (action) { OK( wait_async( action ) ); IUnknown_Release( (IUnknown *)action ); action = NULL; }
+    }
+    CHECK( work_runs == 2 );
+    if (item) IUnknown_Release( (IUnknown *)item );
+
+    /* a notifier fires once per Enable */
+    CHECK( VCALL( notifiers, 6, attach_fn, hs( L"uwp-test-no-such-event" ), &signal_handler, &notifier ) == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ) );
+    OK( VCALL( notifiers, 6, attach_fn, hs( L"uwp-test-signal" ), &signal_handler, &notifier ) );
+    if (notifier)
+    {
+        OK( ((call_fn)(*(void ***)notifier)[6])( notifier ) );
+        SetEvent( event );
+        CHECK( !WaitForSingleObject( signal_done, 5000 ) && signal_calls == 1 );
+        SetEvent( event );
+        CHECK( WaitForSingleObject( signal_done, 200 ) == WAIT_TIMEOUT && signal_calls == 1 );
+        OK( ((call_fn)(*(void ***)notifier)[6])( notifier ) );   /* still signalled: fires again */
+        CHECK( !WaitForSingleObject( signal_done, 5000 ) && signal_calls == 2 );
+        OK( ((call_fn)(*(void ***)notifier)[7])( notifier ) );   /* Terminate */
+        CHECK( ((call_fn)(*(void ***)notifier)[6])( notifier ) == RO_E_CLOSED );
+        IUnknown_Release( (IUnknown *)notifier ); notifier = NULL;
+    }
+    /* or when the wait times out (50 ms) */
+    OK( VCALL( notifiers, 7, attach_timeout_fn, hs( L"uwp-test-signal" ), &signal_handler, (INT64)500000, &notifier ) );
+    if (notifier)
+    {
+        OK( ((call_fn)(*(void ***)notifier)[6])( notifier ) );
+        CHECK( !WaitForSingleObject( signal_done, 5000 ) && signal_timeouts == 1 );
+        IUnknown_Release( (IUnknown *)notifier );
+    }
+
+    CloseHandle( event );
+    CloseHandle( signal_done );
+    IUnknown_Release( (IUnknown *)items );
+    IUnknown_Release( (IUnknown *)notifiers );
+}
+
 static void test_media_encoding_properties(void)
 {
     static const GUID IID_IVideoEncodingPropertiesStatics_t = {0x3ce14d44,0x1dc5,0x43db,{0x9f,0x38,0xeb,0xeb,0xf9,0x01,0x52,0xcb}};
@@ -4398,6 +4473,7 @@ int main( int argc, char **argv )
     printf( "crypto mac kdf\n" ); test_crypto_mac_kdf();
     printf( "number formatters\n" ); test_number_formatters();
     printf( "data text\n" ); test_data_text();
+    printf( "threading core\n" ); test_threading_core();
     printf( "xbox live gamer picture\n" ); test_xbl_gamerpic( dir );
     printf( "xaml statics\n" ); test_xaml_statics();
     printf( "character groupings\n" ); test_character_groupings();
