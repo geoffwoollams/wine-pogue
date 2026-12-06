@@ -174,6 +174,12 @@ def our_class_dlls():
     return found
 
 
+def copy_over(src, dst):
+    """copy a System32 file (read-only) over an earlier copy"""
+    if os.path.exists(dst): os.chmod(dst, 0o644)
+    shutil.copyfile(src, dst)
+
+
 def main():
     args, classes, out_dir, jobs = [], [], os.path.join(BUILD, 'compare', 'difftest'), 4
     it = iter(sys.argv[1:])
@@ -209,7 +215,7 @@ def main():
     for dll in dlls:
         src = os.path.join(system32, dll)
         # under its own name Wine would load its builtin of the same name instead
-        shutil.copy(src, os.path.join(drive, 'native', 'win-' + dll))
+        copy_over(src, os.path.join(drive, 'native', 'win-' + dll))
         names = classes or dll_classes(system32, dll, planner)
         plan = []
         for c in names: plan += planner.plan(c)
@@ -227,7 +233,7 @@ def main():
             key += ' h:' + ','.join(helpers)
             their_cwd = os.path.join(drive, 'helpers', dll)
             os.makedirs(their_cwd, exist_ok=True)
-            for h in helpers: shutil.copy(os.path.join(system32, h), os.path.join(their_cwd, h))
+            for h in helpers: copy_over(os.path.join(system32, h), os.path.join(their_cwd, h))
             shutil.copy(os.path.join(drive, exe_name), os.path.join(their_cwd, exe_name))
             their_env = dict(env, WINEDLLOVERRIDES=';'.join(h[:-4] + '=n' for h in helpers))
         their_plan = 'C:\\' + plan_name
