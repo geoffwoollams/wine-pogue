@@ -1,0 +1,358 @@
+#!/usr/bin/env python3
+"""Generate dlls/twinapi.appcore/statics_gen.c: WinRT classes that are only statics, answering "not available here".
+
+Usage: winrt-statics-gen.py WINDOWS.WINMD WINE_SOURCE_DIR [PREFIX_SYSTEM_REG] [--classes | --classes-idl] > statics_gen.c
+
+A class qualifies when an app can't make it (no constructors), only call its statics (Lamp.GetDefaultAsync,
+Battery.AggregateBattery, ImageScanner.FromIdAsync, BrightnessOverride.GetForCurrentView...), and nothing in the tree
+registers or implements it. Without it the app's first call fails with "class not registered"; with it, the call
+gets the answer of a PC without that hardware or service: no object (null), false, zero, an empty string, an
+operation that completes with one of these, an action that completes. Event handlers are accepted and never called.
+Methods whose answer can't be expressed that way (arrays, out parameters, operations with progress) are stubs.
+PREFIX_SYSTEM_REG (a prefix's system.reg) leaves out classes registered there by other DLLs.
+"""
+import importlib.util, os, re, sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+spec = importlib.util.spec_from_file_location('xgen', os.path.join(HERE, 'xaml-statics-gen.py'))
+xgen = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(xgen)
+attr_string = xgen.attr_string
+
+OWN = os.path.join('dlls', 'twinapi.appcore', 'statics_gen.c')
+MARKER = '/* statics-only classes, statics_gen.c */'
+INT32_LIKE = {'INT32', 'UINT32', 'INT16', 'UINT16', 'BYTE', 'INT8', 'WCHAR', 'boolean'}
+INT64_LIKE = {'INT64', 'UINT64'}
+
+
+class StaticsGen(xgen.Gen):
+    def __init__(self, winmd, tree, reg=None):
+        own = os.path.join(tree, OWN)
+        if os.path.exists(own): os.rename(own, own + '.old3')
+        try: super().__init__(winmd, tree)
+        finally:
+            if os.path.exists(own + '.old3'): os.rename(own + '.old3', own)
+        if reg:
+            for m in re.finditer(r'^\[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\([^\]\\]+)\]',
+                                 open(reg, errors='replace').read(), re.M):
+                self.registered.add(m.group(1))
+        idl = open(os.path.join(tree, 'dlls', 'twinapi.appcore', 'classes.idl')).read()
+        if MARKER in idl:
+            ns = None
+            for m in re.finditer(r'namespace\s+([\w.]+)\s*\{|runtimeclass\s+(\w+)\s*[;\n]', idl[idl.index(MARKER):]):
+                if m.group(1): ns = m.group(1)
+                else: self.registered.discard(ns + '.' + m.group(2))
+
+    def answer(self, m):
+        """the body of a static method, or None for a stub"""
+        if any(a[2] & 2 for a in m['args']) or any(a[1].kind in ('array', 'byref') for a in m['args']): return None
+        r = m['ret']
+        name = m['name']
+        if name.startswith('add_'): return '    result->value = 0;\n    return S_OK;\n'
+        if name.startswith('remove_'): return '    return S_OK;\n'
+        if r.kind == 'prim' and r.name == 'void': return '    return S_OK;\n'
+        if r.kind == 'array': return None
+        if r.kind == 'generic':
+            g = r.name
+            if g == 'Windows.Foundation.IAsyncOperation`1':
+                a = r.args[0]
+                if a.kind == 'prim' and a.name in INT32_LIKE or a.kind == 'named' and self.kind_of(a.name) == 'enum':
+                    return '    return completed_bool_operation( FALSE, (void **)result );\n'
+                if a.kind == 'prim' and a.name in INT64_LIKE:
+                    return '    return completed_int64_operation( 0, (void **)result );\n'
+                if a.kind == 'generic' or a.kind == 'named' and self.kind_of(a.name) in ('runtimeclass', 'interface') \
+                        or a.kind == 'prim' and a.name in ('HSTRING', 'IInspectable'):
+                    return '    return completed_ptr_operation( NULL, (void **)result );\n'
+                return None
+            return None   # with progress (another vtable), or a collection: Windows always gives one
+        if r.kind == 'named' and self.kind_of(r.name) in ('runtimeclass', 'interface', 'delegate') or \
+                r.kind == 'prim' and r.name == 'IInspectable':
+            if r.name.startswith('Windows.Foundation.IAsync'): pass
+            elif re.match(r'^(GetDefault|FromId)', name): return '    *result = NULL;\n    return S_OK;\n'   # no device
+            else: return None   # an object Windows always gives: null would only crash the app later
+        if r.kind == 'named' and r.name == 'Windows.Foundation.IAsyncAction':
+            return '    return completed_action( (void **)result );\n'
+        if r.kind == 'named' and r.name.startswith('Windows.Foundation.IAsync'): return None
+        return '    memset( result, 0, sizeof(*result) );\n    return S_OK;\n'
+
+    def classes(self):
+        out = []
+        for full, idx in sorted(self.w.types.items()):
+            if not full.startswith('Windows.') or full.startswith('Windows.UI.Xaml') or self.w.kind(idx) != 'runtimeclass':
+                continue
+            if full in self.registered: continue
+            if self.w.attr((0x02, idx + 1), 'ActivatableAttribute') or self.w.attr((0x02, idx + 1), 'ComposableAttribute'):
+                continue
+            statics, ok = [], True
+            for v in self.w.attr((0x02, idx + 1), 'StaticAttribute'):
+                try: f, _ = attr_string(v, 2)
+                except Exception: f = None
+                if not f or f not in self.w.types or self.w.kind(self.w.types[f]) != 'interface' or f in self.have_vtable:
+                    ok = False
+                    break
+                statics.append(f)
+            if ok and statics: out.append((full, statics))
+        return out
+
+    def run(self):
+        bodies, tables, classes = [], [], []
+        for full, statics in self.classes():
+            cname = full.replace('.', '_')
+            entries, real, stubs = [], 0, 0
+            class_bodies, class_tables, class_guids = [], [], {}
+            for s in statics:
+                short = s.rsplit('.', 1)[1]
+                self.short_used[short] += 1
+                iname = short if self.short_used[short] == 1 else '%s_%d' % (short, self.short_used[short])
+                fns = []
+                for m in self.w.methods(self.w.types[s]):
+                    name = m['name']
+                    if 'OverloadAttribute' in m['attrs']: name = attr_string(m['attrs']['OverloadAttribute'], 2)[0]
+                    fn = 'sgen_%s_%s_%s' % (cname, iname, name)
+                    fns.append(fn)
+                    ps = self.params(m)
+                    sig = 'static HRESULT WINAPI %s( void *iface%s )' % (fn, ''.join(', ' + p for p in ps))
+                    body = self.answer(m)
+                    if body and 'result' not in ''.join(ps) and 'result' in body: body = None
+                    if body:
+                        class_bodies.append('%s\n{\n    TRACE( "iface %%p: none here.\\n", iface );\n%s}\n' % (sig, body))
+                        real += 1
+                    else:
+                        class_bodies.append('%s\n{\n    FIXME( "iface %%p stub!\\n", iface );\n    return E_NOTIMPL;\n}\n' % sig)
+                        stubs += 1
+                class_guids['IID_' + iname] = self.w.guid(self.w.types[s])
+                class_tables.append('static void *sgen_%s_%s_vtbl[] =\n{\n    SGEN_IINSPECTABLE,\n%s\n};\n' % (
+                    cname, iname, ',\n'.join('    (void *)%s' % f for f in fns)))
+                entries.append((iname, cname))
+            if not real: continue
+            bodies.extend(class_bodies)
+            self.guids.update(class_guids)
+            tables.extend(class_tables)
+            classes.append((full, cname, entries))
+        return bodies, tables, classes
+
+
+HEADER = r'''/* Generated by scripts/winrt-statics-gen.py from Windows metadata: do not edit, run the script again.
+ *
+ * WinRT classes that are only statics (Lamp, Battery, ImageScanner, BrightnessOverride...), answering as a PC without
+ * that hardware or service would: no object, false, zero, an empty string, or an operation completed with one of these.
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+ */
+
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define COBJMACROS
+#include "windef.h"
+#include "winbase.h"
+#include "winstring.h"
+#include "objbase.h"
+#include "inspectable.h"
+#include "eventtoken.h"
+#include "activation.h"
+
+extern HRESULT completed_bool_operation( BOOL result, void **out );   /* extended_execution.c */
+extern HRESULT completed_ptr_operation( void *ptr, void **out );
+extern HRESULT completed_int64_operation( INT64 result, void **out );
+extern HRESULT completed_action( void **out );   /* current_app.c */
+
+#include "wine/debug.h"
+
+WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
+
+typedef struct { INT64 Duration; } gen_TimeSpan;
+'''
+
+RUNTIME = r'''
+struct sgen_class_iface
+{
+    const GUID *iid;
+    void **vtbl;
+};
+
+struct sgen_class
+{
+    const WCHAR *name;
+    UINT count;
+    const struct sgen_class_iface *ifaces;
+};
+
+struct sgen_factory;
+
+struct sgen_iface
+{
+    void **vtbl;
+    struct sgen_factory *factory;
+};
+
+struct sgen_factory
+{
+    IActivationFactory IActivationFactory_iface;
+    const struct sgen_class *cls;
+    struct sgen_iface ifaces[SGEN_MAX_IFACES];
+};
+
+static HRESULT WINAPI sgen_factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
+{
+    struct sgen_factory *impl = CONTAINING_RECORD( iface, struct sgen_factory, IActivationFactory_iface );
+    UINT i;
+
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
+        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
+    {
+        *out = iface;
+        return S_OK;
+    }
+    for (i = 0; i < impl->cls->count; i++)
+    {
+        if (!IsEqualGUID( iid, impl->cls->ifaces[i].iid )) continue;
+        *out = &impl->ifaces[i];
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI sgen_factory_AddRef( IActivationFactory *iface ) { return 2; }
+static ULONG WINAPI sgen_factory_Release( IActivationFactory *iface ) { return 1; }
+
+static HRESULT WINAPI sgen_factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids )
+{
+    *count = 0;
+    *iids = NULL;
+    return S_OK;
+}
+
+static HRESULT WINAPI sgen_factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name )
+{
+    struct sgen_factory *impl = CONTAINING_RECORD( iface, struct sgen_factory, IActivationFactory_iface );
+    return WindowsCreateString( impl->cls->name, wcslen( impl->cls->name ), name );
+}
+
+static HRESULT WINAPI sgen_factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level )
+{
+    *level = BaseTrust;
+    return S_OK;
+}
+
+static HRESULT WINAPI sgen_factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
+{
+    *instance = NULL;
+    return E_NOTIMPL;   /* statics only */
+}
+
+static const IActivationFactoryVtbl sgen_factory_vtbl =
+{
+    sgen_factory_QueryInterface, sgen_factory_AddRef, sgen_factory_Release, sgen_factory_GetIids,
+    sgen_factory_GetRuntimeClassName, sgen_factory_GetTrustLevel, sgen_factory_ActivateInstance,
+};
+
+static HRESULT WINAPI sgen_iface_QueryInterface( void *iface, REFIID iid, void **out )
+{
+    return sgen_factory_QueryInterface( &((struct sgen_iface *)iface)->factory->IActivationFactory_iface, iid, out );
+}
+static ULONG WINAPI sgen_iface_AddRef( void *iface ) { return 2; }
+static ULONG WINAPI sgen_iface_Release( void *iface ) { return 1; }
+static HRESULT WINAPI sgen_iface_GetIids( void *iface, ULONG *count, IID **iids )
+{
+    *count = 0;
+    *iids = NULL;
+    return S_OK;
+}
+static HRESULT WINAPI sgen_iface_GetRuntimeClassName( void *iface, HSTRING *name )
+{
+    return sgen_factory_GetRuntimeClassName( &((struct sgen_iface *)iface)->factory->IActivationFactory_iface, name );
+}
+static HRESULT WINAPI sgen_iface_GetTrustLevel( void *iface, TrustLevel *level )
+{
+    *level = BaseTrust;
+    return S_OK;
+}
+
+#define SGEN_IINSPECTABLE (void *)sgen_iface_QueryInterface, (void *)sgen_iface_AddRef, (void *)sgen_iface_Release, \
+    (void *)sgen_iface_GetIids, (void *)sgen_iface_GetRuntimeClassName, (void *)sgen_iface_GetTrustLevel
+'''
+
+TAIL = r'''
+static int __cdecl sgen_class_cmp( const void *key, const void *entry )
+{
+    return wcscmp( key, (*(const struct sgen_class *const *)entry)->name );
+}
+
+/* the factory of a statics-only class, or NULL */
+IActivationFactory *generated_statics_factory( const WCHAR *class_name )
+{
+    static struct sgen_factory *factories[ARRAY_SIZE(sgen_class_list)];
+    const struct sgen_class *const *found;
+    struct sgen_factory *impl;
+    UINT index, i;
+
+    if (!(found = bsearch( class_name, sgen_class_list, ARRAY_SIZE(sgen_class_list), sizeof(*sgen_class_list),
+                           sgen_class_cmp ))) return NULL;
+    index = found - sgen_class_list;
+    if ((impl = factories[index])) return &impl->IActivationFactory_iface;
+    if (!(impl = calloc( 1, sizeof(*impl) ))) return NULL;
+    impl->IActivationFactory_iface.lpVtbl = &sgen_factory_vtbl;
+    impl->cls = *found;
+    for (i = 0; i < impl->cls->count; i++)
+    {
+        impl->ifaces[i].vtbl = impl->cls->ifaces[i].vtbl;
+        impl->ifaces[i].factory = impl;
+    }
+    TRACE( "%s: no %s here, answered as such.\n", debugstr_w(class_name), debugstr_w(class_name) );
+    if (InterlockedCompareExchangePointer( (void **)&factories[index], impl, NULL ))
+    {
+        free( impl );
+        impl = factories[index];
+    }
+    return &impl->IActivationFactory_iface;
+}
+'''
+
+
+def main():
+    args = [a for a in sys.argv[1:] if not a.startswith('--')]
+    if len(args) < 2: sys.exit(__doc__)
+    g = StaticsGen(args[0], args[1], args[2] if len(args) > 2 else None)
+    bodies, tables, classes = g.run()
+    if '--classes' in sys.argv:
+        for c in classes: print(c[0])
+        return
+    if '--classes-idl' in sys.argv:
+        sys.stdout.write(MARKER + '\n' + xgen.classes_idl_section([c[0] for c in classes], os.path.join(args[1], 'include')))
+        return
+    out = [HEADER, g.struct_defs(), '']
+    for name, guid in g.guids.items(): out.append(xgen.guid_c(name, guid))
+    out.append('\n#define SGEN_MAX_IFACES %d' % max(len(c[2]) for c in classes))
+    out.append(RUNTIME)
+    out.extend(bodies)
+    out.extend(tables)
+    for full, cname, entries in classes:
+        out.append('static const struct sgen_class_iface sgen_%s_ifaces[] =\n{\n%s\n};' % (
+            cname, '\n'.join('    { &IID_%s, sgen_%s_%s_vtbl },' % (i, c, i) for i, c in entries)))
+        out.append('static const struct sgen_class sgen_%s_class = { L"%s", %d, sgen_%s_ifaces };\n' % (
+            cname, full, len(entries), cname))
+    out.append('static const struct sgen_class *const sgen_class_list[] =\n{')
+    for c in sorted(classes, key=lambda c: [ord(ch) for ch in c[0]]):
+        out.append('    &sgen_%s_class,' % c[1])
+    out.append('};')
+    out.append(TAIL)
+    sys.stdout.write('\n'.join(out).rstrip('\n') + '\n')
+
+
+if __name__ == '__main__':
+    main()
