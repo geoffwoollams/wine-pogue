@@ -56,6 +56,24 @@ def needs_stub(m):
     return not is_property(m) and answer_body(m) is None
 
 
+# property values a new object starts with on Windows (found with scripts/winrt-difftest.py), by class and property:
+# a C initializer for a value, the text for a string, the class to activate for an object
+DEFAULTS = {
+    'Windows.Media.Capture.CameraCaptureUI': {
+        'PhotoSettings': 'Windows.Media.Capture.CameraCaptureUIPhotoCaptureSettings',
+        'VideoSettings': 'Windows.Media.Capture.CameraCaptureUIVideoCaptureSettings'},
+    'Windows.Media.Capture.CameraCaptureUIPhotoCaptureSettings': {'AllowCropping': 'TRUE'},
+    'Windows.Media.Capture.CameraCaptureUIVideoCaptureSettings': {'AllowTrimming': 'TRUE'},
+    'Windows.Media.Core.FaceDetectionEffectDefinition': {
+        'ActivatableClassId': 'Windows.Media.Core.FaceDetectionEffect',
+        'Properties': 'Windows.Foundation.Collections.PropertySet',
+        'DetectionMode': '2'},
+}
+
+# classes apps can't create, made only as the value of another class's property (DEFAULTS)
+INTERNAL = {'Windows.Media.Capture.CameraCaptureUIPhotoCaptureSettings',
+            'Windows.Media.Capture.CameraCaptureUIVideoCaptureSettings'}
+
 # constructor arguments named differently from their property
 ARG_ALIASES = {'props': 'properties'}
 
@@ -69,9 +87,10 @@ class ObjGen(xgen.Gen):
         finally:
             if os.path.exists(own + '.old2'): os.rename(own + '.old2', own)
         if reg:
-            for m in re.finditer(r'^\[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\([^\]\\]+)\]',
-                                 open(reg, errors='replace').read(), re.M):
-                self.registered.add(m.group(1))
+            # by other DLLs: what twinapi.appcore registered comes from its classes.idl (or an older build)
+            for m in re.finditer(r'^\[Software\\\\Microsoft\\\\WindowsRuntime\\\\ActivatableClassId\\\\([^\]\\]+)\][^\[]*?'
+                                 r'"DllPath"="([^"]*)"', open(reg, errors='replace').read(), re.M):
+                if not m.group(2).lower().endswith('twinapi.appcore.dll'): self.registered.add(m.group(1))
         # the classes this script registered itself (its section of twinapi.appcore's classes.idl) are still its own
         idl = open(os.path.join(tree, 'dlls', 'twinapi.appcore', 'classes.idl')).read()
         if MARKER in idl:
@@ -130,7 +149,8 @@ class ObjGen(xgen.Gen):
                 if f and f in self.w.types and self.w.kind(self.w.types[f]) == 'interface' and f not in self.have_vtable:
                     self.static_ifaces.add(f)
                     factories.append(f)
-            if not [f for f in factories if f not in self.static_ifaces] and not self.default_constructible(idx): continue
+            if not [f for f in factories if f not in self.static_ifaces] and not self.default_constructible(idx) and \
+               full not in INTERNAL: continue
             ifaces, ok = [], True
             for iface, ii in self.w.ifaces[idx]:
                 t = self.w.typespec(iface)
@@ -156,6 +176,7 @@ class ObjGen(xgen.Gen):
         for full, ifaces, factories, default_ctor in self.classes():
             cname = full.replace('.', '_')
             props = {}   # name -> (index, kind, ctype)
+            auto_defaults = {}
             entries, real, stubs, class_bodies, class_tables, class_guids = [], 0, 0, [], [], {}
             for s, default, ms in ifaces:
                 short = s.rsplit('.', 1)[1]
@@ -190,12 +211,19 @@ class ObjGen(xgen.Gen):
                         continue
                     t = m['ret'] if op == 'get' else m['args'][0][1]
                     kind = self.prop_kind(t)
-                    if op == 'get' and t.kind == 'generic' and prop not in setters: kind = None   # an empty collection
+                    auto = None
+                    if op == 'get' and t.kind == 'generic' and prop not in setters:
+                        # an empty collection: a string map is a StringMap, whose default interface it is
+                        if t.name == 'Windows.Foundation.Collections.IMap`2' and \
+                           all(a.kind == 'prim' and a.name == 'HSTRING' for a in t.args):
+                            auto = 'Windows.Foundation.Collections.StringMap'
+                        else: kind = None
                     if kind is None:
                         class_bodies.append(stub)
                         stubs += 1
                         continue
                     if prop not in props: props[prop] = (len(props), kind, self.ctype(t))
+                    if auto: auto_defaults[prop] = auto
                     i, pkind, ct = props[prop]
                     if pkind != kind:
                         class_bodies.append(stub)
@@ -213,6 +241,9 @@ class ObjGen(xgen.Gen):
             # constructors with arguments: each argument goes to the property of the same name
             fentries = []
             lower = {k.lower(): k for k in props if not k.startswith('event:')}
+            # objects with nothing to read back (background triggers): the factories' arguments are only kept
+            # where a property has their name
+            marker = all(not ms for _, _, ms in ifaces)
             for f in factories:
                 short = f.rsplit('.', 1)[1]
                 self.short_used[short] += 1
@@ -236,14 +267,15 @@ class ObjGen(xgen.Gen):
                     sets = []
                     for an, at, af in m['args']:
                         key = lower.get(an.lower()) or lower.get(ARG_ALIASES.get(an.lower(), ''))
+                        if not key and marker: continue
                         kind = self.prop_kind(at) if at.kind != 'array' else None
                         if not key or kind is None or props[key][1] != kind or (kind == 'VAL' and self.ctype(at) != props[key][2]):
                             sets = None
                             break
                         i = props[key][0]
                         if kind == 'VAL': sets.append('    memcpy( impl->values[%d].bytes, &p_%s, sizeof(p_%s) );\n' % (i, an, an))
-                        elif kind == 'STR': sets.append('    WindowsDuplicateString( p_%s, &impl->values[%d].string );\n' % (an, i))
-                        else: sets.append('    if ((impl->values[%d].object = (IInspectable *)p_%s)) IInspectable_AddRef( impl->values[%d].object );\n' % (i, an, i))
+                        elif kind == 'STR': sets.append('    gen_put_string( &impl->values[%d].string, p_%s );\n' % (i, an))
+                        else: sets.append('    gen_put_object( &impl->values[%d].object, (IInspectable *)p_%s );\n' % (i, an))
                     if sets is None or m['ret'].kind == 'array':
                         class_bodies.append('%s\n{\n    FIXME( "iface %%p stub!\\n", iface );\n    return E_NOTIMPL;\n}\n' % sig)
                         stubs += 1
@@ -262,7 +294,21 @@ class ObjGen(xgen.Gen):
             self.guids.update(class_guids)
             tables.extend(class_tables)
             kinds = [k for _, (i, k, _) in sorted(props.items(), key=lambda x: x[1][0])]
-            classes.append((full, cname, entries, kinds, fentries, default_ctor))
+            defaults = []
+            for n, (prop, value) in enumerate(sorted(dict(auto_defaults, **DEFAULTS.get(full, {})).items())):
+                i, kind, ct = props[prop]
+                if kind == 'VAL':
+                    bodies.append('static const %s gen_%s_default%d = %s;' % (ct, cname, n, value))
+                    defaults.append('{ %d, &gen_%s_default%d, sizeof(gen_%s_default%d) }' % (i, cname, n, cname, n))
+                elif kind == 'OBJ' and value in INTERNAL:
+                    defaults.append('{ %d, NULL, 0, &gen_%s_class }' % (i, value.replace('.', '_')))
+                else:
+                    assert kind in ('STR', 'OBJ'), (full, prop)
+                    defaults.append('{ %d, L"%s", 0 }' % (i, value.replace('\\', '\\\\').replace('"', '\\"')))
+            if defaults:
+                tables.append('static const struct gen_default gen_%s_defaults[] =\n{\n%s\n};\n' % (
+                    cname, '\n'.join('    %s,' % d for d in defaults)))
+            classes.append((full, cname, entries, kinds, fentries, default_ctor, len(defaults)))
         return bodies, tables, classes
 
 
@@ -298,6 +344,7 @@ HEADER = r'''/* Generated by scripts/winrt-objects-gen.py from Windows metadata:
 #include "inspectable.h"
 #include "eventtoken.h"
 #include "activation.h"
+#include "roapi.h"
 
 extern HRESULT completed_bool_operation( BOOL result, void **out );   /* extended_execution.c */
 extern HRESULT background_download_create( IInspectable *uri, IInspectable *file, IInspectable **result );   /* background_transfer.c */
@@ -361,6 +408,17 @@ struct gen_class
     UINT factory_count;
     const struct gen_class_iface *factories;
     BOOL default_ctor;
+    UINT default_count;
+    const struct gen_default *defaults;
+};
+
+/* a property's value when the object is made, where Windows doesn't start it empty */
+struct gen_default
+{
+    UINT index;
+    const void *value;    /* GEN_VAL: the bytes; GEN_STR: the text; GEN_OBJ: the class to activate */
+    UINT size;
+    const struct gen_class *cls;   /* GEN_OBJ: a class of this file to make instead */
 };
 
 static HRESULT gen_create( const struct gen_class *cls, struct gen_object **out )
@@ -376,6 +434,30 @@ static HRESULT gen_create( const struct gen_class *cls, struct gen_object **out 
     {
         impl->ifaces[i].vtbl = cls->ifaces[i].vtbl;
         impl->ifaces[i].object = impl;
+    }
+    for (i = 0; i < cls->default_count; i++)
+    {
+        const struct gen_default *d = &cls->defaults[i];
+        union gen_value *v = &impl->values[d->index];
+        HSTRING name;
+
+        switch (cls->kinds[d->index])
+        {
+        case GEN_VAL: memcpy( v->bytes, d->value, d->size ); break;
+        case GEN_STR: WindowsCreateString( d->value, wcslen( d->value ), &v->string ); break;
+        case GEN_OBJ:
+            if (d->cls)
+            {
+                struct gen_object *object;
+                if (SUCCEEDED(gen_create( d->cls, &object ))) v->object = (IInspectable *)&object->ifaces[0];
+            }
+            else if (SUCCEEDED(WindowsCreateString( d->value, wcslen( d->value ), &name )))
+            {
+                if (FAILED(RoActivateInstance( name, &v->object ))) v->object = NULL;
+                WindowsDeleteString( name );
+            }
+            break;
+        }
     }
     *out = impl;
     return S_OK;
@@ -538,6 +620,13 @@ static HRESULT gen_put_string( HSTRING *slot, HSTRING value )
     return S_OK;
 }
 
+static void gen_put_object( IInspectable **slot, IInspectable *value )
+{
+    if (value) IInspectable_AddRef( value );
+    if (*slot) IInspectable_Release( *slot );
+    *slot = value;
+}
+
 /* kept, not raised: nothing changes these objects but the app */
 static HRESULT gen_event_add( struct gen_events *events, IUnknown *handler, EventRegistrationToken *token )
 {
@@ -688,11 +777,12 @@ def main():
     if len(args) < 2: sys.exit(__doc__)
     g = ObjGen(args[0], args[1], args[2] if len(args) > 2 else None)
     bodies, tables, classes = g.run_objects()
+    public = [c for c in classes if c[0] not in INTERNAL]
     if '--classes' in sys.argv:
-        for c in classes: print(c[0])
+        for c in public: print(c[0])
         return
     if '--classes-idl' in sys.argv:
-        sys.stdout.write(MARKER + '\n' + xgen.classes_idl_section([c[0] for c in classes], os.path.join(args[1], 'include')))
+        sys.stdout.write(MARKER + '\n' + xgen.classes_idl_section([c[0] for c in public], os.path.join(args[1], 'include')))
         return
     maxif = max(len(c[2]) for c in classes)
     maxfac = max(max(len(c[4]) for c in classes), 1)
@@ -703,18 +793,19 @@ def main():
     out.extend(bodies)
     out.extend(tables)
     kind_c = {'VAL': 'GEN_VAL', 'STR': 'GEN_STR', 'OBJ': 'GEN_OBJ', 'EVENT': 'GEN_EVENT'}
-    for full, cname, entries, kinds, fentries, default_ctor in classes:
+    for full, cname, entries, kinds, fentries, default_ctor, ndefaults in classes:
         out.append('static const struct gen_class_iface gen_%s_ifaces[] =\n{\n%s\n};' % (
             cname, '\n'.join('    { &IID_%s, gen_%s_%s_vtbl },' % (i, c, i) for i, c in entries)))
         if fentries:
             out.append('static const struct gen_class_iface gen_%s_factories[] =\n{\n%s\n};' % (
                 cname, '\n'.join('    { &IID_%s, gen_%s_%s_vtbl },' % (i, c, i) for i, c in fentries)))
         out.append('static const BYTE gen_%s_kinds[] = { %s };' % (cname, ', '.join(kind_c[k] for k in kinds) or '0'))
-        out.append('static const struct gen_class gen_%s_class =\n    { L"%s", %d, gen_%s_ifaces, %d, gen_%s_kinds, %d, %s, %s };\n' % (
+        out.append('static const struct gen_class gen_%s_class =\n    { L"%s", %d, gen_%s_ifaces, %d, gen_%s_kinds, %d, %s, %s, %d, %s };\n' % (
             cname, full, len(entries), cname, len(kinds), cname, len(fentries),
-            'gen_%s_factories' % cname if fentries else 'NULL', 'TRUE' if default_ctor else 'FALSE'))
+            'gen_%s_factories' % cname if fentries else 'NULL', 'TRUE' if default_ctor else 'FALSE',
+            ndefaults, 'gen_%s_defaults' % cname if ndefaults else 'NULL'))
     out.append('static const struct gen_class *const gen_class_list[] =\n{')
-    for c in sorted(classes, key=lambda c: [ord(ch) for ch in c[0]]):
+    for c in sorted(public, key=lambda c: [ord(ch) for ch in c[0]]):
         out.append('    &gen_%s_class,' % c[1])
     out.append('};')
     out.append(TAIL)
