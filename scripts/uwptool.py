@@ -58,14 +58,16 @@ import zipfile
 
 BLOCKMAP_NS = ("{http://schemas.microsoft.com/appx/2015/blockmap}", "{http://schemas.microsoft.com/appx/2010/blockmap}")
 
-# Classes provided by DLLs from GE-Proton copied into the prefix: windows.storage overrides Wine's own, wintypes is copied as
-# uwp-wintypes.dll for its DataReader alone. The classes the patched Wine implements are registered by Wine itself
-# (wineboot), from twinapi.appcore.rgs and the dlls' classes.idl.
+# Classes registered to a DLL of their own. GE-Proton's windows.storage, copied into the prefix, overrides Wine's own;
+# ours is copied beside it as uwp-storage.dll for the classes GE-Proton's leaves as stubs. The classes the patched Wine
+# implements are registered by Wine itself (wineboot), from twinapi.appcore.rgs and the dlls' classes.idl.
 WINE_CLASSES = {
-    "uwp-wintypes.dll": ["Windows.Storage.Streams.DataReader"],
-    "windows.storage.dll": ["Windows.Storage.Streams.InMemoryRandomAccessStream"],
-    # ours (setup-prefix.sh): GE-Proton's windows.storage has CreateFromFile and CreateFromUri as stubs (Paint 3D)
-    "uwp-storage.dll": ["Windows.Storage.Streams.RandomAccessStreamReference"],
+    # ours: GE-Proton's DataReader has CreateDataReader as a stub (Camera reads its photos with it)
+    "wintypes.dll": ["Windows.Storage.Streams.DataReader"],
+    # ours (setup-prefix.sh): GE-Proton's windows.storage has CreateFromFile and CreateFromUri as stubs (Paint 3D), and
+    # its memory stream FlushAsync and GetInputStreamAt (Camera's photos)
+    "uwp-storage.dll": ["Windows.Storage.Streams.RandomAccessStreamReference",
+                        "Windows.Storage.Streams.InMemoryRandomAccessStream"],
     # URL query decoding for link activation (Uri.QueryParsed); older prefixes lack the registration
     "iertutil.dll": ["Windows.Foundation.WwwFormUrlDecoder"],
     # Windows Information Protection, which apps (Paint 3D) look for: absent, as on a personal device
