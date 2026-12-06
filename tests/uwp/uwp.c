@@ -2489,6 +2489,154 @@ static void test_number_formatters(void)
     IUnknown_Release( (IUnknown *)significant );
 }
 
+/* Windows.Data.Text: words, selections and readings */
+static void test_data_text(void)
+{
+    static const GUID IID_IWordsSegmenterFactory_t = {0xe6977274,0xfc35,0x455c,{0x8b,0xfb,0x6d,0x7f,0x46,0x53,0xca,0x97}};
+    static const GUID IID_ISelectableWordsSegmenterFactory_t = {0x8c7a7648,0x6057,0x4339,{0xbc,0x70,0xf2,0x10,0x01,0x0a,0x41,0x50}};
+    static const GUID IID_ITextReverseConversionGeneratorFactory_t = {0x63bed326,0x1fda,0x41f6,{0x89,0xd5,0x23,0xdd,0xea,0x3c,0x72,0x9a}};
+    typedef HRESULT (WINAPI *create_fn)(void *, HSTRING, void **);
+    typedef HRESULT (WINAPI *str_fn)(void *, HSTRING *);
+    typedef HRESULT (WINAPI *tokens_fn)(void *, HSTRING, void **);
+    typedef HRESULT (WINAPI *token_at_fn)(void *, HSTRING, UINT32, void **);
+    typedef HRESULT (WINAPI *get_at_fn)(void *, UINT32, void **);
+    typedef HRESULT (WINAPI *size_fn)(void *, UINT32 *);
+    typedef HRESULT (WINAPI *obj_fn)(void *, void **);
+    typedef struct { UINT32 start, length; } segment_t;
+    typedef HRESULT (WINAPI *segment_fn)(void *, segment_t *);
+    static const WCHAR *words[] = { L"Hello", L"world", L"It's", L"1,234.5" };
+    static const WCHAR *selections[] = { L"Hello", L", ", L"world", L"! ", L"It's ", L"1,234.5" };
+    void *words_factory = factory( L"Windows.Data.Text.WordsSegmenter", &IID_IWordsSegmenterFactory_t );
+    void *selectable_factory = factory( L"Windows.Data.Text.SelectableWordsSegmenter", &IID_ISelectableWordsSegmenterFactory_t );
+    void *reverse_factory = factory( L"Windows.Data.Text.TextReverseConversionGenerator", &IID_ITextReverseConversionGeneratorFactory_t );
+    void *segmenter = NULL, *tokens = NULL, *token = NULL, *forms = NULL, *form = NULL, *generator = NULL, *op = NULL;
+    HSTRING text = hs( L"Hello, world! It's 1,234.5" ), str = NULL;
+    segment_t segment = {0};
+    UINT32 size = 0, i;
+
+    /* words leave out spaces and punctuation, and a number has its digits as an alternate form */
+    OK( VCALL( words_factory, 6, create_fn, hs( L"en-US" ), &segmenter ) );
+    if (!segmenter) return;
+    OK( VCALL( segmenter, 6, str_fn, &str ) );
+    CHECK( str && !wcscmp( WindowsGetStringRawBuffer( str, NULL ), L"en-US" ) );
+    WindowsDeleteString( str ); str = NULL;
+    OK( VCALL( segmenter, 8, tokens_fn, text, &tokens ) );
+    if (tokens)
+    {
+        OK( VCALL( tokens, 7, size_fn, &size ) );
+        CHECK( size == ARRAY_SIZE(words) );
+        for (i = 0; i < size && i < ARRAY_SIZE(words); i++)
+        {
+            OK( VCALL( tokens, 6, get_at_fn, i, &token ) );
+            OK( VCALL( token, 6, str_fn, &str ) );
+            CHECK( str && !wcscmp( WindowsGetStringRawBuffer( str, NULL ), words[i] ) );
+            WindowsDeleteString( str ); str = NULL;
+            if (i == 3)
+            {
+                OK( VCALL( token, 7, segment_fn, &segment ) );
+                CHECK( segment.start == 19 && segment.length == 7 );
+                OK( VCALL( token, 8, obj_fn, &forms ) );
+                if (forms && SUCCEEDED(VCALL( forms, 6, get_at_fn, 0, &form )))
+                {
+                    OK( VCALL( form, 7, str_fn, &str ) );
+                    CHECK( str && !wcscmp( WindowsGetStringRawBuffer( str, NULL ), L"1234.5" ) );
+                    WindowsDeleteString( str ); str = NULL;
+                    IUnknown_Release( (IUnknown *)form );
+                }
+                else CHECK( !"number has an alternate form" );
+                if (forms) IUnknown_Release( (IUnknown *)forms );
+            }
+            IUnknown_Release( (IUnknown *)token );
+        }
+        IUnknown_Release( (IUnknown *)tokens );
+    }
+    /* the word at or after an index */
+    OK( VCALL( segmenter, 7, token_at_fn, text, 6, &token ) );
+    if (token)
+    {
+        OK( VCALL( token, 6, str_fn, &str ) );
+        CHECK( str && !wcscmp( WindowsGetStringRawBuffer( str, NULL ), L"world" ) );
+        WindowsDeleteString( str ); str = NULL;
+        IUnknown_Release( (IUnknown *)token );
+    }
+    IUnknown_Release( (IUnknown *)segmenter ); segmenter = NULL;
+
+    /* selections keep punctuation and take their trailing spaces */
+    OK( VCALL( selectable_factory, 6, create_fn, hs( L"en-US" ), &segmenter ) );
+    if (segmenter && SUCCEEDED(VCALL( segmenter, 8, tokens_fn, text, &tokens )))
+    {
+        OK( VCALL( tokens, 7, size_fn, &size ) );
+        CHECK( size == ARRAY_SIZE(selections) );
+        for (i = 0; i < size && i < ARRAY_SIZE(selections); i++)
+        {
+            OK( VCALL( tokens, 6, get_at_fn, i, &token ) );
+            OK( VCALL( token, 6, str_fn, &str ) );
+            CHECK( str && !wcscmp( WindowsGetStringRawBuffer( str, NULL ), selections[i] ) );
+            WindowsDeleteString( str ); str = NULL;
+            IUnknown_Release( (IUnknown *)token );
+        }
+        IUnknown_Release( (IUnknown *)tokens );
+    }
+    if (segmenter) IUnknown_Release( (IUnknown *)segmenter );
+
+    /* Japanese readings come back in hiragana */
+    OK( VCALL( reverse_factory, 6, create_fn, hs( L"ja-JP" ), &generator ) );
+    if (generator && SUCCEEDED(VCALL( generator, 8, tokens_fn, hs( L"\x30ab\x30bf\x30ab\x30ca" ), &op )))
+    {
+        OK( wait_async( op ) );
+        OK( VCALL( op, 8, str_fn, &str ) );
+        CHECK( str && !wcscmp( WindowsGetStringRawBuffer( str, NULL ), L"\x304b\x305f\x304b\x306a" ) );
+        WindowsDeleteString( str ); str = NULL;
+        IUnknown_Release( (IUnknown *)op );
+    }
+    if (generator) IUnknown_Release( (IUnknown *)generator );
+
+    /* every user has the same preferences, and MUI lists drop repeats */
+    {
+        static const GUID IID_IGlobalizationPreferencesStatics_t = {0x01bf4326,0xed37,0x4e96,{0xb0,0xe9,0xc1,0x34,0x0d,0x1e,0xa1,0x58}};
+        static const GUID IID_IGlobalizationPreferencesStatics3_t = {0x1e059733,0x35f5,0x40d8,{0xb9,0xe8,0xae,0xf3,0xef,0x85,0x6f,0xce}};
+        static const GUID IID_ILanguageStatics3_t = {0xd15ecb5a,0x71de,0x5752,{0x95,0x42,0xfa,0xc5,0xb4,0xf2,0x72,0x61}};
+        static const GUID IID_IIterable_HSTRING_t = {0xe2fcc7c1,0x3bfc,0x5a0b,{0xb2,0xb0,0x72,0xe7,0x69,0xd1,0xcb,0x7e}};
+        void *prefs = factory( L"Windows.System.UserProfile.GlobalizationPreferences", &IID_IGlobalizationPreferencesStatics_t );
+        void *prefs3 = NULL, *for_user = NULL, *languages = NULL, *user_languages = NULL, *iterable = NULL, *language3 = NULL, *list = NULL;
+        UINT32 count = 0, user_count = 0;
+        typedef HRESULT (WINAPI *in_out_fn)(void *, void *, void **);
+
+        OK( VCALL( prefs, 9, obj_fn, &languages ) );
+        if (languages) OK( VCALL( languages, 7, size_fn, &count ) );
+        OK( IUnknown_QueryInterface( (IUnknown *)prefs, &IID_IGlobalizationPreferencesStatics3_t, &prefs3 ) );
+        if (prefs3 && SUCCEEDED(VCALL( prefs3, 6, in_out_fn, NULL, &for_user )))
+        {
+            OK( VCALL( for_user, 10, obj_fn, &user_languages ) );
+            if (user_languages) OK( VCALL( user_languages, 7, size_fn, &user_count ) );
+            CHECK( count && user_count == count );
+            if (user_languages) IUnknown_Release( (IUnknown *)user_languages );
+            IUnknown_Release( (IUnknown *)for_user );
+        }
+        else CHECK( !"GetForUser" );
+        language3 = factory( L"Windows.Globalization.Language", &IID_ILanguageStatics3_t );
+        if (languages && SUCCEEDED(IUnknown_QueryInterface( (IUnknown *)languages, &IID_IIterable_HSTRING_t, &iterable )))
+        {
+            OK( VCALL( language3, 6, in_out_fn, iterable, &list ) );
+            if (list)
+            {
+                OK( VCALL( list, 7, size_fn, &user_count ) );
+                CHECK( user_count >= 1 && user_count <= count );
+                IUnknown_Release( (IUnknown *)list );
+            }
+            IUnknown_Release( (IUnknown *)iterable );
+        }
+        IUnknown_Release( (IUnknown *)language3 );
+        if (languages) IUnknown_Release( (IUnknown *)languages );
+        if (prefs3) IUnknown_Release( (IUnknown *)prefs3 );
+        IUnknown_Release( (IUnknown *)prefs );
+    }
+
+    IUnknown_Release( (IUnknown *)words_factory );
+    IUnknown_Release( (IUnknown *)selectable_factory );
+    IUnknown_Release( (IUnknown *)reverse_factory );
+}
+
 static void test_media_encoding_properties(void)
 {
     static const GUID IID_IVideoEncodingPropertiesStatics_t = {0x3ce14d44,0x1dc5,0x43db,{0x9f,0x38,0xeb,0xeb,0xf9,0x01,0x52,0xcb}};
@@ -4249,6 +4397,7 @@ int main( int argc, char **argv )
     printf( "media encoding properties\n" ); test_media_encoding_properties();
     printf( "crypto mac kdf\n" ); test_crypto_mac_kdf();
     printf( "number formatters\n" ); test_number_formatters();
+    printf( "data text\n" ); test_data_text();
     printf( "xbox live gamer picture\n" ); test_xbl_gamerpic( dir );
     printf( "xaml statics\n" ); test_xaml_statics();
     printf( "character groupings\n" ); test_character_groupings();
