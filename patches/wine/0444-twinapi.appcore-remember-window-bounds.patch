@@ -1,0 +1,277 @@
+Subject: twinapi.appcore: Remember where an app's window was left and launch it there again.
+
+As Windows does, the window's client area (size and place) is kept when it is closed, resized or
+moved, and the next windowed launch with PreferredLaunchWindowingMode Auto (or none) comes back to
+it; a PreferredLaunchViewSize launch keeps its size at that place. Calculator sets Auto after its
+first launch and relies on this to open at the size it was left at. TryResizeView before the
+window is made (in OnLaunched, before Window.Activate, as Calculator's first launch does) makes the
+window at that size.
+
+windows.ui.xaml: the WINE_UWP_FRAME_DUMP frame dump always writes the last frame: a frame too soon
+after the last one written is drawn again a moment later.
+diff --git a/dlls/twinapi.appcore/application_view.c b/dlls/twinapi.appcore/application_view.c
+--- a/dlls/twinapi.appcore/application_view.c
++++ b/dlls/twinapi.appcore/application_view.c
+@@ -982,6 +982,56 @@
+     return ok;
+ }
+ 
++/* Where the app's window was left (its client area, in screen pixels), kept for the next launch as Windows keeps it:
++ * an app that launches with PreferredLaunchWindowingMode Auto (Calculator after its first launch) comes back at the
++ * size and place it was closed at. Values LastWindowX, LastWindowY, LastWindowWidth and LastWindowHeight. */
++BOOL core_last_window_rect(RECT *rect)
++{
++    static const WCHAR *const names[] = { L"LastWindowX", L"LastWindowY", L"LastWindowWidth", L"LastWindowHeight" };
++    DWORD values[4], size, type;
++    HKEY hkey;
++    int i;
++
++    if (!(hkey = open_package_key(FALSE))) return FALSE;
++    for (i = 0; i < 4; i++)
++    {
++        size = sizeof(DWORD);
++        if (RegQueryValueExW(hkey, names[i], NULL, &type, (BYTE *)&values[i], &size) || type != REG_DWORD) break;
++    }
++    RegCloseKey(hkey);
++    if (i < 4 || (int)values[2] < 160 || (int)values[3] < 120) return FALSE;
++    SetRect(rect, (int)values[0], (int)values[1], (int)values[0] + (int)values[2], (int)values[1] + (int)values[3]);
++    return TRUE;
++}
++
++void core_save_window_rect(const RECT *rect)
++{
++    static const WCHAR *const names[] = { L"LastWindowX", L"LastWindowY", L"LastWindowWidth", L"LastWindowHeight" };
++    DWORD values[4] = { rect->left, rect->top, rect->right - rect->left, rect->bottom - rect->top };
++    HKEY hkey;
++    int i;
++
++    if (!(hkey = open_package_key(TRUE))) return;
++    for (i = 0; i < 4; i++) RegSetValueExW(hkey, names[i], 0, REG_DWORD, (const BYTE *)&values[i], sizeof(DWORD));
++    RegCloseKey(hkey);
++    TRACE("window left at %s.\n", wine_dbgstr_rect(rect));
++}
++
++/* Whether the app launches at the size it was left at: PreferredLaunchWindowingMode Auto, or none stored */
++BOOL core_launch_auto(void)
++{
++    DWORD mode = ApplicationViewWindowingMode_Auto, size = sizeof(mode), type;
++    HKEY hkey;
++
++    if ((hkey = open_package_key(FALSE)))
++    {
++        if (RegQueryValueExW(hkey, L"LaunchWindowingMode", NULL, &type, (BYTE *)&mode, &size) || type != REG_DWORD)
++            mode = ApplicationViewWindowingMode_Auto;
++        RegCloseKey(hkey);
++    }
++    return mode == ApplicationViewWindowingMode_Auto;
++}
++
+ static HRESULT get_current_view(IApplicationView **out)
+ {
+     IApplicationView *view, *old;
+diff --git a/dlls/twinapi.appcore/core_gen.c b/dlls/twinapi.appcore/core_gen.c
+--- a/dlls/twinapi.appcore/core_gen.c
++++ b/dlls/twinapi.appcore/core_gen.c
+@@ -2821,6 +2821,7 @@
+ #define WM_CORE_TRY_RESIZE     (WM_APP + 0x7ca)
+ static BOOL try_resize(HWND hwnd, int width, int height);
+ static int min_width = 320, min_height = 240;   /* client size: ApplicationView.SetPreferredMinSize */
++static int pending_width, pending_height;       /* TryResizeView before the window was made */
+ #define OVERLAY_TIMER          0x7c3
+ static void apply_fullscreen(HWND hwnd, BOOL fullscreen);
+ static void overlay_pointer(HWND hwnd, int y);
+@@ -2831,6 +2832,7 @@
+ static BOOL captioned;       /* created as a normal window with a title bar */
+ static RECT windowed_rect;   /* outer window rect while windowed */
+ static void remember_windowed_rect(HWND hwnd);
++static void save_window_rect(HWND hwnd);
+ #define RESIZE_BORDER 6      /* the borderless window is resized by dragging this much of its edges and corners */
+ #define TITLE_BAR_ZONE 8     /* the pointer this close to the top brings the title bar down: into the app, past its edge */
+ 
+@@ -2900,6 +2902,7 @@
+         }
+         return 0;
+     case WM_CLOSE:
++        save_window_rect(hwnd);
+         core_app_request_exit("window closed");
+         return 0;
+     case WM_TIMER:
+@@ -2942,7 +2945,9 @@
+         break;
+     }
+     case WM_CORE_TRY_RESIZE:
+-        return try_resize(hwnd, (int)wparam, (int)lparam);
++        if (!try_resize(hwnd, (int)wparam, (int)lparam)) return FALSE;
++        save_window_rect(hwnd);
++        return TRUE;
+     case WM_WINDOWPOSCHANGED:
+         /* the bar moves with the window as it moves, not a timer tick later */
+         overlay_follow(hwnd);
+@@ -2951,6 +2956,7 @@
+     case WM_EXITSIZEMOVE:
+         /* leaving full screen goes back to where the window was left, at the size it was given */
+         if (!captioned && !fullscreen_wanted) remember_windowed_rect(hwnd);
++        save_window_rect(hwnd);
+         break;
+     case WM_SIZE:
+         /* a captioned window's "full screen" is maximised, so the title bar's own button counts as well */
+@@ -2980,6 +2986,9 @@
+ static BOOL launch_mode_known;
+ extern BOOL core_launch_windowed(void);
+ extern BOOL core_launch_size(int *width, int *height);
++extern BOOL core_last_window_rect(RECT *rect);
++extern void core_save_window_rect(const RECT *rect);
++extern BOOL core_launch_auto(void);
+ static HWND created_hwnd;
+ 
+ static void get_monitor_rect(HWND hwnd, RECT *rect)
+@@ -3040,6 +3049,40 @@
+     windowed_rect = rect;
+ }
+ 
++/* The client area the window has while windowed, in screen pixels: what the next launch comes back to. A window that is
++ * full screen (or maximised, a captioned window's full screen) gives the windowed size it goes back to. */
++static BOOL windowed_client_rect(HWND hwnd, RECT *rect)
++{
++    WINDOWPLACEMENT placement = { sizeof(placement) };
++    RECT frame = { 0, 0, 0, 0 }, monitor;
++
++    if (captioned)
++    {
++        if (!GetWindowPlacement(hwnd, &placement)) return FALSE;
++        *rect = placement.rcNormalPosition;
++        AdjustWindowRectEx(&frame, GetWindowLongW(hwnd, GWL_STYLE), FALSE, GetWindowLongW(hwnd, GWL_EXSTYLE));
++        rect->left -= frame.left;
++        rect->top -= frame.top;
++        rect->right -= frame.right;
++        rect->bottom -= frame.bottom;
++    }
++    else if (fullscreen_wanted || IsIconic(hwnd) || IsZoomed(hwnd)) *rect = windowed_rect;
++    else if (!GetWindowRect(hwnd, rect)) return FALSE;
++    if (rect->right - rect->left < 160 || rect->bottom - rect->top < 120) return FALSE;
++    /* a borderless window covering the monitor is full screen, not a size the user chose */
++    get_monitor_rect(hwnd, &monitor);
++    if (!captioned && rect->right - rect->left >= monitor.right - monitor.left &&
++        rect->bottom - rect->top >= monitor.bottom - monitor.top) return FALSE;
++    return TRUE;
++}
++
++static void save_window_rect(HWND hwnd)
++{
++    RECT rect;
++
++    if (windowed_client_rect(hwnd, &rect)) core_save_window_rect(&rect);
++}
++
+ /* A window the window manager maximised (dropped at the top of the screen, as KWin does) keeps that size until it
+  * is no longer maximised: drop the state without restoring the window first, so the app sees one change of size, to
+  * the new one, and not the restored size in between (Minecraft 1.0 takes a window shown its restored size while
+@@ -3124,7 +3167,15 @@
+ {
+     float scale = core_view_scale();
+ 
+-    if (!created_hwnd || !(width > 0) || !(height > 0)) return FALSE;
++    if (!(width > 0) || !(height > 0)) return FALSE;
++    if (!created_hwnd)
++    {
++        /* asked before the window is made (in OnLaunched, before Window.Activate): it is made at that size */
++        pending_width = max((int)(width * scale + 0.5f), min_width);
++        pending_height = max((int)(height * scale + 0.5f), min_height);
++        TRACE("%dx%d before the window is made.\n", pending_width, pending_height);
++        return TRUE;
++    }
+     return SendMessageW(created_hwnd, WM_CORE_TRY_RESIZE, (WPARAM)(int)(width * scale + 0.5f), (LPARAM)(int)(height * scale + 0.5f));
+ }
+ 
+@@ -3549,7 +3600,7 @@
+     static const WCHAR class_name[] = L"WineCoreWindow";
+     WNDCLASSW wc = { 0 };
+     WCHAR title[128] = L"";
+-    RECT rect, monitor;
++    RECT rect, monitor, last;
+     DWORD style;
+     HWND hwnd;
+     int launch_w, launch_h;
+@@ -3575,6 +3626,25 @@
+     /* a title bar, so the window can be moved and closed, when windowed is asked for: WINE_CORE_WINDOWED, or the
+      * app's launch preference from its last run */
+     init_launch_mode();
++    if (!fullscreen_wanted && pending_width && pending_height &&
++        pending_width <= monitor.right - monitor.left && pending_height <= monitor.bottom - monitor.top)
++    {
++        launch_w = pending_width;
++        launch_h = pending_height;
++        SetRect(&rect, 0, 0, launch_w, launch_h);
++        OffsetRect(&rect, monitor.left + (monitor.right - monitor.left - launch_w) / 2,
++                   monitor.top + (monitor.bottom - monitor.top - launch_h) / 2);
++    }
++    else if (!fullscreen_wanted && core_last_window_rect(&last) && MonitorFromRect(&last, MONITOR_DEFAULTTONULL))
++    {
++        /* where the window was left: Auto comes back at that size, a launch size keeps its size at that place */
++        if (!core_launch_auto()) SetRect(&last, last.left, last.top, last.left + launch_w, last.top + launch_h);
++        if (last.right - last.left <= monitor.right - monitor.left && last.bottom - last.top <= monitor.bottom - monitor.top)
++        {
++            TRACE("launching where the window was left, %s.\n", wine_dbgstr_rect(&last));
++            rect = last;
++        }
++    }
+     style = captioned ? WS_OVERLAPPEDWINDOW : WS_POPUP;
+     AdjustWindowRect(&rect, style, FALSE);
+     windowed_rect = rect;
+diff --git a/dlls/windows.ui.xaml/window.c b/dlls/windows.ui.xaml/window.c
+--- a/dlls/windows.ui.xaml/window.c
++++ b/dlls/windows.ui.xaml/window.c
+@@ -59,6 +59,7 @@
+ 
+ #define FRAME_TIMER_ID 0x5ea1   /* CompositionTarget.Rendering, at 60 Hz */
+ #define DUMP_TIMER_ID 0x5ea3    /* +xamltree: a frame after 25 seconds, for an app that has stopped drawing */
++#define FRAME_DUMP_TIMER_ID 0x5ea4   /* WINE_UWP_FRAME_DUMP: draws again a frame that was too soon to be written */
+ #define GAMEPAD_TIMER_ID 0x5ea2 /* the controller's buttons as keys (gamepad.c) */
+ static BOOL frame_timer_wanted;
+ 
+@@ -338,7 +339,7 @@
+ 
+ /* WINE_UWP_FRAME_DUMP=file.bmp: the frame drawn, saved at most twice a second (for tests that can't take a
+  * screenshot of a window another one covers) */
+-static void dump_frame( HDC dc, HBITMAP bitmap, LONG width, LONG height )
++static void dump_frame( HWND hwnd, HDC dc, HBITMAP bitmap, LONG width, LONG height )
+ {
+     static ULONGLONG last;
+     BITMAPFILEHEADER file = { 0x4d42 };
+@@ -349,7 +350,13 @@
+     HANDLE handle;
+     void *bits;
+ 
+-    if (!GetEnvironmentVariableW( L"WINE_UWP_FRAME_DUMP", path, ARRAY_SIZE(path) ) || now - last < 500) return;
++    if (!GetEnvironmentVariableW( L"WINE_UWP_FRAME_DUMP", path, ARRAY_SIZE(path) )) return;
++    if (now - last < 500)
++    {
++        /* the last frame is always written: it is drawn again once the half second is over */
++        SetTimer( hwnd, FRAME_DUMP_TIMER_ID, 600, NULL );
++        return;
++    }
+     last = now;
+     info.biWidth = width;
+     info.biHeight = -height;
+@@ -447,7 +454,7 @@
+     }
+ 
+     BitBlt( hdc, 0, 0, client.right, client.bottom, mem, 0, 0, SRCCOPY );
+-    dump_frame( mem, bitmap, client.right, client.bottom );
++    dump_frame( window->hwnd, mem, bitmap, client.right, client.bottom );
+     webview_update_windows( ctx.scale );
+     swapchain_update_windows( ctx.scale );
+     swapchain_update_overlay( ctx.overlay );
+@@ -1072,6 +1079,12 @@
+             gamepad_poll( hwnd );
+             return 0;
+         }
++        if (wparam == FRAME_DUMP_TIMER_ID)
++        {
++            KillTimer( hwnd, FRAME_DUMP_TIMER_ID );
++            InvalidateRect( hwnd, NULL, FALSE );
++            return 0;
++        }
+         if (wparam == DUMP_TIMER_ID)
+         {
+             KillTimer( hwnd, DUMP_TIMER_ID );
