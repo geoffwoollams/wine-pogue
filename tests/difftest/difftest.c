@@ -19,6 +19,52 @@ static const GUID iid_activation_factory = {0x00000035, 0x0000, 0x0000, {0xc0, 0
 
 typedef HRESULT (WINAPI *get_factory_fn)( HSTRING, IActivationFactory ** );
 typedef HRESULT (WINAPI *getter_fn)( void *iface, void *out );
+typedef HRESULT (WINAPI *parse_fn)( void *iface, HSTRING text, void *out );
+
+static const GUID iid_property_value = {0x4bd682dd, 0x7554, 0x40e9, {0x9a, 0x9b, 0x82, 0x65, 0x4e, 0xde, 0x7e, 0x62}};
+static const GUID iid_stringable = {0x96369f54, 0x8eb6, 0x48f0, {0xab, 0xce, 0xc1, 0xb2, 0x11, 0xe6, 0x27, 0xc3}};
+
+static void print_value( const char *type, const BYTE *buf );
+
+/* a boxed scalar (IReference<T>): its value; FALSE if obj isn't one */
+static BOOL print_property_value( IInspectable *obj )
+{
+    static const char *const types[] = { NULL, "u1", "i2", "u2", "i4", "u4", "i8", "u8", "f4", "f8", "w", "b", "s" };
+    IInspectable *value;
+    BYTE buf[64];
+    int type = 0;
+    void **vtbl;
+    HRESULT hr;
+
+    if (FAILED(IInspectable_QueryInterface( obj, &iid_property_value, (void **)&value ))) return FALSE;
+    vtbl = *(void ***)value;
+    memset( buf, 0, sizeof(buf) );
+    if (SUCCEEDED(((getter_fn)vtbl[6])( value, &type )) && ((type >= 1 && type <= 12) || type == 14 || type == 15))
+    {
+        hr = ((getter_fn)vtbl[7 + type])( value, buf );
+        printf( "value " );
+        if (FAILED(hr)) printf( "hr %#lx", hr );
+        else if (type <= 12) print_value( types[type], buf );
+        else print_value( "i8", buf );
+    }
+    else printf( "value of type %d", type );
+    IInspectable_Release( value );
+    return TRUE;
+}
+
+static void print_string_of( IInspectable *obj )
+{
+    IInspectable *stringable;
+    HSTRING str = NULL;
+    HRESULT hr;
+
+    if (FAILED(IInspectable_QueryInterface( obj, &iid_stringable, (void **)&stringable ))) return;
+    hr = ((getter_fn)(*(void ***)stringable)[6])( stringable, &str );
+    if (FAILED(hr)) printf( "  ToString = hr %#lx\n", hr );
+    else printf( "  ToString = \"%ls\"\n", WindowsGetStringRawBuffer( str, NULL ) );
+    WindowsDeleteString( str );
+    IInspectable_Release( stringable );
+}
 
 static LONG WINAPI crashed( EXCEPTION_POINTERS *e )
 {
@@ -50,6 +96,11 @@ static void print_value( const char *type, const BYTE *buf )
         IInspectable *obj = *(IInspectable **)buf;
         HSTRING name = NULL;
         if (!obj) { printf( "null" ); return; }
+        if (print_property_value( obj ))
+        {
+            IInspectable_Release( obj );
+            return;
+        }
         if (SUCCEEDED(IInspectable_GetRuntimeClassName( obj, &name )) && name)
             printf( "object %ls", WindowsGetStringRawBuffer( name, NULL ) );
         else printf( "object" );
@@ -140,6 +191,24 @@ int main( int argc, char **argv )
             hr = IInspectable_QueryInterface( base, &iid, (void **)&iface );
             printf( "%c %s: %s\n", kind, iface_name, SUCCEEDED(hr) ? "yes" : "no" );
             if (FAILED(hr)) iface = NULL;
+            continue;
+        }
+        if (line[0] == 'X' && iface && sscanf( line, "X %511s", a ) == 1 && strchr( line + 2, ' ' ))
+        {
+            /* a Parse(text) static: its result is the instance the next lines look at */
+            const char *text = strchr( line + 2, ' ' ) + 1;
+            WCHAR wtext[512];
+            HSTRING str;
+            IInspectable *obj = NULL;
+            void **vtbl = *(void ***)iface;
+            MultiByteToWideChar( CP_UTF8, 0, text, -1, wtext, ARRAYSIZE(wtext) );
+            WindowsCreateString( wtext, wcslen( wtext ), &str );
+            hr = ((parse_fn)vtbl[atoi( a )])( iface, str, &obj );
+            WindowsDeleteString( str );
+            printf( "parse \"%s\": %s\n", text, SUCCEEDED(hr) ? "ok" : "failed" );
+            if (instance) IInspectable_Release( instance );
+            instance = SUCCEEDED(hr) ? obj : NULL;
+            if (instance) print_string_of( instance );
             continue;
         }
         if (line[0] == 'G' && iface && sscanf( line, "G %511s %511s %511s", a, b, c ) == 3)
