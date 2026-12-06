@@ -1,0 +1,152 @@
+Subject: windows.ui.xaml: Loading before a layout and then Loaded, and bindings follow DependencyObject properties
+
+Calculator's navigation menu never showed which mode is open. Its page starts
+its compiled x:Bind bindings in Loading, which give NavigationView its menu
+items and selected item, and WinUI marks the selected item's container in the
+menu ItemsRepeater's Loaded. We raised Loading and Loaded back to back after a
+layout, so the repeater had no containers yet by Loaded. As on Windows, a
+layout's Loading handlers now run first, what they changed is laid out, and
+then Loaded is raised.
+
+That showed a binding gap: a binding whose path ends at a property of a
+DependencyObject that isn't an element (NavigationView's
+TemplateSettings.TopPadding) wasn't evaluated again when the property changed,
+so the pane toggle button kept the title bar padding of its first layout.
+Those bindings are now evaluated again with the next layout.
+diff --git a/dlls/windows.ui.xaml/element.c b/dlls/windows.ui.xaml/element.c
+--- a/dlls/windows.ui.xaml/element.c
++++ b/dlls/windows.ui.xaml/element.c
+@@ -2540,8 +2540,12 @@
+     }
+     else
+     {
+-        /* Loading first (compiled x:Bind bindings start there), then Loaded */
+-        element_event_invoke( element, L"Loading", NULL );
++        /* Loading, unless element_raise_layout_events raised it before laying out again */
++        if (!element->loading_done)
++        {
++            element->loading_done = TRUE;
++            element_event_invoke( element, L"Loading", NULL );
++        }
+         count = list->count;
+         if (!count) return;
+         if (FAILED(routed_event_args_create( element->outer, &routed ))) return;
+@@ -2570,9 +2574,24 @@
+ void element_raise_layout_events(void)
+ {
+     struct pending_layout_event *events;
+-    BOOL changed = pending_count != 0;
++    BOOL changed = pending_count != 0, loading = FALSE;
++    struct xaml_element *element;
+     UINT32 i, count;
+ 
++    /* Loading, then a layout of what its handlers changed, then Loaded, as on Windows: compiled x:Bind bindings start
++     * at Loading, so an ItemsRepeater they give its items has its containers by Loaded (NavigationView marks its
++     * selected item there) */
++    for (i = 0; i < pending_count; i++)
++    {
++        element = pending_events[i].element;
++        if (pending_events[i].kind != LAYOUT_LOADED || element->loading_done) continue;
++        element->loading_done = TRUE;
++        if (!element_event_listened( element, L"Loading", FALSE )) continue;
++        element_event_invoke( element, L"Loading", NULL );
++        loading = TRUE;
++    }
++    if (loading) window_layout_again();
++
+     /* handlers may change the tree, so a later layout may queue more */
+     while (pending_count)
+     {
+diff --git a/dlls/windows.ui.xaml/private.h b/dlls/windows.ui.xaml/private.h
+--- a/dlls/windows.ui.xaml/private.h
++++ b/dlls/windows.ui.xaml/private.h
+@@ -606,6 +606,7 @@
+ HRESULT binding_expression_get( IInspectable *object, const WCHAR *property, IBindingExpression **value );   /* for bindings to it */
+ void element_property_changed_value( IInspectable *object, const WCHAR *property, IInspectable *value );
+ void element_property_changed_later( IInspectable *object, const WCHAR *property );
++void binding_dobject_changed( IInspectable *object, const WCHAR *property );
+ IInspectable *element_data_context( struct xaml_element *element );             /* inherited; not referenced */
+ void element_data_context_changed( struct xaml_element *element );
+ void element_data_context_moved( struct xaml_element *element, BOOL in_tree );
+@@ -909,6 +910,7 @@
+     struct event_list pointer_wheel_changed, pointer_capture_lost, pointer_canceled, tapped, right_tapped, double_tapped;
+     struct event_list loaded, unloaded, size_changed;            /* FrameworkElement's */
+     BOOL loaded_done;                          /* Loaded was raised (after the first layout) */
++    BOOL loading_done;                         /* Loading was raised */
+     float reported_width, reported_height;     /* the size SizeChanged last reported, or -1 */
+     struct bag_entry *bag;                     /* properties that are only kept: element_bag_*() */
+     UINT32 bag_count;
+@@ -1167,6 +1169,7 @@
+                      const struct layout_rect *rect, Color color );
+ 
+ void window_invalidate(void);
++void window_layout_again(void);
+ void window_invalidate_render(void);
+ void window_measure_now( struct xaml_element *element, float width, float height );
+ void scroll_apply_attached( struct xaml_element *owner, IInspectable *scroll_viewer );   /* scroll.c */
+diff --git a/dlls/windows.ui.xaml/window.c b/dlls/windows.ui.xaml/window.c
+--- a/dlls/windows.ui.xaml/window.c
++++ b/dlls/windows.ui.xaml/window.c
+@@ -383,6 +383,19 @@
+     free( bits );
+ }
+ 
++/* after Loading handlers: what they changed is laid out before Loaded is raised */
++void window_layout_again(void)
++{
++    struct layout_context ctx;
++    HDC mem;
++
++    if (!layout_needed || !current_window || !current_window->hwnd || !current_window->content) return;
++    memset( &ctx, 0, sizeof(ctx) );
++    mem = CreateCompatibleDC( NULL );
++    window_layout( current_window, &ctx, mem );
++    DeleteDC( mem );
++}
++
+ /* a frame lays out what changed before CompositionTarget.Rendering: its handlers find templates applied and Loaded
+  * raised, as on Windows (Paint 3D renders its material previews there, which needs the canvas its template holds) */
+ static void window_frame( struct xaml_window *window )
+diff --git a/dlls/windows.ui.xaml/binding.c b/dlls/windows.ui.xaml/binding.c
+--- a/dlls/windows.ui.xaml/binding.c
++++ b/dlls/windows.ui.xaml/binding.c
+@@ -1458,6 +1458,28 @@
+     if (found) window_invalidate();
+ }
+ 
++/* a property of a DependencyObject that isn't an element (a control's TemplateSettings) changed: the bindings
++ * whose path ends at it are evaluated again with the next layout. Such a leaf has no PropertyChanged to follow. */
++void binding_dobject_changed( IInspectable *object, const WCHAR *property )
++{
++    IUnknown *identity = NULL, *leaf;
++    struct data_binding *b;
++    BOOL found = FALSE;
++
++    for (b = bindings; b; b = b->next)
++    {
++        if (b->detached || !b->leaf || b->source_element || b->notify || wcscmp( b->leaf_member, property )) continue;
++        if (!identity && FAILED(IInspectable_QueryInterface( object, &IID_IUnknown, (void **)&identity ))) return;
++        if (FAILED(IInspectable_QueryInterface( b->leaf, &IID_IUnknown, (void **)&leaf ))) continue;
++        IUnknown_Release( leaf );
++        if (leaf != identity) continue;
++        if (b->target) b->target->bindings_dirty = TRUE;
++        found = TRUE;
++    }
++    if (identity) IUnknown_Release( identity );
++    if (found) window_invalidate();
++}
++
+ IInspectable *element_data_context( struct xaml_element *element )
+ {
+     for (; element; element = element->parent)
+diff --git a/dlls/windows.ui.xaml/dependency.c b/dlls/windows.ui.xaml/dependency.c
+--- a/dlls/windows.ui.xaml/dependency.c
++++ b/dlls/windows.ui.xaml/dependency.c
+@@ -1002,6 +1002,7 @@
+     TRACE( "%p %s: %p -> %p.\n", key, debugstr_w(impl->name), old_value, new_value );
+     /* a built-in class's property kept as its generated class's (SplitView.IsPaneOpen): the layout code reads it */
+     if (!wcsncmp( impl->owner, L"wine.generated.", 15 )) window_invalidate();
++    else if (!element_from_object( (IInspectable *)key )) binding_dobject_changed( (IInspectable *)key, impl->name );
+     if (metadata && metadata->changed)
+     {
+         struct changed_args *args;
