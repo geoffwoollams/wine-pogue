@@ -70,7 +70,7 @@ It offers to add itself to your applications menu under Games, then downloads wi
 
 ## Lutris, Heroic and other launchers
 
-wine-pogue is also a Wine runner: add it to Lutris or Heroic like any other Wine version, and run a UWP game the way you run any Windows game. Each [release](https://github.com/geoffwoollams/wine-pogue/releases) has **`wine-pogue-runner-x86_64.tar.xz`**, the patched Wine with DXVK and vkd3d-proton built in. No set-up scripts are needed: Wine reads the app's `AppxManifest.xml` itself as it starts.
+wine-pogue is also a Wine runner: add it to Lutris or Heroic like any other Wine version, and run a UWP game the way you run any Windows game. Each [release](https://github.com/geoffwoollams/wine-pogue/releases) has **`wine-pogue-runner-x86_64.tar.xz`**, the patched Wine with DXVK and vkd3d-proton built in. Nothing else needs setting up: Wine reads the app's `AppxManifest.xml` itself as it starts.
 
 | Runner | For |
 | --- | --- |
@@ -161,7 +161,7 @@ x86-64 Linux with a Vulkan GPU and driver that vkd3d-proton supports (recent Mes
 
 The game window shows the app's icon in the taskbar, in Alt-Tab and in its title bar. This works under X11 and under Wayland through XWayland, which is how Wine runs on a Wayland desktop by default. With Wine's own Wayland driver it needs a compositor that supports the `xdg-toplevel-icon` protocol (KDE Plasma 6.1 or later, for example).
 
-**Coming from wine-uwp:** wine-pogue was called wine-uwp until `11.23-uwp12`. Pogue moves its data from `~/.local/share/wine-uwp` to `~/.local/share/wine-pogue` the first time it runs, and leaves a link behind under the old name. The runner finds your frameworks in either folder. The command-line set-up scripts (`setup-prefix.sh`, `run-app.sh`) are retired: use Pogue, or the runner in another launcher.
+**Coming from wine-uwp:** wine-pogue was called wine-uwp until `11.23-uwp12`. Pogue moves its data from `~/.local/share/wine-uwp` to `~/.local/share/wine-pogue` the first time it runs, and leaves a link behind under the old name. The runner finds your frameworks in either folder.
 
 ## XAML apps
 
@@ -296,7 +296,7 @@ gh release create 12.0-rc1-pogue13 --title wine-12.0-rc1-pogue13 dist/wine-pogue
     dist/wine-uwp-*.tar.xz dist/wine-uwp-*.tar.xz.sha256 --notes-file dist/NOTES.md
 ```
 
-**Version numbers** look like `12.0-rc1-pogue13`: the Wine tag the patches are based on without its `wine-` (`WINE_TAG`, release candidates included: `12.0-rc1`, later `12.0`), then wine-pogue's own version, a whole number that keeps counting when Wine changes (wine-pogue was wine-uwp until `11.23-uwp12`, and kept its count). Raise `POGUE_VERSION` in `scripts/common.sh` by one for each GitHub release and change `WINE_TAG` when moving to a newer Wine; `RELEASE_VERSION` is made from the two. `build-wine.sh` tags its source checkout so that `wine --version` reports `wine-12.0-rc1-pogue13`, and `package-release.sh` refuses a build whose version doesn't match. The download keeps the same file name, `wine-pogue-x86_64.tar.xz`, in every release, which is what lets `fetch-release.sh` find the latest one (it also takes `wine-uwp-x86_64.tar.xz`, the name in releases from before the rename). While `OLD_ASSET_NAMES=1` in `scripts/common.sh`, `package-release.sh` also writes every archive under its old `wine-uwp-` name, so older copies of the scripts and Pogue find their update.
+**Version numbers** look like `12.0-rc1-pogue13`: the Wine tag the patches are based on without its `wine-` (`WINE_TAG`, release candidates included: `12.0-rc1`, later `12.0`), then wine-pogue's own version, a whole number that keeps counting when Wine changes (wine-pogue was wine-uwp until `11.23-uwp12`, and kept its count). Raise `POGUE_VERSION` in `scripts/common.sh` by one for each GitHub release and change `WINE_TAG` when moving to a newer Wine; `RELEASE_VERSION` is made from the two. `build-wine.sh` tags its source checkout so that `wine --version` reports `wine-12.0-rc1-pogue13`, and `package-release.sh` refuses a build whose version doesn't match. The download keeps the same file name, `wine-pogue-x86_64.tar.xz`, in every release, and so do the runners'. While `OLD_ASSET_NAMES=1` in `scripts/common.sh`, `package-release.sh` also writes every archive under its old `wine-uwp-` name, so older copies of Pogue find their update.
 
 The archive contains the Wine install tree, DXVK's `dxgi.dll`, `d3d11.dll` and `d3d10core.dll` (D3D11 games and XAML's Direct2D drawing need them with that dxgi), the four component DLLs (`d3d12.dll`, `d3d12core.dll`, `wintypes.dll`, `windows.storage.dll`), the licence texts, `SOURCE.txt` (where to get every part's source) and a copy of `patches/`, `docker/` and `scripts/` (the recipe that built it). All archives are stripped (the Linux libraries' unneeded symbols, the Windows DLLs' debug information). `wine-pogue-runner-x86_64.tar.xz` is the runner for other launchers (`scripts/make-runner.sh`): one folder, `wine-<version>` (`RUNNER_NAME` in `scripts/common.sh`), with DXVK and vkd3d-proton in Wine's own DLL folders and `share/wine/uwp` (the apps' defaults and the framework helper). The script refuses to run with uncommitted changes in those folders.
 
