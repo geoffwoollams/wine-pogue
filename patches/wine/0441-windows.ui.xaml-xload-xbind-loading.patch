@@ -1,0 +1,391 @@
+Subject: windows.ui.xaml: x:Load deferred elements, compiled bindings (x:Bind) and FrameworkElement.Loading.
+
+An element with x:Load="False" (or a bound x:Load) is made but kept collapsed, with its connections
+(its x:Name field and event handlers) held back, until FindName or a visual state's setter realizes it,
+as Windows creates it then: apps test the field to know whether to call FindName.
+The markup's connection ids also go to the component's IComponentConnector2: GetBindingConnector gives
+the compiled bindings object at the root, which gets every later Connect, including those in visual
+state groups (their triggers' and setters' x:Bind). FrameworkElement.Loading is raised before Loaded,
+where those bindings start; with it a bound x:Load realizes its element.
+Flyout.FlyoutPresenterStyle is set from markup.
+Calculator shows its standard calculator, where it had only its title bar.
+diff --git a/dlls/windows.ui.xaml/xbf.c b/dlls/windows.ui.xaml/xbf.c
+--- a/dlls/windows.ui.xaml/xbf.c
++++ b/dlls/windows.ui.xaml/xbf.c
+@@ -974,6 +974,10 @@
+     IInspectable *root;              /* LoadComponent's component, used for the root object */
+     BOOL root_used;
+     IComponentConnector *connector;  /* the component's, for x:Name and event handlers */
++    struct deferred_connections *deferred_connections;  /* inside a deferred (x:Load) element: Connect calls for later */
++    IInspectable *connector2;        /* the component's IComponentConnector2, for its compiled (x:Bind) bindings */
++    IComponentConnector *binding_store;  /* the top writer's: the bindings object GetBindingConnector gave */
++    IComponentConnector **binding;   /* where the writer's bindings object is kept (binding_store of the top writer) */
+     struct xvalue stack[MAX_STACK];
+     int sp;
+     enum scope_kind scopes[MAX_STACK];
+@@ -3221,7 +3225,7 @@
+                             value->kind == XV_ENUM ? value->e.value : -1 ))
+         return S_OK;
+ 
+-    /* Flyout: its Content and Placement */
++    /* Flyout: its Content, Placement and FlyoutPresenterStyle */
+     if ((value->kind == XV_OBJECT || value->kind == XV_STRING || value->kind == XV_ENUM) &&
+         flyout_set_markup( target, prop->name, value->kind == XV_OBJECT ? value->object : NULL,
+                            value->kind == XV_STRING ? value->s : NULL, value->kind == XV_ENUM ? value->e.value : -1 ))
+@@ -4584,6 +4588,8 @@
+     sub->xbf = w->xbf;
+     sub->root_used = TRUE;
+     sub->connector = w->connector;
++    sub->connector2 = w->connector2;
++    sub->binding = w->binding;
+     sub->templated_parent = w->templated_parent;
+     sub->scope = w->scope;   /* borrowed */
+     sub->names_owner = w->names_owner;
+@@ -4646,6 +4652,95 @@
+     return FALSE;
+ }
+ 
++/* the Connect calls of a deferred element's content, made when FindName or a state realizes it. Neither the
++ * connector (the component owns the element) nor the objects (its content) are referenced. */
++struct deferred_connections
++{
++    IComponentConnector *connector;
++    UINT32 count, capacity;
++    struct { INT32 id; IInspectable *object; IComponentConnector *binding; } *items;   /* binding referenced */
++};
++
++static struct deferred_connections *deferred_connections_create( IComponentConnector *connector )
++{
++    struct deferred_connections *list = calloc( 1, sizeof(*list) );
++    if (list) list->connector = connector;
++    return list;
++}
++
++static void deferred_connections_add( struct deferred_connections *list, INT32 id, IInspectable *object,
++                                      IComponentConnector *binding )
++{
++    if (list->count == list->capacity)
++    {
++        UINT32 capacity = max( 8, list->capacity * 2 );
++        void *grow = realloc( list->items, capacity * sizeof(*list->items) );
++        if (!grow) return;
++        list->items = grow;
++        list->capacity = capacity;
++    }
++    list->items[list->count].id = id;
++    list->items[list->count].object = object;
++    if ((list->items[list->count++].binding = binding)) IComponentConnector_AddRef( binding );
++}
++
++void deferred_connections_free( struct deferred_connections *list )
++{
++    UINT32 i;
++
++    if (!list) return;
++    for (i = 0; i < list->count; i++) if (list->items[i].binding) IComponentConnector_Release( list->items[i].binding );
++    free( list->items );
++    free( list );
++}
++
++void deferred_connections_run( struct deferred_connections *list )
++{
++    UINT32 i;
++    HRESULT hr;
++
++    for (i = 0; i < list->count; i++)
++    {
++        TRACE( "connecting id %d to %p, realized.\n", list->items[i].id, list->items[i].object );
++        if (FAILED(hr = IComponentConnector_Connect( list->connector, list->items[i].id, list->items[i].object )))
++            WARN( "Connect(%d) failed, hr %#lx.\n", list->items[i].id, hr );
++        if (list->items[i].binding &&
++            FAILED(hr = IComponentConnector_Connect( list->items[i].binding, list->items[i].id, list->items[i].object )))
++            WARN( "bindings Connect(%d) failed, hr %#lx.\n", list->items[i].id, hr );
++    }
++    deferred_connections_free( list );
++}
++
++static const GUID IID_IComponentConnector2_ = {0xdc8f368b,0xeccc,0x498e,{0xb1,0x39,0x91,0x14,0x22,0x54,0xd7,0xae}};
++
++/* x:ConnectionId: the component's Connect (its x:Name fields and event handlers), and its compiled bindings':
++ * GetBindingConnector gives the bindings object at the element that starts them (the root), which then gets
++ * every later Connect of the markup too */
++static void connect_object( struct writer *w, INT32 id, IInspectable *object )
++{
++    typedef HRESULT (WINAPI *get_binding_connector_fn)( IInspectable *, INT32, IInspectable *, IComponentConnector ** );
++    IComponentConnector *binding = w->binding ? *w->binding : NULL, *found = NULL;
++    HRESULT hr;
++
++    if (w->deferred_connections)
++    {
++        deferred_connections_add( w->deferred_connections, id, object, binding );
++        return;
++    }
++    TRACE( "connecting id %d to %p.\n", id, object );
++    if (FAILED(hr = IComponentConnector_Connect( w->connector, id, object )))
++        WARN( "Connect(%d) failed, hr %#lx.\n", id, hr );
++    if (binding && FAILED(hr = IComponentConnector_Connect( binding, id, object )))
++        WARN( "bindings Connect(%d) failed, hr %#lx.\n", id, hr );
++    if (w->connector2 && w->binding &&
++        SUCCEEDED(((get_binding_connector_fn)(*(void ***)w->connector2)[6])( w->connector2, id, object, &found )) && found)
++    {
++        TRACE( "id %d: bindings %p.\n", id, found );
++        if (*w->binding) IComponentConnector_Release( *w->binding );
++        *w->binding = found;
++    }
++}
++
+ static void run_custom_data( struct writer *w, UINT32 stream, struct custom_data *data )
+ {
+     IInspectable *target = top_object( w );
+@@ -4669,17 +4764,34 @@
+         }
+         break;
+     case 745: case 6: case 9:
+-        FIXME( "x:Load deferred elements are created immediately.\n" );
+         pop( w, &value );
+         xvalue_clear( &value );
+         sub->xbf = w->xbf;
+         sub->root_used = TRUE;
+         sub->connector = w->connector;
++        sub->connector2 = w->connector2;
++        sub->binding = w->binding;
++        if (w->connector) sub->deferred_connections = deferred_connections_create( w->connector );
+         sub->templated_parent = w->templated_parent;
+         sub->scope = w->scope;   /* borrowed */
+         sub->names_owner = w->names_owner;
+         run_stream( sub, stream, 0, RUN_OBJECT );
+-        if (sub->sp) { pop( sub, &value ); push( w, &value ); }
++        if (sub->sp)
++        {
++            struct xaml_element *element;
++
++            pop( sub, &value );
++            if (value.kind == XV_OBJECT && value.object && (element = element_from_object( value.object )))
++            {
++                /* its x:Name field stays null and its handlers unhooked until it is realized, as apps test the field */
++                element_defer( element );
++                deferred_connections_free( element->deferred_connections );
++                element->deferred_connections = sub->deferred_connections;
++                sub->deferred_connections = NULL;
++            }
++            push( w, &value );
++        }
++        if (sub->deferred_connections) deferred_connections_run( sub->deferred_connections );
+         while (sub->sp) { pop( sub, &value ); xvalue_clear( &value ); }
+         break;
+     case 2: case 8: case 11:
+@@ -4756,6 +4868,10 @@
+         if (w->sp < 1) break;
+         sub->xbf = w->xbf;
+         sub->root_used = TRUE;
++        sub->connector = w->connector;   /* the states' triggers and setters may have connection ids (x:Bind) */
++        sub->connector2 = w->connector2;
++        sub->binding = w->binding;
++        sub->deferred_connections = w->deferred_connections;
+         sub->templated_parent = w->templated_parent;
+         sub->scope = w->scope;   /* borrowed */
+         sub->names_owner = w->names_owner;
+@@ -4976,10 +5092,7 @@
+             if (w->connector && (object = top_object( w )))
+             {
+                 INT32 id = value.kind == XV_SIGNED ? value.i : value.kind == XV_STRING ? wcstol( value.s, NULL, 10 ) : 0;
+-                HRESULT hr;
+-                TRACE( "connecting id %d to %p.\n", id, object );
+-                if (FAILED(hr = IComponentConnector_Connect( w->connector, id, object )))
+-                    WARN( "Connect(%d) failed, hr %#lx.\n", id, hr );
++                connect_object( w, id, object );
+             }
+             xvalue_clear( &value );
+             break;
+@@ -6131,9 +6244,7 @@
+             {
+                 /* Visual Studio's processed markup, when it isn't compiled to XBF: as SetConnectionId */
+                 INT32 id = wcstol( a->value, NULL, 10 );
+-                HRESULT hr;
+-                if (w->connector && FAILED(hr = IComponentConnector_Connect( w->connector, id, object )))
+-                    WARN( "Connect(%d) failed, hr %#lx.\n", id, hr );
++                if (w->connector) connect_object( w, id, object );
+             }
+             else if (wcscmp( a->name, L"Key" ) && wcscmp( a->name, L"Class" ))
+                 FIXME( "x:%s is not supported.\n", debugstr_w(a->name) );
+@@ -6255,6 +6366,9 @@
+     w->defer_resources = generic;
+     if (root && FAILED(IInspectable_QueryInterface( root, &IID_IComponentConnector, (void **)&w->connector )))
+         w->connector = NULL;
++    if (root && FAILED(IInspectable_QueryInterface( root, &IID_IComponentConnector2_, (void **)&w->connector2 )))
++        w->connector2 = NULL;
++    w->binding = &w->binding_store;
+     w->outer = loading_writers;
+     loading_writers = w;
+     text_element( w, doc->root, &value );
+@@ -6269,6 +6383,8 @@
+     while (w->sp) { pop( w, &value ); xvalue_clear( &value ); }
+     for (i = 0; i < w->name_count; i++) IInspectable_Release( w->names[i].object );
+     if (w->connector) IComponentConnector_Release( w->connector );
++    if (w->connector2) IInspectable_Release( w->connector2 );
++    if (w->binding_store) IComponentConnector_Release( w->binding_store );
+     free( w->names );
+     free( w );
+     xml_doc_release( doc );
+@@ -6451,6 +6567,9 @@
+     w->root = root;
+     if (root && FAILED(IInspectable_QueryInterface( root, &IID_IComponentConnector, (void **)&w->connector )))
+         w->connector = NULL;
++    if (root && FAILED(IInspectable_QueryInterface( root, &IID_IComponentConnector2_, (void **)&w->connector2 )))
++        w->connector2 = NULL;
++    w->binding = &w->binding_store;
+ 
+     w->outer = loading_writers;
+     loading_writers = w;
+@@ -6469,6 +6588,8 @@
+     }
+     while (w->sp) { pop( w, &value ); xvalue_clear( &value ); }
+     if (w->connector) IComponentConnector_Release( w->connector );
++    if (w->connector2) IInspectable_Release( w->connector2 );
++    if (w->binding_store) IComponentConnector_Release( w->binding_store );
+     free( w );
+     return hr;
+ }
+@@ -7497,6 +7618,7 @@
+                 WARN( "setter target %s not found.\n", debugstr_w(target_path) );
+                 continue;
+             }
++            element_realize( element_from_object( target ) );   /* a deferred (x:Load) element is made for its setter */
+             xvalue_copy( &value, v );
+             state_set( instance, &group->IInspectable_iface, target, dot + 1, &value );
+             xvalue_clear( &value );
+diff --git a/dlls/windows.ui.xaml/element.c b/dlls/windows.ui.xaml/element.c
+--- a/dlls/windows.ui.xaml/element.c
++++ b/dlls/windows.ui.xaml/element.c
+@@ -225,6 +225,7 @@
+         if (impl->resources) IInspectable_Release( impl->resources );
+         if (impl->style) IInspectable_Release( impl->style );
+         if (impl->visual_state_groups) IInspectable_Release( impl->visual_state_groups );
++        deferred_connections_free( impl->deferred_connections );
+         template_free( impl->template_instance );
+         template_free( impl->state_instance );
+         if (impl->template) IInspectable_Release( impl->template );
+@@ -380,6 +381,11 @@
+     struct xaml_element *impl = impl_from_IUIElement( iface );
+ 
+     TRACE( "iface %p, value %d.\n", iface, value );
++    if (impl->deferred)
++    {
++        impl->deferred_visibility = value;
++        return S_OK;
++    }
+     if (impl->visibility == value) return S_OK;
+     impl->visibility = value;
+     element_property_changed_later( impl->outer, L"Visibility" );
+@@ -387,6 +393,31 @@
+     return S_OK;
+ }
+ 
++/* x:Load="False" (a DeferredElement in the XBF): the element is made, but stays out of the layout until FindName or
++ * a visual state's setter asks for it, as Windows makes it then */
++void element_defer( struct xaml_element *element )
++{
++    if (!element || element->deferred) return;
++    element->deferred_visibility = element->visibility;
++    uielement_put_Visibility( &element->IUIElement_iface, Visibility_Collapsed );
++    element->deferred = TRUE;
++}
++
++void element_realize( struct xaml_element *element )
++{
++    if (!element || !element->deferred) return;
++    TRACE( "element %p (%s).\n", element, debugstr_hstring( element->name ) );
++    element->deferred = FALSE;
++    uielement_put_Visibility( &element->IUIElement_iface, element->deferred_visibility );
++    if (element->deferred_connections)
++    {
++        struct deferred_connections *list = element->deferred_connections;
++
++        element->deferred_connections = NULL;
++        deferred_connections_run( list );
++    }
++}
++
+ static HRESULT WINAPI uielement_get_Opacity( IUIElement *iface, DOUBLE *value )
+ {
+     *value = impl_from_IUIElement( iface )->opacity;
+@@ -1769,7 +1800,11 @@
+ 
+     TRACE( "iface %p, name %s, value %p.\n", iface, debugstr_hstring(name), value );
+     while (element->parent) element = element->parent;
+-    if ((found = find_name( element, name ))) IInspectable_AddRef( (*value = found->outer) );
++    if ((found = find_name( element, name )))
++    {
++        element_realize( found );
++        IInspectable_AddRef( (*value = found->outer) );
++    }
+     else if ((*value = find_named_state( element, WindowsGetStringRawBuffer( name, NULL ) ))) IInspectable_AddRef( *value );
+     else *value = find_named_resource( element, name );
+     return S_OK;
+@@ -2385,6 +2420,10 @@
+     }
+     else
+     {
++        /* Loading first (compiled x:Bind bindings start there), then Loaded */
++        element_event_invoke( element, L"Loading", NULL );
++        count = list->count;
++        if (!count) return;
+         if (FAILED(routed_event_args_create( element->outer, &routed ))) return;
+         TRACE( "%s %p: Loaded.\n", debugstr_w(element->class_name), element );
+     }
+@@ -2480,7 +2519,8 @@
+     {
+         element->loaded_done = TRUE;
+         transitions_element_loaded( element );
+-        if (element->loaded.count) queue_layout_event( element, LAYOUT_LOADED );
++        if (element->loaded.count || element_event_listened( element, L"Loading", FALSE ))
++            queue_layout_event( element, LAYOUT_LOADED );
+     }
+     if (element->reported_width != final_width || element->reported_height != final_height)
+     {
+diff --git a/dlls/windows.ui.xaml/private.h b/dlls/windows.ui.xaml/private.h
+--- a/dlls/windows.ui.xaml/private.h
++++ b/dlls/windows.ui.xaml/private.h
+@@ -264,6 +264,11 @@
+ BOOL markup_bag_get( IInspectable *object, const WCHAR *name, IInspectable **value );   /* statics_gen.c's attached */
+ BOOL markup_bag_set( IInspectable *object, const WCHAR *name, IInspectable *value );    /* values on a bag */
+ IInspectable *visual_states_find_name( struct xaml_element *element, const WCHAR *name );
++void element_defer( struct xaml_element *element );
++void element_realize( struct xaml_element *element );
++struct deferred_connections;
++void deferred_connections_run( struct deferred_connections *list );   /* and frees it */
++void deferred_connections_free( struct deferred_connections *list );
+ IInspectable *markup_get_value( IInspectable *target, const WCHAR *name );  /* boxed, referenced, or NULL */
+ BOOL markup_has_value( IInspectable *target, const WCHAR *name );
+ IInspectable *markup_get_generated( IInspectable *target, const WCHAR *owner, const WCHAR *name );
+@@ -808,6 +813,9 @@
+     HorizontalAlignment horizontal_alignment;
+     VerticalAlignment vertical_alignment;
+     Visibility visibility;
++    BOOL deferred;                             /* x:Load="False": kept collapsed until realized */
++    Visibility deferred_visibility;            /* its own Visibility meanwhile */
++    struct deferred_connections *deferred_connections;  /* the app's Connect calls for it and its content, made when realized */
+     double opacity;
+     boolean hit_test_visible;
+     HSTRING name;
+diff --git a/dlls/windows.ui.xaml/flyout.c b/dlls/windows.ui.xaml/flyout.c
+--- a/dlls/windows.ui.xaml/flyout.c
++++ b/dlls/windows.ui.xaml/flyout.c
+@@ -997,6 +997,17 @@
+         }
+         IFlyoutBase_Release( base );
+     }
++    else if (!wcscmp( name, L"FlyoutPresenterStyle" ))
++    {
++        IStyle *style = NULL;
++
++        if (!object || SUCCEEDED(IInspectable_QueryInterface( object, &IID_IStyle, (void **)&style )))
++        {
++            IFlyout_put_FlyoutPresenterStyle( flyout, style );
++            if (style) IStyle_Release( style );
++            done = TRUE;
++        }
++    }
+     IFlyout_Release( flyout );
+     return done;
+ }

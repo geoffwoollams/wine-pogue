@@ -4009,6 +4009,35 @@ static void test_picker_flyouts(void)
     IInspectable_Release( flyout );
 }
 
+/* a Flyout's FlyoutPresenterStyle in markup is kept (Calculator adds setters to it in code) */
+static void test_flyout_presenter_style(void)
+{
+    IXamlReaderStatics *reader = NULL;
+    IInspectable *loaded = NULL;
+    IFlyout *flyout = NULL;
+    IStyle *style = NULL;
+
+    OK( RoGetActivationFactory( hs( L"Windows.UI.Xaml.Markup.XamlReader" ), &IID_IXamlReaderStatics, (void **)&reader ) );
+    if (!reader) return;
+    OK( IXamlReaderStatics_Load( reader, hs(
+        L"<Flyout xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\">"
+        L"<Flyout.FlyoutPresenterStyle><Style TargetType=\"FlyoutPresenter\"/></Flyout.FlyoutPresenterStyle>"
+        L"<TextBlock Text=\"hello\"/></Flyout>" ), &loaded ) );
+    if (loaded)
+    {
+        OK( IInspectable_QueryInterface( loaded, &IID_IFlyout, (void **)&flyout ) );
+        if (flyout)
+        {
+            OK( IFlyout_get_FlyoutPresenterStyle( flyout, &style ) );
+            CHECK( style != NULL );
+            if (style) IStyle_Release( style );
+            IFlyout_Release( flyout );
+        }
+        IInspectable_Release( loaded );
+    }
+    IXamlReaderStatics_Release( reader );
+}
+
 static void test_menu_flyout(void)
 {
     static const GUID IID_IMenuFlyout_ = {0xad3210f1,0x985b,0x4171,{0xbb,0xba,0x67,0xbc,0xc7,0x29,0x64,0x9b}};
@@ -4523,6 +4552,7 @@ int main( int argc, char **argv )
         printf( "generated members\n" ); test_generated_members();
         printf( "picker flyouts\n" ); test_picker_flyouts();
         printf( "menu flyout\n" ); test_menu_flyout();
+        printf( "flyout presenter style\n" ); test_flyout_presenter_style();
         printf( "keyboard accelerators\n" ); test_keyboard_accelerators();
         printf( "connected animation\n" ); test_connected_animation();
         printf( "video ad\n" ); test_video_ad();
