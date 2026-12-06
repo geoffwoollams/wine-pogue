@@ -17,7 +17,8 @@ UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplica
 - web views (XAML `WebView`, and WebView2 with `WINE_UWP_WEBVIEW2=wine`) drawn by Wine Gecko, with scripts written for current browsers converted as they load, so the casual games' ad pages run
 - toasts shown as desktop notifications, with their click and dismiss events
 - file and folder pickers (Wine's own file dialogs, which a game controller can drive too), the lists in which apps remember the files you picked (`AccessCache`), and `KnownFolders` (your Pictures, Music, Videos and Documents folders)
-- our own title bar, drawn like Windows 11's and in its light or dark theme: above the app in a window (or just its caption buttons over an app that draws its own title bar, as Calculator does, with the app's title bar dragging the window), and sliding down from the top of the screen in full screen (minimise, full screen/restore, close, drag to move, drag down to leave full screen), window titles from `ms-resource:` names, the launch size an app asks for, and games' own full screen buttons
+- the app's splash screen (its manifest's image and colour, the title bar in that colour too) while it loads, as Windows shows it
+- our own title bar, drawn like Windows 11's, in its light or dark theme or in the colours the app sets (`ApplicationView.TitleBar`): above the app in a window (or just its caption buttons over an app that draws its own title bar, as Calculator does, with the app's title bar dragging the window), and sliding down from the top of the screen in full screen (minimise, full screen/restore, close, drag to move, drag down to leave full screen), window titles from `ms-resource:` names, the launch size an app asks for, and games' own full screen buttons
 - a partial `Windows.UI.Xaml`, so simple XAML apps start and draw; see [XAML apps](#xaml-apps)
 - 32-bit (x86) apps, such as Windows 8.1 games: they run in WoW64 with a 32-bit DXVK, and the managed WinRT components they ship (which Windows hosts with its own CLRHost.dll) are built from their `.winmd` files; see [32-bit apps](#32-bit-x86-apps)
 - motion sensors from a game controller: a Nintendo Switch Pro Controller or Joy-Con (USB or Bluetooth), a Sony DualSense or DualShock 4 (USB or Bluetooth; the Sony ones are written from the reports' documented layout and not yet tested on hardware) back `Windows.Devices.Sensors` (`Accelerometer`, `Gyrometer`, `Inclinometer`, `OrientationSensor`, `SimpleOrientationSensor`), so games that steer by tilt (Asphalt 7) can be played by tilting the controller; without one a PC has no sensors, as before. `WINE_UWP_IMU_AXES="x,y,z"` (in an app's `.env` file) chooses which controller axis is which of the game's (`"-y,x,z"`: a minus flips one); `WINE_UWP_IMU_FAKE=1` is a synthetic sensor for testing
@@ -265,6 +266,7 @@ tests/xaml/run.sh
 
 | Variable | Effect |
 |---|---|
+| `WINE_UWP_NO_SPLASH=1` | Don't show the app's splash screen while it loads |
 | `WINE_CORE_WINDOWED=1` | Run in a window (the app's launch size, else 1280x720) with our title bar instead of full screen; `=system` uses your desktop's window frame instead |
 | `WINE_CORE_SCALE=1.5` | Report a display scale (like Windows' 150% setting); leave unset for 100% |
 | `WINE_APP_STORE_ID=...` | The Store ID reported for the app (it is not in the package manifest); apps that care need it set in [`apps/<package name>.conf`](apps/README.md) |
