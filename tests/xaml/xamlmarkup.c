@@ -3376,6 +3376,52 @@ static void check_api_surface(void)
         }
     }
 
+    /* TextBlock LineHeight, LineStackingStrategy and TextTrimming, ColumnDefinition and RowDefinition limits */
+    {
+        static const struct { const WCHAR *markup; float w, h; BOOL check_w, check_h; } tests[] =
+        {
+            { L"<TextBlock xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" Text=\"a&#xA;b\" "
+              L"LineHeight=\"40\" LineStackingStrategy=\"BlockLineHeight\"/>", 0, 80, FALSE, TRUE },
+            { L"<TextBlock xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" Text=\"a&#xA;b\" "
+              L"LineHeight=\"40\"/>", 0, 80, FALSE, TRUE },
+            { L"<Grid xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\"><Grid.ColumnDefinitions>"
+              L"<ColumnDefinition Width=\"Auto\" MinWidth=\"50\"/></Grid.ColumnDefinitions><Grid.RowDefinitions>"
+              L"<RowDefinition Height=\"Auto\" MinHeight=\"30\"/></Grid.RowDefinitions></Grid>", 50, 30, TRUE, TRUE },
+        };
+        static const WCHAR trimmed[] = L"<TextBlock xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" "
+                                       L"Text=\"Some long text\" TextTrimming=\"CharacterEllipsis\"/>";
+        TextTrimming trimming = TextTrimming_None;
+        IInspectable *object;
+        unsigned int i;
+        ITextBlock *tb;
+
+        for (i = 0; i < ARRAYSIZE(tests); i++)
+        {
+            Size avail = { 1000, 1000 }, desired = { 0, 0 };
+            IUIElement *ui;
+
+            if (!(object = xaml_load(tests[i].markup, &hr))) { check(0, "XamlReader.Load of line height test %u, hr %#lx", i, hr); continue; }
+            IInspectable_QueryInterface(object, &IID_IUIElement, (void **)&ui);
+            IUIElement_Measure(ui, avail);
+            IUIElement_get_DesiredSize(ui, &desired);
+            check((!tests[i].check_w || fabsf(desired.Width - tests[i].w) < 0.5f) &&
+                  (!tests[i].check_h || fabsf(desired.Height - tests[i].h) < 0.5f),
+                  "LineHeight / definition limits test %u measures %.0fx%.0f (%.1fx%.1f)", i, tests[i].w, tests[i].h,
+                  desired.Width, desired.Height);
+            IUIElement_Release(ui);
+            IInspectable_Release(object);
+        }
+        if (!(object = xaml_load(trimmed, &hr))) check(0, "XamlReader.Load of a trimmed TextBlock, hr %#lx", hr);
+        else
+        {
+            IInspectable_QueryInterface(object, &IID_ITextBlock, (void **)&tb);
+            ITextBlock_get_TextTrimming(tb, &trimming);
+            check(trimming == TextTrimming_CharacterEllipsis, "TextTrimming=\"CharacterEllipsis\" from markup (%d)", trimming);
+            ITextBlock_Release(tb);
+            IInspectable_Release(object);
+        }
+    }
+
     /* a PathGeometry of figures and segments, from markup (with and without the collection elements) and from code */
     {
         static const WCHAR *const markups[] =
