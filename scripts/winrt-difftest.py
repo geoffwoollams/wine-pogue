@@ -128,10 +128,16 @@ class Planner:
 
 
 def dll_classes(system32, dll, planner):
+    """the classes Windows registers for the DLL (build/compare/activatable.tsv, from the exported
+    HKLM\\SOFTWARE\\Microsoft\\WindowsRuntime\\ActivatableClassId), else the class names found in the file"""
+    runtime = {n for n, i in planner.w.types.items() if planner.w.kind(i) == 'runtimeclass'}
+    reg = os.path.join(BUILD, 'compare', 'activatable.tsv')
+    if os.path.exists(reg):
+        names = [l.split('\t')[0] for l in open(reg) if l.split('\t')[1].lower() == dll.lower()]
+        return sorted(n for n in names if n in runtime)
     spec = importlib.util.spec_from_file_location('cmp', os.path.join(HERE, 'winrt-dll-compare.py'))
     cmp = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(cmp)
-    runtime = {n for n, i in planner.w.types.items() if planner.w.kind(i) == 'runtimeclass'}
     data = open(os.path.join(system32, dll), 'rb').read()
     return sorted(cmp.class_names(data, runtime))
 
