@@ -1,0 +1,638 @@
+Subject: uwpwebview2: Add CoreWebView2.Profile and navigation with a CoreWebView2WebResourceRequest.
+
+Weather's web pages (its forecast, maps and history are MSN pages since 4.54) set the profile's
+PreferredColorScheme, then build their request with Environment.CreateWebResourceRequest (the page's address and
+the X-ICEPrime-* / X-MSEdge-* headers it needs) and open it with NavigateWithWebResourceRequest. ICoreWebView2_13
+and ICoreWebView2Environment2 were missing, so the page was never opened.
+
+The profile is the default one ("Default", in the package's LocalState\EBWebView, not in private mode); its
+download folder and colour scheme are kept. A request keeps its address, method, body and headers (looked up
+without case); NavigateWithWebResourceRequest gives them all to the browser.
+diff --git a/dlls/uwpwebview2/core.c b/dlls/uwpwebview2/core.c
+--- a/dlls/uwpwebview2/core.c
++++ b/dlls/uwpwebview2/core.c
+@@ -22,6 +22,8 @@
+ 
+ #include "private.h"
+ #include "shlwapi.h"
++#include "appmodel.h"
++#include "shcore.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(webview2);
+ 
+@@ -270,8 +272,12 @@
+     ICoreWebView2 ICoreWebView2_iface;
+     ICoreWebView2_2 ICoreWebView2_2_iface;
+     ICoreWebView2_3 ICoreWebView2_3_iface;
++    ICoreWebView2_13 ICoreWebView2_13_iface;
++    ICoreWebView2Profile ICoreWebView2Profile_iface;
+     LONG ref;
+     struct uwpweb *web;
++    CoreWebView2PreferredColorScheme color_scheme;
++    HSTRING download_folder;
+     ICoreWebView2Settings *settings;
+     ICoreWebView2Environment *environment;
+     struct events events[EV_COUNT];
+@@ -410,6 +416,7 @@
+         *out = &impl->ICoreWebView2_iface;
+     else if (IsEqualGUID( iid, &IID_ICoreWebView2_2 )) *out = &impl->ICoreWebView2_2_iface;
+     else if (IsEqualGUID( iid, &IID_ICoreWebView2_3 )) *out = &impl->ICoreWebView2_3_iface;
++    else if (IsEqualGUID( iid, &IID_ICoreWebView2_13 )) *out = &impl->ICoreWebView2_13_iface;
+     else
+     {
+         WARN( "%s not implemented.\n", debugstr_guid( iid ) );
+@@ -445,6 +452,7 @@
+         core_close( impl );
+         if (impl->settings) ICoreWebView2Settings_Release( impl->settings );
+         if (impl->environment) ICoreWebView2Environment_Release( impl->environment );
++        WindowsDeleteString( impl->download_folder );
+         free( impl );
+     }
+     return ref;
+@@ -783,12 +791,374 @@
+ CORE_EVENT( ICoreWebView2_2, impl_from_ICoreWebView2_2, WebResourceResponseReceived, ITypedEventHandler_CoreWebView2_CoreWebView2WebResourceResponseReceivedEventArgs, EV_RESPONSE )
+ CORE_EVENT( ICoreWebView2_2, impl_from_ICoreWebView2_2, DOMContentLoaded, ITypedEventHandler_CoreWebView2_CoreWebView2DOMContentLoadedEventArgs, EV_DOM )
+ 
+-static HRESULT WINAPI core2_NavigateWithWebResourceRequest( ICoreWebView2_2 *iface, ICoreWebView2WebResourceRequest *request )
++/* ---- CoreWebView2WebResourceRequest and its CoreWebView2HttpRequestHeaders, for NavigateWithWebResourceRequest ---- */
++
++struct header
++{
++    WCHAR *name, *value;
++};
++
++struct request
++{
++    ICoreWebView2WebResourceRequest ICoreWebView2WebResourceRequest_iface;
++    ICoreWebView2HttpRequestHeaders ICoreWebView2HttpRequestHeaders_iface;
++    LONG ref;
++    HSTRING uri, method;
++    IRandomAccessStream *content;
++    struct header *headers;
++    UINT32 header_count, header_size;
++};
++
++static const struct ICoreWebView2WebResourceRequestVtbl request_vtbl;
++
++static inline struct request *impl_from_ICoreWebView2WebResourceRequest( ICoreWebView2WebResourceRequest *iface )
++{
++    return CONTAINING_RECORD( iface, struct request, ICoreWebView2WebResourceRequest_iface );
++}
++
++static struct request *unsafe_request( ICoreWebView2WebResourceRequest *iface )
++{
++    if (!iface || iface->lpVtbl != &request_vtbl) return NULL;
++    return impl_from_ICoreWebView2WebResourceRequest( iface );
++}
++
++static HRESULT WINAPI request_QueryInterface( ICoreWebView2WebResourceRequest *iface, REFIID iid, void **out )
++{
++    struct request *impl = impl_from_ICoreWebView2WebResourceRequest( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_ICoreWebView2WebResourceRequest ))
++        *out = &impl->ICoreWebView2WebResourceRequest_iface;
++    else
++    {
++        WARN( "%s not implemented.\n", debugstr_guid( iid ) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    InterlockedIncrement( &impl->ref );
++    return S_OK;
++}
++
++static ULONG WINAPI request_AddRef( ICoreWebView2WebResourceRequest *iface )
++{
++    return InterlockedIncrement( &impl_from_ICoreWebView2WebResourceRequest( iface )->ref );
++}
++
++static ULONG WINAPI request_Release( ICoreWebView2WebResourceRequest *iface )
++{
++    struct request *impl = impl_from_ICoreWebView2WebResourceRequest( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    UINT32 i;
++
++    if (!ref)
++    {
++        WindowsDeleteString( impl->uri );
++        WindowsDeleteString( impl->method );
++        if (impl->content) IRandomAccessStream_Release( impl->content );
++        for (i = 0; i < impl->header_count; i++)
++        {
++            free( impl->headers[i].name );
++            free( impl->headers[i].value );
++        }
++        free( impl->headers );
++        free( impl );
++    }
++    return ref;
++}
++
++IINSPECTABLE_STUBS( request, ICoreWebView2WebResourceRequest, L"Microsoft.Web.WebView2.Core.CoreWebView2WebResourceRequest" )
++
++static HRESULT WINAPI request_get_Uri( ICoreWebView2WebResourceRequest *iface, HSTRING *value )
++{
++    return WindowsDuplicateString( impl_from_ICoreWebView2WebResourceRequest( iface )->uri, value );
++}
++
++static HRESULT WINAPI request_put_Uri( ICoreWebView2WebResourceRequest *iface, HSTRING value )
++{
++    struct request *impl = impl_from_ICoreWebView2WebResourceRequest( iface );
++    HSTRING copy;
++    HRESULT hr;
++
++    TRACE( "%p, %s.\n", iface, debugstr_hstring( value ) );
++    if (FAILED(hr = WindowsDuplicateString( value, &copy ))) return hr;
++    WindowsDeleteString( impl->uri );
++    impl->uri = copy;
++    return S_OK;
++}
++
++static HRESULT WINAPI request_get_Method( ICoreWebView2WebResourceRequest *iface, HSTRING *value )
++{
++    return WindowsDuplicateString( impl_from_ICoreWebView2WebResourceRequest( iface )->method, value );
++}
++
++static HRESULT WINAPI request_put_Method( ICoreWebView2WebResourceRequest *iface, HSTRING value )
++{
++    struct request *impl = impl_from_ICoreWebView2WebResourceRequest( iface );
++    HSTRING copy;
++    HRESULT hr;
++
++    TRACE( "%p, %s.\n", iface, debugstr_hstring( value ) );
++    if (FAILED(hr = WindowsDuplicateString( value, &copy ))) return hr;
++    WindowsDeleteString( impl->method );
++    impl->method = copy;
++    return S_OK;
++}
++
++static HRESULT WINAPI request_get_Content( ICoreWebView2WebResourceRequest *iface, IRandomAccessStream **value )
++{
++    struct request *impl = impl_from_ICoreWebView2WebResourceRequest( iface );
++    if ((*value = impl->content)) IRandomAccessStream_AddRef( *value );
++    return S_OK;
++}
++
++static HRESULT WINAPI request_put_Content( ICoreWebView2WebResourceRequest *iface, IRandomAccessStream *value )
++{
++    struct request *impl = impl_from_ICoreWebView2WebResourceRequest( iface );
++
++    TRACE( "%p, %p.\n", iface, value );
++    if (value) IRandomAccessStream_AddRef( value );
++    if (impl->content) IRandomAccessStream_Release( impl->content );
++    impl->content = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI request_get_Headers( ICoreWebView2WebResourceRequest *iface, ICoreWebView2HttpRequestHeaders **value )
+ {
+-    FIXME( "%p, %p stub!\n", iface, request );
++    struct request *impl = impl_from_ICoreWebView2WebResourceRequest( iface );
++
++    *value = &impl->ICoreWebView2HttpRequestHeaders_iface;
++    ICoreWebView2HttpRequestHeaders_AddRef( *value );
++    return S_OK;
++}
++
++static const struct ICoreWebView2WebResourceRequestVtbl request_vtbl =
++{
++    request_QueryInterface, request_AddRef, request_Release, request_GetIids, request_GetRuntimeClassName,
++    request_GetTrustLevel, request_get_Uri, request_put_Uri, request_get_Method, request_put_Method,
++    request_get_Content, request_put_Content, request_get_Headers,
++};
++
++/* the headers: names compared without case, as HTTP's */
++static inline struct request *impl_from_ICoreWebView2HttpRequestHeaders( ICoreWebView2HttpRequestHeaders *iface )
++{
++    return CONTAINING_RECORD( iface, struct request, ICoreWebView2HttpRequestHeaders_iface );
++}
++
++static HRESULT WINAPI headers_QueryInterface( ICoreWebView2HttpRequestHeaders *iface, REFIID iid, void **out )
++{
++    struct request *impl = impl_from_ICoreWebView2HttpRequestHeaders( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_ICoreWebView2HttpRequestHeaders ))
++    {
++        *out = iface;
++        InterlockedIncrement( &impl->ref );
++        return S_OK;
++    }
++    WARN( "%s not implemented.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++static ULONG WINAPI headers_AddRef( ICoreWebView2HttpRequestHeaders *iface )
++{
++    return request_AddRef( &impl_from_ICoreWebView2HttpRequestHeaders( iface )->ICoreWebView2WebResourceRequest_iface );
++}
++static ULONG WINAPI headers_Release( ICoreWebView2HttpRequestHeaders *iface )
++{
++    return request_Release( &impl_from_ICoreWebView2HttpRequestHeaders( iface )->ICoreWebView2WebResourceRequest_iface );
++}
++IINSPECTABLE_STUBS( headers, ICoreWebView2HttpRequestHeaders, L"Microsoft.Web.WebView2.Core.CoreWebView2HttpRequestHeaders" )
++
++static struct header *header_find( struct request *impl, const WCHAR *name )
++{
++    UINT32 i;
++    for (i = 0; i < impl->header_count; i++) if (!wcsicmp( impl->headers[i].name, name )) return &impl->headers[i];
++    return NULL;
++}
++
++static HRESULT header_set( struct request *impl, const WCHAR *name, UINT32 name_len, const WCHAR *value, UINT32 value_len )
++{
++    WCHAR *n, *v;
++    struct header *h;
++
++    if (!(n = malloc( (name_len + 1) * sizeof(WCHAR) ))) return E_OUTOFMEMORY;
++    memcpy( n, name, name_len * sizeof(WCHAR) );
++    n[name_len] = 0;
++    if (!(v = malloc( (value_len + 1) * sizeof(WCHAR) )))
++    {
++        free( n );
++        return E_OUTOFMEMORY;
++    }
++    memcpy( v, value, value_len * sizeof(WCHAR) );
++    v[value_len] = 0;
++    if ((h = header_find( impl, n )))
++    {
++        free( n );
++        free( h->value );
++        h->value = v;
++        return S_OK;
++    }
++    if (impl->header_count == impl->header_size)
++    {
++        UINT32 size = max( 8, impl->header_size * 2 );
++        struct header *headers = realloc( impl->headers, size * sizeof(*headers) );
++        if (!headers)
++        {
++            free( n );
++            free( v );
++            return E_OUTOFMEMORY;
++        }
++        impl->headers = headers;
++        impl->header_size = size;
++    }
++    impl->headers[impl->header_count].name = n;
++    impl->headers[impl->header_count++].value = v;
++    return S_OK;
++}
++
++static HRESULT WINAPI headers_GetHeader( ICoreWebView2HttpRequestHeaders *iface, HSTRING name, HSTRING *result )
++{
++    struct header *h = header_find( impl_from_ICoreWebView2HttpRequestHeaders( iface ), WindowsGetStringRawBuffer( name, NULL ) );
++
++    TRACE( "%p, %s.\n", iface, debugstr_hstring( name ) );
++    if (!h) return E_INVALIDARG;
++    return WindowsCreateString( h->value, wcslen( h->value ), result );
++}
++
++static HRESULT WINAPI headers_GetHeaders( ICoreWebView2HttpRequestHeaders *iface, HSTRING name,
++                                          ICoreWebView2HttpHeadersCollectionIterator **result )
++{
++    FIXME( "%p, %s stub!\n", iface, debugstr_hstring( name ) );
+     return E_NOTIMPL;
+ }
+ 
++static HRESULT WINAPI headers_Contains( ICoreWebView2HttpRequestHeaders *iface, HSTRING name, boolean *result )
++{
++    *result = !!header_find( impl_from_ICoreWebView2HttpRequestHeaders( iface ), WindowsGetStringRawBuffer( name, NULL ) );
++    return S_OK;
++}
++
++static HRESULT WINAPI headers_SetHeader( ICoreWebView2HttpRequestHeaders *iface, HSTRING name, HSTRING value )
++{
++    UINT32 name_len, value_len;
++    const WCHAR *n = WindowsGetStringRawBuffer( name, &name_len ), *v = WindowsGetStringRawBuffer( value, &value_len );
++
++    TRACE( "%p, %s, %s.\n", iface, debugstr_hstring( name ), debugstr_hstring( value ) );
++    if (!name_len) return E_INVALIDARG;
++    return header_set( impl_from_ICoreWebView2HttpRequestHeaders( iface ), n, name_len, v, value_len );
++}
++
++static HRESULT WINAPI headers_RemoveHeader( ICoreWebView2HttpRequestHeaders *iface, HSTRING name )
++{
++    struct request *impl = impl_from_ICoreWebView2HttpRequestHeaders( iface );
++    struct header *h = header_find( impl, WindowsGetStringRawBuffer( name, NULL ) );
++
++    TRACE( "%p, %s.\n", iface, debugstr_hstring( name ) );
++    if (!h) return S_OK;
++    free( h->name );
++    free( h->value );
++    *h = impl->headers[--impl->header_count];
++    return S_OK;
++}
++
++static const struct ICoreWebView2HttpRequestHeadersVtbl headers_vtbl =
++{
++    headers_QueryInterface, headers_AddRef, headers_Release, headers_GetIids, headers_GetRuntimeClassName,
++    headers_GetTrustLevel, headers_GetHeader, headers_GetHeaders, headers_Contains, headers_SetHeader,
++    headers_RemoveHeader,
++};
++
++/* Environment2.CreateWebResourceRequest: headers come as "Name: value" lines */
++static HRESULT request_create( HSTRING uri, HSTRING method, IRandomAccessStream *content, HSTRING headers,
++                               ICoreWebView2WebResourceRequest **out )
++{
++    const WCHAR *line = WindowsGetStringRawBuffer( headers, NULL );
++    struct request *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->ICoreWebView2WebResourceRequest_iface.lpVtbl = &request_vtbl;
++    impl->ICoreWebView2HttpRequestHeaders_iface.lpVtbl = &headers_vtbl;
++    impl->ref = 1;
++    WindowsDuplicateString( uri, &impl->uri );
++    WindowsDuplicateString( method, &impl->method );
++    if ((impl->content = content)) IRandomAccessStream_AddRef( content );
++    while (line && *line)
++    {
++        const WCHAR *end = line + wcscspn( line, L"\r\n" ), *colon = line;
++
++        while (colon < end && *colon != ':') colon++;
++        if (colon == end) colon = NULL;
++
++        if (colon && colon > line)
++        {
++            const WCHAR *value = colon + 1, *name_end = colon;
++            while (value < end && (*value == ' ' || *value == '\t')) value++;
++            while (name_end > line && (name_end[-1] == ' ' || name_end[-1] == '\t')) name_end--;
++            header_set( impl, line, name_end - line, value, end - value );
++        }
++        line = end + wcsspn( end, L"\r\n" );
++    }
++    *out = &impl->ICoreWebView2WebResourceRequest_iface;
++    return S_OK;
++}
++
++/* the request's body, read whole */
++static BYTE *request_body( struct request *impl, DWORD *size )
++{
++    IStream *stream;
++    STATSTG stat;
++    BYTE *data = NULL;
++    ULONG read = 0;
++
++    *size = 0;
++    if (!impl->content || FAILED(CreateStreamOverRandomAccessStream( (IUnknown *)impl->content, &IID_IStream, (void **)&stream )))
++        return NULL;
++    if (SUCCEEDED(IStream_Stat( stream, &stat, STATFLAG_NONAME )) && stat.cbSize.QuadPart &&
++        stat.cbSize.QuadPart < 64 * 1024 * 1024 && (data = malloc( stat.cbSize.QuadPart )))
++    {
++        LARGE_INTEGER zero = {{0}};
++        IStream_Seek( stream, zero, STREAM_SEEK_SET, NULL );
++        IStream_Read( stream, data, stat.cbSize.QuadPart, &read );
++        *size = read;
++    }
++    IStream_Release( stream );
++    return data;
++}
++
++static HRESULT WINAPI core2_NavigateWithWebResourceRequest( ICoreWebView2_2 *iface, ICoreWebView2WebResourceRequest *request )
++{
++    struct core *impl = impl_from_ICoreWebView2_2( iface );
++    struct request *req = unsafe_request( request );
++    WCHAR *headers = NULL;
++    size_t len = 1;
++    BYTE *body;
++    DWORD size;
++    UINT32 i;
++    HRESULT hr;
++
++    TRACE( "%p, %p.\n", iface, request );
++    if (!req) return E_INVALIDARG;
++    if (!impl->web) return E_ABORT;
++    for (i = 0; i < req->header_count; i++) len += wcslen( req->headers[i].name ) + wcslen( req->headers[i].value ) + 4;
++    if (req->header_count && (headers = malloc( len * sizeof(WCHAR) )))
++    {
++        headers[0] = 0;
++        for (i = 0; i < req->header_count; i++)
++            swprintf( headers + wcslen( headers ), len - wcslen( headers ), L"%s: %s\r\n", req->headers[i].name,
++                      req->headers[i].value );
++    }
++    body = request_body( req, &size );
++    TRACE( "%s %s, %u header(s), %lu byte(s).\n", debugstr_hstring( req->method ), debugstr_hstring( req->uri ),
++           req->header_count, size );
++    impl->blank_nav = FALSE;
++    hr = uwpweb_navigate( impl->web, WindowsGetStringRawBuffer( req->uri, NULL ),
++                          WindowsGetStringLen( req->method ) ? WindowsGetStringRawBuffer( req->method, NULL ) : NULL,
++                          headers, body, size );
++    free( headers );
++    free( body );
++    return hr;
++}
++
+ static const struct ICoreWebView2_2Vtbl core2_vtbl =
+ {
+     core2_QueryInterface, core2_AddRef, core2_Release, core2_GetIids, core2_GetRuntimeClassName, core2_GetTrustLevel,
+@@ -845,6 +1215,139 @@
+     core3_ClearVirtualHostNameToFolderMapping,
+ };
+ 
++/* ICoreWebView2_13: the profile */
++static inline struct core *impl_from_ICoreWebView2_13( ICoreWebView2_13 *iface )
++{
++    return CONTAINING_RECORD( iface, struct core, ICoreWebView2_13_iface );
++}
++
++FORWARD_IUNKNOWN( core13, ICoreWebView2_13, struct core, ICoreWebView2_13_iface, core_QueryInterface, core_AddRef, core_Release, ICoreWebView2_iface )
++IINSPECTABLE_STUBS( core13, ICoreWebView2_13, L"Microsoft.Web.WebView2.Core.CoreWebView2" )
++
++static HRESULT WINAPI core13_get_Profile( ICoreWebView2_13 *iface, ICoreWebView2Profile **value )
++{
++    struct core *impl = impl_from_ICoreWebView2_13( iface );
++
++    TRACE( "%p.\n", iface );
++    if (!value) return E_POINTER;
++    *value = &impl->ICoreWebView2Profile_iface;
++    ICoreWebView2Profile_AddRef( *value );
++    return S_OK;
++}
++
++static const struct ICoreWebView2_13Vtbl core13_vtbl =
++{
++    core13_QueryInterface, core13_AddRef, core13_Release, core13_GetIids, core13_GetRuntimeClassName, core13_GetTrustLevel,
++    core13_get_Profile,
++};
++
++/* CoreWebView2Profile: the one default profile, kept with the web view it came from */
++static inline struct core *impl_from_ICoreWebView2Profile( ICoreWebView2Profile *iface )
++{
++    return CONTAINING_RECORD( iface, struct core, ICoreWebView2Profile_iface );
++}
++
++static HRESULT WINAPI profile_QueryInterface( ICoreWebView2Profile *iface, REFIID iid, void **out )
++{
++    struct core *impl = impl_from_ICoreWebView2Profile( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_ICoreWebView2Profile ))
++    {
++        *out = iface;
++        InterlockedIncrement( &impl->ref );
++        return S_OK;
++    }
++    WARN( "%s not implemented.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++static ULONG WINAPI profile_AddRef( ICoreWebView2Profile *iface )
++{
++    return core_AddRef( &impl_from_ICoreWebView2Profile( iface )->ICoreWebView2_iface );
++}
++static ULONG WINAPI profile_Release( ICoreWebView2Profile *iface )
++{
++    return core_Release( &impl_from_ICoreWebView2Profile( iface )->ICoreWebView2_iface );
++}
++IINSPECTABLE_STUBS( profile, ICoreWebView2Profile, L"Microsoft.Web.WebView2.Core.CoreWebView2Profile" )
++
++/* Edge names the profile a web view gets by default "Default" */
++static HRESULT WINAPI profile_get_ProfileName( ICoreWebView2Profile *iface, HSTRING *value )
++{
++    TRACE( "%p.\n", iface );
++    return WindowsCreateString( L"Default", 7, value );
++}
++
++static HRESULT WINAPI profile_get_IsInPrivateModeEnabled( ICoreWebView2Profile *iface, boolean *value )
++{
++    TRACE( "%p.\n", iface );
++    *value = FALSE;
++    return S_OK;
++}
++
++/* a packaged app's web data is in its local folder: LocalState\EBWebView\Default */
++static HRESULT WINAPI profile_get_ProfilePath( ICoreWebView2Profile *iface, HSTRING *value )
++{
++    WCHAR path[MAX_PATH], family[128];
++    UINT32 len = ARRAY_SIZE(family);
++
++    TRACE( "%p.\n", iface );
++    if (!GetEnvironmentVariableW( L"LOCALAPPDATA", path, MAX_PATH )) return WindowsCreateString( NULL, 0, value );
++    if (!GetCurrentPackageFamilyName( &len, family ))
++        swprintf( path + wcslen( path ), MAX_PATH - wcslen( path ), L"\\Packages\\%s\\LocalState", family );
++    wcscat( path, L"\\EBWebView\\Default" );
++    return WindowsCreateString( path, wcslen( path ), value );
++}
++
++static HRESULT WINAPI profile_get_DefaultDownloadFolderPath( ICoreWebView2Profile *iface, HSTRING *value )
++{
++    struct core *impl = impl_from_ICoreWebView2Profile( iface );
++    WCHAR path[MAX_PATH];
++
++    TRACE( "%p.\n", iface );
++    if (impl->download_folder) return WindowsDuplicateString( impl->download_folder, value );
++    if (!GetEnvironmentVariableW( L"USERPROFILE", path, MAX_PATH - 10 )) return WindowsCreateString( NULL, 0, value );
++    wcscat( path, L"\\Downloads" );
++    return WindowsCreateString( path, wcslen( path ), value );
++}
++
++static HRESULT WINAPI profile_put_DefaultDownloadFolderPath( ICoreWebView2Profile *iface, HSTRING value )
++{
++    struct core *impl = impl_from_ICoreWebView2Profile( iface );
++    HSTRING copy;
++    HRESULT hr;
++
++    TRACE( "%p, %s.\n", iface, debugstr_hstring( value ) );
++    if (FAILED(hr = WindowsDuplicateString( value, &copy ))) return hr;
++    WindowsDeleteString( impl->download_folder );
++    impl->download_folder = copy;
++    return S_OK;
++}
++
++static HRESULT WINAPI profile_get_PreferredColorScheme( ICoreWebView2Profile *iface, CoreWebView2PreferredColorScheme *value )
++{
++    TRACE( "%p.\n", iface );
++    *value = impl_from_ICoreWebView2Profile( iface )->color_scheme;
++    return S_OK;
++}
++
++/* kept and given back: Wine Gecko's pages follow no prefers-color-scheme yet */
++static HRESULT WINAPI profile_put_PreferredColorScheme( ICoreWebView2Profile *iface, CoreWebView2PreferredColorScheme value )
++{
++    TRACE( "%p, %d.\n", iface, value );
++    impl_from_ICoreWebView2Profile( iface )->color_scheme = value;
++    return S_OK;
++}
++
++static const struct ICoreWebView2ProfileVtbl profile_vtbl =
++{
++    profile_QueryInterface, profile_AddRef, profile_Release, profile_GetIids, profile_GetRuntimeClassName, profile_GetTrustLevel,
++    profile_get_ProfileName, profile_get_IsInPrivateModeEnabled, profile_get_ProfilePath,
++    profile_get_DefaultDownloadFolderPath, profile_put_DefaultDownloadFolderPath,
++    profile_get_PreferredColorScheme, profile_put_PreferredColorScheme,
++};
++
+ static HRESULT core_create( HWND parent, ICoreWebView2Environment *environment, struct core **out )
+ {
+     struct core *impl;
+@@ -853,6 +1356,8 @@
+     impl->ICoreWebView2_iface.lpVtbl = &core_vtbl;
+     impl->ICoreWebView2_2_iface.lpVtbl = &core2_vtbl;
+     impl->ICoreWebView2_3_iface.lpVtbl = &core3_vtbl;
++    impl->ICoreWebView2_13_iface.lpVtbl = &core13_vtbl;
++    impl->ICoreWebView2Profile_iface.lpVtbl = &profile_vtbl;
+     impl->ref = 1;
+     if (!(impl->web = uwpweb_create( parent, web_callback, impl )))
+     {
+@@ -1489,6 +1994,7 @@
+ {
+     ICoreWebView2Environment ICoreWebView2Environment_iface;
+     ICoreWebView2Environment_Manual ICoreWebView2Environment_Manual_iface;
++    ICoreWebView2Environment2 ICoreWebView2Environment2_iface;
+     ICoreWebView2Environment3 ICoreWebView2Environment3_iface;
+     ICoreWebView2Environment7 ICoreWebView2Environment7_iface;
+     LONG ref;
+@@ -1509,6 +2015,7 @@
+         IsEqualGUID( iid, &IID_ICoreWebView2Environment ))
+         *out = &impl->ICoreWebView2Environment_iface;
+     else if (IsEqualGUID( iid, &IID_ICoreWebView2Environment_Manual )) *out = &impl->ICoreWebView2Environment_Manual_iface;
++    else if (IsEqualGUID( iid, &IID_ICoreWebView2Environment2 )) *out = &impl->ICoreWebView2Environment2_iface;
+     else if (IsEqualGUID( iid, &IID_ICoreWebView2Environment3 )) *out = &impl->ICoreWebView2Environment3_iface;
+     else if (IsEqualGUID( iid, &IID_ICoreWebView2Environment7 )) *out = &impl->ICoreWebView2Environment7_iface;
+     else
+@@ -1660,6 +2167,26 @@
+     return WindowsDuplicateString( impl->user_data, value );
+ }
+ 
++/* ICoreWebView2Environment2 */
++FORWARD_IUNKNOWN( environment2, ICoreWebView2Environment2, struct environment, ICoreWebView2Environment2_iface, environment_QueryInterface,
++                  environment_AddRef, environment_Release, ICoreWebView2Environment_iface )
++IINSPECTABLE_STUBS( environment2, ICoreWebView2Environment2, L"Microsoft.Web.WebView2.Core.CoreWebView2Environment" )
++
++static HRESULT WINAPI environment2_CreateWebResourceRequest( ICoreWebView2Environment2 *iface, HSTRING uri, HSTRING method,
++        IRandomAccessStream *post_data, HSTRING headers, ICoreWebView2WebResourceRequest **result )
++{
++    TRACE( "%p, %s, %s, %p, %s.\n", iface, debugstr_hstring( uri ), debugstr_hstring( method ), post_data,
++           debugstr_hstring( headers ) );
++    if (!result) return E_POINTER;
++    return request_create( uri, method, post_data, headers, result );
++}
++
++static const struct ICoreWebView2Environment2Vtbl environment2_vtbl =
++{
++    environment2_QueryInterface, environment2_AddRef, environment2_Release, environment2_GetIids,
++    environment2_GetRuntimeClassName, environment2_GetTrustLevel, environment2_CreateWebResourceRequest,
++};
++
+ static const struct ICoreWebView2Environment7Vtbl environment7_vtbl =
+ {
+     environment7_QueryInterface, environment7_AddRef, environment7_Release, environment7_GetIids,
+@@ -1673,6 +2200,7 @@
+     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
+     impl->ICoreWebView2Environment_iface.lpVtbl = &environment_vtbl;
+     impl->ICoreWebView2Environment_Manual_iface.lpVtbl = &environment_manual_vtbl;
++    impl->ICoreWebView2Environment2_iface.lpVtbl = &environment2_vtbl;
+     impl->ICoreWebView2Environment3_iface.lpVtbl = &environment3_vtbl;
+     impl->ICoreWebView2Environment7_iface.lpVtbl = &environment7_vtbl;
+     impl->ref = 1;
+diff --git a/dlls/uwpwebview2/Makefile.in b/dlls/uwpwebview2/Makefile.in
+--- a/dlls/uwpwebview2/Makefile.in
++++ b/dlls/uwpwebview2/Makefile.in
+@@ -1,5 +1,5 @@
+ MODULE    = uwpwebview2.dll
+-IMPORTS   = combase uuid ole32 oleaut32 shlwapi user32 uwpweb
++IMPORTS   = combase uuid ole32 oleaut32 shlwapi shcore user32 uwpweb kernelbase
+ 
+ SOURCES = \
+ 	core.c \
