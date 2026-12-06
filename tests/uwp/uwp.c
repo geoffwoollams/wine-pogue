@@ -2399,6 +2399,96 @@ static void test_crypto_mac_kdf(void)
     IUnknown_Release( (IUnknown *)protection );
 }
 
+/* number formatters with a symbol, and number rounders */
+static void test_number_formatters(void)
+{
+    static const GUID IID_ICurrencyFormatterFactory_t = {0x86c7537e,0xb938,0x4aa2,{0x84,0xb0,0x2c,0x33,0xdc,0x5b,0x14,0x50}};
+    static const GUID IID_INumberFormatter_t = {0xa5007c49,0x7676,0x4db7,{0x86,0x31,0x1b,0x6f,0xf2,0x65,0xca,0xa9}};
+    static const GUID IID_INumberFormatterOptions_t = {0x80332d21,0xaee1,0x4a39,{0xba,0xa2,0x07,0xed,0x8c,0x96,0xda,0xf6}};
+    static const GUID IID_INumberParser_t = {0xe6659412,0x4a13,0x4a53,{0x83,0xa1,0x39,0x2f,0xbe,0x4c,0xff,0x9f}};
+    static const GUID IID_INumberRounder_t = {0x5473c375,0x38ed,0x4631,{0xb8,0x0c,0xef,0x34,0xfc,0x48,0xb7,0xf5}};
+    static const GUID IID_IIncrementNumberRounder_t = {0x70a64ff8,0x66ab,0x4155,{0x9d,0xa1,0x73,0x9e,0x46,0x76,0x45,0x43}};
+    static const GUID IID_ISignificantDigitsNumberRounder_t = {0xf5941bca,0x6646,0x4913,{0x8c,0x76,0x1b,0x19,0x1f,0xf9,0x4d,0xfd}};
+    typedef HRESULT (WINAPI *code_fn)(void *, HSTRING, void **);
+    typedef HRESULT (WINAPI *double_fn)(void *, DOUBLE, HSTRING *);
+    typedef HRESULT (WINAPI *parse_fn)(void *, HSTRING, void **);
+    typedef HRESULT (WINAPI *round_fn)(void *, DOUBLE, DOUBLE *);
+    typedef HRESULT (WINAPI *put_double_fn)(void *, DOUBLE);
+    typedef HRESULT (WINAPI *put_u32_fn)(void *, UINT32);
+    void *currencies = factory( L"Windows.Globalization.NumberFormatting.CurrencyFormatter", &IID_ICurrencyFormatterFactory_t );
+    void *percent = activate( L"Windows.Globalization.NumberFormatting.PercentFormatter", &IID_INumberFormatter_t );
+    void *increment = activate( L"Windows.Globalization.NumberFormatting.IncrementNumberRounder", &IID_INumberRounder_t );
+    void *significant = activate( L"Windows.Globalization.NumberFormatting.SignificantDigitsNumberRounder", &IID_INumberRounder_t );
+    void *currency = NULL, *formatter = NULL, *parser = NULL, *options = NULL, *boxed = NULL;
+    HSTRING str = NULL;
+    DOUBLE rounded = 0;
+
+    CHECK( currencies && percent && increment && significant );
+    if (!currencies || !percent || !increment || !significant) return;
+
+    /* a percent is the value times 100, with the locale's sign */
+    OK( VCALL( percent, 8, double_fn, 0.25, &str ) );
+    CHECK( str && wcsstr( WindowsGetStringRawBuffer( str, NULL ), L"25" ) && wcschr( WindowsGetStringRawBuffer( str, NULL ), '%' ) );
+    if (str && SUCCEEDED(IUnknown_QueryInterface( (IUnknown *)percent, &IID_INumberParser_t, &parser )))
+    {
+        OK( VCALL( parser, 8, parse_fn, str, &boxed ) );   /* ParseDouble: back to 0.25 */
+        CHECK( boxed != NULL );
+        if (boxed)
+        {
+            DOUBLE value = 0;
+            typedef HRESULT (WINAPI *get_double_fn)(void *, DOUBLE *);
+            OK( VCALL( boxed, 6, get_double_fn, &value ) );
+            CHECK( value == 0.25 );
+            IUnknown_Release( (IUnknown *)boxed );
+        }
+        IUnknown_Release( (IUnknown *)parser );
+    }
+    WindowsDeleteString( str ); str = NULL;
+
+    /* US dollars have cents and a dollar sign */
+    OK( VCALL( currencies, 6, code_fn, hs( L"USD" ), &currency ) );
+    CHECK( VCALL( currencies, 6, code_fn, hs( L"US" ), &formatter ) == E_INVALIDARG );
+    if (currency && SUCCEEDED(IUnknown_QueryInterface( (IUnknown *)currency, &IID_INumberFormatter_t, &formatter )))
+    {
+        OK( VCALL( formatter, 8, double_fn, 1234.5, &str ) );   /* not grouped by default */
+        CHECK( str && wcsstr( WindowsGetStringRawBuffer( str, NULL ), L"1234.50" ) && wcschr( WindowsGetStringRawBuffer( str, NULL ), '$' ) );
+        WindowsDeleteString( str ); str = NULL;
+        if (SUCCEEDED(IUnknown_QueryInterface( (IUnknown *)currency, &IID_INumberFormatterOptions_t, &options )))
+        {
+            typedef HRESULT (WINAPI *put_bool_fn)(void *, boolean);
+            OK( VCALL( options, 13, put_bool_fn, TRUE ) );   /* put_IsGrouped */
+            IUnknown_Release( (IUnknown *)options ); options = NULL;
+            OK( VCALL( formatter, 8, double_fn, 1234.5, &str ) );
+            CHECK( str && wcsstr( WindowsGetStringRawBuffer( str, NULL ), L"1,234.50" ) );
+            WindowsDeleteString( str ); str = NULL;
+        }
+        IUnknown_Release( (IUnknown *)formatter );
+    }
+    if (currency) IUnknown_Release( (IUnknown *)currency );
+
+    /* rounders: quarters, and three significant digits */
+    if (SUCCEEDED(IUnknown_QueryInterface( (IUnknown *)increment, &IID_IIncrementNumberRounder_t, &options )))
+    {
+        OK( VCALL( options, 9, put_double_fn, 0.25 ) );
+        CHECK( VCALL( options, 9, put_double_fn, 0.3 ) == E_INVALIDARG );
+        IUnknown_Release( (IUnknown *)options );
+    }
+    OK( VCALL( increment, 11, round_fn, 1.13, &rounded ) );
+    CHECK( rounded == 1.25 );
+    if (SUCCEEDED(IUnknown_QueryInterface( (IUnknown *)significant, &IID_ISignificantDigitsNumberRounder_t, &options )))
+    {
+        OK( VCALL( options, 9, put_u32_fn, 3 ) );
+        IUnknown_Release( (IUnknown *)options );
+    }
+    OK( VCALL( significant, 11, round_fn, 12345.0, &rounded ) );
+    CHECK( rounded == 12300.0 );
+
+    IUnknown_Release( (IUnknown *)currencies );
+    IUnknown_Release( (IUnknown *)percent );
+    IUnknown_Release( (IUnknown *)increment );
+    IUnknown_Release( (IUnknown *)significant );
+}
+
 static void test_media_encoding_properties(void)
 {
     static const GUID IID_IVideoEncodingPropertiesStatics_t = {0x3ce14d44,0x1dc5,0x43db,{0x9f,0x38,0xeb,0xeb,0xf9,0x01,0x52,0xcb}};
@@ -4158,6 +4248,7 @@ int main( int argc, char **argv )
     printf( "software bitmap source\n" ); test_software_bitmap_source();
     printf( "media encoding properties\n" ); test_media_encoding_properties();
     printf( "crypto mac kdf\n" ); test_crypto_mac_kdf();
+    printf( "number formatters\n" ); test_number_formatters();
     printf( "xbox live gamer picture\n" ); test_xbl_gamerpic( dir );
     printf( "xaml statics\n" ); test_xaml_statics();
     printf( "character groupings\n" ); test_character_groupings();
