@@ -1,8 +1,8 @@
 # wine-uwp
 
-Run **UWP (Microsoft Store) apps and games** on Linux with a patched Wine 12.0 (12.0-rc1, a release candidate).
+Run **UWP (Microsoft Store) apps and games** on Linux with a patched Wine 12.
 
-<p align="center"><img src=".github/winrt-methods.svg" width="800" alt="15,952 of 33,757 Windows Runtime methods implemented (47.3%), written in Wine's C, no Microsoft DLLs"></p>
+<p align="center"><img src=".github/winrt-methods.svg" width="800" alt="18,992 of 33,757 Windows Runtime methods implemented (56.3%), by Wine DLL, written in Wine's C, no Microsoft DLLs"></p>
 
 UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplication`, get a `CoreWindow`, and read their identity, storage, licence and sign-in from WinRT classes that Wine 12.0 mostly lacks. This project adds the missing pieces, without touching the app's files:
 
