@@ -33,6 +33,9 @@ INT64_LIKE = {'INT64', 'UINT64'}
 # statics that are constants on Windows (found with scripts/winrt-difftest.py): class.method -> C value
 VALUES = {
     'Windows.Devices.Custom.KnownDeviceTypes.get_Unknown': '34',
+    'Windows.System.Diagnostics.SystemDiagnosticInfo.get_PreferredArchitecture': '9',   # x64
+    'Windows.UI.Text.Core.CoreTextServicesConstants.get_HiddenCharacter': '0xf8fd',
+    'Windows.ApplicationModel.PackageContentGroup.get_RequiredGroupName': 'L"Required"',
 }
 
 
@@ -145,8 +148,11 @@ class StaticsGen(xgen.Gen):
                     ps = self.params(m)
                     sig = 'static HRESULT WINAPI %s( void *iface%s )' % (fn, ''.join(', ' + p for p in ps))
                     body = self.answer(m)
-                    if full + '.' + m['name'] in VALUES:
-                        body = '    *result = %s;\n    return S_OK;\n' % VALUES[full + '.' + m['name']]
+                    value = VALUES.get(full + '.' + m['name'])
+                    if value and value.startswith('L"'):
+                        body = '    return WindowsCreateString( %s, %d, result );\n' % (value, len(value) - 3)
+                    elif value:
+                        body = '    *result = %s;\n    return S_OK;\n' % value
                     if body and 'result' not in ''.join(ps) and 'result' in body: body = None
                     if body:
                         class_bodies.append('%s\n{\n    TRACE( "iface %%p: none here.\\n", iface );\n%s}\n' % (sig, body))

@@ -85,6 +85,16 @@ DEFAULTS = {
         'DetectionMode': '2'},
     'Windows.Services.Store.StorePackageInstallOptions': {'AllowForcedAppRestart': 'TRUE'},
     'Windows.UI.Shell.WindowTab': {'Group': 'Windows.UI.Shell.WindowTabGroup'},
+    'Windows.Data.Pdf.PdfPageRenderOptions': {
+        'BackgroundColor': '{ 255, 255, 255, 255 }',
+        'IsIgnoringHighContrast': 'TRUE',
+        'BitmapEncoderId': '{0x27949969,0x876a,0x41d7,{0x94,0x47,0x56,0x8f,0x6a,0x35,0xa4,0xdc}}'},
+    'Windows.Storage.Provider.StorageProviderSearchResult': {
+        'RequestedProperties': 'Windows.Foundation.Collections.PropertySet'},
+    'Windows.Storage.Provider.StorageProviderSuggestionResult': {
+        'RequestedProperties': 'Windows.Foundation.Collections.PropertySet', 'Kind': '3'},
+    'Windows.System.Diagnostics.Telemetry.PlatformTelemetryRegistrationSettings': {'StorageSize': '8388608'},
+    'Windows.Devices.WiFiDirect.WiFiDirectConnectionParameters': {'GroupOwnerIntent': '14'},
 }
 
 # classes apps can't create, made only as the value of another class's property (DEFAULTS)

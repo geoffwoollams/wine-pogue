@@ -182,6 +182,9 @@ def main():
         else: args.append(a)
     if len(args) < 2: sys.exit(__doc__)
     system32, dlls = args[0], args[1:]
+    # the registry export's names may differ in case from the files (wpc.dll is Wpc.dll)
+    files = {f.lower(): f for f in os.listdir(system32)}
+    dlls = [files.get(d.lower(), d) for d in dlls]
     exe = os.path.join(BUILD, 'tests', 'difftest', 'difftest.exe')
     if not os.path.exists(exe): sys.exit('build it first: tests/difftest/build.sh')
     prefix = os.path.join(BUILD, 'difftest', 'prefix')
