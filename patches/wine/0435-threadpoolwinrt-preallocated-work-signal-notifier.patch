@@ -1,0 +1,655 @@
+Subject: threadpoolwinrt: PreallocatedWorkItem and SignalNotifier.
+
+PreallocatedWorkItem keeps a work item handler with its priority and options and runs it on the thread
+pool each time RunAsync is called. SignalNotifier attaches to a named event or semaphore and, once per
+Enable, calls its handler from a thread pool wait when the object is signalled or the optional timeout
+passes; Terminate stops it, and a handler may terminate or release its own notifier.
+diff --git a/dlls/threadpoolwinrt/Makefile.in b/dlls/threadpoolwinrt/Makefile.in
+--- a/dlls/threadpoolwinrt/Makefile.in
++++ b/dlls/threadpoolwinrt/Makefile.in
+@@ -3,4 +3,6 @@
+ 
+ SOURCES = \
+ 	classes.idl \
++	core.c \
++	core.idl \
+ 	main.c
+diff --git a/dlls/threadpoolwinrt/classes.idl b/dlls/threadpoolwinrt/classes.idl
+--- a/dlls/threadpoolwinrt/classes.idl
++++ b/dlls/threadpoolwinrt/classes.idl
+@@ -20,7 +20,13 @@
+ #pragma winrt ns_prefix
+ 
+ import "windows.system.threading.idl";
++import "core.idl";
+ 
+ namespace Windows.System.Threading {
+     runtimeclass ThreadPool;
+ }
++
++namespace Windows.System.Threading.Core {
++    runtimeclass PreallocatedWorkItem;
++    runtimeclass SignalNotifier;
++}
+diff --git a/dlls/threadpoolwinrt/main.c b/dlls/threadpoolwinrt/main.c
+--- a/dlls/threadpoolwinrt/main.c
++++ b/dlls/threadpoolwinrt/main.c
+@@ -37,6 +37,9 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(threadpool);
+ 
++HRESULT run_async(IWorkItemHandler *handler, WorkItemPriority priority, WorkItemOptions options, IAsyncAction **action);
++IActivationFactory *core_factory(const WCHAR *name);   /* core.c */
++
+ struct threadpool_factory
+ {
+     IActivationFactory IActivationFactory_iface;
+@@ -497,7 +500,7 @@
+     return S_OK;
+ }
+ 
+-static HRESULT run_async(IWorkItemHandler *handler, WorkItemPriority priority, WorkItemOptions options,
++HRESULT run_async(IWorkItemHandler *handler, WorkItemPriority priority, WorkItemOptions options,
+         IAsyncAction **action)
+ {
+     struct work_item *item;
+@@ -721,6 +724,7 @@
+         *factory = &threadpool_factory.IActivationFactory_iface;
+         IUnknown_AddRef(*factory);
+     }
++    else *factory = core_factory(name);
+ 
+     if (*factory) return S_OK;
+     return CLASS_E_CLASSNOTAVAILABLE;
+diff --git a/dlls/threadpoolwinrt/core.c b/dlls/threadpoolwinrt/core.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/threadpoolwinrt/core.c
+@@ -0,0 +1,475 @@
++/* Windows.System.Threading.Core: PreallocatedWorkItem and SignalNotifier
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++
++#define COBJMACROS
++#include "windef.h"
++#include "winbase.h"
++#include "winstring.h"
++#include "wine/debug.h"
++#include "objbase.h"
++#include "activation.h"
++
++#define WIDL_using_Windows_Foundation
++#define WIDL_using_Windows_Foundation_Collections
++#include "windows.foundation.h"
++#define WIDL_using_Windows_System_Threading
++#include "windows.system.threading.h"
++#include "initguid.h"
++#define WIDL_using_Windows_System_Threading_Core
++#include "core.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(threadpool);
++
++extern HRESULT run_async(IWorkItemHandler *handler, WorkItemPriority priority, WorkItemOptions options, IAsyncAction **action);
++
++/* PreallocatedWorkItem: a work item made ahead, run (again) when asked */
++
++struct work_item
++{
++    IPreallocatedWorkItem IPreallocatedWorkItem_iface;
++    LONG ref;
++    IWorkItemHandler *handler;
++    WorkItemPriority priority;
++    WorkItemOptions options;
++};
++
++static inline struct work_item *impl_from_IPreallocatedWorkItem( IPreallocatedWorkItem *iface )
++{
++    return CONTAINING_RECORD( iface, struct work_item, IPreallocatedWorkItem_iface );
++}
++
++static HRESULT WINAPI work_item_QueryInterface( IPreallocatedWorkItem *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IPreallocatedWorkItem ))
++    {
++        IPreallocatedWorkItem_AddRef( iface );
++        *out = iface;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI work_item_AddRef( IPreallocatedWorkItem *iface )
++{
++    return InterlockedIncrement( &impl_from_IPreallocatedWorkItem( iface )->ref );
++}
++
++static ULONG WINAPI work_item_Release( IPreallocatedWorkItem *iface )
++{
++    struct work_item *impl = impl_from_IPreallocatedWorkItem( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        IWorkItemHandler_Release( impl->handler );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI work_item_GetIids( IPreallocatedWorkItem *iface, ULONG *count, IID **iids )
++{
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI work_item_GetRuntimeClassName( IPreallocatedWorkItem *iface, HSTRING *name )
++{
++    static const WCHAR class_name[] = L"Windows.System.Threading.Core.PreallocatedWorkItem";
++    return WindowsCreateString( class_name, ARRAY_SIZE(class_name) - 1, name );
++}
++
++static HRESULT WINAPI work_item_GetTrustLevel( IPreallocatedWorkItem *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI work_item_RunAsync( IPreallocatedWorkItem *iface, IAsyncAction **action )
++{
++    struct work_item *impl = impl_from_IPreallocatedWorkItem( iface );
++
++    TRACE( "iface %p, action %p.\n", iface, action );
++
++    return run_async( impl->handler, impl->priority, impl->options, action );
++}
++
++static const IPreallocatedWorkItemVtbl work_item_vtbl =
++{
++    work_item_QueryInterface, work_item_AddRef, work_item_Release,
++    work_item_GetIids, work_item_GetRuntimeClassName, work_item_GetTrustLevel,
++    work_item_RunAsync,
++};
++
++/* SignalNotifier: calls a handler when a named event or semaphore is signalled (or the wait times out) */
++
++struct notifier
++{
++    ISignalNotifier ISignalNotifier_iface;
++    LONG ref;
++    SRWLOCK lock;
++    HANDLE object;
++    ISignalHandler *handler;
++    TP_WAIT *wait;
++    INT64 timeout;   /* 100 ns units, 0 for none */
++    DWORD callback_thread;   /* the thread running the handler */
++};
++
++static inline struct notifier *impl_from_ISignalNotifier( ISignalNotifier *iface )
++{
++    return CONTAINING_RECORD( iface, struct notifier, ISignalNotifier_iface );
++}
++
++static HRESULT WINAPI notifier_QueryInterface( ISignalNotifier *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_ISignalNotifier ))
++    {
++        ISignalNotifier_AddRef( iface );
++        *out = iface;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI notifier_AddRef( ISignalNotifier *iface )
++{
++    return InterlockedIncrement( &impl_from_ISignalNotifier( iface )->ref );
++}
++
++static void notifier_stop( struct notifier *impl )
++{
++    TP_WAIT *wait;
++
++    AcquireSRWLockExclusive( &impl->lock );
++    wait = impl->wait;
++    impl->wait = NULL;
++    ReleaseSRWLockExclusive( &impl->lock );
++    if (!wait) return;
++    SetThreadpoolWait( wait, NULL, NULL );
++    /* the handler may terminate its own notifier */
++    if (impl->callback_thread != GetCurrentThreadId()) WaitForThreadpoolWaitCallbacks( wait, TRUE );
++    CloseThreadpoolWait( wait );
++}
++
++static ULONG WINAPI notifier_Release( ISignalNotifier *iface )
++{
++    struct notifier *impl = impl_from_ISignalNotifier( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        notifier_stop( impl );
++        if (impl->handler) ISignalHandler_Release( impl->handler );
++        CloseHandle( impl->object );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI notifier_GetIids( ISignalNotifier *iface, ULONG *count, IID **iids )
++{
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI notifier_GetRuntimeClassName( ISignalNotifier *iface, HSTRING *name )
++{
++    static const WCHAR class_name[] = L"Windows.System.Threading.Core.SignalNotifier";
++    return WindowsCreateString( class_name, ARRAY_SIZE(class_name) - 1, name );
++}
++
++static HRESULT WINAPI notifier_GetTrustLevel( ISignalNotifier *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static void CALLBACK notifier_callback( TP_CALLBACK_INSTANCE *instance, void *context, TP_WAIT *wait, TP_WAIT_RESULT result )
++{
++    struct notifier *impl = context;
++    ISignalHandler *handler;
++
++    /* one signal per Enable */
++    AcquireSRWLockExclusive( &impl->lock );
++    if ((handler = impl->handler)) ISignalHandler_AddRef( handler );
++    ReleaseSRWLockExclusive( &impl->lock );
++    if (!handler) return;
++    ISignalNotifier_AddRef( &impl->ISignalNotifier_iface );
++    impl->callback_thread = GetCurrentThreadId();
++    ISignalHandler_Invoke( handler, &impl->ISignalNotifier_iface, result == WAIT_TIMEOUT );
++    ISignalHandler_Release( handler );   /* callback_thread stays set: the last release may come below */
++    ISignalNotifier_Release( &impl->ISignalNotifier_iface );
++}
++
++static HRESULT WINAPI notifier_Enable( ISignalNotifier *iface )
++{
++    struct notifier *impl = impl_from_ISignalNotifier( iface );
++    FILETIME due, *timeout = NULL;
++    HRESULT hr = S_OK;
++
++    TRACE( "iface %p.\n", iface );
++
++    AcquireSRWLockExclusive( &impl->lock );
++    if (!impl->handler) hr = RO_E_CLOSED;
++    else if (!impl->wait && !(impl->wait = CreateThreadpoolWait( notifier_callback, impl, NULL )))
++        hr = HRESULT_FROM_WIN32( GetLastError() );
++    if (SUCCEEDED(hr))
++    {
++        if (impl->timeout)
++        {
++            ULARGE_INTEGER relative;
++            relative.QuadPart = -impl->timeout;
++            due.dwLowDateTime = relative.u.LowPart;
++            due.dwHighDateTime = relative.u.HighPart;
++            timeout = &due;
++        }
++        SetThreadpoolWait( impl->wait, impl->object, timeout );
++    }
++    ReleaseSRWLockExclusive( &impl->lock );
++    return hr;
++}
++
++static HRESULT WINAPI notifier_Terminate( ISignalNotifier *iface )
++{
++    struct notifier *impl = impl_from_ISignalNotifier( iface );
++    ISignalHandler *handler;
++
++    TRACE( "iface %p.\n", iface );
++
++    notifier_stop( impl );
++    AcquireSRWLockExclusive( &impl->lock );
++    handler = impl->handler;
++    impl->handler = NULL;
++    ReleaseSRWLockExclusive( &impl->lock );
++    if (handler) ISignalHandler_Release( handler );
++    return S_OK;
++}
++
++static const ISignalNotifierVtbl notifier_vtbl =
++{
++    notifier_QueryInterface, notifier_AddRef, notifier_Release,
++    notifier_GetIids, notifier_GetRuntimeClassName, notifier_GetTrustLevel,
++    notifier_Enable, notifier_Terminate,
++};
++
++static HRESULT notifier_create( HSTRING name, BOOL semaphore, ISignalHandler *handler, INT64 timeout, ISignalNotifier **out )
++{
++    const WCHAR *str = WindowsGetStringRawBuffer( name, NULL );
++    struct notifier *impl;
++    HANDLE object;
++
++    *out = NULL;
++    if (!handler || !str[0]) return E_INVALIDARG;
++    if (timeout < 0) return E_INVALIDARG;
++    object = semaphore ? OpenSemaphoreW( SYNCHRONIZE | SEMAPHORE_MODIFY_STATE, FALSE, str )
++                       : OpenEventW( SYNCHRONIZE | EVENT_MODIFY_STATE, FALSE, str );
++    if (!object) return HRESULT_FROM_WIN32( GetLastError() );
++    if (!(impl = calloc( 1, sizeof(*impl) )))
++    {
++        CloseHandle( object );
++        return E_OUTOFMEMORY;
++    }
++    impl->ISignalNotifier_iface.lpVtbl = &notifier_vtbl;
++    impl->ref = 1;
++    InitializeSRWLock( &impl->lock );
++    impl->object = object;
++    impl->timeout = timeout;
++    ISignalHandler_AddRef( (impl->handler = handler) );
++    *out = &impl->ISignalNotifier_iface;
++    return S_OK;
++}
++
++/* Activation factories */
++
++struct core_factory
++{
++    IActivationFactory IActivationFactory_iface;
++    IPreallocatedWorkItemFactory IPreallocatedWorkItemFactory_iface;
++    ISignalNotifierStatics ISignalNotifierStatics_iface;
++    BOOL notifier;
++};
++
++static inline struct core_factory *impl_from_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct core_factory, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct core_factory *impl = impl_from_IActivationFactory( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++        *out = &impl->IActivationFactory_iface;
++    else if (!impl->notifier && IsEqualGUID( iid, &IID_IPreallocatedWorkItemFactory ))
++        *out = &impl->IPreallocatedWorkItemFactory_iface;
++    else if (impl->notifier && IsEqualGUID( iid, &IID_ISignalNotifierStatics ))
++        *out = &impl->ISignalNotifierStatics_iface;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    return S_OK;
++}
++
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface )
++{
++    return 2;
++}
++
++static ULONG WINAPI factory_Release( IActivationFactory *iface )
++{
++    return 1;
++}
++
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids )
++{
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name )
++{
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    *instance = NULL;
++    return E_NOTIMPL;
++}
++
++static const IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface, factory_AddRef, factory_Release,
++    factory_GetIids, factory_GetRuntimeClassName, factory_GetTrustLevel,
++    factory_ActivateInstance,
++};
++
++#define DEFINE_FACTORY_IINSPECTABLE( pfx, type )                                                                   \
++    static inline struct core_factory *impl_from_##type( type *iface )                                             \
++    { return CONTAINING_RECORD( iface, struct core_factory, type##_iface ); }                                      \
++    static HRESULT WINAPI pfx##_QueryInterface( type *iface, REFIID iid, void **out )                              \
++    { return factory_QueryInterface( &impl_from_##type( iface )->IActivationFactory_iface, iid, out ); }          \
++    static ULONG WINAPI pfx##_AddRef( type *iface ) { return 2; }                                                  \
++    static ULONG WINAPI pfx##_Release( type *iface ) { return 1; }                                                 \
++    static HRESULT WINAPI pfx##_GetIids( type *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }             \
++    static HRESULT WINAPI pfx##_GetRuntimeClassName( type *iface, HSTRING *name ) { return E_NOTIMPL; }            \
++    static HRESULT WINAPI pfx##_GetTrustLevel( type *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++DEFINE_FACTORY_IINSPECTABLE( work_factory, IPreallocatedWorkItemFactory )
++
++static HRESULT WINAPI work_factory_CreateWorkItemWithPriorityAndOptions( IPreallocatedWorkItemFactory *iface, IWorkItemHandler *handler,
++        WorkItemPriority priority, WorkItemOptions options, IPreallocatedWorkItem **value )
++{
++    struct work_item *impl;
++
++    TRACE( "iface %p, handler %p, priority %d, options %d.\n", iface, handler, priority, options );
++
++    *value = NULL;
++    if (!handler) return E_INVALIDARG;
++    if (priority < WorkItemPriority_Low || priority > WorkItemPriority_High) return E_INVALIDARG;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IPreallocatedWorkItem_iface.lpVtbl = &work_item_vtbl;
++    impl->ref = 1;
++    impl->priority = priority;
++    impl->options = options;
++    IWorkItemHandler_AddRef( (impl->handler = handler) );
++    *value = &impl->IPreallocatedWorkItem_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI work_factory_CreateWorkItem( IPreallocatedWorkItemFactory *iface, IWorkItemHandler *handler,
++        IPreallocatedWorkItem **value )
++{
++    return work_factory_CreateWorkItemWithPriorityAndOptions( iface, handler, WorkItemPriority_Normal, WorkItemOptions_None, value );
++}
++
++static HRESULT WINAPI work_factory_CreateWorkItemWithPriority( IPreallocatedWorkItemFactory *iface, IWorkItemHandler *handler,
++        WorkItemPriority priority, IPreallocatedWorkItem **value )
++{
++    return work_factory_CreateWorkItemWithPriorityAndOptions( iface, handler, priority, WorkItemOptions_None, value );
++}
++
++static const IPreallocatedWorkItemFactoryVtbl work_factory_vtbl =
++{
++    work_factory_QueryInterface, work_factory_AddRef, work_factory_Release,
++    work_factory_GetIids, work_factory_GetRuntimeClassName, work_factory_GetTrustLevel,
++    work_factory_CreateWorkItem, work_factory_CreateWorkItemWithPriority, work_factory_CreateWorkItemWithPriorityAndOptions,
++};
++
++DEFINE_FACTORY_IINSPECTABLE( notifier_statics, ISignalNotifierStatics )
++
++static HRESULT WINAPI notifier_statics_AttachToEvent( ISignalNotifierStatics *iface, HSTRING name, ISignalHandler *handler,
++        ISignalNotifier **value )
++{
++    TRACE( "iface %p, name %s, handler %p.\n", iface, debugstr_hstring( name ), handler );
++    return notifier_create( name, FALSE, handler, 0, value );
++}
++
++static HRESULT WINAPI notifier_statics_AttachToEventWithTimeout( ISignalNotifierStatics *iface, HSTRING name, ISignalHandler *handler,
++        TimeSpan timeout, ISignalNotifier **value )
++{
++    TRACE( "iface %p, name %s, handler %p, timeout %I64d.\n", iface, debugstr_hstring( name ), handler, timeout.Duration );
++    if (!timeout.Duration) return E_INVALIDARG;
++    return notifier_create( name, FALSE, handler, timeout.Duration, value );
++}
++
++static HRESULT WINAPI notifier_statics_AttachToSemaphore( ISignalNotifierStatics *iface, HSTRING name, ISignalHandler *handler,
++        ISignalNotifier **value )
++{
++    TRACE( "iface %p, name %s, handler %p.\n", iface, debugstr_hstring( name ), handler );
++    return notifier_create( name, TRUE, handler, 0, value );
++}
++
++static HRESULT WINAPI notifier_statics_AttachToSemaphoreWithTimeout( ISignalNotifierStatics *iface, HSTRING name, ISignalHandler *handler,
++        TimeSpan timeout, ISignalNotifier **value )
++{
++    TRACE( "iface %p, name %s, handler %p, timeout %I64d.\n", iface, debugstr_hstring( name ), handler, timeout.Duration );
++    if (!timeout.Duration) return E_INVALIDARG;
++    return notifier_create( name, TRUE, handler, timeout.Duration, value );
++}
++
++static const ISignalNotifierStaticsVtbl notifier_statics_vtbl =
++{
++    notifier_statics_QueryInterface, notifier_statics_AddRef, notifier_statics_Release,
++    notifier_statics_GetIids, notifier_statics_GetRuntimeClassName, notifier_statics_GetTrustLevel,
++    notifier_statics_AttachToEvent, notifier_statics_AttachToEventWithTimeout,
++    notifier_statics_AttachToSemaphore, notifier_statics_AttachToSemaphoreWithTimeout,
++};
++
++static struct core_factory work_item_factory = { {&factory_vtbl}, {&work_factory_vtbl}, {&notifier_statics_vtbl}, FALSE };
++static struct core_factory notifier_factory = { {&factory_vtbl}, {&work_factory_vtbl}, {&notifier_statics_vtbl}, TRUE };
++
++IActivationFactory *core_factory( const WCHAR *name )
++{
++    if (!wcscmp( name, RuntimeClass_Windows_System_Threading_Core_PreallocatedWorkItem ))
++        return &work_item_factory.IActivationFactory_iface;
++    if (!wcscmp( name, RuntimeClass_Windows_System_Threading_Core_SignalNotifier ))
++        return &notifier_factory.IActivationFactory_iface;
++    return NULL;
++}
+diff --git a/dlls/threadpoolwinrt/core.idl b/dlls/threadpoolwinrt/core.idl
+new file mode 100644
+--- /dev/null
++++ b/dlls/threadpoolwinrt/core.idl
+@@ -0,0 +1,107 @@
++/*
++ * Windows.System.Threading.Core: PreallocatedWorkItem and SignalNotifier.
++ * Generated with scripts/winmd2idl.py.
++ */
++
++#pragma makedep header
++
++#ifdef __WIDL__
++#pragma winrt ns_prefix
++#endif
++
++import "inspectable.idl";
++import "windowscontracts.idl";
++import "windows.foundation.idl";
++import "windows.system.threading.idl";
++
++namespace Windows.System.Threading.Core {
++    interface IPreallocatedWorkItem;
++    interface IPreallocatedWorkItemFactory;
++    interface ISignalNotifier;
++    interface ISignalNotifierStatics;
++    runtimeclass PreallocatedWorkItem;
++    runtimeclass SignalNotifier;
++}
++
++namespace Windows.System.Threading.Core {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        uuid(923c402e-4721-440e-9dda-55b6f2e07710)
++    ]
++    delegate HRESULT SignalHandler([in] Windows.System.Threading.Core.SignalNotifier * signalNotifier, [in] boolean timedOut);
++
++}
++
++namespace Windows.System.Threading.Core {
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.System.Threading.Core.PreallocatedWorkItem),
++        uuid(b6daa9fc-bc5b-401a-a8b2-6e754d14daa6)
++    ]
++    interface IPreallocatedWorkItem : IInspectable
++    {
++        HRESULT RunAsync([out, retval] Windows.Foundation.IAsyncAction * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.System.Threading.Core.PreallocatedWorkItem),
++        uuid(e3d32b45-dfea-469b-82c5-f6e3cefdeafb)
++    ]
++    interface IPreallocatedWorkItemFactory : IInspectable
++    {
++        HRESULT CreateWorkItem([in] Windows.System.Threading.WorkItemHandler * handler, [out, retval] Windows.System.Threading.Core.PreallocatedWorkItem * *value);
++        HRESULT CreateWorkItemWithPriority([in] Windows.System.Threading.WorkItemHandler * handler, [in] Windows.System.Threading.WorkItemPriority priority, [out, retval] Windows.System.Threading.Core.PreallocatedWorkItem * *value);
++        HRESULT CreateWorkItemWithPriorityAndOptions([in] Windows.System.Threading.WorkItemHandler * handler, [in] Windows.System.Threading.WorkItemPriority priority, [in] Windows.System.Threading.WorkItemOptions options, [out, retval] Windows.System.Threading.Core.PreallocatedWorkItem * *value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.System.Threading.Core.SignalNotifier),
++        uuid(14285e06-63a7-4713-b6d9-62f64b56fb8b)
++    ]
++    interface ISignalNotifier : IInspectable
++    {
++        HRESULT Enable();
++        HRESULT Terminate();
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.System.Threading.Core.SignalNotifier),
++        uuid(1c4e4566-8400-46d3-a115-7d0c0dfc9f62)
++    ]
++    interface ISignalNotifierStatics : IInspectable
++    {
++        [overload("AttachToEvent")] HRESULT AttachToEvent([in] HSTRING name, [in] Windows.System.Threading.Core.SignalHandler * handler, [out, retval] Windows.System.Threading.Core.SignalNotifier * *value);
++        [overload("AttachToEvent")] HRESULT AttachToEventWithTimeout([in] HSTRING name, [in] Windows.System.Threading.Core.SignalHandler * handler, [in] Windows.Foundation.TimeSpan timeout, [out, retval] Windows.System.Threading.Core.SignalNotifier * *value);
++        [overload("AttachToSemaphore")] HRESULT AttachToSemaphore([in] HSTRING name, [in] Windows.System.Threading.Core.SignalHandler * handler, [out, retval] Windows.System.Threading.Core.SignalNotifier * *value);
++        [overload("AttachToSemaphore")] HRESULT AttachToSemaphoreWithTimeout([in] HSTRING name, [in] Windows.System.Threading.Core.SignalHandler * handler, [in] Windows.Foundation.TimeSpan timeout, [out, retval] Windows.System.Threading.Core.SignalNotifier * *value);
++    }
++
++}
++
++namespace Windows.System.Threading.Core {
++    [
++        activatable(Windows.System.Threading.Core.IPreallocatedWorkItemFactory, Windows.Foundation.UniversalApiContract, 1.0),
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        threading(both)
++    ]
++    runtimeclass PreallocatedWorkItem
++    {
++        [default] interface Windows.System.Threading.Core.IPreallocatedWorkItem;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        static(Windows.System.Threading.Core.ISignalNotifierStatics, Windows.Foundation.UniversalApiContract, 1.0),
++        threading(both)
++    ]
++    runtimeclass SignalNotifier
++    {
++        [default] interface Windows.System.Threading.Core.ISignalNotifier;
++    }
++
++}
