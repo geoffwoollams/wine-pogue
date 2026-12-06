@@ -19,8 +19,8 @@ make_pkg() {
     cat > "$1/AppxManifest.xml" <<EOT
 <?xml version="1.0" encoding="utf-8"?>
 <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10" xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10">
-  <Identity Name="WineUwp.Test" Publisher="CN=wine-uwp tests" Version="$2" ProcessorArchitecture="x64" />
-  <Properties><DisplayName>Test App</DisplayName><PublisherDisplayName>wine-uwp</PublisherDisplayName></Properties>
+  <Identity Name="WineUwp.Test" Publisher="CN=wine-pogue tests" Version="$2" ProcessorArchitecture="x64" />
+  <Properties><DisplayName>Test App</DisplayName><PublisherDisplayName>wine-pogue</PublisherDisplayName></Properties>
   <Applications><Application Id="App" Executable="test.exe" EntryPoint="Test.App">
     <uap:VisualElements DisplayName="Test App" Square150x150Logo="Assets\\Logo.png" Square44x44Logo="Assets\\Small.png" Description="Test" BackgroundColor="#102030" />
   </Application></Applications>

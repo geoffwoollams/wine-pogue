@@ -1,19 +1,21 @@
 #!/bin/bash
 # Packs a built tree (build-wine.sh, build-dxvk.sh and GE-Proton, or an unpacked release) into dist/ for a GitHub release:
-#   dist/wine-uwp-x86_64.tar.xz         patched Wine, dxgi.dll and the other DLLs (for 64-bit and 32-bit apps), licences, source information
-#   dist/wine-uwp-x86_64.tar.xz.sha256
-#   dist/wine-uwp-runner-x86_64.tar.xz         the same Wine as a runner for Lutris, Heroic and other launchers
-#                                              (scripts/make-runner.sh): the normal one, without Wine Gecko
-#   dist/wine-uwp-runner-gecko-x86_64.tar.xz   the runner with Wine Gecko (web views)
-#   dist/wine-uwp-runner-64only-x86_64.tar.xz  the runner for 64-bit apps only, without Wine Gecko
+#   dist/wine-pogue-x86_64.tar.xz         patched Wine, dxgi.dll and the other DLLs (for 64-bit and 32-bit apps), licences, source information
+#   dist/wine-pogue-x86_64.tar.xz.sha256
+#   dist/wine-pogue-runner-x86_64.tar.xz         the same Wine as a runner for Lutris, Heroic and other launchers
+#                                                (scripts/make-runner.sh): the normal one, without Wine Gecko
+#   dist/wine-pogue-runner-gecko-x86_64.tar.xz   the runner with Wine Gecko (web views)
+#   dist/wine-pogue-runner-64only-x86_64.tar.xz  the runner for 64-bit apps only, without Wine Gecko
 #   and a .sha256 next to each archive, and dist/NOTES.md for the release notes
-# Usage: scripts/package-release.sh [version]     (default: RELEASE_VERSION from common.sh, e.g. 12.0-uwp13)
+#   While OLD_ASSET_NAMES=1 (common.sh), each archive also as dist/wine-uwp-..., its name before the rename (a hard
+#   link of the same file, with its own .sha256), for wine-uwp's scripts and Pogue 0.4 and older to update from
+# Usage: scripts/package-release.sh [version]     (default: RELEASE_VERSION from common.sh, e.g. 12.0-rc1-pogue13)
 # Then: gh release create <version> --title wine-<version> dist/*.tar.xz dist/*.tar.xz.sha256 --notes-file <notes>
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
 VERSION="${1:-$RELEASE_VERSION}"
 built="$("$WINE_ROOT/bin/wine" --version 2>/dev/null || true)"
-[ "$built" = "wine-$RELEASE_VERSION" ] || die "the Wine build says it is $built, not wine-$RELEASE_VERSION: rebuild with scripts/build-wine.sh after changing UWP_VERSION"
+[ "$built" = "wine-$RELEASE_VERSION" ] || die "the Wine build says it is $built, not wine-$RELEASE_VERSION: rebuild with scripts/build-wine.sh after changing POGUE_VERSION"
 [ -x "$WINE_ROOT/bin/wine" ] || die "no Wine build in $WINE_ROOT: run scripts/build-wine.sh"
 [ -f "$DXVK_DXGI" ] && [ -f "$DXVK_D3D11" ] && [ -f "$DXVK_D3D10CORE" ] || die "no dxgi.dll / d3d11.dll in $BUILD/dxvk: run scripts/build-dxvk.sh"
 [ -f "$DXVK32/dxgi.dll" ] && [ -f "$DXVK32/d3d11.dll" ] && [ -f "$DXVK32/d3d10core.dll" ] || die "no 32-bit DXVK in $DXVK32: run scripts/build-dxvk.sh"
@@ -52,17 +54,17 @@ info "Adding licences and source information"
 cp "$BUILD/src/wine/COPYING.LIB" "$STAGE/licenses/LGPL-2.1.txt"
 cp "$BUILD/src/wine/LICENSE" "$STAGE/licenses/Wine-LICENSE.txt"
 cp "$BUILD/src/dxvk/LICENSE" "$STAGE/licenses/DXVK-zlib.txt"
-cp "$REPO/NOTICE" "$STAGE/licenses/wine-uwp-NOTICE.txt"
+cp "$REPO/NOTICE" "$STAGE/licenses/wine-pogue-NOTICE.txt"
 cp "$REPO/LICENCE" "$STAGE/licenses/LGPL-3.0.txt"
 cp "$REPO/COPYING" "$STAGE/licenses/GPL-3.0.txt"
 cp -r "$REPO/patches" "$REPO/docker" "$REPO/scripts" "$STAGE/source/"
 cat > "$STAGE/SOURCE.txt" <<EOT
-wine-uwp release $VERSION
+wine-pogue release $VERSION
 
 Everything in this archive is free software. The source for each part:
 
 * Wine ($WINE_TAG, LGPL 2.1 or later): the unmodified tag from $WINE_GIT plus patches/wine/ in source/ (LGPL 3 or later,
-  with the attribution term in licenses/wine-uwp-NOTICE.txt; apply in order with git apply). The patched build is under the
+  with the attribution term in licenses/wine-pogue-NOTICE.txt; apply in order with git apply). The patched build is under the
   LGPL 3 or later. source/scripts/build-wine.sh and source/docker/ are the exact build recipe.
 * dxvk/ and dxvk32/ dxgi.dll, d3d11.dll and d3d10core.dll, for 64-bit and 32-bit apps (DXVK, zlib licence): commit $DXVK_COMMIT of $DXVK_GIT plus patches/dxvk/ in source/.
   Build recipe: source/scripts/build-dxvk.sh.
@@ -108,6 +110,20 @@ pack_runner "$RUNNER_ASSET" "wine-$VERSION" --no-gecko
 pack_runner "$RUNNER_GECKO_ASSET" "wine-$VERSION-gecko"
 pack_runner "$RUNNER_64_ASSET" "wine-$VERSION-64only" --64only
 size() { du -h "$REPO/dist/$1" | cut -f1; }
+OLD_ASSETS=""
+if [ "$OLD_ASSET_NAMES" = 1 ]; then
+    for asset in "$RELEASE_ASSET" "$RUNNER_ASSET" "$RUNNER_GECKO_ASSET" "$RUNNER_64_ASSET"; do
+        old="${asset/wine-pogue-/wine-uwp-}"
+        ln -f "$REPO/dist/$asset" "$REPO/dist/$old"
+        (cd "$REPO/dist" && sha256sum "$old" > "$old.sha256")
+        OLD_ASSETS="$OLD_ASSETS $old"
+    done
+    info "Also under the old names:$OLD_ASSETS"
+fi
+OLD_NOTE=""
+[ -n "$OLD_ASSETS" ] && OLD_NOTE="
+
+The \`wine-uwp-*\` files are the same archives under their names from before wine-uwp became wine-pogue, so older copies of the scripts and Pogue find their update."
 
 # the versions of what the release contains, for the notes
 DXVK_VER="$(sed -n 's/^DXVK_COMMIT=.*# *DXVK \(v[^ ]*\).*/\1/p' "$REPO/scripts/common.sh")"
@@ -131,11 +147,11 @@ scripts/run-app.sh
 | \`$RUNNER_GECKO_ASSET\` | \`wine-$VERSION-gecko\` | the same with Wine Gecko, for apps that show web pages | $(size "$RUNNER_GECKO_ASSET") |
 | \`$RUNNER_64_ASSET\` | \`wine-$VERSION-64only\` | 64-bit apps only, no web views: the smallest | $(size "$RUNNER_64_ASSET") |
 
-\`wine-uwp-runner-x86_64.tar.xz\` is the one to choose unless an app needs web pages or you only play 64-bit games. \`$RELEASE_ASSET\` (everything, including Wine Gecko) is for wine-uwp's own scripts and Pogue.
+\`$RUNNER_ASSET\` is the one to choose unless an app needs web pages or you only play 64-bit games. \`$RELEASE_ASSET\` (everything, including Wine Gecko) is for wine-pogue's own scripts and Pogue.$OLD_NOTE
 
 **Included:**
 
-* Wine ${WINE_TAG#wine-} with the wine-uwp patches (wine-$VERSION)
+* Wine ${WINE_TAG#wine-} with the wine-pogue patches (wine-$VERSION)
 * DXVK ${DXVK_VER:-$DXVK_COMMIT} (D3D10/11 over Vulkan, with CoreWindow swap chains), 64-bit and 32-bit
 * vkd3d-proton ${VKD3D_VER:-from $GE_PROTON_VERSION} (D3D12 over Vulkan), from $GE_PROTON_VERSION
 * wintypes and windows.storage from $GE_PROTON_VERSION's Wine

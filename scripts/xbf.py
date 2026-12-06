@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""XBF (compiled XAML, version 2) tool for wine-uwp's Windows.UI.Xaml work.
+"""XBF (compiled XAML, version 2) tool for wine-pogue's Windows.UI.Xaml work.
 
   xbf.py dump FILE.xbf            print the metadata tables and the node streams
   xbf.py decompile FILE.xbf [OUT]  write it back as XAML text (to read compiled markup, such as Windows' themes)
@@ -300,7 +300,7 @@ def compile_xaml(src, out):
     """Compile a small XAML subset to XBF 2.1 the way Microsoft's compiler lays it out: built-in types and properties
     by stable index, x:Class types through the type table, Click/Checked/Unchecked/Indeterminate handlers and x:Name through connection ids,
     {StaticResource} as SetValueFromStaticResource, Application/FrameworkElement.Resources as a ResourceDictionary
-    custom-runtime-data block with its entries in a second node stream. Good enough for wine-uwp's test apps."""
+    custom-runtime-data block with its entries in a second node stream. Good enough for wine-pogue's test apps."""
     import xml.etree.ElementTree as ET
     root = ET.parse(src).getroot()
     strings, types, props, xmlns_list, type_ns, assemblies = [], [], [], [], [], []

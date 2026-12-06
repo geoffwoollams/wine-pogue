@@ -1,4 +1,8 @@
-# wine-uwp
+<p align="center"><img src=".github/wine-pogue.svg" width="128" alt=""></p>
+
+<h1 align="center">wine-pogue</h1>
+
+<p align="center"><i>Formerly wine-uwp</i></p>
 
 Run **UWP (Microsoft Store) apps and games** on Linux with a patched Wine 12.
 
@@ -47,33 +51,50 @@ UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplica
 
 Other native C++ UWP apps may work; many will need WinRT classes this project doesn't have yet. XAML apps (built with `Windows.UI.Xaml` pages and markup) have partial support: simple ones start and work, real Store apps will often still stop or look wrong; see [XAML apps](#xaml-apps). Reports and patches are welcome.
 
-## Quick start: Lutris or Heroic
+## Quick start: Pogue (recommended)
 
-wine-uwp is a Wine runner: add it to Lutris or Heroic like any other Wine version, and run a UWP game the way you run any Windows game. Each [release](https://github.com/geoffwoollams/wine-uwp/releases) has **`wine-uwp-runner-x86_64.tar.xz`**, the patched Wine with DXVK and vkd3d-proton built in. No set-up scripts are needed: Wine reads the app's `AppxManifest.xml` itself as it starts.
+**[Pogue](https://github.com/geoffwoollams/pogue)** is wine-pogue's own launcher, and the easiest way to play. It is one file: download `pogue-x86_64` from its [releases](https://github.com/geoffwoollams/pogue/releases) and run it.
+
+```bash
+chmod +x pogue-x86_64 && ./pogue-x86_64
+```
+
+It offers to add itself to your applications menu under Games, then downloads wine-pogue's runner and keeps it up to date. From there:
+
+- **Install apps** from `.appx`/`.msix` packages, bundles, unpacked folders or install discs (ISOs), or add the ones already on this PC. It imports their framework packages and downloads the public ones they need.
+- **Play** from a library with each game's artwork and play time.
+- Use the files and links an app registers for (file associations, and protocols such as `minecraft://`).
+- Manage **add-ons and DLC**, and keep **several versions** of a game side by side, each with its own saves.
+- Set **per-game options** (the runner, window or full screen, the options below), and see each game's **logs**.
+- Make **menu launchers and Steam shortcuts**, set your **Xbox Live player** (gamertag, gamer picture, parental controls), and **export a game** as a standalone folder.
+
+## Lutris, Heroic and other launchers
+
+wine-pogue is also a Wine runner: add it to Lutris or Heroic like any other Wine version, and run a UWP game the way you run any Windows game. Each [release](https://github.com/geoffwoollams/wine-pogue/releases) has **`wine-pogue-runner-x86_64.tar.xz`**, the patched Wine with DXVK and vkd3d-proton built in. No set-up scripts are needed: Wine reads the app's `AppxManifest.xml` itself as it starts.
 
 | Runner | For |
 | --- | --- |
-| **`wine-uwp-runner-x86_64.tar.xz`** (recommended) | 64-bit and 32-bit apps. Web views (WebView, WebView2, some games' ads) stay empty. |
-| `wine-uwp-runner-gecko-x86_64.tar.xz` | The same with Wine Gecko, for apps that show web pages (about 80 MB more to download). Its folder ends in `-gecko`. |
-| `wine-uwp-runner-64only-x86_64.tar.xz` | 64-bit apps only, without web views: the smallest. Its folder ends in `-64only`. |
+| **`wine-pogue-runner-x86_64.tar.xz`** (recommended) | 64-bit and 32-bit apps. Web views (WebView, WebView2, some games' ads) stay empty. |
+| `wine-pogue-runner-gecko-x86_64.tar.xz` | The same with Wine Gecko, for apps that show web pages (about 80 MB more to download). Its folder ends in `-gecko`. |
+| `wine-pogue-runner-64only-x86_64.tar.xz` | 64-bit apps only, without web views: the smallest. Its folder ends in `-64only`. |
 
 Wine doesn't offer to download Gecko or Mono when they're missing; `WINE_UWP_ADDON_DOWNLOAD=1` brings the dialog back.
 
 ```bash
-wget https://github.com/geoffwoollams/wine-uwp/releases/latest/download/wine-uwp-runner-x86_64.tar.xz
+wget https://github.com/geoffwoollams/wine-pogue/releases/latest/download/wine-pogue-runner-x86_64.tar.xz
 mkdir -p ~/.local/share/lutris/runners/wine
-tar -xJf wine-uwp-runner-x86_64.tar.xz -C ~/.local/share/lutris/runners/wine      # Lutris
+tar -xJf wine-pogue-runner-x86_64.tar.xz -C ~/.local/share/lutris/runners/wine      # Lutris
 mkdir -p ~/.config/heroic/tools/wine
-tar -xJf wine-uwp-runner-x86_64.tar.xz -C ~/.config/heroic/tools/wine             # Heroic
+tar -xJf wine-pogue-runner-x86_64.tar.xz -C ~/.config/heroic/tools/wine             # Heroic
 ```
 
-The archive holds one folder, `wine-<version>` (for example `wine-12.0-uwp13`), which is the name Lutris and Heroic list it under; restart the launcher so it lists the new version. Step by step:
+The archive holds one folder, `wine-<version>` (for example `wine-12.0-rc1-pogue13`), which is the name Lutris and Heroic list it under; restart the launcher so it lists the new version. Step by step:
 
 **Lutris**
 
 ```bash
 mkdir -p ~/.local/share/lutris/runners/wine
-curl -L https://github.com/geoffwoollams/wine-uwp/releases/latest/download/wine-uwp-runner-x86_64.tar.xz | tar -xJ -C ~/.local/share/lutris/runners/wine
+curl -L https://github.com/geoffwoollams/wine-pogue/releases/latest/download/wine-pogue-runner-x86_64.tar.xz | tar -xJ -C ~/.local/share/lutris/runners/wine
 ```
 
 The Flatpak version of Lutris keeps its runners in `~/.var/app/net.lutris.Lutris/data/lutris/runners/wine` instead. Then add the game:
@@ -86,7 +107,7 @@ The Flatpak version of Lutris keeps its runners in `~/.var/app/net.lutris.Lutris
 
 ```bash
 mkdir -p ~/.config/heroic/tools/wine
-curl -L https://github.com/geoffwoollams/wine-uwp/releases/latest/download/wine-uwp-runner-x86_64.tar.xz | tar -xJ -C ~/.config/heroic/tools/wine
+curl -L https://github.com/geoffwoollams/wine-pogue/releases/latest/download/wine-pogue-runner-x86_64.tar.xz | tar -xJ -C ~/.config/heroic/tools/wine
 ```
 
 The Flatpak version of Heroic uses `~/.var/app/com.heroicgameslauncher.hgl/config/heroic/tools/wine` instead. Then **Add Game** (the **+** in the library), choose **Windows** and the executable as above, and in the game's settings pick `wine-<version>` as its **Wine version**.
@@ -101,136 +122,46 @@ WINEPREFIX=~/Games/prefixes/my-game ~/path/to/wine-<version>/bin/wine /path/to/G
 
 Notes:
 
-- Apps must be unpacked folders. A packed `.appx`/`.msix` (or bundle) is a zip file: unpack it with Pogue, `scripts/setup-prefix.sh`, or `unzip` (then use the folder with `AppxManifest.xml`).
-- The [requirements](#scripts-prebuilt-release) are the same as for the release: Vulkan, GStreamer for music and video, and `python3`.
-- **Framework packages** an app depends on (`Microsoft.VCLibs`, .NET Native, WinUI) are not in the archive. Wine looks for them in `~/.local/share/wine-uwp/frameworks` (shared with Pogue and the scripts, so apps set up there once are ready) and the prefix's `C:\Program Files\WindowsApps`. The first time one is missing, Wine takes it from the game's `redist` folder or downloads Microsoft's public copy into that folder (with `python3`); the launcher's log says so. `mrt100.dll`, the system part of .NET Native that Windows keeps in `System32`, is built into wine-uwp's Wine.
+- Apps must be unpacked folders. A packed `.appx`/`.msix` (or bundle) is a zip file: unpack it with Pogue or `unzip` (then use the folder with `AppxManifest.xml`). Encrypted Store downloads (`.eappx`, `.emsix`) can't be used, and you need to own the app: it is treated as licensed because Wine has no Store client to ask.
+- The [requirements](#requirements) are the same as for Pogue: Vulkan, GStreamer for music and video, and `python3`.
+- **Framework packages** an app depends on (`Microsoft.VCLibs`, .NET Native, WinUI) are not in the archive. Wine looks for them in `~/.local/share/wine-pogue/frameworks` (shared with Pogue, so frameworks imported there once are ready) and the prefix's `C:\Program Files\WindowsApps`. The first time one is missing, Wine takes it from the game's `redist` folder or downloads Microsoft's public copy into that folder (with `python3`); the launcher's log says so. `mrt100.dll`, the system part of .NET Native that Windows keeps in `System32`, is built into wine-pogue's Wine.
 - The first time an app starts (and after it is updated), Wine also links any file names a plain `unzip` left percent-encoded (`edit%400.5x.png`) under their real names, and checks the app's executables and DLLs against the package's own list (`AppxBlockMap.xml`): ones changed or added after install are named in the launcher's log. The VC++ runtime always comes from the `Microsoft.VCLibs` framework, as with Pogue, so a replaced `vcruntime140_app.dll` in the game's folder isn't used.
 - If the launcher points at the wrong executable (some packages carry more than one, such as Solitaire's small `Microsoft.MicrosoftSolitaireCollection.exe` beside `Solitaire.exe`), the log names the right one.
 - Wine also registers the app's WinRT classes from its manifest and applies its settings from [`apps/`](apps) (the runner carries a copy); variables you set in the launcher's options win.
 - **Add-ons (DLC):** `wine /path/to/Game.exe --list-dlc` (from a shell, or `--list-dlc` in the launcher's arguments, where the list goes to its log) prints the add-ons the Microsoft Store lists for the app instead of starting it: Store ID, in-app offer token, kind and price of each (`--json`, `--market GB` too). Free ones can be turned on with `WINE_APP_STORE_PACKAGES` in the launcher's environment variables.
-- Version slots, menu shortcuts and the per-user `apps/<package>.env` files belong to Pogue and the scripts.
+- Versions kept side by side, menu shortcuts and the per-user `apps/<package>.env` files belong to Pogue.
 
 ## How to exit games
 
 Many UWP games have no Exit or Quit in their menus: on Windows you close them with the window's own close button. They start full screen with no title bar, so to close one:
 
 - **Move the mouse to the very top of the screen** (or of the window, for a game in a window), or swipe down from the top on a touch screen. A title bar slides down with the game's name and minimise, full screen/restore and close (**✕**) buttons. Click **✕** to close the game.
-- In Pogue, a running game's **Play** button turns into **Stop** (also in the game's menu), which closes it too. A game that hasn't closed after 10 seconds is killed. From a terminal or a launcher, `wine-uwp-gui --stop <package name>` does the same.
+- In Pogue, a running game's **Play** button turns into **Stop** (also in the game's menu), which closes it too. A game that hasn't closed after 10 seconds is killed. From a terminal or a launcher, `pogue --stop <package name>` does the same.
 
 The bar hides again once the mouse leaves it. You can also drag its name to move a windowed game, or drag a full screen game down to put it in a window.
 
-## Pogue: everything in one app
+## Requirements
 
-For more than a runner can do, use **[Pogue](https://github.com/geoffwoollams/wine-uwp-gui)** (formerly UWP Launcher), wine-uwp's own launcher: it installs apps from `.appx`/`.msix` packages, bundles, folders or install discs, imports their framework packages, opens the files and links an app registers for (file associations and protocols such as `minecraft://`), manages add-ons and DLC, keeps several versions of an app side by side, and shows your library with artwork and play time. It is one file: download `wine-uwp-gui-x86_64` from its [releases](https://github.com/geoffwoollams/wine-uwp-gui/releases) and run it.
+x86-64 Linux with a Vulkan GPU and driver that vkd3d-proton supports (recent Mesa RADV/ANV or NVIDIA proprietary), `python3`, and Wine's usual runtime libraries on the host (Vulkan loader, FreeType, X11/Wayland, PulseAudio/ALSA, GnuTLS). For game music and video you also need GStreamer 1.x with its base, good, bad, ugly and libav plugins (WMA, MP3, Ogg, WebM, H.264; on Debian and Ubuntu: `gstreamer1.0-plugins-{base,good,bad,ugly} gstreamer1.0-libav`). Without GStreamer, games run but those sounds and videos are silent or missing. wine-pogue is built on Debian trixie, so a 2025 or newer distribution is best.
 
-```bash
-chmod +x wine-uwp-gui-x86_64 && ./wine-uwp-gui-x86_64
-```
+**Framework packages.** Apps need the framework packages their `AppxManifest.xml` lists as dependencies: the VC++ runtime (`Microsoft.VCLibs.140.00`) for C++/CX apps, and for some apps .NET Native (`Microsoft.NET.Native.Framework.2.2` and `Microsoft.NET.Native.Runtime.2.2`) or WinUI 2 (`Microsoft.UI.Xaml.2.8`). They are Microsoft's, so releases don't include them. These are handled for you:
 
-It offers to add itself to your applications menu under Games, then downloads wine-uwp's latest release and keeps it up to date (no git needed). From there you install apps from package files, folders or install discs (ISOs), or add the ones already on this PC, and play them from a library with their artwork, play time, logs, per-app options, versions kept side by side, and Steam shortcuts. It uses the same data folder as the scripts below, so you can use both.
+- **Downloaded automatically**, once, from Microsoft's own public copies, refusing any file whose SHA-256 doesn't match the known one:
+  - the VC++ runtimes `Microsoft.VCLibs.140.00` 14.0.33519.0 and `.UWPDesktop` 14.0.33728.0 (x64 and x86), from the dependency bundle of Microsoft's winget release on GitHub;
+  - `Microsoft.VCLibs.120.00` 12.0.21005.1 (Windows 8.1 apps, x64 and x86), from the [Win10_LTSC_VP9_Installer](https://github.com/M1k3G0/Win10_LTSC_VP9_Installer) repository, which keeps Microsoft's own signed packages (pinned to a commit);
+  - `Microsoft.VCLibs.110.00` 11.0.51106.1 (Windows 8 apps, x64 and x86), from [APPXBox](https://appxbox.dankassassin368.com/browse/Dependencies/Windows%208.0%20APPX%20Dependencies/VCLibs/11.0.51106.1/);
+  - .NET Native 2.2 (Framework 2.2.29512.0, Runtime 2.2.28604.0) and WinUI 2.8 (8.2501.31001.0), from Microsoft's NuGet packages on nuget.org.
 
-The rest of this README covers the scripts themselves, which Pogue runs for you.
+  Only the `.appx` is read out of each archive (a few MB in all). The list is `FRAMEWORK_DOWNLOADS` in `scripts/uwptool.py`.
+- **Or from Windows:** a Windows 10/11 install has them in `C:\Program Files\WindowsApps` (folders such as `Microsoft.VCLibs.140.00_14.0.33519.0_x64__8wekyb3d8bbwe`). Pogue imports them; use this for a framework not in the list, or for an app that needs a newer version. Many games carry their VC++ package in a `redist/` folder (Halo Wars 2, Gears of War 4, Forza Motorsport 7), and those are imported automatically.
+- **.NET Native apps** need nothing more: `mrt100.dll`, the part of .NET Native that Windows keeps in `System32`, is built into wine-pogue's Wine.
+- **Where they go:** one copy of each, in `~/.local/share/wine-pogue/frameworks`. Each app gets the newest stored version of every framework it depends on; nothing is copied per app.
 
-## Scripts: prebuilt release
+**Controllers:** games see a controller when it looks like an Xbox (XInput) gamepad. Wine's SDL backend presents every controller SDL recognises that way, including PlayStation and Switch pads, because wine-pogue turns off Wine's raw-HID handling for Sony (`054C`) and Nintendo (`057E`) devices in every prefix. To get a raw device back, set `Hidraw` to 1 under `HKLM\System\CurrentControlSet\Services\WineBus\Devices\<vendor id>`. Steam's controller handling also works, since it presents an Xbox pad. Controllers SDL doesn't recognise as gamepads reach games only as raw controllers, which most games ignore; an `SDL_GAMECONTROLLERCONFIG` mapping for the device fixes that.
 
-The [releases page](https://github.com/geoffwoollams/wine-uwp/releases) has the patched Wine, `dxgi.dll` and the D3D12/WinRT DLLs ready to use. No Docker, no compiling, no GE-Proton.
+The game window shows the app's icon in the taskbar, in Alt-Tab and in its title bar. This works under X11 and under Wayland through XWayland, which is how Wine runs on a Wayland desktop by default. With Wine's own Wayland driver it needs a compositor that supports the `xdg-toplevel-icon` protocol (KDE Plasma 6.1 or later, for example).
 
-Requirements: x86-64 Linux with a Vulkan GPU and driver that vkd3d-proton supports (recent Mesa RADV/ANV or NVIDIA proprietary), `git`, `curl`, `python3`, and Wine's usual runtime libraries on the host (Vulkan loader, FreeType, X11/Wayland, PulseAudio/ALSA, GnuTLS), and GStreamer 1.x with its base, good, bad, ugly and libav plugins for game music and video (WMA, MP3, Ogg, WebM, H.264; Debian and Ubuntu: `gstreamer1.0-plugins-{base,good,bad,ugly} gstreamer1.0-libav`). Without GStreamer, games run but those sounds and videos are silent or missing. The release is built on Debian trixie, so a 2025 or newer distribution is best.
-
-```bash
-git clone https://github.com/geoffwoollams/wine-uwp.git
-cd wine-uwp
-scripts/fetch-release.sh
-```
-
-Then start an app straight from its package folder or `.appx`: the first time, it is set up for you (see [Set up an app](#set-up-an-app) for what that does and what apps need).
-
-```bash
-scripts/run-app.sh /path/to/MyGame.appx
-```
-
-## Build from source instead
-
-Needs Docker (the build runs in a Debian container, so you don't need Wine's build dependencies), about 10 GB of disk, and **GE-Proton 11-16** (for vkd3d-proton and two WinRT DLLs) installed where Steam or Lutris keeps compatibility tools, for example with ProtonUp-Qt, or anywhere if you set `GE_PROTON=/path/to/GE-Proton11-16`.
-
-```bash
-git clone https://github.com/geoffwoollams/wine-uwp.git
-cd wine-uwp
-scripts/build-dxvk.sh      # a few minutes
-scripts/build-wine.sh      # 20 to 60 minutes depending on your CPU
-```
-
-Both put their output in `build/`, where `fetch-release.sh` would also unpack. Later builds are quick: `build-wine.sh` applies the patches to a copy of the Wine source (`build/src/wine-patched`) and copies over only the files that changed, so only what a new patch touches is rebuilt. Changes made directly in `build/src/wine` are built as they are and never overwritten. Maintainers can then publish a release with [`scripts/package-release.sh`](#publishing-a-release).
-
-## Set up an app
-
-You need the app as an **unpacked package folder** (the folder with `AppxManifest.xml`, `AppxBlockMap.xml` and the executable, for example copied from `C:\Program Files\WindowsApps\<package>`) or as a **package file**: an `.appx`/`.msix`, or an `.appxbundle`/`.msixbundle`, from which the x64 app package is taken. Both x64 and x86 (32-bit) packages work; ARM ones can't run on an x86 PC. A package file is unpacked once into `~/.local/share/wine-uwp/packages/<package name>/` and set up from there; giving it a newer version of the same app replaces that folder. A folder made by unzipping an `.appx` with an ordinary unzip tool works too: such tools keep the package's percent-encoded file names (`edit%400.5x.png` for `edit@0.5x.png`), and setup links those files under their real names, so the app finds them (Minecraft's menu icons were white boxes otherwise). Encrypted Store downloads (`.eappx`, `.emsix`) can't be used. This project does not provide apps and does not bypass licensing: the app is treated as licensed because Wine has no Store client to ask, so you need to own it.
-
-If you installed a game with **Lutris**, its game folder works too. Lutris puts the files in its own Wine prefix, for example `~/Games/<game>/drive_c/Games/<game name>/`. Pass the folder that holds `AppxManifest.xml` to `setup-prefix.sh`. Starting the game from Lutris still won't work, because Lutris runs it with a Wine that has no UWP support. Start it with `run-app.sh` or the launcher `setup-prefix.sh` offers to add. The game's files are only linked, never changed, so the Lutris install is unaffected.
-
-Apps also need the **framework packages** their `AppxManifest.xml` lists as dependencies: the VC++ runtime (`Microsoft.VCLibs.140.00`) for C++/CX apps, and for some apps .NET Native (`Microsoft.NET.Native.Framework.2.2` and `Microsoft.NET.Native.Runtime.2.2`) or WinUI 2 (`Microsoft.UI.Xaml.2.8`). They are Microsoft's, so releases don't include them.
-- **Downloaded automatically:** `setup-prefix.sh` downloads the ones an app needs from Microsoft's own public copies, once, and refuses any file whose SHA-256 doesn't match the known one. The VC++ runtimes (`Microsoft.VCLibs.140.00` 14.0.33519.0 and `.UWPDesktop` 14.0.33728.0, x64 and x86) come from the dependency bundle of Microsoft's winget release on GitHub, and `Microsoft.VCLibs.120.00` 12.0.21005.1 (Windows 8.1 apps, x64 and x86) from the [Win10_LTSC_VP9_Installer](https://github.com/M1k3G0/Win10_LTSC_VP9_Installer) repository, which keeps Microsoft's own signed packages (pinned to a commit), and `Microsoft.VCLibs.110.00` 11.0.51106.1 (Windows 8 apps, x64 and x86) from [APPXBox](https://appxbox.dankassassin368.com/browse/Dependencies/Windows%208.0%20APPX%20Dependencies/VCLibs/11.0.51106.1/); .NET Native 2.2 (Framework 2.2.29512.0, Runtime 2.2.28604.0) and WinUI 2.8 (8.2501.31001.0) from Microsoft's NuGet packages on nuget.org. Only the `.appx` is read out of each archive (a few MB in all). The list is `FRAMEWORK_DOWNLOADS` in `scripts/uwptool.py`; `--no-download` turns this off.
-- **Or from Windows:** a Windows 10/11 install has them in `C:\Program Files\WindowsApps` (folders such as `Microsoft.VCLibs.140.00_14.0.33519.0_x64__8wekyb3d8bbwe`). Copy the x64 ones you need into one folder and pass it with `--frameworks`; `.appx`/`.msix` files work too. Use this for a framework not in the list, or an app that needs a newer version. Many games carry their VC++ package in a `redist/` folder (Halo Wars 2, Gears of War 4, Forza Motorsport 7), and those are imported automatically.
-- **.NET Native apps** need nothing more: `mrt100.dll`, the part of .NET Native that Windows keeps in `System32`, is built into wine-uwp's Wine.
-- **Where they go:** one copy of each, in `~/.local/share/wine-uwp/frameworks`. Each app gets the newest stored version of every framework it depends on, linked into its folder; nothing is copied per app. Setup names any framework an app needs that isn't there yet.
-
-```bash
-scripts/setup-prefix.sh "/path/to/package-folder"
-scripts/setup-prefix.sh /path/to/MyApp.appx       # or a package file
-# importing framework packages first (once):
-scripts/setup-prefix.sh "/path/to/package-folder" --frameworks /path/to/folder-of-framework-packages
-```
-
-This creates the shared Wine prefix on first use, and links the package into it as `C:\UWP\<package name>`. The package folder is never modified. Run it again for each further app; they share the prefix. To give an app a prefix of its own instead, for example when it needs registry settings the others shouldn't see, add `--prefix /path/to/prefix`. That folder is remembered, so `run-app.sh`, launchers and later setups use it too. It can also be an existing prefix, such as one Lutris made, but wine-uwp's Wine upgrades it on first use and setup replaces its `dxgi`, D3D12 and WinRT DLLs, so the tool that made it may not run it properly afterwards. Add `--verify` to first check every file against the hashes in `AppxBlockMap.xml`, which catches a damaged or incomplete copy (a few minutes for a big app).
-
-At the end it asks whether to **add a launcher** for the app: a `.desktop` file in your applications menu (`~/.local/share/applications/wine-uwp-<package name>.desktop`) and a copy on your desktop, with the app's own icon taken from its package. Pass `--shortcut` to add it without asking, or `--no-shortcut` to skip the question, for example in scripts. To remove a launcher, delete those two files.
-
-Play, either from the launcher or from a terminal:
-
-```bash
-scripts/run-app.sh                       # pick from a numbered list (or start the only app set up)
-scripts/run-app.sh Microsoft.HoganThreshold
-scripts/run-app.sh /path/to/package-folder   # or an .appx: set up the first time, then started
-```
-
-Given a package folder or package file, `run-app.sh` runs `setup-prefix.sh` on it first unless the app is already set up from that folder (a package file is unpacked into `~/.local/share/wine-uwp/packages/` once), so one command takes an app from download to running. Without a package name and with several apps set up, `run-app.sh` lists them by name and package, one per line, and asks for a number.
-
-**Controllers:** games see a controller when it looks like an Xbox (XInput) gamepad. Wine's SDL backend presents every controller SDL recognises that way, including PlayStation and Switch pads, because `setup-prefix.sh` turns off Wine's raw-HID handling for Sony (`054C`) and Nintendo (`057E`) devices in the prefix. To get a raw device back, set `Hidraw` to 1 under `HKLM\System\CurrentControlSet\Services\WineBus\Devices\<vendor id>`. Steam's controller handling also works, since it presents an Xbox pad. Controllers SDL doesn't recognise as gamepads reach games only as raw controllers, which most games ignore; an `SDL_GAMECONTROLLERCONFIG` mapping for the device fixes that.
-
-The game window shows the app's icon in the taskbar, in Alt-Tab and in its title bar, and the desktop groups it under the launcher's icon. This works under X11 and under Wayland through XWayland, which is how Wine runs on a Wayland desktop by default. With Wine's own Wayland driver it needs a compositor that supports the `xdg-toplevel-icon` protocol (KDE Plasma 6.1 or later, for example). Elsewhere the launcher's icon still shows.
-
-`scripts/list-apps.sh` lists the apps set up, with their names, versions and version slots; `--json` prints the details (names, images, folders, versions) for front ends such as [Pogue](https://github.com/geoffwoollams/wine-uwp-gui). `scripts/list-apps.sh --list-dlc <package name>` (or `wine Game.exe --list-dlc` with a runner) lists an app's add-ons (DLC) from the Microsoft Store's public catalogue: each one's Store ID, in-app offer token, kind (`Durable`, `Consumable`, or a `Bundle` of others) and price (`--json` for front ends, `--market GB` for another country's prices). Only the app's Store ID is sent. The free ones can go in `WINE_APP_STORE_PACKAGES`.
-
-**Several versions of one app.** Only one version of a package name is set up at a time, but versions can be kept side by side, each with its own saves, settings and logs. Set each one up with `--data-slot NAME` (usually its version), and switch between them with `--switch`:
-
-```bash
-scripts/setup-prefix.sh ~/Games/Minecraft/1.21.114.1 --data-slot 1.21.114.1
-scripts/setup-prefix.sh "Minecraft 1.19.83.1.appx" --data-slot 1.19.83.1
-scripts/setup-prefix.sh --switch Microsoft.MinecraftUWP 1.21.114.1
-```
-
-The app's saves folder (see [Saves and settings](#saves-and-settings)) becomes a link to `~/.local/share/wine-uwp/versions/<package>/<slot>/data`. The first time, the version set up until then becomes a slot named after its version and keeps the saves made so far. A package file set up with a slot is unpacked into the slot's folder, so versions don't replace each other. Setting an app up again without `--data-slot` keeps the slot it has, so a newer copy of the same version replaces it in place.
-
-**Removing an app:** `scripts/remove-app.sh <package name>` removes what wine-uwp made for it: its folder of links in the prefix, its WinRT class registrations, its launchers, its settings files and the copies unpacked from package files. Its saves are kept unless you add `--data`, and the folder you set it up from (a copy from Windows, a Lutris install) is never touched: the script prints its path. `--slot <slot>` removes one kept version instead. It asks first; `--yes` doesn't.
-
-Everything lives under `~/.local/share/wine-uwp/` (the prefix, logs and launcher icons) and the repo's `build/` folder, plus any launchers you added. Delete those to uninstall everything.
-
-## Upgrading
-
-To move to a newer release, run:
-
-```bash
-git pull
-scripts/fetch-release.sh
-```
-
-After unpacking the new build, `fetch-release.sh` sets up every app you have set up again (in the shared prefix or its own), with `setup-prefix.sh --update-all`. That copies in the new `dxgi.dll` and D3D12 DLLs, registers the WinRT classes the new build adds, and relinks each package from the folder it was set up from. It doesn't ask the launcher question; your saves, settings and launchers are kept. If you build from source instead, run it yourself after `build-wine.sh`:
-
-```bash
-scripts/setup-prefix.sh --update-all
-```
-
-An app whose package folder has moved or is gone is skipped with a warning. Set it up again with `scripts/setup-prefix.sh /new/path/to/it`.
+**Coming from wine-uwp:** wine-pogue was called wine-uwp until `11.23-uwp12`. Pogue moves its data from `~/.local/share/wine-uwp` to `~/.local/share/wine-pogue` the first time it runs, and leaves a link behind under the old name. The runner finds your frameworks in either folder. The command-line set-up scripts (`setup-prefix.sh`, `run-app.sh`) are retired: use Pogue, or the runner in another launcher.
 
 ## XAML apps
 
@@ -252,16 +183,6 @@ Wine has no `Windows.UI.Xaml`, the UI framework most non-game UWP apps are built
 
 **Not yet:** most WinUI 2 controls (the `Microsoft.UI.Xaml` library Calculator uses: its theme resources and default styles load, the controls are work in progress), list virtualization, grouping, list item reordering by drag, IME input and undo in text boxes, automation peers (Narrator), SVG images, and composition brushes beyond `XamlCompositionBrushBase` as a base class (WinUI's reveal brushes draw their fallback colour).
 
-To try it, build the test clients and run them in a throwaway prefix (each opens a window for a few seconds and checks what was drawn):
-
-```bash
-tests/xaml/build.sh
-```
-
-```bash
-tests/xaml/run.sh
-```
-
 ## Options
 
 | Variable | Effect |
@@ -270,11 +191,11 @@ tests/xaml/run.sh
 | `WINE_CORE_WINDOWED=1` | Run in a window (the app's launch size, else 1280x720) with our title bar instead of full screen; `=system` uses your desktop's window frame instead |
 | `WINE_CORE_SCALE=1.5` | Report a display scale (like Windows' 150% setting); leave unset for 100% |
 | `WINE_APP_STORE_ID=...` | The Store ID reported for the app (it is not in the package manifest); apps that care need it set in [`apps/<package name>.conf`](apps/README.md) |
-| `WINE_APP_STORE_PACKAGES=...` | Free add-ons (DLC) reported as owned: `StoreId:InAppOfferToken:Kind` entries separated by `;`, Kind `Durable` (default) or `Consumable` (`scripts/list-apps.sh --list-dlc` lists them). Set in [`apps/<package name>.conf`](apps/README.md) |
+| `WINE_APP_STORE_PACKAGES=...` | Free add-ons (DLC) reported as owned: `StoreId:InAppOfferToken:Kind` entries separated by `;`, Kind `Durable` (default) or `Consumable` (`wine Game.exe --list-dlc` lists them). Pogue sets it from its Add-ons section |
 | `WINE_MESSAGEDIALOG_AUTO=Continue` | Answer an app's pop-up dialogs without showing them: the first button whose label starts with this text (or a button number). Set for Gears of War 4 and Forza Motorsport 7 and Horizon 3 in their `apps/` files, to get past their hardware warnings; `WINE_MESSAGEDIALOG_AUTO=` (empty) shows them again |
 | `WINE_UWP_PICKER_AUTO=cancel` | Answer file and folder pickers without a dialog: `cancel`, or the Windows path of the file or folder to pick |
 | `WINE_UWP_OFFLINE=1` | Report no internet connection to the app (`NetworkInformation`), as Windows does offline, and let its `IXMLHTTPRequest2` requests reach only this computer. Set for apps that otherwise keep retrying their online services; Xbox Live itself always looks unreachable to apps |
-| `WINE_UWP_BLOCK_NET=1` | No network beyond this computer: names other than `localhost` don't resolve, and connecting or sending to anything but loopback fails as with the cable out. For apps that play better offline; only Minesweeper's `apps/` file sets it, with `WINE_UWP_OFFLINE=0` (set either empty or `0` in `~/.local/share/wine-uwp/apps/<package>.env` to switch it off) |
+| `WINE_UWP_BLOCK_NET=1` | No network beyond this computer: names other than `localhost` don't resolve, and connecting or sending to anything but loopback fails as with the cable out. For apps that play better offline; only Minesweeper's `apps/` file sets it, with `WINE_UWP_OFFLINE=0` (set either empty or `0` in the game's options to switch it off) |
 | `WINE_UWP_NET_FAIL_MS=2000` | With `WINE_UWP_BLOCK_NET`, how long the first lookup of each refused name takes to fail (0 for none). Microsoft Minesweeper closes its "Downloading Game Data" prompt as soon as its requests fail, and never closes it if that is before the prompt has finished opening |
 | `WINE_UWP_XBL_FAKE=0` | Turn off the fake Xbox Live. Requests an app makes to `*.xboxlive.com` through `IXMLHTTPRequest2` (Xbox Live's C++ SDK) are answered in the process as for a signed-in player with an empty history: profile, "Online" presence, no stats, achievements or friends, an auth token. Nothing is sent over the network. Off by itself with `WINE_UWP_OFFLINE` or `WINE_UWP_BLOCK_NET` |
 | `WINE_UWP_XBL_PRIVILEGES=...` | The offline Xbox account's privileges, space-separated numbers (default: an adult account's; empty for none). Halo Wars 2's `apps/` file leaves out multiplayer sessions (254): its online services can't be reached, and with that privilege it retries them for ever |
@@ -290,23 +211,18 @@ tests/xaml/run.sh
 | `WINE_UWP_ADS=local` | Answer the Unity ad SDK of Microsoft's casual games in the process, as before: a rewarded video counts as watched at once and banners stay empty, with no ad shown |
 | `WINE_REPORT_HOSTNAMES=1` | Report the PC's real IP addresses to the app (off by default) |
 | `WINEDEBUG=-all` | Turn off logging (a release logs errors only; a build from source also logs fixmes and the WinRT channel; `WINEDEBUG=err+all,fixme+all,+twinapi` gives a release the full log) |
-| `UWP_WRAPPER="mangohud gamemoderun"` | A command to start the app's Wine through, such as MangoHud or GameMode |
-| `UWP_OPEN_FILE=/path/to/file` | Start the app to open that file (file activation: `Activated` with `ActivationKind.File` and the file as a `StorageFile`), as a file type association does on Windows. A link (`minecraft://...`) starts the app with protocol activation instead (`ActivationKind.Protocol`, with the `Uri`) |
-| `UWP_LAUNCHER_EXEC=...` | The command launchers made by `setup-prefix.sh` run, followed by the package name (default: this repo's `run-app.sh`); Pogue sets it to its own `--run` |
-| `UWP_PREFIX`, `UWP_DATA_DIR`, `UWP_LOGS`, `UWP_BUILD_DIR` | Move the shared prefix, data, logs or build folders |
-| `UWP_RELEASE_REPO` | GitHub `owner/repo` that `fetch-release.sh` downloads from (default: this project) |
-| `GE_PROTON` | Path to GE-Proton 11-16 when building from source, if it isn't found automatically |
+| `UWP_WRAPPER="mangohud gamemoderun"` | In Pogue, a command to start the game's Wine through, such as MangoHud or GameMode (other launchers have their own setting for this) |
 
-To set any of these for one app only, put `export` lines in `~/.local/share/wine-uwp/apps/<package name>.env` (or `<package name>@<slot>.env` for a [version kept apart](#set-up-an-app)): `run-app.sh` reads it after the repo's [`apps/<package name>.conf`](apps/README.md), so it wins, and launchers use it too. For example `export WINE_CORE_WINDOWED=1`.
+Set these per game in Pogue's options for the game (they are kept in `~/.local/share/wine-pogue/apps/<package name>.env`), or as environment variables in Lutris or Heroic. They win over the defaults in the runner's copy of [`apps/<package name>.conf`](apps/README.md).
 
 ## Saves and settings
 
-Local files and settings are written where Windows would put them, inside the prefix: `drive_c/users/<you>/AppData/Local/Packages/<package family name>/` (`LocalState` for the app's files, `Settings` for its settings store). Xbox connected storage is kept there too, under `LocalState/XboxGameSaves/<service config id>/<container>/<blob>`, because there is no Xbox Live to sync it to. They persist between runs; back that folder up if you care about it. The package family name is made the way Windows makes it (the name, then the publisher id: a base 32 hash of the manifest's publisher), so the `LocalState` of an app copied from a Windows install goes in unrenamed; before 11.23-uwp10 every publisher but Microsoft's got thirteen zeros, and setup moves such a folder to its new name.
+Local files and settings are written where Windows would put them, inside the prefix: `drive_c/users/<you>/AppData/Local/Packages/<package family name>/` (`LocalState` for the app's files, `Settings` for its settings store). Xbox connected storage is kept there too, under `LocalState/XboxGameSaves/<service config id>/<container>/<blob>`, because there is no Xbox Live to sync it to. They persist between runs; back that folder up if you care about it. The package family name is made the way Windows makes it (the name, then the publisher id: a base 32 hash of the manifest's publisher), so the `LocalState` of an app copied from a Windows install goes in unrenamed. In Pogue, a game's saves are in its prefix (shown in the game's sidebar), or in the version's own folder for a version kept side by side.
 
 ## Limitations
 
 - **File pickers are Wine's file dialogs.** With a controller: d-pad or left stick moves, A is Enter, B is Escape, X is Space, Y is Backspace, LB and RB move between the dialog's controls. The game still sees the controller while the dialog is up, and there is no on-screen keyboard for typing a file name. The dialogs show your Linux files under the `Z:` drive. `KnownFolders` and the pickers don't check the capabilities an app's manifest declares.
-- **No telemetry; web pages and ads work.** Apps are told diagnostics collection is off, the advertising ID is empty and nothing is opted in to Microsoft's experience programmes. Web views (XAML `WebView`) show real pages, from the web and from the app (`ms-appx-web:`, strings, local streams), drawn by Wine Gecko. Scripts written for current browsers (classes, arrow functions, template literals, optional chaining, async/await ...) are made into ES5 for Wine's script engine as they load, by Babel running in QuickJS, and every page gets polyfills (Promise, Symbol, fetch, AbortController ...); each converted script is cached in `~/.cache/wine-uwp/js`. Requests to known telemetry, crash-reporting and analytics servers fail as if offline; ad servers and everything else load (`WINE_UWP_WEB_BLOCK`). WebView2 (`Microsoft.Web.WebView2.Core` and WinUI 2's WebView2 control) is there on the same engine with `WINE_UWP_WEBVIEW2=wine`, but not by default yet: the casual games' ad pages now load and Mahjong's renders its ad, but banners don't all draw yet. By default they see no WebView2 and show no ads. The runner without Gecko has no web views at all.
+- **No telemetry; web pages and ads work.** Apps are told diagnostics collection is off, the advertising ID is empty and nothing is opted in to Microsoft's experience programmes. Web views (XAML `WebView`) show real pages, from the web and from the app (`ms-appx-web:`, strings, local streams), drawn by Wine Gecko. Scripts written for current browsers (classes, arrow functions, template literals, optional chaining, async/await ...) are made into ES5 for Wine's script engine as they load, by Babel running in QuickJS, and every page gets polyfills (Promise, Symbol, fetch, AbortController ...); each converted script is cached in `~/.cache/wine-pogue/js`. Requests to known telemetry, crash-reporting and analytics servers fail as if offline; ad servers and everything else load (`WINE_UWP_WEB_BLOCK`). WebView2 (`Microsoft.Web.WebView2.Core` and WinUI 2's WebView2 control) is there on the same engine with `WINE_UWP_WEBVIEW2=wine`, but not by default yet: the casual games' ad pages now load and Mahjong's renders its ad, but banners don't all draw yet. By default they see no WebView2 and show no ads. The runner without Gecko has no web views at all.
 - **No real Xbox Live.** You are signed in as your Linux user name, and Xbox Live is faked inside the process: it looks online, with an empty history, but nothing reaches Microsoft's services. Multiplayer and LAN may work for some games. `Windows.Networking.Sockets` is real: `StreamSocket`, `StreamSocketListener` and `DatagramSocket` use the computer's own network (not with `WINE_UWP_BLOCK_NET`), so a game with its own LAN or direct-connect multiplayer can work. `IXMLHTTPRequest2` (the HTTP client of C++ apps and Xbox Live's SDK) is real as well, over WinHTTP, so apps reach their own servers, or a community server emulator running on this computer. `MessageWebSocket` is real too, except towards Microsoft's own services (Xbox Live, PlayFab, `live.com`, `microsoft.com`), which always look unreachable, apart from Xbox Live's real-time activity service (`rta.xboxlive.com`), answered in the process like the rest of the fake Xbox Live; with `WINE_UWP_OFFLINE` only this computer can be reached. `tests/sockets` and `tests/uwp` check them over loopback.
 - **Only free add-ons.** Wine has no Store client: the app's own licence and the free add-ons listed in its `apps/` file (`WINE_APP_STORE_PACKAGES`) are reported as owned; paid add-ons and DLC are unavailable. Pogue turns on every free add-on the Store lists for a game.
 - **Xbox cloud saves stay on this PC.** Nothing is synchronised with Xbox Live, so saves from Windows or Xbox do not appear, and the reverse.
@@ -317,20 +233,15 @@ Local files and settings are written where Windows would put them, inside the pr
 
 ## 32-bit (x86) apps
 
-Packages whose `ProcessorArchitecture` is `x86`, mostly Windows 8.1 and Windows Phone-era Store apps, run in Wine's WoW64 mode. `setup-prefix.sh` sets them up like any other app and also puts the 32-bit DXVK, vkd3d-proton, `wintypes` and `windows.storage` DLLs into the prefix's `syswow64`, and downloads the x86 framework packages they need (for Windows 8.1 apps, `Microsoft.VCLibs.120.00`). Their compiled XAML (XBF 1.0) is read too.
+Packages whose `ProcessorArchitecture` is `x86`, mostly Windows 8.1 and Windows Phone-era Store apps, run in Wine's WoW64 mode, with the 32-bit DXVK, vkd3d-proton, `wintypes` and `windows.storage` DLLs the runner carries, and the x86 framework packages they need (for Windows 8.1 apps, `Microsoft.VCLibs.120.00`) downloaded like the others. The `64only` runner can't run them. Their compiled XAML (XBF 1.0) is read too.
 
-Apps from that era often ship **managed WinRT components** (NotificationsExtensions for live tiles, Facebook helpers, analytics), which Windows hosts with a `CLRHost.dll` that isn't in the package. At set-up time `uwptool.py components` reads the package's `.winmd` files and writes a description (`C:\uwp-<package>.components` in the prefix); Wine's `wpnapps.dll` builds those components from it, with the exact interfaces and method order of the version the app ships. They keep what the app sets on them and do nothing else: there are no live tiles, and the Facebook and MSN components behave as logged out and offline.
+Apps from that era often ship **managed WinRT components** (NotificationsExtensions for live tiles, Facebook helpers, analytics), which Windows hosts with a `CLRHost.dll` that isn't in the package. The first time the app starts, the runner's helper (`uwptool.py`) reads the package's `.winmd` files and writes a description (`C:\uwp-<package>.components` in the prefix); Wine's `wpnapps.dll` builds those components from it, with the exact interfaces and method order of the version the app ships. They keep what the app sets on them and do nothing else: there are no live tiles, and the Facebook and MSN components behave as logged out and offline.
 
-**Saves and downloaded game data** go where Windows keeps them (see [Saves and settings](#saves-and-settings)): copy a folder such as `GAMELOFTSA.DespicableMeMinionRush_0pp20fcewvvtj` (the one in `AppData\Local\Packages` on Windows) into `drive_c/users/<you>/AppData/Local/Packages/` of the prefix, after setting the app up and before the first start. The folder name is the package family name, which Wine now makes as Windows does, so nothing needs renaming. An app set up with `--data-slot` keeps its data in the slot's `data` folder instead: copy the folder's contents there. Some Gameloft titles do not start without that data ("stuck on the loading screen").
+**Saves and downloaded game data** go where Windows keeps them (see [Saves and settings](#saves-and-settings)): copy a folder such as `GAMELOFTSA.DespicableMeMinionRush_0pp20fcewvvtj` (the one in `AppData\Local\Packages` on Windows) into `drive_c/users/<you>/AppData/Local/Packages/` of the game's prefix before its first start. The folder name is the package family name, which Wine makes as Windows does, so nothing needs renaming. Some Gameloft titles do not start without that data ("stuck on the loading screen").
 
 ## Example: Halo Wars 2
 
-Package `Microsoft.HoganThreshold` 1.11.2931.2, x64, DirectX 12, a native C++/CX game. The game files are used exactly as shipped; `setup-prefix.sh --verify` checks all of them against `AppxBlockMap.xml` and refuses to continue if any differ.
-
-```bash
-scripts/setup-prefix.sh "/path/to/Halo Wars 2"
-scripts/run-app.sh Microsoft.HoganThreshold
-```
+Package `Microsoft.HoganThreshold` 1.11.2931.2, x64, DirectX 12, a native C++/CX game. The game files are used exactly as shipped; Wine checks its executables against `AppxBlockMap.xml` on the first start. Install its folder in Pogue, or point Lutris or Heroic at `HaloWars2_WinAppDX12Final.exe` in it.
 
 Things specific to this game:
 
@@ -342,12 +253,7 @@ Things specific to this game:
 
 ## Example: Gears of War 4
 
-Package `Microsoft.SpartaUWP`, x64, DirectX 12, an Unreal Engine 4 game of over 60 GB. Its executable is in a subfolder (`GearGame\Binaries\UWP64\GearGame.exe`), which `setup-prefix.sh` handles; the game finds its content from the package root.
-
-```bash
-scripts/setup-prefix.sh "/path/to/Gears of War 4"
-scripts/run-app.sh Microsoft.SpartaUWP
-```
+Package `Microsoft.SpartaUWP`, x64, DirectX 12, an Unreal Engine 4 game of over 60 GB. Its executable is in a subfolder (`GearGame\Binaries\UWP64\GearGame.exe`), which Pogue finds from the manifest; in Lutris or Heroic, point the game at that file. The game finds its content from the package root.
 
 Things specific to this game:
 
@@ -359,7 +265,22 @@ Things specific to this game:
 
 ## Troubleshooting
 
-Each run writes `~/.local/share/wine-uwp/logs/run-<package>-<time>.log` (`run-<package>@<slot>-<time>.log` for a version kept apart; the last 8 of each are kept, and `latest.log` points at the newest). The last line says how the app exited. If it crashed, a backtrace is saved next to it as `run-<package>-<time>.crash.txt`. Include both when reporting a problem.
+In Pogue, a game's sidebar has **Last log**, **Crash backtrace** (after a crash) and **Copy problem report** (the versions, the end of the log and the backtrace, ready to paste into a bug report). The logs are kept in `~/.local/share/wine-pogue/logs/`, and the last line says how the game exited. In Lutris or Heroic, use the launcher's own log for the game.
+
+## Build from source
+
+For developers. Needs Docker (the build runs in a Debian container, so you don't need Wine's build dependencies), about 10 GB of disk, and **GE-Proton 11-16** (for vkd3d-proton and two WinRT DLLs) installed where Steam or Lutris keeps compatibility tools, for example with ProtonUp-Qt, or anywhere if you set `GE_PROTON=/path/to/GE-Proton11-16`.
+
+```bash
+git clone https://github.com/geoffwoollams/wine-pogue.git
+cd wine-pogue
+scripts/build-dxvk.sh      # a few minutes
+scripts/build-wine.sh      # 20 to 60 minutes depending on your CPU
+```
+
+Both put their output in `build/`. Later builds are quick: `build-wine.sh` applies the patches to a copy of the Wine source (`build/src/wine-patched`) and copies over only the files that changed, so only what a new patch touches is rebuilt. Changes made directly in `build/src/wine` are built as they are and never overwritten.
+
+To play on your build, choose the checkout's folder in Pogue's Settings (wine-pogue section): Pogue makes a runner from the build and makes it again whenever you rebuild. `scripts/make-runner.sh OUTPUT_DIR` makes a runner folder for another launcher. The XAML test clients run in a throwaway prefix with `tests/xaml/build.sh` and `tests/xaml/run.sh` (each opens a window for a few seconds and checks what was drawn).
 
 ## Publishing a release
 
@@ -368,21 +289,22 @@ For maintainers. After building (see above) and committing, with GE-Proton 11-16
 ```bash
 scripts/build-wine.sh
 scripts/package-release.sh
-gh release create 12.0-uwp13 --title wine-12.0-uwp13 dist/wine-uwp-x86_64.tar.xz dist/wine-uwp-x86_64.tar.xz.sha256 \
-    dist/wine-uwp-runner-x86_64.tar.xz dist/wine-uwp-runner-x86_64.tar.xz.sha256 \
-    dist/wine-uwp-runner-gecko-x86_64.tar.xz dist/wine-uwp-runner-gecko-x86_64.tar.xz.sha256 \
-    dist/wine-uwp-runner-64only-x86_64.tar.xz dist/wine-uwp-runner-64only-x86_64.tar.xz.sha256 --notes-file dist/NOTES.md
+gh release create 12.0-rc1-pogue13 --title wine-12.0-rc1-pogue13 dist/wine-pogue-x86_64.tar.xz dist/wine-pogue-x86_64.tar.xz.sha256 \
+    dist/wine-pogue-runner-x86_64.tar.xz dist/wine-pogue-runner-x86_64.tar.xz.sha256 \
+    dist/wine-pogue-runner-gecko-x86_64.tar.xz dist/wine-pogue-runner-gecko-x86_64.tar.xz.sha256 \
+    dist/wine-pogue-runner-64only-x86_64.tar.xz dist/wine-pogue-runner-64only-x86_64.tar.xz.sha256 \
+    dist/wine-uwp-*.tar.xz dist/wine-uwp-*.tar.xz.sha256 --notes-file dist/NOTES.md
 ```
 
-**Version numbers** look like `12.0-uwp13`: the Wine release the patches are based on (`WINE_VERSION`: a release candidate such as `wine-12.0-rc1` counts as `12.0`, so 12.0-rc1 and 12.0-rc2 builds are `12.0-uwp13` and `12.0-uwp14`), then wine-uwp's own version, a whole number that keeps counting when Wine changes. Raise `UWP_VERSION` in `scripts/common.sh` by one for each GitHub release (`4`, `5`, ...; releases before 4 were `3.0`, `v2.1` and so on) and change `WINE_TAG` (the upstream tag) and `WINE_VERSION` when moving to a newer Wine; `RELEASE_VERSION` is made from `WINE_VERSION` and `UWP_VERSION`. `build-wine.sh` tags its source checkout so that `wine --version` reports `wine-12.0-uwp13`, and `package-release.sh` refuses a build whose version doesn't match. The download keeps the same file name, `wine-uwp-x86_64.tar.xz`, in every release, which is what lets `fetch-release.sh` find the latest one.
+**Version numbers** look like `12.0-rc1-pogue13`: the Wine tag the patches are based on without its `wine-` (`WINE_TAG`, release candidates included: `12.0-rc1`, later `12.0`), then wine-pogue's own version, a whole number that keeps counting when Wine changes (wine-pogue was wine-uwp until `11.23-uwp12`, and kept its count). Raise `POGUE_VERSION` in `scripts/common.sh` by one for each GitHub release and change `WINE_TAG` when moving to a newer Wine; `RELEASE_VERSION` is made from the two. `build-wine.sh` tags its source checkout so that `wine --version` reports `wine-12.0-rc1-pogue13`, and `package-release.sh` refuses a build whose version doesn't match. The download keeps the same file name, `wine-pogue-x86_64.tar.xz`, in every release, which is what lets `fetch-release.sh` find the latest one (it also takes `wine-uwp-x86_64.tar.xz`, the name in releases from before the rename). While `OLD_ASSET_NAMES=1` in `scripts/common.sh`, `package-release.sh` also writes every archive under its old `wine-uwp-` name, so older copies of the scripts and Pogue find their update.
 
-The archive contains the Wine install tree, DXVK's `dxgi.dll`, `d3d11.dll` and `d3d10core.dll` (D3D11 games and XAML's Direct2D drawing need them with that dxgi), the four component DLLs (`d3d12.dll`, `d3d12core.dll`, `wintypes.dll`, `windows.storage.dll`), the licence texts, `SOURCE.txt` (where to get every part's source) and a copy of `patches/`, `docker/` and `scripts/` (the recipe that built it). All archives are stripped (the Linux libraries' unneeded symbols, the Windows DLLs' debug information). `wine-uwp-runner-x86_64.tar.xz` is the runner for other launchers (`scripts/make-runner.sh`): one folder, `wine-<version>` (`RUNNER_NAME` in `scripts/common.sh`), with DXVK and vkd3d-proton in Wine's own DLL folders and `share/wine/uwp` (the apps' defaults and the framework helper). The script refuses to run with uncommitted changes in those folders.
+The archive contains the Wine install tree, DXVK's `dxgi.dll`, `d3d11.dll` and `d3d10core.dll` (D3D11 games and XAML's Direct2D drawing need them with that dxgi), the four component DLLs (`d3d12.dll`, `d3d12core.dll`, `wintypes.dll`, `windows.storage.dll`), the licence texts, `SOURCE.txt` (where to get every part's source) and a copy of `patches/`, `docker/` and `scripts/` (the recipe that built it). All archives are stripped (the Linux libraries' unneeded symbols, the Windows DLLs' debug information). `wine-pogue-runner-x86_64.tar.xz` is the runner for other launchers (`scripts/make-runner.sh`): one folder, `wine-<version>` (`RUNNER_NAME` in `scripts/common.sh`), with DXVK and vkd3d-proton in Wine's own DLL folders and `share/wine/uwp` (the apps' defaults and the framework helper). The script refuses to run with uncommitted changes in those folders.
 
 ## Licences
 
 Everything in a release is free software, and a release contains no Microsoft software and no app files. Framework packages (the VC++ runtime, .NET Native, WinUI) come from your own copies at setup time and are never redistributed here.
 
-This repository's own work is licensed under the **GNU LGPL 3 or later** (the Wine patches) and the **GNU GPL 3 or later** (everything else of ours), with one additional term under section 7(b) of the GPL 3: the attribution **"Based on wine-uwp by Geoff Woollams, https://github.com/geoffwoollams/wine-uwp"** must be kept in every copy, modified version and work based on it, in its source (the [NOTICE](NOTICE) file), in the documentation or licence files of its binaries, and among the legal notices of any user interface that shows them. See [NOTICE](NOTICE), [LICENCE](LICENCE) (LGPL 3) and [COPYING](COPYING) (GPL 3). Wine, DXVK and the other parts keep their own licences.
+This repository's own work is licensed under the **GNU LGPL 3 or later** (the Wine patches) and the **GNU GPL 3 or later** (everything else of ours), with one additional term under section 7(b) of the GPL 3: the attribution **"Based on wine-pogue by Geoff Woollams, https://github.com/geoffwoollams/wine-pogue"** must be kept in every copy, modified version and work based on it, in its source (the [NOTICE](NOTICE) file), in the documentation or licence files of its binaries, and among the legal notices of any user interface that shows them. See [NOTICE](NOTICE), [LICENCE](LICENCE) (LGPL 3) and [COPYING](COPYING) (GPL 3). Wine, DXVK and the other parts keep their own licences.
 
 | Part | Licence |
 |---|---|

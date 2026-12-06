@@ -29,7 +29,7 @@ uwptool.py msil-check PACKAGE_DIR        print why the app can't start when its 
                                            import redist/ frameworks, download missing public ones, describe the components
   uwptool.py appinfo-json PACKAGE_DIR      print the app's manifest details (names, version, images, family) as JSON
   uwptool.py apps-json USER_DIR_NAME       turn list-apps.sh's lines on stdin into a JSON array (see list-apps.sh)
-  uwptool.py family PACKAGE_DIR            print the package family name wine-uwp gives the app (its saves folder name)
+  uwptool.py family PACKAGE_DIR            print the package family name wine-pogue gives the app (its saves folder name)
   uwptool.py version PACKAGE_DIR           print the package version
   uwptool.py package-identity FILE         print the name and version of a package file (name<TAB>version)
   uwptool.py is-framework PATH             succeed if the package folder or file is a framework package, not an app
@@ -339,7 +339,7 @@ FRAMEWORK_DOWNLOADS = {
 def http_range(url, start, end):
     """bytes start..end (inclusive) of url, and the resource's total size"""
     import urllib.request
-    req = urllib.request.Request(url, headers={"Range": "bytes=%d-%d" % (start, end), "User-Agent": "wine-uwp"})
+    req = urllib.request.Request(url, headers={"Range": "bytes=%d-%d" % (start, end), "User-Agent": "wine-pogue"})
     with urllib.request.urlopen(req, timeout=60) as f:
         if f.status != 206:
             raise OSError("the server doesn't support range requests")
@@ -398,7 +398,7 @@ def download_framework(name, store, arch="x64"):
         if member:
             fetch_zip_member(url, member, out)
         else:
-            req = urllib.request.Request(url, headers={"User-Agent": "wine-uwp"})
+            req = urllib.request.Request(url, headers={"User-Agent": "wine-pogue"})
             with urllib.request.urlopen(req, timeout=60) as f, open(out, "wb") as o:
                 shutil.copyfileobj(f, o)
         with open(out, "rb") as f:
@@ -505,7 +505,7 @@ def link_frameworks(package_dir, store, app_dir):
         pri_target = os.path.join(app_dir, name + ".pri")
         if os.path.exists(pri) and not os.path.lexists(pri_target):
             os.symlink(pri, pri_target)
-        # the system DLLs this framework needs: Microsoft's copy when one was imported (wine-uwp's Wine has its own
+        # the system DLLs this framework needs: Microsoft's copy when one was imported (wine-pogue's Wine has its own
         # mrt100.dll, which it uses otherwise)
         for dll, prefix in SYSTEM_DLLS.items():
             path = os.path.join(store, "system", dll)
@@ -517,7 +517,7 @@ def link_frameworks(package_dir, store, app_dir):
 
 
 def runner_prepare(package_dir, store, drive_c):
-    """What an app started straight from its folder (wine-uwp as a Lutris or Heroic runner) needs and Wine can't make
+    """What an app started straight from its folder (wine-pogue as a Lutris or Heroic runner) needs and Wine can't make
     itself: run by Wine as the app starts, once for each version of the package (C:\\uwp-<package>.prepared), and again
     when a framework it depends on isn't in the store. Imports the framework packages in the package's redist folder,
     downloads the public ones still missing, writes the managed components' description (C:\\uwp-<package>.components),
@@ -766,7 +766,7 @@ def components(game_dir):
 
     for full in wanted:
         need(full)
-    lines = ["# wine-uwp managed components, made by uwptool.py components (%s)" % os.path.basename(game_dir.rstrip("/\\"))]
+    lines = ["# wine-pogue managed components, made by uwptool.py components (%s)" % os.path.basename(game_dir.rstrip("/\\"))]
     i = 0
     while i < len(needed):
         full = needed[i]
@@ -1337,7 +1337,7 @@ def store_json(url):
     import gzip
     import json
     import urllib.request
-    req = urllib.request.Request(url, headers={"User-Agent": "wine-uwp", "Accept": "application/json",
+    req = urllib.request.Request(url, headers={"User-Agent": "wine-pogue", "Accept": "application/json",
                                                "Accept-Encoding": "gzip"})
     try:
         with urllib.request.urlopen(req, timeout=30) as f:
@@ -1444,7 +1444,7 @@ def publisher_id(publisher):
 
 
 def package_family(manifest):
-    """The package family name, made the way wine-uwp's kernelbase makes it (Windows' own way: the name and the
+    """The package family name, made the way wine-pogue's kernelbase makes it (Windows' own way: the name and the
     publisher id). Saves live in AppData\\Local\\Packages\\<family>."""
     ident = dict(re.findall(r'(\w+)="([^"]*)"', re.search(r"<Identity\b([^>]*)>", manifest).group(1)))
     return "%s_%s" % (ident["Name"], publisher_id(html.unescape(ident.get("Publisher", ""))))

@@ -1,4 +1,4 @@
-/* Compares WinRT classes between Windows' DLLs and wine-uwp's: reads a plan (scripts/winrt-difftest.py writes it)
+/* Compares WinRT classes between Windows' DLLs and wine-pogue's: reads a plan (scripts/winrt-difftest.py writes it)
  * and, for one class, prints what its factory and a default-constructed instance answer: which interfaces
  * QueryInterface finds and what every property getter returns. Run once with the Windows DLL and once with ours; the
  * script compares the two outputs.

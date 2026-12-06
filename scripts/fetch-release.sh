@@ -13,15 +13,20 @@ command -v curl >/dev/null || die "curl is required"
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
-info "Downloading $RELEASE_ASSET from $RELEASE_REPO ($TAG)"
-curl -fL --progress-bar -o "$TMP/$RELEASE_ASSET" "$URL/$RELEASE_ASSET" || die "download failed: is there a release with $RELEASE_ASSET?"
-curl -fsSL -o "$TMP/$RELEASE_ASSET.sha256" "$URL/$RELEASE_ASSET.sha256" || die "checksum download failed"
-(cd "$TMP" && sha256sum -c "$RELEASE_ASSET.sha256") || die "checksum mismatch"
+# releases from before wine-uwp became wine-pogue (11.23-uwp12 and older) have the archive under its old name
+ASSET=""
+for name in "$RELEASE_ASSET" "$OLD_RELEASE_ASSET"; do
+    info "Downloading $name from $RELEASE_REPO ($TAG)"
+    if curl -fL --progress-bar -o "$TMP/$name" "$URL/$name"; then ASSET="$name"; break; fi
+done
+[ -n "$ASSET" ] || die "download failed: is there a release $TAG with $RELEASE_ASSET?"
+curl -fsSL -o "$TMP/$ASSET.sha256" "$URL/$ASSET.sha256" || die "checksum download failed"
+(cd "$TMP" && sha256sum -c "$ASSET.sha256") || die "checksum mismatch"
 
 info "Unpacking into $BUILD"
 rm -rf "$BUILD/wine-root" "$BUILD/dxvk" "$BUILD/dxvk32" "$BUILD/components"
 mkdir -p "$BUILD"
-tar -C "$BUILD" -xf "$TMP/$RELEASE_ASSET"
+tar -C "$BUILD" -xf "$TMP/$ASSET"
 [ -x "$WINE_ROOT/bin/wine" ] || die "the release did not contain Wine"
 info "Installed release $(cat "$BUILD/VERSION" 2>/dev/null || echo unknown)"
 

@@ -1,4 +1,4 @@
-/* InkCanvas test for wine-uwp's Windows.UI.Xaml and Windows.UI.Input.Inking: an InkCanvas fills the window, and the
+/* InkCanvas test for wine-pogue's Windows.UI.Xaml and Windows.UI.Input.Inking: an InkCanvas fills the window, and the
  * test drags the mouse over it (messages sent to the window, the real pointer isn't moved) and checks that
  *   - the presenter ignores the mouse until InputDeviceTypes includes it (Pen only by default, as on Windows),
  *   - a drag makes one stroke in the presenter's StrokeContainer, raises StrokesCollected, and is drawn in the

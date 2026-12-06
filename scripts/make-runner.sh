@@ -1,5 +1,5 @@
 #!/bin/bash
-# Stages wine-uwp as a Wine runner for other launchers (Lutris, Heroic, Bottles, or plain "wine"): one folder with
+# Stages wine-pogue as a Wine runner for other launchers (Lutris, Heroic, Bottles, or plain "wine"): one folder with
 # bin/wine, lib/wine/<arch>-windows (the patched Wine with DXVK's dxgi/d3d11/d3d10core and vkd3d-proton's d3d12/d3d12core
 # in place of Wine's own, for 64-bit and 32-bit apps) and share/wine (with share/wine/uwp: the apps' defaults and the
 # helper Wine runs to fetch frameworks). No set-up script is needed: Wine reads each app's AppxManifest.xml as it starts.
@@ -8,8 +8,8 @@
 #        --no-gecko leaves out Wine Gecko and the web views' JavaScript (share/wine/gecko, share/wine/uwp-web): web views
 #        (WebView, WebView2, casual games' ads) stay empty, and the runner is about 210 MB smaller.
 #        --64only also leaves out the 32-bit Windows DLLs (lib/wine/i386-windows): 64-bit apps only, half the size again.
-# package-release.sh packs it three ways: dist/wine-uwp-runner-x86_64.tar.xz (--no-gecko, the normal one),
-# dist/wine-uwp-runner-gecko-x86_64.tar.xz (everything) and dist/wine-uwp-runner-64only-x86_64.tar.xz (both options).
+# package-release.sh packs it three ways: dist/wine-pogue-runner-x86_64.tar.xz (--no-gecko, the normal one),
+# dist/wine-pogue-runner-gecko-x86_64.tar.xz (everything) and dist/wine-pogue-runner-64only-x86_64.tar.xz (both options).
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
 GECKO=1 WIN32=1
@@ -104,18 +104,18 @@ mkdir -p "$OUT/share/wine/uwp/apps" "$OUT/licenses"
 cp "$REPO/scripts/uwptool.py" "$REPO/scripts/winmd2idl.py" "$OUT/share/wine/uwp/"
 cp "$REPO"/apps/*.defaults "$OUT/share/wine/uwp/apps/"
 cat > "$OUT/share/wine/uwp/runner" <<EOT
-wine-uwp $RELEASE_VERSION runner: Wine uses its own dxgi, d3d11, d3d10core, d3d12, d3d12core and windows.storage for UWP apps
+wine-pogue $RELEASE_VERSION runner: Wine uses its own dxgi, d3d11, d3d10core, d3d12, d3d12core and windows.storage for UWP apps
 EOT
 [ "$GECKO" = 1 ] && WHAT="with Wine Gecko (web views)" || WHAT="without Wine Gecko (web views stay empty)"
 [ "$WIN32" = 1 ] && WHAT="$WHAT, for 64-bit and 32-bit apps" || WHAT="$WHAT, for 64-bit apps only"
 [ -f "$BUILD/src/wine/COPYING.LIB" ] && cp "$BUILD/src/wine/COPYING.LIB" "$OUT/licenses/LGPL-2.1.txt"
 [ -f "$BUILD/src/wine/LICENSE" ] && cp "$BUILD/src/wine/LICENSE" "$OUT/licenses/Wine-LICENSE.txt"
 [ -f "$BUILD/src/dxvk/LICENSE" ] && cp "$BUILD/src/dxvk/LICENSE" "$OUT/licenses/DXVK-zlib.txt"
-cp "$REPO/NOTICE" "$OUT/licenses/wine-uwp-NOTICE.txt"
+cp "$REPO/NOTICE" "$OUT/licenses/wine-pogue-NOTICE.txt"
 cp "$REPO/LICENCE" "$OUT/licenses/LGPL-3.0.txt"
 cp "$REPO/COPYING" "$OUT/licenses/GPL-3.0.txt"
 cat > "$OUT/README.txt" <<EOT
-wine-uwp $RELEASE_VERSION as a Wine runner for Lutris, Heroic and other launchers, $WHAT
+wine-pogue $RELEASE_VERSION as a Wine runner for Lutris, Heroic and other launchers, $WHAT
 https://github.com/$RELEASE_REPO
 
 Lutris: unpack this folder into ~/.local/share/lutris/runners/wine/ and choose "$(basename "$OUT")" as the game's
@@ -126,14 +126,14 @@ GearGame/Binaries/UWP64/GearGame.exe. Leave the launcher's DXVK and VKD3D option
 for UWP apps (theirs can't draw into a UWP window).
 
 Frameworks (Microsoft.VCLibs, .NET Native, WinUI) are not included: Wine looks for them in
-~/.local/share/wine-uwp/frameworks (shared with wine-uwp's scripts and Pogue) and the prefix's
+~/.local/share/wine-pogue/frameworks (shared with wine-pogue's scripts and Pogue) and the prefix's
 C:\\Program Files\\WindowsApps, and fetches the public ones there itself the first time (with python3).
 
-Everything here is free software: Wine $WINE_TAG (LGPL 2.1 or later) with wine-uwp's patches (LGPL 3 or later, so the
+Everything here is free software: Wine $WINE_TAG (LGPL 2.1 or later) with wine-pogue's patches (LGPL 3 or later, so the
 build is under the LGPL 3 or later), DXVK (zlib), vkd3d-proton and GE-Proton's windows.storage and wintypes (LGPL 2.1 or
 later). The source of each is listed in the release's SOURCE.txt. Licence texts are in licenses/.
 
-Based on wine-uwp by Geoff Woollams, https://github.com/geoffwoollams/wine-uwp
-(an attribution that must be kept: see licenses/wine-uwp-NOTICE.txt). No Microsoft software and no game or app files are included.
+Based on wine-pogue by Geoff Woollams, https://github.com/geoffwoollams/wine-pogue
+(an attribution that must be kept: see licenses/wine-pogue-NOTICE.txt). No Microsoft software and no game or app files are included.
 EOT
 info "Runner ready: $OUT ($(du -sh "$OUT" | cut -f1))"

@@ -1,12 +1,12 @@
 #!/bin/bash
-# Removes an app set up with setup-prefix.sh: what wine-uwp made for it, never the package folder it was set up from.
+# Removes an app set up with setup-prefix.sh: what wine-pogue made for it, never the package folder it was set up from.
 # Usage: scripts/remove-app.sh PACKAGE-NAME [--data] [--keep-package] [--yes]
 #        scripts/remove-app.sh PACKAGE-NAME --slot SLOT [--data] [--yes]
 # Removed: its folder of links in the prefix (C:\UWP\<package>), its WinRT class registrations, its record in
-# ~/.local/share/wine-uwp/apps (and its per-user settings files), its launchers and launcher icon, and the copy unpacked
-# from a package file (~/.local/share/wine-uwp/packages/<package>, and each version slot's own; --keep-package keeps them).
+# ~/.local/share/wine-pogue/apps (and its per-user settings files), its launchers and launcher icon, and the copy unpacked
+# from a package file (~/.local/share/wine-pogue/packages/<package>, and each version slot's own; --keep-package keeps them).
 # Its saves and settings (AppData\Local\Packages\<family>, and every version slot's data folder) are deleted only with
-# --data. The package folder it was set up from is left alone when it isn't one of wine-uwp's unpacked copies, such as a
+# --data. The package folder it was set up from is left alone when it isn't one of wine-pogue's unpacked copies, such as a
 # folder copied from Windows or a game installed with Lutris: its path is printed, for you to delete if you want to.
 # --slot SLOT removes one version kept apart with setup-prefix.sh --data-slot instead (not the one set up now): its
 # unpacked copy, and with --data its saves.
@@ -47,7 +47,7 @@ inside() {
     [[ "$path" == "$parent"/?* ]]
 }
 
-remove_tree() {   # a folder of wine-uwp's own; rm -r doesn't follow the links in it
+remove_tree() {   # a folder of wine-pogue's own; rm -r doesn't follow the links in it
     [ -e "$1" ] || [ -L "$1" ] || return 0
     if [ -L "$1" ]; then rm -f "$1"; else rm -rf --one-file-system "$1"; fi
     echo "  removed $1"
@@ -91,7 +91,7 @@ summary="Remove $NAME"
 confirm "$summary?" || { echo "Nothing removed."; exit 1; }
 
 info "Removing $NAME"
-[ -L "$APP" ] && die "$APP is a link, not wine-uwp's folder of links: not touching it"
+[ -L "$APP" ] && die "$APP is a link, not wine-pogue's folder of links: not touching it"
 if [ -d "$APP" ]; then
     inside "$APP" "$PREFIX/drive_c/$APPS_DIR_NAME" || die "$APP is not in the prefix's $APPS_DIR_NAME folder"
     remove_tree "$APP"
@@ -116,12 +116,12 @@ rm -f "$PREFIX/drive_c/uwp-$NAME.components"
 
 # launchers
 DESKTOP_DIR="$(xdg-user-dir DESKTOP 2>/dev/null || echo "$HOME/Desktop")"
-for f in "$APPLICATIONS/wine-uwp-$NAME.desktop" "$DESKTOP_DIR/wine-uwp-$NAME.desktop" "$DATA/icons/$NAME.png"; do
+for f in "$APPLICATIONS/wine-pogue-$NAME.desktop" "$DESKTOP_DIR/wine-pogue-$NAME.desktop" "$DATA/icons/$NAME.png"; do
     [ -f "$f" ] && rm -f "$f" && echo "  removed $f"
 done
 command -v update-desktop-database >/dev/null && update-desktop-database "$APPLICATIONS" >/dev/null 2>&1 || true
 
-# wine-uwp's own unpacked copies
+# wine-pogue's own unpacked copies
 if [ "$KEEP_PACKAGE" = 0 ]; then
     remove_tree "$PACKAGES/$NAME"
     for dir in "$VERSIONS/$NAME"/*/; do

@@ -1,4 +1,4 @@
-/* Milestone 2 test for wine-uwp's Windows.UI.Xaml: layout panels, Border, Button and pointer input, code-only.
+/* Milestone 2 test for wine-pogue's Windows.UI.Xaml: layout panels, Border, Button and pointer input, code-only.
  *
  * Builds this tree in OnLaunched (1280x720 window, light theme):
  *
