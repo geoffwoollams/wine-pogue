@@ -123,7 +123,7 @@ fi
 OLD_NOTE=""
 [ -n "$OLD_ASSETS" ] && OLD_NOTE="
 
-The \`wine-uwp-*\` files are the same archives under their names from before wine-uwp became wine-pogue, so older copies of the scripts and Pogue find their update."
+The \`wine-uwp-*\` files are the same archives under their names from before wine-uwp became wine-pogue, so older copies of Pogue find their update."
 
 # the versions of what the release contains, for the notes
 DXVK_VER="$(sed -n 's/^DXVK_COMMIT=.*# *DXVK \(v[^ ]*\).*/\1/p' "$REPO/scripts/common.sh")"
@@ -132,14 +132,9 @@ VKD3D_VER="$( [ -n "$VKD3D_DIR" ] && strings "$VKD3D_DIR/d3d12core.dll" 2>/dev/n
 cat > "$REPO/dist/NOTES.md" <<EOT
 Prebuilt Wine $WINE_TAG with UWP/WinRT support, a CoreWindow-capable DXVK (64-bit and 32-bit), and the D3D12/WinRT DLLs they need. Runs 64-bit (x64) apps and 32-bit (x86) Windows 8.1 apps.
 
-\`\`\`bash
-git clone https://github.com/$RELEASE_REPO.git && cd $(basename "$RELEASE_REPO")
-scripts/fetch-release.sh $VERSION
-scripts/setup-prefix.sh /path/to/your/unpacked/uwp/app
-scripts/run-app.sh
-\`\`\`
+**[Pogue](https://github.com/geoffwoollams/pogue)** (recommended) downloads and updates this release's runner for you: get \`pogue-x86_64\` from its releases and run it.
 
-**Lutris, Heroic and other launchers:** the same Wine as a runner, three ways. Unpack one into \`~/.local/share/lutris/runners/wine/\` (Lutris) or \`~/.config/heroic/tools/wine/\` (Heroic), choose its folder as the game's Wine version, and point the game at the executable in the unpacked app folder. No set-up scripts are needed.
+**Lutris, Heroic and other launchers:** the same Wine as a runner, three ways. Unpack one into \`~/.local/share/lutris/runners/wine/\` (Lutris) or \`~/.config/heroic/tools/wine/\` (Heroic), choose its folder as the game's Wine version, and point the game at the executable in the unpacked app folder. Nothing else needs setting up.
 
 | Archive | Folder | For | Size |
 | --- | --- | --- | --- |
@@ -147,7 +142,7 @@ scripts/run-app.sh
 | \`$RUNNER_GECKO_ASSET\` | \`wine-$VERSION-gecko\` | the same with Wine Gecko, for apps that show web pages | $(size "$RUNNER_GECKO_ASSET") |
 | \`$RUNNER_64_ASSET\` | \`wine-$VERSION-64only\` | 64-bit apps only, no web views: the smallest | $(size "$RUNNER_64_ASSET") |
 
-\`$RUNNER_ASSET\` is the one to choose unless an app needs web pages or you only play 64-bit games. \`$RELEASE_ASSET\` (everything, including Wine Gecko) is for wine-pogue's own scripts and Pogue.$OLD_NOTE
+\`$RUNNER_ASSET\` is the one to choose unless an app needs web pages or you only play 64-bit games. \`$RELEASE_ASSET\` is the whole build, with its sources, for developers.$OLD_NOTE
 
 **Included:**
 
