@@ -2248,6 +2248,157 @@ static void test_software_bitmap_source(void)
     ISoftwareBitmapFactory_Release( bitmaps );
 }
 
+/* MAC, key derivation and data protection (cryptowinrt), checked against the RFC test vectors */
+static void *crypto_hex( void *buffers, const WCHAR *hex )
+{
+    typedef HRESULT (WINAPI *decode_fn)(void *, HSTRING, void **);
+    void *buffer = NULL;
+    VCALL( buffers, 11, decode_fn, hs( hex ), &buffer );
+    return buffer;
+}
+
+static BOOL crypto_hex_is( void *buffers, void *buffer, const WCHAR *hex )
+{
+    typedef HRESULT (WINAPI *encode_fn)(void *, void *, HSTRING *);
+    HSTRING str = NULL;
+    BOOL ret;
+
+    if (!buffer || FAILED(VCALL( buffers, 12, encode_fn, buffer, &str ))) return FALSE;
+    ret = !wcsicmp( WindowsGetStringRawBuffer( str, NULL ), hex );
+    if (!ret) printf( "  got %ls\n", WindowsGetStringRawBuffer( str, NULL ) );
+    WindowsDeleteString( str );
+    return ret;
+}
+
+static void test_crypto_mac_kdf(void)
+{
+    static const GUID IID_ICryptographicBufferStatics_t = {0x320b7e22,0x3cb0,0x4cdf,{0x86,0x63,0x1d,0x28,0x91,0x00,0x65,0xeb}};
+    static const GUID IID_ICryptographicEngineStatics_t = {0x9fea0639,0x6ff7,0x4c85,{0xa0,0x95,0x95,0xeb,0x31,0x71,0x5e,0xb9}};
+    static const GUID IID_IMacAlgorithmProviderStatics_t = {0xc9bdc147,0xcc77,0x4df0,{0x9e,0x4e,0xb9,0x21,0xe0,0x80,0x64,0x4c}};
+    static const GUID IID_IKeyDerivationAlgorithmProviderStatics_t = {0x0a22097a,0x0a1c,0x443b,{0x94,0x18,0xb9,0x49,0x8a,0xeb,0x16,0x03}};
+    static const GUID IID_IKeyDerivationParametersStatics_t = {0xea961fbe,0xf37f,0x4146,{0x9d,0xfe,0xa4,0x56,0xf1,0x73,0x5f,0x4b}};
+    static const GUID IID_IDataProtectionProviderFactory_t = {0xadf33dac,0x4932,0x4cdf,{0xac,0x41,0x72,0x14,0x33,0x35,0x14,0xca}};
+    typedef HRESULT (WINAPI *open_fn)(void *, HSTRING, void **);
+    typedef HRESULT (WINAPI *create_fn)(void *, void *, void **);
+    typedef HRESULT (WINAPI *sign_fn)(void *, void *, void *, void **);
+    typedef HRESULT (WINAPI *verify_fn)(void *, void *, void *, void *, boolean *);
+    typedef HRESULT (WINAPI *derive_fn)(void *, void *, void *, UINT32, void **);
+    typedef HRESULT (WINAPI *pbkdf2_fn)(void *, void *, UINT32, void **);
+    typedef HRESULT (WINAPI *length_fn)(void *, UINT32 *);
+    typedef HRESULT (WINAPI *results_fn)(void *, void **);
+    void *buffers = factory( L"Windows.Security.Cryptography.CryptographicBuffer", &IID_ICryptographicBufferStatics_t );
+    void *engine = factory( L"Windows.Security.Cryptography.Core.CryptographicEngine", &IID_ICryptographicEngineStatics_t );
+    void *macs = factory( L"Windows.Security.Cryptography.Core.MacAlgorithmProvider", &IID_IMacAlgorithmProviderStatics_t );
+    void *kdfs = factory( L"Windows.Security.Cryptography.Core.KeyDerivationAlgorithmProvider", &IID_IKeyDerivationAlgorithmProviderStatics_t );
+    void *params = factory( L"Windows.Security.Cryptography.Core.KeyDerivationParameters", &IID_IKeyDerivationParametersStatics_t );
+    void *protection = factory( L"Windows.Security.Cryptography.DataProtection.DataProtectionProvider", &IID_IDataProtectionProviderFactory_t );
+    void *provider = NULL, *key = NULL, *data = NULL, *mac = NULL, *material = NULL, *salt = NULL, *kdp = NULL, *derived = NULL;
+    void *protector = NULL, *op = NULL, *sealed = NULL, *opened = NULL;
+    boolean verified = FALSE;
+    UINT32 length = 0;
+
+    CHECK( buffers && engine && macs && kdfs && params && protection );
+    if (!buffers || !engine || !macs || !kdfs || !params || !protection) return;
+
+    /* HMAC-SHA256, RFC 4231 test case 2 */
+    OK( VCALL( macs, 6, open_fn, hs( L"HMAC_SHA256" ), &provider ) );
+    if (provider)
+    {
+        OK( VCALL( provider, 7, length_fn, &length ) );
+        CHECK( length == 32 );
+        material = crypto_hex( buffers, L"4a656665" );   /* "Jefe" */
+        data = crypto_hex( buffers, L"7768617420646f2079612077616e7420666f72206e6f7468696e673f" );
+        OK( VCALL( provider, 8, create_fn, material, &key ) );
+        if (key)
+        {
+            OK( VCALL( engine, 10, sign_fn, key, data, &mac ) );
+            CHECK( crypto_hex_is( buffers, mac, L"5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843" ) );
+            OK( VCALL( engine, 11, verify_fn, key, data, mac, &verified ) );
+            CHECK( verified );
+            if (mac) { IUnknown_Release( (IUnknown *)mac ); mac = NULL; }
+            IUnknown_Release( (IUnknown *)key ); key = NULL;
+        }
+        if (material) { IUnknown_Release( (IUnknown *)material ); material = NULL; }
+        if (data) { IUnknown_Release( (IUnknown *)data ); data = NULL; }
+        IUnknown_Release( (IUnknown *)provider ); provider = NULL;
+    }
+
+    /* AES-CMAC, RFC 4493 example 2 */
+    OK( VCALL( macs, 6, open_fn, hs( L"AES_CMAC" ), &provider ) );
+    if (provider)
+    {
+        material = crypto_hex( buffers, L"2b7e151628aed2a6abf7158809cf4f3c" );
+        data = crypto_hex( buffers, L"6bc1bee22e409f96e93d7e117393172a" );
+        OK( VCALL( provider, 8, create_fn, material, &key ) );
+        if (key)
+        {
+            OK( VCALL( engine, 10, sign_fn, key, data, &mac ) );
+            CHECK( crypto_hex_is( buffers, mac, L"070a16b46b4d4144f79bdd9dd04a287c" ) );
+            if (mac) { IUnknown_Release( (IUnknown *)mac ); mac = NULL; }
+            IUnknown_Release( (IUnknown *)key ); key = NULL;
+        }
+        if (material) { IUnknown_Release( (IUnknown *)material ); material = NULL; }
+        if (data) { IUnknown_Release( (IUnknown *)data ); data = NULL; }
+        IUnknown_Release( (IUnknown *)provider ); provider = NULL;
+    }
+    CHECK( VCALL( macs, 6, open_fn, hs( L"HMAC_NOPE" ), &provider ) == NTE_NOT_SUPPORTED );
+
+    /* PBKDF2-SHA1, RFC 6070: "password", "salt", 2 iterations, 20 bytes */
+    OK( VCALL( kdfs, 6, open_fn, hs( L"PBKDF2_SHA1" ), &provider ) );
+    if (provider)
+    {
+        material = crypto_hex( buffers, L"70617373776f7264" );
+        salt = crypto_hex( buffers, L"73616c74" );
+        OK( VCALL( params, 6, pbkdf2_fn, salt, 2, &kdp ) );
+        OK( VCALL( provider, 7, create_fn, material, &key ) );
+        if (key && kdp)
+        {
+            OK( VCALL( engine, 12, derive_fn, key, kdp, 20, &derived ) );
+            CHECK( crypto_hex_is( buffers, derived, L"ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957" ) );
+            if (derived) IUnknown_Release( (IUnknown *)derived );
+        }
+        if (key) IUnknown_Release( (IUnknown *)key );
+        if (kdp) IUnknown_Release( (IUnknown *)kdp );
+        if (material) IUnknown_Release( (IUnknown *)material );
+        if (salt) IUnknown_Release( (IUnknown *)salt );
+        IUnknown_Release( (IUnknown *)provider );
+    }
+
+    /* DataProtectionProvider: protect for the user, unprotect with a provider made without a descriptor */
+    OK( VCALL( protection, 6, open_fn, hs( L"LOCAL=user" ), &protector ) );
+    data = crypto_hex( buffers, L"00112233445566778899" );
+    if (protector && data)
+    {
+        OK( VCALL( protector, 6, create_fn, data, &op ) );
+        if (op)
+        {
+            OK( VCALL( op, 8, results_fn, &sealed ) );
+            IUnknown_Release( (IUnknown *)op ); op = NULL;
+        }
+        if (sealed)
+        {
+            OK( VCALL( protector, 7, create_fn, sealed, &op ) );
+            if (op)
+            {
+                OK( VCALL( op, 8, results_fn, &opened ) );
+                CHECK( crypto_hex_is( buffers, opened, L"00112233445566778899" ) );
+                if (opened) IUnknown_Release( (IUnknown *)opened );
+                IUnknown_Release( (IUnknown *)op );
+            }
+            IUnknown_Release( (IUnknown *)sealed );
+        }
+    }
+    if (data) IUnknown_Release( (IUnknown *)data );
+    if (protector) IUnknown_Release( (IUnknown *)protector );
+
+    IUnknown_Release( (IUnknown *)buffers );
+    IUnknown_Release( (IUnknown *)engine );
+    IUnknown_Release( (IUnknown *)macs );
+    IUnknown_Release( (IUnknown *)kdfs );
+    IUnknown_Release( (IUnknown *)params );
+    IUnknown_Release( (IUnknown *)protection );
+}
+
 static void test_media_encoding_properties(void)
 {
     static const GUID IID_IVideoEncodingPropertiesStatics_t = {0x3ce14d44,0x1dc5,0x43db,{0x9f,0x38,0xeb,0xeb,0xf9,0x01,0x52,0xcb}};
@@ -4006,6 +4157,7 @@ int main( int argc, char **argv )
     printf( "media frames\n" ); test_media_frames();
     printf( "software bitmap source\n" ); test_software_bitmap_source();
     printf( "media encoding properties\n" ); test_media_encoding_properties();
+    printf( "crypto mac kdf\n" ); test_crypto_mac_kdf();
     printf( "xbox live gamer picture\n" ); test_xbl_gamerpic( dir );
     printf( "xaml statics\n" ); test_xaml_statics();
     printf( "character groupings\n" ); test_character_groupings();
