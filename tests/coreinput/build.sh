@@ -5,7 +5,7 @@ source "$(dirname "$0")/../../scripts/common.sh"
 [ -x "$BUILD/obj/wine/tools/winegcc/winegcc" ] || die "build Wine first (scripts/build-wine.sh)"
 mkdir -p "$BUILD/tests/coreinput"
 cp "$REPO/tests/coreinput/coreinput.c" "$BUILD/tests/coreinput/"
-docker run --rm -u "$(id -u):$(id -g)" -v "$BUILD:/build" -w /build/obj/wine wine-uwp-build bash -c '
+docker run --rm -u "$(id -u):$(id -g)" -v "$BUILD:/build" -w /build/obj/wine wine-pogue-build bash -c '
     set -e
     x86_64-w64-mingw32-gcc -c -o /build/tests/coreinput/coreinput.o /build/tests/coreinput/coreinput.c -Iinclude -I/build/src/wine/include \
         -I/build/src/wine/include/msvcrt -D_MSVCR_VER=0 -D__WINE_PE_BUILD -D_UCRT -Wall -O1 -fno-strict-aliasing

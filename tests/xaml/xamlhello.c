@@ -1,4 +1,4 @@
-/* Milestone 1 test for wine-uwp's Windows.UI.Xaml: a code-only XAML app (no markup).
+/* Milestone 1 test for wine-pogue's Windows.UI.Xaml: a code-only XAML app (no markup).
  *
  * It does what a C++/CX or C# "App : Application" does: Application.Start, an App object that aggregates
  * Windows.UI.Xaml.Application and overrides OnLaunched, and in OnLaunched a TextBlock as Window.Current.Content.

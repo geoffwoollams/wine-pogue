@@ -14,7 +14,7 @@ if [ ! -d "$BUILD/src/dxvk/.git" ]; then
     git -C "$BUILD/src/dxvk" submodule update -q --init --recursive
 fi
 cd "$BUILD/src/dxvk"
-# A tree at another DXVK_COMMIT (wine-uwp moved to a newer DXVK): fetch and start again from it, unpatched
+# A tree at another DXVK_COMMIT (wine-pogue moved to a newer DXVK): fetch and start again from it, unpatched
 if [ "$(git rev-parse HEAD)" != "$DXVK_COMMIT" ]; then
     info "Switching the DXVK source to $DXVK_COMMIT"
     git cat-file -e "$DXVK_COMMIT^{commit}" 2>/dev/null || git fetch -q origin
@@ -27,13 +27,13 @@ if [ -z "$(git status --porcelain --ignore-submodules)" ]; then
 fi
 
 info "Building the build container"
-docker build -q -t wine-uwp-dxvk-build -f "$REPO/docker/Dockerfile.dxvk" "$REPO/docker" >/dev/null
+docker build -q -t wine-pogue-dxvk-build -f "$REPO/docker/Dockerfile.dxvk" "$REPO/docker" >/dev/null
 
 info "Building dxgi.dll, d3d11.dll and d3d10core.dll (64-bit and 32-bit)"
 cp "$REPO/docker/cross-mingw64.txt" "$BUILD/obj-cross-mingw64.txt"
 cp "$REPO/docker/cross-mingw32.txt" "$BUILD/obj-cross-mingw32.txt"
 mkdir -p "$DXVK32"
-docker run --rm -u "$(id -u):$(id -g)" -v "$BUILD:/build" wine-uwp-dxvk-build bash -c "
+docker run --rm -u "$(id -u):$(id -g)" -v "$BUILD:/build" wine-pogue-dxvk-build bash -c "
     set -e
     for bits in 64 32; do
         dir=/build/obj/dxvk; out=/build/dxvk

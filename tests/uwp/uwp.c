@@ -4722,7 +4722,7 @@ static void test_background_download( const WCHAR *dir, int port )
     handle = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL );
     ReadFile( handle, data, sizeof(data) - 1, &read, NULL );
     CloseHandle( handle );
-    CHECK( !strcmp( data, "hello wine-uwp download" ) );
+    CHECK( !strcmp( data, "hello wine-pogue download" ) );
     IUnknown_Release( (IUnknown *)download );
     IUnknown_Release( (IUnknown *)downloader );
     IUriRuntimeClass_Release( uri );

@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Compare wine-uwp's built-in XAML theme and default styles with Windows' own.
+"""Compare wine-pogue's built-in XAML theme and default styles with Windows' own.
 
 Usage: xaml-compare.py WINDOWS_SYSTEM32 [--version V] [--out DIR] [--check]
   WINDOWS_SYSTEM32  a Windows 10/11 System32 directory (or a copy of its Windows.UI.Xaml.Resources.*.dll files)
   --version V       the Windows resources to compare with: win8rtm, win81, th, rs1 .. rs5, 19h1, 21h1 (default: the
                     newest there). Windows gives an app the set for the SDK version it targets.
   --out DIR         where the extracted XBF, the decompiled XAML and the report go (default build/compare)
-  --check           exit with status 1 when a theme resource or style setter that wine-uwp defines has a different
+  --check           exit with status 1 when a theme resource or style setter that wine-pogue defines has a different
                     value from Windows'
 
 Windows keeps its default styles and theme dictionaries as compiled markup (STYLES.XBF and THEMERESOURCES.XBF)
@@ -342,8 +342,8 @@ def compare(windows, version, out, check):
     win.fallback = ours
     lines, failures = [], 0
     w = lines.append
-    w('# wine-uwp XAML theme and styles compared with Windows (%s)\n' % version)
-    w('Windows: %s/Windows.UI.Xaml.Resources.%s.dll; wine-uwp: %s.\n' % (windows, version, os.path.relpath(our_path, REPO)))
+    w('# wine-pogue XAML theme and styles compared with Windows (%s)\n' % version)
+    w('Windows: %s/Windows.UI.Xaml.Resources.%s.dll; wine-pogue: %s.\n' % (windows, version, os.path.relpath(our_path, REPO)))
 
     # theme resources
     w('## Theme resources\n')
@@ -370,7 +370,7 @@ def compare(windows, version, out, check):
             len(wkeys), len(okeys), len(diffs), len(missing), len(extra)))
         if diffs:
             w('Values that differ:\n')
-            w('| key | wine-uwp | Windows |\n|---|---|---|')
+            w('| key | wine-pogue | Windows |\n|---|---|---|')
             for key, ov, wv in diffs: w('| %s | %s | %s |' % (key, show(ov), show(wv)))
             w('')
         if extra:
@@ -382,7 +382,7 @@ def compare(windows, version, out, check):
             w(', '.join('%s %d' % (g, len(v)) for g, v in sorted(groups.items(), key=lambda x: -len(x[1]))) + '\n')
     hc = win.themes.get('HighContrast', {})
     w('### HighContrast\n')
-    w('Windows has %d HighContrast keys; wine-uwp has no HighContrast theme dictionary.\n' % len(hc))
+    w('Windows has %d HighContrast keys; wine-pogue has no HighContrast theme dictionary.\n' % len(hc))
 
     # resources.c's built-in brushes, for keys generic.xaml doesn't have
     w('## resources.c\'s built-in theme brushes\n')
@@ -396,7 +396,7 @@ def compare(windows, version, out, check):
                 rows.append((key + ' (%s)' % theme, show(ov), show(wv)))
                 failures += 1
     if rows:
-        w('| key | wine-uwp | Windows |\n|---|---|---|')
+        w('| key | wine-pogue | Windows |\n|---|---|---|')
         for r in rows: w('| %s | %s | %s |' % r)
         w('')
     else:
@@ -417,7 +417,7 @@ def compare(windows, version, out, check):
                 rows.append((key, show(ov), show(wv)))
                 failures += 1
     if rows:
-        w('| key | wine-uwp | Windows |\n|---|---|---|')
+        w('| key | wine-pogue | Windows |\n|---|---|---|')
         for r in rows: w('| %s | %s | %s |' % r)
         w('')
     else:
@@ -445,7 +445,7 @@ def compare(windows, version, out, check):
             elif prop not in ov:
                 rows.append((prop, '(not set)', show(b) if not isinstance(b, str) else b))
         if rows:
-            w('| setter | wine-uwp | Windows |\n|---|---|---|')
+            w('| setter | wine-pogue | Windows |\n|---|---|---|')
             for r in rows: w('| %s | %s | %s |' % r)
             w('')
         op, os_ = names_in(template_of(our_styles[key]))
@@ -455,12 +455,12 @@ def compare(windows, version, out, check):
         if ws_ - os_: w('Visual states Windows has and ours doesn\'t: %s\n' % ', '.join(sorted(ws_ - os_)))
     missing_styles = sorted(k for k in win_styles if k not in our_styles)
     w('### Styles Windows has and generic.xaml doesn\'t (%d)\n' % len(missing_styles))
-    w('Some of these controls are drawn by code in wine-uwp rather than by a template.\n')
+    w('Some of these controls are drawn by code in wine-pogue rather than by a template.\n')
     w(', '.join(k.replace('implicit:', '') for k in missing_styles) + '\n')
 
     # versions
     w('## Our keys across Windows versions\n')
-    w('Values (Light theme) of the theme keys wine-uwp defines, where they differ between versions:\n')
+    w('Values (Light theme) of the theme keys wine-pogue defines, where they differ between versions:\n')
     models = {v: windows_resources(out, v) for v in found}
     for m in models.values(): m.fallback = ours
     w('| key | ' + ' | '.join(found) + ' |\n|---|' + '---|' * len(found))
@@ -474,7 +474,7 @@ def compare(windows, version, out, check):
     report = os.path.join(out, 'report-%s.md' % version)
     open(report, 'w').write('\n'.join(lines) + '\n')
     for s in summary: print(s)
-    print('%d differences in values wine-uwp defines; report: %s' % (failures, os.path.relpath(report)))
+    print('%d differences in values wine-pogue defines; report: %s' % (failures, os.path.relpath(report)))
     return 1 if check and failures else 0
 
 

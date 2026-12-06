@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Which WinRT classes Windows' own DLLs can create, and which of them a wine-uwp prefix has.
+"""Which WinRT classes Windows' own DLLs can create, and which of them a wine-pogue prefix has.
 
 Usage: winrt-dll-compare.py WINDOWS_SYSTEM32 PREFIX [--out FILE] [--filter PREFIX]
   WINDOWS_SYSTEM32  a Windows 10/11 System32 directory
-  PREFIX            a Wine prefix made with wine-uwp (its system.reg lists the classes registered)
+  PREFIX            a Wine prefix made with wine-pogue (its system.reg lists the classes registered)
   --out FILE        the report (default build/compare/winrt-classes.md)
   --filter NS       only classes whose name starts with NS (for example Windows.UI.Input)
 
@@ -12,7 +12,7 @@ classes in Windows.winmd (build/winmd/Windows.winmd) that can be created or have
 activates (a DLL also names some classes it only uses, so a class is listed under the first DLL naming it, in name
 order, which over-counts a little). Classes registered in the
 prefix (HKLM\\Software\\Microsoft\\WindowsRuntime\\ActivatableClassId) count as there. The report lists, per Windows
-DLL, the classes missing from wine-uwp, with the most missing first. Microsoft's files are only read.
+DLL, the classes missing from wine-pogue, with the most missing first. Microsoft's files are only read.
 """
 import os, re, struct, sys
 
@@ -105,13 +105,13 @@ def main():
         for c in classes: owner.setdefault(c, dll)
     windows_classes = set(owner)
     have = windows_classes & ours
-    lines = ['# WinRT classes: Windows\' DLLs and a wine-uwp prefix%s\n' % (' (%s)' % prefix_filter if prefix_filter else ''),
+    lines = ['# WinRT classes: Windows\' DLLs and a wine-pogue prefix%s\n' % (' (%s)' % prefix_filter if prefix_filter else ''),
              'Windows: %s; prefix: %s.\n' % (windows, prefix),
              '%d classes activated by %d Windows DLLs; the prefix registers %d of them (%.0f%%), and %d classes '
              'Windows\' DLLs don\'t name.\n' % (len(windows_classes), len(per_dll), len(have),
                                                100.0 * len(have) / max(1, len(windows_classes)),
                                                len({c for c in ours if c.startswith(prefix_filter)} - windows_classes)),
-             '| Windows DLL | classes | in wine-uwp | missing |', '|---|---|---|---|']
+             '| Windows DLL | classes | in wine-pogue | missing |', '|---|---|---|---|']
     rows = sorted(per_dll.items(), key=lambda kv: -len(kv[1] - ours))
     for dll, classes in rows:
         missing = sorted(classes - ours)
@@ -125,7 +125,7 @@ def main():
         lines.append('\n'.join('- ' + c for c in missing) + '\n')
     os.makedirs(os.path.dirname(out), exist_ok=True)
     open(out, 'w').write('\n'.join(lines) + '\n')
-    print('%d Windows classes, %d in wine-uwp (%.0f%%); report: %s' % (len(windows_classes), len(have),
+    print('%d Windows classes, %d in wine-pogue (%.0f%%); report: %s' % (len(windows_classes), len(have),
           100.0 * len(have) / max(1, len(windows_classes)), os.path.relpath(out)))
 
 

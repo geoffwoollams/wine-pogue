@@ -3,7 +3,7 @@
 # Usage: scripts/run-app.sh [package-name | package-folder | package.appx] [seconds]
 #        Without a name, the only app set up starts, or a numbered list of them asks which. Given a package folder or
 #        an .appx/.msix (or bundle), the app is set up with setup-prefix.sh the first time (a package file is unpacked
-#        into ~/.local/share/wine-uwp/packages/), then started. seconds is an optional time limit, for testing.
+#        into ~/.local/share/wine-pogue/packages/), then started. seconds is an optional time limit, for testing.
 # Each run is logged to $LOGS/run-<package>[@<slot>]-<time>.log (the last 8 of each app version are kept); a crash
 # backtrace is saved next to it.
 # Environment: WINE_CORE_WINDOWED=1 keeps the app in a window; WINEDEBUG overrides the logging channels;
@@ -12,7 +12,7 @@
 # Activated event gets Kind File with the file as a StorageFile, or Kind Protocol with a Uri when it is a link such as
 # minecraft://?addExternalServer=... (patches 0141, 0142). Pogue sets it for the file types
 # an app's manifest declares.
-# Per-user settings: ~/.local/share/wine-uwp/apps/<package>.env (or <package>@<slot>.env for a version kept apart with
+# Per-user settings: ~/.local/share/wine-pogue/apps/<package>.env (or <package>@<slot>.env for a version kept apart with
 # setup-prefix.sh --data-slot) is sourced after the repository's apps/<package>.conf, so what it sets wins.
 set -uo pipefail
 source "$(dirname "$0")/common.sh"
@@ -94,7 +94,7 @@ for pair in "$DXVK_DXGI:system32/dxgi.dll" "$DXVK_D3D11:system32/d3d11.dll" "$DX
     [ -f "$ours" ] && [ -e "$installed" ] || continue
     [ "${pair#*:}" != "${pair#*:syswow64}" ] && [ ! -L "$installed" ] && head -c 96 "$installed" | grep -qa "Wine builtin DLL" && continue
     if [ -L "$installed" ] || ! cmp -s "$ours" "$installed"; then
-        echo "warning: ${pair#*:} was replaced (by $(readlink "$installed" || echo "another DXVK")): putting wine-uwp's own back" >&2
+        echo "warning: ${pair#*:} was replaced (by $(readlink "$installed" || echo "another DXVK")): putting wine-pogue's own back" >&2
         rm -f "$installed" && cp --no-preserve=mode "$ours" "$installed"
     fi
 done

@@ -13,7 +13,7 @@ if [ ! -d "$BUILD/src/wine/.git" ]; then
     git clone --depth 1 --branch "$WINE_TAG" "$WINE_GIT" "$BUILD/src/wine"
 fi
 cd "$BUILD/src/wine"
-# A tree from an older WINE_TAG (wine-uwp moved to a newer Wine): fetch the new tag and start again from it, unpatched
+# A tree from an older WINE_TAG (wine-pogue moved to a newer Wine): fetch the new tag and start again from it, unpatched
 if [ "$(git rev-parse -q --verify "$WINE_TAG^{commit}" 2>/dev/null)" != "$(git rev-parse HEAD)" ]; then
     info "Switching the Wine source to $WINE_TAG"
     git rev-parse -q --verify "$WINE_TAG^{commit}" >/dev/null || git fetch -q --depth 1 origin tag "$WINE_TAG"
@@ -50,19 +50,19 @@ else
 fi
 
 # Wine's version (wine --version, winecfg) comes from git describe in the source tree: an annotated tag on the same
-# commit, newer than Wine's own, makes it e.g. wine-12.0-uwp13
+# commit, newer than Wine's own, makes it e.g. wine-12.0-rc1-pogue13
 if [ "$(git describe HEAD 2>/dev/null)" != "wine-$RELEASE_VERSION" ]; then
-    git -c user.name=wine-uwp -c user.email=wine-uwp@localhost tag -a -f "wine-$RELEASE_VERSION" -m "wine-uwp $RELEASE_VERSION" HEAD >/dev/null
+    git -c user.name=wine-pogue -c user.email=wine-pogue@localhost tag -a -f "wine-$RELEASE_VERSION" -m "wine-pogue $RELEASE_VERSION" HEAD >/dev/null
 fi
 
 info "Fetching QuickJS, Babel and the web polyfills"
 fetch_web_tools
 
 info "Building the build container"
-docker build -q -t wine-uwp-build -f "$REPO/docker/Dockerfile.wine" "$REPO/docker" >/dev/null
+docker build -q -t wine-pogue-build -f "$REPO/docker/Dockerfile.wine" "$REPO/docker" >/dev/null
 
 info "Configuring and building Wine ($JOBS jobs; a first build takes a while)"
-docker run --rm -u "$(id -u):$(id -g)" -v "$BUILD:/build" -w /build/obj/wine wine-uwp-build bash -c "
+docker run --rm -u "$(id -u):$(id -g)" -v "$BUILD:/build" -w /build/obj/wine wine-pogue-build bash -c "
     set -e
     # 64-bit Wine with WoW64 (i386 PE DLLs in syswow64): 32-bit programs, such as most game installers, run too,
     # without any 32-bit libraries on the host. A build tree configured before (64-bit only) is configured again.

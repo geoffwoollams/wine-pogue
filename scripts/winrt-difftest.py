@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare wine-uwp's WinRT classes with Windows' own DLLs, call by call.
+"""Compare wine-pogue's WinRT classes with Windows' own DLLs, call by call.
 
 Usage: winrt-difftest.py WINDOWS_SYSTEM32 DLL [DLL...] [--class NAME]... [--out DIR] [--jobs N]
   WINDOWS_SYSTEM32  a Windows 10/11 System32 directory (its files are only read, and copied into a throwaway prefix)
@@ -7,8 +7,8 @@ Usage: winrt-difftest.py WINDOWS_SYSTEM32 DLL [DLL...] [--class NAME]... [--out 
   --class NAME      only these classes
   --out DIR         reports (default build/compare/difftest): DIR/<dll>.md, the differences; DIR/<dll>.log, all output
 
-For each class, tests/difftest/difftest.exe runs twice in a prefix under build/difftest (made with wine-uwp's Wine):
-once with the Windows DLL loaded from C:\\native, once with the class as wine-uwp registers it. Each run lists which
+For each class, tests/difftest/difftest.exe runs twice in a prefix under build/difftest (made with wine-pogue's Wine):
+once with the Windows DLL loaded from C:\\native, once with the class as wine-pogue registers it. Each run lists which
 of the class's interfaces its factory (statics) and a default-constructed instance answer to, and the value every
 property getter returns. A line Windows prints that ours doesn't (or prints differently) is a difference. Values that
 depend on the moment (clocks) differ on their own.
@@ -161,7 +161,7 @@ def run(env, cwd, args, timeout=40):
 
 
 def our_class_dlls():
-    """class name -> the wine-uwp DLL whose file names it (UTF-16), to tell 'not registered' from 'missing'"""
+    """class name -> the wine-pogue DLL whose file names it (UTF-16), to tell 'not registered' from 'missing'"""
     lib = os.path.join(BUILD, 'wine-root', 'usr', 'local', 'lib', 'wine', 'x86_64-windows')
     found = {}
     pat = re.compile(rb'((?:[A-Za-z0-9_]\x00){2,}(?:\.\x00(?:[A-Za-z0-9_]\x00)+){2,})')
@@ -297,12 +297,12 @@ def main():
                     report += ['### ' + c, '']
                     if unregistered: report.append('- not registered (%s makes it when asked directly)' % unregistered)
                     report += ['- Windows: `%s`' % l for l in diff]
-                    report += ['- wine-uwp: `%s`' % l for l in extra]
+                    report += ['- wine-pogue: `%s`' % l for l in extra]
                     report.append('')
         json.dump(cache, open(cache_file, 'w'))
         pct = 100.0 * stats[1] / stats[0] if stats[0] else 100.0
         tested = len(names) - skipped
-        head = ['# %s: wine-uwp against Windows' % dll, '',
+        head = ['# %s: wine-pogue against Windows' % dll, '',
                 '%d classes made by this DLL, %d with differences; %d of %d result lines the same (%.1f%%).' %
                 (tested, stats[2], stats[1], stats[0], pct), '']
         if unreg: head += ['Implemented but not registered: ' + ', '.join(unreg), '']

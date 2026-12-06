@@ -19,7 +19,7 @@ echo hello > "$PKG/Assets/hello world.txt"
 cp "$HERE/uwp.exe" "$PKG/"
 cat > "$PKG/AppxManifest.xml" <<EOT
 <?xml version="1.0" encoding="utf-8"?>
-<Package><Identity Name="WineUwp.Test" Publisher="CN=wine-uwp" Version="1.0.0.0" ProcessorArchitecture="x64"/>
+<Package><Identity Name="WineUwp.Test" Publisher="CN=wine-pogue" Version="1.0.0.0" ProcessorArchitecture="x64"/>
 <Applications><Application Id="App" Executable="uwp.exe"/></Applications></Package>
 EOT
 wine "$PKG/uwp.exe" package

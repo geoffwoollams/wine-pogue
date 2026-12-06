@@ -20,7 +20,7 @@ case "${1:-}" in
         NAME="$2"; shift 2
         dir="$(app_prefix "$NAME")/drive_c/$APPS_DIR_NAME/$NAME"
         [ -f "$dir/AppxManifest.xml" ] || die "$NAME isn't set up (scripts/list-apps.sh lists the apps)"
-        # the Store ID wine-uwp knows for the app, else the catalogue looks the package up by its family name
+        # the Store ID wine-pogue knows for the app, else the catalogue looks the package up by its family name
         id=""
         for f in "$REPO/apps/$NAME.conf" "$REPO/apps/$NAME.defaults"; do
             [ -z "$id" ] && [ -f "$f" ] && id="$(sed -n 's/^\(export \)\?WINE_APP_STORE_ID=["'"'"']\?\([0-9A-Z]\{12\}\).*/\2/p' "$f" | head -n1)"
@@ -36,7 +36,7 @@ lines() {
         prefix="$(app_prefix "$name")" src="" slot="" own=0
         [ -f "$SOURCES/$name.source" ] && { src="$(sed -n 1p "$SOURCES/$name.source")"; slot="$(app_slot "$name")"; }
         [ "$prefix" != "$PREFIX" ] && own=1
-        launcher="$DESKTOP_LAUNCHERS/wine-uwp-$name.desktop"
+        launcher="$DESKTOP_LAUNCHERS/wine-pogue-$name.desktop"
         [ -f "$launcher" ] || launcher=""
         printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$prefix" "$src" "$slot" \
             "$prefix/drive_c/$APPS_DIR_NAME/$name" "$launcher" "$(app_settings_file "$name")" "$own"

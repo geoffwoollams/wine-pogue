@@ -1,6 +1,6 @@
 #!/bin/bash
 # Creates the shared Wine prefix (once) and links one unpacked UWP package into it. The package folder is never modified.
-# An .appx/.msix file (or .appxbundle/.msixbundle) is first unpacked into ~/.local/share/wine-uwp/packages/<package name>.
+# An .appx/.msix file (or .appxbundle/.msixbundle) is first unpacked into ~/.local/share/wine-pogue/packages/<package name>.
 # Usage: scripts/setup-prefix.sh /path/to/package-folder|package.appx [--frameworks DIR] [--vclibs /path/to/Microsoft.VCLibs...appx|folder]
 #        [--verify] [--shortcut | --no-shortcut] [--prefix DIR] [--no-download] [--data-slot NAME]
 #        scripts/setup-prefix.sh --switch PACKAGE-NAME SLOT
@@ -10,14 +10,14 @@
 # the applications menu and the desktop; --shortcut adds it without asking, --no-shortcut skips it.
 # --prefix DIR uses another Wine prefix for this app instead of the shared one (it is remembered for later runs).
 # --frameworks DIR imports the framework packages an app may depend on (Microsoft.VCLibs, Microsoft.NET.Native.*,
-# Microsoft.UI.Xaml ...) into the shared store ~/.local/share/wine-uwp/frameworks, once: DIR is an unpacked package folder,
+# Microsoft.UI.Xaml ...) into the shared store ~/.local/share/wine-pogue/frameworks, once: DIR is an unpacked package folder,
 # an .appx/.msix, or a folder of them (copied from C:\Program Files\WindowsApps on Windows). --vclibs does the same for
 # one package, and framework .appx files in the app's redist folder are imported too. Each app gets the newest stored
 # version of every framework its manifest depends on, linked into its folder. Frameworks it needs that the store lacks are
 # downloaded from Microsoft when there is a public copy (VC++ runtimes, .NET Native 2.2, WinUI 2.8; see uwptool.py
 # FRAMEWORK_DOWNLOADS, each checked against its SHA-256); --no-download turns that off.
 # --data-slot NAME keeps this version of the app apart from the others set up the same way: its saves and settings
-# (AppData\Local\Packages\<family>, linked to ~/.local/share/wine-uwp/versions/<package>/NAME/data), its per-user
+# (AppData\Local\Packages\<family>, linked to ~/.local/share/wine-pogue/versions/<package>/NAME/data), its per-user
 # settings file and its logs. NAME is usually the version ("1.21.114.1"). The first time, the saves made until then go to
 # a slot named after the version set up until then, so nothing is lost. A package file set up with a slot is unpacked
 # into that slot's folder, so versions don't replace each other. The slot is remembered: setting the app up again (or
@@ -114,8 +114,8 @@ MSIL_NOTE="$(python3 -I "$REPO/scripts/uwptool.py" msil-check "$PKG_DIR")"
 if [ -n "$OWN_PREFIX" ]; then
     PREFIX="$OWN_PREFIX"
     info "Using the prefix $PREFIX for this app"
-    if [ -f "$PREFIX/system.reg" ] && [ ! -f "$PREFIX/.wine-uwp" ]; then
-        echo "warning: $PREFIX was made by another Wine. wine-uwp's Wine upgrades it on first use and this replaces the" \
+    if [ -f "$PREFIX/system.reg" ] && [ ! -f "$PREFIX/.wine-pogue" ] && [ ! -f "$PREFIX/.wine-uwp" ]; then
+        echo "warning: $PREFIX was made by another Wine. wine-pogue's Wine upgrades it on first use and this replaces the" \
              "dxgi, d3d12 and WinRT DLLs in its system32, so the tool that made it may not run it properly afterwards." >&2
     fi
 fi
@@ -141,7 +141,7 @@ if [ ! -f "$PREFIX/system.reg" ]; then
     mkdir -p "$PREFIX"
     wineboot -i >/dev/null 2>&1 || die "Wine could not create the prefix in $PREFIX (run WINEPREFIX=\"$PREFIX\" $WINE_ROOT/bin/wineboot -i to see why)"
     wineserver -w
-    touch "$PREFIX/.wine-uwp"   # made by wine-uwp
+    touch "$PREFIX/.wine-pogue"   # made by wine-pogue (.wine-uwp in prefixes made before the rename)
 fi
 SYS32="$PREFIX/drive_c/windows/system32"
 
@@ -285,7 +285,7 @@ info "Registering WinRT classes"
 register_app "$PKG_NAME" "$PKG_DIR"
 strip_timezone_mui || echo "warning: could not take the MUI names out of the time zones: some Unity (IL2CPP) apps may stay black" >&2
 
-# A launcher: ~/.local/share/applications/wine-uwp-<package>.desktop (the menu) and a copy on the desktop, with the app's
+# A launcher: ~/.local/share/applications/wine-pogue-<package>.desktop (the menu) and a copy on the desktop, with the app's
 # own icon. StartupWMClass is the name Wine gives the window (the lowercased executable, the X11 class and the Wayland
 # app id), so the desktop puts the running window under the launcher's icon.
 if [ "$SHORTCUT" = ask ]; then
@@ -299,7 +299,7 @@ fi
 if [ "$SHORTCUT" = yes ]; then
     IFS=$'\t' read -r APP_TITLE APP_ICON < <(python3 -I "$REPO/scripts/uwptool.py" appinfo "$PKG_DIR")
     DESKTOP_DIR="$(xdg-user-dir DESKTOP 2>/dev/null || echo "$HOME/Desktop")"
-    ID="wine-uwp-$PKG_NAME"
+    ID="wine-pogue-$PKG_NAME"
     mkdir -p "$APPLICATIONS" "$DATA/icons"
     ICON_LINE=""
     if [ -n "$APP_ICON" ]; then cp "$APP_ICON" "$DATA/icons/$PKG_NAME.png" && ICON_LINE="Icon=$DATA/icons/$PKG_NAME.png"; fi
@@ -307,7 +307,7 @@ if [ "$SHORTCUT" = yes ]; then
     # Exec: quoted per the desktop entry spec; settings that move the prefix or data are passed on
     quote() { local v="${1//\\/\\\\}"; v="${v//\"/\\\"}"; v="${v//\$/\\\$}"; v="${v//\`/\\\`}"; printf '"%s"' "$v"; }
     if [ -n "${UWP_LAUNCHER_EXEC:-}" ]; then
-        # a front end that starts apps itself (Pogue: wine-uwp-gui --run): its command, then the package name
+        # a front end that starts apps itself (Pogue: pogue --run): its command, then the package name
         EXEC="$UWP_LAUNCHER_EXEC $(quote "$PKG_NAME")"
     else
         EXEC="$(quote "$REPO/scripts/run-app.sh") $(quote "$PKG_NAME")"
@@ -319,7 +319,7 @@ if [ "$SHORTCUT" = yes ]; then
 [Desktop Entry]
 Type=Application
 Name=$APP_TITLE
-Comment=$APP_TITLE (UWP app, run with wine-uwp)
+Comment=$APP_TITLE (UWP app, run with wine-pogue)
 Exec=$EXEC
 ${ICON_LINE}
 Terminal=false

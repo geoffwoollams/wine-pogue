@@ -1,4 +1,4 @@
-# Shared settings for the wine-uwp scripts. Every path can be overridden from the environment.
+# Shared settings for the wine-pogue scripts. Every path can be overridden from the environment.
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD="${UWP_BUILD_DIR:-$REPO/build}"                        # sources, objects and installed builds (also where a release unpacks)
 WINE_ROOT="$BUILD/wine-root/usr/local"                       # patched Wine installed here (make install DESTDIR)
@@ -7,7 +7,35 @@ DXVK_D3D11="$BUILD/dxvk/d3d11.dll"                           # DXVK d3d11.dll: W
 DXVK_D3D10CORE="$BUILD/dxvk/d3d10core.dll"                   # and d3d10core.dll, which Wine's d2d1 (XAML drawing) uses
 DXVK32="$BUILD/dxvk32"                                       # the same three DLLs built for 32-bit (x86) apps
 COMPONENTS="$BUILD/components"                               # d3d12, d3d12core, wintypes, windows.storage (from a release)
-DATA="$(realpath -m "${UWP_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/wine-uwp}")"
+# wine-pogue was called wine-uwp until 12.0-rc1-pogue13: the first script run moves its data folder from
+# ~/.local/share/wine-uwp (leaving wine-uwp linked to wine-pogue, for older builds, launchers and prefixes that name it)
+# and renames its launchers. Pogue does the same.
+migrate_wine_uwp() {
+    local base="${XDG_DATA_HOME:-$HOME/.local/share}" old new l t f desktop
+    old="$base/wine-uwp"; new="$base/wine-pogue"
+    if [ -d "$old" ] && [ ! -L "$old" ] && [ ! -e "$new" ]; then
+        mv "$old" "$new" 2>/dev/null || return 0
+        ln -s wine-pogue "$old" 2>/dev/null || true
+        # symbolic links that name the old folder (the prefixes' app data folders, kept versions)
+        find "$new" -xdev -type l -lname "$old/*" 2>/dev/null | while IFS= read -r l; do
+            t="$(readlink "$l")"; ln -sfn "$new/${t#"$old"/}" "$l"
+        done
+        echo "wine-uwp is now wine-pogue: moved $old to $new" >&2
+    fi
+    # launchers: wine-uwp-<package>.desktop -> wine-pogue-<package>.desktop (not Pogue's own, wine-uwp-gui*)
+    desktop="$(xdg-user-dir DESKTOP 2>/dev/null || echo "$HOME/Desktop")"
+    for f in "$base"/applications/wine-uwp-*.desktop "$desktop"/wine-uwp-*.desktop; do
+        [ -f "$f" ] || continue
+        case "${f##*/}" in wine-uwp-gui.desktop|wine-uwp-gui-*) continue ;; esac
+        t="${f%/*}/wine-pogue-${f##*/wine-uwp-}"
+        [ -e "$t" ] && { rm -f "$f"; continue; }
+        sed -e "s#$old/#$new/#g" -e 's/run with wine-uwp)/run with wine-pogue)/' "$f" > "$t" && chmod +x "$t" && rm -f "$f"
+    done
+    rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/wine-uwp/js" 2>/dev/null
+    rmdir "${XDG_CACHE_HOME:-$HOME/.cache}/wine-uwp" 2>/dev/null || true
+}
+[ -n "${UWP_DATA_DIR:-}" ] || migrate_wine_uwp
+DATA="$(realpath -m "${UWP_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/wine-pogue}")"
 PREFIX="${UWP_PREFIX:-$DATA/prefix}"                         # the Wine prefix the apps run in
 LOGS="${UWP_LOGS:-$DATA/logs}"
 APPS_DIR_NAME="UWP"                                          # apps are linked into C:\UWP\<package name> inside the prefix
@@ -18,9 +46,8 @@ VERSIONS="$DATA/versions"   # <package>/<version slot>/: versions kept apart (se
 APPLICATIONS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"   # where launchers go
 
 WINE_TAG="wine-12.0-rc1"                                     # the upstream tag the patches apply to
-WINE_VERSION="12.0"                                          # the Wine version wine-uwp's own version uses: the tag without -rc<N>
-UWP_VERSION="12"                                             # wine-uwp's own version, a whole number: raise it by one for each GitHub release
-RELEASE_VERSION="$WINE_VERSION-uwp$UWP_VERSION"              # e.g. 12.0-uwp13: the release tag, and Wine's version as wine-12.0-uwp13
+POGUE_VERSION="12"                                           # wine-pogue's own version, a whole number: raise it by one for each GitHub release
+RELEASE_VERSION="${WINE_TAG#wine-}-pogue$POGUE_VERSION"      # e.g. 12.0-rc1-pogue13: the release tag, and Wine's version as wine-12.0-rc1-pogue13
 WINE_GIT="https://gitlab.winehq.org/wine/wine.git"
 DXVK_COMMIT="1011dd97474a1c8c2608f3466429e4df45b36b7c"     # DXVK v3.2
 DXVK_GIT="https://github.com/doitsujin/dxvk.git"
@@ -38,13 +65,17 @@ WEB_PACKAGES="@babel/standalone@7.29.17@60d01d1fd6ee5cbb4dde9b27b9a3cc6c528d6f72
 core-js-bundle@3.51.0@58e1d3628b091c4cfac29f2d466838c65313c9d9e4498585fddafc41a65d9b58
 whatwg-fetch@3.6.20@a5c77df8df7e140794763c4558954d50f04b5ff7fa80b0a0eec6b95f15b021af
 abortcontroller-polyfill@1.7.8@c01bf67061e50dd968e578f3b63d11230e27fc727c89d64382819bd550380e2d"
-RELEASE_REPO="${UWP_RELEASE_REPO:-geoffwoollams/wine-uwp}"   # GitHub repository whose releases fetch-release.sh downloads
-RELEASE_ASSET="wine-uwp-x86_64.tar.xz"
+RELEASE_REPO="${UWP_RELEASE_REPO:-geoffwoollams/wine-pogue}"   # GitHub repository whose releases fetch-release.sh downloads
+RELEASE_ASSET="wine-pogue-x86_64.tar.xz"
+OLD_RELEASE_ASSET="wine-uwp-x86_64.tar.xz"                   # its name before 12.0-rc1-pogue13: releases carry both for a while
 # the same Wine as runners for Lutris, Heroic and other launchers (make-runner.sh), three ways; each archive has one
-# folder, the name launchers list it under (wine-12.0-uwp13, wine-12.0-uwp13-gecko, wine-12.0-uwp13-64only)
-RUNNER_ASSET="wine-uwp-runner-x86_64.tar.xz"                 # the normal one: 64-bit and 32-bit apps, no Wine Gecko
-RUNNER_GECKO_ASSET="wine-uwp-runner-gecko-x86_64.tar.xz"     # with Wine Gecko: web views (WebView, WebView2, ads)
-RUNNER_64_ASSET="wine-uwp-runner-64only-x86_64.tar.xz"       # 64-bit apps only, no Wine Gecko: the smallest
+# folder, the name launchers list it under (wine-12.0-rc1-pogue13, wine-12.0-rc1-pogue13-gecko, wine-12.0-rc1-pogue13-64only)
+RUNNER_ASSET="wine-pogue-runner-x86_64.tar.xz"               # the normal one: 64-bit and 32-bit apps, no Wine Gecko
+RUNNER_GECKO_ASSET="wine-pogue-runner-gecko-x86_64.tar.xz"   # with Wine Gecko: web views (WebView, WebView2, ads)
+RUNNER_64_ASSET="wine-pogue-runner-64only-x86_64.tar.xz"     # 64-bit apps only, no Wine Gecko: the smallest
+# Releases also carry every archive under its name from before the rename (wine-uwp-...), the same file, so wine-uwp's
+# scripts and Pogue 0.4 and older still find their update. Set to 0 once those have had time to update.
+OLD_ASSET_NAMES=1
 RUNNER_NAME="wine-$RELEASE_VERSION"
 COMPONENT_DLLS="d3d12.dll d3d12core.dll wintypes.dll windows.storage.dll"
 

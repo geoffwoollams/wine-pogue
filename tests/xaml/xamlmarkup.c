@@ -1,4 +1,4 @@
-/* Milestone 3 test for wine-uwp's Windows.UI.Xaml: an app built the way Visual Studio's "Blank App" template is,
+/* Milestone 3 test for wine-pogue's Windows.UI.Xaml: an app built the way Visual Studio's "Blank App" template is,
  * with its UI in compiled markup (App.xbf, MainPage.xbf, made by scripts/xbf.py from tests/xaml/markup/).
  *
  * Like the code Visual Studio generates for C++/CX:

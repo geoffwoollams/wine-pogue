@@ -50,7 +50,7 @@ def serve(conn):
             conn.sendall(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             return
         if path.startswith("/file"):
-            body = b"hello wine-uwp download"
+            body = b"hello wine-pogue download"
             conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(body) + body)
             return
         if path.startswith("/redirect"):
