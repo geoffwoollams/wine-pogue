@@ -3524,6 +3524,8 @@ static void test_state_trigger_and_identifiers(void)
 /* a control without its own IControl (ListView) gets the generated one: its properties keep their values */
 static void test_generic_control(void)
 {
+    IXamlReaderStatics *reader;
+    IInspectable *loaded;
     IControl *control;
     boolean b = TRUE;
     INT32 index = 0;
@@ -3537,6 +3539,30 @@ static void test_generic_control(void)
     CHECK( index == 7 );
     OK( IControl_ApplyTemplate( control, &b ) );
     IControl_Release( control );
+
+    /* a ListView's or GridView's Padding: kept from code and from markup */
+    control = activate( L"Windows.UI.Xaml.Controls.GridView", &IID_IControl );
+    if (control)
+    {
+        Thickness t = { 1, 2, 3, 4 }, got = { 0 };
+        OK( IControl_put_Padding( control, t ) );
+        OK( IControl_get_Padding( control, &got ) );
+        CHECK( got.Left == 1 && got.Top == 2 && got.Right == 3 && got.Bottom == 4 );
+        IControl_Release( control );
+    }
+    OK( RoGetActivationFactory( hs( L"Windows.UI.Xaml.Markup.XamlReader" ), &IID_IXamlReaderStatics, (void **)&reader ) );
+    loaded = NULL;
+    OK( IXamlReaderStatics_Load( reader, hs( L"<GridView xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" "
+                                             L"Padding=\"4,6,8,10\"/>" ), &loaded ) );
+    if (loaded && SUCCEEDED(IInspectable_QueryInterface( loaded, &IID_IControl, (void **)&control )))
+    {
+        Thickness got = { 0 };
+        OK( IControl_get_Padding( control, &got ) );
+        CHECK( got.Left == 4 && got.Top == 6 && got.Right == 8 && got.Bottom == 10 );
+        IControl_Release( control );
+    }
+    if (loaded) IInspectable_Release( loaded );
+    IXamlReaderStatics_Release( reader );
 }
 
 /* storyboards, animations and easing functions made in code */
