@@ -2712,6 +2712,31 @@ static void test_threading_core(void)
     IUnknown_Release( (IUnknown *)notifiers );
 }
 
+/* app services: there are no other apps to connect to */
+static void test_app_service(void)
+{
+    static const GUID IID_IAppServiceConnection_t = {0x9dd474a2,0x871f,0x4d52,{0x89,0xa9,0x9e,0x09,0x05,0x31,0xbd,0x27}};
+    typedef HRESULT (WINAPI *put_str_fn)(void *, HSTRING);
+    typedef HRESULT (WINAPI *op_fn)(void *, void **);
+    typedef HRESULT (WINAPI *results_fn)(void *, INT32 *);
+    void *connection = activate( L"Windows.ApplicationModel.AppService.AppServiceConnection", &IID_IAppServiceConnection_t );
+    void *op = NULL;
+    INT32 status = -1;
+
+    CHECK( VCALL( connection, 10, op_fn, &op ) == E_ILLEGAL_METHOD_CALL );   /* OpenAsync without a service */
+    OK( VCALL( connection, 7, put_str_fn, hs( L"com.example.service" ) ) );
+    OK( VCALL( connection, 9, put_str_fn, hs( L"Example.App_8wekyb3d8bbwe" ) ) );
+    OK( VCALL( connection, 10, op_fn, &op ) );
+    if (op)
+    {
+        OK( wait_async( op ) );
+        OK( VCALL( op, 8, results_fn, &status ) );
+        CHECK( status == 1 );   /* AppNotInstalled */
+        IUnknown_Release( (IUnknown *)op );
+    }
+    IUnknown_Release( (IUnknown *)connection );
+}
+
 static void test_media_encoding_properties(void)
 {
     static const GUID IID_IVideoEncodingPropertiesStatics_t = {0x3ce14d44,0x1dc5,0x43db,{0x9f,0x38,0xeb,0xeb,0xf9,0x01,0x52,0xcb}};
@@ -4474,6 +4499,7 @@ int main( int argc, char **argv )
     printf( "number formatters\n" ); test_number_formatters();
     printf( "data text\n" ); test_data_text();
     printf( "threading core\n" ); test_threading_core();
+    printf( "app service\n" ); test_app_service();
     printf( "xbox live gamer picture\n" ); test_xbl_gamerpic( dir );
     printf( "xaml statics\n" ); test_xaml_statics();
     printf( "character groupings\n" ); test_character_groupings();
