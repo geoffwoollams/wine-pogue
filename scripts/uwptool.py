@@ -35,6 +35,10 @@ uwptool.py msil-check PACKAGE_DIR        print why the app can't start when its 
   uwptool.py is-framework PATH             succeed if the package folder or file is a framework package, not an app
   uwptool.py unregister REG_FILE           print a REGEDIT4 file removing what a registry file made by "registry"
                                            added for the app alone (its own WinRT classes, see remove-app.sh)
+  uwptool.py list-dlc PACKAGE_DIR|STORE_ID [--json] [--market CC]
+                                           list the app's add-ons (DLC) from the Microsoft Store's public catalogue: Store
+                                           ID, in-app offer token, kind, price and title of every one, bundles with their
+                                           contents (one request per page of the catalogue; nothing about the user is sent)
   uwptool.py extract-package FILE ROOT    unpack an .appx/.msix (or the x64 app package of an .appxbundle/.msixbundle) into
                                            ROOT/<package name> unless that version is already there; print the folder
 """
@@ -1323,6 +1327,114 @@ def manifest_display_name(manifest, visual, package_dir=None):
     return re.search(r"<Identity\b[^>]*\bName=\"([^\"]+)\"", manifest).group(1)
 
 
+STORE_EDGE = "https://storeedgefd.dsx.mp.microsoft.com/v9.0"
+DISPLAY_CATALOG = "https://displaycatalog.mp.microsoft.com/v7.0"
+STORE_ID_RE = re.compile(r"^[0-9A-Z]{12}$")
+
+
+def store_json(url):
+    """GET a JSON document from the Store's public catalogue."""
+    import gzip
+    import json
+    import urllib.request
+    req = urllib.request.Request(url, headers={"User-Agent": "wine-uwp", "Accept": "application/json",
+                                               "Accept-Encoding": "gzip"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as f:
+            data = f.read()
+            if f.headers.get("Content-Encoding") == "gzip": data = gzip.decompress(data)
+        return json.loads(data)
+    except (OSError, ValueError) as e:
+        raise SystemExit("couldn't read the Microsoft Store's catalogue: %s" % getattr(e, "reason", e))
+
+
+def store_id_for(target, market):
+    """The Store ID of a package folder (looked up by its package family name), or TARGET when it is one already."""
+    if STORE_ID_RE.match(target): return target
+    family = package_family(open(os.path.join(target, "AppxManifest.xml"), encoding="utf-8", errors="replace").read())
+    q = urllib.parse.urlencode({"alternateId": "PackageFamilyName", "value": family, "market": market,
+                                "languages": "en-US"})
+    products = store_json("%s/products/lookup?%s" % (DISPLAY_CATALOG, q)).get("Products") or []
+    if not products: raise SystemExit("%s (%s) isn't in the Microsoft Store's catalogue" % (target, family))
+    return products[0]["ProductId"]
+
+
+def addon_ids(store_id, market):
+    """The add-ons the Store lists for an app: its product page's add-on lists and every page of its add-on list
+    (the pages are uneven, so all of them are read and the two joined), in the order first seen."""
+    q = urllib.parse.urlencode({"market": market, "locale": "en-US", "deviceFamily": "Windows.Desktop"})
+    ids = []
+    def add(i):
+        if i and i != store_id and i not in ids: ids.append(i)
+    page = store_json("%s/pages/pdp?productId=%s&%s" % (STORE_EDGE, store_id, q))
+    for item in page if isinstance(page, list) else []:
+        payload = item.get("Payload") or {}
+        if isinstance(payload, dict) and payload.get("ListType") == "AddOnDetails":
+            for card in payload.get("Cards") or payload.get("Products") or []: add(card.get("ProductId"))
+    skip, total = 0, 1
+    while skip < total and skip < 1000:
+        payload = store_json("%s/products/%s/addons?%s&skipItems=%d" % (STORE_EDGE, store_id, q, skip)).get("Payload") or {}
+        for a in payload.get("AddOns") or []: add(a.get("ProductId"))
+        total, step = payload.get("TotalItems") or 0, payload.get("PageSize") or 0
+        if not step: break
+        skip += step
+    return ids
+
+
+def catalogue_products(ids, market):
+    """Catalogue entries of products, by Store ID (20 to a request)."""
+    out = {}
+    for i in range(0, len(ids), 20):
+        q = urllib.parse.urlencode({"bigIds": ",".join(ids[i:i + 20]), "market": market, "languages": "en-US"})
+        for p in store_json("%s/products?%s" % (DISPLAY_CATALOG, q)).get("Products") or []: out[p["ProductId"]] = p
+    return out
+
+
+def addon_entry(p):
+    """One add-on as list-dlc reports it."""
+    props = p.get("Properties") or {}
+    skus = p.get("DisplaySkuAvailabilities") or []
+    prices, currency, members = [], "", []
+    for s in skus:
+        sp = (s.get("Sku") or {}).get("Properties") or {}
+        for b in sp.get("BundledSkus") or []:
+            if b.get("BigId") and b["BigId"] not in members: members.append(b["BigId"])
+        for a in s.get("Availabilities") or []:
+            if "Purchase" not in (a.get("Actions") or []): continue
+            price = ((a.get("OrderManagementData") or {}).get("Price") or {})
+            if price.get("ListPrice") is not None:
+                prices.append(price["ListPrice"])
+                currency = price.get("CurrencyCode") or currency
+    kind = p.get("ProductKind") or ""
+    if members: kind = "Bundle"
+    elif "Consumable" in kind: kind = "Consumable"
+    title = ((p.get("LocalizedProperties") or [{}])[0]).get("ProductTitle") or ""
+    price = min(prices) if prices else None
+    return {"store_id": p["ProductId"], "token": props.get("InAppOfferToken") or "", "kind": kind, "title": title,
+            "price": price, "currency": currency, "free": price == 0, "package": props.get("PackageIdentityName") or "",
+            "contains": members}
+
+
+def list_dlc(target, as_json=False, market="US"):
+    """Every add-on of an app the Store lists, in the Store's order, then the contents of its bundles (fetched too)."""
+    store_id = store_id_for(target, market)
+    ids = addon_ids(store_id, market)
+    products = catalogue_products(ids, market)
+    extra = [m for p in products.values() for m in addon_entry(p)["contains"] if m not in products and m != store_id]
+    products.update(catalogue_products(list(dict.fromkeys(extra)), market))
+    entries = [addon_entry(products[i]) for i in list(dict.fromkeys(ids + extra)) if i in products]
+    if as_json:
+        import json
+        json.dump({"store_id": store_id, "market": market, "addons": entries}, sys.stdout, indent=1)
+        sys.stdout.write("\n")
+        return
+    print("# %s: %d add-ons (Store ID<TAB>offer token<TAB>kind<TAB>price<TAB>title)" % (store_id, len(entries)))
+    for e in entries:
+        price = "free" if e["free"] else "?" if e["price"] is None else "%.2f %s" % (e["price"], e["currency"])
+        title = e["title"] + (" (contains %s)" % ", ".join(e["contains"]) if e["contains"] else "")
+        print("\t".join((e["store_id"], e["token"] or "-", e["kind"], price, title)))
+
+
 def publisher_id(publisher):
     """The 13 characters after the name in a package family name: the first 8 bytes of the SHA-256 of the publisher
     string (UTF-16), in base 32 without a, i, l, o and u ("CN=Microsoft Corporation, ..." gives 8wekyb3d8bbwe)."""
@@ -1652,6 +1764,10 @@ if __name__ == "__main__":
             sys.exit("%s: %s" % (sys.argv[2], e))
     elif len(sys.argv) == 4 and sys.argv[1] == "download-frameworks":
         download_frameworks(sys.argv[2], sys.argv[3])
+    elif len(sys.argv) >= 3 and sys.argv[1] == "list-dlc":
+        rest = sys.argv[3:]
+        market = rest[rest.index("--market") + 1] if "--market" in rest and rest.index("--market") + 1 < len(rest) else "US"
+        list_dlc(sys.argv[2], "--json" in rest, market.upper())
     elif len(sys.argv) == 5 and sys.argv[1] == "runner-prepare":
         runner_prepare(sys.argv[2], sys.argv[3], sys.argv[4])
     elif len(sys.argv) == 5 and sys.argv[1] == "link-frameworks":
