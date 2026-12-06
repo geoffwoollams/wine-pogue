@@ -40,6 +40,13 @@ VALUES = {
     'Windows.Graphics.Display.Core.HdmiDisplayInformation.GetForCurrentView': 'NULL',   # only an Xbox has one
 }
 
+# the constants Windows' own statics answer, from scripts/winrt-constants.py
+CONSTANTS = {}
+for _l in open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'winrt-constants.tsv'), encoding='utf-8'):
+    if _l.startswith('#') or not _l.strip(): continue
+    _c, _g, _v = _l.rstrip('\n').split('\t')
+    CONSTANTS[(_c, _g)] = _v
+
 
 class StaticsGen(xgen.Gen):
     async_helpers = True
@@ -118,6 +125,19 @@ class StaticsGen(xgen.Gen):
             if ok and statics: out.append((full, statics))
         return out
 
+    def constant(self, full, m):
+        """Windows' own answer for a property getter (scripts/winrt-constants.tsv), if its type takes it"""
+        value = CONSTANTS.get((full, m['name']))
+        r = m['ret']
+        if value is None or m['args'] or r is None: return None
+        if value.startswith('"'):
+            return 'L' + value if r.kind == 'prim' and r.name == 'HSTRING' else None
+        if r.kind == 'prim' and r.name in INT32_LIKE | INT64_LIKE | {'FLOAT', 'DOUBLE'} and r.name != 'boolean':
+            return value
+        if r.kind == 'named' and self.w.types.get(r.name) is not None and self.w.kind(self.w.types[r.name]) == 'enum':
+            return value
+        return None
+
     def extra_classes(self, names):
         out = []
         for full in names:
@@ -150,7 +170,7 @@ class StaticsGen(xgen.Gen):
                     ps = self.params(m)
                     sig = 'static HRESULT WINAPI %s( void *iface%s )' % (fn, ''.join(', ' + p for p in ps))
                     body = self.answer(m)
-                    value = VALUES.get(full + '.' + m['name'])
+                    value = VALUES.get(full + '.' + m['name']) or self.constant(full, m)
                     if value and value.startswith('L"'):
                         body = '    return WindowsCreateString( %s, %d, result );\n' % (value, len(value) - 3)
                     elif value:

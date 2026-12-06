@@ -6,7 +6,7 @@ Usage: winrt-names-gen.py WINDOWS.WINMD > names_gen.c
        winrt-names-gen.py WINDOWS.WINMD --classes-idl WINE_SOURCE_DIR
 
 Each class's values follow one rule: 'same' (the property's name, KnownUserProperties.DisplayName is "DisplayName"),
-'upper' (MediaEncodingSubtypes.H264 is "H264", Aac "AAC"), 'hint'
+'upper' (KeyAlgorithmNames.Rsa is "RSA"), 'hint'
 (adaptive toast hints: "hint-maxLines"), 'algorithm' (MacAlgorithmNames.HmacSha256 is "HMAC_SHA256") or a table.
 """
 import os, re, sys
@@ -18,7 +18,7 @@ from winmd2idl import Metadata, WinRT, attr_string   # noqa: E402
 MARKER = '/* string constants, names_gen.c */'
 
 CLASSES = {
-    'Windows.Media.MediaProperties.MediaEncodingSubtypes': 'upper',
+    'Windows.Media.MediaProperties.MediaEncodingSubtypes': 'same',   # Aac is "Aac", as Windows answers
     'Windows.Security.Cryptography.Core.AsymmetricAlgorithmNames': 'algorithm',
     'Windows.Security.Cryptography.Core.MacAlgorithmNames': 'algorithm',
     'Windows.Security.Cryptography.Core.KeyDerivationAlgorithmNames': 'algorithm',
@@ -59,6 +59,14 @@ def value(rule, name):
     raise ValueError(rule)
 
 
+# the values Windows' own statics answer (scripts/winrt-constants.py)
+WINDOWS = {}
+for _l in open(os.path.join(HERE, 'winrt-constants.tsv'), encoding='utf-8'):
+    if _l.startswith('#') or not _l.strip(): continue
+    _c, _g, _v = _l.rstrip('\n').split('\t')
+    if _v.startswith('"'): WINDOWS[(_c, _g)] = _v[1:-1]
+
+
 def main():
     w = WinRT(Metadata(sys.argv[1]))
     classes = []
@@ -68,7 +76,8 @@ def main():
         for v in w.attr((0x02, idx + 1), 'StaticAttribute'):
             s, _ = attr_string(v, 2)
             ms = w.methods(w.types[s])
-            vals = [(m['name'][4:], value(rule, m['name'][4:])) for m in ms]
+            # Windows' own answer where the difftest has seen it, else the class's rule
+            vals = [(m['name'][4:], WINDOWS.get((cls, m['name']), value(rule, m['name'][4:]))) for m in ms]
             if any(v is None or not m['name'].startswith('get_') or m['ret'].name != 'HSTRING' for (n, v), m in zip(vals, ms)):
                 continue
             ifaces.append((s, w.guid(w.types[s]), vals))

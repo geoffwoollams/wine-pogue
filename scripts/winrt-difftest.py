@@ -21,6 +21,8 @@ sys.path.insert(0, HERE)
 from winmd2idl import Metadata, WinRT, attr_string   # noqa: E402
 
 BUILD = os.path.join(REPO, 'build')
+# Windows DLLs that Windows' own WinRT DLLs need in place of Wine's for the comparison to run at all
+HELPERS = ['mfplat.dll']
 WINMD = os.path.join(BUILD, 'winmd', 'Windows.winmd')
 PRIM = {'boolean': 'b', 'INT8': 'i1', 'BYTE': 'u1', 'INT16': 'i2', 'UINT16': 'u2', 'WCHAR': 'w', 'INT32': 'i4',
         'UINT32': 'u4', 'INT64': 'i8', 'UINT64': 'u8', 'FLOAT': 'f4', 'DOUBLE': 'f8', 'HSTRING': 's', 'IInspectable': 'o',
@@ -215,6 +217,20 @@ def main():
         open(os.path.join(drive, 'plans', dll + '.txt'), 'w').write('\n'.join(plan) + '\n')
         # Windows' results only change with the DLL or the plan: kept between runs
         key = 'v2 %d %d %d' % (os.path.getsize(src), int(os.path.getmtime(src)), zlib.crc32('\n'.join(plan).encode()))
+        # Windows' DLL runs with Windows' own copies of the helpers it can't do without under Wine (Windows.Media.dll
+        # aborts in Wine's mfplat on its private call-stack tracing export): from a folder of their own, so only
+        # Windows' side loads them
+        data = open(src, 'rb').read().lower()
+        helpers = [h for h in HELPERS if h.encode() in data and os.path.exists(os.path.join(system32, h))]
+        their_cwd, their_env = drive, env
+        if helpers:
+            key += ' h:' + ','.join(helpers)
+            their_cwd = os.path.join(drive, 'helpers', dll)
+            os.makedirs(their_cwd, exist_ok=True)
+            for h in helpers: shutil.copy(os.path.join(system32, h), os.path.join(their_cwd, h))
+            shutil.copy(os.path.join(drive, exe_name), os.path.join(their_cwd, exe_name))
+            their_env = dict(env, WINEDLLOVERRIDES=';'.join(h[:-4] + '=n' for h in helpers))
+        their_plan = 'C:\\' + plan_name
         cache_file = os.path.join(cache_dir, dll + '.json')
         try:
             cache = json.load(open(cache_file))
@@ -224,13 +240,13 @@ def main():
         def one(c):
             if c in cache: theirs = cache[c]
             else:
-                first = run(env, drive, [exe_name, plan_name, c, 'C:\\native\\win-' + dll])
+                first = run(their_env, their_cwd, [exe_name, their_plan, c, 'C:\\native\\win-' + dll])
                 if not first or not first[0].startswith('factory 0x0') and first[0] != 'factory 0':
                     theirs = None   # the DLL names the class but doesn't make it
                 elif any(l.startswith('CRASH') or l == 'TIMEOUT' for l in first):
                     theirs = None   # Windows' DLL doesn't run here: nothing to compare with
                 else:
-                    again = set(run(env, drive, [exe_name, plan_name, c, 'C:\\native\\win-' + dll]))
+                    again = set(run(their_env, their_cwd, [exe_name, their_plan, c, 'C:\\native\\win-' + dll]))
                     # a value Windows itself gives differently each time (a clock) is left out
                     volatile = {l.split(' = ')[0] for l in first if l not in again and ' = ' in l}
                     theirs = [l for l in first if ' = ' not in l or l.split(' = ')[0] not in volatile]
