@@ -1,0 +1,601 @@
+Subject: windows.ui.xaml: Reference-count binding and ItemsSource change handlers, ListView and GridView Padding, scroll bars hidden while idle.
+
+The handlers a binding gives an object's PropertyChanged and CollectionChanged events, and the one an
+ItemsControl gives its ItemsSource's VectorChanged, are reference-counted and outlive their owner
+(detached, they do nothing): .NET Native's finalizer thread releases them after the remove_* call,
+which crashed Microsoft Jigsaw soon after its start.
+
+A ListView's or GridView's Padding (in markup, a style or IControl.Padding, on the control or an
+app's class deriving from it) goes around its items inside its ScrollViewer and scrolls with them,
+as Windows' ItemsPresenter.Padding does; Jigsaw's hub sections and tiles move to where Windows puts
+them.
+
+A ScrollViewer's scroll bars (Auto and Visible) show only while the pointer is over it, and for two
+seconds after it scrolls, as Windows 10's do; content a few pixels too big no longer shows a bar.
+diff --git a/dlls/windows.ui.xaml/binding.c b/dlls/windows.ui.xaml/binding.c
+--- a/dlls/windows.ui.xaml/binding.c
++++ b/dlls/windows.ui.xaml/binding.c
+@@ -70,6 +70,8 @@
+     BOOL updating;
+     struct path_hop hops[MAX_PATH_HOPS];
+     UINT32 hop_count;
++    LONG ref;                          /* the target's (until the binding is detached) and the sources' handlers' */
++    BOOL detached;                     /* torn down: only the memory stays for the handlers sources still hold */
+ };
+ 
+ /* in the order they were made: an element's bindings are evaluated in markup order, as on Windows (Paint 3D's
+@@ -87,15 +89,36 @@
+         IsEqualGUID( iid, &IID_IPropertyChangedEventHandler ))
+     {
+         *out = iface;
++        IPropertyChangedEventHandler_AddRef( iface );
+         return S_OK;
+     }
+     *out = NULL;
+     return E_NOINTERFACE;
+ }
+ 
+-/* the binding owns the handler: the source's references don't keep it */
+-static ULONG WINAPI handler_AddRef( IPropertyChangedEventHandler *iface ) { return 2; }
+-static ULONG WINAPI handler_Release( IPropertyChangedEventHandler *iface ) { return 1; }
++/* A source keeps its handlers until it lets them go, which a .NET source does later than remove_PropertyChanged (its
++ * wrapper for the handler is released by the finalizer thread): the binding's memory stays until then. */
++static ULONG binding_addref( struct data_binding *b )
++{
++    return InterlockedIncrement( &b->ref );
++}
++
++static ULONG binding_release( struct data_binding *b )
++{
++    ULONG ref = InterlockedDecrement( &b->ref );
++    if (!ref) free( b );
++    return ref;
++}
++
++static ULONG WINAPI handler_AddRef( IPropertyChangedEventHandler *iface )
++{
++    return binding_addref( CONTAINING_RECORD( iface, struct data_binding, IPropertyChangedEventHandler_iface ) );
++}
++
++static ULONG WINAPI handler_Release( IPropertyChangedEventHandler *iface )
++{
++    return binding_release( CONTAINING_RECORD( iface, struct data_binding, IPropertyChangedEventHandler_iface ) );
++}
+ 
+ static void evaluate( struct data_binding *b );
+ 
+@@ -105,6 +128,7 @@
+     HSTRING name = NULL;
+     const WCHAR *str;
+ 
++    if (b->detached) return S_OK;
+     if (args) IPropertyChangedEventArgs_get_PropertyName( args, &name );
+     str = WindowsGetStringRawBuffer( name, NULL );
+     TRACE( "%p: %s changed.\n", b, debugstr_w(str) );
+@@ -132,6 +156,7 @@
+     HSTRING name = NULL;
+     const WCHAR *str;
+ 
++    if (hop->binding->detached) return S_OK;
+     if (args) IPropertyChangedEventArgs_get_PropertyName( args, &name );
+     str = WindowsGetStringRawBuffer( name, NULL );
+     TRACE( "%p: %s changed on the path.\n", hop->binding, debugstr_w(str) );
+@@ -140,11 +165,21 @@
+     return S_OK;
+ }
+ 
++static ULONG WINAPI hop_AddRef( IPropertyChangedEventHandler *iface )
++{
++    return binding_addref( hop_from_IPropertyChangedEventHandler( iface )->binding );
++}
++
++static ULONG WINAPI hop_Release( IPropertyChangedEventHandler *iface )
++{
++    return binding_release( hop_from_IPropertyChangedEventHandler( iface )->binding );
++}
++
+ static const IPropertyChangedEventHandlerVtbl hop_vtbl =
+ {
+     handler_QueryInterface,
+-    handler_AddRef,
+-    handler_Release,
++    hop_AddRef,
++    hop_Release,
+     hop_Invoke,
+ };
+ 
+@@ -925,7 +960,8 @@
+     if (b->templated_parent) IWeakReference_Release( b->templated_parent );
+     if (b->target_object) IInspectable_Release( b->target_object );
+     IInspectable_Release( b->binding );
+-    free( b );
++    b->detached = TRUE;
++    binding_release( b );
+ }
+ 
+ /* context: for a target that isn't an element, the element whose DataContext the binding uses (the one whose
+@@ -963,6 +999,7 @@
+         break;
+     }
+     if (!(b = calloc( 1, sizeof(*b) ))) return;
++    b->ref = 1;
+     b->IPropertyChangedEventHandler_iface.lpVtbl = &handler_vtbl;
+     b->target = element;
+     if ((b->target_object = target_object)) IInspectable_AddRef( target_object );
+diff --git a/dlls/windows.ui.xaml/items.c b/dlls/windows.ui.xaml/items.c
+--- a/dlls/windows.ui.xaml/items.c
++++ b/dlls/windows.ui.xaml/items.c
+@@ -66,18 +66,18 @@
+     IControlProtected IControlProtected_iface;
+     BOOL template_applied;              /* the app class's OnApplyTemplate ran */
+     BOOL generating;                    /* in generate(): app code it runs (a template selector) may lay out */
+-    IVectorChangedEventHandler_IInspectable IVectorChangedEventHandler_iface;
++    struct source_handler *source_handler;      /* listens to an observable ItemsSource */
+     IInspectable *items;              /* our IVector<Object> */
+     IInspectable *items_source;
+     IObservableVector_IInspectable *observed;   /* items_source, while we listen to it */
+     EventRegistrationToken token;
+-    const void *collection_handler_vtbl;        /* a NotifyCollectionChangedEventHandler */
+     IUnknown *notifying;                        /* items_source as an INotifyCollectionChanged or IBindableObservableVector */
+     EventRegistrationToken notify_token;
+     IDataTemplate *item_template;
+     IItemsPanelTemplate *items_panel;
+     IInspectable *panel_object;
+     struct xaml_element *panel;
++    Thickness padding;                    /* a ListView's or GridView's Padding: around the items, inside its scrolling */
+     BOOL dirty;
+ 
+     /* ListView and GridView */
+@@ -655,12 +655,56 @@
+     window_invalidate();
+ }
+ 
++/* a ListView's or GridView's Padding is on the ItemsPresenter inside its ScrollViewer, so it scrolls with the items;
++ * the padding left around the element itself: only when there is no ScrollViewer */
++static const Thickness *outer_padding( struct items_control *impl, float *pad_w, float *pad_h )
++{
++    static const Thickness none;
++    const Thickness *pad = &none;
++
++    if (impl->kind == ITEMS_LIST_VIEW || impl->kind == ITEMS_GRID_VIEW)
++    {
++        if (impl->scroll_object && top_child( impl ) == impl->scroll)
++            scroll_set_content_padding( impl->scroll_object, &impl->padding );
++        else pad = &impl->padding;
++    }
++    *pad_w = pad->Left + pad->Right;
++    *pad_h = pad->Top + pad->Bottom;
++    return pad;
++}
++
++/* Padding, from markup or the app's IControl.Padding (ListView and GridView) */
++BOOL items_set_padding( IInspectable *object, const Thickness *padding )
++{
++    struct xaml_element *element = element_from_object( object );
++    struct items_control *impl;
++
++    if (!element || element->ops != &items_control_ops) return FALSE;
++    impl = impl_from_element( element );
++    if (impl->kind != ITEMS_LIST_VIEW && impl->kind != ITEMS_GRID_VIEW) return FALSE;
++    impl->padding = *padding;
++    window_invalidate();
++    return TRUE;
++}
++
++BOOL items_get_padding( IInspectable *object, Thickness *padding )
++{
++    struct xaml_element *element = element_from_object( object );
++    struct items_control *impl;
++
++    if (!element || element->ops != &items_control_ops) return FALSE;
++    impl = impl_from_element( element );
++    if (impl->kind != ITEMS_LIST_VIEW && impl->kind != ITEMS_GRID_VIEW) return FALSE;
++    *padding = impl->padding;
++    return TRUE;
++}
++
+ static void items_control_measure( struct xaml_element *element, struct layout_context *ctx, float avail_width,
+                                    float avail_height, float *width, float *height )
+ {
+     struct items_control *impl = impl_from_element( element );
+-
+     struct xaml_element *top;
++    float pad_w, pad_h;
+ 
+     if (!impl->template_applied) apply_template( impl );
+     if (impl->dirty) generate( impl );
+@@ -672,17 +716,24 @@
+     }
+     *width = *height = 0;
+     if (!(top = top_child( impl ))) return;
+-    element_measure( top, ctx, avail_width, avail_height );
+-    *width = top->desired_width;
+-    *height = top->desired_height;
++    outer_padding( impl, &pad_w, &pad_h );
++    element_measure( top, ctx, max( 0.0f, avail_width - pad_w ), max( 0.0f, avail_height - pad_h ) );
++    *width = top->desired_width + pad_w;
++    *height = top->desired_height + pad_h;
+ }
+ 
+ static void items_control_arrange( struct xaml_element *element, struct layout_context *ctx )
+ {
+     struct items_control *impl = impl_from_element( element );
+     struct xaml_element *top = top_child( impl );
++    const Thickness *pad;
++    float pad_w, pad_h;
++
+     if (impl->kind == ITEMS_COMBO_BOX) return;   /* its items are in the drop-down */
+-    if (top) element_arrange( top, ctx, element->bounds.x, element->bounds.y, element->bounds.width, element->bounds.height );
++    if (!top) return;
++    pad = outer_padding( impl, &pad_w, &pad_h );
++    element_arrange( top, ctx, element->bounds.x + pad->Left, element->bounds.y + pad->Top,
++                     max( 0.0f, element->bounds.width - pad_w ), max( 0.0f, element->bounds.height - pad_h ) );
+ }
+ 
+ static void items_control_render( struct xaml_element *element, struct layout_context *ctx )
+@@ -741,12 +792,15 @@
+     impl->observed = NULL;
+ }
+ 
++static void source_handler_detach( struct items_control *impl );
++
+ static void items_control_destroy( struct xaml_element *element )
+ {
+     struct items_control *impl = impl_from_element( element );
+ 
+     combo_hide_layer( impl );
+     stop_observing( impl );
++    source_handler_detach( impl );
+     if (impl->pending_item) IInspectable_Release( impl->pending_item );
+     list_free_data( impl );
+     if (impl->group_styles)
+@@ -798,11 +852,40 @@
+     .character = combo_character,
+ };
+ 
+-/* the observable ItemsSource changed */
++/* The handlers an observable ItemsSource is given. A source keeps them until it lets them go, which a .NET source does
++ * later than its remove (the finalizer thread releases its wrapper): they are an object of their own, which outlives
++ * the control and does nothing once the control is gone. */
++struct source_handler
++{
++    IVectorChangedEventHandler_IInspectable IVectorChangedEventHandler_iface;   /* IObservableVector<Object> */
++    const void *collection_vtbl;   /* NotifyCollectionChangedEventHandler and BindableVectorChangedEventHandler */
++    LONG ref;
++    struct items_control *owner;   /* NULL once the control is gone */
++};
++
++static inline struct source_handler *handler_from_vector( IVectorChangedEventHandler_IInspectable *iface )
++{
++    return CONTAINING_RECORD( iface, struct source_handler, IVectorChangedEventHandler_iface );
++}
+ 
+-static inline struct items_control *impl_from_IVectorChangedEventHandler_IInspectable( IVectorChangedEventHandler_IInspectable *iface )
++static inline struct source_handler *handler_from_collection( void *iface )
+ {
+-    return CONTAINING_RECORD( iface, struct items_control, IVectorChangedEventHandler_iface );
++    return CONTAINING_RECORD( iface, struct source_handler, collection_vtbl );
++}
++
++static ULONG source_handler_release( struct source_handler *handler )
++{
++    ULONG ref = InterlockedDecrement( &handler->ref );
++    if (!ref) free( handler );
++    return ref;
++}
++
++/* the control is going away: the sources that still hold the handlers reach nothing */
++static void source_handler_detach( struct items_control *impl )
++{
++    impl->source_handler->owner = NULL;
++    source_handler_release( impl->source_handler );
++    impl->source_handler = NULL;
+ }
+ 
+ static HRESULT WINAPI source_changed_QueryInterface( IVectorChangedEventHandler_IInspectable *iface, REFIID iid, void **out )
+@@ -811,20 +894,30 @@
+         IsEqualGUID( iid, &IID_IVectorChangedEventHandler_IInspectable ))
+     {
+         *out = iface;
++        InterlockedIncrement( &handler_from_vector( iface )->ref );
+         return S_OK;
+     }
+     *out = NULL;
+     return E_NOINTERFACE;
+ }
+ 
+-static ULONG WINAPI source_changed_AddRef( IVectorChangedEventHandler_IInspectable *iface ) { return 2; }
+-static ULONG WINAPI source_changed_Release( IVectorChangedEventHandler_IInspectable *iface ) { return 1; }
++static ULONG WINAPI source_changed_AddRef( IVectorChangedEventHandler_IInspectable *iface )
++{
++    return InterlockedIncrement( &handler_from_vector( iface )->ref );
++}
++
++static ULONG WINAPI source_changed_Release( IVectorChangedEventHandler_IInspectable *iface )
++{
++    return source_handler_release( handler_from_vector( iface ) );
++}
+ 
+ static HRESULT WINAPI source_changed_Invoke( IVectorChangedEventHandler_IInspectable *iface, IObservableVector_IInspectable *sender,
+                                              IVectorChangedEventArgs *args )
+ {
++    struct source_handler *handler = handler_from_vector( iface );
++
+     TRACE( "ItemsSource %p changed.\n", sender );
+-    items_changed( impl_from_IVectorChangedEventHandler_IInspectable( iface ) );
++    if (handler->owner) items_changed( handler->owner );
+     return S_OK;
+ }
+ 
+@@ -838,11 +931,6 @@
+ 
+ /* an INotifyCollectionChanged ItemsSource (a .NET ObservableCollection) or an IBindableObservableVector changed */
+ 
+-static inline struct items_control *impl_from_collection_handler( void *iface )
+-{
+-    return CONTAINING_RECORD( iface, struct items_control, collection_handler_vtbl );
+-}
+-
+ static HRESULT WINAPI collection_changed_QueryInterface( void *iface, REFIID iid, void **out )
+ {
+     if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
+@@ -850,19 +938,29 @@
+         IsEqualGUID( iid, &IID_BindableVectorChangedEventHandler_ ))
+     {
+         *out = iface;
++        InterlockedIncrement( &handler_from_collection( iface )->ref );
+         return S_OK;
+     }
+     *out = NULL;
+     return E_NOINTERFACE;
+ }
+ 
+-static ULONG WINAPI collection_changed_AddRef( void *iface ) { return 2; }
+-static ULONG WINAPI collection_changed_Release( void *iface ) { return 1; }
++static ULONG WINAPI collection_changed_AddRef( void *iface )
++{
++    return InterlockedIncrement( &handler_from_collection( iface )->ref );
++}
++
++static ULONG WINAPI collection_changed_Release( void *iface )
++{
++    return source_handler_release( handler_from_collection( iface ) );
++}
+ 
+ static HRESULT WINAPI collection_changed_Invoke( void *iface, IInspectable *sender, IInspectable *args )
+ {
++    struct source_handler *handler = handler_from_collection( iface );
++
+     TRACE( "ItemsSource %p changed.\n", sender );
+-    items_changed( impl_from_collection_handler( iface ) );
++    if (handler->owner) items_changed( handler->owner );
+     return S_OK;
+ }
+ 
+@@ -911,7 +1009,8 @@
+     if (impl->items_source) IInspectable_Release( impl->items_source );
+     impl->items_source = value;
+     if (value && SUCCEEDED(IInspectable_QueryInterface( value, &IID_IObservableVector_IInspectable, (void **)&impl->observed )) &&
+-        FAILED(IObservableVector_IInspectable_add_VectorChanged( impl->observed, &impl->IVectorChangedEventHandler_iface, &impl->token )))
++        FAILED(IObservableVector_IInspectable_add_VectorChanged( impl->observed, &impl->source_handler->IVectorChangedEventHandler_iface,
++                                                                 &impl->token )))
+     {
+         IObservableVector_IInspectable_Release( impl->observed );
+         impl->observed = NULL;
+@@ -919,8 +1018,7 @@
+     if (value && !impl->observed && (SUCCEEDED(IInspectable_QueryInterface( value, &IID_INotifyCollectionChanged_, (void **)&impl->notifying )) ||
+         SUCCEEDED(IInspectable_QueryInterface( value, &IID_IBindableObservableVector_, (void **)&impl->notifying ))))
+     {
+-        impl->collection_handler_vtbl = collection_changed_vtbl;
+-        if (FAILED(((add_collection_changed_fn)(*(void ***)impl->notifying)[6])( impl->notifying, &impl->collection_handler_vtbl,
++        if (FAILED(((add_collection_changed_fn)(*(void ***)impl->notifying)[6])( impl->notifying, &impl->source_handler->collection_vtbl,
+                                                                                 &impl->notify_token )))
+         {
+             IUnknown_Release( impl->notifying );
+@@ -3469,15 +3567,25 @@
+     impl->IItemsControl2_iface.lpVtbl = &items_control2_vtbl;
+     impl->IItemContainerMapping_iface.lpVtbl = &mapping_vtbl;
+     impl->IControlProtected_iface.lpVtbl = &items_protected_vtbl;
+-    impl->IVectorChangedEventHandler_iface.lpVtbl = &source_changed_vtbl;
++    if (!(impl->source_handler = calloc( 1, sizeof(*impl->source_handler) )))
++    {
++        free( impl );
++        return E_OUTOFMEMORY;
++    }
++    impl->source_handler->IVectorChangedEventHandler_iface.lpVtbl = &source_changed_vtbl;
++    impl->source_handler->collection_vtbl = collection_changed_vtbl;
++    impl->source_handler->ref = 1;
++    impl->source_handler->owner = impl;
+     if (FAILED(hr = vector_create( &item_collection_iids, &items_callbacks, impl, &impl->items )))
+     {
++        free( impl->source_handler );
+         free( impl );
+         return hr;
+     }
+     if (kind != ITEMS_CONTROL && FAILED(hr = vector_create( &items_iids, &selected_callbacks, impl, &impl->selected )))
+     {
+         IInspectable_Release( impl->items );
++        free( impl->source_handler );
+         free( impl );
+         return hr;
+     }
+diff --git a/dlls/windows.ui.xaml/private.h b/dlls/windows.ui.xaml/private.h
+--- a/dlls/windows.ui.xaml/private.h
++++ b/dlls/windows.ui.xaml/private.h
+@@ -1090,6 +1090,9 @@
+ void scroll_apply_attached( struct xaml_element *owner, IInspectable *scroll_viewer );   /* scroll.c */
+ void scroll_free_attached( struct xaml_element *element );
+ IInspectable *items_scroll_viewer( struct xaml_element *element );   /* items.c */
++BOOL items_set_padding( IInspectable *object, const Thickness *padding );   /* items.c */
++BOOL items_get_padding( IInspectable *object, Thickness *padding );
++void scroll_set_content_padding( IInspectable *object, const Thickness *padding );   /* scroll.c */
+ IInspectable *items_control_group_styles( IInspectable *object );     /* the GroupStyle vector, referenced */
+ UINT32 collection_view_group_count( IInspectable *view );   /* cvs.c */
+ BOOL collection_view_group( IInspectable *view, UINT32 index, IInspectable **group, IInspectable **items );   /* a change that moves or sizes nothing: draw again without a layout */
+diff --git a/dlls/windows.ui.xaml/scroll.c b/dlls/windows.ui.xaml/scroll.c
+--- a/dlls/windows.ui.xaml/scroll.c
++++ b/dlls/windows.ui.xaml/scroll.c
+@@ -30,7 +30,8 @@
+  * horizontal axis. The mouse wheel scrolls 48 px a notch (Shift or a horizontal wheel scroll sideways, as does the wheel
+  * over a viewer that only scrolls sideways); the arrow
+  * keys 16 px, Page Up / Down a viewport, Home / End to the ends. The scroll bars are Windows 10's: a thin panning
+- * indicator, widened to a draggable 12 px bar while the pointer is over the ScrollViewer; a press on the track
++ * indicator for a moment after scrolling, widened to a draggable 12 px bar while the
++ * pointer is over the ScrollViewer; a press on the track
+  * pages. ChangeView and ScrollToHorizontal/VerticalOffset scroll at once (no animation), and ViewChanged follows
+  * every change. Zooming isn't supported (ZoomFactor stays 1). */
+ 
+@@ -38,6 +39,7 @@
+ #define LINE_STEP 16.0
+ #define BAR_WIDE 12.0f
+ #define BAR_THIN 3.0f
++#define INDICATOR_MS 2000   /* how long an Auto scroll bar's thin indicator shows after scrolling */
+ #define THUMB_MIN 20.0f
+ 
+ struct scroll_state
+@@ -61,9 +63,11 @@
+ 
+     double h_offset, v_offset;
+     double extent_w, extent_h, viewport_w, viewport_h;
++    Thickness content_padding;   /* a ListView's or GridView's Padding: around the content, scrolled with it */
+     struct event_list view_changed, view_changing, manipulation_started, manipulation_completed, anchor_requested;
+ 
+     BOOL pointer_over;
++    DWORD active_until;       /* the tick count until which the indicator shows after scrolling */
+     int dragging;             /* 0, or 1 / 2 while the horizontal / vertical thumb is dragged */
+     float drag_start, drag_offset;
+ };
+@@ -171,6 +175,26 @@
+ }
+ 
+ /* scroll to an offset, kept inside the scrollable range; TRUE if the view moved */
++static void CALLBACK indicator_timer_proc( HWND hwnd, UINT msg, UINT_PTR id, DWORD time )
++{
++    KillTimer( NULL, id );
++    window_invalidate();
++}
++
++/* Windows 10's scroll bars (Auto and Visible alike) show only while the pointer is over the ScrollViewer and for a
++ * moment after it scrolls, so a ScrollViewer whose content is a few pixels too big shows nothing while idle */
++static void show_indicator( struct scroll_state *s )
++{
++    s->active_until = GetTickCount() + INDICATOR_MS;
++    SetTimer( NULL, 0, INDICATOR_MS + 50, indicator_timer_proc );
++}
++
++static BOOL indicator_shown( struct scroll_state *s )
++{
++    if (s->pointer_over || s->dragging) return TRUE;
++    return (LONG)(s->active_until - GetTickCount()) > 0;
++}
++
+ static BOOL scroll_to( struct scroll_state *s, double h, double v )
+ {
+     h = min( max( h, 0.0 ), scrollable_w( s ) );
+@@ -181,6 +205,7 @@
+     TRACE( "%p: offset %.1f,%.1f.\n", s, h, v );
+     s->h_offset = h;
+     s->v_offset = v;
++    show_indicator( s );
+     window_invalidate();
+     element_property_changed( s->button->element.outer, L"VerticalOffset" );
+     element_property_changed( s->button->element.outer, L"HorizontalOffset" );
+@@ -221,13 +246,16 @@
+     const Thickness *b = &impl->border_thickness, *p = &impl->padding;
+     float extra_w = b->Left + b->Right + p->Left + p->Right, extra_h = b->Top + b->Bottom + p->Top + p->Bottom;
+ 
++    const Thickness *cp = &s->content_padding;
++    float pad_w = cp->Left + cp->Right, pad_h = cp->Top + cp->Bottom;
++
+     *width = *height = 0;
+     if (!child) return;
+     /* along the axes that scroll the content may be as big as it likes */
+-    element_measure( child, ctx, scrolls_h( s ) ? INFINITY : max( 0.0f, avail_width - extra_w ),
+-                     scrolls_v( s ) ? INFINITY : max( 0.0f, avail_height - extra_h ) );
+-    *width = min( child->desired_width + extra_w, avail_width );
+-    *height = min( child->desired_height + extra_h, avail_height );
++    element_measure( child, ctx, scrolls_h( s ) ? INFINITY : max( 0.0f, avail_width - extra_w - pad_w ),
++                     scrolls_v( s ) ? INFINITY : max( 0.0f, avail_height - extra_h - pad_h ) );
++    *width = min( child->desired_width + pad_w + extra_w, avail_width );
++    *height = min( child->desired_height + pad_h + extra_h, avail_height );
+ }
+ 
+ static void viewport_rect( struct button *impl, struct layout_rect *rect )
+@@ -247,7 +275,8 @@
+     struct xaml_element *child = impl->content_element;
+     struct layout_rect view;
+     double old_h = s->h_offset, old_v = s->v_offset;
+-    float w, h;
++    const Thickness *cp = &s->content_padding;
++    float w, h, pad_w, pad_h;
+ 
+     viewport_rect( impl, &view );
+     s->viewport_w = view.width;
+@@ -258,15 +287,19 @@
+         s->h_offset = s->v_offset = 0;
+         return;
+     }
+-    /* the content's own size, filling the viewport when it is smaller; an axis that doesn't scroll gets the viewport */
+-    w = scrolls_h( s ) ? max( child->desired_width, view.width ) : view.width;
+-    h = scrolls_v( s ) ? max( child->desired_height, view.height ) : view.height;
+-    s->extent_w = scrolls_h( s ) ? child->desired_width : view.width;
+-    s->extent_h = scrolls_v( s ) ? child->desired_height : view.height;
++    /* the content's own size, filling the viewport when it is smaller; an axis that doesn't scroll gets the viewport;
++     * a content padding is part of the extent */
++    pad_w = cp->Left + cp->Right;
++    pad_h = cp->Top + cp->Bottom;
++    w = scrolls_h( s ) ? max( child->desired_width + pad_w, view.width ) : view.width;
++    h = scrolls_v( s ) ? max( child->desired_height + pad_h, view.height ) : view.height;
++    s->extent_w = scrolls_h( s ) ? child->desired_width + pad_w : view.width;
++    s->extent_h = scrolls_v( s ) ? child->desired_height + pad_h : view.height;
+     /* the content may have shrunk */
+     s->h_offset = min( s->h_offset, scrollable_w( s ) );
+     s->v_offset = min( s->v_offset, scrollable_h( s ) );
+-    element_arrange( child, ctx, view.x - s->h_offset, view.y - s->v_offset, w, h );
++    element_arrange( child, ctx, view.x + cp->Left - s->h_offset, view.y + cp->Top - s->v_offset,
++                     max( 0.0f, w - pad_w ), max( 0.0f, h - pad_h ) );
+     if (s->h_offset != old_h || s->v_offset != old_v) raise_view_changed( s );
+ }
+ 
+@@ -337,6 +370,7 @@
+     for (vertical = FALSE; vertical <= TRUE; vertical++)
+     {
+         if (!bar_rects( impl, vertical, &track, &thumb )) continue;
++        if (!indicator_shown( s )) continue;
+         if (s->pointer_over || s->dragging) element_fill_color( ctx, &track, track_color );
+         element_fill_color( ctx, &thumb, thumb_color );
+     }
+@@ -904,3 +938,14 @@
+     free( s );
+     impl->scroll = NULL;
+ }
++
++/* a ListView's or GridView's Padding, for its ScrollViewer: around the items, scrolled with them */
++void scroll_set_content_padding( IInspectable *object, const Thickness *padding )
++{
++    struct xaml_element *element = element_from_object( object );
++    struct scroll_state *s;
++
++    if (!element || wcscmp( element->class_name, L"Windows.UI.Xaml.Controls.ScrollViewer" )) return;
++    if (!(s = scroll_of( impl_from_element( element ) ))) return;
++    s->content_padding = *padding;   /* set while measuring: no new layout pass */
++}
+diff --git a/dlls/windows.ui.xaml/xbf.c b/dlls/windows.ui.xaml/xbf.c
+--- a/dlls/windows.ui.xaml/xbf.c
++++ b/dlls/windows.ui.xaml/xbf.c
+@@ -4030,6 +4030,7 @@
+             if (QI( target, ITextBlock, &tb )) { ITextBlock_put_Padding( tb, t ); ITextBlock_Release( tb ); done = TRUE; }
+             else if (QI( target, IBorder, &border )) { IBorder_put_Padding( border, t ); IBorder_Release( border ); done = TRUE; }
+             else if (QI( target, IControl, &control )) { IControl_put_Padding( control, t ); IControl_Release( control ); done = TRUE; }
++            else if (items_set_padding( target, &t )) done = TRUE;   /* a GridView's IControl is generated */
+             else if (panel_set_padding( target, &t )) done = TRUE;
+         }
+         else
+@@ -7146,6 +7147,7 @@
+             IControl_Release( control );
+             return TRUE;
+         }
++        if (!wcscmp( name, L"Padding" ) && items_get_padding( target, &out->thickness )) return TRUE;
+         if (QI( target, IBorder, &border ))
+         {
+             if (!wcscmp( name, L"Padding" )) IBorder_get_Padding( border, &out->thickness );
