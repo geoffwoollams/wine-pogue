@@ -1,0 +1,150 @@
+Subject: windows.ui.xaml: Set every value of an x:Uid, the app's own properties too.
+
+x:Uid only looked up a fixed list of properties (Content, Text, Title, ...). Media Player's
+EmptyPageMessageControl gets its Message and CommandLabel this way; without them its compiled {x:Bind} passed a
+null string to a Windows Runtime call, threw, and never bound the rest: the Home page had no description and an
+empty "Open file(s)" button. The values are now enumerated from the Resources/<uid> subtree of the app's
+resource map ("Message", or "[using:Namespace]Owner/Name" for an attached property), falling back to the list
+when the map can't be enumerated.
+diff --git a/dlls/windows.ui.xaml/uid.c b/dlls/windows.ui.xaml/uid.c
+--- a/dlls/windows.ui.xaml/uid.c
++++ b/dlls/windows.ui.xaml/uid.c
+@@ -74,3 +74,69 @@
+     IResourceCandidate_Release( candidate );
+     return ret;
+ }
++
++/* every localized value of the element with x:Uid uid: the resources under Resources/uid, a property's name as the
++ * key ("Message", or "[using:Windows.UI.Xaml.Automation]AutomationProperties/Name" for an attached one); FALSE if the
++ * map can't list them */
++BOOL uid_enumerate( const WCHAR *uid, void (*callback)( void *context, const WCHAR *key, const WCHAR *value ),
++                    void *context )
++{
++    IIterable_IKeyValuePair_HSTRING_NamedResource *iterable;
++    IIterator_IKeyValuePair_HSTRING_NamedResource *iterator;
++    IKeyValuePair_HSTRING_NamedResource *pair;
++    IResourceMap *map = resource_map(), *subtree;
++    IResourceCandidate *candidate;
++    INamedResource *resource;
++    HSTRING path, key, value;
++    WCHAR buffer[256];
++    boolean more = FALSE;
++    BOOL ret = FALSE;
++
++    if (!map) return FALSE;
++    swprintf( buffer, ARRAY_SIZE(buffer), L"Resources/%s", uid );
++    if (FAILED(WindowsCreateString( buffer, wcslen( buffer ), &path ))) return FALSE;
++    if (FAILED(IResourceMap_GetSubtree( map, path, &subtree )))
++    {
++        WindowsDeleteString( path );
++        return FALSE;
++    }
++    WindowsDeleteString( path );
++    if (SUCCEEDED(IResourceMap_QueryInterface( subtree, &IID_IIterable_IKeyValuePair_HSTRING_NamedResource,
++                                               (void **)&iterable )))
++    {
++        if (SUCCEEDED(IIterable_IKeyValuePair_HSTRING_NamedResource_First( iterable, &iterator )))
++        {
++            ret = TRUE;
++            IIterator_IKeyValuePair_HSTRING_NamedResource_get_HasCurrent( iterator, &more );
++            while (more)
++            {
++                if (SUCCEEDED(IIterator_IKeyValuePair_HSTRING_NamedResource_get_Current( iterator, &pair )))
++                {
++                    key = value = NULL;
++                    IKeyValuePair_HSTRING_NamedResource_get_Key( pair, &key );
++                    if (SUCCEEDED(IKeyValuePair_HSTRING_NamedResource_get_Value( pair, &resource )))
++                    {
++                        if (SUCCEEDED(INamedResource_Resolve( resource, &candidate )))
++                        {
++                            if (SUCCEEDED(IResourceCandidate_get_ValueAsString( candidate, &value )) && key)
++                            {
++                                TRACE( "%s/%s -> %s.\n", debugstr_w(buffer), debugstr_hstring(key), debugstr_hstring(value) );
++                                callback( context, WindowsGetStringRawBuffer( key, NULL ), WindowsGetStringRawBuffer( value, NULL ) );
++                            }
++                            WindowsDeleteString( value );
++                            IResourceCandidate_Release( candidate );
++                        }
++                        INamedResource_Release( resource );
++                    }
++                    WindowsDeleteString( key );
++                    IKeyValuePair_HSTRING_NamedResource_Release( pair );
++                }
++                if (FAILED(IIterator_IKeyValuePair_HSTRING_NamedResource_MoveNext( iterator, &more ))) break;
++            }
++            IIterator_IKeyValuePair_HSTRING_NamedResource_Release( iterator );
++        }
++        IIterable_IKeyValuePair_HSTRING_NamedResource_Release( iterable );
++    }
++    IResourceMap_Release( subtree );
++    return ret;
++}
+diff --git a/dlls/windows.ui.xaml/xbf.c b/dlls/windows.ui.xaml/xbf.c
+--- a/dlls/windows.ui.xaml/xbf.c
++++ b/dlls/windows.ui.xaml/xbf.c
+@@ -5802,9 +5802,40 @@
+ }
+ 
+ /* Run a node stream from offset. With single, stop after one complete object (a resource, a deferred element). */
++struct uid_context
++{
++    struct writer *w;
++    IInspectable *target;
++    UINT32 found;
++};
++
++/* one of an x:Uid's values: "Message", "Grid.Row" style "Owner.Name", or "[using:Namespace]Owner/Name" */
++static void uid_value( void *context, const WCHAR *key, const WCHAR *text )
++{
++    struct uid_context *ctx = context;
++    struct xvalue value = { XV_STRING };
++    struct xprop prop = {0};
++    const WCHAR *sep;
++
++    if (key[0] == '[' && (sep = wcschr( key, ']' ))) key = sep + 1;
++    if ((sep = wcsrchr( key, '/' )) || (sep = wcsrchr( key, '.' )))
++    {
++        lstrcpynW( prop.owner, key, min( ARRAY_SIZE(prop.owner), sep - key + 1 ) );
++        if (wcschr( prop.owner, '/' ) || wcschr( prop.owner, '.' )) return;   /* a deeper path: not a property */
++        key = sep + 1;
++    }
++    lstrcpynW( prop.name, key, ARRAY_SIZE(prop.name) );
++    if (!(value.s = wcsdup( text ))) return;
++    set_property( ctx->w, ctx->target, &prop, &value, SET_LOCAL );
++    free( value.s );
++    ctx->found++;
++}
++
+ /* x:Uid: the localized values of the properties apps localize */
+ static void apply_uid( struct writer *w, IInspectable *target, const WCHAR *uid )
+ {
++    struct uid_context context = { w, target, 0 };
++
+     static const WCHAR *const properties[] =
+     {
+         L"Content", L"Text", L"Header", L"PlaceholderText", L"Title", L"Label", L"Description", L"Glyph",
+@@ -5815,6 +5846,12 @@
+     UINT32 i, found = 0;
+ 
+     if (!target) return;
++    /* all of them, the app's own properties too (Media Player's EmptyPageMessageControl.Message) */
++    if (uid_enumerate( uid, uid_value, &context ) && context.found)
++    {
++        TRACE( "x:Uid %s: %u values.\n", debugstr_w(uid), context.found );
++        return;
++    }
+     for (i = 0; i < ARRAY_SIZE(properties); i++)
+     {
+         if (!(value.s = uid_string( uid, properties[i] ))) continue;
+diff --git a/dlls/windows.ui.xaml/private.h b/dlls/windows.ui.xaml/private.h
+--- a/dlls/windows.ui.xaml/private.h
++++ b/dlls/windows.ui.xaml/private.h
+@@ -179,6 +179,8 @@
+ extern IActivationFactory *font_weights_factory;
+ IWindow *window_current(void);   /* window.c: referenced, or NULL */
+ WCHAR *uid_string( const WCHAR *uid, const WCHAR *property );   /* uid.c: x:Uid's localized value, or NULL */
++BOOL uid_enumerate( const WCHAR *uid, void (*callback)( void *context, const WCHAR *key, const WCHAR *value ),
++                    void *context );   /* uid.c */
+ HRESULT font_family_create( const WCHAR *name, IFontFamily **value );
+ void element_set_font_family( struct xaml_element *element, const WCHAR *source );
+ HRESULT element_get_font_family( struct xaml_element *element, IFontFamily **value );
