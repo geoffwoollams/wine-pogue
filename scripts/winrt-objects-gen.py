@@ -67,6 +67,10 @@ def is_creator(m, full):
         not any(a[1].kind in ('array', 'byref') or a[2] & 2 for a in m['args'])
 
 
+# classes whose read-only collections Windows leaves null until it fills them in (map event args made by apps)
+NULL_COLLECTIONS = ('Windows.UI.Xaml.Controls.Maps.',)
+
+
 def needs_stub(m):
     return not is_property(m) and answer_body(m) is None
 
@@ -158,10 +162,21 @@ class ObjGen(xgen.Gen):
         if s is not None and s <= MAX_VALUE: return 'VAL'
         return None
 
+    def base_class(self, idx):
+        """the class a runtime class derives from, None for System.Object"""
+        r = self.w.md.tables[0x02][idx]
+        if not r[3][1]: return None
+        b = self.w.typename_of(r[3])
+        return None if not b or b == 'System.Object' else b
+
     def classes(self):
         out = []
         for full, idx in sorted(self.w.types.items()):
-            if not full.startswith('Windows.') or full.startswith('Windows.UI.Xaml') or self.w.kind(idx) != 'runtimeclass':
+            if not full.startswith('Windows.') or self.w.kind(idx) != 'runtimeclass': continue
+            # XAML's own classes are windows.ui.xaml's, except the map control's plain ones (event args, tile
+            # requests): Windows makes those in Windows.UI.Xaml.Maps.dll, not as DependencyObjects
+            if full.startswith('Windows.UI.Xaml') and not (full.startswith('Windows.UI.Xaml.Controls.Maps.') and
+                                                         not self.base_class(idx)):
                 continue
             if full in self.registered: continue
             factories = []
@@ -245,6 +260,7 @@ class ObjGen(xgen.Gen):
                         if t.name == 'Windows.Foundation.Collections.IMap`2' and \
                            all(a.kind == 'prim' and a.name == 'HSTRING' for a in t.args):
                             auto = 'Windows.Foundation.Collections.StringMap'
+                        elif full.startswith(NULL_COLLECTIONS): pass   # read back as null, as on Windows
                         else: kind = None
                     if kind is None:
                         class_bodies.append(stub)
