@@ -147,8 +147,8 @@ SYS32="$PREFIX/drive_c/windows/system32"
 
 info "Installing vkd3d-proton (D3D12), DXVK dxgi and the WinRT DLLs"
 cp -f --no-preserve=mode "$VKD3D_DIR/d3d12.dll" "$VKD3D_DIR/d3d12core.dll" "$SYS32/"
-# Wine PE builds from GE-Proton: windows.storage overrides ours as a native DLL; GE-Proton's wintypes only serves its
-# DataReader, registered to it under another name (uwptool.py WINE_CLASSES), so everything else uses our wintypes
+# Wine PE builds from GE-Proton: windows.storage overrides ours as a native DLL. GE-Proton's wintypes, copied as
+# uwp-wintypes.dll, served DataReader in older setups; ours serves everything now (uwptool.py WINE_CLASSES)
 python3 -I "$REPO/scripts/uwptool.py" native-copy "$WINEDLL_DIR/windows.storage.dll" "$SYS32/windows.storage.dll"
 # ours, under another name, for the classes GE-Proton's leaves as stubs (uwptool.py WINE_CLASSES)
 python3 -I "$REPO/scripts/uwptool.py" native-copy "$WINE_ROOT/lib/wine/x86_64-windows/windows.storage.dll" "$SYS32/uwp-storage.dll"

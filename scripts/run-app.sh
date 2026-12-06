@@ -79,6 +79,11 @@ if [ ! -f "$SYS32/uwp-wintypes.dll" ] && [ -f "$SYS32/wintypes.dll" ] && ! head 
     WINEDEBUG=-all wine reg add 'HKLM\Software\Microsoft\WindowsRuntime\ActivatableClassId\Windows.Storage.Streams.DataReader' \
         /v DllPath /d 'C:\windows\system32\uwp-wintypes.dll' /f >/dev/null 2>&1
 fi
+# our windows.storage, beside GE-Proton's as uwp-storage.dll (setup-prefix.sh): a newer build replaces the copy
+for pair in "x86_64-windows:system32" "i386-windows:syswow64"; do
+    ours="$WINE_ROOT/lib/wine/${pair%%:*}/windows.storage.dll" installed="$PREFIX/drive_c/windows/${pair#*:}/uwp-storage.dll"
+    [ -f "$ours" ] && [ -f "$installed" ] && [ "$ours" -nt "$installed" ] && python3 -I "$REPO/scripts/uwptool.py" native-copy "$ours" "$installed"
+done
 strip_timezone_mui   # a Wine update of the prefix puts the MUI time zone names back, which breaks IL2CPP apps
 # Our patched DXVK (the CoreWindow swap chains UWP apps use) and vkd3d-proton must stay in the prefix: a launcher that
 # manages DXVK or VKD3D (Lutris, for instance, run on this prefix) links its own releases over them, and Unity games
