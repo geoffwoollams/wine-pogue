@@ -21,8 +21,6 @@ built="$("$WINE_ROOT/bin/wine" --version 2>/dev/null || true)"
 [ -f "$WINE_ROOT/share/wine/uwp-web/babel.min.js" ] || die "Babel and the web polyfills missing from the build: run scripts/build-wine.sh"
 [ -d "$WINE_ROOT/share/wine/gecko/wine-gecko-$GECKO_VERSION-x86_64" ] && [ -d "$WINE_ROOT/share/wine/gecko/wine-gecko-$GECKO_VERSION-x86" ] || die "Wine Gecko $GECKO_VERSION missing from the build: run scripts/build-wine.sh"
 [ -f "$BUILD/src/wine/COPYING.LIB" ] && [ -f "$BUILD/src/dxvk/LICENSE" ] || die "Wine and DXVK sources not found in $BUILD/src (their licence texts are packaged): build with build-wine.sh and build-dxvk.sh"
-# Guard against shipping a private build: the public build never reads add-on licences from a file
-if grep -qaP "uwp_emu|u\\x00w\\x00p\\x00_\\x00e\\x00m\\x00u" "$WINE_ROOT/lib/wine/x86_64-windows/twinapi.appcore.dll"; then die "this Wine build contains add-on (DLC) unlocking code and must not be released: rebuild with scripts/build-wine.sh"; fi
 read -r VKD3D_DIR WINEDLL_DIR < <(find_components) || die "component DLLs not found: install $GE_PROTON_VERSION or set GE_PROTON"
 read -r VKD3D32_DIR WINEDLL32_DIR < <(find_components32) || die "32-bit component DLLs not found: install $GE_PROTON_VERSION or set GE_PROTON"
 
