@@ -42,10 +42,16 @@ def is_property(m):
     return bool(m['flags'] & 0x0800 and re.match(r'^(get|put|add|remove)_', m['name']))
 
 
+# enums whose "no" answers a check: ProtectionCapabilities.IsTypeSupported -> NotSupported
+NO_ENUMS = {'Windows.Media.Protection.ProtectionCapabilityResult': 'NotSupported (0)'}
+
+
 def answer_body(m):
     """A body for a method that isn't a property, when its answer can be "no": a request that completes declined
     (IAsyncOperation<bool> false), or a check that is false (Exists). None otherwise: the method is a stub."""
     r = m['ret']
+    if r.kind == 'named' and r.name in NO_ENUMS:
+        return '    *result = 0;   /* %s */\n    return S_OK;\n' % NO_ENUMS[r.name]
     if r.kind == 'generic' and r.name == 'Windows.Foundation.IAsyncOperation`1' and len(r.args) == 1 and \
        r.args[0].kind == 'prim' and r.args[0].name == 'boolean':
         return '    return completed_bool_operation( FALSE, (void **)result );\n'
@@ -112,13 +118,22 @@ DEFAULTS = {
         'Properties': 'Windows.Foundation.Collections.PropertySet',
         'SphericalProjection': 'Windows.Media.Effects.VideoTransformSphericalProjection'},
     'Windows.Media.Protection.MediaProtectionManager': {'Properties': 'Windows.Foundation.Collections.PropertySet'},
+    'Windows.Media.Devices.Core.FrameController': {
+        'ExposureControl': 'Windows.Media.Devices.Core.FrameExposureControl',
+        'ExposureCompensationControl': 'Windows.Media.Devices.Core.FrameExposureCompensationControl',
+        'IsoSpeedControl': 'Windows.Media.Devices.Core.FrameIsoSpeedControl',
+        'FocusControl': 'Windows.Media.Devices.Core.FrameFocusControl',
+        'FlashControl': 'Windows.Media.Devices.Core.FrameFlashControl'},
 }
 
 # classes apps can't create, made only as the value of another class's property (DEFAULTS)
 INTERNAL = {'Windows.Media.Capture.CameraCaptureUIPhotoCaptureSettings',
             'Windows.Media.Capture.CameraCaptureUIVideoCaptureSettings',
             'Windows.Media.Core.TimedTextRuby', 'Windows.Media.Core.TimedTextBouten',
-            'Windows.Media.Effects.VideoTransformSphericalProjection'}
+            'Windows.Media.Effects.VideoTransformSphericalProjection',
+            'Windows.Media.Devices.Core.FrameExposureControl', 'Windows.Media.Devices.Core.FrameExposureCompensationControl',
+            'Windows.Media.Devices.Core.FrameIsoSpeedControl', 'Windows.Media.Devices.Core.FrameFocusControl',
+            'Windows.Media.Devices.Core.FrameFlashControl'}
 
 # constructor arguments named differently from their property
 ARG_ALIASES = {'props': 'properties'}
