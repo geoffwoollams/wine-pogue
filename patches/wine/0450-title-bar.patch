@@ -1,0 +1,927 @@
+Subject: twinapi.appcore, windows.ui.xaml: our title bar above a windowed view, caption buttons over an extended view
+
+A windowed app had no title bar until the pointer reached the top of the window, and
+WINE_CORE_WINDOWED=1 gave the desktop's frame. Windows gives a windowed Store app a title bar
+above its view, and an app that extends its view into it (CoreApplicationViewTitleBar
+.ExtendViewIntoTitleBar, Calculator for one) the whole window with the caption buttons drawn
+over its top right corner, dragging the window by the element it passes to Window.SetTitleBar.
+Do the same with our own bar: the windowed window's frame holds it above the view, and XAML,
+which draws the view, draws the caption buttons over an extended one and reports where the app's
+title bar element is. A view XAML doesn't draw keeps the slide-down bar, as full screen does (it
+is how a game with no exit button is closed). The bar's middle button and a double-click on its
+title go full screen. The title bar reports its height, insets and visibility and raises
+LayoutMetricsChanged and IsVisibleChanged; the window keeps its size when the view is extended or
+not, and remembers the view's place under the bar for the next launch.
+WINE_CORE_WINDOWED=system keeps the desktop's frame.
+diff --git a/dlls/twinapi.appcore/core_gen.c b/dlls/twinapi.appcore/core_gen.c
+--- a/dlls/twinapi.appcore/core_gen.c
++++ b/dlls/twinapi.appcore/core_gen.c
+@@ -2213,10 +2213,91 @@
+ static HRESULT WINAPI title_bar_GetTrustLevel(ICoreApplicationViewTitleBar *iface, TrustLevel *level)
+ { *level = BaseTrust; return S_OK; }
+ 
++/* The title bar's metrics and events; the bar itself is drawn with the window, further down. */
++typedef __FITypedEventHandler_2_Windows__CApplicationModel__CCore__CCoreApplicationViewTitleBar_IInspectable title_bar_handler;
++struct title_bar_event { title_bar_handler *handler; INT64 token; };
++static struct title_bar_event title_bar_layout_handlers[8], title_bar_visible_handlers[8];
++static CRITICAL_SECTION title_bar_cs;
++static CRITICAL_SECTION_DEBUG title_bar_cs_debug =
++{
++    0, 0, &title_bar_cs,
++    { &title_bar_cs_debug.ProcessLocksList, &title_bar_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": title_bar_cs") }
++};
++static CRITICAL_SECTION title_bar_cs = { &title_bar_cs_debug, -1, 0, 0, 0, 0 };
++#define TITLE_BAR_LAYOUT 1   /* title_bar_changed: raise LayoutMetricsChanged */
++#define TITLE_BAR_FRAME  2   /* and work out the window's frame again: the view may take the title bar's place or give it back */
++static void title_bar_changed(UINT what);
++static BOOL title_bar_visible(void);
++static BOOL extend_view;     /* ExtendViewIntoTitleBar, for the window */
++
++static HRESULT title_bar_add(struct title_bar_event *events, title_bar_handler *handler, EventRegistrationToken *token)
++{
++    UINT i;
++
++    if (!handler) return E_INVALIDARG;
++    EnterCriticalSection(&title_bar_cs);
++    for (i = 0; i < 8; i++) if (!events[i].handler) break;
++    if (i == 8)
++    {
++        LeaveCriticalSection(&title_bar_cs);
++        FIXME("too many handlers.\n");
++        return E_OUTOFMEMORY;
++    }
++    __FITypedEventHandler_2_Windows__CApplicationModel__CCore__CCoreApplicationViewTitleBar_IInspectable_AddRef(handler);
++    events[i].handler = handler;
++    events[i].token = token->value = InterlockedIncrement(&event_token_counter);
++    LeaveCriticalSection(&title_bar_cs);
++    return S_OK;
++}
++
++static HRESULT title_bar_remove(struct title_bar_event *events, EventRegistrationToken token)
++{
++    title_bar_handler *handler = NULL;
++    UINT i;
++
++    EnterCriticalSection(&title_bar_cs);
++    for (i = 0; i < 8; i++)
++        if (events[i].handler && events[i].token == token.value)
++        {
++            handler = events[i].handler;
++            events[i].handler = NULL;
++            break;
++        }
++    LeaveCriticalSection(&title_bar_cs);
++    if (handler) __FITypedEventHandler_2_Windows__CApplicationModel__CCore__CCoreApplicationViewTitleBar_IInspectable_Release(handler);
++    return S_OK;
++}
++
++/* on the window's thread, as on Windows: sender is the title bar, args null */
++static void title_bar_raise(struct title_bar_event *events, ICoreApplicationViewTitleBar *bar)
++{
++    title_bar_handler *handlers[8];
++    UINT i, count = 0;
++
++    EnterCriticalSection(&title_bar_cs);
++    for (i = 0; i < 8; i++)
++        if (events[i].handler)
++        {
++            handlers[count] = events[i].handler;
++            __FITypedEventHandler_2_Windows__CApplicationModel__CCore__CCoreApplicationViewTitleBar_IInspectable_AddRef(handlers[count++]);
++        }
++    LeaveCriticalSection(&title_bar_cs);
++    for (i = 0; i < count; i++)
++    {
++        __FITypedEventHandler_2_Windows__CApplicationModel__CCore__CCoreApplicationViewTitleBar_IInspectable_Invoke(handlers[i], bar, NULL);
++        __FITypedEventHandler_2_Windows__CApplicationModel__CCore__CCoreApplicationViewTitleBar_IInspectable_Release(handlers[i]);
++    }
++}
++
+ static HRESULT WINAPI title_bar_put_ExtendViewIntoTitleBar(ICoreApplicationViewTitleBar *iface, boolean value)
+ {
+-    TRACE("iface %p, value %d (the window keeps its frame).\n", iface, value);
++    TRACE("iface %p, value %d.\n", iface, value);
+     impl_from_title_bar(iface)->extend_into_title_bar = value;
++    if (!value == !extend_view) return S_OK;
++    extend_view = !!value;
++    /* the window keeps its size, as on Windows: the view grows into the title bar's place, or gives it back */
++    title_bar_changed(TITLE_BAR_LAYOUT | TITLE_BAR_FRAME);
+     return S_OK;
+ }
+ 
+@@ -2226,39 +2307,45 @@
+     return S_OK;
+ }
+ 
++/* In view pixels, as Windows 11 reports them: a 32 pixel bar with three 46 pixel caption buttons on the right
++ * (OVERLAY_HEIGHT, OVERLAY_BUTTON_WIDTH). They are the bar's whether or not the view is extended into it. */
++float core_view_scale(void);
+ static HRESULT WINAPI title_bar_get_SystemOverlayLeftInset(ICoreApplicationViewTitleBar *iface, DOUBLE *value)
+ { *value = 0; return S_OK; }
+ static HRESULT WINAPI title_bar_get_SystemOverlayRightInset(ICoreApplicationViewTitleBar *iface, DOUBLE *value)
+-{ *value = 0; return S_OK; }
++{ *value = 3 * 46 / core_view_scale(); return S_OK; }
+ static HRESULT WINAPI title_bar_get_Height(ICoreApplicationViewTitleBar *iface, DOUBLE *value)
+-{ *value = 0; return S_OK; }
++{ *value = 32 / core_view_scale(); return S_OK; }
+ 
+ static HRESULT WINAPI title_bar_add_LayoutMetricsChanged(ICoreApplicationViewTitleBar *iface,
+         __FITypedEventHandler_2_Windows__CApplicationModel__CCore__CCoreApplicationViewTitleBar_IInspectable *handler,
+         EventRegistrationToken *token)
+ {
+-    TRACE("iface %p, handler %p (event never raised).\n", iface, handler);
+-    token->value = InterlockedIncrement(&event_token_counter);
+-    return S_OK;
++    HRESULT hr;
++
++    TRACE("iface %p, handler %p.\n", iface, handler);
++    /* Windows raises it once the window has its bar, after the app has subscribed in its start-up code: apps place
++     * their own title bar when it comes */
++    if (SUCCEEDED(hr = title_bar_add(title_bar_layout_handlers, handler, token))) title_bar_changed(TITLE_BAR_LAYOUT);
++    return hr;
+ }
+ 
+ static HRESULT WINAPI title_bar_remove_LayoutMetricsChanged(ICoreApplicationViewTitleBar *iface, EventRegistrationToken token)
+-{ return S_OK; }
++{ return title_bar_remove(title_bar_layout_handlers, token); }
+ 
+ static HRESULT WINAPI title_bar_get_IsVisible(ICoreApplicationViewTitleBar *iface, boolean *value)
+-{ *value = FALSE; return S_OK; }
++{ *value = title_bar_visible(); return S_OK; }
+ 
+ static HRESULT WINAPI title_bar_add_IsVisibleChanged(ICoreApplicationViewTitleBar *iface,
+         __FITypedEventHandler_2_Windows__CApplicationModel__CCore__CCoreApplicationViewTitleBar_IInspectable *handler,
+         EventRegistrationToken *token)
+ {
+-    TRACE("iface %p, handler %p (event never raised).\n", iface, handler);
+-    token->value = InterlockedIncrement(&event_token_counter);
+-    return S_OK;
++    TRACE("iface %p, handler %p.\n", iface, handler);
++    return title_bar_add(title_bar_visible_handlers, handler, token);
+ }
+ 
+ static HRESULT WINAPI title_bar_remove_IsVisibleChanged(ICoreApplicationViewTitleBar *iface, EventRegistrationToken token)
+-{ return S_OK; }
++{ return title_bar_remove(title_bar_visible_handlers, token); }
+ 
+ static const ICoreApplicationViewTitleBarVtbl title_bar_vtbl =
+ {
+@@ -2896,6 +2983,271 @@
+ static void save_window_rect(HWND hwnd);
+ #define RESIZE_BORDER 6      /* the borderless window is resized by dragging this much of its edges and corners */
+ #define TITLE_BAR_ZONE 8     /* the pointer this close to the top brings the title bar down: into the app, past its edge */
++#define WM_CORE_TITLE_BAR      (WM_APP + 0x7cb)   /* title_bar_changed, on the window's thread */
++#define OVERLAY_HEIGHT 32       /* the title bar, as Windows 11's at 100 % */
++#define OVERLAY_BUTTON_WIDTH 46
++enum { BAR_MINIMIZE, BAR_FULLSCREEN, BAR_CLOSE, BAR_NONE };
++
++/* The window's title bar is always ours, never the desktop's (unless WINE_CORE_WINDOWED=system):
++ * - full screen: none, but one slides down when the pointer reaches the top. Windows shows its own there; it is how
++ *   a game with no exit button of its own is closed;
++ * - windowed: above the view, as on Windows: app name, then minimise, full screen and close (a window the desktop
++ *   maximised gets restore instead);
++ * - windowed, the view extended into the title bar (CoreApplicationViewTitleBar.ExtendViewIntoTitleBar): the view
++ *   takes the whole window, the caption buttons are drawn over its top right corner by XAML, which draws the view,
++ *   and the window drags from the app's own title bar (Window.SetTitleBar), else from the top 32 pixels. A view
++ *   XAML doesn't draw (a game's swap chain) keeps the slide-down bar. */
++enum bar_mode { BAR_MODE_SYSTEM, BAR_MODE_DROPDOWN, BAR_MODE_ABOVE, BAR_MODE_OVERLAY };
++static BOOL caption_painter;    /* XAML draws the view, and can draw the caption buttons over it */
++static RECT drag_rects[8];      /* Window.SetTitleBar's element, in client pixels */
++static UINT drag_count;
++static BOOL drag_set;           /* an app's title bar element is set: only it drags the window */
++static int bar_hot = BAR_NONE, bar_pressed = BAR_NONE;   /* the windowed bar's buttons */
++static BOOL bar_inactive;
++static BOOL title_bar_shown;    /* IsVisible, as last raised */
++static void init_launch_mode(void);
++void core_window_set_fullscreen(BOOL fullscreen);
++static int overlay_button_at(int x, int width);
++static void draw_bar(HDC dc, HWND owner, int width, int shown, int hot, BOOL restore, BOOL buttons_only, BOOL inactive, int dark);
++static BOOL overlay_open;
++static int overlay_height;
++static HWND created_hwnd;
++
++static enum bar_mode bar_mode(void)
++{
++    init_launch_mode();
++    if (captioned) return BAR_MODE_SYSTEM;
++    if (fullscreen_wanted) return BAR_MODE_DROPDOWN;
++    if (extend_view) return caption_painter ? BAR_MODE_OVERLAY : BAR_MODE_DROPDOWN;
++    return BAR_MODE_ABOVE;
++}
++
++/* how much of the window's top the bar takes from the view */
++static int bar_top(void)
++{
++    return bar_mode() == BAR_MODE_ABOVE ? OVERLAY_HEIGHT : 0;
++}
++
++static BOOL title_bar_visible(void)
++{
++    switch (bar_mode())
++    {
++    case BAR_MODE_DROPDOWN: return overlay_open || overlay_height;
++    default: return TRUE;
++    }
++}
++
++static void title_bar_changed(UINT what)
++{
++    if (created_hwnd) PostMessageW(created_hwnd, WM_CORE_TITLE_BAR, what, 0);
++}
++
++static void title_bar_update(HWND hwnd, UINT what)
++{
++    struct core_view *view = get_core_view();
++    BOOL visible = title_bar_visible();
++
++    if (what & TITLE_BAR_FRAME)
++    {
++        static const char *modes[] = { "system", "slide-down", "above the view", "over the view" };
++        TRACE("title bar %s.\n", modes[bar_mode()]);
++        SetWindowPos(hwnd, NULL, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
++    }
++    if (!view) return;
++    if (visible != title_bar_shown)
++    {
++        title_bar_shown = visible;
++        TRACE("title bar %s.\n", visible ? "shown" : "hidden");
++        title_bar_raise(title_bar_visible_handlers, &view->ICoreApplicationViewTitleBar_iface);
++    }
++    if (what & TITLE_BAR_LAYOUT) title_bar_raise(title_bar_layout_handlers, &view->ICoreApplicationViewTitleBar_iface);
++}
++
++/* the windowed bar: drawn in the window's frame above the view, or its buttons over the view */
++static void bar_paint(HWND hwnd)
++{
++    RECT rect;
++    HDC dc;
++
++    switch (bar_mode())
++    {
++    case BAR_MODE_ABOVE:
++        if (!(dc = GetWindowDC(hwnd))) return;
++        GetWindowRect(hwnd, &rect);
++        draw_bar(dc, hwnd, rect.right - rect.left, OVERLAY_HEIGHT, bar_hot, IsZoomed(hwnd), FALSE, bar_inactive, -1);
++        ReleaseDC(hwnd, dc);
++        break;
++    case BAR_MODE_OVERLAY:
++        GetClientRect(hwnd, &rect);
++        rect.left = rect.right - 3 * OVERLAY_BUTTON_WIDTH;
++        rect.bottom = OVERLAY_HEIGHT;
++        InvalidateRect(hwnd, &rect, FALSE);
++        break;
++    default:
++        break;
++    }
++}
++
++static LRESULT bar_hittest(HWND hwnd, int x, int y)
++{
++    enum bar_mode mode = bar_mode();
++    int width, height, button, strip = mode == BAR_MODE_ABOVE || mode == BAR_MODE_OVERLAY ? OVERLAY_HEIGHT : 0;
++    BOOL left, right, top, bottom;
++    RECT rect;
++    POINT pt;
++    UINT i;
++
++    GetWindowRect(hwnd, &rect);
++    x -= rect.left;
++    y -= rect.top;
++    width = rect.right - rect.left;
++    height = rect.bottom - rect.top;
++    button = y >= 0 && y < strip ? overlay_button_at(x, width) : BAR_NONE;
++    if (!fullscreen_wanted && !IsZoomed(hwnd) && !IsIconic(hwnd))
++    {
++        left = x < RESIZE_BORDER;
++        right = x >= width - RESIZE_BORDER;
++        bottom = y >= height - RESIZE_BORDER;
++        top = y < RESIZE_BORDER;
++        if (top && (left || right)) return left ? HTTOPLEFT : HTTOPRIGHT;
++        /* with the slide-down bar the rest of the top edge stays the view's: the pointer reaching it brings the bar
++         * down; the caption buttons keep the edge above them, as on Windows */
++        if (top && strip && button == BAR_NONE) return HTTOP;
++        if (bottom) return left ? HTBOTTOMLEFT : right ? HTBOTTOMRIGHT : HTBOTTOM;
++        if (left) return HTLEFT;
++        if (right) return HTRIGHT;
++    }
++    switch (button)
++    {
++    case BAR_MINIMIZE: return HTMINBUTTON;
++    case BAR_FULLSCREEN: return HTMAXBUTTON;
++    case BAR_CLOSE: return HTCLOSE;
++    }
++    if (mode == BAR_MODE_ABOVE) return y < strip ? HTCAPTION : HTCLIENT;
++    if (mode != BAR_MODE_OVERLAY) return HTCLIENT;
++    /* the view extended into the title bar: the app's title bar element drags the window (its content gets no
++     * input, as on Windows), else the bar's height across the top does */
++    if (!drag_set) return y < strip ? HTCAPTION : HTCLIENT;
++    pt.x = x;
++    pt.y = y;
++    for (i = 0; i < drag_count; i++) if (PtInRect(&drag_rects[i], pt)) return HTCAPTION;
++    return HTCLIENT;
++}
++
++static int bar_button_from_hit(WPARAM hit)
++{
++    switch (hit)
++    {
++    case HTMINBUTTON: return BAR_MINIMIZE;
++    case HTMAXBUTTON: return BAR_FULLSCREEN;
++    case HTCLOSE: return BAR_CLOSE;
++    }
++    return BAR_NONE;
++}
++
++/* The windowed bar's frame messages; FALSE leaves the message to DefWindowProc (dragging the title, its menu). */
++static BOOL bar_message(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, LRESULT *result)
++{
++    enum bar_mode mode = bar_mode();
++    int button, pressed;
++
++    if (mode != BAR_MODE_ABOVE && mode != BAR_MODE_OVERLAY) return FALSE;
++    *result = 0;
++    switch (msg)
++    {
++    case WM_NCPAINT:
++        if (mode != BAR_MODE_ABOVE) return FALSE;
++        bar_paint(hwnd);
++        return TRUE;
++    case WM_NCACTIVATE:
++        bar_inactive = !wparam;
++        bar_paint(hwnd);
++        *result = TRUE;
++        return mode == BAR_MODE_ABOVE;
++    case WM_NCMOUSEMOVE:
++    {
++        TRACKMOUSEEVENT track = { sizeof(track), TME_LEAVE | TME_NONCLIENT, hwnd, 0 };
++
++        TrackMouseEvent(&track);
++        button = bar_button_from_hit(wparam);
++        if (button != bar_hot)
++        {
++            bar_hot = button;
++            bar_paint(hwnd);
++        }
++        return FALSE;
++    }
++    case WM_NCMOUSELEAVE:
++        bar_pressed = BAR_NONE;
++        if (bar_hot != BAR_NONE)
++        {
++            bar_hot = BAR_NONE;
++            bar_paint(hwnd);
++        }
++        return TRUE;
++    case WM_NCLBUTTONDOWN:
++    case WM_NCLBUTTONDBLCLK:
++        if (msg == WM_NCLBUTTONDBLCLK && wparam == HTCAPTION)
++        {
++            /* the title, double-clicked: full screen, as the middle button */
++            core_window_set_fullscreen(TRUE);
++            return TRUE;
++        }
++        if ((button = bar_button_from_hit(wparam)) == BAR_NONE) return FALSE;
++        bar_pressed = button;
++        return TRUE;
++    case WM_NCLBUTTONUP:
++        if ((button = bar_button_from_hit(wparam)) == BAR_NONE) return FALSE;
++        pressed = bar_pressed;
++        bar_pressed = BAR_NONE;
++        if (button != pressed) return TRUE;
++        bar_hot = BAR_NONE;
++        switch (button)
++        {
++        case BAR_MINIMIZE: ShowWindow(hwnd, SW_MINIMIZE); break;
++        case BAR_FULLSCREEN:
++            /* full screen, not maximised: the view fills the screen, and the bar slides down to leave it again */
++            if (IsZoomed(hwnd)) ShowWindow(hwnd, SW_RESTORE);
++            else core_window_set_fullscreen(TRUE);
++            break;
++        case BAR_CLOSE: PostMessageW(hwnd, WM_CLOSE, 0, 0); break;
++        }
++        return TRUE;
++    }
++    return FALSE;
++}
++
++/* XAML, drawing the view: dc NULL says whether it can draw the caption buttons over it (width non-zero), else it
++ * draws them, over the frame in dc, if the view is extended into the title bar. dark is the app's theme. */
++void CDECL __wine_core_title_bar_paint(HDC dc, int width, BOOL dark)
++{
++    BOOL can = dc || width;
++
++    if (can != caption_painter)
++    {
++        caption_painter = can;
++        if (extend_view) title_bar_changed(TITLE_BAR_LAYOUT | TITLE_BAR_FRAME);
++    }
++    if (!dc || bar_mode() != BAR_MODE_OVERLAY || !created_hwnd) return;
++    draw_bar(dc, created_hwnd, width, OVERLAY_HEIGHT, bar_hot, IsZoomed(created_hwnd), TRUE, bar_inactive, dark);
++}
++
++/* XAML: where Window.SetTitleBar's element is, in client pixels; count ~0u when the app has none. */
++void CDECL __wine_core_title_bar_set_drag(const RECT *rects, UINT count)
++{
++    if (count == ~0u)
++    {
++        drag_set = FALSE;
++        drag_count = 0;
++        return;
++    }
++    count = min(count, ARRAY_SIZE(drag_rects));
++    if (drag_set && count == drag_count && !memcmp(drag_rects, rects, count * sizeof(*rects))) return;
++    drag_set = TRUE;
++    drag_count = count;
++    memcpy(drag_rects, rects, drag_count * sizeof(*rects));
++    TRACE("app title bar %s.\n", count ? wine_dbgstr_rect(&drag_rects[0]) : "hidden");
++}
+ 
+ /* An app hides the pointer (PointerCursor null) for mouse look, which it then reads from MouseDevice.MouseMoved. On
+  * Windows the hidden pointer stays in the window while it is active; here it is confined to the client area, or it
+@@ -2928,6 +3280,13 @@
+     case WM_CORE_SET_FULLSCREEN:
+         apply_fullscreen(hwnd, wparam != 0);
+         return 0;
++    case WM_CORE_TITLE_BAR:
++        title_bar_update(hwnd, wparam);
++        return 0;
++    case WM_SETTINGCHANGE:
++        /* the system's light / dark app theme changed (Settings > Colours): the bar follows it */
++        if (lparam && !wcscmp((const WCHAR *)lparam, L"ImmersiveColorSet")) bar_paint(hwnd);
++        break;
+     case WM_CORE_RAISE_ACTIVATED:
+         /* Activate() showed and focused the window at once, raising Activated before the app had subscribed (it
+          * subscribes after calling Activate, as activation is asynchronous on Windows); raise it again now. Unity,
+@@ -2975,34 +3334,44 @@
+         break;
+     case WM_NCCALCSIZE:
+         /* the borderless window has a sizing frame (WS_THICKFRAME, which is what lets the window manager resize it)
+-         * but no border: its whole area is the client area */
+-        if (!captioned) return 0;
+-        break;
+-    case WM_NCHITTEST:
+-        if (!captioned && !fullscreen_wanted && !IsZoomed(hwnd))
++         * but no border: its whole area is the client area, but for the title bar when it sits above the view */
++        if (!captioned)
+         {
+-            RECT rect;
+-            int x = (short)LOWORD(lparam), y = (short)HIWORD(lparam);
+-            BOOL left, right, top, bottom;
+-
+-            GetWindowRect(hwnd, &rect);
+-            left = x < rect.left + RESIZE_BORDER;
+-            right = x >= rect.right - RESIZE_BORDER;
+-            bottom = y >= rect.bottom - RESIZE_BORDER;
+-            /* the top edge stays client area (apart from the corners): the pointer reaching it brings the title bar down */
+-            top = y < rect.top + RESIZE_BORDER && (left || right);
+-            if (top) return left ? HTTOPLEFT : HTTOPRIGHT;
+-            if (bottom) return left ? HTBOTTOMLEFT : right ? HTBOTTOMRIGHT : HTBOTTOM;
+-            if (left) return HTLEFT;
+-            if (right) return HTRIGHT;
++            ((RECT *)lparam)->top += bar_top();
++            return 0;
+         }
+         break;
++    case WM_NCHITTEST:
++        if (!captioned) return bar_hittest(hwnd, (short)LOWORD(lparam), (short)HIWORD(lparam));
++        break;
++    case WM_NCPAINT: case WM_NCACTIVATE: case WM_NCMOUSEMOVE: case WM_NCMOUSELEAVE:
++    case WM_NCLBUTTONDOWN: case WM_NCLBUTTONUP: case WM_NCLBUTTONDBLCLK:
++    {
++        LRESULT result;
++        if (bar_message(hwnd, msg, wparam, lparam, &result)) return result;
++        break;
++    }
+     case WM_GETMINMAXINFO:
+     {
++        MINMAXINFO *info = (MINMAXINFO *)lparam;
+         RECT rect = { 0, 0, min_width, min_height };
+         if (captioned) AdjustWindowRectEx(&rect, GetWindowLongW(hwnd, GWL_STYLE), FALSE, GetWindowLongW(hwnd, GWL_EXSTYLE));
+-        ((MINMAXINFO *)lparam)->ptMinTrackSize.x = rect.right - rect.left;
+-        ((MINMAXINFO *)lparam)->ptMinTrackSize.y = rect.bottom - rect.top;
++        else
++        {
++            MONITORINFO monitor = { sizeof(monitor) };
++
++            rect.top -= bar_top();
++            /* maximised, the borderless window (and its title bar) fills the work area */
++            if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor))
++            {
++                info->ptMaxPosition.x = monitor.rcWork.left - monitor.rcMonitor.left;
++                info->ptMaxPosition.y = monitor.rcWork.top - monitor.rcMonitor.top;
++                info->ptMaxSize.x = monitor.rcWork.right - monitor.rcWork.left;
++                info->ptMaxSize.y = monitor.rcWork.bottom - monitor.rcWork.top;
++            }
++        }
++        info->ptMinTrackSize.x = rect.right - rect.left;
++        info->ptMinTrackSize.y = rect.bottom - rect.top;
+         break;
+     }
+     case WM_CORE_TRY_RESIZE:
+@@ -3042,15 +3411,14 @@
+ /* The CoreWindow is created borderless at monitor size and stays that size (TryEnterFullScreenMode is then a no-op):
+  * resizing an X11 window after it is mapped with a Vulkan swapchain can leave it without pointer input under
+  * XWayland. The app still learns its size from SizeChanged, raised when it activates the window.
+- * WINE_CORE_WINDOWED=1, or an app whose last PreferredLaunchWindowingMode wasn't FullScreen, gets a normal
+- * 1280x720 window with a title bar instead. */
++ * WINE_CORE_WINDOWED, or an app whose last PreferredLaunchWindowingMode wasn't FullScreen, gets a window at its
++ * launch size (1280x720 unless the app asked for another) with a title bar instead. */
+ static BOOL launch_mode_known;
+ extern BOOL core_launch_windowed(void);
+ extern BOOL core_launch_size(int *width, int *height);
+ extern BOOL core_last_window_rect(RECT *rect);
+ extern void core_save_window_rect(const RECT *rect);
+ extern BOOL core_launch_auto(void);
+-static HWND created_hwnd;
+ 
+ static void get_monitor_rect(HWND hwnd, RECT *rect)
+ {
+@@ -3079,9 +3447,15 @@
+     SetRect(rect, 0, 0, 1280, 720);
+ }
+ 
+-static BOOL windowed_forced(void)
++/* WINE_CORE_WINDOWED=1 launches windowed, with our title bar; =system with the desktop's (window manager's) frame
++ * instead, for a desktop where a borderless window loses the pointer */
++static BOOL windowed_forced(BOOL *system_frame)
+ {
+-    return GetEnvironmentVariableW(L"WINE_CORE_WINDOWED", NULL, 0) != 0;
++    WCHAR value[16];
++
++    if (!GetEnvironmentVariableW(L"WINE_CORE_WINDOWED", value, ARRAY_SIZE(value))) return FALSE;
++    *system_frame = !wcsicmp(value, L"system");
++    return TRUE;
+ }
+ 
+ /* Chooses, once, between a window with a title bar (windowed launch) and a borderless full screen one */
+@@ -3089,10 +3463,8 @@
+ {
+     if (launch_mode_known) return;
+     launch_mode_known = TRUE;
+-    /* only WINE_CORE_WINDOWED gives a real title bar: an app that launches windowed gets the borderless window at
+-     * its launch size, with the slide-down bar to move and close it, as a Store app has */
+-    captioned = windowed_forced();
+-    if (captioned || core_launch_windowed()) fullscreen_wanted = FALSE;
++    /* only WINE_CORE_WINDOWED=system gives the desktop's title bar: otherwise the window is borderless, with ours */
++    if (windowed_forced(&captioned) || core_launch_windowed()) fullscreen_wanted = FALSE;
+ }
+ 
+ /* The window's size and place, kept for leaving full screen. Only a size the user gave it (moving or resizing it) or
+@@ -3127,13 +3499,19 @@
+         rect->right -= frame.right;
+         rect->bottom -= frame.bottom;
+     }
+-    else if (fullscreen_wanted || IsIconic(hwnd) || IsZoomed(hwnd)) *rect = windowed_rect;
+-    else if (!GetWindowRect(hwnd, rect)) return FALSE;
++    else
++    {
++        if (fullscreen_wanted || IsIconic(hwnd) || IsZoomed(hwnd)) *rect = windowed_rect;
++        else if (!GetWindowRect(hwnd, rect)) return FALSE;
++        /* a borderless window covering the monitor is full screen, not a size the user chose */
++        get_monitor_rect(hwnd, &monitor);
++        if (rect->right - rect->left >= monitor.right - monitor.left &&
++            rect->bottom - rect->top >= monitor.bottom - monitor.top) return FALSE;
++        /* the view's place under the title bar, whether the bar is above the view or the view is extended into it:
++         * the window comes back the same size either way */
++        rect->top += OVERLAY_HEIGHT;
++    }
+     if (rect->right - rect->left < 160 || rect->bottom - rect->top < 120) return FALSE;
+-    /* a borderless window covering the monitor is full screen, not a size the user chose */
+-    get_monitor_rect(hwnd, &monitor);
+-    if (!captioned && rect->right - rect->left >= monitor.right - monitor.left &&
+-        rect->bottom - rect->top >= monitor.bottom - monitor.top) return FALSE;
+     return TRUE;
+ }
+ 
+@@ -3184,10 +3562,13 @@
+     }
+     else
+     {
++        overlay_hide();
+         SetWindowPos(hwnd, HWND_NOTOPMOST, windowed_rect.left, windowed_rect.top, windowed_rect.right - windowed_rect.left,
+                      windowed_rect.bottom - windowed_rect.top, flags);
+         FIXME("window %p: launch size.\n", hwnd);
+     }
++    /* full screen hides the title bar, leaving it shows it */
++    title_bar_changed(0);
+ }
+ 
+ /* ApplicationView.TryResizeView: the client area becomes width x height pixels, keeping the window's top left corner
+@@ -3204,6 +3585,7 @@
+     height = max(height, min_height);
+     SetRect(&rect, 0, 0, width, height);
+     if (captioned) AdjustWindowRectEx(&rect, GetWindowLongW(hwnd, GWL_STYLE), FALSE, GetWindowLongW(hwnd, GWL_EXSTYLE));
++    else rect.top -= bar_top();
+     if (!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &info)) return FALSE;
+     if (rect.right - rect.left > info.rcWork.right - info.rcWork.left ||
+         rect.bottom - rect.top > info.rcWork.bottom - info.rcWork.top)
+@@ -3282,17 +3664,12 @@
+  * exit button of its own is closed. It is a separate popup window owned by the app's window (so it stays with it: not over other windows or desktops),
+  * and the app's window is untouched. It is used
+  * whenever the window has no title bar of its own. */
+-#define OVERLAY_HEIGHT 32
+-#define OVERLAY_BUTTON_WIDTH 46
+ #define OVERLAY_STEP 8          /* pixels per tick as the bar slides down */
+ #define OVERLAY_HIDE_STEP 16    /* and as it slides away: twice as fast */
+ #define OVERLAY_LINGER 750      /* how long the bar stays after the pointer leaves it */
+-enum { BAR_MINIMIZE, BAR_FULLSCREEN, BAR_CLOSE, BAR_NONE };
+-
+ static HWND overlay_hwnd, overlay_owner;
+ static BOOL overlay_moving;              /* the window is being dragged: the bar stays away */
+-static int overlay_height;               /* how much of the bar has slid into view */
+-static BOOL overlay_open;                /* sliding down, or shown */
++/* overlay_height: how much of the bar has slid into view; overlay_open: sliding down, or shown */
+ static int overlay_hot = BAR_NONE, overlay_pressed = BAR_NONE;
+ static ULONGLONG overlay_active_time;
+ static BOOL overlay_drag_pending;        /* the title was pressed in full screen: dragging it leaves full screen */
+@@ -3322,11 +3699,12 @@
+     if (overlay_hwnd && hwnd == overlay_owner && overlay_height) overlay_place();
+ }
+ 
+-static void overlay_draw(HDC dc, int width)
++/* The bar, width wide, of which the bottom "shown" pixels are drawn at the top of dc: app icon and name, then
++ * minimise, full screen / maximise (restore: its restore glyph) and close. buttons_only draws only the buttons, over
++ * what dc already shows (a view extended into the title bar). dark: the app's theme, -1 for the system's. */
++static void draw_bar(HDC dc, HWND owner, int width, int shown, int hot, BOOL restore, BOOL buttons_only, BOOL inactive, int dark)
+ {
+-    /* the system's app theme (Settings > Colours): light unless AppsUseLightTheme is 0 */
+     DWORD light = 1, light_size = sizeof(light);
+-    BOOL dark;
+     COLORREF back, hot_back, text, close_back = RGB(196, 43, 28);
+     HDC mem = CreateCompatibleDC(dc);
+     HBITMAP bitmap = CreateCompatibleBitmap(dc, width, OVERLAY_HEIGHT), old_bitmap = SelectObject(mem, bitmap);
+@@ -3344,38 +3722,47 @@
+         title_font = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                                  CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+     old_font = SelectObject(mem, title_font ? title_font : GetStockObject(DEFAULT_GUI_FONT));
+-    RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+-                 L"AppsUseLightTheme", RRF_RT_REG_DWORD, NULL, &light, &light_size);
+-    dark = !light;
++    if (dark < 0)
++    {
++        /* the system's app theme (Settings > Colours): light unless AppsUseLightTheme is 0 */
++        RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
++                     L"AppsUseLightTheme", RRF_RT_REG_DWORD, NULL, &light, &light_size);
++        dark = !light;
++    }
+     back = dark ? RGB(32, 32, 32) : RGB(243, 243, 243);
+     hot_back = dark ? RGB(64, 64, 64) : RGB(224, 224, 224);
+-    text = dark ? RGB(255, 255, 255) : RGB(0, 0, 0);
++    /* an inactive window's title and glyphs are greyed, as on Windows 11 */
++    text = inactive ? (dark ? RGB(150, 150, 150) : RGB(128, 128, 128)) : dark ? RGB(255, 255, 255) : RGB(0, 0, 0);
+     pen = CreatePen(PS_SOLID, 1, text);
+     old_pen = SelectObject(mem, pen);
+-    brush = CreateSolidBrush(back);
+-    FillRect(mem, &rect, brush);
+-    DeleteObject(brush);
+-
+-    app_display_name(title, ARRAY_SIZE(title));
+-    SetBkMode(mem, TRANSPARENT);
+-    SetTextColor(mem, text);
+-    icon = (HICON)SendMessageW(overlay_owner, WM_GETICON, ICON_BIG, 0);
+-    if (!icon) icon = (HICON)SendMessageW(overlay_owner, WM_GETICON, ICON_SMALL, 0);
+-    if (icon) DrawIconEx(mem, 8, (OVERLAY_HEIGHT - 20) / 2, icon, 20, 20, 0, NULL, DI_NORMAL);
+-    SetRect(&rect, icon ? 36 : 12, 0, width - 3 * OVERLAY_BUTTON_WIDTH - 8, OVERLAY_HEIGHT);
+-    DrawTextW(mem, title, -1, &rect, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
++    if (buttons_only) BitBlt(mem, 0, 0, width, OVERLAY_HEIGHT, dc, 0, 0, SRCCOPY);
++    else
++    {
++        brush = CreateSolidBrush(back);
++        FillRect(mem, &rect, brush);
++        DeleteObject(brush);
++
++        app_display_name(title, ARRAY_SIZE(title));
++        SetBkMode(mem, TRANSPARENT);
++        SetTextColor(mem, text);
++        icon = (HICON)SendMessageW(owner, WM_GETICON, ICON_BIG, 0);
++        if (!icon) icon = (HICON)SendMessageW(owner, WM_GETICON, ICON_SMALL, 0);
++        if (icon) DrawIconEx(mem, 8, (OVERLAY_HEIGHT - 20) / 2, icon, 20, 20, 0, NULL, DI_NORMAL);
++        SetRect(&rect, icon ? 36 : 12, 0, width - 3 * OVERLAY_BUTTON_WIDTH - 8, OVERLAY_HEIGHT);
++        DrawTextW(mem, title, -1, &rect, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
++    }
+ 
+     for (i = 0; i < 3; i++)
+     {
+         SetRect(&rect, width - (3 - i) * OVERLAY_BUTTON_WIDTH, 0, width - (2 - i) * OVERLAY_BUTTON_WIDTH, OVERLAY_HEIGHT);
+-        if (overlay_hot == i)
++        if (hot == i)
+         {
+             brush = CreateSolidBrush(i == BAR_CLOSE ? close_back : hot_back);
+             FillRect(mem, &rect, brush);
+             DeleteObject(brush);
+         }
+         cx = (rect.left + rect.right) / 2;
+-        if (i == BAR_CLOSE && overlay_hot == i)
++        if (i == BAR_CLOSE && hot == i)
+         {
+             DeleteObject(SelectObject(mem, CreatePen(PS_SOLID, 1, RGB(255, 255, 255))));
+         }
+@@ -3385,7 +3772,7 @@
+             MoveToEx(mem, cx - 5, cy, NULL); LineTo(mem, cx + 6, cy);
+             break;
+         case BAR_FULLSCREEN:
+-            if (fullscreen_wanted)  /* restore: two overlapping squares */
++            if (restore)  /* restore: two overlapping squares */
+             {
+                 Rectangle(mem, cx - 2, cy - 5, cx + 6, cy + 3);
+                 Rectangle(mem, cx - 5, cy - 2, cx + 3, cy + 6);
+@@ -3399,7 +3786,10 @@
+         }
+     }
+     /* the bar slides down: the part showing is its bottom */
+-    BitBlt(dc, 0, 0, width, overlay_height, mem, 0, OVERLAY_HEIGHT - overlay_height, SRCCOPY);
++    if (buttons_only)
++        BitBlt(dc, width - 3 * OVERLAY_BUTTON_WIDTH, 0, 3 * OVERLAY_BUTTON_WIDTH, OVERLAY_HEIGHT,
++               mem, width - 3 * OVERLAY_BUTTON_WIDTH, 0, SRCCOPY);
++    else BitBlt(dc, 0, 0, width, shown, mem, 0, OVERLAY_HEIGHT - shown, SRCCOPY);
+     SelectObject(mem, old_font);
+     SelectObject(mem, old_brush);
+     SelectObject(mem, old_pen);
+@@ -3450,6 +3840,7 @@
+     {
+         core_launch_size(&width, &height);
+         if (width <= 0 || height <= 0) { width = 1280; height = 720; }
++        height += OVERLAY_HEIGHT;   /* the window: the view and its title bar */
+     }
+     x = pt.x - MulDiv(overlay_drag_start.x - monitor.left, width, max(1, monitor_width));
+     y = pt.y - overlay_drag_y;
+@@ -3513,7 +3904,7 @@
+         PAINTSTRUCT ps;
+         HDC dc = BeginPaint(hwnd, &ps);
+         GetClientRect(hwnd, &client);
+-        overlay_draw(dc, client.right);
++        draw_bar(dc, overlay_owner, client.right, overlay_height, overlay_hot, fullscreen_wanted, FALSE, FALSE, -1);
+         EndPaint(hwnd, &ps);
+         return 0;
+     }
+@@ -3590,6 +3981,7 @@
+ 
+ static void overlay_hide(void)
+ {
++    title_bar_changed(0);
+     overlay_open = FALSE;
+     overlay_height = 0;
+     overlay_hot = overlay_pressed = BAR_NONE;
+@@ -3602,8 +3994,7 @@
+ {
+     static const WCHAR class_name[] = L"WineCoreTitleBar";
+ 
+-    init_launch_mode();
+-    if (captioned || y >= TITLE_BAR_ZONE || IsIconic(hwnd)) return;
++    if (bar_mode() != BAR_MODE_DROPDOWN || y >= TITLE_BAR_ZONE || IsIconic(hwnd)) return;
+     if (overlay_moving) return;
+     overlay_active_time = GetTickCount64();
+     if (overlay_open) return;
+@@ -3622,6 +4013,7 @@
+     }
+     overlay_owner = hwnd;
+     overlay_open = TRUE;
++    title_bar_changed(0);
+     SetTimer(hwnd, OVERLAY_TIMER, 15, NULL);
+     overlay_tick(hwnd);
+ }
+@@ -3708,6 +4100,12 @@
+     }
+     style = captioned ? WS_OVERLAPPEDWINDOW : WS_POPUP;
+     AdjustWindowRect(&rect, style, FALSE);
++    if (!captioned)
++    {
++        /* the rect is the view's: our title bar goes above it (or the view extends into the bar's place) */
++        rect.top -= OVERLAY_HEIGHT;
++        if (rect.top < monitor.top) OffsetRect(&rect, 0, monitor.top - rect.top);
++    }
+     windowed_rect = rect;
+     if (fullscreen_wanted) rect = monitor;
+     app_display_name(title, ARRAY_SIZE(title));
+@@ -3716,6 +4114,7 @@
+     hwnd = CreateWindowExW(0, class_name, title, style, rect.left, rect.top,
+                            rect.right - rect.left, rect.bottom - rect.top, NULL, NULL, wc.hInstance, NULL);
+     created_hwnd = hwnd;
++    title_bar_shown = title_bar_visible();
+     TRACE("created hwnd %p %s (%ldx%ld).\n", hwnd, debugstr_w(title), rect.right - rect.left, rect.bottom - rect.top);
+     if (hwnd) core_window_set_icons(hwnd);
+     return hwnd;
+diff --git a/dlls/twinapi.appcore/twinapi.appcore.spec b/dlls/twinapi.appcore/twinapi.appcore.spec
+--- a/dlls/twinapi.appcore/twinapi.appcore.spec
++++ b/dlls/twinapi.appcore/twinapi.appcore.spec
+@@ -127,3 +127,5 @@
+ @ stdcall UnregisterAppStateChangeNotification(ptr)
+ @ cdecl __wine_core_dispatcher_create()
+ @ cdecl __wine_pointer_args_offset(ptr float float)
++@ cdecl __wine_core_title_bar_paint(ptr long long)
++@ cdecl __wine_core_title_bar_set_drag(ptr long)
+diff --git a/dlls/windows.ui.xaml/window.c b/dlls/windows.ui.xaml/window.c
+--- a/dlls/windows.ui.xaml/window.c
++++ b/dlls/windows.ui.xaml/window.c
+@@ -17,6 +17,8 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
++#include <math.h>
++
+ #include "private.h"
+ #include "wine/iid_once.h"
+ 
+@@ -35,7 +37,7 @@
+     IInspectable *system_backdrop;  /* its SystemBackdrop (a CompositionBrush), kept, not drawn */
+     IInspectable *self;             /* &IWindow_iface, for weak */
+     struct xaml_weak_source weak;   /* IWeakReferenceSource: C++/WinRT code (WinUI) takes weak references to it */
+-    IUIElement *title_bar;          /* Window.SetTitleBar (referenced): the window already drags from anywhere */
++    IUIElement *title_bar;          /* Window.SetTitleBar (referenced): drags the window when its view is extended into the title bar */
+     LONG ref;
+     ICoreWindow *core_window;
+     HWND hwnd;
+@@ -399,6 +401,49 @@
+     composition_frame();
+ }
+ 
++/* twinapi.appcore's title bar: it draws the caption buttons over a view extended into the title bar into our frame,
++ * and drags the window from the app's own title bar (Window.SetTitleBar) */
++static void (CDECL *core_title_bar_paint)( HDC dc, int width, BOOL dark );
++static void (CDECL *core_title_bar_set_drag)( const RECT *rects, UINT count );
++
++static void title_bar_init(void)
++{
++    static BOOL done;
++    HMODULE module;
++
++    if (done) return;
++    done = TRUE;
++    if (!(module = GetModuleHandleW( L"twinapi.appcore.dll" ))) return;
++    core_title_bar_paint = (void *)GetProcAddress( module, "__wine_core_title_bar_paint" );
++    core_title_bar_set_drag = (void *)GetProcAddress( module, "__wine_core_title_bar_set_drag" );
++}
++
++/* after layout: where the app's title bar element is, in client pixels; none while it (or a parent) is collapsed */
++static void window_title_bar_drag( struct xaml_window *window )
++{
++    struct xaml_element *element, *parent;
++    float scale = view_scale();
++    RECT rect;
++
++    title_bar_init();
++    if (!core_title_bar_set_drag) return;
++    if (!window->title_bar || !(element = element_from_iinspectable( (IInspectable *)window->title_bar )))
++    {
++        core_title_bar_set_drag( NULL, ~0u );
++        return;
++    }
++    for (parent = element; parent; parent = parent->parent) if (parent->visibility != Visibility_Visible) break;
++    if (parent || !(element->bounds.width > 0) || !(element->bounds.height > 0))
++    {
++        core_title_bar_set_drag( NULL, 0 );
++        return;
++    }
++    SetRect( &rect, floorf( element->bounds.x * scale ), floorf( element->bounds.y * scale ),
++             ceilf( (element->bounds.x + element->bounds.width) * scale ),
++             ceilf( (element->bounds.y + element->bounds.height) * scale ) );
++    core_title_bar_set_drag( &rect, 1 );
++}
++
+ static void window_paint( struct xaml_window *window )
+ {
+     struct xaml_element *element;
+@@ -426,6 +471,9 @@
+         window_layout( window, &ctx, mem );
+         DeleteDC( mem );
+         EndPaint( window->hwnd, &ps );
++        /* the game draws the view: the caption buttons can't go over it */
++        window_title_bar_drag( window );
++        if (core_title_bar_paint) core_title_bar_paint( NULL, 0, FALSE );
+         webview_update_windows( ctx.scale );
+         swapchain_update_windows( ctx.scale );
+         if (window->content) element_raise_layout_events();   /* may run app code, which may change the tree */
+@@ -439,6 +487,7 @@
+ 
+     memset( &ctx, 0, sizeof(ctx) );
+     window_layout( window, &ctx, mem );
++    window_title_bar_drag( window );
+     if (window->content) element_raise_layout_events();   /* may run app code, which may change the tree */
+     maybe_dump_tree( window );
+     background = CreateSolidBrush( ctx.dark ? RGB(0, 0, 0) : RGB(255, 255, 255) );
+@@ -452,6 +501,7 @@
+         for (i = 0; i < window->popup_count; i++) element_render( window->popups[i], &ctx );
+         render_end( &ctx );
+     }
++    if (core_title_bar_paint) core_title_bar_paint( mem, client.right, ctx.dark );
+ 
+     BitBlt( hdc, 0, 0, client.right, client.bottom, mem, 0, 0, SRCCOPY );
+     dump_frame( window->hwnd, mem, bitmap, client.right, client.bottom );
+@@ -1418,6 +1468,7 @@
+     if (value) IUIElement_AddRef( value );
+     if (impl->title_bar) IUIElement_Release( impl->title_bar );
+     impl->title_bar = value;
++    if (impl->hwnd) InvalidateRect( impl->hwnd, NULL, FALSE );   /* the next layout passes its place on */
+     return S_OK;
+ }
+ 
+@@ -1546,6 +1597,9 @@
+     if (impl->hwnd)
+     {
+         impl->old_proc = (WNDPROC)SetWindowLongPtrW( impl->hwnd, GWLP_WNDPROC, (LONG_PTR)window_proc );
++        /* we draw the view, so the caption buttons of a view extended into the title bar too */
++        title_bar_init();
++        if (core_title_bar_paint) core_title_bar_paint( NULL, 1, FALSE );
+         dragdrop_register( impl->hwnd );
+         SetTimer( impl->hwnd, GAMEPAD_TIMER_ID, 33, NULL );
+         if (frame_timer_wanted) SetTimer( impl->hwnd, FRAME_TIMER_ID, 16, NULL );
