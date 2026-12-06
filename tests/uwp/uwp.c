@@ -2248,6 +2248,90 @@ static void test_software_bitmap_source(void)
     ISoftwareBitmapFactory_Release( bitmaps );
 }
 
+static void test_media_encoding_properties(void)
+{
+    static const GUID IID_IVideoEncodingPropertiesStatics_t = {0x3ce14d44,0x1dc5,0x43db,{0x9f,0x38,0xeb,0xeb,0xf9,0x01,0x52,0xcb}};
+    static const GUID IID_IAudioEncodingPropertiesStatics_t = {0x0cad332c,0xebe9,0x4527,{0xb3,0x6d,0xe4,0x2a,0x13,0xcf,0x38,0xdb}};
+    static const GUID IID_ITimedMetadataEncodingPropertiesStatics_t = {0x6629bb67,0x6e55,0x5643,{0x89,0xa0,0x7a,0x7e,0x8d,0x85,0xb5,0x2c}};
+    static const GUID IID_IMediaEncodingProperties_t = {0xb4002af6,0xacd4,0x4e5a,{0xa2,0x4b,0x5d,0x74,0x98,0xa8,0xb8,0xc4}};
+    typedef HRESULT (WINAPI *create_fn)(void *, void **);
+    typedef HRESULT (WINAPI *audio_fn)(void *, UINT32, UINT32, UINT32, void **);
+    typedef HRESULT (WINAPI *string_fn)(void *, HSTRING *);
+    typedef HRESULT (WINAPI *object_fn)(void *, void **);
+    typedef HRESULT (WINAPI *size_fn)(void *, UINT32 *);
+    void *video = factory( L"Windows.Media.MediaProperties.VideoEncodingProperties", &IID_IVideoEncodingPropertiesStatics_t );
+    void *audio = factory( L"Windows.Media.MediaProperties.AudioEncodingProperties", &IID_IAudioEncodingPropertiesStatics_t );
+    void *timed = factory( L"Windows.Media.MediaProperties.TimedMetadataEncodingProperties", &IID_ITimedMetadataEncodingPropertiesStatics_t );
+    void *props = NULL, *media = NULL, *set = NULL;
+    HSTRING str = NULL;
+    UINT32 size = 0;
+
+    CHECK( video != NULL && audio != NULL && timed != NULL );
+    if (!video || !audio || !timed) return;
+
+    /* H.264: Windows' subtype name, main profile, the attributes in its MediaPropertySet */
+    OK( VCALL( video, 6, create_fn, &props ) );
+    if (props)
+    {
+        OK( IUnknown_QueryInterface( (IUnknown *)props, &IID_IMediaEncodingProperties_t, &media ) );
+        if (media)
+        {
+            OK( VCALL( media, 9, string_fn, &str ) );
+            CHECK( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), L"H264ES" ) );
+            WindowsDeleteString( str ); str = NULL;
+            OK( VCALL( media, 7, string_fn, &str ) );
+            CHECK( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), L"Video" ) );
+            WindowsDeleteString( str ); str = NULL;
+            OK( VCALL( media, 6, object_fn, &set ) );
+            if (set)
+            {
+                OK( VCALL( set, 7, size_fn, &size ) );
+                CHECK( size >= 4 );
+                IUnknown_Release( (IUnknown *)set ); set = NULL;
+            }
+            IUnknown_Release( (IUnknown *)media ); media = NULL;
+        }
+        IUnknown_Release( (IUnknown *)props ); props = NULL;
+    }
+
+    /* PCM: an uncompressed audio format */
+    OK( VCALL( audio, 9, audio_fn, 44100, 2, 16, &props ) );
+    if (props)
+    {
+        OK( IUnknown_QueryInterface( (IUnknown *)props, &IID_IMediaEncodingProperties_t, &media ) );
+        if (media)
+        {
+            OK( VCALL( media, 9, string_fn, &str ) );
+            CHECK( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), L"PCM" ) );
+            WindowsDeleteString( str ); str = NULL;
+            IUnknown_Release( (IUnknown *)media ); media = NULL;
+        }
+        IUnknown_Release( (IUnknown *)props ); props = NULL;
+    }
+
+    /* subtitles: TimedMetadataEncodingProperties are "Binary" */
+    OK( VCALL( timed, 7, create_fn, &props ) );
+    if (props)
+    {
+        OK( IUnknown_QueryInterface( (IUnknown *)props, &IID_IMediaEncodingProperties_t, &media ) );
+        if (media)
+        {
+            OK( VCALL( media, 7, string_fn, &str ) );
+            CHECK( !wcscmp( WindowsGetStringRawBuffer( str, NULL ), L"Binary" ) );
+            WindowsDeleteString( str ); str = NULL;
+            OK( VCALL( media, 9, string_fn, &str ) );
+            CHECK( !wcsicmp( WindowsGetStringRawBuffer( str, NULL ), L"Srt" ) );
+            WindowsDeleteString( str ); str = NULL;
+            IUnknown_Release( (IUnknown *)media ); media = NULL;
+        }
+        IUnknown_Release( (IUnknown *)props ); props = NULL;
+    }
+
+    IUnknown_Release( (IUnknown *)video );
+    IUnknown_Release( (IUnknown *)audio );
+    IUnknown_Release( (IUnknown *)timed );
+}
+
 static void test_media_frames(void)
 {
     static const GUID IID_IVideoFrameFactory_t = {0x014b6d69,0x2228,0x4c92,{0x92,0xff,0x50,0xc3,0x80,0xd3,0xe7,0x76}};
@@ -3921,6 +4005,7 @@ int main( int argc, char **argv )
     printf( "imaging\n" ); test_imaging( dir );
     printf( "media frames\n" ); test_media_frames();
     printf( "software bitmap source\n" ); test_software_bitmap_source();
+    printf( "media encoding properties\n" ); test_media_encoding_properties();
     printf( "xbox live gamer picture\n" ); test_xbl_gamerpic( dir );
     printf( "xaml statics\n" ); test_xaml_statics();
     printf( "character groupings\n" ); test_character_groupings();

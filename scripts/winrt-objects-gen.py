@@ -99,11 +99,26 @@ DEFAULTS = {
         'RequestedProperties': 'Windows.Foundation.Collections.PropertySet', 'Kind': '3'},
     'Windows.System.Diagnostics.Telemetry.PlatformTelemetryRegistrationSettings': {'StorageSize': '8388608'},
     'Windows.Devices.WiFiDirect.WiFiDirectConnectionParameters': {'GroupOwnerIntent': '14'},
+    'Windows.Media.Core.DataCue': {'Properties': 'Windows.Foundation.Collections.PropertySet'},
+    'Windows.Media.Core.TimedTextRegion': {'DisplayAlignment': '2'},
+    'Windows.Media.Core.TimedTextStyle': {
+        'FontWeight': '{ 400 }', 'LineAlignment': '2',
+        'Ruby': 'Windows.Media.Core.TimedTextRuby', 'Bouten': 'Windows.Media.Core.TimedTextBouten'},
+    'Windows.Media.Devices.AdvancedPhotoCaptureSettings': {'Mode': '1'},
+    'Windows.Media.Devices.DigitalWindowBounds': {'Scale': '1.0'},
+    'Windows.Media.Devices.RegionOfInterest': {'Weight': '100'},
+    'Windows.Media.Effects.VideoTransformEffectDefinition': {
+        'ActivatableClassId': 'Windows.Media.Effects.VideoTransformEffect',
+        'Properties': 'Windows.Foundation.Collections.PropertySet',
+        'SphericalProjection': 'Windows.Media.Effects.VideoTransformSphericalProjection'},
+    'Windows.Media.Protection.MediaProtectionManager': {'Properties': 'Windows.Foundation.Collections.PropertySet'},
 }
 
 # classes apps can't create, made only as the value of another class's property (DEFAULTS)
 INTERNAL = {'Windows.Media.Capture.CameraCaptureUIPhotoCaptureSettings',
-            'Windows.Media.Capture.CameraCaptureUIVideoCaptureSettings'}
+            'Windows.Media.Capture.CameraCaptureUIVideoCaptureSettings',
+            'Windows.Media.Core.TimedTextRuby', 'Windows.Media.Core.TimedTextBouten',
+            'Windows.Media.Effects.VideoTransformSphericalProjection'}
 
 # constructor arguments named differently from their property
 ARG_ALIASES = {'props': 'properties'}
