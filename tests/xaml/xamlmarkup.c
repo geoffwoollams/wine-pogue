@@ -3351,6 +3351,31 @@ static void check_api_surface(void)
         }
     }
 
+    /* VariableSizedWrapGrid: children take RowSpan x ColumnSpan cells, first fit along the rows */
+    {
+        static const WCHAR markup[] =
+            L"<VariableSizedWrapGrid xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" "
+            L"Orientation=\"Horizontal\" ItemWidth=\"100\" ItemHeight=\"50\" MaximumRowsOrColumns=\"3\">"
+            L"<Border VariableSizedWrapGrid.ColumnSpan=\"2\"/><Border/><Border/><Border VariableSizedWrapGrid.RowSpan=\"2\"/>"
+            L"</VariableSizedWrapGrid>";
+        Size avail = { 1000, 1000 }, desired = { 0, 0 };
+        IInspectable *object;
+        IUIElement *ui;
+
+        if (!(object = xaml_load(markup, &hr))) check(0, "XamlReader.Load of a VariableSizedWrapGrid, hr %#lx", hr);
+        else
+        {
+            IInspectable_QueryInterface(object, &IID_IUIElement, (void **)&ui);
+            IUIElement_Measure(ui, avail);
+            IUIElement_get_DesiredSize(ui, &desired);
+            /* row 0: the 2-wide one and one; row 1: one and the 2-high one (rows 1 and 2); without the spans 300x100 */
+            check(fabsf(desired.Width - 300) < 0.5f && fabsf(desired.Height - 150) < 0.5f,
+                  "a VariableSizedWrapGrid with ColumnSpan and RowSpan measures 300x150 (%.1fx%.1f)", desired.Width, desired.Height);
+            IUIElement_Release(ui);
+            IInspectable_Release(object);
+        }
+    }
+
     /* a PathGeometry of figures and segments, from markup (with and without the collection elements) and from code */
     {
         static const WCHAR *const markups[] =
