@@ -40,6 +40,7 @@
 #define WIDL_using_Windows_UI
 #define WIDL_using_Windows_UI_Composition
 #define WIDL_using_Windows_UI_Composition_Desktop
+#define WIDL_using_Windows_Graphics_Imaging
 #include <windows.storage.h>
 #include <windows.networking.connectivity.h>
 #include <windows.applicationmodel.background.h>
@@ -51,6 +52,7 @@
 #include <windows.graphics.directx.direct3d11.interop.h>
 #include <wine/mediaplayer.h>
 #include <windows.ui.composition.interop.h>
+#include <windows.graphics.imaging.h>
 /* Windows.UI.Xaml.Media has an ICompositionTarget too: Composition's is used by its full name */
 typedef __x_ABI_CWindows_CUI_CComposition_CICompositionTarget IVisualTarget;
 #define IID_IVisualTarget IID___x_ABI_CWindows_CUI_CComposition_CICompositionTarget
@@ -1999,6 +2001,216 @@ static IRandomAccessStream *open_file_stream( const WCHAR *path )
     return stream;
 }
 
+/* Windows.Graphics.Imaging: BitmapDecoder, BitmapFrame, PixelDataProvider and SoftwareBitmap (imaging.c) have no
+ * headers in Wine; their methods are called by vtable index, in metadata order */
+#define VCALL( obj, index, type, ... ) ((type)(*(void ***)(obj))[index])( (obj), __VA_ARGS__ )
+typedef HRESULT (WINAPI *get_ptr_fn)( void *, void ** );
+typedef HRESULT (WINAPI *get_uint_fn)( void *, UINT32 * );
+static const GUID IID_IBitmapDecoderStatics_t = {0x438ccb26,0xbcef,0x4e95,{0xba,0xd6,0x23,0xa8,0x22,0xe5,0x8d,0x01}};
+static const GUID IID_IBitmapFrame_t = {0x72a49a1c,0x8081,0x438d,{0x91,0xbc,0x94,0xec,0xfc,0x81,0x85,0xc6}};
+static const GUID IID_IBitmapFrameWithSoftwareBitmap_t = {0xfe287c9a,0x420c,0x4963,{0x87,0xad,0x69,0x14,0x36,0xe0,0x83,0x83}};
+static const GUID IID_IBitmapEncoderStatics_t = {0xa74356a7,0xa4e4,0x4eb9,{0x8e,0x40,0x56,0x4d,0xe7,0xe1,0xcc,0xb2}};
+static const GUID IID_IMemoryBufferByteAccess_t = {0x5b0d3235,0x4dba,0x4d44,{0x86,0x5e,0x8f,0x1d,0x0e,0x4f,0xd0,0x4d}};
+
+/* an operation's result */
+static void *op_result( void *op )
+{
+    void *result = NULL;
+    if (!op || FAILED(wait_async( op ))) return NULL;
+    VCALL( op, 8, get_ptr_fn, &result );
+    return result;
+}
+
+/* a bitmap's first bytes, through LockBuffer and IMemoryBufferByteAccess */
+static BYTE *bitmap_bytes( ISoftwareBitmap *bitmap, UINT32 *capacity, BitmapPlaneDescription *plane )
+{
+    IMemoryBufferReference *reference = NULL;
+    IMemoryBuffer *memory = NULL;
+    IBitmapBuffer *buffer = NULL;
+    void *access = NULL;
+    BYTE *bytes = NULL;
+
+    *capacity = 0;
+    if (FAILED(ISoftwareBitmap_LockBuffer( bitmap, BitmapBufferAccessMode_ReadWrite, &buffer ))) return NULL;
+    if (plane) IBitmapBuffer_GetPlaneDescription( buffer, 0, plane );
+    IBitmapBuffer_QueryInterface( buffer, &IID_IMemoryBuffer, (void **)&memory );
+    if (memory) IMemoryBuffer_CreateReference( memory, &reference );
+    if (reference) IMemoryBufferReference_QueryInterface( reference, &IID_IMemoryBufferByteAccess_t, &access );
+    if (access) ((HRESULT (WINAPI *)(void *, BYTE **, UINT32 *))(*(void ***)access)[3])( access, &bytes, capacity );
+    return bytes;   /* the references are kept: the test is short */
+}
+
+static void test_imaging( const WCHAR *dir )
+{
+    ISoftwareBitmapFactory *bitmaps = factory( L"Windows.Graphics.Imaging.SoftwareBitmap", &IID_ISoftwareBitmapFactory );
+    ISoftwareBitmapStatics *bitmap_statics = factory( L"Windows.Graphics.Imaging.SoftwareBitmap", &IID_ISoftwareBitmapStatics );
+    void *decoders = factory( L"Windows.Graphics.Imaging.BitmapDecoder", &IID_IBitmapDecoderStatics_t );
+    void *encoders = factory( L"Windows.Graphics.Imaging.BitmapEncoder", &IID_IBitmapEncoderStatics_t );
+    void *op = NULL, *decoder, *frame = NULL, *with_bitmap = NULL, *pixel_data, *encoder, *action = NULL, *info;
+    ISoftwareBitmap *bitmap, *converted = NULL, *view = NULL, *created = NULL;
+    const WCHAR *png = write_png( dir );
+    WCHAR copy[MAX_PATH];
+    BitmapPlaneDescription plane = {0};
+    UINT32 count = 0, width = 0, height = 0, size = 0, capacity;
+    INT32 format = 0, alpha = 0, w = 0;
+    IBitmapBuffer *buffer = NULL;
+    boolean read_only = FALSE;
+    HSTRING name = NULL;
+    GUID id = {0};
+    BYTE *bytes = NULL;
+
+    OK( VCALL( decoders, 8, HRESULT (WINAPI *)(void *, GUID *), &id ) );   /* PngDecoderId: WIC's decoder */
+    CHECK( IsEqualGUID( &id, &CLSID_WICPngDecoder2 ) );
+    OK( VCALL( decoders, 14, HRESULT (WINAPI *)(void *, IRandomAccessStream *, void **), open_file_stream( png ), &op ) );
+    decoder = op_result( op );
+    CHECK( decoder != NULL );
+    if (!decoder) return;
+    OK( VCALL( decoder, 8, get_uint_fn, &count ) );   /* FrameCount */
+    CHECK( count == 1 );
+    OK( VCALL( decoder, 7, get_ptr_fn, &info ) );   /* DecoderInformation */
+    OK( VCALL( info, 6, HRESULT (WINAPI *)(void *, GUID *), &id ) );
+    CHECK( IsEqualGUID( &id, &CLSID_WICPngDecoder2 ) );
+    OK( VCALL( info, 8, HRESULT (WINAPI *)(void *, HSTRING *), &name ) );
+    CHECK( name && WindowsGetStringLen( name ) > 0 );
+
+    /* the decoder is its first frame */
+    OK( IUnknown_QueryInterface( (IUnknown *)decoder, &IID_IBitmapFrame_t, &frame ) );
+    OK( VCALL( frame, 12, get_uint_fn, &width ) );
+    OK( VCALL( frame, 13, get_uint_fn, &height ) );
+    CHECK( width == 2 && height == 2 );
+    OK( VCALL( frame, 8, HRESULT (WINAPI *)(void *, INT32 *), &format ) );
+    OK( VCALL( frame, 9, HRESULT (WINAPI *)(void *, INT32 *), &alpha ) );
+    CHECK( format == BitmapPixelFormat_Bgra8 && alpha == BitmapAlphaMode_Straight );
+    OK( VCALL( frame, 16, get_ptr_fn, &op ) );   /* GetPixelDataAsync */
+    pixel_data = op_result( op );
+    CHECK( pixel_data != NULL );
+    if (pixel_data)
+    {
+        OK( VCALL( pixel_data, 6, HRESULT (WINAPI *)(void *, UINT32 *, BYTE **), &size, &bytes ) );
+        CHECK( size == 16 );
+        CHECK( bytes && bytes[2] == 255 && bytes[3] == 255 && bytes[5] == 255 && bytes[8] == 255 && bytes[15] == 0 );
+        CHECK( VCALL( pixel_data, 6, HRESULT (WINAPI *)(void *, UINT32 *, BYTE **), &size, &bytes ) != S_OK );
+    }
+    /* BitmapProperties: GetPropertiesAsync needs the names */
+    OK( VCALL( frame, 7, get_ptr_fn, &info ) );
+    CHECK( VCALL( info, 6, HRESULT (WINAPI *)(void *, void *, void **), NULL, &op ) == E_INVALIDARG );
+    /* BitmapPropertySet: a map of BitmapTypedValues */
+    {
+        static const GUID IID_IMap_typed = {0x2c70ef8d,0x5d4c,0x5185,{0x8d,0xb7,0xfe,0xd8,0x77,0x28,0x16,0x5d}};
+        static const GUID IID_IIterable_typed = {0x05f9430c,0x2f22,0x5638,{0xaa,0x89,0x8c,0x9a,0xbc,0xd5,0x4f,0xf9}};
+        static const GUID IID_IBitmapTypedValueFactory_t = {0x92dbb599,0xce13,0x46bb,{0x95,0x45,0xcb,0x3a,0x3f,0x63,0xeb,0x8b}};
+        IPropertyValueStatics *values = factory( L"Windows.Foundation.PropertyValue", &IID_IPropertyValueStatics );
+        void *typed_values = factory( L"Windows.Graphics.Imaging.BitmapTypedValue", &IID_IBitmapTypedValueFactory_t );
+        void *set = activate( L"Windows.Graphics.Imaging.BitmapPropertySet", &IID_IMap_typed );
+        void *iterable = NULL, *iterator = NULL, *pair = NULL, *typed = NULL, *got = NULL;
+        IInspectable *boxed = NULL;
+        boolean replaced = TRUE, has = FALSE;
+        HSTRING key = NULL;
+
+        OK( IPropertyValueStatics_CreateUInt16( values, 6, &boxed ) );
+        OK( VCALL( typed_values, 6, HRESULT (WINAPI *)(void *, IInspectable *, INT32, void **), boxed,
+                   PropertyType_UInt16, &typed ) );
+        OK( VCALL( set, 10, HRESULT (WINAPI *)(void *, HSTRING, void *, boolean *), hs( L"System.Photo.Orientation" ),
+                   typed, &replaced ) );   /* Insert */
+        CHECK( !replaced );
+        OK( VCALL( set, 7, get_uint_fn, &count ) );
+        CHECK( count == 1 );
+        OK( VCALL( set, 6, HRESULT (WINAPI *)(void *, HSTRING, void **), hs( L"System.Photo.Orientation" ), &got ) );
+        CHECK( got == typed );
+        CHECK( VCALL( set, 6, HRESULT (WINAPI *)(void *, HSTRING, void **), hs( L"Nope" ), &got ) == E_BOUNDS );
+        OK( IUnknown_QueryInterface( (IUnknown *)set, &IID_IIterable_typed, &iterable ) );
+        OK( VCALL( iterable, 6, get_ptr_fn, &iterator ) );
+        OK( VCALL( iterator, 7, HRESULT (WINAPI *)(void *, boolean *), &has ) );
+        CHECK( has );
+        OK( VCALL( iterator, 6, get_ptr_fn, &pair ) );
+        OK( VCALL( pair, 6, HRESULT (WINAPI *)(void *, HSTRING *), &key ) );
+        CHECK( key && !wcscmp( raw( key ), L"System.Photo.Orientation" ) );
+    }
+    /* another frame object */
+    OK( VCALL( decoder, 10, HRESULT (WINAPI *)(void *, UINT32, void **), 0, &op ) );
+    CHECK( op_result( op ) != NULL );
+    OK( VCALL( decoder, 10, HRESULT (WINAPI *)(void *, UINT32, void **), 1, &op ) );
+    CHECK( op && FAILED(wait_async( op )) );
+
+    /* a SoftwareBitmap of the frame, and its pixels through the bitmap buffer */
+    OK( IUnknown_QueryInterface( (IUnknown *)decoder, &IID_IBitmapFrameWithSoftwareBitmap_t, &with_bitmap ) );
+    OK( VCALL( with_bitmap, 6, get_ptr_fn, &op ) );
+    bitmap = op_result( op );
+    CHECK( bitmap != NULL );
+    if (!bitmap) return;
+    OK( ISoftwareBitmap_get_PixelWidth( bitmap, &w ) );
+    CHECK( w == 2 );
+    bytes = bitmap_bytes( bitmap, &capacity, &plane );
+    CHECK( capacity == 16 && plane.Stride == 8 && plane.Width == 2 && plane.Height == 2 );
+    CHECK( bytes && bytes[2] == 255 && bytes[5] == 255 );
+
+    /* conversions: Nv12 and back keeps the colours roughly, premultiplied alpha clears the transparent pixel */
+    OK( ISoftwareBitmapStatics_Convert( bitmap_statics, bitmap, BitmapPixelFormat_Nv12, &converted ) );
+    CHECK( converted && bitmap_bytes( converted, &capacity, &plane ) && capacity == 2 * 2 + 2 && plane.Stride == 2 );
+    OK( ISoftwareBitmapStatics_Convert( bitmap_statics, converted, BitmapPixelFormat_Bgra8, &created ) );
+    bytes = created ? bitmap_bytes( created, &capacity, NULL ) : NULL;
+    CHECK( bytes && bytes[3] == 255 );
+    OK( ISoftwareBitmapStatics_ConvertWithAlpha( bitmap_statics, bitmap, BitmapPixelFormat_Rgba8,
+                                                 BitmapAlphaMode_Premultiplied, &created ) );
+    bytes = created ? bitmap_bytes( created, &capacity, NULL ) : NULL;
+    CHECK( bytes && bytes[0] == 255 && bytes[2] == 0 && bytes[15] == 0 );   /* red is first in Rgba8 */
+    OK( ISoftwareBitmapStatics_Convert( bitmap_statics, bitmap, BitmapPixelFormat_Gray8, &created ) );
+    bytes = created ? bitmap_bytes( created, &capacity, NULL ) : NULL;
+    CHECK( bytes && capacity == 4 && bytes[1] > bytes[0] );   /* green is brighter than red */
+
+    /* a read-only view shares the pixels */
+    OK( ISoftwareBitmap_GetReadOnlyView( bitmap, &view ) );
+    OK( ISoftwareBitmap_get_IsReadOnly( view, &read_only ) );
+    CHECK( read_only );
+    CHECK( ISoftwareBitmap_LockBuffer( view, BitmapBufferAccessMode_ReadWrite, &buffer ) == E_ACCESSDENIED );
+    OK( ISoftwareBitmap_LockBuffer( view, BitmapBufferAccessMode_Read, &buffer ) );
+
+    /* new bitmaps */
+    CHECK( ISoftwareBitmapFactory_Create( bitmaps, BitmapPixelFormat_Bgra8, 0, 4, &created ) == E_INVALIDARG );
+    OK( ISoftwareBitmapFactory_CreateWithAlpha( bitmaps, BitmapPixelFormat_Bgra8, 3, 2, BitmapAlphaMode_Ignore, &created ) );
+    OK( ISoftwareBitmap_get_BitmapAlphaMode( created, (BitmapAlphaMode *)&alpha ) );
+    CHECK( alpha == BitmapAlphaMode_Ignore );
+    CHECK( ISoftwareBitmap_CopyTo( bitmap, created ) == E_INVALIDARG );   /* not the same size */
+    OK( ISoftwareBitmapStatics_Copy( bitmap_statics, bitmap, &created ) );
+    OK( ISoftwareBitmap_CopyTo( bitmap, created ) );
+
+    /* a decoder that doesn't take the file fails its operation */
+    OK( VCALL( decoders, 15, HRESULT (WINAPI *)(void *, GUID, IRandomAccessStream *, void **), CLSID_WICJpegDecoder,
+               open_file_stream( png ), &op ) );
+    CHECK( op && FAILED(wait_async( op )) );
+
+    /* transcoding writes the decoder's picture again */
+    swprintf( copy, MAX_PATH, L"%s\\tiny-copy.png", dir );
+    CopyFileW( png, copy, FALSE );
+    {
+        IAsyncOperation_IRandomAccessStream *open = NULL;
+        IRandomAccessStream *stream = NULL;
+        IStorageFile *file = NULL;
+
+        OK( file_from_path( copy, NULL ) );
+        OK( IAsyncOperation_StorageFile_GetResults( file_op, &file ) );
+        OK( IStorageFile_OpenAsync( file, FileAccessMode_ReadWrite, &open ) );
+        OK( wait_async( open ) );
+        OK( IAsyncOperation_IRandomAccessStream_GetResults( open, &stream ) );
+        OK( VCALL( encoders, 15, HRESULT (WINAPI *)(void *, IRandomAccessStream *, void *, void **), stream, decoder, &op ) );
+        encoder = op_result( op );
+        CHECK( encoder != NULL );
+        if (encoder)
+        {
+            OK( VCALL( encoder, 19, get_ptr_fn, &action ) );
+            OK( wait_async( action ) );
+        }
+    }
+    OK( VCALL( decoders, 14, HRESULT (WINAPI *)(void *, IRandomAccessStream *, void **), open_file_stream( copy ), &op ) );
+    decoder = op_result( op );
+    CHECK( decoder != NULL );
+    if (decoder && SUCCEEDED(IUnknown_QueryInterface( (IUnknown *)decoder, &IID_IBitmapFrame_t, &frame )))
+    {
+        OK( VCALL( frame, 12, get_uint_fn, &width ) );
+        CHECK( width == 2 );
+    }
+}
+
 /* WINE_UWP_GAMERPIC and WINE_UWP_XBL_DENY: the fake Xbox Live gives the player's picture and takes privileges away;
  * a XAML BitmapImage of an Xbox Live picture URL shows it */
 static void test_xbl_gamerpic( const WCHAR *dir )
@@ -3598,6 +3810,7 @@ int main( int argc, char **argv )
     printf( "element events\n" ); test_element_events();
     printf( "scheduled toasts\n" ); test_scheduled_toasts();
     printf( "bitmaps\n" ); test_bitmaps( dir );
+    printf( "imaging\n" ); test_imaging( dir );
     printf( "xbox live gamer picture\n" ); test_xbl_gamerpic( dir );
     printf( "xaml statics\n" ); test_xaml_statics();
     printf( "character groupings\n" ); test_character_groupings();

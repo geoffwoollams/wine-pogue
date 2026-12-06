@@ -9,7 +9,8 @@ Battery.AggregateBattery, ImageScanner.FromIdAsync, BrightnessOverride.GetForCur
 registers or implements it. Without it the app's first call fails with "class not registered"; with it, the call
 gets the answer of a PC without that hardware or service: no object (null), false, zero, an empty string, an
 operation that completes with one of these, an action that completes. Event handlers are accepted and never called.
-Methods whose answer can't be expressed that way (arrays, out parameters, operations with progress) are stubs.
+An array is empty. Methods whose answer can't be expressed that way (out parameters, operations with progress)
+are stubs.
 PREFIX_SYSTEM_REG (a prefix's system.reg) leaves out classes registered there by other DLLs.
 
 --extra is for classes a DLL implements by hand: it gives the statics interfaces of CLASS... that nothing in the tree
@@ -36,6 +37,7 @@ VALUES = {
     'Windows.System.Diagnostics.SystemDiagnosticInfo.get_PreferredArchitecture': '9',   # x64
     'Windows.UI.Text.Core.CoreTextServicesConstants.get_HiddenCharacter': '0xf8fd',
     'Windows.ApplicationModel.PackageContentGroup.get_RequiredGroupName': 'L"Required"',
+    'Windows.Graphics.Display.Core.HdmiDisplayInformation.GetForCurrentView': 'NULL',   # only an Xbox has one
 }
 
 
@@ -62,13 +64,13 @@ class StaticsGen(xgen.Gen):
 
     def answer(self, m):
         """the body of a static method, or None for a stub"""
-        if any(a[2] & 2 for a in m['args']) or any(a[1].kind in ('array', 'byref') for a in m['args']): return None
+        if any(a[2] & 2 for a in m['args']) or any(a[1].kind == 'byref' for a in m['args']): return None
         r = m['ret']
         name = m['name']
         if name.startswith('add_'): return '    result->value = 0;\n    return S_OK;\n'
         if name.startswith('remove_'): return '    return S_OK;\n'
         if r.kind == 'prim' and r.name == 'void': return '    return S_OK;\n'
-        if r.kind == 'array': return None
+        if r.kind == 'array': return '    *result_size = 0;\n    *result = NULL;\n    return S_OK;\n'   # none here
         if r.kind == 'generic':
             g = r.name
             if g == 'Windows.Foundation.IReference`1': return '    *result = NULL;\n    return S_OK;\n'   # not set
@@ -161,8 +163,8 @@ class StaticsGen(xgen.Gen):
                         class_bodies.append('%s\n{\n    FIXME( "iface %%p stub!\\n", iface );\n    return E_NOTIMPL;\n}\n' % sig)
                         stubs += 1
                 class_guids['IID_' + iname] = self.w.guid(self.w.types[s])
-                class_tables.append('static void *sgen_%s_%s_vtbl[] =\n{\n    SGEN_IINSPECTABLE,\n%s\n};\n' % (
-                    cname, iname, ',\n'.join('    (void *)%s' % f for f in fns)))
+                class_tables.append('static void *sgen_%s_%s_vtbl[] =\n{\n    SGEN_IINSPECTABLE,\n%s};\n' % (
+                    cname, iname, ''.join('    (void *)%s%s\n' % (f, ',' if i < len(fns) - 1 else '') for i, f in enumerate(fns))))
                 entries.append((iname, cname))
             if not real and extra is None: continue
             bodies.extend(class_bodies)
