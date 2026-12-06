@@ -35,6 +35,8 @@ BODIES = {
     _BD + 'IBackgroundDownloaderStaticMethods_GetCurrentDownloadsForGroupAsync': '    return background_current_downloads( result );\n',
     _BD + 'IBackgroundDownloaderStaticMethods2_GetCurrentDownloadsForTransferGroupAsync':
         '    return background_current_downloads( result );\n',
+    'gen_Windows_UI_ViewManagement_ApplicationViewTransferContext_IApplicationViewTransferContextStatics_get_DataPackageFormatId':
+        '    return WindowsCreateString( L"ApplicationViewTransferContext", 30, result );\n',
 }
 def is_property(m):
     return bool(m['flags'] & 0x0800 and re.match(r'^(get|put|add|remove)_', m['name']))
@@ -50,6 +52,19 @@ def answer_body(m):
     if r.kind == 'prim' and r.name == 'boolean':
         return '    *result = FALSE;\n    return S_OK;\n'
     return None
+
+
+# classes whose Create* methods may leave out arguments no property keeps (ViewModePreferences.CreateDefault( mode ))
+CREATOR_LOOSE = {'Windows.UI.ViewManagement.ViewModePreferences'}
+
+
+def is_creator(m, full):
+    """a static method that makes an object of its class (JumpListItem.CreateWithArguments, ViewModePreferences.
+    CreateDefault): it sets the properties its arguments are named after, and leaves out the others"""
+    r = m['ret']
+    return m['name'].startswith('Create') and r.kind == 'named' and r.name == full and \
+        not full.startswith('Windows.UI.Composition.') and \
+        not any(a[1].kind in ('array', 'byref') or a[2] & 2 for a in m['args'])
 
 
 def needs_stub(m):
@@ -68,6 +83,8 @@ DEFAULTS = {
         'ActivatableClassId': 'Windows.Media.Core.FaceDetectionEffect',
         'Properties': 'Windows.Foundation.Collections.PropertySet',
         'DetectionMode': '2'},
+    'Windows.Services.Store.StorePackageInstallOptions': {'AllowForcedAppRestart': 'TRUE'},
+    'Windows.UI.Shell.WindowTab': {'Group': 'Windows.UI.Shell.WindowTabGroup'},
 }
 
 # classes apps can't create, made only as the value of another class's property (DEFAULTS)
@@ -150,7 +167,8 @@ class ObjGen(xgen.Gen):
                     self.static_ifaces.add(f)
                     factories.append(f)
             if not [f for f in factories if f not in self.static_ifaces] and not self.default_constructible(idx) and \
-               full not in INTERNAL: continue
+               full not in INTERNAL and not any(is_creator(m, full) for f in factories for m in self.w.methods(self.w.types[f])):
+                continue
             ifaces, ok = [], True
             for iface, ii in self.w.ifaces[idx]:
                 t = self.w.typespec(iface)
@@ -255,7 +273,8 @@ class ObjGen(xgen.Gen):
                     fn = 'gen_%s_%s_%s' % (cname, iname, name)
                     fns.append(fn)
                     sig = 'static HRESULT WINAPI %s( void *iface%s )' % (fn, ''.join(', ' + p for p in self.params(m)))
-                    if f in self.static_ifaces:
+                    creator = f in self.static_ifaces and is_creator(m, full)
+                    if f in self.static_ifaces and not creator:
                         body = BODIES.get(fn) or answer_body(m)
                         if body:
                             class_bodies.append('%s\n{\n    TRACE( "iface %%p\\n", iface );\n%s}\n' % (sig, body))
@@ -267,7 +286,7 @@ class ObjGen(xgen.Gen):
                     sets = []
                     for an, at, af in m['args']:
                         key = lower.get(an.lower()) or lower.get(ARG_ALIASES.get(an.lower(), ''))
-                        if not key and marker: continue
+                        if not key and (marker or creator and full in CREATOR_LOOSE): continue
                         kind = self.prop_kind(at) if at.kind != 'array' else None
                         if not key or kind is None or props[key][1] != kind or (kind == 'VAL' and self.ctype(at) != props[key][2]):
                             sets = None
