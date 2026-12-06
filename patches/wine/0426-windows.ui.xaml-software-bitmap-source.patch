@@ -1,0 +1,341 @@
+Subject: windows.ui.xaml: SoftwareBitmapSource.
+
+Camera, photo and media apps show a Windows.Graphics.Imaging.SoftwareBitmap in an Image through a
+SoftwareBitmapSource: SetBitmapAsync copies the bitmap's pixels (BGRA8 with premultiplied or no alpha, others
+fail with E_INVALIDARG as on Windows) into premultiplied BGRA pixels that Images and ImageBrushes draw like a
+WriteableBitmap's; a null bitmap clears it and Close drops the pixels. The class was a generic property bag.
+diff --git a/dlls/windows.ui.xaml/software_bitmap_source.c b/dlls/windows.ui.xaml/software_bitmap_source.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.ui.xaml/software_bitmap_source.c
+@@ -0,0 +1,272 @@
++/* WinRT Windows.UI.Xaml.Media.Imaging.SoftwareBitmapSource
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* An image source showing a Windows.Graphics.Imaging.SoftwareBitmap (camera previews, edited photos, decoded frames):
++ * SetBitmapAsync copies the bitmap's pixels, which must be BGRA8 with premultiplied or no alpha as on Windows, into
++ * 32-bit premultiplied BGRA pixels that Images and ImageBrushes draw like a WriteableBitmap's. Setting null clears it,
++ * Close drops the pixels. */
++
++#define WIDL_using_Windows_Graphics_Imaging
++#define WIDL_using_Windows_Storage_Streams
++#include "private.h"
++#include "windows.graphics.imaging.h"
++#include "robuffer.h"
++#include "wine/iid_once.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(xaml);
++
++static const GUID IID_ISoftwareBitmapSource_ = {0xd2dd9ed0,0xd3c5,0x4056,{0x91,0xb5,0xb7,0xc1,0xd1,0xe8,0x13,0x0e}};
++
++#define MAX_SOFTWARE_BITMAP_SIDE 16384
++
++struct software_bitmap_source
++{
++    const void *const *sbs_vtbl;      /* ISoftwareBitmapSource */
++    IImageSource IImageSource_iface;
++    IClosable IClosable_iface;
++    LONG ref;
++    struct image_pixels pixels;       /* owned copy, premultiplied BGRA */
++    CRITICAL_SECTION cs;
++};
++
++static const void *const sbs_vtbl[];
++
++#define SBS_FROM( iface ) CONTAINING_RECORD( iface, struct software_bitmap_source, sbs_vtbl )
++
++static HRESULT WINAPI sbs_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    struct software_bitmap_source *impl = SBS_FROM( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_ISoftwareBitmapSource_ ))
++        *out = &impl->sbs_vtbl;
++    else if (IsEqualGUID( iid, &IID_IImageSource ))
++        *out = &impl->IImageSource_iface;
++    else if (IsEqualGUID( iid, &IID_IClosable ))
++        *out = &impl->IClosable_iface;
++    else
++    {
++        if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    InterlockedIncrement( &impl->ref );
++    return S_OK;
++}
++
++static ULONG WINAPI sbs_AddRef( void *iface )
++{
++    return InterlockedIncrement( &SBS_FROM( iface )->ref );
++}
++
++static ULONG WINAPI sbs_Release( void *iface )
++{
++    struct software_bitmap_source *impl = SBS_FROM( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        free( impl->pixels.bits );
++        DeleteCriticalSection( &impl->cs );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI sbs_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI sbs_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    static const WCHAR class_name[] = L"Windows.UI.Xaml.Media.Imaging.SoftwareBitmapSource";
++    return WindowsCreateString( class_name, wcslen( class_name ), name );
++}
++
++static HRESULT WINAPI sbs_GetTrustLevel( void *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++/* copy the bitmap's pixels: BGRA8, premultiplied (copied as is) or ignored alpha (made opaque) */
++static HRESULT copy_bitmap( ISoftwareBitmap *bitmap, struct image_pixels *out )
++{
++    IBufferFactory *factory = NULL;
++    IBufferByteAccess *access = NULL;
++    IBuffer *buffer = NULL;
++    BitmapPixelFormat format;
++    BitmapAlphaMode alpha;
++    INT32 width, height;
++    BYTE *bits = NULL;
++    HSTRING name;
++    HRESULT hr;
++    UINT32 i;
++
++    if (FAILED(hr = ISoftwareBitmap_get_BitmapPixelFormat( bitmap, &format ))) return hr;
++    if (FAILED(hr = ISoftwareBitmap_get_BitmapAlphaMode( bitmap, &alpha ))) return hr;
++    if (FAILED(hr = ISoftwareBitmap_get_PixelWidth( bitmap, &width ))) return hr;
++    if (FAILED(hr = ISoftwareBitmap_get_PixelHeight( bitmap, &height ))) return hr;
++    /* Windows: "only supports SoftwareBitmap with positive width/height, BGRA8 and premultiplied or no alpha" */
++    if (format != BitmapPixelFormat_Bgra8 || alpha == BitmapAlphaMode_Straight) return E_INVALIDARG;
++    if (width <= 0 || height <= 0 || width > MAX_SOFTWARE_BITMAP_SIDE || height > MAX_SOFTWARE_BITMAP_SIDE)
++        return E_INVALIDARG;
++
++    if (FAILED(hr = WindowsCreateString( L"Windows.Storage.Streams.Buffer", 30, &name ))) return hr;
++    hr = RoGetActivationFactory( name, &IID_IBufferFactory, (void **)&factory );
++    WindowsDeleteString( name );
++    if (SUCCEEDED(hr)) hr = IBufferFactory_Create( factory, width * height * 4, &buffer );
++    if (factory) IBufferFactory_Release( factory );
++    if (SUCCEEDED(hr)) hr = ISoftwareBitmap_CopyToBuffer( bitmap, buffer );
++    if (SUCCEEDED(hr)) hr = IBuffer_QueryInterface( buffer, &IID_IBufferByteAccess, (void **)&access );
++    if (SUCCEEDED(hr)) hr = IBufferByteAccess_Buffer( access, &bits );
++    if (SUCCEEDED(hr) && !bits) hr = E_FAIL;
++    if (SUCCEEDED(hr) && !(out->bits = malloc( width * height * 4 ))) hr = E_OUTOFMEMORY;
++    if (SUCCEEDED(hr))
++    {
++        memcpy( out->bits, bits, width * height * 4 );
++        if (alpha == BitmapAlphaMode_Ignore) for (i = 0; i < width * height; i++) out->bits[i * 4 + 3] = 0xff;
++        out->width = width;
++        out->height = height;
++        out->stride = width * 4;
++    }
++    if (access) IBufferByteAccess_Release( access );
++    if (buffer) IBuffer_Release( buffer );
++    return hr;
++}
++
++static HRESULT WINAPI sbs_SetBitmapAsync( void *iface, ISoftwareBitmap *bitmap, IAsyncAction **value )
++{
++    struct software_bitmap_source *impl = SBS_FROM( iface );
++    struct image_pixels pixels = {0}, old;
++    HRESULT hr;
++
++    TRACE( "iface %p, bitmap %p, value %p.\n", iface, bitmap, value );
++    if (!value) return E_POINTER;
++    if (bitmap && FAILED(hr = copy_bitmap( bitmap, &pixels ))) return hr;
++    EnterCriticalSection( &impl->cs );
++    old = impl->pixels;
++    impl->pixels = pixels;
++    LeaveCriticalSection( &impl->cs );
++    free( old.bits );
++    window_invalidate();
++    return done_action_create( S_OK, value );
++}
++
++static const void *const sbs_vtbl[] =
++{
++    sbs_QueryInterface, sbs_AddRef, sbs_Release, sbs_GetIids, sbs_GetRuntimeClassName, sbs_GetTrustLevel,
++    sbs_SetBitmapAsync,
++};
++
++DEFINE_IINSPECTABLE_( sbs_image, IImageSource, struct software_bitmap_source, sbs_from_IImageSource,
++                      IImageSource_iface, (IInspectable *)&impl->sbs_vtbl )
++
++static const IImageSourceVtbl sbs_image_vtbl =
++{
++    sbs_image_QueryInterface, sbs_image_AddRef, sbs_image_Release, sbs_image_GetIids,
++    sbs_image_GetRuntimeClassName, sbs_image_GetTrustLevel,
++};
++
++DEFINE_IINSPECTABLE_( sbs_closable, IClosable, struct software_bitmap_source, sbs_from_IClosable,
++                      IClosable_iface, (IInspectable *)&impl->sbs_vtbl )
++
++static HRESULT WINAPI sbs_closable_Close( IClosable *iface )
++{
++    struct software_bitmap_source *impl = sbs_from_IClosable( iface );
++    BYTE *bits;
++
++    TRACE( "iface %p.\n", iface );
++    EnterCriticalSection( &impl->cs );
++    bits = impl->pixels.bits;
++    memset( &impl->pixels, 0, sizeof(impl->pixels) );
++    LeaveCriticalSection( &impl->cs );
++    free( bits );
++    if (bits) window_invalidate();
++    return S_OK;
++}
++
++static const IClosableVtbl sbs_closable_vtbl =
++{
++    sbs_closable_QueryInterface, sbs_closable_AddRef, sbs_closable_Release, sbs_closable_GetIids,
++    sbs_closable_GetRuntimeClassName, sbs_closable_GetTrustLevel, sbs_closable_Close,
++};
++
++static HRESULT software_bitmap_source_create( IInspectable **out )
++{
++    struct software_bitmap_source *impl;
++
++    if (!out) return E_POINTER;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->sbs_vtbl = sbs_vtbl;
++    impl->IImageSource_iface.lpVtbl = &sbs_image_vtbl;
++    impl->IClosable_iface.lpVtbl = &sbs_closable_vtbl;
++    impl->ref = 1;
++    InitializeCriticalSection( &impl->cs );
++    *out = (IInspectable *)&impl->sbs_vtbl;
++    return S_OK;
++}
++
++/* the pixels stay owned by the source: the caller draws them before the source can change (UI thread) */
++BOOL software_bitmap_source_pixels( IInspectable *source, struct image_pixels *out )
++{
++    struct software_bitmap_source *impl;
++    IInspectable *inspectable;
++    BOOL ret;
++
++    if (!source || FAILED(IInspectable_QueryInterface( source, &IID_ISoftwareBitmapSource_, (void **)&inspectable )))
++        return FALSE;
++    if (inspectable->lpVtbl != (void *)sbs_vtbl)
++    {
++        IInspectable_Release( inspectable );
++        return FALSE;
++    }
++    impl = SBS_FROM( inspectable );
++    EnterCriticalSection( &impl->cs );
++    if ((ret = !!impl->pixels.bits)) *out = impl->pixels;
++    LeaveCriticalSection( &impl->cs );
++    IInspectable_Release( inspectable );
++    return ret;
++}
++
++/* ---- the factory: activatable, no statics ---- */
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++    {
++        *out = iface;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface ) { return 2; }
++static ULONG WINAPI factory_Release( IActivationFactory *iface ) { return 1; }
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    return software_bitmap_source_create( instance );
++}
++
++static const IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface, factory_AddRef, factory_Release, factory_GetIids, factory_GetRuntimeClassName,
++    factory_GetTrustLevel, factory_ActivateInstance,
++};
++
++static IActivationFactory factory = { &factory_vtbl };
++IActivationFactory *software_bitmap_source_factory = &factory;
+diff --git a/dlls/windows.ui.xaml/image.c b/dlls/windows.ui.xaml/image.c
+--- a/dlls/windows.ui.xaml/image.c
++++ b/dlls/windows.ui.xaml/image.c
+@@ -1017,7 +1017,7 @@
+     action_info_get_ErrorCode, action_info_Cancel, action_info_Close,
+ };
+ 
+-static HRESULT done_action_create( HRESULT result, IAsyncAction **value )
++HRESULT done_action_create( HRESULT result, IAsyncAction **value )
+ {
+     struct done_action *impl;
+ 
+@@ -1111,7 +1111,8 @@
+ {
+     struct bitmap_image *bitmap = bitmap_from_source( source );
+ 
+-    if (!bitmap) return writeable_bitmap_pixels( source, out ) || surface_image_pixels( source, out );
++    if (!bitmap) return writeable_bitmap_pixels( source, out ) || surface_image_pixels( source, out ) ||
++                        software_bitmap_source_pixels( source, out );
+     if (bitmap->state != IMAGE_LOADED || !bitmap->pixels.bits) return FALSE;
+     *out = bitmap->pixels;
+     return TRUE;
+diff --git a/dlls/windows.ui.xaml/private.h b/dlls/windows.ui.xaml/private.h
+--- a/dlls/windows.ui.xaml/private.h
++++ b/dlls/windows.ui.xaml/private.h
+@@ -1033,6 +1033,9 @@
+ extern IActivationFactory *selection_args_factory( void );   /* items.c */
+ extern IActivationFactory *access_key_manager_factory_get( void );   /* access_keys.c */
+ BOOL surface_image_pixels( IInspectable *source, struct image_pixels *out );
++extern IActivationFactory *software_bitmap_source_factory;   /* software_bitmap_source.c */
++BOOL software_bitmap_source_pixels( IInspectable *source, struct image_pixels *out );
++HRESULT done_action_create( HRESULT result, IAsyncAction **value );   /* image.c: an action finished with result */
+ extern IActivationFactory *framework_element_factory;
+ extern IActivationFactory *flyout_base_factory;
+ extern IActivationFactory *binding_factory;
+diff --git a/dlls/windows.ui.xaml/Makefile.in b/dlls/windows.ui.xaml/Makefile.in
+--- a/dlls/windows.ui.xaml/Makefile.in
++++ b/dlls/windows.ui.xaml/Makefile.in
+@@ -77,6 +77,7 @@
+ 	reader.c \
+ 	settings_flyout.c \
+ 	shapes.c \
++	software_bitmap_source.c \
+ 	state_trigger.c \
+ 	statics_gen.c \
+ 	struct_helpers.c \
+diff --git a/dlls/windows.ui.xaml/main.c b/dlls/windows.ui.xaml/main.c
+--- a/dlls/windows.ui.xaml/main.c
++++ b/dlls/windows.ui.xaml/main.c
+@@ -232,6 +232,8 @@
+         IActivationFactory_QueryInterface( selection_args_factory(), &IID_IActivationFactory, (void **)factory );
+     if (!wcscmp( buffer, RuntimeClass_Windows_UI_Xaml_Media_Imaging_WriteableBitmap ))
+         IActivationFactory_QueryInterface( writeable_bitmap_factory, &IID_IActivationFactory, (void **)factory );
++    if (!wcscmp( buffer, L"Windows.UI.Xaml.Media.Imaging.SoftwareBitmapSource" ))
++        IActivationFactory_QueryInterface( software_bitmap_source_factory, &IID_IActivationFactory, (void **)factory );
+     if (!wcscmp( buffer, L"Windows.UI.Xaml.Media.Imaging.SurfaceImageSource" ))
+         IActivationFactory_QueryInterface( surface_image_factory, &IID_IActivationFactory, (void **)factory );
+     if (navigation_transition_factory( buffer ))

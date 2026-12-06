@@ -537,8 +537,9 @@ static void test_websocket( int port )
     CHECK( try_connect( url ) == (HRESULT)0x80190191 );   /* HTTP_E_STATUS_DENIED */
     swprintf( url, 128, L"ws://127.0.0.1:%d/redirect", port );
     CHECK( try_connect( url ) == (HRESULT)0x8019012e );   /* not followed */
-    CHECK( try_connect( L"wss://rta.xboxlive.com/connect" ) == (HRESULT)0x80072ee7 );
-    CHECK( try_connect( L"wss://RTA.XboxLive.com./connect" ) == (HRESULT)0x80072ee7 );
+    /* the fake Xbox Live answers real-time activity in the process (patch 0298); other Microsoft hosts stay away */
+    CHECK( try_connect( L"wss://rta.xboxlive.com/connect" ) == S_OK );
+    CHECK( try_connect( L"wss://RTA.XboxLive.com./connect" ) == S_OK );
     CHECK( try_connect( L"wss://login.live.com/" ) == (HRESULT)0x80072ee7 );
     CHECK( try_connect( L"http://127.0.0.1/" ) == E_INVALIDARG );
     SetEnvironmentVariableW( L"WINE_UWP_OFFLINE", L"1" );
@@ -2211,6 +2212,113 @@ static void test_imaging( const WCHAR *dir )
     }
 }
 
+/* Windows.Media.VideoFrame and AudioFrame (media_frame.c): software and surface-backed frames, copies between them */
+static void test_software_bitmap_source(void)
+{
+    static const GUID IID_ISoftwareBitmapSource_t = {0xd2dd9ed0,0xd3c5,0x4056,{0x91,0xb5,0xb7,0xc1,0xd1,0xe8,0x13,0x0e}};
+    static const GUID IID_IImageSource_t = {0x737ef309,0xea41,0x4d96,{0xa7,0x1c,0x98,0xe9,0x8e,0xfc,0xab,0x07}};
+    ISoftwareBitmapFactory *bitmaps = factory( L"Windows.Graphics.Imaging.SoftwareBitmap", &IID_ISoftwareBitmapFactory );
+    void *source = activate( L"Windows.UI.Xaml.Media.Imaging.SoftwareBitmapSource", &IID_ISoftwareBitmapSource_t );
+    ISoftwareBitmap *premultiplied = NULL, *straight = NULL, *rgba = NULL;
+    void *image = NULL, *action = NULL;
+    IClosable *closable = NULL;
+    typedef HRESULT (WINAPI *set_fn)(void *, ISoftwareBitmap *, void **);
+
+    CHECK( source != NULL );
+    if (!source || !bitmaps) return;
+    OK( IUnknown_QueryInterface( (IUnknown *)source, &IID_IImageSource_t, &image ) );
+    OK( IUnknown_QueryInterface( (IUnknown *)source, &IID_IClosable, (void **)&closable ) );
+    OK( ISoftwareBitmapFactory_CreateWithAlpha( bitmaps, BitmapPixelFormat_Bgra8, 4, 3, BitmapAlphaMode_Premultiplied, &premultiplied ) );
+    OK( ISoftwareBitmapFactory_CreateWithAlpha( bitmaps, BitmapPixelFormat_Bgra8, 4, 3, BitmapAlphaMode_Straight, &straight ) );
+    OK( ISoftwareBitmapFactory_CreateWithAlpha( bitmaps, BitmapPixelFormat_Rgba8, 4, 3, BitmapAlphaMode_Premultiplied, &rgba ) );
+    OK( VCALL( source, 6, set_fn, premultiplied, &action ) );
+    CHECK( action != NULL );
+    if (action) { IUnknown_Release( (IUnknown *)action ); action = NULL; }
+    /* only BGRA8 with premultiplied or no alpha, as on Windows */
+    CHECK( VCALL( source, 6, set_fn, straight, &action ) == E_INVALIDARG );
+    CHECK( VCALL( source, 6, set_fn, rgba, &action ) == E_INVALIDARG );
+    OK( VCALL( source, 6, set_fn, NULL, &action ) );   /* null clears it */
+    if (action) IUnknown_Release( (IUnknown *)action );
+    if (closable) { OK( IClosable_Close( closable ) ); IClosable_Release( closable ); }
+    if (image) IUnknown_Release( (IUnknown *)image );
+    if (premultiplied) ISoftwareBitmap_Release( premultiplied );
+    if (straight) ISoftwareBitmap_Release( straight );
+    if (rgba) ISoftwareBitmap_Release( rgba );
+    IUnknown_Release( (IUnknown *)source );
+    ISoftwareBitmapFactory_Release( bitmaps );
+}
+
+static void test_media_frames(void)
+{
+    static const GUID IID_IVideoFrameFactory_t = {0x014b6d69,0x2228,0x4c92,{0x92,0xff,0x50,0xc3,0x80,0xd3,0xe7,0x76}};
+    static const GUID IID_IVideoFrameStatics_t = {0xab2a556f,0x6111,0x4b33,{0x8e,0xc3,0x2b,0x20,0x9a,0x02,0xe1,0x7a}};
+    static const GUID IID_IMediaFrame_t = {0xbfb52f8c,0x5943,0x47d8,{0x8e,0x10,0x05,0x30,0x8a,0xa5,0xfb,0xd0}};
+    static const GUID IID_IAudioFrameFactory_t = {0x91a90ade,0x2422,0x40a6,{0xb9,0xad,0x30,0xd0,0x24,0x04,0x31,0x7d}};
+    void *frames = factory( L"Windows.Media.VideoFrame", &IID_IVideoFrameFactory_t );
+    void *frame_statics = factory( L"Windows.Media.VideoFrame", &IID_IVideoFrameStatics_t );
+    void *audio_frames = factory( L"Windows.Media.AudioFrame", &IID_IAudioFrameFactory_t );
+    void *frame = NULL, *nv12 = NULL, *media = NULL, *surface_frame = NULL, *back = NULL, *action = NULL;
+    void *audio = NULL, *audio_buffer = NULL, *properties = NULL, *surface = NULL;
+    ISoftwareBitmap *bitmap = NULL, *converted = NULL;
+    IMemoryBuffer *memory = NULL;
+    IMemoryBufferReference *reference = NULL;
+    UINT32 capacity = 0, length = 0;
+    HSTRING type = NULL;
+    BYTE *bytes;
+
+    OK( VCALL( frames, 6, HRESULT (WINAPI *)(void *, INT32, INT32, INT32, void **), BitmapPixelFormat_Bgra8, 4, 4, &frame ) );
+    OK( VCALL( frame, 6, get_ptr_fn, (void **)&bitmap ) );   /* SoftwareBitmap */
+    CHECK( bitmap != NULL );
+    if (!bitmap) return;
+    bytes = bitmap_bytes( bitmap, &capacity, NULL );
+    CHECK( capacity == 64 );
+    if (bytes) { memset( bytes, 0, 64 ); bytes[2] = 255; bytes[3] = 255; }   /* a red first pixel */
+    OK( IUnknown_QueryInterface( (IUnknown *)frame, &IID_IMediaFrame_t, &media ) );
+    OK( VCALL( media, 6, HRESULT (WINAPI *)(void *, HSTRING *), &type ) );
+    CHECK( type && !wcscmp( raw( type ), L"Video" ) );
+    OK( VCALL( media, 16, get_ptr_fn, &properties ) );   /* ExtendedProperties */
+    CHECK( properties != NULL );
+
+    /* a copy converts: into an Nv12 frame of another size */
+    OK( VCALL( frames, 6, HRESULT (WINAPI *)(void *, INT32, INT32, INT32, void **), BitmapPixelFormat_Nv12, 8, 8, &nv12 ) );
+    OK( VCALL( frame, 7, HRESULT (WINAPI *)(void *, void *, void **), nv12, &action ) );   /* CopyToAsync */
+    OK( wait_async( action ) );
+    OK( VCALL( nv12, 6, get_ptr_fn, (void **)&converted ) );
+    bytes = converted ? bitmap_bytes( converted, &capacity, NULL ) : NULL;
+    CHECK( capacity == 8 * 8 * 3 / 2 && bytes && bytes[0] > 50 && bytes[0] < 100 );   /* red's luma, scaled up */
+
+    /* a surface-backed frame: no SoftwareBitmap; copies go through the texture */
+    if (SUCCEEDED(VCALL( frame_statics, 6, HRESULT (WINAPI *)(void *, INT32, INT32, INT32, void **), 87, 4, 4,
+                         &surface_frame )))
+    {
+        void *got = (void *)1;
+        OK( VCALL( surface_frame, 6, get_ptr_fn, &got ) );
+        CHECK( got == NULL );
+        OK( VCALL( surface_frame, 8, get_ptr_fn, &surface ) );
+        CHECK( surface != NULL );
+        OK( VCALL( frame, 7, HRESULT (WINAPI *)(void *, void *, void **), surface_frame, &action ) );
+        OK( VCALL( frames, 6, HRESULT (WINAPI *)(void *, INT32, INT32, INT32, void **), BitmapPixelFormat_Bgra8, 4, 4, &back ) );
+        OK( VCALL( surface_frame, 7, HRESULT (WINAPI *)(void *, void *, void **), back, &action ) );
+        OK( VCALL( back, 6, get_ptr_fn, (void **)&converted ) );
+        bytes = converted ? bitmap_bytes( converted, &capacity, NULL ) : NULL;
+        CHECK( bytes && bytes[2] == 255 && bytes[3] == 255 );
+    }
+    else printf( "no Direct3D device: surface-backed frames not tested\n" );
+
+    /* AudioFrame: a buffer of samples */
+    OK( VCALL( audio_frames, 6, HRESULT (WINAPI *)(void *, UINT32, void **), 16, &audio ) );
+    OK( VCALL( audio, 6, HRESULT (WINAPI *)(void *, INT32, void **), 1, &audio_buffer ) );   /* LockBuffer */
+    OK( VCALL( audio_buffer, 6, get_uint_fn, &capacity ) );
+    OK( VCALL( audio_buffer, 7, get_uint_fn, &length ) );
+    CHECK( capacity == 16 && length == 16 );
+    OK( VCALL( audio_buffer, 8, HRESULT (WINAPI *)(void *, UINT32), 8 ) );
+    CHECK( VCALL( audio_buffer, 8, HRESULT (WINAPI *)(void *, UINT32), 17 ) == E_INVALIDARG );
+    OK( IUnknown_QueryInterface( (IUnknown *)audio_buffer, &IID_IMemoryBuffer, (void **)&memory ) );
+    OK( IMemoryBuffer_CreateReference( memory, &reference ) );
+    OK( IMemoryBufferReference_get_Capacity( reference, &capacity ) );
+    CHECK( capacity == 16 );
+}
+
 /* WINE_UWP_GAMERPIC and WINE_UWP_XBL_DENY: the fake Xbox Live gives the player's picture and takes privileges away;
  * a XAML BitmapImage of an Xbox Live picture URL shows it */
 static void test_xbl_gamerpic( const WCHAR *dir )
@@ -3811,6 +3919,8 @@ int main( int argc, char **argv )
     printf( "scheduled toasts\n" ); test_scheduled_toasts();
     printf( "bitmaps\n" ); test_bitmaps( dir );
     printf( "imaging\n" ); test_imaging( dir );
+    printf( "media frames\n" ); test_media_frames();
+    printf( "software bitmap source\n" ); test_software_bitmap_source();
     printf( "xbox live gamer picture\n" ); test_xbl_gamerpic( dir );
     printf( "xaml statics\n" ); test_xaml_statics();
     printf( "character groupings\n" ); test_character_groupings();
