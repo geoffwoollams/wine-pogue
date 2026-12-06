@@ -1,0 +1,1101 @@
+Subject: twinapi.appcore: Windows.Media.VideoFrame and AudioFrame.
+
+Apps make VideoFrames to copy camera previews and media player frames into, and AudioFrames for audio graph input
+nodes. A VideoFrame holds a SoftwareBitmap or a Direct3D 11 surface (CreateAsDirect3D11SurfaceBacked makes a
+texture on the app's device or one of its own, CreateWithSoftwareBitmap / CreateWithDirect3D11Surface wrap the
+app's); CopyToAsync and CopyToAsync with bounds convert and scale between any two, through a staging texture for
+surfaces. IMediaFrame keeps the times, the discontinuity flag and an ExtendedProperties PropertySet. AudioFrame's
+LockBuffer gives an AudioBuffer (capacity, length) whose memory reference answers IMemoryBufferByteAccess.
+Both are registered here, as Windows' RTMediaFrame.dll registers them.
+diff --git a/dlls/twinapi.appcore/media_frame.c b/dlls/twinapi.appcore/media_frame.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/twinapi.appcore/media_frame.c
+@@ -0,0 +1,861 @@
++/*
++ * Windows.Media.VideoFrame and AudioFrame
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* A VideoFrame holds either a SoftwareBitmap (imaging.c) or a Direct3D surface, made on a Direct3D 11 device of its
++ * own or the app's: apps make them to copy camera previews and media player frames into (CopyToAsync converts and
++ * scales between any two). An AudioFrame holds a buffer of samples that LockBuffer gives as an AudioBuffer, whose
++ * memory reference answers IMemoryBufferByteAccess. */
++
++#define COBJMACROS
++#include "private.h"
++#include "roapi.h"
++#include "d3d11.h"
++#define WIDL_using_Windows_Graphics_Imaging
++#include "windows.graphics.imaging.h"
++#include "wine/iid_once.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
++
++/* imaging.c */
++struct pixels;
++extern struct pixels *imaging_pixels_create( UINT32 size );
++extern void imaging_pixels_release( struct pixels *pixels );
++extern HRESULT imaging_pixels_reference( struct pixels *pixels, IMemoryBufferReference **value );
++extern HRESULT imaging_bitmap_create( INT32 format, INT32 alpha, UINT32 width, UINT32 height, ISoftwareBitmap **out );
++extern HRESULT imaging_bitmap_from_surface( IInspectable *surface, ISoftwareBitmap **out );
++extern HRESULT imaging_bitmap_copy( ISoftwareBitmap *src, const BitmapBounds *src_bounds, ISoftwareBitmap *dst,
++                                    const BitmapBounds *dst_bounds );
++extern HRESULT imaging_bitmap_to_surface( ISoftwareBitmap *src, IInspectable *surface );
++
++static const GUID IID_IVideoFrame_ = {0x0cc06625,0x90fc,0x4c92,{0xbd,0x95,0x7d,0xed,0x21,0x81,0x9d,0x1c}};
++static const GUID IID_IVideoFrame2_ = {0x3837840d,0x336c,0x4366,{0x8d,0x46,0x06,0x07,0x98,0x73,0x6c,0x5d}};
++static const GUID IID_IVideoFrameFactory_ = {0x014b6d69,0x2228,0x4c92,{0x92,0xff,0x50,0xc3,0x80,0xd3,0xe7,0x76}};
++static const GUID IID_IVideoFrameStatics_ = {0xab2a556f,0x6111,0x4b33,{0x8e,0xc3,0x2b,0x20,0x9a,0x02,0xe1,0x7a}};
++static const GUID IID_IMediaFrame_ = {0xbfb52f8c,0x5943,0x47d8,{0x8e,0x10,0x05,0x30,0x8a,0xa5,0xfb,0xd0}};
++static const GUID IID_IAudioFrame_ = {0xe36ac304,0xaab2,0x4277,{0x9e,0xd0,0x43,0xce,0xdf,0x8e,0x29,0xc6}};
++static const GUID IID_IAudioFrameFactory_ = {0x91a90ade,0x2422,0x40a6,{0xb9,0xad,0x30,0xd0,0x24,0x04,0x31,0x7d}};
++static const GUID IID_IAudioBuffer_ = {0x35175827,0x724b,0x4c6a,{0xb1,0x30,0xf6,0x53,0x7f,0x9a,0xe0,0xd0}};
++static const GUID IID_IDirect3DDxgiInterfaceAccess_ = {0xa9b3d012,0x3df2,0x4ee3,{0xb8,0xd1,0x86,0x95,0xf4,0x57,0xd3,0xc1}};
++static const GUID IID_ID3D11Device_ = {0xdb6f6ddb,0xac77,0x4e88,{0x82,0x53,0x81,0x9d,0xf9,0xbb,0xf1,0x40}};
++static const GUID IID_IDXGISurface_ = {0xcafcb56c,0x6ac3,0x4889,{0xbf,0x47,0x9e,0x23,0xbb,0xd2,0x60,0xec}};
++
++static HRESULT create_hstring( const WCHAR *str, HSTRING *out )
++{
++    return WindowsCreateString( str, wcslen( str ), out );
++}
++
++static HRESULT WINAPI frame_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI frame_GetTrustLevel( void *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++/* ---- IMediaFrame and IClosable, shared by both frames ---- */
++
++struct media_part
++{
++    const void *const *media_vtbl;     /* IMediaFrame */
++    const void *const *closable_vtbl;  /* IClosable */
++    IUnknown *outer;
++    const WCHAR *type;
++    IInspectable *relative_time, *system_time, *duration, *properties;
++    boolean discontinuous, closed;
++};
++
++static struct media_part *part_from_media( void *iface ) { return CONTAINING_RECORD( iface, struct media_part, media_vtbl ); }
++static struct media_part *part_from_closable( void *iface ) { return CONTAINING_RECORD( iface, struct media_part, closable_vtbl ); }
++
++static void media_part_cleanup( struct media_part *part )
++{
++    if (part->relative_time) IInspectable_Release( part->relative_time );
++    if (part->system_time) IInspectable_Release( part->system_time );
++    if (part->duration) IInspectable_Release( part->duration );
++    if (part->properties) IInspectable_Release( part->properties );
++}
++
++static HRESULT WINAPI media_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    return IUnknown_QueryInterface( part_from_media( iface )->outer, iid, out );
++}
++
++static ULONG WINAPI media_AddRef( void *iface ) { return IUnknown_AddRef( part_from_media( iface )->outer ); }
++static ULONG WINAPI media_Release( void *iface ) { return IUnknown_Release( part_from_media( iface )->outer ); }
++
++static HRESULT WINAPI media_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    return IInspectable_GetRuntimeClassName( (IInspectable *)part_from_media( iface )->outer, name );
++}
++
++static HRESULT WINAPI media_get_Type( void *iface, HSTRING *value )
++{
++    return create_hstring( part_from_media( iface )->type, value );
++}
++
++static HRESULT WINAPI media_get_IsReadOnly( void *iface, boolean *value )
++{
++    *value = FALSE;
++    return S_OK;
++}
++
++static HRESULT put_ref( IInspectable **field, IInspectable *value )
++{
++    if (value) IInspectable_AddRef( value );
++    if (*field) IInspectable_Release( *field );
++    *field = value;
++    return S_OK;
++}
++
++static HRESULT get_ref( IInspectable *field, IInspectable **value )
++{
++    if (!value) return E_POINTER;
++    if ((*value = field)) IInspectable_AddRef( field );
++    return S_OK;
++}
++
++static HRESULT WINAPI media_put_RelativeTime( void *iface, IInspectable *value ) { return put_ref( &part_from_media( iface )->relative_time, value ); }
++static HRESULT WINAPI media_get_RelativeTime( void *iface, IInspectable **value ) { return get_ref( part_from_media( iface )->relative_time, value ); }
++static HRESULT WINAPI media_put_SystemRelativeTime( void *iface, IInspectable *value ) { return put_ref( &part_from_media( iface )->system_time, value ); }
++static HRESULT WINAPI media_get_SystemRelativeTime( void *iface, IInspectable **value ) { return get_ref( part_from_media( iface )->system_time, value ); }
++static HRESULT WINAPI media_put_Duration( void *iface, IInspectable *value ) { return put_ref( &part_from_media( iface )->duration, value ); }
++static HRESULT WINAPI media_get_Duration( void *iface, IInspectable **value ) { return get_ref( part_from_media( iface )->duration, value ); }
++
++static HRESULT WINAPI media_put_IsDiscontinuous( void *iface, boolean value )
++{
++    part_from_media( iface )->discontinuous = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI media_get_IsDiscontinuous( void *iface, boolean *value )
++{
++    *value = part_from_media( iface )->discontinuous;
++    return S_OK;
++}
++
++static HRESULT WINAPI media_get_ExtendedProperties( void *iface, IInspectable **value )
++{
++    struct media_part *part = part_from_media( iface );
++    HSTRING name;
++    HRESULT hr;
++
++    if (!value) return E_POINTER;
++    if (!part->properties)
++    {
++        IInspectable *set;
++        if (FAILED(hr = create_hstring( L"Windows.Foundation.Collections.PropertySet", &name ))) return hr;
++        hr = RoActivateInstance( name, &set );
++        WindowsDeleteString( name );
++        if (FAILED(hr)) return hr;
++        if (InterlockedCompareExchangePointer( (void **)&part->properties, set, NULL )) IInspectable_Release( set );
++    }
++    IInspectable_AddRef( (*value = part->properties) );
++    return S_OK;
++}
++
++static const void *const media_vtbl[] =
++{
++    media_QueryInterface, media_AddRef, media_Release, frame_GetIids, media_GetRuntimeClassName, frame_GetTrustLevel,
++    media_get_Type,
++    media_get_IsReadOnly,
++    media_put_RelativeTime,
++    media_get_RelativeTime,
++    media_put_SystemRelativeTime,
++    media_get_SystemRelativeTime,
++    media_put_Duration,
++    media_get_Duration,
++    media_put_IsDiscontinuous,
++    media_get_IsDiscontinuous,
++    media_get_ExtendedProperties,
++};
++
++static HRESULT WINAPI closable_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    return IUnknown_QueryInterface( part_from_closable( iface )->outer, iid, out );
++}
++
++static ULONG WINAPI closable_AddRef( void *iface ) { return IUnknown_AddRef( part_from_closable( iface )->outer ); }
++static ULONG WINAPI closable_Release( void *iface ) { return IUnknown_Release( part_from_closable( iface )->outer ); }
++
++static HRESULT WINAPI closable_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    return IInspectable_GetRuntimeClassName( (IInspectable *)part_from_closable( iface )->outer, name );
++}
++
++static HRESULT WINAPI closable_Close( void *iface )
++{
++    part_from_closable( iface )->closed = TRUE;
++    return S_OK;
++}
++
++static const void *const closable_vtbl[] =
++{
++    closable_QueryInterface, closable_AddRef, closable_Release, frame_GetIids, closable_GetRuntimeClassName,
++    frame_GetTrustLevel,
++    closable_Close,
++};
++
++static void media_part_init( struct media_part *part, IUnknown *outer, const WCHAR *type )
++{
++    part->media_vtbl = media_vtbl;
++    part->closable_vtbl = closable_vtbl;
++    part->outer = outer;
++    part->type = type;
++}
++
++/* ---- VideoFrame ---- */
++
++struct video_frame
++{
++    const void *const *vtbl;           /* IVideoFrame, identity */
++    const void *const *vtbl2;          /* IVideoFrame2 */
++    struct media_part part;
++    LONG ref;
++    ISoftwareBitmap *bitmap;           /* a software frame's pixels */
++    IInspectable *surface;             /* or a surface-backed frame's IDirect3DSurface */
++};
++
++static const void *const video_frame_vtbl[];
++static const void *const video_frame2_vtbl[];
++
++static struct video_frame *video_from( void *iface ) { return CONTAINING_RECORD( iface, struct video_frame, vtbl ); }
++static struct video_frame *video_from2( void *iface ) { return CONTAINING_RECORD( iface, struct video_frame, vtbl2 ); }
++
++/* our VideoFrame behind an app's pointer, or NULL */
++static struct video_frame *unsafe_video( IInspectable *iface )
++{
++    void *frame;
++    struct video_frame *impl;
++
++    if (!iface || FAILED(IInspectable_QueryInterface( iface, &IID_IVideoFrame_, &frame ))) return NULL;
++    impl = *(const void *const **)frame == video_frame_vtbl ? video_from( frame ) : NULL;
++    IUnknown_Release( (IUnknown *)frame );
++    return impl;
++}
++
++static HRESULT WINAPI video_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    struct video_frame *impl = video_from( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IVideoFrame_ ))
++        *out = &impl->vtbl;
++    else if (IsEqualGUID( iid, &IID_IVideoFrame2_ )) *out = &impl->vtbl2;
++    else if (IsEqualGUID( iid, &IID_IMediaFrame_ )) *out = &impl->part.media_vtbl;
++    else if (IsEqualGUID( iid, &IID_IClosable )) *out = &impl->part.closable_vtbl;
++    else
++    {
++        if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    InterlockedIncrement( &impl->ref );
++    return S_OK;
++}
++
++static ULONG WINAPI video_AddRef( void *iface ) { return InterlockedIncrement( &video_from( iface )->ref ); }
++
++static ULONG WINAPI video_Release( void *iface )
++{
++    struct video_frame *impl = video_from( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        media_part_cleanup( &impl->part );
++        if (impl->bitmap) ISoftwareBitmap_Release( impl->bitmap );
++        if (impl->surface) IInspectable_Release( impl->surface );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI video_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    return create_hstring( L"Windows.Media.VideoFrame", name );
++}
++
++static HRESULT WINAPI video_get_SoftwareBitmap( void *iface, ISoftwareBitmap **value )
++{
++    struct video_frame *impl = video_from( iface );
++
++    if (!value) return E_POINTER;
++    if (impl->part.closed) return RO_E_CLOSED;
++    if ((*value = impl->bitmap)) ISoftwareBitmap_AddRef( *value );
++    return S_OK;
++}
++
++typedef HRESULT (WINAPI *reference_get_value_fn)( void *iface, BitmapBounds *value );
++
++static BOOL bounds_value( IInspectable *reference, BitmapBounds *bounds )
++{
++    return reference && SUCCEEDED(((reference_get_value_fn)(*(void ***)reference)[6])( reference, bounds ));
++}
++
++/* src into dst, converted and scaled; either may be surface-backed */
++static HRESULT video_copy( struct video_frame *src, const BitmapBounds *src_bounds, struct video_frame *dst,
++                           const BitmapBounds *dst_bounds )
++{
++    ISoftwareBitmap *from = NULL, *to = NULL;
++    HRESULT hr;
++
++    if (src->part.closed || dst->part.closed) return RO_E_CLOSED;
++    if (src->bitmap) ISoftwareBitmap_AddRef( (from = src->bitmap) );
++    else if (FAILED(hr = imaging_bitmap_from_surface( src->surface, &from ))) return hr;
++    if (dst->bitmap) ISoftwareBitmap_AddRef( (to = dst->bitmap) );
++    else if (FAILED(hr = imaging_bitmap_from_surface( dst->surface, &to )))
++    {
++        ISoftwareBitmap_Release( from );
++        return hr;
++    }
++    hr = imaging_bitmap_copy( from, src_bounds, to, dst_bounds );
++    if (SUCCEEDED(hr) && !dst->bitmap) hr = imaging_bitmap_to_surface( to, dst->surface );
++    ISoftwareBitmap_Release( from );
++    ISoftwareBitmap_Release( to );
++    return hr;
++}
++
++static HRESULT WINAPI video_CopyToAsync( void *iface, IInspectable *frame, void **action )
++{
++    struct video_frame *impl = video_from( iface ), *dst = unsafe_video( frame );
++    HRESULT hr;
++
++    TRACE( "iface %p, frame %p.\n", iface, frame );
++
++    if (!action) return E_POINTER;
++    if (!dst) return E_INVALIDARG;
++    if (FAILED(hr = video_copy( impl, NULL, dst, NULL ))) return hr;
++    return completed_action( action );
++}
++
++static HRESULT WINAPI video_get_Direct3DSurface( void *iface, IInspectable **value )
++{
++    struct video_frame *impl = video_from( iface );
++
++    if (!value) return E_POINTER;
++    if (impl->part.closed) return RO_E_CLOSED;
++    if ((*value = impl->surface)) IInspectable_AddRef( *value );
++    return S_OK;
++}
++
++static const void *const video_frame_vtbl[] =
++{
++    video_QueryInterface, video_AddRef, video_Release, frame_GetIids, video_GetRuntimeClassName, frame_GetTrustLevel,
++    video_get_SoftwareBitmap,
++    video_CopyToAsync,
++    video_get_Direct3DSurface,
++};
++
++static HRESULT WINAPI video2_QueryInterface( void *iface, REFIID iid, void **out ) { return video_QueryInterface( &video_from2( iface )->vtbl, iid, out ); }
++static ULONG WINAPI video2_AddRef( void *iface ) { return video_AddRef( &video_from2( iface )->vtbl ); }
++static ULONG WINAPI video2_Release( void *iface ) { return video_Release( &video_from2( iface )->vtbl ); }
++
++static HRESULT WINAPI video2_CopyToWithBoundsAsync( void *iface, IInspectable *frame, IInspectable *source_bounds,
++                                                    IInspectable *destination_bounds, void **action )
++{
++    struct video_frame *impl = video_from2( iface ), *dst = unsafe_video( frame );
++    BitmapBounds from, to;
++    HRESULT hr;
++
++    TRACE( "iface %p, frame %p, bounds %p, %p.\n", iface, frame, source_bounds, destination_bounds );
++
++    if (!action) return E_POINTER;
++    if (!dst) return E_INVALIDARG;
++    if (FAILED(hr = video_copy( impl, bounds_value( source_bounds, &from ) ? &from : NULL, dst,
++                                bounds_value( destination_bounds, &to ) ? &to : NULL )))
++        return hr;
++    return completed_action( action );
++}
++
++static const void *const video_frame2_vtbl[] =
++{
++    video2_QueryInterface, video2_AddRef, video2_Release, frame_GetIids, video_GetRuntimeClassName, frame_GetTrustLevel,
++    video2_CopyToWithBoundsAsync,
++};
++
++static HRESULT video_frame_create( ISoftwareBitmap *bitmap, IInspectable *surface, IInspectable **out )
++{
++    struct video_frame *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->vtbl = video_frame_vtbl;
++    impl->vtbl2 = video_frame2_vtbl;
++    impl->ref = 1;
++    media_part_init( &impl->part, (IUnknown *)&impl->vtbl, L"Video" );
++    if ((impl->bitmap = bitmap)) ISoftwareBitmap_AddRef( bitmap );
++    if ((impl->surface = surface)) IInspectable_AddRef( surface );
++    *out = (IInspectable *)&impl->vtbl;
++    return S_OK;
++}
++
++/* a texture on the device (a new hardware device when NULL), as an IDirect3DSurface */
++static HRESULT create_surface( INT32 format, INT32 width, INT32 height, ID3D11Device *device, IInspectable **out )
++{
++    static HRESULT (WINAPI *pD3D11CreateDevice)( IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT,
++                                                 const D3D_FEATURE_LEVEL *, UINT, UINT, ID3D11Device **,
++                                                 D3D_FEATURE_LEVEL *, ID3D11DeviceContext ** );
++    static HRESULT (WINAPI *pCreateDirect3D11SurfaceFromDXGISurface)( IDXGISurface *, IInspectable ** );
++    D3D11_TEXTURE2D_DESC desc = {0};
++    ID3D11Texture2D *texture;
++    IDXGISurface *dxgi;
++    HMODULE d3d11;
++    HRESULT hr;
++
++    *out = NULL;
++    if (width <= 0 || height <= 0 || !format) return E_INVALIDARG;
++    if (!pD3D11CreateDevice)
++    {
++        if (!(d3d11 = LoadLibraryW( L"d3d11.dll" ))) return HRESULT_FROM_WIN32( GetLastError() );
++        pCreateDirect3D11SurfaceFromDXGISurface = (void *)GetProcAddress( d3d11, "CreateDirect3D11SurfaceFromDXGISurface" );
++        pD3D11CreateDevice = (void *)GetProcAddress( d3d11, "D3D11CreateDevice" );
++    }
++    if (!pD3D11CreateDevice || !pCreateDirect3D11SurfaceFromDXGISurface) return E_NOTIMPL;
++    if (device) ID3D11Device_AddRef( device );
++    else if (FAILED(hr = pD3D11CreateDevice( NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
++                                             NULL, 0, D3D11_SDK_VERSION, &device, NULL, NULL )))
++        return hr;
++    desc.Width = width;
++    desc.Height = height;
++    desc.MipLevels = 1;
++    desc.ArraySize = 1;
++    desc.Format = format;
++    desc.SampleDesc.Count = 1;
++    desc.Usage = D3D11_USAGE_DEFAULT;
++    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
++    if (FAILED(hr = ID3D11Device_CreateTexture2D( device, &desc, NULL, &texture )))
++    {
++        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;   /* YUV formats aren't render targets everywhere */
++        hr = ID3D11Device_CreateTexture2D( device, &desc, NULL, &texture );
++    }
++    ID3D11Device_Release( device );
++    if (FAILED(hr)) return hr;
++    if (SUCCEEDED(hr = ID3D11Texture2D_QueryInterface( texture, &IID_IDXGISurface_, (void **)&dxgi )))
++    {
++        hr = pCreateDirect3D11SurfaceFromDXGISurface( dxgi, out );
++        IDXGISurface_Release( dxgi );
++    }
++    ID3D11Texture2D_Release( texture );
++    return hr;
++}
++
++/* VideoFrame's factory and statics */
++
++struct video_statics
++{
++    const void *const *activation_vtbl;
++    const void *const *factory_vtbl;
++    const void *const *statics_vtbl;
++};
++
++static struct video_statics video_statics;
++
++static HRESULT WINAPI vs_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++        *out = &video_statics.activation_vtbl;
++    else if (IsEqualGUID( iid, &IID_IVideoFrameFactory_ )) *out = &video_statics.factory_vtbl;
++    else if (IsEqualGUID( iid, &IID_IVideoFrameStatics_ )) *out = &video_statics.statics_vtbl;
++    else
++    {
++        if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    return S_OK;
++}
++
++static ULONG WINAPI vs_AddRef( void *iface ) { return 2; }
++static ULONG WINAPI vs_Release( void *iface ) { return 1; }
++
++static HRESULT WINAPI vs_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    return create_hstring( L"Windows.Media.VideoFrame", name );
++}
++
++static HRESULT WINAPI vs_ActivateInstance( void *iface, IInspectable **instance )
++{
++    return E_NOTIMPL;
++}
++
++static const void *const vs_activation_vtbl[] =
++{
++    vs_QueryInterface, vs_AddRef, vs_Release, frame_GetIids, vs_GetRuntimeClassName, frame_GetTrustLevel,
++    vs_ActivateInstance,
++};
++
++static HRESULT WINAPI vs_CreateWithAlpha( void *iface, INT32 format, INT32 width, INT32 height, INT32 alpha,
++                                          IInspectable **value )
++{
++    ISoftwareBitmap *bitmap;
++    HRESULT hr;
++
++    TRACE( "format %d, size %dx%d, alpha %d.\n", format, width, height, alpha );
++
++    if (!value) return E_POINTER;
++    if (width <= 0 || height <= 0) return E_INVALIDARG;
++    if (FAILED(hr = imaging_bitmap_create( format, alpha, width, height, &bitmap ))) return hr;
++    hr = video_frame_create( bitmap, NULL, value );
++    ISoftwareBitmap_Release( bitmap );
++    return hr;
++}
++
++static HRESULT WINAPI vs_Create( void *iface, INT32 format, INT32 width, INT32 height, IInspectable **value )
++{
++    return vs_CreateWithAlpha( iface, format, width, height, BitmapAlphaMode_Premultiplied, value );
++}
++
++static const void *const vs_factory_vtbl[] =
++{
++    vs_QueryInterface, vs_AddRef, vs_Release, frame_GetIids, vs_GetRuntimeClassName, frame_GetTrustLevel,
++    vs_Create,
++    vs_CreateWithAlpha,
++};
++
++typedef HRESULT (WINAPI *dxgi_access_get_interface)( void *iface, REFIID iid, void **out );
++
++static HRESULT WINAPI vs_CreateAsDirect3D11SurfaceBackedWithDevice( void *iface, INT32 format, INT32 width,
++                                                                    INT32 height, IInspectable *device,
++                                                                    IInspectable **value )
++{
++    ID3D11Device *d3d = NULL;
++    IInspectable *surface;
++    void *access;
++    HRESULT hr;
++
++    TRACE( "format %d, size %dx%d, device %p.\n", format, width, height, device );
++
++    if (!value) return E_POINTER;
++    if (device)
++    {
++        if (FAILED(hr = IInspectable_QueryInterface( device, &IID_IDirect3DDxgiInterfaceAccess_, &access ))) return hr;
++        hr = ((dxgi_access_get_interface)(*(void ***)access)[3])( access, &IID_ID3D11Device_, (void **)&d3d );
++        IUnknown_Release( (IUnknown *)access );
++        if (FAILED(hr)) return hr;
++    }
++    hr = create_surface( format, width, height, d3d, &surface );
++    if (d3d) ID3D11Device_Release( d3d );
++    if (FAILED(hr)) return hr;
++    hr = video_frame_create( NULL, surface, value );
++    IInspectable_Release( surface );
++    return hr;
++}
++
++static HRESULT WINAPI vs_CreateAsDirect3D11SurfaceBacked( void *iface, INT32 format, INT32 width, INT32 height,
++                                                          IInspectable **value )
++{
++    return vs_CreateAsDirect3D11SurfaceBackedWithDevice( iface, format, width, height, NULL, value );
++}
++
++static HRESULT WINAPI vs_CreateWithSoftwareBitmap( void *iface, ISoftwareBitmap *bitmap, IInspectable **value )
++{
++    TRACE( "bitmap %p.\n", bitmap );
++    if (!value) return E_POINTER;
++    if (!bitmap) return E_INVALIDARG;
++    return video_frame_create( bitmap, NULL, value );
++}
++
++static HRESULT WINAPI vs_CreateWithDirect3D11Surface( void *iface, IInspectable *surface, IInspectable **value )
++{
++    TRACE( "surface %p.\n", surface );
++    if (!value) return E_POINTER;
++    if (!surface) return E_INVALIDARG;
++    return video_frame_create( NULL, surface, value );
++}
++
++static const void *const vs_statics_vtbl[] =
++{
++    vs_QueryInterface, vs_AddRef, vs_Release, frame_GetIids, vs_GetRuntimeClassName, frame_GetTrustLevel,
++    vs_CreateAsDirect3D11SurfaceBacked,
++    vs_CreateAsDirect3D11SurfaceBackedWithDevice,
++    vs_CreateWithSoftwareBitmap,
++    vs_CreateWithDirect3D11Surface,
++};
++
++static struct video_statics video_statics = { vs_activation_vtbl, vs_factory_vtbl, vs_statics_vtbl };
++IActivationFactory *video_frame_factory = (IActivationFactory *)&video_statics.activation_vtbl;
++
++/* ---- AudioFrame and AudioBuffer ---- */
++
++struct audio_frame
++{
++    const void *const *vtbl;           /* IAudioFrame, identity */
++    struct media_part part;
++    LONG ref;
++    struct pixels *data;
++    UINT32 capacity, length;
++};
++
++static struct audio_frame *audio_from( void *iface ) { return CONTAINING_RECORD( iface, struct audio_frame, vtbl ); }
++
++struct audio_buffer
++{
++    const void *const *vtbl;           /* IAudioBuffer, identity */
++    const void *const *memory_vtbl;    /* IMemoryBuffer */
++    const void *const *closable_vtbl;  /* IClosable */
++    LONG ref;
++    struct audio_frame *frame;
++    BOOL closed;
++};
++
++static struct audio_buffer *abuf_from( void *iface ) { return CONTAINING_RECORD( iface, struct audio_buffer, vtbl ); }
++static struct audio_buffer *abuf_from_memory( void *iface ) { return CONTAINING_RECORD( iface, struct audio_buffer, memory_vtbl ); }
++static struct audio_buffer *abuf_from_closable( void *iface ) { return CONTAINING_RECORD( iface, struct audio_buffer, closable_vtbl ); }
++
++static HRESULT WINAPI abuf_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    struct audio_buffer *impl = abuf_from( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IAudioBuffer_ ))
++        *out = &impl->vtbl;
++    else if (IsEqualGUID( iid, &IID_IMemoryBuffer )) *out = &impl->memory_vtbl;
++    else if (IsEqualGUID( iid, &IID_IClosable )) *out = &impl->closable_vtbl;
++    else
++    {
++        if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    InterlockedIncrement( &impl->ref );
++    return S_OK;
++}
++
++static ULONG WINAPI abuf_AddRef( void *iface ) { return InterlockedIncrement( &abuf_from( iface )->ref ); }
++
++static ULONG WINAPI abuf_Release( void *iface )
++{
++    struct audio_buffer *impl = abuf_from( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        IUnknown_Release( (IUnknown *)&impl->frame->vtbl );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI abuf_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    return create_hstring( L"Windows.Media.AudioBuffer", name );
++}
++
++static HRESULT WINAPI abuf_get_Capacity( void *iface, UINT32 *value )
++{
++    struct audio_buffer *impl = abuf_from( iface );
++    if (impl->closed) return RO_E_CLOSED;
++    *value = impl->frame->capacity;
++    return S_OK;
++}
++
++static HRESULT WINAPI abuf_get_Length( void *iface, UINT32 *value )
++{
++    struct audio_buffer *impl = abuf_from( iface );
++    if (impl->closed) return RO_E_CLOSED;
++    *value = impl->frame->length;
++    return S_OK;
++}
++
++static HRESULT WINAPI abuf_put_Length( void *iface, UINT32 value )
++{
++    struct audio_buffer *impl = abuf_from( iface );
++    if (impl->closed) return RO_E_CLOSED;
++    if (value > impl->frame->capacity) return E_INVALIDARG;
++    impl->frame->length = value;
++    return S_OK;
++}
++
++static const void *const abuf_vtbl[] =
++{
++    abuf_QueryInterface, abuf_AddRef, abuf_Release, frame_GetIids, abuf_GetRuntimeClassName, frame_GetTrustLevel,
++    abuf_get_Capacity,
++    abuf_get_Length,
++    abuf_put_Length,
++};
++
++static HRESULT WINAPI abuf_memory_QueryInterface( void *iface, REFIID iid, void **out ) { return abuf_QueryInterface( &abuf_from_memory( iface )->vtbl, iid, out ); }
++static ULONG WINAPI abuf_memory_AddRef( void *iface ) { return abuf_AddRef( &abuf_from_memory( iface )->vtbl ); }
++static ULONG WINAPI abuf_memory_Release( void *iface ) { return abuf_Release( &abuf_from_memory( iface )->vtbl ); }
++
++static HRESULT WINAPI abuf_memory_CreateReference( void *iface, IMemoryBufferReference **value )
++{
++    struct audio_buffer *impl = abuf_from_memory( iface );
++
++    if (!value) return E_POINTER;
++    if (impl->closed) return RO_E_CLOSED;
++    return imaging_pixels_reference( impl->frame->data, value );
++}
++
++static const void *const abuf_memory_vtbl[] =
++{
++    abuf_memory_QueryInterface, abuf_memory_AddRef, abuf_memory_Release, frame_GetIids, abuf_GetRuntimeClassName,
++    frame_GetTrustLevel,
++    abuf_memory_CreateReference,
++};
++
++static HRESULT WINAPI abuf_closable_QueryInterface( void *iface, REFIID iid, void **out ) { return abuf_QueryInterface( &abuf_from_closable( iface )->vtbl, iid, out ); }
++static ULONG WINAPI abuf_closable_AddRef( void *iface ) { return abuf_AddRef( &abuf_from_closable( iface )->vtbl ); }
++static ULONG WINAPI abuf_closable_Release( void *iface ) { return abuf_Release( &abuf_from_closable( iface )->vtbl ); }
++
++static HRESULT WINAPI abuf_closable_Close( void *iface )
++{
++    abuf_from_closable( iface )->closed = TRUE;
++    return S_OK;
++}
++
++static const void *const abuf_closable_vtbl[] =
++{
++    abuf_closable_QueryInterface, abuf_closable_AddRef, abuf_closable_Release, frame_GetIids, abuf_GetRuntimeClassName,
++    frame_GetTrustLevel,
++    abuf_closable_Close,
++};
++
++static HRESULT WINAPI audio_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    struct audio_frame *impl = audio_from( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IAudioFrame_ ))
++        *out = &impl->vtbl;
++    else if (IsEqualGUID( iid, &IID_IMediaFrame_ )) *out = &impl->part.media_vtbl;
++    else if (IsEqualGUID( iid, &IID_IClosable )) *out = &impl->part.closable_vtbl;
++    else
++    {
++        if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    InterlockedIncrement( &impl->ref );
++    return S_OK;
++}
++
++static ULONG WINAPI audio_AddRef( void *iface ) { return InterlockedIncrement( &audio_from( iface )->ref ); }
++
++static ULONG WINAPI audio_Release( void *iface )
++{
++    struct audio_frame *impl = audio_from( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        media_part_cleanup( &impl->part );
++        imaging_pixels_release( impl->data );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI audio_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    return create_hstring( L"Windows.Media.AudioFrame", name );
++}
++
++static HRESULT WINAPI audio_LockBuffer( void *iface, INT32 mode, IInspectable **value )
++{
++    struct audio_frame *impl = audio_from( iface );
++    struct audio_buffer *buffer;
++
++    TRACE( "iface %p, mode %d.\n", iface, mode );
++
++    if (!value) return E_POINTER;
++    if (impl->part.closed) return RO_E_CLOSED;
++    if (!(buffer = calloc( 1, sizeof(*buffer) ))) return E_OUTOFMEMORY;
++    buffer->vtbl = abuf_vtbl;
++    buffer->memory_vtbl = abuf_memory_vtbl;
++    buffer->closable_vtbl = abuf_closable_vtbl;
++    buffer->ref = 1;
++    buffer->frame = impl;
++    audio_AddRef( iface );
++    *value = (IInspectable *)&buffer->vtbl;
++    return S_OK;
++}
++
++static const void *const audio_frame_vtbl[] =
++{
++    audio_QueryInterface, audio_AddRef, audio_Release, frame_GetIids, audio_GetRuntimeClassName, frame_GetTrustLevel,
++    audio_LockBuffer,
++};
++
++/* AudioFrame's factory */
++
++struct audio_statics
++{
++    const void *const *activation_vtbl;
++    const void *const *factory_vtbl;
++};
++
++static struct audio_statics audio_statics;
++
++static HRESULT WINAPI as_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++        *out = &audio_statics.activation_vtbl;
++    else if (IsEqualGUID( iid, &IID_IAudioFrameFactory_ )) *out = &audio_statics.factory_vtbl;
++    else
++    {
++        if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    return S_OK;
++}
++
++static HRESULT WINAPI as_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    return create_hstring( L"Windows.Media.AudioFrame", name );
++}
++
++static const void *const as_activation_vtbl[] =
++{
++    as_QueryInterface, vs_AddRef, vs_Release, frame_GetIids, as_GetRuntimeClassName, frame_GetTrustLevel,
++    vs_ActivateInstance,
++};
++
++static HRESULT WINAPI as_Create( void *iface, UINT32 capacity, IInspectable **value )
++{
++    struct audio_frame *impl;
++
++    TRACE( "capacity %u.\n", capacity );
++
++    if (!value) return E_POINTER;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    if (!(impl->data = imaging_pixels_create( capacity )))
++    {
++        free( impl );
++        return E_OUTOFMEMORY;
++    }
++    impl->vtbl = audio_frame_vtbl;
++    impl->ref = 1;
++    impl->capacity = impl->length = capacity;
++    media_part_init( &impl->part, (IUnknown *)&impl->vtbl, L"Audio" );
++    *value = (IInspectable *)&impl->vtbl;
++    return S_OK;
++}
++
++static const void *const as_factory_vtbl[] =
++{
++    as_QueryInterface, vs_AddRef, vs_Release, frame_GetIids, as_GetRuntimeClassName, frame_GetTrustLevel,
++    as_Create,
++};
++
++static struct audio_statics audio_statics = { as_activation_vtbl, as_factory_vtbl };
++IActivationFactory *audio_frame_factory = (IActivationFactory *)&audio_statics.activation_vtbl;
+diff --git a/dlls/twinapi.appcore/imaging.c b/dlls/twinapi.appcore/imaging.c
+--- a/dlls/twinapi.appcore/imaging.c
++++ b/dlls/twinapi.appcore/imaging.c
+@@ -870,26 +870,37 @@
+     return S_OK;
+ }
+ 
+-static HRESULT WINAPI buffer_memory_CreateReference( IMemoryBuffer *iface, IMemoryBufferReference **value )
++/* for media_frame.c's AudioBuffer too: a memory reference over a pixel store, keeping it alive */
++HRESULT imaging_pixels_reference( struct pixels *pixels, IMemoryBufferReference **value )
+ {
+-    struct bitmap_buffer *impl = buffer_from_memory( iface );
+     struct buffer_reference *reference;
+ 
+-    TRACE( "iface %p, value %p.\n", iface, value );
+-
+-    if (!value) return E_POINTER;
+-    if (impl->closed) return RO_E_CLOSED;
+     if (!(reference = calloc( 1, sizeof(*reference) ))) return E_OUTOFMEMORY;
+     reference->IMemoryBufferReference_iface.lpVtbl = &reference_vtbl;
+     reference->IClosable_iface.lpVtbl = &reference_closable_vtbl;
+     reference->byte_access_vtbl = byte_access_vtbl;
+     reference->ref = 1;
+-    InterlockedIncrement( &impl->pixels->ref );
+-    reference->pixels = impl->pixels;
++    InterlockedIncrement( &pixels->ref );
++    reference->pixels = pixels;
+     *value = &reference->IMemoryBufferReference_iface;
+     return S_OK;
+ }
+ 
++struct pixels *imaging_pixels_create( UINT32 size ) { return pixels_create( size ); }
++void imaging_pixels_release( struct pixels *pixels ) { pixels_release( pixels ); }
++BYTE *imaging_pixels_data( struct pixels *pixels ) { return pixels->data; }
++
++static HRESULT WINAPI buffer_memory_CreateReference( IMemoryBuffer *iface, IMemoryBufferReference **value )
++{
++    struct bitmap_buffer *impl = buffer_from_memory( iface );
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (!value) return E_POINTER;
++    if (impl->closed) return RO_E_CLOSED;
++    return imaging_pixels_reference( impl->pixels, value );
++}
++
+ static const IMemoryBufferVtbl buffer_memory_vtbl =
+ {
+     buffer_memory_QueryInterface, buffer_memory_AddRef, buffer_memory_Release, buffer_memory_GetIids,
+@@ -1661,6 +1672,122 @@
+     return S_OK;
+ }
+ 
++/* ---- helpers for VideoFrame (media_frame.c) ---- */
++
++HRESULT imaging_bitmap_create( INT32 format, INT32 alpha, UINT32 width, UINT32 height, ISoftwareBitmap **out )
++{
++    struct software_bitmap *impl;
++    HRESULT hr;
++
++    *out = NULL;
++    if (FAILED(hr = software_bitmap_create( format, alpha, width, height, NULL, &impl ))) return hr;
++    *out = &impl->ISoftwareBitmap_iface;
++    return S_OK;
++}
++
++HRESULT imaging_bitmap_from_surface( IInspectable *surface, ISoftwareBitmap **out )
++{
++    struct software_bitmap *impl;
++    HRESULT hr;
++
++    *out = NULL;
++    if (FAILED(hr = software_bitmap_from_surface( surface, ALPHA_PREMULTIPLIED, &impl ))) return hr;
++    *out = &impl->ISoftwareBitmap_iface;
++    return S_OK;
++}
++
++/* the part bounds of src (all of it when NULL) into the part bounds of dst: converted and scaled */
++HRESULT imaging_bitmap_copy( ISoftwareBitmap *src_iface, const BitmapBounds *src_bounds, ISoftwareBitmap *dst_iface,
++                             const BitmapBounds *dst_bounds )
++{
++    struct software_bitmap *src = unsafe_bitmap( src_iface ), *dst = unsafe_bitmap( dst_iface );
++    BitmapBounds from = {0}, to = {0};
++    BYTE *src_bgra = NULL, *dst_bgra = NULL, *scaled = NULL;
++    UINT32 x, y;
++    HRESULT hr = S_OK;
++
++    if (!src || !dst) return E_INVALIDARG;
++    if (dst->read_only) return E_ACCESSDENIED;
++    if (src_bounds) from = *src_bounds;
++    else { from.Width = src->width; from.Height = src->height; }
++    if (dst_bounds) to = *dst_bounds;
++    else { to.Width = dst->width; to.Height = dst->height; }
++    if (!from.Width || !from.Height || from.X + from.Width > src->width || from.Y + from.Height > src->height ||
++        !to.Width || !to.Height || to.X + to.Width > dst->width || to.Y + to.Height > dst->height)
++        return E_INVALIDARG;
++    if (!src_bounds && !dst_bounds && src->format == dst->format && src->width == dst->width &&
++        src->height == dst->height && (src->alpha == dst->alpha || !format_has_alpha( dst->format )))
++    {
++        if (src->pixels != dst->pixels) memcpy( dst->pixels->data, src->pixels->data, dst->layout.size );
++        return S_OK;
++    }
++    if (!(src_bgra = malloc( (SIZE_T)src->width * src->height * 4 )) ||
++        !(dst_bgra = malloc( (SIZE_T)dst->width * dst->height * 4 )) ||
++        !(scaled = malloc( (SIZE_T)to.Width * to.Height * 4 )))
++    {
++        hr = E_OUTOFMEMORY;
++        goto done;
++    }
++    to_bgra( src->format, src->alpha, src->pixels->data, src->width, src->height, src_bgra );
++    to_bgra( dst->format, dst->alpha, dst->pixels->data, dst->width, dst->height, dst_bgra );
++    /* bilinear-free nearest scaling: frames are copied for previews and effects, not resampled for print */
++    for (y = 0; y < to.Height; y++)
++        for (x = 0; x < to.Width; x++)
++        {
++            UINT32 sx = from.X + (UINT32)((UINT64)x * from.Width / to.Width);
++            UINT32 sy = from.Y + (UINT32)((UINT64)y * from.Height / to.Height);
++            memcpy( scaled + ((SIZE_T)y * to.Width + x) * 4, src_bgra + ((SIZE_T)sy * src->width + sx) * 4, 4 );
++        }
++    for (y = 0; y < to.Height; y++)
++        memcpy( dst_bgra + ((SIZE_T)(to.Y + y) * dst->width + to.X) * 4, scaled + (SIZE_T)y * to.Width * 4,
++                to.Width * 4 );
++    from_bgra( dst_bgra, dst->width, dst->height, dst->format, dst->alpha, dst->pixels->data );
++done:
++    free( src_bgra );
++    free( dst_bgra );
++    free( scaled );
++    return hr;
++}
++
++/* a bitmap's pixels into a Direct3D surface of the same size, converted to its format */
++HRESULT imaging_bitmap_to_surface( ISoftwareBitmap *src_iface, IInspectable *surface )
++{
++    struct software_bitmap *src = unsafe_bitmap( src_iface ), *converted = NULL;
++    ID3D11DeviceContext *context;
++    ID3D11Texture2D *texture;
++    ID3D11Device *device;
++    D3D11_TEXTURE2D_DESC desc;
++    void *access;
++    INT32 format;
++    HRESULT hr;
++
++    if (!src) return E_INVALIDARG;
++    if (FAILED(hr = IInspectable_QueryInterface( surface, &IID_IDirect3DDxgiInterfaceAccess_, &access ))) return hr;
++    hr = ((dxgi_access_get_interface)(*(void ***)access)[3])( access, &IID_ID3D11Texture2D_, (void **)&texture );
++    IUnknown_Release( (IUnknown *)access );
++    if (FAILED(hr)) return hr;
++    ID3D11Texture2D_GetDesc( texture, &desc );
++    if (!(format = format_from_dxgi( desc.Format )) || desc.Width != src->width || desc.Height != src->height)
++    {
++        ID3D11Texture2D_Release( texture );
++        return E_INVALIDARG;
++    }
++    if (FAILED(hr = software_bitmap_convert( src, format, src->alpha, &converted )))
++    {
++        ID3D11Texture2D_Release( texture );
++        return hr;
++    }
++    ID3D11Texture2D_GetDevice( texture, &device );
++    ID3D11Device_GetImmediateContext( device, &context );
++    ID3D11DeviceContext_UpdateSubresource( context, (ID3D11Resource *)texture, 0, NULL, converted->pixels->data,
++                                           converted->layout.plane[0].Stride, converted->layout.size );
++    ID3D11DeviceContext_Release( context );
++    ID3D11Device_Release( device );
++    ID3D11Texture2D_Release( texture );
++    ISoftwareBitmap_Release( &converted->ISoftwareBitmap_iface );
++    return S_OK;
++}
++
+ /* ---- PixelDataProvider ---- */
+ 
+ struct pixel_data
+diff --git a/dlls/twinapi.appcore/main.c b/dlls/twinapi.appcore/main.c
+--- a/dlls/twinapi.appcore/main.c
++++ b/dlls/twinapi.appcore/main.c
+@@ -83,6 +83,10 @@
+         IActivationFactory_QueryInterface( bitmap_decoder_factory, &IID_IActivationFactory, (void **)factory );
+     else if (!wcscmp( buffer, L"Windows.Graphics.Imaging.BitmapPropertySet" ))
+         IActivationFactory_QueryInterface( bitmap_property_set_factory, &IID_IActivationFactory, (void **)factory );
++    else if (!wcscmp( buffer, L"Windows.Media.VideoFrame" ))
++        IActivationFactory_QueryInterface( video_frame_factory, &IID_IActivationFactory, (void **)factory );
++    else if (!wcscmp( buffer, L"Windows.Media.AudioFrame" ))
++        IActivationFactory_QueryInterface( audio_frame_factory, &IID_IActivationFactory, (void **)factory );
+     else if (!wcscmp( buffer, L"Windows.Graphics.Imaging.SoftwareBitmap" ))
+         IActivationFactory_QueryInterface( software_bitmap_factory, &IID_IActivationFactory, (void **)factory );
+     else if (!wcscmp( buffer, L"Windows.Security.EnterpriseData.FileProtectionManager" ))
+diff --git a/dlls/twinapi.appcore/private.h b/dlls/twinapi.appcore/private.h
+--- a/dlls/twinapi.appcore/private.h
++++ b/dlls/twinapi.appcore/private.h
+@@ -82,6 +82,7 @@
+ extern IActivationFactory *bitmap_decoder_factory;   /* imaging.c */
+ extern IActivationFactory *software_bitmap_factory;   /* imaging.c */
+ extern IActivationFactory *bitmap_property_set_factory;   /* imaging.c */
++extern IActivationFactory *video_frame_factory, *audio_frame_factory;   /* media_frame.c */
+ extern HRESULT completed_action( void **out );   /* current_app.c */
+ extern HRESULT background_download_create( IInspectable *uri, IInspectable *file, IInspectable **result );   /* background_transfer.c */
+ extern HRESULT background_current_downloads( IInspectable **result );
+diff --git a/dlls/twinapi.appcore/twinapi.appcore.rgs b/dlls/twinapi.appcore/twinapi.appcore.rgs
+--- a/dlls/twinapi.appcore/twinapi.appcore.rgs
++++ b/dlls/twinapi.appcore/twinapi.appcore.rgs
+@@ -320,6 +320,14 @@
+                     {
+                         val 'DllPath' = s '%MODULE%'
+                     }
++                    ForceRemove Windows.Media.VideoFrame
++                    {
++                        val 'DllPath' = s '%MODULE%'
++                    }
++                    ForceRemove Windows.Media.AudioFrame
++                    {
++                        val 'DllPath' = s '%MODULE%'
++                    }
+                     ForceRemove Windows.UI.Popups.UICommandSeparator
+                     {
+                         val 'DllPath' = s '%MODULE%'
+diff --git a/dlls/twinapi.appcore/Makefile.in b/dlls/twinapi.appcore/Makefile.in
+--- a/dlls/twinapi.appcore/Makefile.in
++++ b/dlls/twinapi.appcore/Makefile.in
+@@ -28,6 +28,7 @@
+ 	input_controllers.c \
+ 	input_injector.c \
+ 	launcher.c \
++	media_frame.c \
+ 	radial_controller.c \
+ 	statics_extra_gen.c \
+ 	statics_gen.c \
