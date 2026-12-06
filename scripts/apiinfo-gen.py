@@ -29,8 +29,8 @@ def fnv( s ):
     return h
 
 
-# the versions this Wine claims (Windows 10 2004); other contracts are present at their metadata version
-CLAIMED = {'Windows.Foundation.UniversalApiContract': (10, 0), 'Windows.Foundation.FoundationContract': (4, 0)}
+# the versions this Wine claims (Windows 11 21H2); other contracts are present at their metadata version
+CLAIMED = {'Windows.Foundation.UniversalApiContract': (14, 0), 'Windows.Foundation.FoundationContract': (4, 0)}
 
 
 def contract_of(w, token):
