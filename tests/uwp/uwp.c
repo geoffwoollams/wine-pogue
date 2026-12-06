@@ -2823,6 +2823,142 @@ static void test_collection_changed_args(void)
     IInspectable_Release( items );
 }
 
+/* new Style(type), new Setter(property, value) and Style.Setters.Append: the style then sets the property */
+static void test_style_setters(void)
+{
+    static const GUID IID_IStyleFactory_t = {0xa36824e3,0x3d81,0x4ce5,{0xaa,0x51,0x8b,0x41,0x0f,0x60,0x2f,0xcd}};
+    static const GUID IID_ISetterFactory_t = {0xd3ca3d42,0x09b1,0x49d5,{0x88,0x91,0xe7,0xb5,0x64,0x8e,0x02,0xa2}};
+    static const GUID IID_ISetter_t = {0xa73ded29,0xb4ae,0x4a81,{0xbe,0x85,0xe6,0x90,0xba,0x0d,0x3b,0x6e}};
+    static const GUID IID_ISetterBaseCollection_t = {0x03c40ca8,0x909e,0x4117,{0x81,0x1c,0xa4,0x52,0x94,0x96,0xbd,0xf1}};
+    static const GUID IID_IVector_SetterBase_t = {0xbd55a7fd,0x7501,0x5519,{0x9f,0xfb,0xd0,0x07,0x42,0x40,0xdb,0x61}};
+    typedef struct { HSTRING Name; INT32 Kind; } type_name;   /* Windows.UI.Xaml.Interop.TypeName */
+    typedef HRESULT (WINAPI *create_style_fn)( void *, type_name, IStyle ** );
+    typedef HRESULT (WINAPI *create_setter_fn)( void *, IDependencyProperty *, IInspectable *, void ** );
+    typedef HRESULT (WINAPI *get_obj_fn)( void *, void ** );
+    typedef HRESULT (WINAPI *get_bool_fn)( void *, boolean * );
+    typedef HRESULT (WINAPI *get_size_fn)( void *, UINT32 * );
+    typedef HRESULT (WINAPI *append_fn)( void *, IInspectable * );
+    void *style_factory = factory( L"Windows.UI.Xaml.Style", &IID_IStyleFactory_t );
+    void *setter_factory = factory( L"Windows.UI.Xaml.Setter", &IID_ISetterFactory_t );
+    IFrameworkElementStatics *statics = factory( L"Windows.UI.Xaml.FrameworkElement", &IID_IFrameworkElementStatics );
+    IPropertyValueStatics *values = factory( L"Windows.Foundation.PropertyValue", &IID_IPropertyValueStatics );
+    IFrameworkElement *button = activate( L"Windows.UI.Xaml.Controls.Button", &IID_IFrameworkElement );
+    IDependencyProperty *width = NULL, *dp = NULL;
+    IInspectable *value = NULL, *object = NULL;
+    void *setter = NULL, *setters = NULL, *vector = NULL;
+    IStyle *style = NULL;
+    type_name type = { 0 };
+    boolean sealed = TRUE;
+    UINT32 size = 0;
+    double d = 0;
+
+    if (!style_factory || !setter_factory || !statics || !values || !button) return;
+    type.Name = hs( L"Windows.UI.Xaml.Controls.Button" );
+    type.Kind = 1;   /* TypeKind_Metadata */
+    OK( VCALL( style_factory, 6, create_style_fn, type, &style ) );
+    WindowsDeleteString( type.Name );
+    if (!style) return;
+    OK( IFrameworkElementStatics_get_WidthProperty( statics, &width ) );
+    OK( IPropertyValueStatics_CreateDouble( values, 42.0, &value ) );
+    OK( VCALL( setter_factory, 6, create_setter_fn, width, value, &setter ) );
+    if (!setter) return;
+    OK( VCALL( setter, 6, get_obj_fn, (void **)&dp ) );   /* Property */
+    CHECK( dp == width );
+    if (dp) IDependencyProperty_Release( dp );
+    OK( VCALL( setter, 8, get_obj_fn, (void **)&object ) );   /* Value */
+    CHECK( object != NULL );
+    if (object) IInspectable_Release( object );
+
+    OK( IStyle_get_Setters( style, (ISetterBaseCollection **)&setters ) );
+    if (!setters) return;
+    OK( VCALL( setters, 6, get_bool_fn, &sealed ) );   /* IsSealed */
+    CHECK( !sealed );
+    OK( IUnknown_QueryInterface( (IUnknown *)setters, &IID_IVector_SetterBase_t, &vector ) );
+    if (vector)
+    {
+        OK( VCALL( vector, 13, append_fn, (IInspectable *)setter ) );   /* Append */
+        OK( VCALL( vector, 7, get_size_fn, &size ) );
+        CHECK( size == 1 );
+        IUnknown_Release( (IUnknown *)vector );
+    }
+    OK( IUnknown_QueryInterface( (IUnknown *)setter, &IID_ISetter_t, &vector ) );
+    if (vector) IUnknown_Release( (IUnknown *)vector );
+    OK( IFrameworkElement_put_Style( button, style ) );
+    OK( IFrameworkElement_get_Width( button, &d ) );
+    CHECK( d == 42.0 );
+
+    IUnknown_Release( (IUnknown *)setters );
+    IUnknown_Release( (IUnknown *)setter );
+    IInspectable_Release( value );
+    IDependencyProperty_Release( width );
+    IStyle_Release( style );
+    IFrameworkElement_Release( button );
+}
+
+/* an IBindableObservableVector ItemsSource (C++/CX's Platform::Collections::Vector) is listened to */
+static struct
+{
+    const void **vtbl;
+    LONG added, removed;
+    IUnknown *handler;
+} bindable_source;
+
+static HRESULT WINAPI bindable_QueryInterface( IUnknown *iface, REFIID iid, void **out )
+{
+    static const GUID IID_IBindableObservableVector_t = {0xfe1eb536,0x7e7f,0x4f90,{0xac,0x9a,0x47,0x49,0x84,0xaa,0xe5,0x12}};
+    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
+        IsEqualGUID( iid, &IID_IBindableObservableVector_t ))
+    {
+        *out = iface;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI bindable_AddRef( IUnknown *iface ) { return 2; }
+static ULONG WINAPI bindable_Release( IUnknown *iface ) { return 1; }
+static HRESULT WINAPI bindable_GetIids( IUnknown *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
+static HRESULT WINAPI bindable_GetRuntimeClassName( IUnknown *iface, HSTRING *name ) { return E_NOTIMPL; }
+static HRESULT WINAPI bindable_GetTrustLevel( IUnknown *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
+static HRESULT WINAPI bindable_add_VectorChanged( IUnknown *iface, IUnknown *handler, EventRegistrationToken *token )
+{
+    static const GUID IID_BindableVectorChangedEventHandler_t = {0x624cd4e1,0xd007,0x43b1,{0x9c,0x03,0xaf,0x4d,0x3e,0x62,0x58,0xc4}};
+    IUnknown *check = NULL;
+
+    bindable_source.added++;
+    if (SUCCEEDED(IUnknown_QueryInterface( handler, &IID_BindableVectorChangedEventHandler_t, (void **)&check ))) IUnknown_Release( check );
+    if (check) bindable_source.handler = handler;
+    token->value = 7;
+    return S_OK;
+}
+static HRESULT WINAPI bindable_remove_VectorChanged( IUnknown *iface, EventRegistrationToken token )
+{
+    if (token.value == 7) bindable_source.removed++;
+    return S_OK;
+}
+static const void *bindable_vtbl[] =
+{
+    bindable_QueryInterface, bindable_AddRef, bindable_Release, bindable_GetIids, bindable_GetRuntimeClassName,
+    bindable_GetTrustLevel, bindable_add_VectorChanged, bindable_remove_VectorChanged,
+};
+
+static void test_items_bindable_observable(void)
+{
+    typedef HRESULT (WINAPI *invoke_fn)( IUnknown *, IInspectable *, IInspectable * );
+    IItemsControl *control = activate( L"Windows.UI.Xaml.Controls.ItemsControl", &IID_IItemsControl );
+
+    if (!control) return;
+    bindable_source.vtbl = bindable_vtbl;
+    OK( IItemsControl_put_ItemsSource( control, (IInspectable *)&bindable_source ) );
+    CHECK( bindable_source.added == 1 );
+    CHECK( bindable_source.handler != NULL );
+    if (bindable_source.handler)
+        OK( VCALL( bindable_source.handler, 3, invoke_fn, (IInspectable *)&bindable_source, NULL ) );
+    OK( IItemsControl_put_ItemsSource( control, NULL ) );
+    CHECK( bindable_source.removed == 1 );
+    IItemsControl_Release( control );
+}
+
 /* a Play To receiver takes the app's reports and starts at once; DNS-SD records keep their values */
 static void test_play_to_dnssd(void)
 {
@@ -4651,6 +4787,8 @@ int main( int argc, char **argv )
     printf( "app service\n" ); test_app_service();
     printf( "play to, dnssd\n" ); test_play_to_dnssd();
     printf( "collection changed args\n" ); test_collection_changed_args();
+    printf( "style setters\n" ); test_style_setters();
+    printf( "items bindable observable\n" ); test_items_bindable_observable();
     printf( "named visual states\n" ); test_find_named_states();
     printf( "xbox live gamer picture\n" ); test_xbl_gamerpic( dir );
     printf( "xaml statics\n" ); test_xaml_statics();
