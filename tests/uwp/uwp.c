@@ -2737,6 +2737,52 @@ static void test_app_service(void)
     IUnknown_Release( (IUnknown *)connection );
 }
 
+/* FindName finds named visual states and groups, as the objects VisualStateManager gives */
+static void test_find_named_states(void)
+{
+    static const GUID IID_IVisualStateGroup_t = {0xe4f9d9a4,0xe028,0x44de,{0x9b,0x15,0x49,0x29,0xae,0x0a,0x26,0xc2}};
+    static const GUID IID_IVisualState_t = {0x6320affc,0xc31a,0x4450,{0xaf,0xde,0xf6,0xea,0x7b,0xd1,0xf5,0x86}};
+    IXamlReaderStatics *reader = NULL;
+    IInspectable *loaded = NULL, *found = NULL;
+    IFrameworkElement *element = NULL;
+    void *iface = NULL;
+
+    OK( RoGetActivationFactory( hs( L"Windows.UI.Xaml.Markup.XamlReader" ), &IID_IXamlReaderStatics, (void **)&reader ) );
+    if (!reader) return;
+    OK( IXamlReaderStatics_Load( reader, hs(
+        L"<Grid xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" "
+        L"xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\"><VisualStateManager.VisualStateGroups>"
+        L"<VisualStateGroup x:Name=\"Group\"><VisualState x:Name=\"Narrow\"/><VisualState x:Name=\"Wide\"/></VisualStateGroup>"
+        L"</VisualStateManager.VisualStateGroups><TextBlock x:Name=\"Text\"/></Grid>" ), &loaded ) );
+    if (loaded && SUCCEEDED(IInspectable_QueryInterface( loaded, &IID_IFrameworkElement, (void **)&element )))
+    {
+        OK( IFrameworkElement_FindName( element, hs( L"Group" ), &found ) );
+        CHECK( found != NULL );
+        if (found)
+        {
+            OK( IInspectable_QueryInterface( found, &IID_IVisualStateGroup_t, &iface ) );
+            if (iface) IUnknown_Release( (IUnknown *)iface );
+            IInspectable_Release( found );
+        }
+        found = NULL;
+        OK( IFrameworkElement_FindName( element, hs( L"Wide" ), &found ) );
+        CHECK( found != NULL );
+        if (found)
+        {
+            iface = NULL;
+            OK( IInspectable_QueryInterface( found, &IID_IVisualState_t, &iface ) );
+            if (iface) IUnknown_Release( (IUnknown *)iface );
+            IInspectable_Release( found );
+        }
+        found = (IInspectable *)0xdeadbeef;
+        OK( IFrameworkElement_FindName( element, hs( L"Missing" ), &found ) );
+        CHECK( !found );
+        IFrameworkElement_Release( element );
+    }
+    if (loaded) IInspectable_Release( loaded );
+    IXamlReaderStatics_Release( reader );
+}
+
 /* .NET's ObservableCollection makes these to raise CollectionChanged: the values come back as given */
 static void test_collection_changed_args(void)
 {
@@ -4605,6 +4651,7 @@ int main( int argc, char **argv )
     printf( "app service\n" ); test_app_service();
     printf( "play to, dnssd\n" ); test_play_to_dnssd();
     printf( "collection changed args\n" ); test_collection_changed_args();
+    printf( "named visual states\n" ); test_find_named_states();
     printf( "xbox live gamer picture\n" ); test_xbl_gamerpic( dir );
     printf( "xaml statics\n" ); test_xaml_statics();
     printf( "character groupings\n" ); test_character_groupings();
