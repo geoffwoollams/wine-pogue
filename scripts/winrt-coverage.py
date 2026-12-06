@@ -5,7 +5,8 @@ Usage: winrt-coverage.py WINDOWS.WINMD WINE_SOURCE_DIR [--json] [--by-namespace]
 
 --by-class lists the runtime classes that are partly implemented (their interfaces, statics and factories), the
 most complete first, with the methods still missing; PREFIX limits it to classes whose name starts with it.
---svg FILE writes the count as the card README.md shows (.github/winrt-methods.svg).
+--svg FILE writes the count as the card README.md shows (.github/winrt-methods.svg): the total, and per DLL the share
+implemented of the methods of the runtime classes its IDL files name.
 
 Known: every method of every non-generic WinRT interface under Windows.* in the metadata (Windows.winmd from
 github.com/microsoft/windows-rs, crates/libs/default/Windows.winmd). The six IUnknown and IInspectable methods every
@@ -35,7 +36,17 @@ def known_interfaces(path):
 VTBL = re.compile(r'\b(?:static\s+)?(?:const\s+)?(?:struct\s+)?(\w+?)Vtbl\s+(\w+)\s*=\s*\{(.*?)\}\s*;', re.S)
 ARRAY = re.compile(r'\b(?:static\s+)?(?:const\s+)?void\s*\*\s*(?:const\s+)?(\w+)\s*\[\s*\]\s*=\s*\{(.*?)\}\s*;', re.S)
 DEFINE = re.compile(r'^#define\s+(\w+)\s+([^\n]*,[^\n]*)$', re.M)
+FUNC_DEFINE = re.compile(r'^#define\s+(\w+)\(\s*(\w+)\s*\)\s+([^\n]*,[^\n]*)$', re.M)   # one argument: STATICS_HEAD( n )
 COMMENT = re.compile(r'/\*.*?\*/|//[^\n]*', re.S)
+
+
+def macros(text):
+    """a file's list macros: name -> its entries, or for one taking an argument (#define HEAD( n ) n##_QueryInterface,
+    ...) name -> (argument, entries); lines ending in a backslash joined"""
+    text = text.replace('\\\n', ' ')
+    out = {d.group(1): d.group(2) for d in DEFINE.finditer(text)}
+    out.update({d.group(1): (d.group(2), d.group(3)) for d in FUNC_DEFINE.finditer(text)})
+    return out
 
 
 def expand(body, defines):
@@ -44,7 +55,12 @@ def expand(body, defines):
     for e in COMMENT.sub('', body).split(','):
         e = e.strip()
         if not e: continue
-        if e in defines: out.extend(expand(defines[e], defines))
+        call = re.match(r'^(\w+)\(\s*(\w*)\s*\)$', e)
+        if e in defines and isinstance(defines[e], str): out.extend(expand(defines[e], defines))
+        elif call and isinstance(defines.get(call.group(1)), tuple):
+            param, text = defines[call.group(1)]
+            text = re.sub(r'\b%s\b' % param, call.group(2), text.replace('##', ' ## '))
+            out.extend(expand(re.sub(r'\s*##\s*', '', text), defines))
         else: out.append(e)
     return out
 
@@ -89,7 +105,7 @@ def scan(tree, known):
                 text = open(path, encoding='utf-8', errors='replace').read().replace('\\\n', ' ')
             except OSError:
                 continue
-            out.update({d.group(1): d.group(2) for d in DEFINE.finditer(text)})
+            out.update(macros(text))
         return out
     wine_include = os.path.join(tree, 'include', 'wine')
     common = header_defines(os.path.join(wine_include, f) for f in os.listdir(wine_include) if f.endswith('.h')) \
@@ -104,7 +120,7 @@ def scan(tree, known):
             if 'Vtbl' not in text and 'void *' not in text: continue
             bodies = None
             defines = dict(dir_defines)
-            defines.update({d.group(1): d.group(2) for d in DEFINE.finditer(text)})
+            defines.update(macros(text))
             tables = []   # (interface name, entries): typed vtables, then untyped tables of function pointers
             for m in VTBL.finditer(text):
                 tables.append((full_name(m.group(1)), m.group(3)))
@@ -139,54 +155,152 @@ def scan(tree, known):
     return implemented
 
 
-def write_svg(path, done, total):
-    """The README's card: the count, a bar and the share, in its own colours (it reads the same in light and dark)."""
+def class_interfaces(w, full):
+    """the interfaces of a runtime class: those it implements, and its statics and factories"""
+    from winmd2idl import attr_string
+    idx = w.types[full]
+    out = [w.typespec(i).name for i, _ in w.ifaces[idx]]
+    for attr in ('StaticAttribute', 'ActivatableAttribute', 'ComposableAttribute'):
+        for v in w.attr((0x02, idx + 1), attr):
+            try:
+                name = attr_string(v, 2)[0]
+                if name in w.types and w.kind(w.types[name]) == 'interface': out.append(name)
+            except Exception:
+                pass
+    return list(dict.fromkeys(out))
+
+
+def idl_classes(path):
+    """the runtime classes an IDL file names, with their namespaces"""
+    text = COMMENT.sub('', open(path, encoding='utf-8', errors='replace').read())
+    out, stack = [], []
+    for m in re.finditer(r'namespace\s+([\w.]+)\s*\{|runtimeclass\s+(\w+)|\{|\}', text):
+        if m.group(1): stack.append(m.group(1))
+        elif m.group(2): out.append('.'.join([s for s in stack if s] + [m.group(2)]))
+        elif m.group(0) == '{': stack.append('')
+        elif stack: stack.pop()
+    return out
+
+
+def dll_coverage(winmd, tree, known, implemented):
+    """per DLL of the tree: the methods of the runtime classes its IDL files name (what it registers), and how many of
+    them are implemented anywhere in the tree; the DLLs with the most implemented first"""
+    w = WinRT(Metadata(winmd))
+    rows = []
+    dlls = os.path.join(tree, 'dlls')
+    for d in sorted(os.listdir(dlls)):
+        path = os.path.join(dlls, d)
+        if not os.path.isdir(path): continue
+        ifaces = set()
+        for f in os.listdir(path):
+            if not f.endswith('.idl'): continue
+            for c in idl_classes(os.path.join(path, f)):
+                if c in w.types and w.kind(w.types[c]) == 'runtimeclass':
+                    ifaces.update(i for i in class_interfaces(w, c) if i in known)
+        total = sum(known[i] for i in ifaces)
+        done = sum(min(known[i], len(implemented.get(i, ()))) for i in ifaces)
+        if total: rows.append((d, done, total))
+    return sorted(rows, key=lambda r: -r[1])
+
+
+def short_names(names, width=24):
+    """DLL names for the card: windows. dropped, and one still too long cut to the shortest leading part that is not
+    also the start of another name shown (security.authentication.onlineid -> security)"""
+    short = [n[len('windows.'):] if n.startswith('windows.') else n for n in names]
+    out = []
+    for s in short:
+        cand = s
+        if len(s) > width:
+            parts = s.split('.')
+            for i in range(1, len(parts) + 1):
+                cand = '.'.join(parts[:i])
+                if not any(o != s and (o == cand or o.startswith(cand + '.')) for o in short): break
+        out.append(cand)
+    return out
+
+
+def write_svg(path, done, total, dlls):
+    """The README's card, in its own colours (it reads the same in light and dark): the count, a bar split by each
+    DLL's share of the implemented methods, and the 24 DLLs with the most, each with the share of its own classes'
+    methods implemented."""
+    W, x0, x1, n = 800, 48, 752, 24
+    top, rest = dlls[:n], dlls[n:]
+    rows = (len(top) + 2) // 3
+    H = 236 + 34 * rows + 24
     pct = 100 * done / total
-    x0, x1 = 48, 752
-    width = max(8, (x1 - x0) * done / total)
-    ticks = "".join('<rect x="%.1f" y="150" width="1.5" height="14" fill="#0b1020" opacity=".55"/>' % (x0 + (x1 - x0) * i / 20)
-                    for i in range(1, 20))
-    svg = f'''<svg xmlns="http://www.w3.org/2000/svg" width="800" height="224" viewBox="0 0 800 224" role="img"
-     aria-label="{done:,} of {total:,} Windows Runtime methods implemented ({pct:.1f}%)">
+    seg = ['#22d3ee', '#818cf8', '#e879f9', '#38bdf8', '#a78bfa']
+    labels = short_names([d for d, _, _ in top])
+    b = []
+
+    def bar(x, y, w, h, frac, delay):
+        fw = max(h, w * frac)
+        return (f'<rect x="{x:.1f}" y="{y}" width="{w:.1f}" height="{h}" rx="{h / 2:g}" fill="#ffffff" fill-opacity=".08"/>'
+                f'<rect x="{x:.1f}" y="{y}" width="{fw:.1f}" height="{h}" rx="{h / 2:g}" fill="url(#fill)">'
+                f'<animate attributeName="width" from="0" to="{fw:.1f}" dur="1.2s" begin="{delay:.2f}s" calcMode="spline" '
+                f'keySplines=".2 .8 .2 1" keyTimes="0;1" fill="freeze"/></rect>')
+    # the split bar: the share of all known methods, each DLL's part of it in proportion
+    shown = sum(d for _, d, _ in dlls) or 1
+    scale = (x1 - x0) * done / total / shown
+    x = float(x0)
+    for i, (d, dn, _) in enumerate(dlls):
+        w = dn * scale
+        b.append(f'<rect x="{x:.1f}" y="134" width="{max(w - 1.2, 0):.1f}" height="16" fill="{seg[i] if i < len(seg) else "#475569"}"/>')
+        x += w
+    split = '\n    '.join(b)
+    b = []
+    lx = x0
+    for i in range(min(len(seg), len(top))):
+        b.append(f'<rect x="{lx:.0f}" y="166" width="10" height="10" rx="2" fill="{seg[i]}"/>'
+                 f'<text x="{lx + 15:.0f}" y="175" font-size="12" fill="#94a3b8">{labels[i]}</text>')
+        lx += 15 + 7.2 * len(labels[i]) + 18
+    b.append(f'<rect x="{lx:.0f}" y="166" width="10" height="10" rx="2" fill="#475569"/>'
+             f'<text x="{lx + 15:.0f}" y="175" font-size="12" fill="#94a3b8">others</text>')
+    cw = (x1 - x0) / 3
+    for i, ((d, dn, tot), label) in enumerate(zip(top, labels)):
+        x, y = x0 + cw * (i % 3), 226 + 34 * (i // 3)
+        b.append(f'<text x="{x:.1f}" y="{y}" font-size="13" fill="#e2e8f0">{label}</text>'
+                 f'<text x="{x + cw - 24:.1f}" y="{y}" font-size="13" font-weight="700" text-anchor="end" fill="#f8fafc">'
+                 f'{100 * dn / tot:.0f}<tspan fill="#94a3b8" font-weight="400">%</tspan></text>')
+        b.append(bar(x, y + 7, cw - 24, 4, dn / tot, 0.03 * i))
+    grid = '\n    '.join(b)
+    svg = f'''<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" role="img"
+     aria-label="{done:,} of {total:,} Windows Runtime methods implemented ({pct:.1f}%), by Wine DLL">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#0b1020"/><stop offset=".55" stop-color="#141634"/><stop offset="1" stop-color="#22123f"/>
     </linearGradient>
-    <radialGradient id="glowA" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(120 20) scale(320 200)">
-      <stop offset="0" stop-color="#22d3ee" stop-opacity=".28"/><stop offset="1" stop-color="#22d3ee" stop-opacity="0"/>
+    <radialGradient id="glowA" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(120 20) scale(340 220)">
+      <stop offset="0" stop-color="#22d3ee" stop-opacity=".26"/><stop offset="1" stop-color="#22d3ee" stop-opacity="0"/>
     </radialGradient>
-    <radialGradient id="glowB" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(720 220) scale(360 220)">
-      <stop offset="0" stop-color="#a855f7" stop-opacity=".32"/><stop offset="1" stop-color="#a855f7" stop-opacity="0"/>
+    <radialGradient id="glowB" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate({W - 80} {H}) scale(380 260)">
+      <stop offset="0" stop-color="#a855f7" stop-opacity=".30"/><stop offset="1" stop-color="#a855f7" stop-opacity="0"/>
     </radialGradient>
     <linearGradient id="ink" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0" stop-color="#67e8f9"/><stop offset=".5" stop-color="#a5b4fc"/><stop offset="1" stop-color="#f0abfc"/>
     </linearGradient>
-    <linearGradient id="fill" x1="{x0}" y1="0" x2="{x0 + width:.1f}" y2="0" gradientUnits="userSpaceOnUse">
+    <linearGradient id="fill" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0" stop-color="#22d3ee"/><stop offset=".6" stop-color="#818cf8"/><stop offset="1" stop-color="#e879f9"/>
     </linearGradient>
-    <filter id="blur" x="-20%" y="-200%" width="140%" height="500%"><feGaussianBlur stdDeviation="7"/></filter>
-    <clipPath id="card"><rect width="800" height="224" rx="22"/></clipPath>
+    <clipPath id="card"><rect width="{W}" height="{H}" rx="22"/></clipPath>
+    <clipPath id="split"><rect x="{x0}" y="134" width="{x1 - x0}" height="16" rx="8"/></clipPath>
   </defs>
   <g clip-path="url(#card)">
-    <rect width="800" height="224" fill="url(#bg)"/>
-    <rect width="800" height="224" fill="url(#glowA)"/>
-    <rect width="800" height="224" fill="url(#glowB)"/>
+    <rect width="{W}" height="{H}" fill="url(#bg)"/>
+    <rect width="{W}" height="{H}" fill="url(#glowA)"/>
+    <rect width="{W}" height="{H}" fill="url(#glowB)"/>
   </g>
-  <rect x=".5" y=".5" width="799" height="223" rx="21.5" fill="none" stroke="#ffffff" stroke-opacity=".10"/>
+  <rect x=".5" y=".5" width="{W - 1}" height="{H - 1}" rx="21.5" fill="none" stroke="#ffffff" stroke-opacity=".10"/>
   <g font-family="'Segoe UI','Inter','Helvetica Neue',Helvetica,Arial,sans-serif">
-    <text x="{x0}" y="50" font-size="14" font-weight="700" letter-spacing="3.2" fill="#93c5fd">WINDOWS RUNTIME METHODS IMPLEMENTED</text>
-    <text x="{x0 - 3}" y="128" font-size="78" font-weight="800" letter-spacing="-1.5" fill="url(#ink)">{done:,}<tspan dx="14" font-size="34" font-weight="600" letter-spacing="0" fill="#94a3b8">/ {total:,}</tspan></text>
-    <text x="{x1}" y="128" font-size="46" font-weight="800" text-anchor="end" fill="#f8fafc">{pct:.1f}<tspan font-size="28" fill="#c4b5fd">%</tspan></text>
-    <rect x="{x0}" y="150" width="{x1 - x0}" height="14" rx="7" fill="#ffffff" fill-opacity=".08"/>
-    <rect x="{x0}" y="150" width="{width:.1f}" height="14" rx="7" fill="url(#fill)" filter="url(#blur)" opacity=".85">
-      <animate attributeName="width" from="0" to="{width:.1f}" dur="1.4s" calcMode="spline" keySplines=".2 .8 .2 1" keyTimes="0;1" fill="freeze"/>
-    </rect>
-    <rect x="{x0}" y="150" width="{width:.1f}" height="14" rx="7" fill="url(#fill)">
-      <animate attributeName="width" from="0" to="{width:.1f}" dur="1.4s" calcMode="spline" keySplines=".2 .8 .2 1" keyTimes="0;1" fill="freeze"/>
-    </rect>
-    {ticks}
-    <text x="{x0}" y="194" font-size="15" fill="#94a3b8">known from Windows metadata</text>
-    <text x="{x1}" y="194" font-size="15" text-anchor="end" fill="#94a3b8">written in Wine&#8217;s C <tspan fill="#64748b">&#183;</tspan> <tspan fill="#e2e8f0" font-weight="700">no Microsoft DLLs</tspan></text>
+    <text x="{x0}" y="50" font-size="14" font-weight="700" letter-spacing="3" fill="#93c5fd">WINDOWS RUNTIME METHODS IMPLEMENTED</text>
+    <text x="{x0 - 3}" y="116" font-size="64" font-weight="800" letter-spacing="-1.5" fill="url(#ink)">{done:,}<tspan dx="12" font-size="28" font-weight="600" letter-spacing="0" fill="#94a3b8">/ {total:,}</tspan></text>
+    <text x="{x1}" y="116" font-size="44" font-weight="800" text-anchor="end" fill="#f8fafc">{pct:.1f}<tspan font-size="26" fill="#c4b5fd">%</tspan></text>
+    <rect x="{x0}" y="134" width="{x1 - x0}" height="16" rx="8" fill="#ffffff" fill-opacity=".08"/>
+    <g clip-path="url(#split)">
+    {split}
+    </g>
+    {grid}
+    <rect x="{x0}" y="196" width="{x1 - x0}" height="1" fill="#ffffff" fill-opacity=".08"/>
+    <text x="{x0}" y="{H - 22}" font-size="14" fill="#94a3b8"><tspan fill="#e2e8f0" font-weight="700">+ {len(rest)} more DLLs</tspan> &#183; written in Wine&#8217;s C &#183; <tspan fill="#e2e8f0" font-weight="700">no Microsoft DLLs</tspan></text>
   </g>
 </svg>
 '''
@@ -245,7 +359,7 @@ def main():
     total = sum(known.values())
     done = sum(len(s) for s in implemented.values())
     ifaces = sum(1 for s in implemented.values() if s)
-    if svg: write_svg(svg, done, total)
+    if svg: write_svg(svg, done, total, dll_coverage(args[0], args[1], known, implemented))
     if '--json' in sys.argv:
         print(json.dumps(dict(known_methods=total, implemented_methods=done, known_interfaces=len(known),
                               implemented_interfaces=ifaces)))
