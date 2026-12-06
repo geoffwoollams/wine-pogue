@@ -6,7 +6,7 @@
 
 Run **UWP (Microsoft Store) apps and games** on Linux with a patched Wine 12.
 
-<p align="center"><img src=".github/winrt-methods.svg" width="800" alt="18,992 of 33,757 Windows Runtime methods implemented (56.3%), by Wine DLL, written in Wine's C, no Microsoft DLLs"></p>
+<p align="center"><img src=".github/winrt-methods.svg" width="800" alt="19,043 of 33,757 Windows Runtime methods implemented (56.4%), by Wine DLL, written in Wine's C, no Microsoft DLLs"></p>
 
 UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplication`, get a `CoreWindow`, and read their identity, storage, licence and sign-in from WinRT classes that Wine 12.0 mostly lacks. This project adds the missing pieces, without touching the app's files:
 
@@ -47,7 +47,12 @@ UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplica
 | ✅ | Forza Horizon 3 (`Microsoft.OpusPG`) | Playable. Its own online services are gone, so after Continue it loads for about three minutes while it retries them. |
 | ✅ | Forza Motorsport 7 (`Microsoft.ApolloBaseGame`) | Playable. |
 | ✅ | Microsoft Solitaire Collection (`Microsoft.MicrosoftSolitaireCollection`) | Playable. |
-| ❌ | Windows Calculator (`Microsoft.WindowsCalculator`) | Starts and stays running, but only its title bar and navigation button show so far. |
+| ✅ | Project Spark (`Microsoft.Dakota`) | Playable. |
+| ⚠️ | Windows Calculator (`Microsoft.WindowsCalculator`) | Works. Not yet stable. |
+| ⚠️ | Paint 3D (`Microsoft.MSPaint`) | Opens and draws its interface, canvas and text tool. Not yet stable. |
+| ❌ | Microsoft Jigsaw (`Microsoft.MicrosoftJigsaw`) | Settings, awards and statistics, and game tiles with their captions show. Not yet playable. |
+| ❌ | Media Player (`Microsoft.ZuneMusic`) | Starts but doesn't display anything. Not yet usable. |
+| ❌ | Weather (`Microsoft.BingWeather`) | Starts but doesn't display anything. Not yet usable. |
 
 Other native C++ UWP apps may work; many will need WinRT classes this project doesn't have yet. XAML apps (built with `Windows.UI.Xaml` pages and markup) have partial support: simple ones start and work, real Store apps will often still stop or look wrong; see [XAML apps](#xaml-apps). Reports and patches are welcome.
 
