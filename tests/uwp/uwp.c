@@ -2737,6 +2737,39 @@ static void test_app_service(void)
     IUnknown_Release( (IUnknown *)connection );
 }
 
+/* a Play To receiver takes the app's reports and starts at once; DNS-SD records keep their values */
+static void test_play_to_dnssd(void)
+{
+    static const GUID IID_IPlayToReceiver_t = {0xac15cf47,0xa162,0x4aa6,{0xaf,0x1b,0x3a,0xa3,0x5f,0x3b,0x90,0x69}};
+    static const GUID IID_IDnssdRegistrationResult_t = {0x3d786ad2,0xe606,0x5350,{0x73,0xea,0x7e,0x97,0xf0,0x66,0x16,0x2f}};
+    typedef HRESULT (WINAPI *call_fn)(void *);
+    typedef HRESULT (WINAPI *op_fn)(void *, void **);
+    typedef HRESULT (WINAPI *put_str_fn)(void *, HSTRING);
+    typedef HRESULT (WINAPI *get_str_fn)(void *, HSTRING *);
+    typedef HRESULT (WINAPI *get_int_fn)(void *, INT32 *);
+    void *receiver = activate( L"Windows.Media.PlayTo.PlayToReceiver", &IID_IPlayToReceiver_t );
+    void *result = activate( L"Windows.Networking.ServiceDiscovery.Dnssd.DnssdRegistrationResult", &IID_IDnssdRegistrationResult_t );
+    void *op = NULL, *properties = NULL;
+    HSTRING str = NULL;
+    INT32 status = 0;
+
+    OK( ((call_fn)(*(void ***)receiver)[31])( receiver ) );   /* NotifyPaused */
+    OK( VCALL( receiver, 37, put_str_fn, hs( L"Living room" ) ) );
+    OK( VCALL( receiver, 36, get_str_fn, &str ) );
+    CHECK( str && !wcscmp( WindowsGetStringRawBuffer( str, NULL ), L"Living room" ) );
+    WindowsDeleteString( str );
+    OK( VCALL( receiver, 44, op_fn, &properties ) );   /* Properties: a PropertySet */
+    CHECK( properties != NULL );
+    if (properties) IUnknown_Release( (IUnknown *)properties );
+    OK( VCALL( receiver, 45, op_fn, &op ) );   /* StartAsync */
+    if (op) { OK( wait_async( op ) ); IUnknown_Release( (IUnknown *)op ); }
+    IUnknown_Release( (IUnknown *)receiver );
+
+    OK( VCALL( result, 6, get_int_fn, &status ) );
+    CHECK( status == 1 );   /* InvalidServiceName, as Windows starts it */
+    IUnknown_Release( (IUnknown *)result );
+}
+
 static void test_media_encoding_properties(void)
 {
     static const GUID IID_IVideoEncodingPropertiesStatics_t = {0x3ce14d44,0x1dc5,0x43db,{0x9f,0x38,0xeb,0xeb,0xf9,0x01,0x52,0xcb}};
@@ -4500,6 +4533,7 @@ int main( int argc, char **argv )
     printf( "data text\n" ); test_data_text();
     printf( "threading core\n" ); test_threading_core();
     printf( "app service\n" ); test_app_service();
+    printf( "play to, dnssd\n" ); test_play_to_dnssd();
     printf( "xbox live gamer picture\n" ); test_xbl_gamerpic( dir );
     printf( "xaml statics\n" ); test_xaml_statics();
     printf( "character groupings\n" ); test_character_groupings();
