@@ -2737,6 +2737,46 @@ static void test_app_service(void)
     IUnknown_Release( (IUnknown *)connection );
 }
 
+/* .NET's ObservableCollection makes these to raise CollectionChanged: the values come back as given */
+static void test_collection_changed_args(void)
+{
+    static const GUID IID_INotifyCollectionChangedEventArgsFactory_t = {0xb30c3e3a,0xdf8d,0x44a5,{0x9a,0x38,0x7a,0xc0,0xd0,0x8c,0xe6,0x3d}};
+    static const GUID IID_INotifyCollectionChangedEventArgs_t = {0x4cf68d33,0xe3f2,0x4964,{0xb8,0x5e,0x94,0x5b,0x4f,0x7e,0x2f,0x21}};
+    typedef HRESULT (WINAPI *create_fn)(void *, INT32, IInspectable *, IInspectable *, INT32, INT32, IInspectable *,
+                                        IInspectable **, void **);
+    typedef HRESULT (WINAPI *get_int_fn)(void *, INT32 *);
+    typedef HRESULT (WINAPI *get_obj_fn)(void *, IInspectable **);
+    void *factory_iface = factory( L"Windows.UI.Xaml.Interop.NotifyCollectionChangedEventArgs",
+                                   &IID_INotifyCollectionChangedEventArgsFactory_t );
+    IInspectable *items = activate( L"Windows.Foundation.Collections.PropertySet", &IID_IInspectable ), *obj = NULL;
+    void *args = NULL, *other = NULL;
+    INT32 value = -1;
+    HSTRING name = NULL;
+
+    if (!factory_iface || !items) return;
+    OK( VCALL( factory_iface, 6, create_fn, 0, items, NULL, 3, -1, NULL, NULL, &args ) );   /* Add at 3 */
+    if (!args) return;
+    OK( VCALL( args, 6, get_int_fn, &value ) );
+    CHECK( value == 0 );
+    OK( VCALL( args, 7, get_obj_fn, &obj ) );
+    CHECK( obj == items );
+    if (obj) IInspectable_Release( obj );
+    obj = (IInspectable *)0xdeadbeef;
+    OK( VCALL( args, 8, get_obj_fn, &obj ) );
+    CHECK( !obj );
+    OK( VCALL( args, 9, get_int_fn, &value ) );
+    CHECK( value == 3 );
+    OK( VCALL( args, 10, get_int_fn, &value ) );
+    CHECK( value == -1 );
+    OK( IInspectable_QueryInterface( (IInspectable *)args, &IID_INotifyCollectionChangedEventArgs_t, &other ) );
+    if (other) IUnknown_Release( (IUnknown *)other );
+    OK( IInspectable_GetRuntimeClassName( (IInspectable *)args, &name ) );
+    CHECK( !wcscmp( WindowsGetStringRawBuffer( name, NULL ), L"Windows.UI.Xaml.Interop.NotifyCollectionChangedEventArgs" ) );
+    WindowsDeleteString( name );
+    IUnknown_Release( (IUnknown *)args );
+    IInspectable_Release( items );
+}
+
 /* a Play To receiver takes the app's reports and starts at once; DNS-SD records keep their values */
 static void test_play_to_dnssd(void)
 {
@@ -4534,6 +4574,7 @@ int main( int argc, char **argv )
     printf( "threading core\n" ); test_threading_core();
     printf( "app service\n" ); test_app_service();
     printf( "play to, dnssd\n" ); test_play_to_dnssd();
+    printf( "collection changed args\n" ); test_collection_changed_args();
     printf( "xbox live gamer picture\n" ); test_xbl_gamerpic( dir );
     printf( "xaml statics\n" ); test_xaml_statics();
     printf( "character groupings\n" ); test_character_groupings();
