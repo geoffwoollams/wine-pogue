@@ -13,7 +13,7 @@ of the class's interfaces its factory (statics) and a default-constructed instan
 property getter returns. A line Windows prints that ours doesn't (or prints differently) is a difference. Values that
 depend on the moment (clocks) differ on their own.
 """
-import concurrent.futures, importlib.util, json, os, re, shutil, subprocess, sys
+import concurrent.futures, importlib.util, json, os, zlib, re, shutil, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -27,6 +27,27 @@ PRIM = {'boolean': 'b', 'INT8': 'i1', 'BYTE': 'u1', 'INT16': 'i2', 'UINT16': 'u2
         'GUID': 'g'}
 SIZES = {'boolean': 1, 'WCHAR': 2, 'INT8': 1, 'BYTE': 1, 'INT16': 2, 'UINT16': 2, 'INT32': 4, 'UINT32': 4, 'INT64': 8,
          'UINT64': 8, 'FLOAT': 4, 'DOUBLE': 8, 'GUID': 16}
+
+
+# texts given to a class's Parse static: the parsed object is compared like an instance (and its ToString)
+SAMPLES = {
+    'Windows.Web.Http.Headers.HttpMediaTypeHeaderValue': ['text/html', 'text/html; charset=utf-8', 'application/json; charset="UTF-8"; foo=bar', 'text', 'text/html; q=0.5', ''],
+    'Windows.Web.Http.Headers.HttpNameValueHeaderValue': ['name', 'name=value', 'name="quoted value"', 'name = value', '=value', 'a=b=c'],
+    'Windows.Web.Http.Headers.HttpChallengeHeaderValue': ['Basic', 'Basic realm="x"', 'Digest realm="r", nonce="n", qop=auth', 'Bearer abc123==', 'Negotiate'],
+    'Windows.Web.Http.Headers.HttpCredentialsHeaderValue': ['Basic dXNlcjpwYXNz', 'Bearer abc.def.ghi', 'Digest username="u", realm="r"', 'Basic'],
+    'Windows.Web.Http.Headers.HttpConnectionOptionHeaderValue': ['close', 'keep-alive', 'Upgrade', 'two words'],
+    'Windows.Web.Http.Headers.HttpContentCodingHeaderValue': ['gzip', 'deflate', 'br', 'gzip; q=1'],
+    'Windows.Web.Http.Headers.HttpContentCodingWithQualityHeaderValue': ['gzip', 'gzip;q=0.5', 'br; q=1.0', '*; q=0', 'gzip; q=2', 'gzip; q=0.123'],
+    'Windows.Web.Http.Headers.HttpLanguageRangeWithQualityHeaderValue': ['en-US', 'en;q=0.8', '*', 'de-DE; q=0.25'],
+    'Windows.Web.Http.Headers.HttpContentDispositionHeaderValue': ['attachment', 'attachment; filename="a.txt"', 'form-data; name="file"; filename="b.png"', 'inline; size=100', 'attachment; filename*=UTF-8\'\'na%C3%AFve.txt; x=y'],
+    'Windows.Web.Http.Headers.HttpContentRangeHeaderValue': ['bytes 0-499/1234', 'bytes */1234', 'bytes 0-499/*', 'items 1-2/3', 'bytes 5-1/10'],
+    'Windows.Web.Http.Headers.HttpCookiePairHeaderValue': ['a=b', 'session=abc123', 'flag', 'x=y z'],
+    'Windows.Web.Http.Headers.HttpDateOrDeltaHeaderValue': ['120', 'Sun, 06 Nov 1994 08:49:37 GMT', 'Sunday, 06-Nov-94 08:49:37 GMT', 'soon'],
+    'Windows.Web.Http.Headers.HttpExpectationHeaderValue': ['100-continue', 'a=b; c=d', 'x'],
+    'Windows.Web.Http.Headers.HttpProductHeaderValue': ['Mozilla', 'Mozilla/5.0', 'a/b/c'],
+    'Windows.Web.Http.Headers.HttpProductInfoHeaderValue': ['Mozilla/5.0', '(Windows NT 10.0)', 'Gecko'],
+    'Windows.Web.Http.Headers.HttpTransferCodingHeaderValue': ['chunked', 'gzip; level=5', 'compress'],
+}
 
 
 class Planner:
@@ -90,10 +111,19 @@ class Planner:
             else: activatable = True
         lines = ['C %s %d' % (cls, activatable)]
         for s in statics: lines += self.iface_lines('s', s)
-        if activatable:
-            for iface, _ in self.w.ifaces[idx]:
-                t = self.w.typespec(iface)
-                if t.kind == 'named': lines += self.iface_lines('i', t.name)
+        instance = []
+        for iface, _ in self.w.ifaces[idx]:
+            t = self.w.typespec(iface)
+            if t.kind == 'named': instance += self.iface_lines('i', t.name)
+        if activatable: lines += instance
+        for s in statics:
+            sidx = self.w.types.get(s)
+            if sidx is None or self.w.kind(sidx) != 'interface': continue
+            for i, m in enumerate(self.w.methods(sidx)):
+                if m['name'] != 'Parse' or len(m['args']) != 1 or m['args'][0][1].kind != 'prim' or \
+                   m['args'][0][1].name != 'HSTRING': continue
+                for text in SAMPLES.get(cls, []):
+                    lines += self.iface_lines('s', s)[:1] + ['X %d %s' % (6 + i, text)] + instance
         return lines
 
 
@@ -156,7 +186,9 @@ def main():
     drive = os.path.join(prefix, 'drive_c')
     os.makedirs(os.path.join(drive, 'native'), exist_ok=True)
     os.makedirs(os.path.join(drive, 'plans'), exist_ok=True)
-    shutil.copy(exe, drive)
+    # under a name of its own: a run still going may be using the last one
+    exe_name = 'difftest-%08x.exe' % zlib.crc32(open(exe, 'rb').read())
+    if not os.path.exists(os.path.join(drive, exe_name)): shutil.copy(exe, os.path.join(drive, exe_name))
     os.makedirs(out_dir, exist_ok=True)
     cache_dir = os.path.join(out_dir, 'cache')
     os.makedirs(cache_dir, exist_ok=True)
@@ -165,14 +197,15 @@ def main():
     summary = open(os.path.join(out_dir, 'summary.txt'), 'a')
     for dll in dlls:
         src = os.path.join(system32, dll)
-        shutil.copy(src, os.path.join(drive, 'native', dll))
+        # under its own name Wine would load its builtin of the same name instead
+        shutil.copy(src, os.path.join(drive, 'native', 'win-' + dll))
         names = classes or dll_classes(system32, dll, planner)
         plan = []
         for c in names: plan += planner.plan(c)
         plan_name = 'plans\\' + dll + '.txt'
         open(os.path.join(drive, 'plans', dll + '.txt'), 'w').write('\n'.join(plan) + '\n')
         # Windows' results only change with the DLL or the plan: kept between runs
-        key = '%d %d %d' % (os.path.getsize(src), int(os.path.getmtime(src)), hash('\n'.join(plan)) & 0xffffffff)
+        key = 'v2 %d %d %d' % (os.path.getsize(src), int(os.path.getmtime(src)), zlib.crc32('\n'.join(plan).encode()))
         cache_file = os.path.join(cache_dir, dll + '.json')
         try:
             cache = json.load(open(cache_file))
@@ -182,23 +215,28 @@ def main():
         def one(c):
             if c in cache: theirs = cache[c]
             else:
-                first = run(env, drive, ['difftest.exe', plan_name, c, 'C:\\native\\' + dll])
+                first = run(env, drive, [exe_name, plan_name, c, 'C:\\native\\win-' + dll])
                 if not first or not first[0].startswith('factory 0x0') and first[0] != 'factory 0':
                     theirs = None   # the DLL names the class but doesn't make it
                 elif any(l.startswith('CRASH') or l == 'TIMEOUT' for l in first):
                     theirs = None   # Windows' DLL doesn't run here: nothing to compare with
                 else:
-                    again = set(run(env, drive, ['difftest.exe', plan_name, c, 'C:\\native\\' + dll]))
+                    again = set(run(env, drive, [exe_name, plan_name, c, 'C:\\native\\win-' + dll]))
                     # a value Windows itself gives differently each time (a clock) is left out
                     volatile = {l.split(' = ')[0] for l in first if l not in again and ' = ' in l}
                     theirs = [l for l in first if ' = ' not in l or l.split(' = ')[0] not in volatile]
             if theirs and any(l.startswith('CRASH') or l == 'TIMEOUT' for l in theirs): theirs = None
+            # a class an app can neither make nor call statics on: Windows gives an empty factory, nothing to compare
+            if theirs and all(l == 'factory 0' or l.startswith('activate 0x') for l in theirs): theirs = None
             if theirs is None: return c, None, None, None
-            ours = run(env, drive, ['difftest.exe', plan_name, c])
+            ours = run(env, drive, [exe_name, plan_name, c])
             unregistered = None
             if ours and ours[0] == 'factory 0x80040154' and c in ours_by_name:
-                direct = run(env, drive, ['difftest.exe', plan_name, c, 'C:\\windows\\system32\\' + ours_by_name[c]])
+                direct = run(env, drive, [exe_name, plan_name, c, 'C:\\windows\\system32\\' + ours_by_name[c]])
                 if direct and direct[0] == 'factory 0': unregistered, ours = ours_by_name[c], direct
+            # a static Windows' DLL only answers on a XAML thread (RPC_E_WRONG_THREAD): unknown, not compared
+            wrong_thread = {l.split(' = ')[0] for l in theirs if l.endswith(' = hr 0x8001010e')}
+            theirs = [l for l in theirs if ' = ' not in l or l.split(' = ')[0] not in wrong_thread]
             got = {l.split(' = ')[0] for l in theirs if ' = ' in l}
             ours = [l for l in ours if ' = ' not in l or l.split(' = ')[0] in got]
             return c, theirs, ours, unregistered
@@ -214,7 +252,10 @@ def main():
                 diff = [l for l in theirs if l not in ours_set]
                 extra = [l for l in ours if l not in set(theirs)]
                 # Windows couldn't make an instance here (a service it needs): our instance isn't compared
-                if any(l.startswith('activate 0x') for l in theirs): extra = [l for l in extra if not l.startswith(('activate', 'i ', '  '))]
+                if any(l.startswith('activate 0x') for l in theirs):
+                    theirs = [l for l in theirs if not l.startswith('activate')]
+                    diff = [l for l in diff if not l.startswith('activate')]
+                    extra = [l for l in extra if not l.startswith(('activate', 'i ', '  '))]
                 if unregistered: unreg.append('%s (%s)' % (c, unregistered))
                 stats[0] += len(theirs)
                 stats[1] += len(theirs) - len(diff) - (1 if unregistered else 0)
