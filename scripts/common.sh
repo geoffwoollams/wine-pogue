@@ -56,12 +56,16 @@ GECKO_VERSION="2.47.4"                                       # Wine Gecko (mshtm
 GECKO_URL="https://dl.winehq.org/wine/wine-gecko/$GECKO_VERSION"
 GECKO_SHA256_x86_64="fd88fc7e537d058d7a8abf0c1ebc90c574892a466de86706a26d254710a82814"
 GECKO_SHA256_x86="2cfc8d5c948602e21eff8a78613e1826f2d033df9672cace87fed56e8310afb6"
-# DOS games: wine-pogue's own DOSBox-X (scripts/build-dosbox-x.sh), published as its own release, DOSBOX_X_RELEASE,
-# which win16rt downloads into ~/.local/share/wine-pogue/dosbox-x (its address and checksum are in the win16rt patch)
+# DOS games: wine-pogue's own DOSBox-X (scripts/build-dosbox-x.sh), DOSBOX_X_ASSET, published as an extra asset of a
+# wine-pogue release (never a release of its own: it would become the repository's latest, which Pogue, fetch-release.sh
+# and the README's links take to be Wine); win16rt downloads it into ~/.local/share/wine-pogue/dosbox-x. Its address
+# (the release carrying it, DOSBOX_X_IN_RELEASE), checksum and DOSBOX_X_RELEASE are in the win16rt patch; a new build
+# raises DOSBOX_X_RELEASE's -pogueN and goes out with the next wine-pogue release.
 DOSBOX_X_TAG="dosbox-x-v2026.12.01"
 DOSBOX_X_COMMIT="9a9f97e98453ffc8fa5f270ad6a30b57c6f0a4fc"
 DOSBOX_X_GIT="https://github.com/joncampbell123/dosbox-x.git"
-DOSBOX_X_RELEASE="dosbox-x-2026.12.01-pogue1"                # the release tag the archive is published under
+DOSBOX_X_RELEASE="dosbox-x-2026.12.01-pogue2"                # the build: players' copies of another one are replaced
+DOSBOX_X_IN_RELEASE="12.0-rc1-pogue15"                        # the wine-pogue release whose assets carry it
 DOSBOX_X_ASSET="wine-pogue-dosbox-x-x86_64.tar.xz"
 FLUIDSYNTH_VERSION="2.6.3"
 FLUIDSYNTH_URL="https://github.com/FluidSynth/fluidsynth/archive/refs/tags/v$FLUIDSYNTH_VERSION.tar.gz"
