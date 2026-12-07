@@ -1,0 +1,321 @@
+Subject: winevdm: Run DOS games in wine-pogue's DOSBox-X, as on a 90s PC
+
+DOS games ran in the first DOSBox found on the system, with its own settings: a stretched picture (320x200 games
+drawn for 4:3 monitors), no MIDI music, and the speed DOSBox guesses.  winevdm now has win16rt fetch wine-pogue's
+DOSBox-X before the first DOS game and runs it, falling back to a DOSBox-X, DOSBox Staging or DOSBox on the system.
+Any DOSBox-X reads only wine-pogue's settings, not the user's ~/.config/dosbox-x (its config folder is pointed at
+wine-pogue's), and the settings give the period look and sound: a 4:3 picture through a CRT shader
+(WINEDOSBOX_SHADER chooses another, or none), a Sound Blaster 16 with Nuked OPL3, General MIDI through FluidSynth
+with the GeneralUser GS soundfont on an MPU-401, an S3 SVGA card, and a speed suited to the game's age, judged from
+its program file's date (WINEDOSBOX_CYCLES overrides it).  IPX is on, and WINEDOSBOX_IPX=server or =<host> starts or
+joins DOSBox-X's IPX tunnel for network games.
+diff --git a/programs/winevdm/winevdm.c b/programs/winevdm/winevdm.c
+--- a/programs/winevdm/winevdm.c
++++ b/programs/winevdm/winevdm.c
+@@ -21,6 +21,8 @@
+ #include <stdarg.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <string.h>
++#include <wchar.h>
+ 
+ #include "ntstatus.h"
+ #include "windef.h"
+@@ -33,72 +35,233 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(winevdm);
+ 
+-/* DOSBox builds to try, in order. Classic DOSBox only reads the user's own config file with -userconf; in
+- * DOSBox-X that option writes a new config file instead, and DOSBox Staging reads it without being asked. */
++/* DOSBox builds to try, in order, after wine-pogue's own DOSBox-X. Classic DOSBox only reads the user's own config
++ * file with -userconf; in DOSBox-X that option writes a new config file instead, and DOSBox Staging reads it without
++ * being asked. */
+ static const struct
+ {
+     const char *name;
+     BOOL userconf;
+ } dosbox_builds[] =
+ {
+-    { "dosbox", TRUE },
+-    { "dosbox-staging", FALSE },
+     { "dosbox-x", FALSE },
++    { "dosbox-staging", FALSE },
++    { "dosbox", TRUE },
+ };
+ 
+-/* whether a spawn failed because the program is not installed */
++/* wine-pogue's own DOSBox-X (win16rt --dosbox unpacks it): its folder as a Unix path, or NULL when it is not there;
++ * dosbox_home is that folder whether or not it is there, where any DOSBox-X keeps its config folder */
++static char *pogue_dosbox, *dosbox_home;
++
++/* whether a spawn failed because the program is not installed (126 and 127: env could not run it) */
+ static BOOL dosbox_missing( NTSTATUS status )
+ {
+     return status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_OBJECT_PATH_NOT_FOUND ||
+-           status == STATUS_NO_SUCH_FILE || status == STATUS_ACCESS_DENIED;
++           status == STATUS_NO_SUCH_FILE || status == STATUS_ACCESS_DENIED || status == 126 || status == 127;
+ }
+ 
+-/* DOSBox-X shows its BIOS screen and a welcome banner before the game, and may ask for a working folder: the
+- * game is all a player starts it for */
+-static unsigned int dosbox_x_quiet( const char *name, const char **args, unsigned int n )
++/* wine-pogue's data folder ($UWP_DATA_DIR, else $XDG_DATA_HOME/wine-pogue, else ~/.local/share/wine-pogue) and the
++ * dosbox-x folder in it, as win16rt finds it */
++static BOOL get_dosbox_dir( WCHAR *dir )
+ {
+-    if (!strstr( name, "dosbox-x" )) return n;
+-    args[n++] = "-fastlaunch";
+-    args[n++] = "-nopromptfolder";
+-    return n;
++    const WCHAR *data = _wgetenv( L"UWP_DATA_DIR" ), *xdg = _wgetenv( L"WINE_HOST_XDG_DATA_HOME" );
++    const WCHAR *home = _wgetenv( L"WINEHOMEDIR" );
++
++    if (data && *data == '/' && wcslen( data ) < MAX_PATH - 64)
++        swprintf( dir, MAX_PATH, L"\\\\?\\unix%s\\dosbox-x", data );
++    else if (xdg && *xdg == '/' && wcslen( xdg ) < MAX_PATH - 64)
++        swprintf( dir, MAX_PATH, L"\\\\?\\unix%s\\wine-pogue\\dosbox-x", xdg );
++    else if (home && wcslen( home ) < MAX_PATH - 64)
++    {
++        swprintf( dir, MAX_PATH, L"%s\\.local\\share\\wine-pogue\\dosbox-x", home );
++        dir[1] = '\\';  /* \??\ into \\?\ */
++    }
++    else return FALSE;
++    return TRUE;
+ }
+ 
+-/* runs the first DOSBox that is installed, or the one named in WINEDOSBOX, with the given config file */
++/* the release of wine-pogue's DOSBox-X this Wine was made with: the folder is replaced when it holds another */
++#define DOSBOX_X_RELEASE "dosbox-x-2026.12.01-pogue1"
++
++static BOOL pogue_dosbox_ready( const WCHAR *dir )
++{
++    WCHAR path[MAX_PATH];
++    char text[64] = { 0 };
++    DWORD read = 0;
++    HANDLE file;
++
++    swprintf( path, ARRAY_SIZE(path), L"%s\\.release", dir );
++    file = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, 0 );
++    if (file == INVALID_HANDLE_VALUE) return FALSE;
++    ReadFile( file, text, sizeof(text) - 1, &read, NULL );
++    CloseHandle( file );
++    swprintf( path, ARRAY_SIZE(path), L"%s\\bin\\dosbox-x", dir );
++    return !strncmp( text, DOSBOX_X_RELEASE, strlen( DOSBOX_X_RELEASE ) ) &&
++           GetFileAttributesW( path ) != INVALID_FILE_ATTRIBUTES;
++}
++
++/* finds wine-pogue's DOSBox-X, having win16rt download it first if it is missing or older (once for the user, not
++ * for each prefix; it can take a while on a slow connection, and the DOSBox installed on the system is used if it
++ * fails) */
++static void find_pogue_dosbox(void)
++{
++    WCHAR dir[MAX_PATH], cmdline[] = L"win16rt.exe --dosbox";
++    STARTUPINFOW si = { sizeof(si) };
++    PROCESS_INFORMATION pi;
++
++    if (!get_dosbox_dir( dir )) return;
++    dosbox_home = wine_get_unix_file_name( dir );
++    if (!pogue_dosbox_ready( dir ) &&
++        CreateProcessW( NULL, cmdline, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi ))
++    {
++        WaitForSingleObject( pi.hProcess, INFINITE );
++        CloseHandle( pi.hThread );
++        CloseHandle( pi.hProcess );
++    }
++    if (pogue_dosbox_ready( dir )) pogue_dosbox = wine_get_unix_file_name( dir );
++}
++
++/* runs one DOSBox build; DOSBox-X is kept to wine-pogue's own settings: it reads no config, mapper, ROM or shader
++ * from ~/.config/dosbox-x, and wine-pogue's build finds its shaders and drive Z files in its own folder */
++static NTSTATUS run_dosbox( const char *name, BOOL userconf, char *config_file )
++{
++    char config_home[MAX_PATH + 32], data_home[MAX_PATH + 32], program[MAX_PATH + 32];
++    const char *args[12];
++    unsigned int n = 0;
++
++    if (!strcmp( name, "pogue" ))
++    {
++        if (!pogue_dosbox || strlen( pogue_dosbox ) >= MAX_PATH) return STATUS_OBJECT_NAME_NOT_FOUND;
++        sprintf( program, "%s/bin/dosbox-x", pogue_dosbox );
++        name = program;
++    }
++    if (strstr( name, "dosbox-x" ) && dosbox_home && strlen( dosbox_home ) < MAX_PATH)
++    {
++        args[n++] = "env";
++        sprintf( config_home, "XDG_CONFIG_HOME=%s/config", dosbox_home );
++        args[n++] = config_home;
++        if (pogue_dosbox)
++        {
++            sprintf( data_home, "XDG_DATA_HOME=%s/share", pogue_dosbox );
++            args[n++] = data_home;
++        }
++    }
++    args[n++] = name;
++    if (userconf) args[n++] = "-userconf";
++    args[n++] = "-conf";
++    args[n++] = config_file;
++    /* DOSBox-X shows its BIOS screen and a welcome banner before the game, and may ask for a working folder: the
++     * game is all a player starts it for */
++    if (strstr( name, "dosbox-x" ))
++    {
++        args[n++] = "-fastlaunch";
++        args[n++] = "-nopromptfolder";
++    }
++    args[n] = NULL;
++    return __wine_unix_spawnvp( (char **)args, TRUE );
++}
++
++/* runs wine-pogue's DOSBox-X, or the DOSBox named in WINEDOSBOX, or the first one installed on the system, with the
++ * given config file */
+ static NTSTATUS spawn_dosbox( char *config_file )
+ {
+-    const char *args[7];
+     char env[MAX_PATH];
+     NTSTATUS ret = STATUS_OBJECT_NAME_NOT_FOUND;
+-    unsigned int i, n;
++    unsigned int i;
+ 
+     if (GetEnvironmentVariableA( "WINEDOSBOX", env, sizeof(env) ) - 1 < sizeof(env) - 1)
+     {
+-        n = 0;
+-        args[n++] = env;
+-        if (!strstr( env, "dosbox-x" ) && !strstr( env, "staging" )) args[n++] = "-userconf";
+-        args[n++] = "-conf";
+-        args[n++] = config_file;
+-        n = dosbox_x_quiet( env, args, n );
+-        args[n] = NULL;
+-        ret = __wine_unix_spawnvp( (char **)args, TRUE );
++        ret = run_dosbox( env, !strstr( env, "dosbox-x" ) && !strstr( env, "staging" ), config_file );
+         if (!dosbox_missing( ret )) return ret;
+         WINE_MESSAGE( "winevdm: WINEDOSBOX=%s cannot be started, trying the installed DOSBox.\n", env );
+     }
++    if (pogue_dosbox)
++    {
++        ret = run_dosbox( "pogue", FALSE, config_file );
++        if (!dosbox_missing( ret )) return ret;
++    }
+     for (i = 0; i < ARRAY_SIZE(dosbox_builds); i++)
+     {
+-        n = 0;
+-        args[n++] = dosbox_builds[i].name;
+-        if (dosbox_builds[i].userconf) args[n++] = "-userconf";
+-        args[n++] = "-conf";
+-        args[n++] = config_file;
+-        n = dosbox_x_quiet( dosbox_builds[i].name, args, n );
+-        args[n] = NULL;
+-        ret = __wine_unix_spawnvp( (char **)args, TRUE );
++        ret = run_dosbox( dosbox_builds[i].name, dosbox_builds[i].userconf, config_file );
+         if (!dosbox_missing( ret )) return ret;
+     }
+     return ret;
+ }
+ 
++/* How fast the emulated PC runs.  A game made for a 4.77 MHz PC runs far too fast on a fast one, and a game made for
++ * a 486 crawls on a slow one, and there are too many games to set each by hand.  The program's file date says
++ * roughly when it was made, and so which PC it was made for: real-mode programs get that PC's speed.  Protected-mode
++ * games (DOS/4GW and the like, 1993 on) get as much speed as the computer can give, up to a fast Pentium's.  A date
++ * outside the DOS years (the file was copied without its date) gets DOSBox's usual 286-class speed.
++ * WINEDOSBOX_CYCLES=<DOSBox cycles setting> overrides this, and Ctrl+F11 / Ctrl+F12 change the speed while playing. */
++static const char *dosbox_cycles( const char *appname, char *buffer, DWORD size )
++{
++    WIN32_FILE_ATTRIBUTE_DATA info;
++    SYSTEMTIME time;
++    DWORD len = GetEnvironmentVariableA( "WINEDOSBOX_CYCLES", buffer, size );
++
++    if (len && len < size && !strpbrk( buffer, "\r\n" )) return buffer;
++    if (!GetFileAttributesExA( appname, GetFileExInfoStandard, &info ) ||
++        !FileTimeToSystemTime( &info.ftLastWriteTime, &time )) return "auto 3000 limit 80000";
++    if (time.wYear < 1981 || time.wYear > 2002) return "auto 3000 limit 80000";
++    if (time.wYear <= 1985) return "fixed 300";                /* IBM PC and XT, 4.77 MHz 8088 */
++    if (time.wYear <= 1988) return "auto 1500 limit 80000";    /* AT, 286 at 8 to 12 MHz */
++    if (time.wYear <= 1991) return "auto 4000 limit 80000";    /* 386SX and 386DX at 16 to 33 MHz */
++    if (time.wYear <= 1993) return "auto 9000 limit 80000";    /* 386DX-40, 486SX-25 */
++    return "auto 20000 limit 80000";                           /* 486DX2-66 and later */
++}
++
++/* WINEDOSBOX_IPX=server makes this game the IPX tunnel's server; WINEDOSBOX_IPX=<host>[:<port>] connects it to one
++ * (another player's game, over the LAN or the internet: UDP port 213) */
++static char *dosbox_ipx( char *p )
++{
++    char value[256], *port;
++    DWORD len = GetEnvironmentVariableA( "WINEDOSBOX_IPX", value, sizeof(value) );
++
++    if (!len || len >= sizeof(value) || strpbrk( value, "\r\n\" &|<>;" )) return p;
++    if (!strcmp( value, "server" )) return p + sprintf( p, "ipxnet startserver >nul\n" );
++    if ((port = strrchr( value, ':' ))) *port++ = ' ';
++    return p + sprintf( p, "ipxnet connect %s >nul\n", value );
++}
++
++/* The 90s PC look and sound, wine-pogue's defaults for DOSBox-X:
++ *  - the picture is 4:3, as on the monitors games were drawn for (320x200 pixels were taller than wide);
++ *  - a CRT shader gives it a monitor's scanlines and glow (WINEDOSBOX_SHADER=none for sharp pixels, or the name of
++ *    another of DOSBox-X's shaders);
++ *  - a Sound Blaster 16 with the most accurate OPL3 FM synthesis, and General MIDI music through FluidSynth with
++ *    wine-pogue's soundfont (or one the system has) on an MPU-401, as a Sound Canvas would have played it;
++ *  - an S3 SVGA card, which runs CGA, EGA, VGA and VESA games alike (machine=, written in [dosbox] by start_dosbox). */
++static char *write_dosbox_settings( char *p, const char *appname )
++{
++    static const char *soundfonts[] = { "/usr/share/sounds/sf2/default-GM.sf2", "/usr/share/soundfonts/default.sf2",
++                                        "/usr/share/sounds/sf2/FluidR3_GM.sf2", "/usr/share/soundfonts/FluidR3_GM.sf2" };
++    char shader[64], cycles[64], soundfont[MAX_PATH + 32] = "";
++    DWORD len;
++    unsigned int i;
++
++    p += sprintf( p, "output=opengl\n" );
++    len = GetEnvironmentVariableA( "WINEDOSBOX_SHADER", shader, sizeof(shader) );
++    if (!len || len >= sizeof(shader) || strpbrk( shader, "\r\n" )) strcpy( shader, "crt-lottes-fast" );
++    p += sprintf( p, "[render]\naspect=true\nscaler=none\nglshader=%s\n", shader );
++    p += sprintf( p, "[cpu]\ncycles=%s\n", dosbox_cycles( appname, cycles, sizeof(cycles) ) );
++    p += sprintf( p, "[sblaster]\nsbtype=sb16\noplemu=nuked\n" );
++
++    if (pogue_dosbox && strlen( pogue_dosbox ) < MAX_PATH)
++        sprintf( soundfont, "%s/soundfonts/GeneralUser-GS.sf2", pogue_dosbox );
++    for (i = 0; i < ARRAY_SIZE(soundfonts) && !*soundfont; i++)
++    {
++        WCHAR path[MAX_PATH];
++        swprintf( path, ARRAY_SIZE(path), L"\\\\?\\unix%S", soundfonts[i] );
++        if (GetFileAttributesW( path ) != INVALID_FILE_ATTRIBUTES) strcpy( soundfont, soundfonts[i] );
++    }
++    /* IPX network games (Doom, Warcraft II, Duke Nukem 3D ...) over DOSBox-X's tunnel: see dosbox_ipx */
++    p += sprintf( p, "[ipx]\nipx=true\n" );
++    p += sprintf( p, "[midi]\nmpu401=intelligent\n" );
++    /* "synth" is FluidSynth playing through DOSBox-X's mixer ("fluidsynth" would open a sound device of its own) */
++    if (*soundfont) p += sprintf( p, "mididevice=synth\nmidiconfig=%s\n", soundfont );
++    return p;
++}
++
+ /*** PIF file structures ***/
+ #pragma pack(push,1)
+ 
+@@ -470,7 +633,8 @@
+     if (file == INVALID_HANDLE_VALUE) return;
+ 
+     mapper = write_dosbox_mapper( config );
+-    buffer = HeapAlloc( GetProcessHeap(), 0, sizeof("[sdl]\nfullscreen=true\nmapperfile_sdl2=") +
++    find_pogue_dosbox();
++    buffer = HeapAlloc( GetProcessHeap(), 0, sizeof("[sdl]\nfullscreen=true\nmapperfile_sdl2=") + 2048 + 2 * MAX_PATH +
+                         (mapper ? strlen( mapper ) : 0) + sizeof("[dosbox]\nquit warning=false") + sizeof("[autoexec]\n@echo off") +
+                         sizeof("mount -z c >nul") + sizeof("config -securemode >nul\ncls") +
+                         26 * (strlen(prefix) + sizeof("mount c \"/dosdevices/c:\" >nul") + 4 * MAX_PATH) +
+@@ -482,8 +646,9 @@
+     if (!GetEnvironmentVariableA( "WINEDOSBOX_WINDOWED", NULL, 0 )) p += sprintf( p, "fullscreen=true\n" );
+     /* only DOSBox-X reads mapperfile_sdl2: the other builds write mapper files of their own kind */
+     if (mapper) p += sprintf( p, "mapperfile_sdl2=%s\n", mapper );
++    p = write_dosbox_settings( p, appname );
+     /* closing the window ends the game without asking */
+-    p += sprintf( p, "[dosbox]\nquit warning=false\n" );
++    p += sprintf( p, "[dosbox]\nquit warning=false\nmachine=svga_s3\n" );
+     /* the drives being mounted are not shown: the game is the first thing on screen */
+     p += sprintf( p, "[autoexec]\n@echo off\n" );
+     for (i = 25; i >= 0; i--)
+@@ -510,7 +675,9 @@
+     }
+     p += sprintf( p, "%c:\ncd ", path[0] );
+     p += WideCharToMultiByte( CP_UNIXCP, 0, path + 2, -1, p, 4 * lstrlenW(path), NULL, NULL ) - 1;
+-    p += sprintf( p, "\nconfig -securemode >nul\ncls\n" );
++    p += sprintf( p, "\n" );
++    p = dosbox_ipx( p );
++    p += sprintf( p, "config -securemode >nul\ncls\n" );
+     p += sprintf( p, "%s %s\n", app, args );
+     p += sprintf( p, "exit\n" );
+     if (WriteFile( file, buffer, strlen(buffer), &written, NULL ) && written == strlen(buffer))

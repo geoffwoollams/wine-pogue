@@ -56,6 +56,23 @@ GECKO_VERSION="2.47.4"                                       # Wine Gecko (mshtm
 GECKO_URL="https://dl.winehq.org/wine/wine-gecko/$GECKO_VERSION"
 GECKO_SHA256_x86_64="fd88fc7e537d058d7a8abf0c1ebc90c574892a466de86706a26d254710a82814"
 GECKO_SHA256_x86="2cfc8d5c948602e21eff8a78613e1826f2d033df9672cace87fed56e8310afb6"
+# DOS games: wine-pogue's own DOSBox-X (scripts/build-dosbox-x.sh), published as its own release, DOSBOX_X_RELEASE,
+# which win16rt downloads into ~/.local/share/wine-pogue/dosbox-x (its address and checksum are in the win16rt patch)
+DOSBOX_X_TAG="dosbox-x-v2026.12.01"
+DOSBOX_X_COMMIT="9a9f97e98453ffc8fa5f270ad6a30b57c6f0a4fc"
+DOSBOX_X_GIT="https://github.com/joncampbell123/dosbox-x.git"
+DOSBOX_X_RELEASE="dosbox-x-2026.12.01-pogue1"                # the release tag the archive is published under
+DOSBOX_X_ASSET="wine-pogue-dosbox-x-x86_64.tar.xz"
+FLUIDSYNTH_VERSION="2.6.3"
+FLUIDSYNTH_URL="https://github.com/FluidSynth/fluidsynth/archive/refs/tags/v$FLUIDSYNTH_VERSION.tar.gz"
+FLUIDSYNTH_SHA256="c51ebe04c8a445f4a7dd5a86e09a27b5c5af547756574edc52fc61c88ebe8427"
+# GeneralUser GS: its author asks that his download files are not linked to, so it travels in our own archive
+SOUNDFONT_VERSION="2.0.3"
+SOUNDFONT_FILE="GeneralUser-GS.sf2"
+SOUNDFONT_URL="https://raw.githubusercontent.com/mrbumpy409/GeneralUser-GS/684543d5e5efaef08d02be50dcda8d552478fa60/GeneralUser-GS.sf2"
+SOUNDFONT_SHA256="9575028c7a1f589f5770fccc8cff2734566af40cd26ed836944e9a5152688cfe"
+SOUNDFONT_LICENSE_URL="https://raw.githubusercontent.com/mrbumpy409/GeneralUser-GS/684543d5e5efaef08d02be50dcda8d552478fa60/documentation/LICENSE.txt"
+SOUNDFONT_LICENSE_SHA256="7b32efefdf95ce38a043799f0659853ddc00fbaa14d8c50f0aca16b9b8b405be"
 # Web views: scripts written for current browsers are made into ES5 for Wine's jscript by Babel running in QuickJS
 # (built into uwpweb's Unix side), and pages get polyfills (all MIT-licensed, pinned by hash)
 QUICKJS_VERSION="0.18.0"                                     # QuickJS-ng
