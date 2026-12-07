@@ -269,7 +269,8 @@ def matched_frameworks(package_dir, store):
 # apps) from the Win10_LTSC_VP9_Installer repository, which keeps Microsoft's own signed packages (pinned to a commit),
 # VCLibs 110 (Windows 8 apps) from archive.org's copies of Microsoft's packages, the others from Microsoft's NuGet
 # packages on nuget.org; only the .appx is read out of the archives (HTTP range requests), not the whole archive.
-# x86 apps need the x86 packages. scripts/check-downloads.sh checks every one.
+# x86 apps need the x86 packages. scripts/check-downloads.sh checks every one. wine-pogue's downloads.txt (its main
+# branch, see load_downloads) is tried first: it can add sources, replace a moved file or offer a newer version.
 WINGET_DEPS = "https://github.com/microsoft/winget-cli/releases/download/v1.29.380/DesktopAppInstaller_Dependencies.zip"
 NUGET = "https://api.nuget.org/v3-flatcontainer/"
 LTSC_REPO = "https://raw.githubusercontent.com/M1k3G0/Win10_LTSC_VP9_Installer/1e9dc2df28527df2de01786148690966e0596799/"
@@ -344,6 +345,103 @@ FRAMEWORK_DOWNLOADS = {
 }
 
 
+DOWNLOADS_URL = "https://raw.githubusercontent.com/geoffwoollams/wine-pogue/main/downloads.txt"
+_downloads = None
+
+
+def pogue_number():
+    """the N of the Wine beside this script's -pogueN version (a runner's share/wine/uwp), 0 when unknown"""
+    import subprocess
+    here = os.path.dirname(os.path.abspath(__file__))
+    for wine in (os.path.join(here, "..", "..", "..", "bin", "wine"),
+                 os.path.join(here, "..", "build", "wine-root", "usr", "local", "bin", "wine")):
+        try:
+            out = subprocess.run([wine, "--version"], capture_output=True, text=True, timeout=10).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        m = re.search(r"-pogue(\d+)", out)
+        if m:
+            return int(m.group(1))
+    return 0
+
+
+def parse_downloads(text):
+    """downloads.txt lines: name version sha256 min-pogue source...; a source is (url, member in a ZIP or None)"""
+    entries = []
+    for line in text.splitlines():
+        t = line.split()
+        if len(t) < 5 or t[0].startswith("#") or not re.fullmatch(r"[0-9a-f]{64}", t[2]) or not t[3].isdigit():
+            continue
+        sources = [(x.split("#", 1)[0], urllib.parse.unquote(x.split("#", 1)[1])) if "#" in x else (x, None)
+                   for x in t[4:] if x.startswith("https://")]
+        if sources:
+            entries.append({"name": t[0], "version": t[1], "sha256": t[2], "min_pogue": int(t[3]), "sources": sources})
+    return entries
+
+
+def load_downloads():
+    """wine-pogue's downloads.txt entries meant for this wine-pogue: from ~/.cache/wine-pogue/downloads.txt, fetched
+    again when a day old (WINE_POGUE_DOWNLOADS_URL names another copy); [] when it can't be had"""
+    global _downloads
+    if _downloads is not None:
+        return _downloads
+    import time
+    import urllib.request
+    cache = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "wine-pogue")
+    path = os.path.join(cache, "downloads.txt")
+    try:
+        age = time.time() - os.path.getmtime(path)
+    except OSError:
+        age = None
+    offline = os.environ.get("WINE_NO_RUNTIME_DOWNLOADS", "0") not in ("", "0")
+    if not offline and (age is None or age > 24 * 3600):
+        url = os.environ.get("WINE_POGUE_DOWNLOADS_URL") or DOWNLOADS_URL
+        try:
+            os.makedirs(cache, exist_ok=True)
+            req = urllib.request.Request("%s?day=%d" % (url, time.time() // 86400), headers={"User-Agent": "wine-pogue"})
+            with urllib.request.urlopen(req, timeout=15) as f:
+                data = f.read()
+            with open(path + ".tmp", "wb") as o:
+                o.write(data)
+            os.replace(path + ".tmp", path)
+        except OSError:
+            try:   # not asked again for a day: the last copy, or the built-in addresses, serve until then
+                if age is None:
+                    with open(path, "w") as o:
+                        o.write("# not available\n")
+                else:
+                    os.utime(path)
+            except OSError:
+                pass
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            entries = parse_downloads(f.read())
+    except OSError:
+        entries = []
+    pogue = pogue_number() if any(e["min_pogue"] for e in entries) else 0
+    _downloads = [e for e in entries if e["min_pogue"] <= pogue]
+    return _downloads
+
+
+def framework_offers(name, arch):
+    """(version, sha256, sources) to try for a framework: downloads.txt's first, then the built-in one"""
+    offers = [(e["version"], e["sha256"], e["sources"]) for e in load_downloads()
+              if e["name"] == "framework/%s/%s" % (name, arch)][-1:]
+    if arch in FRAMEWORK_DOWNLOADS.get(name, {}):
+        version, url, member, sha256 = FRAMEWORK_DOWNLOADS[name][arch]
+        offers.append((version, sha256, [(url, member)]))
+    return offers
+
+
+def framework_names():
+    names = set(FRAMEWORK_DOWNLOADS)
+    for e in load_downloads():
+        parts = e["name"].split("/")
+        if len(parts) == 3 and parts[0] == "framework":
+            names.add(parts[1])
+    return names
+
+
 def http_range(url, start, end):
     """bytes start..end (inclusive) of url, and the resource's total size"""
     import urllib.request
@@ -393,37 +491,52 @@ def fetch_zip_member(url, member, out):
     raise OSError("%s not found" % member)
 
 
+def fetch_source(url, member, out):
+    """download url (or the member of the ZIP there) into out"""
+    import urllib.request
+    if member:
+        fetch_zip_member(url, member, out)
+    else:
+        req = urllib.request.Request(url, headers={"User-Agent": "wine-pogue"})
+        with urllib.request.urlopen(req, timeout=60) as f, open(out, "wb") as o:
+            shutil.copyfileobj(f, o)
+
+
 def download_framework(name, store, arch="x64"):
-    """download one FRAMEWORK_DOWNLOADS package, check it and import it into the store; raises on failure"""
+    """download a framework package (downloads.txt's offer, else the built-in one), check it and import it into the
+    store; returns its version, raises when no source gives it"""
     import contextlib
     import tempfile
-    import urllib.request
-    if arch not in FRAMEWORK_DOWNLOADS[name]:
+    offers = framework_offers(name, arch)
+    if not offers:
         raise OSError("no %s download of %s" % (arch, name))
-    version, url, member, sha256 = FRAMEWORK_DOWNLOADS[name][arch]
-    with tempfile.TemporaryDirectory() as tmp:
-        out = os.path.join(tmp, name + ".appx")
-        if member:
-            fetch_zip_member(url, member, out)
-        else:
-            req = urllib.request.Request(url, headers={"User-Agent": "wine-pogue"})
-            with urllib.request.urlopen(req, timeout=60) as f, open(out, "wb") as o:
-                shutil.copyfileobj(f, o)
-        with open(out, "rb") as f:
-            digest = hashlib.sha256(f.read()).hexdigest()
-        if digest != sha256:
-            raise OSError("checksum mismatch (%s)" % digest)
-        with contextlib.redirect_stdout(io.StringIO()):
-            import_frameworks(out, store)
-    return version
+    errors = []
+    for version, sha256, sources in offers:
+        for url, member in sources:
+            with tempfile.TemporaryDirectory() as tmp:
+                out = os.path.join(tmp, name + ".appx")
+                try:
+                    fetch_source(url, member, out)
+                except Exception as e:
+                    errors.append("%s: %s" % (url, e))
+                    continue
+                with open(out, "rb") as f:
+                    digest = hashlib.sha256(f.read()).hexdigest()
+                if digest != sha256:
+                    errors.append("%s: checksum mismatch (%s)" % (url, digest))
+                    continue
+                with contextlib.redirect_stdout(io.StringIO()):
+                    import_frameworks(out, store)
+                return version
+    raise OSError("; ".join(errors))
 
 
 def download_frameworks(package_dir, store):
     manifest = read_manifest(os.path.join(package_dir, "AppxManifest.xml"))
     arch = "x86" if (manifest_identity(manifest) or (0, 0, "x64"))[2] == "x86" else "x64"
     for name, minimum, folder in matched_frameworks(package_dir, store):
-        offered = FRAMEWORK_DOWNLOADS.get(name, {}).get(arch)
-        if folder or not offered or version_key(offered[0]) < version_key(minimum):
+        offered = framework_offers(name, arch)
+        if folder or not offered or version_key(offered[0][0]) < version_key(minimum):
             continue
         try:
             print("DOWNLOADED\t%s\t%s" % (name, download_framework(name, store, arch)), flush=True)
@@ -447,11 +560,12 @@ def stored_version(store, name, arch):
 def fetch_frameworks(store):
     """every framework Microsoft publishes that the store lacks, so apps set up later need no download; True if all are there"""
     ok = True
-    for name in sorted(FRAMEWORK_DOWNLOADS):
+    for name in sorted(framework_names()):
         for arch in ("x64", "x86"):
-            if arch not in FRAMEWORK_DOWNLOADS[name]:
+            offers = framework_offers(name, arch)
+            if not offers:
                 continue
-            version = FRAMEWORK_DOWNLOADS[name][arch][0]
+            version = offers[0][0]
             have = stored_version(store, name, arch)
             if have and version_key(have) >= version_key(version):
                 print("HAVE\t%s\t%s\t%s" % (name, arch, have), flush=True)
@@ -1831,7 +1945,7 @@ if __name__ == "__main__":
         import_frameworks(sys.argv[2], sys.argv[3])
     elif len(sys.argv) == 4 and sys.argv[1] == "link-package":
         link_package(sys.argv[2], sys.argv[3])
-    elif len(sys.argv) in (4, 5) and sys.argv[1] == "download-framework" and sys.argv[2] in FRAMEWORK_DOWNLOADS:
+    elif len(sys.argv) in (4, 5) and sys.argv[1] == "download-framework" and sys.argv[2] in framework_names():
         try:
             download_framework(sys.argv[2], sys.argv[3], *sys.argv[4:])
         except Exception as e:
