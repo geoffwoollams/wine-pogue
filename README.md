@@ -2,9 +2,7 @@
 
 <h1 align="center">wine-pogue</h1>
 
-<p align="center"><i>Formerly wine-uwp</i></p>
-
-Run **UWP (Microsoft Store) apps and games** and **retro games (Windows 3.x and DOS)** on Linux with a patched Wine 12. Both are the project's priorities; see [Windows 3.x and DOS games](#windows-3x-and-dos-games) for the retro side.
+<p align="center">Run **UWP (Microsoft Store) apps and games** and **retro games (Windows 3.x and DOS)** with 16-bit fixes on Linux with a patched Wine 12. Both are the project's priorities; see [Windows 3.x and DOS games](#windows-3x-and-dos-games) for the retro side.</p>
 
 <p align="center"><img src=".github/winrt-methods.svg" width="800" alt="19,073 of 33,757 Windows Runtime methods implemented (56.5%), by Wine DLL, written in Wine's C, no Microsoft DLLs"></p>
 
@@ -158,7 +156,7 @@ x86-64 Linux with a Vulkan GPU and driver that vkd3d-proton supports (recent Mes
   - `Microsoft.VCLibs.110.00` 11.0.51106.1 (Windows 8 apps, x64 and x86), from archive.org's copies of Microsoft's packages ([x64](https://archive.org/details/microsoft.-vclibs.-110.00-11.0.51106.1-x-64-8wekyb-3d-8bbwe_202305), [x86](https://archive.org/details/VCLibs));
   - .NET Native 2.2 (Framework 2.2.29512.0, Runtime 2.2.28604.0) and WinUI 2.8 (8.2501.31001.0), from Microsoft's NuGet packages on nuget.org.
 
-  Only the `.appx` is read out of each archive (a few MB in all). The list is `FRAMEWORK_DOWNLOADS` in `scripts/uwptool.py`.
+  Only the `.appx` is read out of each archive (a few MB in all). The list is `FRAMEWORK_DOWNLOADS` in `scripts/uwptool.py`. Pogue downloads all of them on its first setup (`pogue --fetch-frameworks`; `python3 -I scripts/uwptool.py fetch-frameworks ~/.local/share/wine-pogue/frameworks` does the same without Pogue), so apps set up later need no download.
 - **Or from Windows:** a Windows 10/11 install has them in `C:\Program Files\WindowsApps` (folders such as `Microsoft.VCLibs.140.00_14.0.33519.0_x64__8wekyb3d8bbwe`). Pogue imports them; use this for a framework not in the list, or for an app that needs a newer version. Many games carry their VC++ package in a `redist/` folder (Halo Wars 2, Gears of War 4, Forza Motorsport 7), and those are imported automatically.
 - **.NET Native apps** need nothing more: `mrt100.dll`, the part of .NET Native that Windows keeps in `System32`, is built into wine-pogue's Wine.
 - **Where they go:** one copy of each, in `~/.local/share/wine-pogue/frameworks`. Each app gets the newest stored version of every framework it depends on; nothing is copied per app.
@@ -191,9 +189,9 @@ Wine has no `Windows.UI.Xaml`, the UI framework most non-game UWP apps are built
 
 ## Windows 3.x and DOS games
 
-Old games are the project's other priority, next to UWP apps.
+Old games are the project's equal priority, next to UWP apps.
 
-- **Windows 3.x (16-bit) programs** run directly in Wine: `wine GAME.EXE`, or add them to Pogue. The runtimes many of them expect and the Windows Entertainment Packs used (`VBRUN100.DLL`, `VBRUN200.DLL`, `VBRUN300.DLL`, `WEPUTIL.DLL`, `WEP4UTIL.DLL`, `FIELD100.DLL`, `THREED.VBX`) can't be shipped with wine-pogue, so they are downloaded from pinned addresses and checked against their SHA-256 on your machine: in the background when a prefix is first made, and again when a program asks for one that is missing. They go into the prefix's `C:\windows\system`; a damaged Visual Basic runtime in a game's own folder is passed over for the good copy. `WINE_NO_RUNTIME_DOWNLOADS=1` keeps to what is already downloaded.
+- **Windows 3.x (16-bit) programs** run directly in Wine: `wine GAME.EXE`, or add them to Pogue. The runtimes many of them expect and the Windows Entertainment Packs used (`VBRUN100.DLL`, `VBRUN200.DLL`, `VBRUN300.DLL`, `WEPUTIL.DLL`, `WEP4UTIL.DLL`, `FIELD100.DLL`, `THREED.VBX`) can't be shipped with wine-pogue, so they are downloaded from pinned addresses and checked against their SHA-256 on your machine: in the background when a prefix is first made (Pogue's first setup fetches them all at once with `wine win16rt.exe --all`), and again when a program asks for one that is missing. They go into the prefix's `C:\windows\system`; a damaged Visual Basic runtime in a game's own folder is passed over for the good copy. `WINE_NO_RUNTIME_DOWNLOADS=1` keeps to what is already downloaded.
 - Their windows show the program's own icon in the title bar and taskbar.
 - A controller plays them: the D-pad and left stick are the arrow keys, the right stick moves the mouse, RT is the left mouse button and LT the right one, A Enter, B Alt, X Space, Y Ctrl, Menu Esc, View Tab, LB Shift, RB F1, and the stick clicks Y and N (for "Yes/No" prompts).
 - **DOS programs** start in DOSBox, DOSBox Staging or DOSBox-X (the first of them installed, in that order; `WINEDOSBOX=dosbox-staging` chooses one) with your Wine drives mounted, full screen (`WINEDOSBOX_WINDOWED=1` for a window). With DOSBox-X they close without a "quit?" prompt, and a controller acts as the keyboard, as above (D-pad and left stick the arrow keys, A Enter, B Alt, X Space, Y Ctrl, Menu Esc, View Tab, LB Shift, RB F1, LT Page Up, RT Page Down, stick clicks Y and N); DOS games that read a joystick themselves still see DOSBox's emulated one. A 64-bit Linux kernel can't run DOS code in Wine itself, so one of these needs to be installed.
@@ -204,7 +202,8 @@ What wine-pogue changes in Wine for them:
 - Dialogs that tell Windows they painted themselves without doing it are painted (Maxwell's Maniac's "Well done!" box was empty).
 - Windows show the program's own icon.
 - Controllers act as the keyboard and mouse, in Windows 3.x programs and in DOSBox-X.
-- DOSBox Staging and DOSBox-X are found as well as DOSBox, DOS games start full screen, and DOSBox-X closes without asking.
+- DOSBox Staging and DOSBox-X are found as well as DOSBox, DOS games start full screen, and DOSBox-X closes without asking and goes straight into the game (no BIOS screen, banner or drive-mounting messages first).
+- OLE 1 servers such as Paintbrush close: Wine's OLE server library never told them they could, so Paintbrush ignored its close button.
 - The Visual Basic and Entertainment Pack runtimes are downloaded and checked.
 
 ## Options
@@ -234,6 +233,7 @@ What wine-pogue changes in Wine for them:
 | `WINE_UWP_WEBVIEW2=wine` | Give apps WebView2 (`Microsoft.Web.WebView2.Core` and WinUI 2's WebView2 control) on Wine Gecko instead of their own WebView2 library, which finds no Edge. Experimental: Mahjong's ad page loads and renders its ad, but banners may still show only their "Ad" label |
 | `WINE_UWP_ADS=local` | Answer the Unity ad SDK of Microsoft's casual games in the process, as before: a rewarded video counts as watched at once and banners stay empty, with no ad shown |
 | `WINE_REPORT_HOSTNAMES=1` | Report the PC's real IP addresses to the app (off by default) |
+| `WINEBOOT_HIDE_DIALOG=1` | Make or update a prefix without the window Wine shows meanwhile (Pogue sets it when it makes its prefixes ahead of time) |
 | `WINEDEBUG=-all` | Turn off logging (a release logs errors only; a build from source also logs fixmes and the WinRT channel; `WINEDEBUG=err+all,fixme+all,+twinapi` gives a release the full log) |
 | `UWP_WRAPPER="mangohud gamemoderun"` | In Pogue, a command to start the game's Wine through, such as MangoHud or GameMode (other launchers have their own setting for this) |
 
@@ -305,24 +305,6 @@ scripts/build-wine.sh      # 20 to 60 minutes depending on your CPU
 Both put their output in `build/`. Later builds are quick: `build-wine.sh` applies the patches to a copy of the Wine source (`build/src/wine-patched`) and copies over only the files that changed, so only what a new patch touches is rebuilt. Changes made directly in `build/src/wine` are built as they are and never overwritten.
 
 To play on your build, choose the checkout's folder in Pogue's Settings (wine-pogue section): Pogue makes a runner from the build and makes it again whenever you rebuild. `scripts/make-runner.sh OUTPUT_DIR` makes a runner folder for another launcher. The XAML test clients run in a throwaway prefix with `tests/xaml/build.sh` and `tests/xaml/run.sh` (each opens a window for a few seconds and checks what was drawn).
-
-## Publishing a release
-
-For maintainers. After building (see above) and committing, with GE-Proton 11-16 installed:
-
-```bash
-scripts/build-wine.sh
-scripts/package-release.sh
-gh release create 12.0-rc1-pogue14 --title wine-12.0-rc1-pogue14 dist/wine-pogue-x86_64.tar.xz dist/wine-pogue-x86_64.tar.xz.sha256 \
-    dist/wine-pogue-runner-x86_64.tar.xz dist/wine-pogue-runner-x86_64.tar.xz.sha256 \
-    dist/wine-pogue-runner-gecko-x86_64.tar.xz dist/wine-pogue-runner-gecko-x86_64.tar.xz.sha256 \
-    dist/wine-pogue-runner-64only-x86_64.tar.xz dist/wine-pogue-runner-64only-x86_64.tar.xz.sha256 \
-    dist/wine-uwp-*.tar.xz dist/wine-uwp-*.tar.xz.sha256 --notes-file dist/NOTES.md
-```
-
-**Version numbers** look like `12.0-rc1-pogue14`: the Wine tag the patches are based on without its `wine-` (`WINE_TAG`, release candidates included: `12.0-rc1`, later `12.0`), then wine-pogue's own version, a whole number that keeps counting when Wine changes (wine-pogue was wine-uwp until `11.23-uwp12`, and kept its count). Raise `POGUE_VERSION` in `scripts/common.sh` by one for each GitHub release and change `WINE_TAG` when moving to a newer Wine; `RELEASE_VERSION` is made from the two. `build-wine.sh` tags its source checkout so that `wine --version` reports `wine-12.0-rc1-pogue14`, and `package-release.sh` refuses a build whose version doesn't match. The download keeps the same file name, `wine-pogue-x86_64.tar.xz`, in every release, and so do the runners'. While `OLD_ASSET_NAMES=1` in `scripts/common.sh`, `package-release.sh` also writes every archive under its old `wine-uwp-` name, so older copies of Pogue find their update.
-
-The archive contains the Wine install tree, DXVK's `dxgi.dll`, `d3d11.dll` and `d3d10core.dll` (D3D11 games and XAML's Direct2D drawing need them with that dxgi), the four component DLLs (`d3d12.dll`, `d3d12core.dll`, `wintypes.dll`, `windows.storage.dll`), the licence texts, `SOURCE.txt` (where to get every part's source) and a copy of `patches/`, `docker/` and `scripts/` (the recipe that built it). All archives are stripped (the Linux libraries' unneeded symbols, the Windows DLLs' debug information). `wine-pogue-runner-x86_64.tar.xz` is the runner for other launchers (`scripts/make-runner.sh`): one folder, `wine-<version>` (`RUNNER_NAME` in `scripts/common.sh`), with DXVK and vkd3d-proton in Wine's own DLL folders and `share/wine/uwp` (the apps' defaults and the framework helper). The script refuses to run with uncommitted changes in those folders.
 
 ## Licences
 

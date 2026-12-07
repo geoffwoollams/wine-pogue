@@ -22,6 +22,9 @@ uwptool.py msil-check PACKAGE_DIR        print why the app can't start when its 
   uwptool.py download-frameworks PACKAGE_DIR STORE
                                            download and import the frameworks the package needs that STORE lacks and
                                            Microsoft publishes (FRAMEWORK_DOWNLOADS); print DOWNLOADED/FAILED<TAB>name
+  uwptool.py fetch-frameworks STORE        download and import every framework of FRAMEWORK_DOWNLOADS, x64 and x86, that
+                                           STORE has no copy of at that version or newer (a new installation's first
+                                           setup); print DOWNLOADED/HAVE/FAILED<TAB>name<TAB>arch<TAB>version or error
   uwptool.py arch PACKAGE_DIR              print x86 for a 32-bit app, otherwise x64
   uwptool.py components PACKAGE_DIR        describe the package's managed WinRT components (CLRHost.dll classes) for wpnapps.dll
   uwptool.py runner-prepare PACKAGE_DIR STORE DRIVE_C
@@ -426,6 +429,39 @@ def download_frameworks(package_dir, store):
             print("DOWNLOADED\t%s\t%s" % (name, download_framework(name, store, arch)), flush=True)
         except Exception as e:
             print("FAILED\t%s\t%s" % (name, e), flush=True)
+
+
+def stored_version(store, name, arch):
+    """the newest version of a framework the store has for an architecture (or neutral), or None"""
+    best = None
+    for folder in os.listdir(store) if os.path.isdir(store) else []:
+        if folder.endswith(".tmp") or not folder.startswith(name + "_"):
+            continue
+        rest = folder[len(name) + 1:].rsplit("_", 1)
+        if len(rest) == 2 and rest[0].count(".") == 3 and rest[1] in (arch, "neutral"):
+            if best is None or version_key(rest[0]) > version_key(best):
+                best = rest[0]
+    return best
+
+
+def fetch_frameworks(store):
+    """every framework Microsoft publishes that the store lacks, so apps set up later need no download; True if all are there"""
+    ok = True
+    for name in sorted(FRAMEWORK_DOWNLOADS):
+        for arch in ("x64", "x86"):
+            if arch not in FRAMEWORK_DOWNLOADS[name]:
+                continue
+            version = FRAMEWORK_DOWNLOADS[name][arch][0]
+            have = stored_version(store, name, arch)
+            if have and version_key(have) >= version_key(version):
+                print("HAVE\t%s\t%s\t%s" % (name, arch, have), flush=True)
+                continue
+            try:
+                print("DOWNLOADED\t%s\t%s\t%s" % (name, arch, download_framework(name, store, arch)), flush=True)
+            except Exception as e:
+                print("FAILED\t%s\t%s\t%s" % (name, arch, e), flush=True)
+                ok = False
+    return ok
 
 
 def blockmap_names(package_dir):
@@ -1800,6 +1836,8 @@ if __name__ == "__main__":
             download_framework(sys.argv[2], sys.argv[3], *sys.argv[4:])
         except Exception as e:
             sys.exit("%s: %s" % (sys.argv[2], e))
+    elif len(sys.argv) == 3 and sys.argv[1] == "fetch-frameworks":
+        sys.exit(0 if fetch_frameworks(sys.argv[2]) else 1)
     elif len(sys.argv) == 4 and sys.argv[1] == "download-frameworks":
         download_frameworks(sys.argv[2], sys.argv[3])
     elif len(sys.argv) >= 3 and sys.argv[1] == "list-dlc":
