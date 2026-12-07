@@ -13,6 +13,19 @@ mkdir -p "$HOME"
 fails=0
 check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; fails=$((fails + 1)); fi; }
 
+# images a manifest names found in qualifier folders ("Images\\Logo.png" as Images/scale-140/Logo.png), and by the usual
+# names in the usual folders when the manifest's don't exist (Hydro Thunder Hurricane's package)
+png() { mkdir -p "$(dirname "$1")"; python3 -I -c 'import sys,struct; open(sys.argv[1],"wb").write(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"+struct.pack(">II",int(sys.argv[2]),int(sys.argv[2])))' "$1" "$2"; }
+I="$T/images"
+png "$I/a/Images/scale-100/Logo.png" 150; png "$I/a/Images/scale-140/Logo.png" 210; png "$I/a/Images/scale-180/Logo.png" 270
+png "$I/a/Images/scale-180/WideLogo.png" 558
+printf '<Package><Identity Name="A" Version="1.0.0.0" ProcessorArchitecture="x64"/><Applications><Application Executable="a.exe"><VisualElements Logo="Images\\Logo.png"><DefaultTile WideLogo="Images\\WideLogo.png"/></VisualElements></Application></Applications></Package>' > "$I/a/AppxManifest.xml"
+png "$I/b/Assets/Square44x44Logo.targetsize-48.png" 48; png "$I/b/images/widelogo.png" 300
+printf '<Package><Identity Name="B" Version="1.0.0.0" ProcessorArchitecture="x64"/><Applications><Application Executable="b.exe"><VisualElements Square44x44Logo="Gone\\Small.png"><DefaultTile Wide310x150Logo="Gone\\Wide.png"/></VisualElements></Application></Applications></Package>' > "$I/b/AppxManifest.xml"
+images() { python3 -I -c 'import importlib.util,sys; s=importlib.util.spec_from_file_location("u",sys.argv[1]); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); d=m.app_details(sys.argv[2]); print("|".join((d[k] or "").replace(sys.argv[2]+"/","") for k in ("icon","wide_image")))' "$REPO/scripts/uwptool.py" "$1"; }
+check "images in qualifier folders" '[ "$(images "$I/a")" = "Images/scale-140/Logo.png|Images/scale-180/WideLogo.png" ]'
+check "images by the usual names" '[ "$(images "$I/b")" = "Assets/Square44x44Logo.targetsize-48.png|images/widelogo.png" ]'
+
 # two versions of a package, as folders, and a third as an .appx file; the "executable" only has to exist
 make_pkg() {
     mkdir -p "$1/Assets"

@@ -976,30 +976,53 @@ def find_case_insensitive(root, relative):
     return path
 
 
+# a folder named for a resource qualifier ("scale-180", "targetsize-48", "contrast-high", a language such as "en-us")
+QUALIFIER_FOLDER = re.compile(r"^(?:(?:scale|targetsize|contrast|altform|theme|lang|language|layoutdir|homeregion|"
+                              r"dxfeaturelevel|configuration|devicefamily)-[\w-]+|[a-z]{2,3}(?:-[a-z0-9]{2,8})+)$", re.I)
+
+
+def image_variants(package_dir, logo):
+    """[(path, qualifiers)] for each file a manifest's image name ("Images\\Logo.png") stands for: the name with
+    qualifiers in it ("Logo.scale-200.png", "Logo.targetsize-48_altform-unplated.png") or inside qualifier folders
+    ("scale-180\\Logo.png", "en-us\\scale-100\\Logo.png"), as Windows' resource system finds them. The qualifiers
+    come lowercased, each starting with a dot. Any extension when the name has none."""
+    logo = logo.replace("\\", "/")
+    folder = find_case_insensitive(package_dir, os.path.dirname(logo))
+    base, ext = os.path.splitext(os.path.basename(logo))
+    out = []
+    if folder is None or not base:
+        return out
+
+    def scan(directory, qualifiers, depth):
+        try:
+            names = os.listdir(directory)
+        except OSError:
+            return
+        for name in names:
+            path = os.path.join(directory, name)
+            if os.path.isdir(path):
+                if depth < 2 and QUALIFIER_FOLDER.match(name):
+                    scan(path, qualifiers + "." + name.lower(), depth + 1)
+                continue
+            stem, e = os.path.splitext(name)
+            if (ext and e.lower() != ext.lower()) or not stem.lower().startswith(base.lower()):
+                continue
+            more = stem[len(base):].lower()
+            if more and not more.startswith("."):
+                continue   # "Logo2.png" isn't "Logo.png"
+            out.append((path, qualifiers + more))
+
+    scan(folder, "", 0)
+    return out
+
+
 def best_icon(package_dir, logo):
     """The largest image (up to 256 pixels) among the logo's size and scale variants, preferring the "unplated" ones
     (no coloured tile behind them) and skipping high-contrast ones; the same choice the CoreWindow makes for its icon."""
-    logo = logo.replace("\\", "/")
-    folder = find_case_insensitive(package_dir, os.path.dirname(logo))
-    base = os.path.basename(logo)
-    if base.lower().endswith(".png"):
-        base = base[:-4]
     best = None
-    if folder is None:
-        return None
-    try:
-        names = os.listdir(folder)
-    except OSError:
-        return None
-    for name in names:
-        if not name.lower().endswith(".png") or not name.lower().startswith(base.lower()):
+    for path, qualifiers in image_variants(package_dir, logo):
+        if not path.lower().endswith(".png") or "contrast-" in qualifiers:
             continue
-        qualifiers = name[len(base):-4].lower()
-        if qualifiers and not qualifiers.startswith("."):
-            continue
-        if "contrast-" in qualifiers:
-            continue
-        path = os.path.join(folder, name)
         size = png_width(path)
         if not size or size > 256:
             continue
@@ -1012,24 +1035,10 @@ def best_icon(package_dir, logo):
 def best_image(package_dir, logo):
     """The largest variant (by file size) of a tile or splash image, any scale, PNG or JPEG, skipping high-contrast
     ones: for showing the app's artwork large, where best_icon's 256-pixel limit doesn't apply."""
-    logo = logo.replace("\\", "/")
-    folder = find_case_insensitive(package_dir, os.path.dirname(logo))
-    base, ext = os.path.splitext(os.path.basename(logo))
-    if folder is None:
-        return None
     best = None
-    try:
-        names = os.listdir(folder)
-    except OSError:
-        return None
-    for name in names:
-        stem, e = os.path.splitext(name)
-        if e.lower() != ext.lower() or not stem.lower().startswith(base.lower()):
+    for path, qualifiers in image_variants(package_dir, logo):
+        if "contrast-" in qualifiers or not path.lower().endswith((".png", ".jpg", ".jpeg")):
             continue
-        qualifiers = stem[len(base):].lower()
-        if (qualifiers and not qualifiers.startswith(".")) or "contrast-" in qualifiers:
-            continue
-        path = os.path.join(folder, name)
         try:
             size = os.path.getsize(path)
         except OSError:
@@ -1037,6 +1046,29 @@ def best_image(package_dir, logo):
         if best is None or size > best[0]:
             best = (size, path)
     return os.path.abspath(best[1]) if best else None
+
+
+# where packages keep their images, and the names Windows 10 and Windows 8 manifests give them, for a package whose
+# manifest names images it doesn't hold
+IMAGE_FOLDERS = ("Assets", "Images", "", "Resources", "Content", "Assets/Images", "Content/Images")
+IMAGE_NAMES = {
+    "icon": ("Square44x44Logo", "Square150x150Logo", "SmallLogo", "Logo", "StoreLogo"),
+    "square": ("Square310x310Logo", "Square150x150Logo", "LargeTile", "Logo"),
+    "wide": ("Wide310x150Logo", "WideLogo", "WideTile"),
+    "splash": ("SplashScreen",),
+}
+
+
+def guess_image(package_dir, kind):
+    """The package's image of a kind ("icon", "square", "wide", "splash") by the usual names in the usual folders,
+    for when the manifest's own names find nothing."""
+    find = best_icon if kind == "icon" else best_image
+    for name in IMAGE_NAMES[kind]:
+        for folder in IMAGE_FOLDERS:
+            found = find(package_dir, (folder + "/" if folder else "") + name)
+            if found:
+                return os.path.abspath(found)
+    return None
 
 
 # ---- resources.pri: names a manifest gives as "ms-resource:..." (port of patches 0100 and 0122's reader) ----
@@ -1500,10 +1532,11 @@ def app_details(package_dir):
         "background_color": attr(visual, "BackgroundColor"),
         "executable": exe.group(1) if exe else None,
         "family": package_family(manifest),
-        "icon": os.path.abspath(icon) if icon else None,
-        "square_image": image(tile, "Square310x310Logo") or image(visual, "Square150x150Logo") or image(visual, "Logo"),
-        "wide_image": image(tile, "Wide310x150Logo") or image(tile, "WideLogo"),
-        "splash_image": image(splash, "Image"),
+        "icon": os.path.abspath(icon) if icon else guess_image(package_dir, "icon"),
+        "square_image": image(tile, "Square310x310Logo") or image(visual, "Square150x150Logo") or image(visual, "Logo")
+                        or guess_image(package_dir, "square"),
+        "wide_image": image(tile, "Wide310x150Logo") or image(tile, "WideLogo") or guess_image(package_dir, "wide"),
+        "splash_image": image(splash, "Image") or guess_image(package_dir, "splash"),
         "splash_color": attr(splash, "BackgroundColor"),
         "dependencies": [dict(re.findall(r'(\w+)="([^"]*)"', d)).get("Name") for d in
                          re.findall(r"<PackageDependency\b([^>]*)>", manifest)],
