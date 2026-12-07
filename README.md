@@ -198,6 +198,15 @@ Old games are the project's other priority, next to UWP apps.
 - A controller plays them: the D-pad and left stick are the arrow keys, the right stick moves the mouse, RT is the left mouse button and LT the right one, A Enter, B Alt, X Space, Y Ctrl, Menu Esc, View Tab, LB Shift, RB F1, and the stick clicks Y and N (for "Yes/No" prompts).
 - **DOS programs** start in DOSBox, DOSBox Staging or DOSBox-X (the first of them installed, in that order; `WINEDOSBOX=dosbox-staging` chooses one) with your Wine drives mounted, full screen (`WINEDOSBOX_WINDOWED=1` for a window). With DOSBox-X they close without a "quit?" prompt, and a controller acts as the keyboard, as above (D-pad and left stick the arrow keys, A Enter, B Alt, X Space, Y Ctrl, Menu Esc, View Tab, LB Shift, RB F1, LT Page Up, RT Page Down, stick clicks Y and N); DOS games that read a joystick themselves still see DOSBox's emulated one. A 64-bit Linux kernel can't run DOS code in Wine itself, so one of these needs to be installed.
 
+What wine-pogue changes in Wine for them:
+
+- Fixed int 21h DOS calls from Windows 3.x DLLs: they wrote to the program's data instead of their own (Maxwell's Maniac crashed at the end of a level).
+- Dialogs that tell Windows they painted themselves without doing it are painted (Maxwell's Maniac's "Well done!" box was empty).
+- Windows show the program's own icon.
+- Controllers act as the keyboard and mouse, in Windows 3.x programs and in DOSBox-X.
+- DOSBox Staging and DOSBox-X are found as well as DOSBox, DOS games start full screen, and DOSBox-X closes without asking.
+- The Visual Basic and Entertainment Pack runtimes are downloaded and checked.
+
 ## Options
 
 | Variable | Effect |
