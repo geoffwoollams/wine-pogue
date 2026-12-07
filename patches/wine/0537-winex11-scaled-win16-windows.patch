@@ -1,0 +1,836 @@
+Subject: winex11.drv: Fixed-size windows of Windows 3.x programs can be maximized and are shown scaled
+
+Windows 3.x programs often have a main window of a fixed size, made for a 640x480 screen, with no maximize box:
+on a modern screen they are small.  user.exe16 marks a program's top-level windows that have no owner, or a
+hidden one of its own (Visual Basic's is visible with no size), with a property that carries the class background
+colour; dialogs are never marked.  winex11.drv takes a marked window with a caption and no sizing frame, maximize
+box, dialog frame or tool window style (and a minimize box when it has a hidden owner) as a fixed-size main
+window, checking the style as it changes, as Visual Basic sets it after creating the window.  It then lets the
+window manager maximize or enlarge its X window (a minimum size of the program's own, no maximum), but the Win32
+window keeps the size the program gave it, so GetClientRect, WM_SIZE and the rest stay as the program expects.
+The surface is shown scaled into the X window with a sharp bilinear filter (pixels stay square and even at any
+scale), keeping the aspect ratio and centred; the bars around it take the colour of the client area's edges when
+they are nearly all one colour, else the class background, else white.  The Win32 window is placed where the
+picture starts, with its menu bar's bottom on the scaled one's so menus drop down from it, and mouse and touch
+positions on the picture are mapped back to the program's coordinates (positions on the bars go to the nearest
+edge); GetCursorPos and SetCursorPos map the same way.  While a menu grabs the pointer, positions over the menu's
+own window stay 1:1.  When the program resizes its window the scale is computed again, and restoring the window
+shows it 1:1 again, at the program's own size even when that changed while it was maximized.
+diff --git a/dlls/user.exe16/window.c b/dlls/user.exe16/window.c
+--- a/dlls/user.exe16/window.c
++++ b/dlls/user.exe16/window.c
+@@ -1970,6 +1970,38 @@
+ }
+ 
+ 
++/* A program's main window of a fixed size (a caption, no sizing frame and no
++ * maximise box, no owner) can be maximised: the graphics driver then shows it
++ * scaled up to the size the window manager gives it, while the program keeps
++ * its window at the size it chose.  Visual Basic programs and some games own
++ * their main window by a hidden window of their own: such a window counts as a
++ * main window when it can be minimised, which dialogs can't (0x40000000).  The
++ * style is checked by the driver, as Visual Basic sets it after creating the
++ * window.  The property's value carries the colour the class paints its
++ * background with (0x80000000 | colour), for the bars around the picture. */
++static void mark_scalable_window( HWND hwnd, HWND owner )
++{
++    ULONG_PTR value = 1, brush;
++    LOGBRUSH lb;
++    RECT rect;
++
++    if (GetWindowLongW( hwnd, GWL_STYLE ) & WS_CHILD) return;
++    /* Visual Basic's hidden window is visible, with no size */
++    if (owner && ((IsWindowVisible( owner ) && GetWindowRect( owner, &rect ) && !IsRectEmpty( &rect )) ||
++                  GetWindow( owner, GW_OWNER ))) return;
++    if (owner) value |= 0x40000000;
++
++    brush = GetClassLongPtrW( hwnd, GCLP_HBRBACKGROUND );
++    if (brush && brush <= COLOR_MENUBAR + 1) value |= 0x80000000 | GetSysColor( brush - 1 );
++    else if (brush && GetObjectW( (HBRUSH)brush, sizeof(lb), &lb ) && lb.lbStyle == BS_SOLID)
++        value |= 0x80000000 | (lb.lbColor & 0xffffff);
++
++    TRACE( "%p may be scaled, value %#Ix\n", hwnd, value );
++    SetPropW( hwnd, L"__wine_scalable_window", (HANDLE)value );
++    SetWindowPos( hwnd, 0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED );
++}
++
++
+ /***********************************************************************
+  *		CreateWindowEx (USER.452)
+  */
+@@ -2040,6 +2072,7 @@
+         hwnd = create_window16( (CREATESTRUCTW *)&cs, (LPCWSTR)className, HINSTANCE_32(instance), FALSE );
+     }
+     if (hwnd) set_program_icon( hwnd, instance );
++    if (hwnd && fit_frame) mark_scalable_window( hwnd, cs.hwndParent );
+     return HWND_16( hwnd );
+ }
+ 
+diff --git a/dlls/winex11.drv/bitblt.c b/dlls/winex11.drv/bitblt.c
+--- a/dlls/winex11.drv/bitblt.c
++++ b/dlls/winex11.drv/bitblt.c
+@@ -1582,6 +1582,12 @@
+     x11drv_xshm_info_t    shminfo;   /* XSHM extension info */
+ };
+ 
++struct scale_tap
++{
++    int src0, src1;  /* the two source pixels blended */
++    int weight;      /* weight of src1, 0 to 256 */
++};
++
+ struct x11drv_window_surface
+ {
+     struct window_surface header;
+@@ -1589,6 +1595,19 @@
+     GC                    gc;
+     struct x11drv_image  *image;
+     BOOL                  byteswap;
++    XVisualInfo           vis;
++    /* scaled presentation of a scalable window, see update_window_scale */
++    BOOL                  scaled;
++    RECT                  present;   /* the X window, from 0,0 */
++    RECT                  picture;   /* where the picture is shown in it */
++    RECT                  client;    /* client area in the surface, its edges give the bars' colour */
++    SIZE                  source;    /* size of the window in the surface, which may be larger */
++    UINT                  background; /* class background colour | 0x80000000 */
++    unsigned long         bars_pixel;
++    BOOL                  bars_valid;
++    struct scale_tap     *xmap, *ymap;
++    XImage               *scaled_image;
++    GC                    scaled_gc; /* without the surface's clip, which is for the 1:1 window */
+ };
+ 
+ static struct x11drv_window_surface *get_x11_surface( struct window_surface *surface )
+@@ -1785,6 +1804,229 @@
+     }
+ }
+ 
++static const struct window_surface_funcs x11drv_surface_funcs;
++
++static inline int floor_int( double v )
++{
++    int i = (int)v;
++    return i - (v < i);
++}
++
++/* sharp bilinear: each source pixel is a sharp square, blended with its neighbour only across the
++ * destination pixel its edge falls in, so that uneven scale factors keep pixels even and edges sharp */
++static void make_scale_map( struct scale_tap *map, int dst, int src )
++{
++    double scale = (double)dst / src, region = max( 0.5 - 0.5 / scale, 0.0 );
++    int d;
++
++    for (d = 0; d < dst; d++)
++    {
++        double u = (d + 0.5) / scale, texel = floor_int( u ), dist = u - texel - 0.5, t;
++        double clamped = min( max( dist, -region ), region );
++        int i;
++
++        t = texel + (dist - clamped) * scale;
++        i = floor_int( t );
++        map[d].src0 = i;
++        map[d].src1 = i + 1;
++        map[d].weight = (int)((t - i) * 256 + 0.5);
++        if (map[d].weight >= 256) { map[d].src0 = map[d].src1; map[d].weight = 0; }
++        if (map[d].weight <= 0) { map[d].src1 = map[d].src0; map[d].weight = 0; }
++        map[d].src0 = min( max( map[d].src0, 0 ), src - 1 );
++        map[d].src1 = min( max( map[d].src1, 0 ), src - 1 );
++    }
++}
++
++static inline DWORD blend_pixels( DWORD a, DWORD b, UINT w )
++{
++    DWORD rb = (((a & 0xff00ff) * (256 - w) + (b & 0xff00ff) * w) >> 8) & 0xff00ff;
++    DWORD ag = (((a >> 8) & 0xff00ff) * (256 - w) + ((b >> 8) & 0xff00ff) * w) & 0xff00ff00;
++    return rb | ag;
++}
++
++static unsigned long colorref_to_pixel( const XVisualInfo *vis, COLORREF color )
++{
++    unsigned long masks[3] = { vis->red_mask, vis->green_mask, vis->blue_mask }, pixel = 0;
++    UINT values[3] = { GetRValue(color), GetGValue(color), GetBValue(color) }, i;
++
++    for (i = 0; i < 3; i++)
++    {
++        unsigned long mask = masks[i];
++        int shift = 0, bits = 0;
++        if (!mask) continue;
++        while (!(mask & 1)) { mask >>= 1; shift++; }
++        while (mask & 1) { mask >>= 1; bits++; }
++        pixel |= (unsigned long)(bits >= 8 ? values[i] << (bits - 8) : values[i] >> (8 - bits)) << shift;
++    }
++    return pixel;
++}
++
++/* the colour of the bars: the client area's edges when nearly all one colour, else the class background,
++ * else white */
++static unsigned long get_bars_pixel( struct x11drv_window_surface *surface )
++{
++    XImage *ximage = surface->image->ximage;
++    RECT rect = surface->client, image = { 0, 0, surface->source.cx, surface->source.cy };
++    UINT count = 0, match = 0, step;
++    DWORD pixel;
++    int x, y;
++
++#define PIXEL(x,y) (((DWORD *)(ximage->data + (y) * ximage->bytes_per_line))[x])
++    if (intersect_rect( &rect, &rect, &image ))
++    {
++        pixel = PIXEL( rect.left, rect.bottom - 1 );
++        step = max( (rect.bottom - rect.top) / 64, 1 );
++        for (y = rect.top; y < rect.bottom; y += step, count += 2)
++            match += (PIXEL( rect.left, y ) == pixel) + (PIXEL( rect.right - 1, y ) == pixel);
++        step = max( (rect.right - rect.left) / 64, 1 );
++        for (x = rect.left; x < rect.right; x += step, count++)
++            match += PIXEL( x, rect.bottom - 1 ) == pixel;
++        if (match * 10 >= count * 9) return pixel & 0xffffff;
++    }
++#undef PIXEL
++    if (surface->background & 0x80000000) return colorref_to_pixel( &surface->vis, surface->background & 0xffffff );
++    return colorref_to_pixel( &surface->vis, RGB(255, 255, 255) );
++}
++
++static void fill_bars( struct x11drv_window_surface *surface )
++{
++    const RECT *p = &surface->picture, *w = &surface->present;
++
++    GC gc = surface->scaled_gc;
++
++    XSetForeground( gdi_display, gc, surface->bars_pixel );
++    if (p->top > w->top) XFillRectangle( gdi_display, surface->window, gc, 0, 0, w->right, p->top );
++    if (p->bottom < w->bottom)
++        XFillRectangle( gdi_display, surface->window, gc, 0, p->bottom, w->right, w->bottom - p->bottom );
++    if (p->left > w->left)
++        XFillRectangle( gdi_display, surface->window, gc, 0, p->top, p->left, p->bottom - p->top );
++    if (p->right < w->right)
++        XFillRectangle( gdi_display, surface->window, gc, p->right, p->top, w->right - p->right, p->bottom - p->top );
++}
++
++/* show the dirty part of the surface scaled into its picture rect */
++static void flush_scaled( struct x11drv_window_surface *surface, const RECT *dirty )
++{
++    XImage *src = surface->image->ximage, *dst = surface->scaled_image;
++    int pw = surface->picture.right - surface->picture.left, ph = surface->picture.bottom - surface->picture.top;
++    int sw = surface->source.cx, sh = surface->source.cy, x, y, x0, x1, y0, y1;
++    unsigned long pixel;
++    BOOL full = !dirty->left && !dirty->top && dirty->right >= sw && dirty->bottom >= sh;
++
++    pixel = get_bars_pixel( surface );
++    if (full || !surface->bars_valid || pixel != surface->bars_pixel)
++    {
++        surface->bars_pixel = pixel;
++        surface->bars_valid = TRUE;
++        fill_bars( surface );
++    }
++
++    x0 = max( (int)((LONGLONG)(dirty->left - 1) * pw / sw), 0 );
++    x1 = min( (int)(((LONGLONG)(dirty->right + 1) * pw + sw - 1) / sw), pw );
++    y0 = max( (int)((LONGLONG)(dirty->top - 1) * ph / sh), 0 );
++    y1 = min( (int)(((LONGLONG)(dirty->bottom + 1) * ph + sh - 1) / sh), ph );
++    if (x0 >= x1 || y0 >= y1) return;
++
++    for (y = y0; y < y1; y++)
++    {
++        const struct scale_tap *ty = &surface->ymap[y];
++        const DWORD *row0 = (const DWORD *)(src->data + ty->src0 * src->bytes_per_line);
++        const DWORD *row1 = (const DWORD *)(src->data + ty->src1 * src->bytes_per_line);
++        DWORD *out = (DWORD *)(dst->data + y * dst->bytes_per_line);
++
++        for (x = x0; x < x1; x++)
++        {
++            const struct scale_tap *tx = &surface->xmap[x];
++            DWORD top = tx->weight ? blend_pixels( row0[tx->src0], row0[tx->src1], tx->weight ) : row0[tx->src0];
++            if (ty->weight)
++            {
++                DWORD bottom = tx->weight ? blend_pixels( row1[tx->src0], row1[tx->src1], tx->weight ) : row1[tx->src0];
++                top = blend_pixels( top, bottom, ty->weight );
++            }
++            out[x] = top;
++        }
++    }
++
++    XPutImage( gdi_display, surface->window, surface->scaled_gc, dst, x0, y0, surface->picture.left + x0,
++               surface->picture.top + y0, x1 - x0, y1 - y0 );
++}
++
++static void free_scaling( struct x11drv_window_surface *surface )
++{
++    free( surface->xmap );
++    free( surface->ymap );
++    if (surface->scaled_image) XDestroyImage( surface->scaled_image );
++    if (surface->scaled_gc) XFreeGC( gdi_display, surface->scaled_gc );
++    surface->xmap = surface->ymap = NULL;
++    surface->scaled_image = NULL;
++    surface->scaled_gc = 0;
++    surface->scaled = FALSE;
++}
++
++/***********************************************************************
++ *           x11drv_surface_set_scale
++ *
++ * Show the surface scaled to picture in an X window of size present, or 1:1 when present is NULL.
++ */
++void x11drv_surface_set_scale( struct window_surface *window_surface, const RECT *present, const RECT *picture,
++                               const RECT *client, SIZE source, UINT background )
++{
++    struct x11drv_window_surface *surface;
++    XImage *ximage;
++    int pw, ph;
++
++    if (!window_surface || window_surface->funcs != &x11drv_surface_funcs) return;
++    surface = get_x11_surface( window_surface );
++    ximage = surface->image->ximage;
++
++    pthread_mutex_lock( &window_surface->mutex );
++    if (present && (ximage->bits_per_pixel != 32 || surface->byteswap))
++    {
++        WARN( "can't scale a %u bpp surface\n", ximage->bits_per_pixel );
++        present = NULL;
++    }
++    if (!present)
++    {
++        if (surface->scaled)
++        {
++            free_scaling( surface );
++            SetRect( &window_surface->bounds, 0, 0, ximage->width, ximage->height );
++        }
++    }
++    else if (!surface->scaled || !EqualRect( &surface->present, present ) || !EqualRect( &surface->picture, picture ) ||
++             !EqualRect( &surface->client, client ) || surface->background != background ||
++             surface->source.cx != source.cx || surface->source.cy != source.cy)
++    {
++        free_scaling( surface );
++        pw = picture->right - picture->left;
++        ph = picture->bottom - picture->top;
++        surface->xmap = malloc( pw * sizeof(*surface->xmap) );
++        surface->ymap = malloc( ph * sizeof(*surface->ymap) );
++        if ((surface->scaled_image = XCreateImage( gdi_display, surface->vis.visual, surface->vis.depth, ZPixmap,
++                                                   0, NULL, pw, ph, 32, 0 )))
++            surface->scaled_image->data = malloc( surface->scaled_image->bytes_per_line * ph );
++        surface->scaled_gc = XCreateGC( gdi_display, surface->window, 0, NULL );
++        if (surface->xmap && surface->ymap && surface->scaled_image && surface->scaled_image->data &&
++            surface->scaled_image->bits_per_pixel == 32 && surface->scaled_gc)
++        {
++            source.cx = min( max( source.cx, 1 ), ximage->width );
++            source.cy = min( max( source.cy, 1 ), ximage->height );
++            make_scale_map( surface->xmap, pw, source.cx );
++            make_scale_map( surface->ymap, ph, source.cy );
++            surface->source = source;
++            surface->present = *present;
++            surface->picture = *picture;
++            surface->client = *client;
++            surface->background = background;
++            surface->bars_valid = FALSE;
++            surface->scaled = TRUE;
++        }
++        else free_scaling( surface );
++        SetRect( &window_surface->bounds, 0, 0, ximage->width, ximage->height );
++    }
++    pthread_mutex_unlock( &window_surface->mutex );
++}
++
+ /***********************************************************************
+  *           x11drv_surface_flush
+  */
+@@ -1829,6 +2071,13 @@
+                 ptr[x] |= alpha_bits;
+     }
+ 
++    if (surface->scaled)
++    {
++        flush_scaled( surface, dirty );
++        XFlush( gdi_display );
++        return TRUE;
++    }
++
+     if (shape_changed)
+     {
+ #ifdef HAVE_LIBXSHAPE
+@@ -1866,6 +2115,7 @@
+     struct x11drv_window_surface *surface = get_x11_surface( window_surface );
+ 
+     TRACE( "freeing %p\n", surface );
++    free_scaling( surface );
+     if (surface->gc) XFreeGC( gdi_display, surface->gc );
+     if (surface->image) x11drv_image_destroy( surface->image );
+ }
+@@ -1943,6 +2193,7 @@
+         surface = get_x11_surface( window_surface );
+         surface->image = image;
+         surface->byteswap = byteswap;
++        surface->vis = *vis;
+         surface->window = window;
+         surface->gc = XCreateGC( gdi_display, window, 0, NULL );
+         XSetSubwindowMode( gdi_display, surface->gc, IncludeInferiors );
+diff --git a/dlls/winex11.drv/event.c b/dlls/winex11.drv/event.c
+--- a/dlls/winex11.drv/event.c
++++ b/dlls/winex11.drv/event.c
+@@ -862,6 +862,13 @@
+         OffsetRect( &rect, data->rects.visible.left - data->rects.client.left,
+                     data->rects.visible.top - data->rects.client.top );
+ 
++    /* a scaled window shows its whole surface again, with the bars around it */
++    if (data->scalable && !IsRectEmpty( &data->present ) && event->window == data->whole_window)
++    {
++        rect = data->rects.visible;
++        OffsetRect( &rect, -data->rects.client.left, -data->rects.client.top );
++    }
++
+     if (event->window != root_window)
+     {
+         abs_rect = rect;
+diff --git a/dlls/winex11.drv/mouse.c b/dlls/winex11.drv/mouse.c
+--- a/dlls/winex11.drv/mouse.c
++++ b/dlls/winex11.drv/mouse.c
+@@ -564,6 +564,20 @@
+ 
+ 
+ /* Map the input event coordinates so they're relative to the desktop. */
++/* while hwnd grabs the pointer for a menu, its events may be over the menu's own window */
++static BOOL pointer_on_other_window( HWND hwnd, POINT root )
++{
++    Display *display = thread_init_display();
++    Window child = 0;
++    HWND other = 0;
++    int x, y;
++
++    if (!XTranslateCoordinates( display, root_window, root_window, root.x, root.y, &x, &y, &child ) || !child)
++        return FALSE;
++    if (XFindContext( display, child, winContext, (char **)&other )) return FALSE;
++    return other && other != hwnd;
++}
++
+ static POINT map_event_coords( HWND hwnd, Window window, Window event_root, POINT root, POINT src )
+ {
+     struct x11drv_thread_data *thread_data;
+@@ -574,7 +588,14 @@
+            wine_dbgstr_point( &root ), wine_dbgstr_point( &src ) );
+ 
+     if (window == root_window) dst = root_to_virtual_screen( src.x, src.y );
+-    else if (event_root == root_window) dst = root_to_virtual_screen( root.x, root.y );
++    else if (event_root == root_window)
++    {
++        dst = root_to_virtual_screen( root.x, root.y );
++        /* a scaled window's picture is mapped back to the program's coordinates */
++        if (hwnd && hwnd == pointer_grab_hwnd && pointer_on_other_window( hwnd, root ))
++            scaled_window_point_from_screen( NULL, NULL );
++        else if (hwnd) scaled_window_point_from_screen( hwnd, &dst );
++    }
+     else if (!hwnd)
+     {
+         thread_data = x11drv_thread_data();
+@@ -1430,7 +1451,10 @@
+ BOOL X11DRV_SetCursorPos( INT x, INT y )
+ {
+     struct x11drv_thread_data *data = x11drv_init_thread_data();
+-    POINT pos = virtual_screen_to_root( x, y );
++    POINT pos = { x, y };
++
++    scaled_window_point_to_screen( &pos );  /* on a scaled window's picture */
++    pos = virtual_screen_to_root( pos.x, pos.y );
+ 
+     if (keyboard_grabbed)
+     {
+@@ -1475,6 +1499,7 @@
+     {
+         POINT old = *pos;
+         *pos = root_to_virtual_screen( winX, winY );
++        scaled_window_point_from_screen( 0, pos );
+         TRACE( "pointer at %s server pos %s\n", wine_dbgstr_point(pos), wine_dbgstr_point(&old) );
+     }
+     return ret;
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -104,6 +104,204 @@
+     {'_','_','w','i','n','e','_','x','1','1','_','c','l','i','p','_','w','i','n','d','o','w',0};
+ static const WCHAR focus_time_prop[] =
+     {'_','_','w','i','n','e','_','x','1','1','_','f','o','c','u','s','_','t','i','m','e',0};
++static const WCHAR scalable_window_prop[] =
++    {'_','_','w','i','n','e','_','s','c','a','l','a','b','l','e','_','w','i','n','d','o','w',0};
++
++/* Scalable windows: the fixed-size main windows of Windows 3.x programs, marked by user.exe16.  The window
++ * manager may make their X window larger (maximize, resize); the program's window keeps its size and the
++ * surface is shown scaled to fit the X window, keeping its aspect ratio, centred, with bars around it.  The
++ * Win32 window is placed where its picture starts, and pointer positions on the picture are mapped back. */
++struct scaled_window
++{
++    HWND hwnd;
++    RECT present;  /* the X window, in virtual screen coordinates */
++    RECT picture;  /* where the scaled picture is shown, in virtual screen coordinates */
++    RECT visible;  /* the Win32 visible rect */
++};
++
++static pthread_mutex_t scaled_windows_mutex = PTHREAD_MUTEX_INITIALIZER;
++static struct scaled_window scaled_windows[8];
++static HWND scaled_pointer_hwnd;  /* scaled window the last pointer event was mapped for */
++HWND pointer_grab_hwnd;  /* window grabbing the pointer for a menu or a move, whose events may be on its popups */
++
++static struct scaled_window *find_scaled_window( HWND hwnd )
++{
++    UINT i;
++    for (i = 0; i < ARRAY_SIZE(scaled_windows); i++) if (scaled_windows[i].hwnd == hwnd) return &scaled_windows[i];
++    return NULL;
++}
++
++static void map_scaled_point( const struct scaled_window *win, POINT *pt )
++{
++    LONG pw = win->picture.right - win->picture.left, ph = win->picture.bottom - win->picture.top;
++    LONG vw = win->visible.right - win->visible.left, vh = win->visible.bottom - win->visible.top;
++    LONG x = pt->x - win->picture.left, y = pt->y - win->picture.top;
++
++    x = min( max( x, 0 ), pw - 1 );
++    y = min( max( y, 0 ), ph - 1 );
++    pt->x = win->visible.left + (LONG)((LONGLONG)x * vw / pw);
++    pt->y = win->visible.top + (LONG)((LONGLONG)y * vh / ph);
++}
++
++/* map a pointer position on the screen to the program's coordinates, for an event on hwnd's X window, or
++ * (hwnd 0) for a position read back from X, if the pointer was last on a scaled window; no pt: the pointer is
++ * on another window */
++BOOL scaled_window_point_from_screen( HWND hwnd, POINT *pt )
++{
++    struct scaled_window *win;
++    BOOL ret = FALSE;
++
++    pthread_mutex_lock( &scaled_windows_mutex );
++    if (!pt) scaled_pointer_hwnd = 0;
++    else if (hwnd)  /* an event on hwnd's X window: positions off the picture go to its nearest edge */
++    {
++        if ((win = find_scaled_window( hwnd )))
++        {
++            map_scaled_point( win, pt );
++            ret = TRUE;
++        }
++        scaled_pointer_hwnd = ret ? hwnd : 0;
++    }
++    else if (scaled_pointer_hwnd && (win = find_scaled_window( scaled_pointer_hwnd )) &&
++             PtInRect( &win->present, *pt ))
++    {
++        map_scaled_point( win, pt );
++        ret = TRUE;
++    }
++    pthread_mutex_unlock( &scaled_windows_mutex );
++    return ret;
++}
++
++/* map a position in the program's coordinates to the screen, for SetCursorPos, when it is on the active
++ * scaled window */
++BOOL scaled_window_point_to_screen( POINT *pt )
++{
++    HWND foreground = NtUserGetForegroundWindow();
++    struct scaled_window *win;
++    BOOL ret = FALSE;
++
++    pthread_mutex_lock( &scaled_windows_mutex );
++    if (foreground && (win = find_scaled_window( foreground )) && PtInRect( &win->visible, *pt ))
++    {
++        LONG pw = win->picture.right - win->picture.left, ph = win->picture.bottom - win->picture.top;
++        LONG vw = win->visible.right - win->visible.left, vh = win->visible.bottom - win->visible.top;
++        pt->x = win->picture.left + (LONG)(((LONGLONG)(pt->x - win->visible.left) * 2 + 1) * pw / (2 * vw));
++        pt->y = win->picture.top + (LONG)(((LONGLONG)(pt->y - win->visible.top) * 2 + 1) * ph / (2 * vh));
++        ret = TRUE;
++    }
++    pthread_mutex_unlock( &scaled_windows_mutex );
++    return ret;
++}
++
++/* the window marked by user.exe16 is a fixed-size main window: a caption, no sizing frame or maximize box, not a
++ * dialog frame or tool window, and when owned by the program's hidden window, a minimize box */
++static BOOL is_scalable_style( UINT prop, UINT style, UINT ex_style )
++{
++    if (!prop) return FALSE;
++    if ((style & WS_CAPTION) != WS_CAPTION) return FALSE;
++    if (style & (WS_CHILD | WS_THICKFRAME | WS_MAXIMIZEBOX)) return FALSE;
++    if (ex_style & (WS_EX_TOOLWINDOW | WS_EX_DLGMODALFRAME)) return FALSE;
++    if ((prop & 0x40000000) && !(style & WS_MINIMIZEBOX)) return FALSE;
++    return TRUE;
++}
++
++static BOOL is_window_scaled( struct x11drv_win_data *data )
++{
++    if (!data->scalable || IsRectEmpty( &data->present )) return FALSE;
++    return data->present.right - data->present.left != data->rects.visible.right - data->rects.visible.left ||
++           data->present.bottom - data->present.top != data->rects.visible.bottom - data->rects.visible.top;
++}
++
++/* the largest rect of the visible rect's aspect ratio that fits in present, centred */
++static RECT get_scaled_picture( const RECT *present, const RECT *visible )
++{
++    LONGLONG pw = present->right - present->left, ph = present->bottom - present->top;
++    LONGLONG vw = max( visible->right - visible->left, 1 ), vh = max( visible->bottom - visible->top, 1 );
++    LONG w, h;
++    RECT rect;
++
++    if (pw * vh <= ph * vw) { w = pw; h = (pw * vh + vw / 2) / vw; }
++    else { h = ph; w = (ph * vw + vh / 2) / vh; }
++    rect.left = present->left + (pw - w) / 2;
++    rect.top = present->top + (ph - h) / 2;
++    rect.right = rect.left + w;
++    rect.bottom = rect.top + h;
++    return rect;
++}
++
++/* update the registered scaled window and the surface's scaling after the present or Win32 rects changed */
++static void update_window_scale( struct x11drv_win_data *data )
++{
++    BOOL scaled = is_window_scaled( data );
++    struct scaled_window *win;
++    RECT picture = {0};
++
++    if (scaled) picture = get_scaled_picture( &data->present, &data->rects.visible );
++
++    pthread_mutex_lock( &scaled_windows_mutex );
++    if (!(win = find_scaled_window( data->hwnd )) && scaled) win = find_scaled_window( 0 );
++    if (win && scaled)
++    {
++        win->hwnd = data->hwnd;
++        win->present = data->present;
++        win->picture = picture;
++        win->visible = data->rects.visible;
++    }
++    else if (win)
++    {
++        if (scaled_pointer_hwnd == win->hwnd) scaled_pointer_hwnd = 0;
++        memset( win, 0, sizeof(*win) );
++    }
++    pthread_mutex_unlock( &scaled_windows_mutex );
++
++    if (!data->surface) return;
++    if (scaled)
++    {
++        RECT present = data->present, client = data->rects.client;
++        SIZE source = { data->rects.visible.right - data->rects.visible.left,
++                        data->rects.visible.bottom - data->rects.visible.top };
++
++        OffsetRect( &picture, -present.left, -present.top );
++        OffsetRect( &present, -present.left, -present.top );
++        OffsetRect( &client, -data->rects.visible.left, -data->rects.visible.top );
++        TRACE( "hwnd %p shown scaled in %s, picture %s\n", data->hwnd, wine_dbgstr_rect( &data->present ),
++               wine_dbgstr_rect( &picture ) );
++        x11drv_surface_set_scale( data->surface, &present, &picture, &client, source, data->scale_bg );
++    }
++    else
++    {
++        SIZE none = {0};
++        x11drv_surface_set_scale( data->surface, NULL, NULL, NULL, none, 0 );
++    }
++}
++
++/* the Win32 window rect for the X window config: where the scaled picture starts, with the bottom of the menu
++ * bar on the scaled one's, so that menus drop down from it */
++static RECT get_scaled_window_rect( struct x11drv_win_data *data, RECT present )
++{
++    RECT visible = data->rects.visible, picture = get_scaled_picture( &present, &visible );
++    LONG vh = max( visible.bottom - visible.top, 1 ), ph = picture.bottom - picture.top;
++    LONG menu = data->rects.client.top - data->rects.visible.top;
++    RECT rect;
++
++    OffsetRect( &visible, picture.left - visible.left,
++                picture.top + (LONG)((LONGLONG)menu * (ph - vh) / vh) - visible.top );
++    rect = window_rect_from_visible( &data->rects, visible );
++    return rect;
++}
++
++static RECT get_client_config_rect( struct x11drv_win_data *data )
++{
++    RECT rect = data->current_state.rect;
++
++    if (is_window_scaled( data )) return get_scaled_window_rect( data, data->present );
++    if (data->scalable)  /* the program's window keeps its size */
++    {
++        rect.right = rect.left + data->rects.visible.right - data->rects.visible.left;
++        rect.bottom = rect.top + data->rects.visible.bottom - data->rects.visible.top;
++    }
++    return window_rect_from_visible( &data->rects, rect );
++}
+ 
+ static const char *debugstr_mwm_hints( const MwmHints *hints )
+ {
+@@ -476,6 +674,7 @@
+ static inline BOOL is_window_resizable( struct x11drv_win_data *data, DWORD style )
+ {
+     if (data->is_resizable) return TRUE;
++    if (data->scalable) return TRUE;
+     /* Metacity needs the window to be resizable to make it fullscreen */
+     return data->is_fullscreen;
+ }
+@@ -507,6 +706,7 @@
+ static unsigned long get_mwm_decorations( struct x11drv_win_data *data, DWORD style, DWORD ex_style )
+ {
+     if (EqualRect( &data->rects.window, &data->rects.visible )) return 0;
++    if (data->scalable) style |= WS_MAXIMIZEBOX;
+     return get_mwm_decorations_for_style( style, ex_style );
+ }
+ 
+@@ -929,7 +1129,14 @@
+         }
+         else size_hints->win_gravity = NorthWestGravity;
+ 
+-        if (!is_window_resizable( data, style ))
++        if (data->scalable)
++        {
++            /* it can be made larger, never smaller than the program's own size */
++            size_hints->min_width = max( data->rects.visible.right - data->rects.visible.left, 1 );
++            size_hints->min_height = max( data->rects.visible.bottom - data->rects.visible.top, 1 );
++            size_hints->flags |= PMinSize;
++        }
++        else if (!is_window_resizable( data, style ))
+         {
+             size_hints->max_width = data->rects.visible.right - data->rects.visible.left;
+             size_hints->max_height = data->rects.visible.bottom - data->rects.visible.top;
+@@ -1031,7 +1238,7 @@
+         {
+             mwm_hints.functions |= MWM_FUNC_CLOSE;
+             if (style & WS_MINIMIZEBOX) mwm_hints.functions |= MWM_FUNC_MINIMIZE;
+-            if (style & WS_MAXIMIZEBOX) mwm_hints.functions |= MWM_FUNC_MAXIMIZE;
++            if ((style & WS_MAXIMIZEBOX) || data->scalable) mwm_hints.functions |= MWM_FUNC_MAXIMIZE;
+ 
+             /* The window can be programmatically minimized even without
+                a minimize box button. Allow the WM to restore it. */
+@@ -1520,6 +1727,8 @@
+     }
+     else if (style & WS_MAXIMIZE)
+         new_state |= (1 << NET_WM_STATE_MAXIMIZED);
++    /* the window manager maximizes a scalable window, the program's window keeps its size */
++    if (data->scalable) new_state |= data->desired_state.net_wm_state & fullscreen_mask;
+ 
+     ex_style = NtUserGetWindowLongW( data->hwnd, GWL_EXSTYLE );
+     if (ex_style & WS_EX_TOPMOST)
+@@ -1742,6 +1951,7 @@
+     }
+ 
+     if (new_style & WS_MINIMIZE) return 0; /* window is still minimized, don't change maximized state */
++    if (data->scalable) return 0; /* maximized by scaling, the program's window keeps its size */
+ 
+     if ((old_style & WS_CAPTION) == WS_CAPTION || !data->is_fullscreen)
+     {
+@@ -1790,8 +2000,29 @@
+             return 0;
+     }
+ 
++    if (data->scalable)
++    {
++        RECT *current = &data->current_state.rect, own;
++        UINT width = data->rects.visible.right - data->rects.visible.left;
++        UINT height = data->rects.visible.bottom - data->rects.visible.top;
++        BOOL maximized = !!(data->current_state.net_wm_state & fullscreen_mask);
++
++        if (current->right - current->left == width && current->bottom - current->top == height)
++            SetRectEmpty( &data->present );
++        else if (data->scale_maximized && !maximized)
++        {
++            /* restored: back to the program's own size, which may have changed while maximized */
++            SetRect( &own, current->left, current->top, current->left + width, current->top + height );
++            SetRectEmpty( &data->present );
++            window_set_config( data, own, FALSE );
++        }
++        else data->present = *current;
++        data->scale_maximized = maximized;
++        update_window_scale( data );
++    }
++
+     flags = SWP_NOACTIVATE | SWP_NOZORDER;
+-    rect = new_rect = window_rect_from_visible( &data->rects, data->current_state.rect );
++    rect = new_rect = get_client_config_rect( data );
+     if (new_rect.left == old_rect.left && new_rect.top == old_rect.top) flags |= SWP_NOMOVE;
+     else OffsetRect( &rect, old_rect.left - new_rect.left, old_rect.top - new_rect.top );
+     if (rect.right == old_rect.right && rect.bottom == old_rect.bottom) flags |= SWP_NOSIZE;
+@@ -1856,7 +2087,7 @@
+         if (!data->state_locks++) TRACE( "Locked window %p/%lx state\n", data->hwnd, data->whole_window );
+         *state_cmd = window_update_client_state( data );
+         *swp_flags = window_update_client_config( data );
+-        *rect = window_rect_from_visible( &data->rects, data->current_state.rect );
++        *rect = get_client_config_rect( data );
+         release_win_data( data );
+     }
+ 
+@@ -2187,9 +2418,11 @@
+ 
+     new_rect = data->rects.visible;
+ 
++    /* a scaled window keeps the X window the window manager gave it */
++    if (is_window_scaled( data )) new_rect = data->present;
+     /* if the window has been moved offscreen by the window manager, we didn't tell the Win32 side about it */
+     window_rect = window_rect_from_visible( old_rects, data->desired_state.rect );
+-    if (data->is_offscreen) OffsetRect( &new_rect, window_rect.left - old_rects->window.left,
++    if (data->is_offscreen && !is_window_scaled( data )) OffsetRect( &new_rect, window_rect.left - old_rects->window.left,
+                                         window_rect.top - old_rects->window.top );
+ 
+     window_set_config( data, new_rect, above );
+@@ -2661,6 +2894,12 @@
+ 
+     if (!(data = get_win_data( hwnd ))) return;
+ 
++    if (data->scalable)
++    {
++        data->scalable = FALSE;
++        update_window_scale( data );
++    }
++    if (data->surface) window_surface_release( data->surface );
+     destroy_whole_window( data, FALSE );
+     if (thread_data->last_focus == hwnd) thread_data->last_focus = 0;
+     if (thread_data->last_xic_hwnd == hwnd) thread_data->last_xic_hwnd = 0;
+@@ -3163,6 +3402,7 @@
+         if (!(data = get_win_data( hwnd ))) return;
+         if (data->whole_window)
+         {
++            pointer_grab_hwnd = hwnd;
+             XGrabPointer( data->display, data->whole_window, False,
+                           PointerMotionMask | ButtonPressMask | ButtonReleaseMask,
+                           GrabModeAsync, GrabModeAsync, None, None, CurrentTime );
+@@ -3173,6 +3413,7 @@
+     else if (previous)  /* release capture */
+     {
+         if (!(data = get_win_data( previous ))) return;
++        pointer_grab_hwnd = 0;
+         XUngrabPointer( data->display, CurrentTime );
+         XFlush( data->display );
+         release_win_data( data );
+@@ -3312,6 +3553,19 @@
+     data->is_fullscreen = fullscreen;
+     data->is_resizable = !!(swp_flags & WINE_SWP_RESIZABLE);
+ 
++    if (swp_flags & SWP_FRAMECHANGED) data->scale_bg = HandleToUlong( NtUserGetProp( hwnd, scalable_window_prop ) );
++    data->scalable = is_scalable_style( data->scale_bg, new_style, ex_style );
++    if (data->scalable && surface != data->surface)
++    {
++        if (data->surface) window_surface_release( data->surface );
++        if ((data->surface = surface)) window_surface_add_ref( surface );
++    }
++    if (data->scalable || data->surface)
++    {
++        if (!is_window_scaled( data )) SetRectEmpty( &data->present );
++        update_window_scale( data );
++    }
++
+     TRACE( "win %p/%lx new_rects %s style %08x flags %08x\n", hwnd, data->whole_window,
+            debugstr_window_rects(new_rects), new_style, swp_flags );
+ 
+diff --git a/dlls/winex11.drv/x11drv.h b/dlls/winex11.drv/x11drv.h
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -695,6 +695,11 @@
+     UINT        parent_invalid : 1; /* is the parent host window possibly invalid */
+     UINT        reparenting : 1; /* window is being reparented, likely from a decoration change */
+     UINT        is_resizable : 1; /* window is allowed to be resized by the window manager */
++    UINT        scalable : 1;   /* fixed-size main window shown scaled when the window manager makes it larger */
++    UINT        scale_maximized : 1; /* the window manager has maximized the scalable window */
++    UINT        scale_bg;       /* user.exe16's mark: class background colour | 0x80000000, for the bars */
++    RECT        present;        /* X window rect the scaled window is shown in, empty when shown 1:1 */
++    struct window_surface *surface; /* surface of a scalable window */
+     Window      embedder;       /* window id of embedder */
+     Pixmap         icon_pixmap;
+     Pixmap         icon_mask;
+@@ -741,6 +746,11 @@
+ extern Window init_clip_window(void);
+ extern void window_set_user_time( struct x11drv_win_data *data, Time time, BOOL init );
+ extern void window_clear_padding( struct x11drv_win_data *data );
++extern HWND pointer_grab_hwnd;
++extern BOOL scaled_window_point_from_screen( HWND hwnd, POINT *pt );
++extern BOOL scaled_window_point_to_screen( POINT *pt );
++extern void x11drv_surface_set_scale( struct window_surface *surface, const RECT *present, const RECT *picture,
++                                      const RECT *client, SIZE source, UINT background );
+ extern UINT get_window_net_wm_state( Display *display, Window window );
+ extern void make_window_embedded( struct x11drv_win_data *data );
+ extern Window create_client_window( HWND hwnd, RECT client_rect, const XVisualInfo *visual, Colormap colormap );
