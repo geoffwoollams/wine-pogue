@@ -4,7 +4,7 @@
 
 <p align="center"><i>Formerly wine-uwp</i></p>
 
-Run **UWP (Microsoft Store) apps and games** on Linux with a patched Wine 12.
+Run **UWP (Microsoft Store) apps and games** and **retro games (Windows 3.x and DOS)** on Linux with a patched Wine 12. Both are the project's priorities; see [Windows 3.x and DOS games](#windows-3x-and-dos-games) for the retro side.
 
 <p align="center"><img src=".github/winrt-methods.svg" width="800" alt="19,073 of 33,757 Windows Runtime methods implemented (56.5%), by Wine DLL, written in Wine's C, no Microsoft DLLs"></p>
 
@@ -188,6 +188,15 @@ Wine has no `Windows.UI.Xaml`, the UI framework most non-game UWP apps are built
 **Input.** Mouse (and touch through it), keyboard focus with Tab navigation and a focus visual, routed key and focus events (with `PreviewKeyDown`, `CharacterReceived`, keyboard accelerators, access keys on Alt, and `GettingFocus`/`LosingFocus` that can cancel or redirect), `Holding`, manipulations (`ManipulationMode`, with inertia), `ContextRequested` and context flyouts (right click, hold, Shift+F10, the menu key, the gamepad's Menu button), `BringIntoViewRequested`, drag and drop inside the app (`CanDrag`, `AllowDrop`) and of files and text from the desktop, a controller's buttons as gamepad keys with D-pad and stick focus navigation (A presses, B backs out; Xbox, DualSense, DualShock 4 and Switch Pro controllers), `FocusManager`, `VisualTreeHelper` and `AutomationProperties`. `DataPackage` holds clipboard and drag data (`Clipboard.SetContent` puts its text, HTML and files on the desktop's clipboard).
 
 **Not yet:** most WinUI 2 controls (the `Microsoft.UI.Xaml` library Calculator uses: its theme resources and default styles load, the controls are work in progress), list virtualization, grouping, list item reordering by drag, IME input and undo in text boxes, automation peers (Narrator), SVG images, and composition brushes beyond `XamlCompositionBrushBase` as a base class (WinUI's reveal brushes draw their fallback colour).
+
+## Windows 3.x and DOS games
+
+Old games are the project's other priority, next to UWP apps.
+
+- **Windows 3.x (16-bit) programs** run directly in Wine: `wine GAME.EXE`, or add them to Pogue. The runtimes many of them expect and the Windows Entertainment Packs used (`VBRUN100.DLL`, `VBRUN200.DLL`, `VBRUN300.DLL`, `WEPUTIL.DLL`, `WEP4UTIL.DLL`, `FIELD100.DLL`, `THREED.VBX`) can't be shipped with wine-pogue, so they are downloaded from pinned addresses and checked against their SHA-256 on your machine: in the background when a prefix is first made, and again when a program asks for one that is missing. They go into the prefix's `C:\windows\system`; a damaged Visual Basic runtime in a game's own folder is passed over for the good copy. `WINE_NO_RUNTIME_DOWNLOADS=1` keeps to what is already downloaded.
+- Their windows show the program's own icon in the title bar and taskbar.
+- A controller plays them: the D-pad and left stick are the arrow keys, the right stick moves the mouse, RT is the left mouse button and LT the right one, A Enter, B Alt, X Space, Y Ctrl, Menu Esc, View Tab, LB Shift, RB F1, and the stick clicks Y and N (for "Yes/No" prompts).
+- **DOS programs** start in DOSBox, DOSBox Staging or DOSBox-X (the first of them installed, in that order; `WINEDOSBOX=dosbox-staging` chooses one) with your Wine drives mounted, full screen (`WINEDOSBOX_WINDOWED=1` for a window). With DOSBox-X they close without a "quit?" prompt, and a controller acts as the keyboard, as above (D-pad and left stick the arrow keys, A Enter, B Alt, X Space, Y Ctrl, Menu Esc, View Tab, LB Shift, RB F1, LT Page Up, RT Page Down, stick clicks Y and N); DOS games that read a joystick themselves still see DOSBox's emulated one. A 64-bit Linux kernel can't run DOS code in Wine itself, so one of these needs to be installed.
 
 ## Options
 
