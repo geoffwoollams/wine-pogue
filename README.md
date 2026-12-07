@@ -155,7 +155,7 @@ x86-64 Linux with a Vulkan GPU and driver that vkd3d-proton supports (recent Mes
 - **Downloaded automatically**, once, from Microsoft's own public copies, refusing any file whose SHA-256 doesn't match the known one:
   - the VC++ runtimes `Microsoft.VCLibs.140.00` 14.0.33519.0 and `.UWPDesktop` 14.0.33728.0 (x64 and x86), from the dependency bundle of Microsoft's winget release on GitHub;
   - `Microsoft.VCLibs.120.00` 12.0.21005.1 (Windows 8.1 apps, x64 and x86), from the [Win10_LTSC_VP9_Installer](https://github.com/M1k3G0/Win10_LTSC_VP9_Installer) repository, which keeps Microsoft's own signed packages (pinned to a commit);
-  - `Microsoft.VCLibs.110.00` 11.0.51106.1 (Windows 8 apps, x64 and x86), from [APPXBox](https://appxbox.dankassassin368.com/browse/Dependencies/Windows%208.0%20APPX%20Dependencies/VCLibs/11.0.51106.1/);
+  - `Microsoft.VCLibs.110.00` 11.0.51106.1 (Windows 8 apps, x64 and x86), from archive.org's copies of Microsoft's packages ([x64](https://archive.org/details/microsoft.-vclibs.-110.00-11.0.51106.1-x-64-8wekyb-3d-8bbwe_202305), [x86](https://archive.org/details/VCLibs));
   - .NET Native 2.2 (Framework 2.2.29512.0, Runtime 2.2.28604.0) and WinUI 2.8 (8.2501.31001.0), from Microsoft's NuGet packages on nuget.org.
 
   Only the `.appx` is read out of each archive (a few MB in all). The list is `FRAMEWORK_DOWNLOADS` in `scripts/uwptool.py`.
