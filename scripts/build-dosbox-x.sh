@@ -110,6 +110,11 @@ info "Collecting build/dosbox-x"
 rm -rf "$OUT" && mkdir -p "$OUT/bin" "$OUT/share" "$OUT/soundfonts" "$OUT/LICENSES"
 cp "$BUILD/obj/dosbox-x/install/usr/bin/dosbox-x" "$OUT/bin/"
 cp -a "$BUILD/obj/dosbox-x/install/usr/share/dosbox-x" "$OUT/share/"
+# crt-lottes-flat, wine-pogue's default look: crt-lottes-fast (public domain) without its screen curve and rounded,
+# darkened corners, which hid text at the edges of the screen; its scanlines, shadow mask and glow are kept
+sed -e '/^#define CRTS_WARP 1$/d' -e '1a // crt-lottes-flat: crt-lottes-fast without the screen warp (CRTS_WARP), for wine-pogue' \
+    "$OUT/share/dosbox-x/glshaders/crt-lottes-fast.glsl" > "$OUT/share/dosbox-x/glshaders/crt-lottes-flat.glsl"
+grep -q 'CRTS_WARP 1' "$OUT/share/dosbox-x/glshaders/crt-lottes-flat.glsl" && die "crt-lottes-flat still warps"
 # left out: the fonts for TrueType output (not built) and for Japanese and Chinese DOS (PC-98, DOS/V: wine-pogue
 # runs an S3 VGA PC), the menu translations (the menu is hidden full screen) and the reference documents
 (cd "$OUT/share/dosbox-x" && rm -rf SarasaGothicFixed.ttf Nouveau_IBM.ttf wqy_*.bdf FREECG98.BMP languages CHANGELOG \
