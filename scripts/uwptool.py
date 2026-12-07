@@ -264,18 +264,21 @@ def matched_frameworks(package_dir, store):
 # Framework packages with public downloads from Microsoft: name -> {architecture: (version, URL, file inside it or None,
 # SHA-256 of the .appx)}. The VC++ runtimes 140 come from winget's dependency bundle on GitHub, VCLibs 120 (Windows 8.1
 # apps) from the Win10_LTSC_VP9_Installer repository, which keeps Microsoft's own signed packages (pinned to a commit),
-# the others from Microsoft's NuGet packages on nuget.org; only the .appx is read out of the archives (HTTP range
-# requests), not the whole archive. x86 apps need the x86 packages.
+# VCLibs 110 (Windows 8 apps) from archive.org's copies of Microsoft's packages, the others from Microsoft's NuGet
+# packages on nuget.org; only the .appx is read out of the archives (HTTP range requests), not the whole archive.
+# x86 apps need the x86 packages. scripts/check-downloads.sh checks every one.
 WINGET_DEPS = "https://github.com/microsoft/winget-cli/releases/download/v1.29.380/DesktopAppInstaller_Dependencies.zip"
 NUGET = "https://api.nuget.org/v3-flatcontainer/"
 LTSC_REPO = "https://raw.githubusercontent.com/M1k3G0/Win10_LTSC_VP9_Installer/1e9dc2df28527df2de01786148690966e0596799/"
-APPXBOX = "https://appxbox.dankassassin368.com/download/"
+ARCHIVE_ORG = "https://archive.org/download/"
 FRAMEWORK_DOWNLOADS = {
-    "Microsoft.VCLibs.110.00": {   # Windows 8 apps (APPXBox keeps Microsoft's signed package; the hash is checked)
-        "x64": ("11.0.51106.1", APPXBOX + "11PUPp1mR5MhpI2w5qMbGd5aipGKei5-a/Microsoft.VCLibs.110.00_11.0.51106.1_x64__8wekyb3d8bbwe.Appx",
-                None, "b3383e6543e9ad90968143347f2ec5cb7b1e24acdd1c797af4a1ba98df98ae85"),
-        "x86": ("11.0.51106.1", APPXBOX + "1HXS6lngJvNCuCYm6AH3DoQdUYWkaWxSB/Microsoft.VCLibs.110.00_11.0.51106.1_x86__8wekyb3d8bbwe.Appx",
-                None, "22d49fa295486e0955a305bea65cfa4ff5d154d296878a1c577ec5507b602c9c"),
+    "Microsoft.VCLibs.110.00": {   # Windows 8 apps: Microsoft's signed packages kept on archive.org (the hash is checked)
+        "x64": ("11.0.51106.1", ARCHIVE_ORG + "microsoft.-vclibs.-110.00-11.0.51106.1-x-64-8wekyb-3d-8bbwe_202305/"
+                "Microsoft.VCLibs.110.00_11.0.51106.1_x64__8wekyb3d8bbwe.zip",
+                "Microsoft.VCLibs.110.00_11.0.51106.1_x64__8wekyb3d8bbwe.Appx",
+                "b3383e6543e9ad90968143347f2ec5cb7b1e24acdd1c797af4a1ba98df98ae85"),
+        "x86": ("11.0.51106.1", ARCHIVE_ORG + "VCLibs/VCLibs.zip", "VClibs/Visual C++ 2012 VCLibs 110 x86.appx",
+                "22d49fa295486e0955a305bea65cfa4ff5d154d296878a1c577ec5507b602c9c"),
     },
     "Microsoft.VCLibs.120.00": {
         "x64": ("12.0.21005.1", LTSC_REPO + "Microsoft.VCLibs.120.00_12.0.21005.1_x64__8wekyb3d8bbwe.appx", None,
