@@ -6,7 +6,7 @@
 
 Run **UWP (Microsoft Store) apps and games** on Linux with a patched Wine 12.
 
-<p align="center"><img src=".github/winrt-methods.svg" width="800" alt="19,043 of 33,757 Windows Runtime methods implemented (56.4%), by Wine DLL, written in Wine's C, no Microsoft DLLs"></p>
+<p align="center"><img src=".github/winrt-methods.svg" width="800" alt="19,073 of 33,757 Windows Runtime methods implemented (56.5%), by Wine DLL, written in Wine's C, no Microsoft DLLs"></p>
 
 UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplication`, get a `CoreWindow`, and read their identity, storage, licence and sign-in from WinRT classes that Wine 12.0 mostly lacks. This project adds the missing pieces, without touching the app's files:
 
@@ -48,11 +48,12 @@ UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplica
 | ✅ | Forza Motorsport 7 (`Microsoft.ApolloBaseGame`) | Playable. |
 | ✅ | Microsoft Solitaire Collection (`Microsoft.MicrosoftSolitaireCollection`) | Playable. |
 | ✅ | Project Spark (`Microsoft.Dakota`) | Playable. |
-| ⚠️ | Windows Calculator (`Microsoft.WindowsCalculator`) | Works. Not yet stable. |
+| ⚠️ | Windows Calculator (`Microsoft.WindowsCalculator`) | Works, with Standard, Scientific, date calculation, currency converter, memory and history. Not yet stable. |
 | ⚠️ | Paint 3D (`Microsoft.MSPaint`) | Opens and draws its interface, canvas and text tool. Not yet stable. |
 | ❌ | Microsoft Jigsaw (`Microsoft.MicrosoftJigsaw`) | Settings, awards and statistics, and game tiles with their captions show. Not yet playable. |
-| ❌ | Media Player (`Microsoft.ZuneMusic`) | Starts but doesn't display anything. Not yet usable. |
-| ❌ | Weather (`Microsoft.BingWeather`) | Starts but doesn't display anything. Not yet usable. |
+| ⚠️ | Windows Camera (`Microsoft.WindowsCamera`) | Shows the live preview, switches between photo and video, takes photos and records video. Not yet stable. |
+| ⚠️ | Media Player (`Microsoft.ZuneMusic`) | Shows its interface, home page and navigation pane. Not yet stable. |
+| ⚠️ | Weather (`Microsoft.BingWeather`) | Shows its navigation pane, command bar and MSN forecast page. Not yet stable. |
 
 Other native C++ UWP apps may work; many will need WinRT classes this project doesn't have yet. XAML apps (built with `Windows.UI.Xaml` pages and markup) have partial support: simple ones start and work, real Store apps will often still stop or look wrong; see [XAML apps](#xaml-apps). Reports and patches are welcome.
 
@@ -93,7 +94,7 @@ mkdir -p ~/.config/heroic/tools/wine
 tar -xJf wine-pogue-runner-x86_64.tar.xz -C ~/.config/heroic/tools/wine             # Heroic
 ```
 
-The archive holds one folder, `wine-<version>` (for example `wine-12.0-rc1-pogue13`), which is the name Lutris and Heroic list it under; restart the launcher so it lists the new version. Step by step:
+The archive holds one folder, `wine-<version>` (for example `wine-12.0-rc1-pogue14`), which is the name Lutris and Heroic list it under; restart the launcher so it lists the new version. Step by step:
 
 **Lutris**
 
@@ -294,14 +295,14 @@ For maintainers. After building (see above) and committing, with GE-Proton 11-16
 ```bash
 scripts/build-wine.sh
 scripts/package-release.sh
-gh release create 12.0-rc1-pogue13 --title wine-12.0-rc1-pogue13 dist/wine-pogue-x86_64.tar.xz dist/wine-pogue-x86_64.tar.xz.sha256 \
+gh release create 12.0-rc1-pogue14 --title wine-12.0-rc1-pogue14 dist/wine-pogue-x86_64.tar.xz dist/wine-pogue-x86_64.tar.xz.sha256 \
     dist/wine-pogue-runner-x86_64.tar.xz dist/wine-pogue-runner-x86_64.tar.xz.sha256 \
     dist/wine-pogue-runner-gecko-x86_64.tar.xz dist/wine-pogue-runner-gecko-x86_64.tar.xz.sha256 \
     dist/wine-pogue-runner-64only-x86_64.tar.xz dist/wine-pogue-runner-64only-x86_64.tar.xz.sha256 \
     dist/wine-uwp-*.tar.xz dist/wine-uwp-*.tar.xz.sha256 --notes-file dist/NOTES.md
 ```
 
-**Version numbers** look like `12.0-rc1-pogue13`: the Wine tag the patches are based on without its `wine-` (`WINE_TAG`, release candidates included: `12.0-rc1`, later `12.0`), then wine-pogue's own version, a whole number that keeps counting when Wine changes (wine-pogue was wine-uwp until `11.23-uwp12`, and kept its count). Raise `POGUE_VERSION` in `scripts/common.sh` by one for each GitHub release and change `WINE_TAG` when moving to a newer Wine; `RELEASE_VERSION` is made from the two. `build-wine.sh` tags its source checkout so that `wine --version` reports `wine-12.0-rc1-pogue13`, and `package-release.sh` refuses a build whose version doesn't match. The download keeps the same file name, `wine-pogue-x86_64.tar.xz`, in every release, and so do the runners'. While `OLD_ASSET_NAMES=1` in `scripts/common.sh`, `package-release.sh` also writes every archive under its old `wine-uwp-` name, so older copies of Pogue find their update.
+**Version numbers** look like `12.0-rc1-pogue14`: the Wine tag the patches are based on without its `wine-` (`WINE_TAG`, release candidates included: `12.0-rc1`, later `12.0`), then wine-pogue's own version, a whole number that keeps counting when Wine changes (wine-pogue was wine-uwp until `11.23-uwp12`, and kept its count). Raise `POGUE_VERSION` in `scripts/common.sh` by one for each GitHub release and change `WINE_TAG` when moving to a newer Wine; `RELEASE_VERSION` is made from the two. `build-wine.sh` tags its source checkout so that `wine --version` reports `wine-12.0-rc1-pogue14`, and `package-release.sh` refuses a build whose version doesn't match. The download keeps the same file name, `wine-pogue-x86_64.tar.xz`, in every release, and so do the runners'. While `OLD_ASSET_NAMES=1` in `scripts/common.sh`, `package-release.sh` also writes every archive under its old `wine-uwp-` name, so older copies of Pogue find their update.
 
 The archive contains the Wine install tree, DXVK's `dxgi.dll`, `d3d11.dll` and `d3d10core.dll` (D3D11 games and XAML's Direct2D drawing need them with that dxgi), the four component DLLs (`d3d12.dll`, `d3d12core.dll`, `wintypes.dll`, `windows.storage.dll`), the licence texts, `SOURCE.txt` (where to get every part's source) and a copy of `patches/`, `docker/` and `scripts/` (the recipe that built it). All archives are stripped (the Linux libraries' unneeded symbols, the Windows DLLs' debug information). `wine-pogue-runner-x86_64.tar.xz` is the runner for other launchers (`scripts/make-runner.sh`): one folder, `wine-<version>` (`RUNNER_NAME` in `scripts/common.sh`), with DXVK and vkd3d-proton in Wine's own DLL folders and `share/wine/uwp` (the apps' defaults and the framework helper). The script refuses to run with uncommitted changes in those folders.
 
