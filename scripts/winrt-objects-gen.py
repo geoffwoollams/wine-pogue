@@ -119,6 +119,9 @@ DEFAULTS = {
         'RequestedProperties': 'Windows.Foundation.Collections.PropertySet', 'Kind': '3'},
     'Windows.System.Diagnostics.Telemetry.PlatformTelemetryRegistrationSettings': {'StorageSize': '8388608'},
     'Windows.Devices.WiFiDirect.WiFiDirectConnectionParameters': {'GroupOwnerIntent': '14'},
+    'Windows.Media.Casting.CastingDevicePicker': {
+        'Filter': 'Windows.Media.Casting.CastingDevicePickerFilter',
+        'Appearance': 'Windows.Devices.Enumeration.DevicePickerAppearance'},
     'Windows.Media.Core.DataCue': {'Properties': 'Windows.Foundation.Collections.PropertySet'},
     'Windows.Media.Core.TimedTextRegion': {'DisplayAlignment': '2'},
     'Windows.Media.Core.TimedTextStyle': {
@@ -149,7 +152,8 @@ INTERNAL = {'Windows.Media.Capture.CameraCaptureUIPhotoCaptureSettings',
             'Windows.Media.Effects.VideoTransformSphericalProjection',
             'Windows.Media.Devices.Core.FrameExposureControl', 'Windows.Media.Devices.Core.FrameExposureCompensationControl',
             'Windows.Media.Devices.Core.FrameIsoSpeedControl', 'Windows.Media.Devices.Core.FrameFocusControl',
-            'Windows.Media.Devices.Core.FrameFlashControl'}
+            'Windows.Media.Devices.Core.FrameFlashControl',
+            'Windows.Media.Casting.CastingDevicePickerFilter', 'Windows.Devices.Enumeration.DevicePickerAppearance'}
 
 # interfaces a class lists that its objects leave out (Windows' DnssdRegistrationResult doesn't answer IStringable)
 DROP_IFACES = {
@@ -181,6 +185,14 @@ class ObjGen(xgen.Gen):
             for m in re.finditer(r'namespace\s+([\w.]+)\s*\{|runtimeclass\s+(\w+)\s*[;\n]', idl[idl.index(MARKER):]):
                 if m.group(1): ns = m.group(1)
                 else: self.registered.discard(ns + '.' + m.group(2))
+        # classes another DLL's classes.idl now declares (moved there from here) are that DLL's, whatever the prefix says
+        import glob
+        for path in glob.glob(os.path.join(tree, 'dlls', '*', 'classes.idl')):
+            if os.path.basename(os.path.dirname(path)) == 'twinapi.appcore': continue
+            ns = None
+            for m in re.finditer(r'namespace\s+([\w.]+)\s*\{|runtimeclass\s+(\w+)', open(path).read()):
+                if m.group(1): ns = m.group(1)
+                elif ns: self.registered.add(ns + '.' + m.group(2))
 
     def default_constructible(self, idx):
         for v in self.w.attr((0x02, idx + 1), 'ActivatableAttribute'):
@@ -204,6 +216,21 @@ class ObjGen(xgen.Gen):
                 total = (total + min(s, 8) - 1) // min(s, 8) * min(s, 8) + s   # aligned to the field (at most 8)
             return (total + 7) // 8 * 8
         return None
+
+    def object_vector(self, t):
+        """the C names of IIterable, IIterator, IVector and IVectorView of T for an IVector<T> of objects, else None"""
+        from winmd2idl import Type
+        if t.kind != 'generic' or t.name != 'Windows.Foundation.Collections.IVector`1' or len(t.args) != 1: return None
+        a = t.args[0]
+        if a.kind != 'named' or self.kind_of(a.name) not in ('runtimeclass', 'interface'): return None
+        names = []
+        for g in ('IIterable`1', 'IIterator`1', 'IVector`1', 'IVectorView`1'):
+            try: u = self.piid(Type('generic', 'Windows.Foundation.Collections.' + g, [a]))
+            except KeyError: return None
+            c = 'gen_PIID_%s' % u.replace('-', '_')
+            self.guids[c] = u
+            names.append(c)
+        return tuple(names)
 
     def prop_kind(self, t):
         if t.kind == 'prim' and t.name == 'HSTRING': return 'STR'
@@ -314,6 +341,24 @@ class ObjGen(xgen.Gen):
                            all(a.kind == 'prim' and a.name == 'HSTRING' for a in t.args):
                             auto = 'Windows.Foundation.Collections.StringMap'
                         elif full.startswith(NULL_COLLECTIONS): pass   # read back as null, as on Windows
+                        elif self.object_vector(t):
+                            # an empty IVector of objects, made the first time it is read
+                            # (CastingDevicePickerFilter.SupportedCastingSources)
+                            if prop not in props: props[prop] = (len(props), 'OBJ', self.ctype(t))
+                            if props[prop][1] == 'OBJ':
+                                iids = self.object_vector(t)
+                                class_bodies.append(
+                                    '%s\n{\n    static const struct vector_iids iids = { &%s, &%s, &%s, &%s };\n'
+                                    '    IInspectable **slot = &GEN_OBJECT( iface )->values[%d].object, *vector;\n'
+                                    '    HRESULT hr;\n\n    TRACE( "iface %%p\\n", iface );\n    if (!result) return E_POINTER;\n'
+                                    '    if (!*slot)\n    {\n'
+                                    '        if (FAILED(hr = object_vector_create( &iids, (void **)&vector ))) return hr;\n'
+                                    '        if (InterlockedCompareExchangePointer( (void **)slot, vector, NULL )) IInspectable_Release( vector );\n'
+                                    '    }\n    IInspectable_AddRef( (*result = *slot) );\n    return S_OK;\n}\n'
+                                    % ((sig,) + iids + (props[prop][0],)))
+                                real += 1
+                                continue
+                            kind = None
                         else: kind = None
                     if kind is None:
                         class_bodies.append(stub)
@@ -450,6 +495,8 @@ extern HRESULT background_download_create( IInspectable *uri, IInspectable *file
 extern HRESULT background_current_downloads( IInspectable **result );
 extern HRESULT secondary_tiles_none( IInspectable **result );   /* launcher.c */
 extern HRESULT camera_capture_file( void *iface, INT32 mode, IInspectable **result );   /* camera_capture_ui.c */
+struct vector_iids { const GUID *iterable, *iterator, *vector, *view; };
+extern HRESULT object_vector_create( const struct vector_iids *iids, void **out );   /* vector.c */
 
 #include "wine/debug.h"
 

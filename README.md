@@ -51,7 +51,7 @@ UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplica
 | ⚠️ | Paint 3D (`Microsoft.MSPaint`) | Draws with its brushes, places 2D and 3D shapes and stickers, lists its textures and effect filters, and opens and saves images. The text tool places its box in the wrong spot. Not yet stable. |
 | ❌ | Microsoft Jigsaw (`Microsoft.MicrosoftJigsaw`) | Starts to its main page; Classic Jigsaw lists its puzzle packs, opens a pack, shows a puzzle's difficulty choice and makes custom puzzles from the camera or a photo. The game page opens to its loading screen, which doesn't finish yet. Not yet playable. |
 | ⚠️ | Windows Camera (`Microsoft.WindowsCamera`) | Shows the live preview, switches between photo and video, takes photos and records video. Not yet stable. |
-| ⚠️ | Media Player (`Microsoft.ZuneMusic`) | Shows its interface, home page and navigation pane. Not yet stable. |
+| ⚠️ | Media Player (`Microsoft.ZuneMusic`) | Plays a video or audio file it is opened with, with its transport controls; the seek bar and time don't follow the playback yet. Its library pages show, but aren't tested much. |
 | ⚠️ | Weather (`Microsoft.BingWeather`) | Shows its navigation pane, command bar and MSN forecast page. Not yet stable. |
 
 Other native C++ UWP apps may work; many will need WinRT classes this project doesn't have yet. XAML apps (built with `Windows.UI.Xaml` pages and markup) have partial support: simple ones start and work, real Store apps will often still stop or look wrong; see [XAML apps](#xaml-apps). Reports and patches are welcome.
