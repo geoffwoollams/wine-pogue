@@ -8,11 +8,13 @@
 #   share/dosbox-x/         its shaders (CRT looks), languages and drive Z files: winevdm points XDG_DATA_HOME at share/
 #   soundfonts/             GeneralUser GS, the General MIDI sounds for FluidSynth
 #   LICENSES/               DOSBox-X's, FluidSynth's and GeneralUser GS's licences
+#   FEATURES                what wine-pogue's patches (patches/dosbox-x/) add, which winevdm looks for
 #
 # Usage: scripts/build-dosbox-x.sh
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
 command -v docker >/dev/null || die "docker is required"
+command -v patch >/dev/null || die "patch is required"
 
 SRC="$BUILD/src"
 OUT="$BUILD/dosbox-x"
@@ -46,6 +48,20 @@ fi
 fetch "$SOUNDFONT_URL" "$SOUNDFONT_FILE" "$SOUNDFONT_SHA256"
 fetch "$SOUNDFONT_LICENSE_URL" "$SOUNDFONT_FILE.LICENSE.txt" "$SOUNDFONT_LICENSE_SHA256"
 
+# wine-pogue's changes (patches/dosbox-x/*.patch, applied in order) go on a copy of the source, which the build
+# runs in, so the clone stays clean; new or changed patches start the build over
+PATCH_SUM=$(cat "$REPO"/patches/dosbox-x/*.patch 2>/dev/null | sha256sum | cut -d' ' -f1)
+if [ ! -f "$BUILD/obj/dosbox-x/tree/configure.ac" ] || [ "$(cat "$BUILD/obj/dosbox-x/patches.sha256" 2>/dev/null)" != "$PATCH_SUM" ]; then
+    info "Copying the DOSBox-X source and applying wine-pogue's patches"
+    rm -rf "$BUILD/obj/dosbox-x/tree" && mkdir -p "$BUILD/obj/dosbox-x/tree"
+    cp -a "$SRC/dosbox-x/." "$BUILD/obj/dosbox-x/tree/" && rm -rf "$BUILD/obj/dosbox-x/tree/.git"
+    for p in "$REPO"/patches/dosbox-x/*.patch; do
+        [ -f "$p" ] || continue
+        patch -s -p1 -N -d "$BUILD/obj/dosbox-x/tree" < "$p" || die "$(basename "$p") does not apply to DOSBox-X $DOSBOX_X_COMMIT"
+    done
+    echo "$PATCH_SUM" > "$BUILD/obj/dosbox-x/patches.sha256"
+fi
+
 info "Building the build container"
 docker build -q -t wine-pogue-dosbox-x-build -f "$REPO/docker/Dockerfile.dosbox-x" "$REPO/docker" >/dev/null
 
@@ -74,10 +90,7 @@ docker run --rm -u "$(id -u):$(id -g)" -v "$BUILD:/build" -e FLUIDSYNTH_VERSION=
     ln -sf /usr/lib/x86_64-linux-gnu/libpng16.a $deps/lib/libpng.a
     ln -sf /usr/lib/x86_64-linux-gnu/libz.a $deps/lib/libz.a
 
-    # DOSBox-X builds in its source tree: copy it, so the clone stays clean
-    if [ ! -f $obj/tree/configure.ac ]; then
-        mkdir -p $obj/tree && cp -a /build/src/dosbox-x/. $obj/tree/ && rm -rf $obj/tree/.git
-    fi
+    # DOSBox-X builds in its source tree: the patched copy made above
     cd $obj/tree
     [ -x configure ] || ./autogen.sh
 
@@ -120,6 +133,8 @@ grep -q 'CRTS_WARP 1' "$OUT/share/dosbox-x/glshaders/crt-lottes-flat.glsl" && di
 (cd "$OUT/share/dosbox-x" && rm -rf SarasaGothicFixed.ttf Nouveau_IBM.ttf wqy_*.bdf FREECG98.BMP languages CHANGELOG \
     dosbox-x.reference.conf dosbox-x.reference.full.conf)
 cp "$SRC/dl/$SOUNDFONT_FILE" "$OUT/soundfonts/"
+# what wine-pogue's patches add, for winevdm: "embed", drawing inside winevdm's window (patches/dosbox-x/0001)
+echo embed > "$OUT/FEATURES"
 cp "$SRC/dosbox-x/COPYING" "$OUT/LICENSES/DOSBox-X.txt"
 cp "$SRC/fluidsynth-$FLUIDSYNTH_VERSION/LICENSE" "$OUT/LICENSES/FluidSynth.txt"
 cp "$SRC/dl/$SOUNDFONT_FILE.LICENSE.txt" "$OUT/LICENSES/GeneralUser-GS.txt"
