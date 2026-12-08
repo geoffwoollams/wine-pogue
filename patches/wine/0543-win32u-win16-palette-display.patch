@@ -1,0 +1,647 @@
+Subject: win32u: A 256-colour palette display for Windows 3.x programs
+
+Windows 3.x games were written for a 256-colour palette display. Wine reports
+a 32-bit display without a palette, so games that ask for 256 colours refuse
+to run or show wrong colours, and palette animation (AnimatePalette on
+PC_RESERVED entries: colour cycling, fades) changes nothing on the screen.
+
+A Windows 3.x program's process (user.exe16 loaded) now sees an 8-bit display
+with a 256-entry system palette (BITSPIXEL 8, SIZEPALETTE 256, NUMCOLORS 20,
+RC_PALETTE). Realizing a palette in the foreground places its colours in the
+system palette's free entries (each PC_RESERVED one in its own), in the
+background maps them to the nearest; AnimatePalette, SetSystemPaletteUse and
+GetSystemPaletteEntries work on it. The program's window surfaces and 8-bit
+compatible bitmaps hold system palette indices and share the system palette as
+their colour table, so blits between them copy indices, PALETTEINDEX colours
+draw the entry their palette was realized in, and the driver shows the
+surfaces through the palette: winex11 converts them when flushing, and every
+surface is shown again when the palette changes.
+
+WINE_256COLORS=0 turns it off, WINE_256COLORS=1 gives any program the palette
+display (256-colour Windows 95 games).
+
+diff --git a/include/wine/gdi_driver.h b/include/wine/gdi_driver.h
+--- a/include/wine/gdi_driver.h
++++ b/include/wine/gdi_driver.h
+@@ -310,6 +310,7 @@
+                     const BITMAPINFO *color_info, const void *color_bits, BOOL shape_changed,
+                     const BITMAPINFO *shape_info, const void *shape_bits );
+     void  (*destroy)( struct window_surface *surface );
++    BOOL  indexed_color; /* flush shows 8-bit colour bits through their colour table (Windows 3.x palette display) */
+ };
+ 
+ struct window_surface
+diff --git a/dlls/win32u/palette.c b/dlls/win32u/palette.c
+--- a/dlls/win32u/palette.c
++++ b/dlls/win32u/palette.c
+@@ -42,6 +42,8 @@
+     WORD                  version;    /* palette version */
+     WORD                  count;      /* count of palette entries */
+     PALETTEENTRY         *entries;
++    BYTE                 *system_index; /* Windows 3.x palette display: the system palette entry of each entry */
++    UINT                  system_count; /* entries in system_index */
+ } PALETTEOBJ;
+ 
+ static INT PALETTE_GetObject( HGDIOBJ handle, INT count, LPVOID buffer );
+@@ -60,6 +62,197 @@
+ static HPALETTE hPrimaryPalette = 0; /* used for WM_PALETTECHANGED */
+ static HPALETTE hLastRealizedPalette = 0; /* UnrealizeObject() needs it */
+ 
++/* Windows 3.x programs see the 256-colour palette display they were written for: an 8-bit screen whose
++ * system palette realized palettes are placed in, so that palette animation changes what is shown.
++ * Their window surfaces and 8-bit compatible bitmaps hold system palette indices, and share this colour
++ * table; the driver shows them through it. */
++RGBQUAD system_palette_colors[256];
++static BYTE system_palette_use[256];  /* what each entry holds */
++enum { SYSPAL_FREE, SYSPAL_STATIC_ENTRY, SYSPAL_COLOR, SYSPAL_RESERVED };
++static pthread_mutex_t system_palette_lock = PTHREAD_MUTEX_INITIALIZER;
++static int emulate_palette = -1;
++
++static void set_static_entries(void)
++{
++    const RGBQUAD *defaults = get_default_color_table( 8 );
++    UINT i, count = SystemPaletteUse == SYSPAL_STATIC ? 10 : 1;
++
++    for (i = 0; i < 10; i++)
++    {
++        if (i < count)
++        {
++            system_palette_colors[i] = defaults[i];
++            system_palette_colors[255 - i] = defaults[255 - i];
++            system_palette_use[i] = system_palette_use[255 - i] = SYSPAL_STATIC_ENTRY;
++        }
++        else if (system_palette_use[i] == SYSPAL_STATIC_ENTRY)
++            system_palette_use[i] = system_palette_use[255 - i] = SYSPAL_FREE;
++    }
++}
++
++/* whether this process is shown on a palette display: Windows 3.x programs' are, unless WINE_256COLORS=0;
++ * WINE_256COLORS=1 gives one to any program (256-colour Windows 95 games) */
++BOOL palette_emulation(void)
++{
++    static int setting = -2;
++
++    if (emulate_palette == -1)
++    {
++        const char *env;
++        BOOL on;
++
++        if (setting == -2) setting = (env = getenv( "WINE_256COLORS" )) && (*env == '0' || *env == '1') ? *env - '0' : -1;
++        if (setting != -1) on = setting;
++        else if (!thunk_lock_callback) return FALSE; /* not a Windows 3.x program, or user.exe16 isn't loaded yet */
++        else on = TRUE;
++        if (on)
++        {
++            pthread_mutex_lock( &system_palette_lock );
++            /* the free entries start as the default 8-bit colour table, as the compatible bitmaps' */
++            memcpy( system_palette_colors, get_default_color_table( 8 ), sizeof(system_palette_colors) );
++            set_static_entries();
++            pthread_mutex_unlock( &system_palette_lock );
++        }
++        emulate_palette = on;
++        TRACE( "256-colour palette display %s\n", emulate_palette ? "on" : "off" );
++    }
++    return emulate_palette;
++}
++
++static BOOL is_palette_display( HDC hdc )
++{
++    return palette_emulation() && NtGdiGetDeviceCaps( hdc, TECHNOLOGY ) == DT_RASDISPLAY;
++}
++
++static UINT color_distance( const RGBQUAD *quad, BYTE r, BYTE g, BYTE b )
++{
++    int dr = quad->rgbRed - r, dg = quad->rgbGreen - g, db = quad->rgbBlue - b;
++    return dr * dr + dg * dg + db * db;
++}
++
++static BYTE nearest_system_entry( BYTE r, BYTE g, BYTE b )
++{
++    UINT i, best = 0, best_dist = ~0u, dist;
++
++    for (i = 0; i < 256 && best_dist; i++)
++    {
++        if ((dist = color_distance( &system_palette_colors[i], r, g, b )) < best_dist)
++        {
++            best = i;
++            best_dist = dist;
++        }
++    }
++    return best;
++}
++
++COLORREF palette_nearest_system_color( COLORREF color )
++{
++    const RGBQUAD *quad;
++
++    pthread_mutex_lock( &system_palette_lock );
++    quad = &system_palette_colors[nearest_system_entry( GetRValue(color), GetGValue(color), GetBValue(color) )];
++    color = RGB( quad->rgbRed, quad->rgbGreen, quad->rgbBlue );
++    pthread_mutex_unlock( &system_palette_lock );
++    return color;
++}
++
++/* the system palette entry a realized palette's entry was placed in */
++BOOL palette_get_system_index( HPALETTE hpal, UINT index, BYTE *system_index )
++{
++    PALETTEOBJ *palette;
++    BOOL ret = FALSE;
++
++    if (!hpal || !(palette = GDI_GetObjPtr( hpal, NTGDI_OBJ_PAL ))) return FALSE;
++    if (palette->system_index && index < palette->system_count)
++    {
++        *system_index = palette->system_index[index];
++        ret = TRUE;
++    }
++    GDI_ReleaseObj( hpal );
++    return ret;
++}
++
++static BOOL set_system_entry( UINT index, const PALETTEENTRY *entry )
++{
++    RGBQUAD *quad = &system_palette_colors[index];
++
++    if (quad->rgbRed == entry->peRed && quad->rgbGreen == entry->peGreen && quad->rgbBlue == entry->peBlue)
++        return FALSE;
++    quad->rgbRed = entry->peRed;
++    quad->rgbGreen = entry->peGreen;
++    quad->rgbBlue = entry->peBlue;
++    quad->rgbReserved = 0;
++    return TRUE;
++}
++
++/* place a logical palette in the system palette: in the foreground its colours take the free entries (each
++ * PC_RESERVED one its own, for animation), in the background they map to the nearest entries */
++static UINT realize_emulated_palette( HPALETTE hpal, BOOL foreground )
++{
++    PALETTEOBJ *palette;
++    UINT i, j, changed = 0, first = SystemPaletteUse == SYSPAL_STATIC ? 10 : 1, next = first;
++    BYTE *map;
++
++    if (!(palette = GDI_GetObjPtr( hpal, NTGDI_OBJ_PAL ))) return 0;
++    if (!(map = malloc( max( palette->count, 1 ) )))
++    {
++        GDI_ReleaseObj( hpal );
++        return 0;
++    }
++
++    pthread_mutex_lock( &system_palette_lock );
++    if (foreground)
++    {
++        for (i = 0; i < 256; i++)
++            if (system_palette_use[i] != SYSPAL_STATIC_ENTRY) system_palette_use[i] = SYSPAL_FREE;
++    }
++    for (i = 0; i < palette->count; i++)
++    {
++        const PALETTEENTRY *entry = &palette->entries[i];
++
++        if (entry->peFlags & PC_EXPLICIT)
++        {
++            map[i] = entry->peRed; /* the low byte of the low word is the system palette index */
++            continue;
++        }
++        if (foreground && !(entry->peFlags & (PC_RESERVED | PC_NOCOLLAPSE)))
++        {
++            for (j = 0; j < 256; j++)
++            {
++                if (system_palette_use[j] != SYSPAL_STATIC_ENTRY && system_palette_use[j] != SYSPAL_COLOR) continue;
++                if (!color_distance( &system_palette_colors[j], entry->peRed, entry->peGreen, entry->peBlue )) break;
++            }
++            if (j < 256)
++            {
++                map[i] = j;
++                continue;
++            }
++        }
++        if (foreground)
++        {
++            while (next < 256 && system_palette_use[next] != SYSPAL_FREE) next++;
++            if (next < 256)
++            {
++                if (set_system_entry( next, entry )) changed++;
++                system_palette_use[next] = (entry->peFlags & PC_RESERVED) ? SYSPAL_RESERVED : SYSPAL_COLOR;
++                map[i] = next++;
++                continue;
++            }
++        }
++        map[i] = nearest_system_entry( entry->peRed, entry->peGreen, entry->peBlue );
++    }
++    pthread_mutex_unlock( &system_palette_lock );
++
++    free( palette->system_index );
++    palette->system_index = map;
++    palette->system_count = palette->count;
++    GDI_ReleaseObj( hpal );
++
++    TRACE( "%p %s: %u system palette entries changed\n", hpal, foreground ? "foreground" : "background", changed );
++    if (changed) refresh_palette_surfaces();
++    return changed;
++}
++
+ 
+ /***********************************************************************
+  *           PALETTE_Init
+@@ -102,7 +295,7 @@
+     if (!palette) return 0;
+     TRACE( "entries=%u\n", count );
+ 
+-    if (!(palettePtr = malloc( sizeof(*palettePtr) ))) return 0;
++    if (!(palettePtr = calloc( 1, sizeof(*palettePtr) ))) return 0;
+     palettePtr->unrealize = NULL;
+     palettePtr->version = palette->palVersion;
+     palettePtr->count   = count;
+@@ -252,7 +445,7 @@
+     if( hPal != GetStockObject(DEFAULT_PALETTE) )
+     {
+         PALETTEOBJ * palPtr;
+-        UINT pal_entries;
++        UINT pal_entries, first = StartIndex;
+         const PALETTEENTRY *pptr = PaletteColors;
+ 
+         palPtr = GDI_GetObjPtr( hPal, NTGDI_OBJ_PAL );
+@@ -279,6 +472,24 @@
+             TRACE("Not animating entry %d -- not PC_RESERVED\n", StartIndex);
+           }
+         }
++        if (palette_emulation() && palPtr->system_index)
++        {
++            BOOL changed = FALSE;
++            UINT i;
++
++            /* the realized palette's PC_RESERVED entries change on the screen at once */
++            pthread_mutex_lock( &system_palette_lock );
++            for (i = first; i < NumEntries && i < palPtr->system_count; i++)
++            {
++                BYTE index = palPtr->system_index[i];
++                if (!(palPtr->entries[i].peFlags & PC_RESERVED) || system_palette_use[index] != SYSPAL_RESERVED) continue;
++                if (set_system_entry( index, &palPtr->entries[i] )) changed = TRUE;
++            }
++            pthread_mutex_unlock( &system_palette_lock );
++            GDI_ReleaseObj( hPal );
++            if (changed) refresh_palette_surfaces();
++            return TRUE;
++        }
+         GDI_ReleaseObj( hPal );
+         /* FIXME: check for palette selected in active window */
+     }
+@@ -308,6 +519,13 @@
+         case SYSPAL_NOSTATIC256:        /* WINVER >= 0x0500 */
+         case SYSPAL_STATIC:
+             SystemPaletteUse = use;
++            if (palette_emulation() && old != use)
++            {
++                pthread_mutex_lock( &system_palette_lock );
++                set_static_entries();
++                pthread_mutex_unlock( &system_palette_lock );
++                refresh_palette_surfaces();
++            }
+             return old;
+         default:
+             return SYSPAL_ERROR;
+@@ -333,6 +551,25 @@
+ 
+     TRACE( "hdc=%p,start=%i,count=%i\n", hdc, start, count );
+ 
++    if (is_palette_display( hdc ))
++    {
++        UINT i;
++
++        if (!entries) return 256;
++        if (start >= 256) return 0;
++        count = min( count, 256 - start );
++        pthread_mutex_lock( &system_palette_lock );
++        for (i = 0; i < count; i++)
++        {
++            entries[i].peRed = system_palette_colors[start + i].rgbRed;
++            entries[i].peGreen = system_palette_colors[start + i].rgbGreen;
++            entries[i].peBlue = system_palette_colors[start + i].rgbBlue;
++            entries[i].peFlags = 0;
++        }
++        pthread_mutex_unlock( &system_palette_lock );
++        return count;
++    }
++
+     if ((dc = get_dc_ptr( hdc )))
+     {
+         PHYSDEV physdev = GET_DC_PHYSDEV( dc, pGetSystemPaletteEntries );
+@@ -418,6 +655,8 @@
+         }
+         color = RGB( entry.peRed, entry.peGreen, entry.peBlue );
+     }
++    if (palette_emulation() && NtGdiGetDeviceCaps( dev->hdc, TECHNOLOGY ) == DT_RASDISPLAY)
++        return palette_nearest_system_color( color & 0x00ffffff );
+     return color & 0x00ffffff;
+ }
+ 
+@@ -497,6 +736,7 @@
+ 
+     PALETTE_UnrealizeObject( handle );
+     if (!(obj = free_gdi_handle( handle ))) return FALSE;
++    free( obj->system_index );
+     free( obj->entries );
+     free( obj );
+     return TRUE;
+@@ -555,7 +795,17 @@
+ 
+     /* FIXME: move primary palette handling from user32 */
+ 
+-    if( dc->hPalette == GetStockObject( DEFAULT_PALETTE ))
++    if (dc->hPalette != GetStockObject( DEFAULT_PALETTE ) && is_palette_display( hdc ))
++    {
++        HPALETTE hpal = dc->hPalette;
++
++        is_primary = hpal == hPrimaryPalette;
++        hLastRealizedPalette = hpal;
++        release_dc_ptr( dc );
++        dc = NULL;
++        realized = realize_emulated_palette( hpal, is_primary );
++    }
++    else if( dc->hPalette == GetStockObject( DEFAULT_PALETTE ))
+     {
+         PHYSDEV physdev = GET_DC_PHYSDEV( dc, pRealizeDefaultPalette );
+         realized = physdev->funcs->pRealizeDefaultPalette( physdev );
+@@ -575,7 +825,7 @@
+     }
+     else TRACE("  skipping (hLastRealizedPalette = %p)\n", hLastRealizedPalette);
+ 
+-    release_dc_ptr( dc );
++    if (dc) release_dc_ptr( dc );
+     TRACE("   realized %i colors.\n", realized );
+ 
+     /* do not send anything if no colors were changed */
+diff --git a/dlls/win32u/ntgdi_private.h b/dlls/win32u/ntgdi_private.h
+--- a/dlls/win32u/ntgdi_private.h
++++ b/dlls/win32u/ntgdi_private.h
+@@ -415,6 +415,17 @@
+ 
+ /* palette.c */
+ extern HPALETTE PALETTE_Init(void);
++extern RGBQUAD system_palette_colors[256];
++extern BOOL palette_emulation(void);
++extern BOOL palette_get_system_index( HPALETTE hpal, UINT index, BYTE *system_index );
++extern COLORREF palette_nearest_system_color( COLORREF color );
++extern void bitmap_use_system_palette( HBITMAP bitmap );
++extern void refresh_palette_surfaces(void);
++extern BOOL bitmap_uses_system_palette( HBITMAP bitmap );
++static inline void free_bitmap_color_table( RGBQUAD *table )
++{
++    if (table != system_palette_colors) free( table );
++}
+ extern UINT get_palette_entries( HPALETTE hpalette, UINT start, UINT count,
+                                  PALETTEENTRY *entries );
+ 
+diff --git a/dlls/win32u/dib.c b/dlls/win32u/dib.c
+--- a/dlls/win32u/dib.c
++++ b/dlls/win32u/dib.c
+@@ -928,6 +928,8 @@
+         if (startpos < bitmap->dib.dsBmih.biClrUsed)
+         {
+             result = min( entries, bitmap->dib.dsBmih.biClrUsed - startpos );
++            /* a palette display's compatible bitmap is a device bitmap on Windows, without a colour table */
++            if (bitmap->color_table == system_palette_colors) result = 0;
+             for (i = 0; i < result; i++)
+             {
+                 bitmap->color_table[startpos + i].rgbBlue     = colors[i].rgbBlue;
+@@ -1573,19 +1575,44 @@
+         NtFreeVirtualMemory( GetCurrentProcess(), &bmp->dib.dsBm.bmBits, &size, MEM_RELEASE );
+     }
+ error:
+-    free( bmp->color_table );
++    free_bitmap_color_table( bmp->color_table );
+     free( bmp );
+     return 0;
+ }
+ 
+ 
++/* an 8-bit bitmap whose pixels are system palette indices (Windows 3.x palette display) */
++void bitmap_use_system_palette( HBITMAP bitmap )
++{
++    BITMAPOBJ *bmp;
++
++    if (!(bmp = GDI_GetObjPtr( bitmap, NTGDI_OBJ_BITMAP ))) return;
++    if (bmp->dib.dsBm.bmBitsPixel == 8 && bmp->dib.dsBmih.biClrUsed == 256 && bmp->color_table)
++    {
++        free_bitmap_color_table( bmp->color_table );
++        bmp->color_table = system_palette_colors;
++    }
++    GDI_ReleaseObj( bitmap );
++}
++
++BOOL bitmap_uses_system_palette( HBITMAP bitmap )
++{
++    BITMAPOBJ *bmp;
++    BOOL ret;
++
++    if (!(bmp = GDI_GetObjPtr( bitmap, NTGDI_OBJ_BITMAP ))) return FALSE;
++    ret = bmp->color_table == system_palette_colors;
++    GDI_ReleaseObj( bitmap );
++    return ret;
++}
++
+ static BOOL memory_dib_DeleteObject( HGDIOBJ handle )
+ {
+     BITMAPOBJ *bmp;
+ 
+     if (!(bmp = free_gdi_handle( handle ))) return FALSE;
+ 
+-    free( bmp->color_table );
++    free_bitmap_color_table( bmp->color_table );
+     free( bmp );
+     return TRUE;
+ }
+@@ -1704,7 +1731,7 @@
+     return STATUS_SUCCESS;
+ 
+ error:
+-    if (bmp) free( bmp->color_table );
++    if (bmp) free_bitmap_color_table( bmp->color_table );
+     free( bmp );
+     NtGdiDeleteObjectApp( dc );
+     return STATUS_INVALID_PARAMETER;
+@@ -1781,7 +1808,7 @@
+         NtFreeVirtualMemory( GetCurrentProcess(), &bmp->dib.dsBm.bmBits, &size, MEM_RELEASE );
+     }
+ 
+-    free( bmp->color_table );
++    free_bitmap_color_table( bmp->color_table );
+     free( bmp );
+     return TRUE;
+ }
+diff --git a/dlls/win32u/bitmap.c b/dlls/win32u/bitmap.c
+--- a/dlls/win32u/bitmap.c
++++ b/dlls/win32u/bitmap.c
+@@ -91,6 +91,15 @@
+             bi->bmiHeader.biCompression = BI_RGB;
+             bi->bmiHeader.biClrImportant = 256;
+             fill_default_color_table( bi );
++            if (palette_emulation())
++            {
++                /* on a Windows 3.x program's palette display, its pixels are system palette indices */
++                HBITMAP ret;
++                bi->bmiHeader.biClrUsed = 256;
++                if ((ret = NtGdiCreateDIBSection( hdc, NULL, 0, bi, DIB_RGB_COLORS, 0, 0, 0, NULL )))
++                    bitmap_use_system_palette( ret );
++                return ret;
++            }
+             return NtGdiCreateDIBSection( hdc, NULL, 0, bi, DIB_RGB_COLORS, 0, 0, 0, NULL );
+         }
+         /* A 16-bit display DC -> Create a 32-bit DDB */
+diff --git a/dlls/win32u/driver.c b/dlls/win32u/driver.c
+--- a/dlls/win32u/driver.c
++++ b/dlls/win32u/driver.c
+@@ -192,6 +192,7 @@
+ 
+         if (NtGdiGetDeviceCaps( dev->hdc, TECHNOLOGY ) == DT_RASDISPLAY)
+         {
++            if (palette_emulation()) return 8; /* Windows 3.x programs: a 256-colour palette display */
+             dc = get_nulldrv_dc( dev );
+             RtlInitUnicodeString( &display, dc->display );
+             return get_display_depth( &display );
+@@ -222,8 +223,10 @@
+     case ASPECTXY:        return (int)(hypot( NtGdiGetDeviceCaps( dev->hdc, ASPECTX ),
+                                               NtGdiGetDeviceCaps( dev->hdc, ASPECTY )) + 0.5);
+     case CAPS1:           return 0;
+-    case SIZEPALETTE:     return 0;
+-    case NUMRESERVED:     return 20;
++    case SIZEPALETTE:
++        return palette_emulation() && NtGdiGetDeviceCaps( dev->hdc, TECHNOLOGY ) == DT_RASDISPLAY ? 256 : 0;
++    case NUMRESERVED:
++        return NtGdiGetDeviceCaps( dev->hdc, SIZEPALETTE ) && NtGdiGetSystemPaletteUse( dev->hdc ) != SYSPAL_STATIC ? 2 : 20;
+     case PHYSICALWIDTH:   return 0;
+     case PHYSICALHEIGHT:  return 0;
+     case PHYSICALOFFSETX: return 0;
+@@ -269,6 +272,8 @@
+     case LOGPIXELSX:
+     case LOGPIXELSY:      return get_system_dpi();
+     case NUMCOLORS:
++        /* a palette display has its static colours (as Windows 3.x's 256-colour drivers said) */
++        if (NtGdiGetDeviceCaps( dev->hdc, SIZEPALETTE )) return NtGdiGetDeviceCaps( dev->hdc, NUMRESERVED );
+         bpp = NtGdiGetDeviceCaps( dev->hdc, BITSPIXEL );
+         /* Newer versions of Windows return -1 for 8-bit and higher */
+         return (bpp > 4) ? -1 : (1 << bpp);
+diff --git a/dlls/win32u/dce.c b/dlls/win32u/dce.c
+--- a/dlls/win32u/dce.c
++++ b/dlls/win32u/dce.c
+@@ -568,6 +568,19 @@
+     surface->alpha_mask = 0;
+     reset_bounds( &surface->bounds );
+ 
++    /* a Windows 3.x program's windows are on a 256-colour palette display: their pixels are system palette
++     * indices, which the driver shows through the system palette */
++    if (funcs->indexed_color && info->bmiHeader.biBitCount == 32 && palette_emulation())
++    {
++        if (bitmap) NtGdiDeleteObjectApp( bitmap );
++        info->bmiHeader.biBitCount = 8;
++        info->bmiHeader.biCompression = BI_RGB;
++        info->bmiHeader.biClrUsed = 256;
++        info->bmiHeader.biSizeImage = get_dib_image_size( info );
++        memcpy( info->bmiColors, system_palette_colors, sizeof(system_palette_colors) );
++        if ((bitmap = NtGdiCreateDIBSection( 0, NULL, 0, info, DIB_RGB_COLORS, 0, 0, 0, NULL )))
++            bitmap_use_system_palette( bitmap );
++    }
+     if (!bitmap) bitmap = NtGdiCreateDIBSection( 0, NULL, 0, info, DIB_RGB_COLORS, 0, 0, 0, NULL );
+     if (!(surface->color_bitmap = bitmap))
+     {
+@@ -751,6 +764,28 @@
+     pthread_mutex_unlock( &surfaces_lock );
+ }
+ 
++/*******************************************************************
++ *           refresh_palette_surfaces
++ *
++ * Show again every window surface whose pixels are system palette indices, after the palette changed.
++ */
++void refresh_palette_surfaces(void)
++{
++    struct window_surface *surface;
++
++    pthread_mutex_lock( &surfaces_lock );
++    LIST_FOR_EACH_ENTRY( surface, &window_surfaces, struct window_surface, entry )
++    {
++        if (!bitmap_uses_system_palette( surface->color_bitmap )) continue;
++        window_surface_lock( surface );
++        SetRect( &surface->bounds, 0, 0, surface->rect.right - surface->rect.left,
++                 surface->rect.bottom - surface->rect.top );
++        window_surface_unlock( surface );
++        window_surface_flush( surface );
++    }
++    pthread_mutex_unlock( &surfaces_lock );
++}
++
+ /*******************************************************************
+  *           flush_window_surfaces
+  *
+diff --git a/dlls/win32u/dibdrv/objects.c b/dlls/win32u/dibdrv/objects.c
+--- a/dlls/win32u/dibdrv/objects.c
++++ b/dlls/win32u/dibdrv/objects.c
+@@ -148,6 +148,18 @@
+     if (color & (1 << 24))  /* PALETTEINDEX */
+     {
+         PALETTEENTRY pal_ent;
++        BYTE index;
++
++        /* on a palette display, the system palette entry the realized palette put it in (two of its
++         * entries may have one colour, as animated ones often do) */
++        if (dib->bit_count == 8 && dib->color_table == system_palette_colors &&
++            palette_get_system_index( dc->hPalette, LOWORD(color), &index ))
++        {
++            *got_pixel = TRUE;
++            *pixel = index;
++            return RGB( system_palette_colors[index].rgbRed, system_palette_colors[index].rgbGreen,
++                        system_palette_colors[index].rgbBlue );
++        }
+ 
+         if (!get_palette_entries( dc->hPalette, LOWORD(color), 1, &pal_ent ))
+             get_palette_entries( dc->hPalette, 0, 1, &pal_ent );
+diff --git a/dlls/winex11.drv/bitblt.c b/dlls/winex11.drv/bitblt.c
+--- a/dlls/winex11.drv/bitblt.c
++++ b/dlls/winex11.drv/bitblt.c
+@@ -2069,7 +2069,23 @@
+         }
+     }
+ 
+-    if (src != dst)
++    if (color_info->bmiHeader.biBitCount == 8 && ximage->bits_per_pixel == 32 && !surface->byteswap)
++    {
++        /* a Windows 3.x program's palette display: system palette indices, shown through the palette */
++        const RGBQUAD *colors = color_info->bmiColors;
++        int src_stride = get_dib_stride( color_info->bmiHeader.biWidth, 8 ), x, y;
++        DWORD lut[256];
++
++        for (x = 0; x < 256; x++)
++            lut[x] = colorref_to_pixel( &surface->vis, RGB( colors[x].rgbRed, colors[x].rgbGreen, colors[x].rgbBlue ) );
++        for (y = dirty->top; y < dirty->bottom; y++)
++        {
++            const BYTE *in = src + y * src_stride;
++            DWORD *out = (DWORD *)(dst + y * ximage->bytes_per_line);
++            for (x = dirty->left; x < dirty->right; x++) out[x] = lut[in[x]];
++        }
++    }
++    else if (src != dst)
+     {
+         int map[256], *mapping = get_window_surface_mapping( ximage->bits_per_pixel, map );
+         int width_bytes = ximage->bytes_per_line;
+@@ -2143,7 +2159,8 @@
+     .size = sizeof(struct x11drv_window_surface),
+     .set_clip = x11drv_surface_set_clip,
+     .flush = x11drv_surface_flush,
+-    .destroy = x11drv_surface_destroy
++    .destroy = x11drv_surface_destroy,
++    .indexed_color = TRUE,
+ };
+ 
+ /***********************************************************************
+diff --git a/dlls/winex11.drv/init.c b/dlls/winex11.drv/init.c
+--- a/dlls/winex11.drv/init.c
++++ b/dlls/winex11.drv/init.c
+@@ -178,7 +178,9 @@
+     switch(cap)
+     {
+     case SIZEPALETTE:
+-        return palette_size;
++        if (palette_size) return palette_size;
++        /* else win32u's: a palette display it emulates for Windows 3.x programs */
++        /* fall through */
+     default:
+         dev = GET_NEXT_PHYSDEV( dev, pGetDeviceCaps );
+         return dev->funcs->pGetDeviceCaps( dev, cap );
