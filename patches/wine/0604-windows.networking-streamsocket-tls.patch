@@ -1,0 +1,586 @@
+Subject: windows.networking: StreamSocket connects with TLS.
+
+A StreamSocket connected with a protection level of SSL or TLS (or Unspecified), or upgraded with
+UpgradeToSslAsync, runs a Schannel client session over its socket: the handshake names the host (for SNI
+and the certificate check, which is Schannel's automatic validation, as on Windows), and its streams
+encrypt what is written and decrypt what is read. Solitaire's own HTTP client fetched its content
+manifest from an HTTPS server over a plain connection, which the server dropped; it showed error 101.
+diff --git a/dlls/windows.networking/tls.c b/dlls/windows.networking/tls.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.networking/tls.c
+@@ -0,0 +1,318 @@
++/* TLS for StreamSocket: a Schannel client session over a connected socket
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++
++#define SECURITY_WIN32
++#include "sspi.h"
++#include "schannel.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(winsock);
++
++/* A session encrypts what is sent and decrypts what arrives. Sending and receiving each have their own lock, so
++ * a read waiting for data doesn't hold up a write. The server's certificate is checked as Windows does by
++ * default (Schannel's automatic validation against the system's roots). */
++struct tls_session
++{
++    CredHandle cred;
++    CtxtHandle ctx;
++    SecPkgContext_StreamSizes sizes;
++    CRITICAL_SECTION recv_cs, send_cs;
++    char *enc;              /* what has arrived, not yet decrypted */
++    UINT32 enc_len, enc_size;
++    char *dec;              /* decrypted, not yet read */
++    UINT32 dec_pos, dec_len, dec_size;
++    char *out;              /* a record being sent */
++    BOOL closed;            /* the server ended the session */
++};
++
++static const ULONG context_flags = ISC_REQ_SEQUENCE_DETECT | ISC_REQ_REPLAY_DETECT | ISC_REQ_CONFIDENTIALITY |
++                                   ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_STREAM | ISC_REQ_EXTENDED_ERROR;
++
++static BOOL send_all( SOCKET s, const char *data, UINT32 len )
++{
++    int n;
++
++    while (len)
++    {
++        if ((n = send( s, data, len, 0 )) <= 0) return FALSE;
++        data += n;
++        len -= n;
++    }
++    return TRUE;
++}
++
++static BOOL grow( char **buffer, UINT32 *size, UINT32 needed )
++{
++    char *p;
++
++    if (needed <= *size) return TRUE;
++    if (!(p = realloc( *buffer, needed ))) return FALSE;
++    *buffer = p;
++    *size = needed;
++    return TRUE;
++}
++
++void tls_free( struct tls_session *tls )
++{
++    if (!tls) return;
++    if (SecIsValidHandle( &tls->ctx )) DeleteSecurityContext( &tls->ctx );
++    if (SecIsValidHandle( &tls->cred )) FreeCredentialsHandle( &tls->cred );
++    DeleteCriticalSection( &tls->recv_cs );
++    DeleteCriticalSection( &tls->send_cs );
++    free( tls->enc );
++    free( tls->dec );
++    free( tls->out );
++    free( tls );
++}
++
++/* the client's side of the handshake, on s (connected); host is the name the certificate must carry */
++HRESULT tls_handshake( SOCKET s, const WCHAR *host, struct tls_session **out )
++{
++    SCHANNEL_CRED cred = { 0 };
++    SecBufferDesc in_desc, out_desc;
++    SecBuffer in_bufs[2], out_buf;
++    struct tls_session *tls;
++    WCHAR *target = (WCHAR *)host;
++    BOOL first = TRUE, had_input;
++    SECURITY_STATUS status;
++    ULONG attrs;
++    HRESULT hr = S_OK;
++    int n;
++
++    *out = NULL;
++    if (!(tls = calloc( 1, sizeof(*tls) ))) return E_OUTOFMEMORY;
++    SecInvalidateHandle( &tls->cred );
++    SecInvalidateHandle( &tls->ctx );
++    InitializeCriticalSectionEx( &tls->recv_cs, 0, 0 );
++    InitializeCriticalSectionEx( &tls->send_cs, 0, 0 );
++    if (!grow( &tls->enc, &tls->enc_size, 16 * 1024 + 512 )) { tls_free( tls ); return E_OUTOFMEMORY; }
++
++    cred.dwVersion = SCHANNEL_CRED_VERSION;
++    cred.dwFlags = SCH_CRED_NO_DEFAULT_CREDS | SCH_CRED_AUTO_CRED_VALIDATION;
++    if ((status = AcquireCredentialsHandleW( NULL, (WCHAR *)UNISP_NAME_W, SECPKG_CRED_OUTBOUND, NULL, &cred, NULL, NULL,
++                                             &tls->cred, NULL )))
++    {
++        WARN( "no credentials, status %#lx.\n", status );
++        tls_free( tls );
++        return status;
++    }
++
++    for (;;)
++    {
++        out_buf.BufferType = SECBUFFER_TOKEN;
++        out_buf.cbBuffer = 0;
++        out_buf.pvBuffer = NULL;
++        out_desc.ulVersion = SECBUFFER_VERSION;
++        out_desc.cBuffers = 1;
++        out_desc.pBuffers = &out_buf;
++
++        had_input = !first;
++        if (first)
++            status = InitializeSecurityContextW( &tls->cred, NULL, target, context_flags, 0, 0, NULL, 0, &tls->ctx,
++                                                 &out_desc, &attrs, NULL );
++        else
++        {
++            in_bufs[0].BufferType = SECBUFFER_TOKEN;
++            in_bufs[0].cbBuffer = tls->enc_len;
++            in_bufs[0].pvBuffer = tls->enc;
++            in_bufs[1].BufferType = SECBUFFER_EMPTY;
++            in_bufs[1].cbBuffer = 0;
++            in_bufs[1].pvBuffer = NULL;
++            in_desc.ulVersion = SECBUFFER_VERSION;
++            in_desc.cBuffers = 2;
++            in_desc.pBuffers = in_bufs;
++            status = InitializeSecurityContextW( &tls->cred, &tls->ctx, target, context_flags, 0, 0, &in_desc, 0, NULL,
++                                                 &out_desc, &attrs, NULL );
++        }
++        first = FALSE;
++
++        if (out_buf.cbBuffer && out_buf.pvBuffer)
++        {
++            BOOL sent = send_all( s, out_buf.pvBuffer, out_buf.cbBuffer );
++            FreeContextBuffer( out_buf.pvBuffer );
++            if (!sent) { hr = HRESULT_FROM_WIN32( WSAGetLastError() ); break; }
++        }
++
++        if (status == SEC_I_CONTINUE_NEEDED || status == SEC_E_OK)
++        {
++            /* what the call didn't use (more handshake, or the first data) stays for the next */
++            if (had_input && in_bufs[1].BufferType == SECBUFFER_EXTRA && in_bufs[1].cbBuffer)
++            {
++                memmove( tls->enc, tls->enc + tls->enc_len - in_bufs[1].cbBuffer, in_bufs[1].cbBuffer );
++                tls->enc_len = in_bufs[1].cbBuffer;
++            }
++            else tls->enc_len = 0;
++            if (status == SEC_E_OK) break;
++            if (tls->enc_len) continue;
++        }
++        if (status == SEC_I_CONTINUE_NEEDED || status == SEC_E_INCOMPLETE_MESSAGE)
++        {
++            /* the server's next message, or the rest of this one */
++            if (tls->enc_len == tls->enc_size && !grow( &tls->enc, &tls->enc_size, tls->enc_size * 2 ))
++            { hr = E_OUTOFMEMORY; break; }
++            if ((n = recv( s, tls->enc + tls->enc_len, tls->enc_size - tls->enc_len, 0 )) <= 0)
++            {
++                hr = HRESULT_FROM_WIN32( n ? WSAGetLastError() : WSAECONNRESET );
++                break;
++            }
++            tls->enc_len += n;
++            continue;
++        }
++        WARN( "handshake with %s failed, status %#lx.\n", debugstr_w(host), status );
++        hr = status;
++        break;
++    }
++
++    if (SUCCEEDED(hr) && (status = QueryContextAttributesW( &tls->ctx, SECPKG_ATTR_STREAM_SIZES, &tls->sizes ))) hr = status;
++    if (SUCCEEDED(hr))
++    {
++        UINT32 record = tls->sizes.cbHeader + tls->sizes.cbMaximumMessage + tls->sizes.cbTrailer;
++        if (!grow( &tls->enc, &tls->enc_size, record + 1024 ) || !(tls->out = malloc( record )) ||
++            !grow( &tls->dec, &tls->dec_size, tls->sizes.cbMaximumMessage + 1024 ))
++            hr = E_OUTOFMEMORY;
++    }
++    if (FAILED(hr))
++    {
++        tls_free( tls );
++        return hr;
++    }
++    TRACE( "session with %s: header %lu, message %lu, trailer %lu.\n", debugstr_w(host), tls->sizes.cbHeader,
++           tls->sizes.cbMaximumMessage, tls->sizes.cbTrailer );
++    *out = tls;
++    return S_OK;
++}
++
++/* up to len decrypted bytes, waiting for some: their count, 0 when the session or the connection has ended, or -1
++ * on an error (WSAGetLastError says which) */
++int tls_recv( struct tls_session *tls, SOCKET s, char *buffer, int len )
++{
++    SecBufferDesc desc;
++    SecBuffer bufs[4];
++    SECURITY_STATUS status;
++    int n, i, ret = -1;
++
++    EnterCriticalSection( &tls->recv_cs );
++    while (!tls->dec_len && !tls->closed)
++    {
++        if (tls->enc_len)
++        {
++            bufs[0].BufferType = SECBUFFER_DATA;
++            bufs[0].cbBuffer = tls->enc_len;
++            bufs[0].pvBuffer = tls->enc;
++            for (i = 1; i < 4; i++) { bufs[i].BufferType = SECBUFFER_EMPTY; bufs[i].cbBuffer = 0; bufs[i].pvBuffer = NULL; }
++            desc.ulVersion = SECBUFFER_VERSION;
++            desc.cBuffers = 4;
++            desc.pBuffers = bufs;
++            status = DecryptMessage( &tls->ctx, &desc, 0, NULL );
++            if (status == SEC_E_OK || status == SEC_I_RENEGOTIATE || status == SEC_I_CONTEXT_EXPIRED)
++            {
++                SecBuffer *data = NULL, *extra = NULL;
++
++                for (i = 1; i < 4; i++)
++                {
++                    if (bufs[i].BufferType == SECBUFFER_DATA && !data) data = &bufs[i];
++                    if (bufs[i].BufferType == SECBUFFER_EXTRA && !extra) extra = &bufs[i];
++                }
++                if (data && data->cbBuffer)
++                {
++                    if (!grow( &tls->dec, &tls->dec_size, data->cbBuffer )) { WSASetLastError( WSAENOBUFS ); goto done; }
++                    memcpy( tls->dec, data->pvBuffer, data->cbBuffer );
++                    tls->dec_pos = 0;
++                    tls->dec_len = data->cbBuffer;
++                }
++                if (extra && extra->cbBuffer)
++                {
++                    memmove( tls->enc, tls->enc + tls->enc_len - extra->cbBuffer, extra->cbBuffer );
++                    tls->enc_len = extra->cbBuffer;
++                }
++                else tls->enc_len = 0;
++                if (status == SEC_I_CONTEXT_EXPIRED) tls->closed = TRUE;   /* the server's close_notify */
++                /* SEC_I_RENEGOTIATE: a post-handshake message (a TLS 1.3 session ticket); the session goes on */
++                continue;
++            }
++            if (status != SEC_E_INCOMPLETE_MESSAGE)
++            {
++                WARN( "decrypting failed, status %#lx.\n", status );
++                WSASetLastError( WSAECONNABORTED );
++                goto done;
++            }
++        }
++        /* a record's rest */
++        if (tls->enc_len == tls->enc_size && !grow( &tls->enc, &tls->enc_size, tls->enc_size * 2 ))
++        {
++            WSASetLastError( WSAENOBUFS );
++            goto done;
++        }
++        if ((n = recv( s, tls->enc + tls->enc_len, tls->enc_size - tls->enc_len, 0 )) < 0) goto done;
++        if (!n) { tls->closed = TRUE; break; }
++        tls->enc_len += n;
++    }
++    ret = min( (UINT32)len, tls->dec_len );
++    memcpy( buffer, tls->dec + tls->dec_pos, ret );
++    tls->dec_pos += ret;
++    tls->dec_len -= ret;
++done:
++    LeaveCriticalSection( &tls->recv_cs );
++    return ret;
++}
++
++/* encrypts and sends all of data: its length, or -1 on an error */
++int tls_send( struct tls_session *tls, SOCKET s, const char *data, int len )
++{
++    SecBufferDesc desc;
++    SecBuffer bufs[4];
++    SECURITY_STATUS status;
++    int sent = 0, ret = -1;
++    UINT32 chunk;
++
++    EnterCriticalSection( &tls->send_cs );
++    while (sent < len)
++    {
++        chunk = min( (UINT32)(len - sent), tls->sizes.cbMaximumMessage );
++        memcpy( tls->out + tls->sizes.cbHeader, data + sent, chunk );
++        bufs[0].BufferType = SECBUFFER_STREAM_HEADER;
++        bufs[0].cbBuffer = tls->sizes.cbHeader;
++        bufs[0].pvBuffer = tls->out;
++        bufs[1].BufferType = SECBUFFER_DATA;
++        bufs[1].cbBuffer = chunk;
++        bufs[1].pvBuffer = tls->out + tls->sizes.cbHeader;
++        bufs[2].BufferType = SECBUFFER_STREAM_TRAILER;
++        bufs[2].cbBuffer = tls->sizes.cbTrailer;
++        bufs[2].pvBuffer = tls->out + tls->sizes.cbHeader + chunk;
++        bufs[3].BufferType = SECBUFFER_EMPTY;
++        bufs[3].cbBuffer = 0;
++        bufs[3].pvBuffer = NULL;
++        desc.ulVersion = SECBUFFER_VERSION;
++        desc.cBuffers = 4;
++        desc.pBuffers = bufs;
++        if ((status = EncryptMessage( &tls->ctx, 0, &desc, 0 )))
++        {
++            WARN( "encrypting failed, status %#lx.\n", status );
++            WSASetLastError( WSAECONNABORTED );
++            goto done;
++        }
++        if (!send_all( s, tls->out, bufs[0].cbBuffer + bufs[1].cbBuffer + bufs[2].cbBuffer )) goto done;
++        sent += chunk;
++    }
++    ret = sent;
++done:
++    LeaveCriticalSection( &tls->send_cs );
++    return ret;
++}
+diff --git a/dlls/windows.networking/sockets.c b/dlls/windows.networking/sockets.c
+--- a/dlls/windows.networking/sockets.c
++++ b/dlls/windows.networking/sockets.c
+@@ -375,6 +375,7 @@
+     BOOL datagram;                /* sending goes to the fixed address below, or the connected one */
+     struct sockaddr_storage to;
+     int to_len;
++    struct tls_session *tls;      /* a StreamSocket's TLS session, which the streams own */
+ };
+ 
+ static inline struct socket_streams *streams_from_in( IInputStream *i ) { return CONTAINING_RECORD( i, struct socket_streams, IInputStream_iface ); }
+@@ -395,7 +396,11 @@
+ static ULONG streams_release( struct socket_streams *impl )
+ {
+     ULONG ref = InterlockedDecrement( &impl->ref );
+-    if (!ref) free( impl );
++    if (!ref)
++    {
++        tls_free( impl->tls );
++        free( impl );
++    }
+     return ref;
+ }
+ 
+@@ -439,8 +444,8 @@
+     if (ctx->count > capacity) ctx->count = capacity;
+     while (total < ctx->count)
+     {
+-        if (ctx->streams->datagram)
+-            n = recv( ctx->streams->s, bytes + total, ctx->count - total, 0 );
++        if (ctx->streams->tls)
++            n = tls_recv( ctx->streams->tls, ctx->streams->s, bytes + total, ctx->count - total );
+         else
+             n = recv( ctx->streams->s, bytes + total, ctx->count - total, 0 );
+         if (n < 0) { if (!total) return HRESULT_FROM_WIN32( WSAGetLastError() ); break; }
+@@ -509,6 +514,12 @@
+         result->number = n;
+         return S_OK;
+     }
++    if (streams->tls)
++    {
++        if (length && tls_send( streams->tls, streams->s, bytes, length ) < 0) return HRESULT_FROM_WIN32( WSAGetLastError() );
++        result->number = length;
++        return S_OK;
++    }
+     while (sent < length)
+     {
+         if ((n = send( streams->s, bytes + sent, length - sent, 0 )) <= 0)
+@@ -577,3 +588,13 @@
+     *out = (IInspectable *)&impl->IInputStream_iface;
+     return S_OK;
+ }
++
++/* a connected stream socket's streams, through a TLS session (which they take) */
++HRESULT socket_streams_create_tls( SOCKET s, struct tls_session *tls, IInspectable **out )
++{
++    HRESULT hr;
++
++    if (FAILED(hr = socket_streams_create( s, FALSE, NULL, 0, out ))) return hr;
++    CONTAINING_RECORD( (IInputStream *)*out, struct socket_streams, IInputStream_iface )->tls = tls;
++    return S_OK;
++}
+diff --git a/dlls/windows.networking/streamsocket.c b/dlls/windows.networking/streamsocket.c
+--- a/dlls/windows.networking/streamsocket.c
++++ b/dlls/windows.networking/streamsocket.c
+@@ -367,8 +367,28 @@
+     struct streamsocket *socket;
+     WCHAR host[256];
+     WCHAR service[64];
++    SocketProtectionLevel level;
++    BOOL upgrade;             /* UpgradeToSslAsync: the socket is connected already */
+ };
+ 
++/* the levels that mean TLS (SSL and its versions; Unspecified lets the system choose, which is TLS) */
++static BOOL level_is_tls( SocketProtectionLevel level )
++{
++    switch (level)
++    {
++    case SocketProtectionLevel_Ssl:
++    case SocketProtectionLevel_SslAllowNullEncryption:
++    case SocketProtectionLevel_Ssl3AllowWeakEncryption:
++    case SocketProtectionLevel_Tls10:
++    case SocketProtectionLevel_Tls11:
++    case SocketProtectionLevel_Tls12:
++    case SocketProtectionLevel_Unspecified:
++        return TRUE;
++    default:
++        return FALSE;
++    }
++}
++
+ static void connect_free( void *data )
+ {
+     struct connect_context *ctx = data;
+@@ -381,8 +401,27 @@
+     struct connect_context *ctx = data;
+     struct streamsocket *impl = ctx->socket;
+     ADDRINFOW hints = { 0 }, *list = NULL, *ai;
++    struct tls_session *tls = NULL;
+     SOCKET s = INVALID_SOCKET;
+     int error = 0;
++    HRESULT hr;
++
++    if (ctx->upgrade)
++    {
++        /* the session starts over what is connected; the streams are made again with it */
++        EnterCriticalSection( &impl->cs );
++        s = impl->s;
++        LeaveCriticalSection( &impl->cs );
++        if (s == INVALID_SOCKET) return HRESULT_FROM_WIN32( WSAENOTCONN );
++        if (FAILED(hr = tls_handshake( s, ctx->host, &tls ))) return hr;
++        EnterCriticalSection( &impl->cs );
++        if (impl->streams) IInspectable_Release( impl->streams );
++        impl->streams = NULL;
++        impl->protection = ctx->level;
++        socket_streams_create_tls( s, tls, &impl->streams );
++        LeaveCriticalSection( &impl->cs );
++        return S_OK;
++    }
+ 
+     hints.ai_family = AF_UNSPEC;
+     hints.ai_socktype = SOCK_STREAM;
+@@ -398,6 +437,11 @@
+     }
+     FreeAddrInfoW( list );
+     if (s == INVALID_SOCKET) return HRESULT_FROM_WIN32( error ? error : WSAEHOSTUNREACH );
++    if (level_is_tls( ctx->level ) && FAILED(hr = tls_handshake( s, ctx->host, &tls )))
++    {
++        closesocket( s );
++        return hr;
++    }
+ 
+     EnterCriticalSection( &impl->cs );
+     if (impl->s != INVALID_SOCKET) { closesocket( impl->s ); impl->s = INVALID_SOCKET; }
+@@ -406,17 +450,22 @@
+     impl->s = s;
+     lstrcpynW( impl->host, ctx->host, ARRAY_SIZE(impl->host) );
+     lstrcpynW( impl->service, ctx->service, ARRAY_SIZE(impl->service) );
+-    socket_streams_create( s, FALSE, NULL, 0, &impl->streams );
++    impl->protection = ctx->level;
++    if (tls) socket_streams_create_tls( s, tls, &impl->streams );
++    else socket_streams_create( s, FALSE, NULL, 0, &impl->streams );
+     LeaveCriticalSection( &impl->cs );
+     return S_OK;
+ }
+ 
+-static HRESULT connect_start( struct streamsocket *impl, IHostName *host, const WCHAR *service, IAsyncAction **value )
++static HRESULT connect_start( struct streamsocket *impl, IHostName *host, const WCHAR *service,
++                              SocketProtectionLevel level, BOOL upgrade, IAsyncAction **value )
+ {
+     struct connect_context *ctx;
+     HRESULT hr;
+ 
+     if (!(ctx = calloc( 1, sizeof(*ctx) ))) return E_OUTOFMEMORY;
++    ctx->level = level;
++    ctx->upgrade = upgrade;
+     if (FAILED(hr = host_to_string( host, ctx->host, ARRAY_SIZE(ctx->host) ))) { free( ctx ); return hr; }
+     lstrcpynW( ctx->service, service ? service : L"", ARRAY_SIZE(ctx->service) );
+     TRACE( "connecting to %s:%s.\n", debugstr_w( ctx->host ), debugstr_w( ctx->service ) );
+@@ -425,46 +474,54 @@
+     return async_start( &IID_IAsyncAction, ASYNC_ACTION, FALSE, connect_work, ctx, connect_free, (void **)value );
+ }
+ 
+-static HRESULT WINAPI socket_ConnectWithEndpointPairAsync( IStreamSocket *iface, IEndpointPair *pair, IAsyncAction **value )
++static HRESULT connect_pair( IStreamSocket *iface, IEndpointPair *pair, SocketProtectionLevel level, IAsyncAction **value )
+ {
+     IHostName *host = NULL;
+     HSTRING service = NULL;
+     HRESULT hr;
+ 
+-    TRACE( "iface %p, pair %p.\n", iface, pair );
+     if (FAILED(hr = IEndpointPair_get_RemoteHostName( pair, &host ))) return hr;
+     IEndpointPair_get_RemoteServiceName( pair, &service );
+-    hr = connect_start( impl_from_IStreamSocket( iface ), host, WindowsGetStringRawBuffer( service, NULL ), value );
++    hr = connect_start( impl_from_IStreamSocket( iface ), host, WindowsGetStringRawBuffer( service, NULL ), level, FALSE, value );
+     WindowsDeleteString( service );
+     IHostName_Release( host );
+     return hr;
+ }
+ 
++static HRESULT WINAPI socket_ConnectWithEndpointPairAsync( IStreamSocket *iface, IEndpointPair *pair, IAsyncAction **value )
++{
++    TRACE( "iface %p, pair %p.\n", iface, pair );
++    return connect_pair( iface, pair, SocketProtectionLevel_PlainSocket, value );
++}
++
+ static HRESULT WINAPI socket_ConnectAsync( IStreamSocket *iface, IHostName *host, HSTRING service, IAsyncAction **value )
+ {
+     TRACE( "iface %p, host %p, service %s.\n", iface, host, debugstr_hstring( service ) );
+-    return connect_start( impl_from_IStreamSocket( iface ), host, WindowsGetStringRawBuffer( service, NULL ), value );
++    return connect_start( impl_from_IStreamSocket( iface ), host, WindowsGetStringRawBuffer( service, NULL ),
++                          SocketProtectionLevel_PlainSocket, FALSE, value );
+ }
+ 
+ static HRESULT WINAPI socket_ConnectWithEndpointPairAndProtectionLevelAsync( IStreamSocket *iface, IEndpointPair *pair,
+                                                                              SocketProtectionLevel level, IAsyncAction **value )
+ {
+-    if (level != SocketProtectionLevel_PlainSocket) FIXME( "protection level %d: connecting without TLS.\n", level );
+-    return socket_ConnectWithEndpointPairAsync( iface, pair, value );
++    TRACE( "iface %p, pair %p, level %d.\n", iface, pair, level );
++    return connect_pair( iface, pair, level, value );
+ }
+ 
+ static HRESULT WINAPI socket_ConnectWithProtectionLevelAsync( IStreamSocket *iface, IHostName *host, HSTRING service,
+                                                               SocketProtectionLevel level, IAsyncAction **value )
+ {
+-    if (level != SocketProtectionLevel_PlainSocket) FIXME( "protection level %d: connecting without TLS.\n", level );
+-    return socket_ConnectAsync( iface, host, service, value );
++    TRACE( "iface %p, host %p, service %s, level %d.\n", iface, host, debugstr_hstring( service ), level );
++    return connect_start( impl_from_IStreamSocket( iface ), host, WindowsGetStringRawBuffer( service, NULL ), level,
++                          FALSE, value );
+ }
+ 
+ static HRESULT WINAPI socket_UpgradeToSslAsync( IStreamSocket *iface, SocketProtectionLevel level, IHostName *host,
+                                                 IAsyncAction **value )
+ {
+-    FIXME( "iface %p, level %d: no TLS here, failing.\n", iface, level );
+-    return async_action_create( HRESULT_FROM_WIN32( ERROR_NOT_SUPPORTED ), value );
++    TRACE( "iface %p, level %d, host %p.\n", iface, level, host );
++    if (!host) return E_INVALIDARG;
++    return connect_start( impl_from_IStreamSocket( iface ), host, NULL, level, TRUE, value );
+ }
+ 
+ static const IStreamSocketVtbl socket_vtbl =
+diff --git a/dlls/windows.networking/private.h b/dlls/windows.networking/private.h
+--- a/dlls/windows.networking/private.h
++++ b/dlls/windows.networking/private.h
+@@ -59,6 +59,12 @@
+ HRESULT hostname_create( const WCHAR *name, IHostName **out );
+ HRESULT streamsocket_from_socket( SOCKET s, IStreamSocket **out );
+ HRESULT socket_streams_create( SOCKET s, BOOL datagram, const struct sockaddr *to, int to_len, IInspectable **out );
++struct tls_session;
++HRESULT socket_streams_create_tls( SOCKET s, struct tls_session *tls, IInspectable **out );
++HRESULT tls_handshake( SOCKET s, const WCHAR *host, struct tls_session **out );
++int tls_recv( struct tls_session *tls, SOCKET s, char *buffer, int len );
++int tls_send( struct tls_session *tls, SOCKET s, const char *data, int len );
++void tls_free( struct tls_session *tls );
+ HRESULT streamsocket_information_create( SOCKET s, const WCHAR *host, const WCHAR *service, SocketProtectionLevel level,
+                                          IInspectable **out );
+ HRESULT buffer_create( const void *data, UINT32 size, IBuffer **out );
+diff --git a/dlls/windows.networking/Makefile.in b/dlls/windows.networking/Makefile.in
+--- a/dlls/windows.networking/Makefile.in
++++ b/dlls/windows.networking/Makefile.in
+@@ -1,5 +1,5 @@
+ MODULE = windows.networking.dll
+-IMPORTS = combase ws2_32 winhttp
++IMPORTS = combase ws2_32 winhttp secur32
+ 
+ SOURCES = \
+ 	classes.idl \
+@@ -9,4 +9,5 @@
+ 	sockets.c \
+ 	streamsocket.c \
+ 	streamsocketlistener.c \
++	tls.c \
+ 	websocket.c
