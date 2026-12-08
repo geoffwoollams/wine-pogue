@@ -1,0 +1,749 @@
+Subject: winesynth.drv: MIDI music through a SoundFont synthesizer
+
+Windows has a General MIDI synthesizer ("Microsoft GS Wavetable Synth") as MIDI
+output 0, and games play their music through it via the MIDI mapper. Wine had
+only the ALSA sequencer ports, which make no sound without a hardware or
+software synth set up, so Windows and Windows 3.x games played silently.
+
+winesynth.drv renders MIDI with Wine's bundled FluidSynth and the GeneralUser GS
+SoundFont DOSBox-X already downloads (or WINE_MIDI_SOUNDFONT, a system
+SoundFont, "none" to disable), and plays it through waveOut. winmm installs it
+first, so it is MIDI output 0 like Windows' own synthesizer.
+With two drivers of one type, winmm passed the drivers the global device
+number rather than their own (the first ALSA port became the second, and the
+last one was asked for twice); it now passes each driver its own.
+
+Wine's FluidSynth is tuned for dmsynth, which sets every generator and
+modulator itself: generators start at 0 and the SoundFont default modulators
+are left out. fluid_soundfont_defaults (off for dmsynth) gives the standard
+SoundFont behaviour, which a SoundFont needs to make any sound.
+diff --git a/configure b/configure
+--- a/configure
++++ b/configure
+@@ -1647,6 +1647,7 @@
+ enable_wineps_drv
+ enable_wineps16_drv16
+ enable_winepulse_drv
++enable_winesynth_drv
+ enable_wineusb_sys
+ enable_winevulkan
+ enable_winewayland_drv
+@@ -23032,6 +23033,7 @@
+ wine_fn_config_makefile dlls/wineps.drv enable_wineps_drv
+ wine_fn_config_makefile dlls/wineps16.drv16 enable_wineps16_drv16
+ wine_fn_config_makefile dlls/winepulse.drv enable_winepulse_drv
++wine_fn_config_makefile dlls/winesynth.drv enable_winesynth_drv
+ wine_fn_config_makefile dlls/wineusb.sys enable_wineusb_sys
+ wine_fn_config_makefile dlls/winevulkan enable_winevulkan
+ wine_fn_config_makefile dlls/winewayland.drv enable_winewayland_drv
+diff --git a/configure.ac b/configure.ac
+--- a/configure.ac
++++ b/configure.ac
+@@ -3366,6 +3366,7 @@
+ WINE_CONFIG_MAKEFILE(dlls/wineps.drv)
+ WINE_CONFIG_MAKEFILE(dlls/wineps16.drv16)
+ WINE_CONFIG_MAKEFILE(dlls/winepulse.drv)
++WINE_CONFIG_MAKEFILE(dlls/winesynth.drv)
+ WINE_CONFIG_MAKEFILE(dlls/wineusb.sys)
+ WINE_CONFIG_MAKEFILE(dlls/winevulkan)
+ WINE_CONFIG_MAKEFILE(dlls/winewayland.drv)
+diff --git a/dlls/winesynth.drv/Makefile.in b/dlls/winesynth.drv/Makefile.in
+new file mode 100644
+--- /dev/null
++++ b/dlls/winesynth.drv/Makefile.in
+@@ -0,0 +1,8 @@
++MODULE    = winesynth.drv
++IMPORTS   = $(FLUIDSYNTH_PE_LIBS) $(CXX_PE_LIBS) winmm user32
++EXTRAINCL = $(FLUIDSYNTH_PE_CFLAGS)
++ENABLE_ARCHS = $(CXX_PE_ARCHS)
++
++SOURCES = \
++	synth.c \
++	winesynth.drv.spec
+diff --git a/dlls/winesynth.drv/synth.c b/dlls/winesynth.drv/synth.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/winesynth.drv/synth.c
+@@ -0,0 +1,517 @@
++/*
++ * A General MIDI software synthesizer for winmm: FluidSynth with a SoundFont, played through waveOut
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "winnls.h"
++#include "mmsystem.h"
++#include "mmddk.h"
++#include "wine/debug.h"
++
++#include <fluidsynth.h>
++
++extern int fluid_soundfont_defaults; /* in Wine's FluidSynth */
++
++WINE_DEFAULT_DEBUG_CHANNEL(midi);
++
++/* Windows has a software synthesizer as its first MIDI output, the "Microsoft GS Wavetable Synth", so games that
++ * play MIDI music (most Windows 3.x and 9x games, through the MIDI mapper or device 0) are heard on any PC.  On Linux
++ * Wine's MIDI outputs are the ALSA sequencer's ports, silent unless the player runs a synthesizer.  This is that
++ * synthesizer: Wine's FluidSynth with a General MIDI SoundFont, the one wine-pogue's DOSBox-X brings (GeneralUser GS,
++ * in ~/.local/share/wine-pogue/dosbox-x/soundfonts), or WINE_MIDI_SOUNDFONT, or one installed on the system.  It is
++ * MIDI output 0 (so the MIDI mapper's choice too) when a SoundFont is found, and plays through the wave mapper.
++ * WINE_MIDI_SOUNDFONT=none leaves it out. */
++
++#define SAMPLE_RATE 44100
++#define BUFFER_FRAMES 512        /* 11.6 ms a buffer */
++#define BUFFER_COUNT 4           /* the delay from a note to the speakers: about 46 ms */
++#define MAX_CLIENTS 8
++
++static const char *system_soundfonts[] =
++{
++    "/usr/share/sounds/sf2/default-GM.sf2",
++    "/usr/share/soundfonts/default.sf2",
++    "/usr/share/sounds/sf2/FluidR3_GM.sf2",
++    "/usr/share/soundfonts/FluidR3_GM.sf2",
++    "/usr/share/sounds/sf2/TimGM6mb.sf2",
++};
++
++struct client
++{
++    BOOL used;
++    MIDIOPENDESC desc;
++    WORD flags;
++    BYTE running_status;
++};
++
++static CRITICAL_SECTION cs;
++static CRITICAL_SECTION_DEBUG cs_debug =
++{
++    0, 0, &cs,
++    { &cs_debug.ProcessLocksList, &cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": cs") }
++};
++static CRITICAL_SECTION cs = { &cs_debug, -1, 0, 0, 0, 0 };
++
++static WCHAR soundfont[MAX_PATH + 16];
++static int soundfont_checked;
++static struct client clients[MAX_CLIENTS];
++static unsigned int open_count;
++static fluid_settings_t *settings;
++static fluid_synth_t *synth;
++static HANDLE thread, wake;
++static volatile LONG stopping;
++static DWORD volume = 0xffffffff;
++
++/* the SoundFont to play: a Windows path (\\?\unix\... for a Unix one), or none */
++static BOOL find_soundfont(void)
++{
++    WCHAR path[MAX_PATH + 64], env[MAX_PATH];
++    unsigned int i;
++    DWORD len;
++
++    if (soundfont_checked) return soundfont[0] != 0;
++    soundfont_checked = 1;
++
++    len = GetEnvironmentVariableW( L"WINE_MIDI_SOUNDFONT", env, ARRAY_SIZE(env) );
++    if (len && len < ARRAY_SIZE(env))
++    {
++        if (!wcsicmp( env, L"none" )) return FALSE;
++        if (env[0] == '/') swprintf( path, ARRAY_SIZE(path), L"\\\\?\\unix%s", env );
++        else lstrcpyW( path, env );
++        if (GetFileAttributesW( path ) != INVALID_FILE_ATTRIBUTES) goto found;
++        WARN( "WINE_MIDI_SOUNDFONT %s not found\n", debugstr_w(env) );
++    }
++
++    /* wine-pogue's DOSBox-X, where win16rt unpacks it: $UWP_DATA_DIR, else $XDG_DATA_HOME/wine-pogue, else
++     * ~/.local/share/wine-pogue (as winevdm finds it) */
++    len = GetEnvironmentVariableW( L"UWP_DATA_DIR", env, ARRAY_SIZE(env) );
++    if (len && len < ARRAY_SIZE(env) && env[0] == '/')
++    {
++        swprintf( path, ARRAY_SIZE(path), L"\\\\?\\unix%s/dosbox-x/soundfonts/GeneralUser-GS.sf2", env );
++        if (GetFileAttributesW( path ) != INVALID_FILE_ATTRIBUTES) goto found;
++    }
++    len = GetEnvironmentVariableW( L"WINE_HOST_XDG_DATA_HOME", env, ARRAY_SIZE(env) );
++    if (len && len < ARRAY_SIZE(env) && env[0] == '/')
++    {
++        swprintf( path, ARRAY_SIZE(path), L"\\\\?\\unix%s/wine-pogue/dosbox-x/soundfonts/GeneralUser-GS.sf2", env );
++        if (GetFileAttributesW( path ) != INVALID_FILE_ATTRIBUTES) goto found;
++    }
++    len = GetEnvironmentVariableW( L"WINEHOMEDIR", env, ARRAY_SIZE(env) );
++    if (len && len < ARRAY_SIZE(env))
++    {
++        /* \??\unix/home/... */
++        swprintf( path, ARRAY_SIZE(path), L"%s\\.local\\share\\wine-pogue\\dosbox-x\\soundfonts\\GeneralUser-GS.sf2", env );
++        path[1] = '\\';
++        if (GetFileAttributesW( path ) != INVALID_FILE_ATTRIBUTES) goto found;
++    }
++
++    for (i = 0; i < ARRAY_SIZE(system_soundfonts); i++)
++    {
++        swprintf( path, ARRAY_SIZE(path), L"\\\\?\\unix%S", system_soundfonts[i] );
++        if (GetFileAttributesW( path ) != INVALID_FILE_ATTRIBUTES) goto found;
++    }
++    TRACE( "no SoundFont\n" );
++    return FALSE;
++
++found:
++    TRACE( "SoundFont %s\n", debugstr_w(path) );
++    lstrcpynW( soundfont, path, ARRAY_SIZE(soundfont) );
++    return TRUE;
++}
++
++/* FluidSynth reads the SoundFont through these, by its Windows path */
++static void *sf_open( const char *filename )
++{
++    HANDLE file = CreateFileW( soundfont, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, 0 );
++    return file == INVALID_HANDLE_VALUE ? NULL : file;
++}
++
++static int sf_read( void *buf, fluid_long_long_t count, void *handle )
++{
++    DWORD done;
++    return ReadFile( handle, buf, count, &done, NULL ) && done == count ? FLUID_OK : FLUID_FAILED;
++}
++
++static int sf_seek( void *handle, fluid_long_long_t offset, int origin )
++{
++    LARGE_INTEGER pos;
++    DWORD method = origin == SEEK_CUR ? FILE_CURRENT : origin == SEEK_END ? FILE_END : FILE_BEGIN;
++
++    pos.QuadPart = offset;
++    return SetFilePointerEx( handle, pos, NULL, method ) ? FLUID_OK : FLUID_FAILED;
++}
++
++static fluid_long_long_t sf_tell( void *handle )
++{
++    LARGE_INTEGER zero = { 0 }, pos;
++    return SetFilePointerEx( handle, zero, &pos, FILE_CURRENT ) ? pos.QuadPart : -1;
++}
++
++static int sf_close( void *handle )
++{
++    CloseHandle( handle );
++    return FLUID_OK;
++}
++
++static void apply_volume(void)
++{
++    /* the left and right volumes as one gain: FluidSynth has no balance; 0.6 is about Windows' synth's level */
++    double level = (LOWORD(volume) + HIWORD(volume)) / 2.0 / 0xffff;
++    if (synth) fluid_synth_set_gain( synth, 0.6 * level );
++}
++
++/* one buffer of 16-bit stereo, rendered as floats and converted */
++static void render( short *out )
++{
++    static float left[BUFFER_FRAMES], right[BUFFER_FRAMES];
++    unsigned int i;
++
++    fluid_synth_write_float( synth, BUFFER_FRAMES, left, 0, 1, right, 0, 1 );
++    for (i = 0; i < BUFFER_FRAMES; i++)
++    {
++        float l = left[i] * 32767.0f, r = right[i] * 32767.0f;
++        out[2 * i] = l > 32767.0f ? 32767 : l < -32768.0f ? -32768 : (short)l;
++        out[2 * i + 1] = r > 32767.0f ? 32767 : r < -32768.0f ? -32768 : (short)r;
++    }
++}
++
++static DWORD WINAPI render_thread( void *arg )
++{
++    WAVEFORMATEX format = { WAVE_FORMAT_PCM, 2, SAMPLE_RATE, SAMPLE_RATE * 4, 4, 16, 0 };
++    WAVEHDR headers[BUFFER_COUNT];
++    short *data;
++    HWAVEOUT wave;
++    unsigned int i;
++    MMRESULT err;
++
++    SetThreadPriority( GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL );
++    if ((err = waveOutOpen( &wave, WAVE_MAPPER, &format, (DWORD_PTR)wake, 0, CALLBACK_EVENT )))
++    {
++        ERR( "can't open the wave output: %u\n", err );
++        return 1;
++    }
++    data = calloc( BUFFER_COUNT, BUFFER_FRAMES * 4 );
++    for (i = 0; i < BUFFER_COUNT; i++)
++    {
++        memset( &headers[i], 0, sizeof(headers[i]) );
++        headers[i].lpData = (char *)(data + i * BUFFER_FRAMES * 2);
++        headers[i].dwBufferLength = BUFFER_FRAMES * 4;
++        waveOutPrepareHeader( wave, &headers[i], sizeof(headers[i]) );
++        headers[i].dwFlags |= WHDR_DONE;
++    }
++    while (!stopping)
++    {
++        for (i = 0; i < BUFFER_COUNT && !stopping; i++)
++        {
++            if (!(headers[i].dwFlags & WHDR_DONE)) continue;
++            render( (short *)headers[i].lpData );
++            headers[i].dwFlags &= ~WHDR_DONE;
++            waveOutWrite( wave, &headers[i], sizeof(headers[i]) );
++        }
++        WaitForSingleObject( wake, 100 );
++    }
++    waveOutReset( wave );
++    for (i = 0; i < BUFFER_COUNT; i++) waveOutUnprepareHeader( wave, &headers[i], sizeof(headers[i]) );
++    waveOutClose( wave );
++    free( data );
++    return 0;
++}
++
++static void log_message( int level, const char *message, void *data )
++{
++    if (level <= FLUID_ERR) ERR( "%s\n", debugstr_a(message) );
++    else if (level == FLUID_WARN) WARN( "%s\n", debugstr_a(message) );
++    else TRACE( "%s\n", debugstr_a(message) );
++}
++
++static BOOL start_synth(void)
++{
++    fluid_sfloader_t *loader;
++
++    if (synth) return TRUE;
++    fluid_set_log_function( FLUID_PANIC, log_message, NULL );
++    fluid_set_log_function( FLUID_ERR, log_message, NULL );
++    fluid_set_log_function( FLUID_WARN, log_message, NULL );
++    fluid_set_log_function( FLUID_INFO, log_message, NULL );
++    fluid_set_log_function( FLUID_DBG, log_message, NULL );
++    /* play SoundFonts with their standard generator and modulator defaults (dmsynth sets its own) */
++    fluid_soundfont_defaults = 1;
++    if (!(settings = new_fluid_settings())) return FALSE;
++    fluid_settings_setnum( settings, "synth.sample-rate", SAMPLE_RATE );
++    fluid_settings_setint( settings, "synth.polyphony", 256 );
++    fluid_settings_setint( settings, "synth.reverb.active", 1 );
++    fluid_settings_setint( settings, "synth.chorus.active", 1 );
++    if (!(synth = new_fluid_synth( settings ))) goto failed;
++    if ((loader = new_fluid_defsfloader( settings )))
++    {
++        fluid_sfloader_set_callbacks( loader, sf_open, sf_read, sf_seek, sf_tell, sf_close );
++        fluid_synth_add_sfloader( synth, loader );
++    }
++    if (fluid_synth_sfload( synth, "soundfont.sf2", 1 ) == FLUID_FAILED)
++    {
++        ERR( "can't load the SoundFont %s\n", debugstr_w(soundfont) );
++        goto failed;
++    }
++    apply_volume();
++
++    stopping = 0;
++    wake = CreateEventW( NULL, FALSE, FALSE, NULL );
++    if (!(thread = CreateThread( NULL, 0, render_thread, NULL, 0, NULL ))) goto failed;
++    TRACE( "started\n" );
++    return TRUE;
++
++failed:
++    if (synth) delete_fluid_synth( synth );
++    if (settings) delete_fluid_settings( settings );
++    if (wake) CloseHandle( wake );
++    synth = NULL;
++    settings = NULL;
++    wake = NULL;
++    return FALSE;
++}
++
++static void stop_synth(void)
++{
++    if (!synth) return;
++    stopping = 1;
++    SetEvent( wake );
++    WaitForSingleObject( thread, INFINITE );
++    CloseHandle( thread );
++    CloseHandle( wake );
++    delete_fluid_synth( synth );
++    delete_fluid_settings( settings );
++    synth = NULL;
++    settings = NULL;
++    thread = wake = NULL;
++    TRACE( "stopped\n" );
++}
++
++static void notify( struct client *client, UINT msg, DWORD_PTR param )
++{
++    DriverCallback( client->desc.dwCallback, client->flags, (HDRVR)client->desc.hMidi, msg,
++                    client->desc.dwInstance, param, 0 );
++}
++
++static void short_message( struct client *client, DWORD msg )
++{
++    BYTE status = msg & 0xff, data1 = (msg >> 8) & 0x7f, data2 = (msg >> 16) & 0x7f;
++    int chan;
++
++    if (!(status & 0x80))  /* running status */
++    {
++        data2 = data1;
++        data1 = status;
++        status = client->running_status;
++    }
++    else if (status < 0xf0) client->running_status = status;
++    chan = status & 0x0f;
++
++    switch (status & 0xf0)
++    {
++    case 0x80: fluid_synth_noteoff( synth, chan, data1 ); break;
++    case 0x90: fluid_synth_noteon( synth, chan, data1, data2 ); break;
++    case 0xa0: fluid_synth_key_pressure( synth, chan, data1, data2 ); break;
++    case 0xb0: fluid_synth_cc( synth, chan, data1, data2 ); break;
++    case 0xc0: fluid_synth_program_change( synth, chan, data1 ); break;
++    case 0xd0: fluid_synth_channel_pressure( synth, chan, data1 ); break;
++    case 0xe0: fluid_synth_pitch_bend( synth, chan, data1 | (data2 << 7) ); break;
++    case 0xf0:
++        if (status == 0xff) fluid_synth_system_reset( synth );
++        break;
++    }
++}
++
++static DWORD long_message( struct client *client, MIDIHDR *header, DWORD size )
++{
++    BYTE *data = (BYTE *)header->lpData;
++    DWORD len = header->dwBufferLength;
++
++    if (size < offsetof(MIDIHDR, dwOffset) || !data) return MIDIERR_UNPREPARED;
++    if (!(header->dwFlags & MHDR_PREPARED)) return MIDIERR_UNPREPARED;
++    if (header->dwFlags & MHDR_INQUEUE) return MIDIERR_STILLPLAYING;
++
++    /* system exclusive: F0 ... F7, given to FluidSynth without them (GM and GS resets, master volume ...) */
++    if (len >= 2 && data[0] == 0xf0)
++    {
++        DWORD end = 1;
++        while (end < len && data[end] != 0xf7) end++;
++        fluid_synth_sysex( synth, (const char *)data + 1, end - 1, NULL, NULL, NULL, 0 );
++    }
++    else
++    {
++        /* some programs send short messages this way */
++        DWORD i = 0;
++        while (i < len)
++        {
++            DWORD msg = data[i];
++            BYTE status = (data[i] & 0x80) ? data[i] : client->running_status;
++            int count = (status & 0xf0) == 0xc0 || (status & 0xf0) == 0xd0 ? 2 : 3;
++            if (!(data[i] & 0x80)) count--;
++            if (i + count > len) break;
++            if (count >= 2) msg |= data[i + 1] << 8;
++            if (count >= 3) msg |= data[i + 2] << 16;
++            short_message( client, msg );
++            i += count;
++        }
++    }
++    header->dwFlags &= ~MHDR_INQUEUE;
++    header->dwFlags |= MHDR_DONE;
++    notify( client, MOM_DONE, (DWORD_PTR)header );
++    return MMSYSERR_NOERROR;
++}
++
++static DWORD open_client( DWORD_PTR *user, MIDIOPENDESC *desc, DWORD flags )
++{
++    unsigned int i;
++
++    if (!desc) return MMSYSERR_INVALPARAM;
++    for (i = 0; i < MAX_CLIENTS; i++) if (!clients[i].used) break;
++    if (i == MAX_CLIENTS) return MMSYSERR_ALLOCATED;
++    if (!start_synth()) return MMSYSERR_ERROR;
++    clients[i].used = TRUE;
++    clients[i].desc = *desc;
++    clients[i].flags = HIWORD(flags & CALLBACK_TYPEMASK);
++    clients[i].running_status = 0;
++    open_count++;
++    *user = i;
++    notify( &clients[i], MOM_OPEN, 0 );
++    return MMSYSERR_NOERROR;
++}
++
++static DWORD close_client( struct client *client )
++{
++    notify( client, MOM_CLOSE, 0 );
++    client->used = FALSE;
++    if (!--open_count) stop_synth();
++    return MMSYSERR_NOERROR;
++}
++
++static DWORD get_caps( MIDIOUTCAPSW *caps, DWORD size )
++{
++    MIDIOUTCAPSW out = { 0 };
++
++    if (!caps) return MMSYSERR_INVALPARAM;
++    out.wMid = MM_MICROSOFT;
++    out.wPid = 27;   /* MM_MSFT_GENERIC_MIDISYNTH */
++    out.vDriverVersion = 0x0500;
++    lstrcpyW( out.szPname, L"Microsoft GS Wavetable Synth" );
++    out.wTechnology = MOD_SWSYNTH;
++    out.wVoices = 32;
++    out.wNotes = 32;
++    out.wChannelMask = 0xffff;
++    out.dwSupport = MIDICAPS_VOLUME | MIDICAPS_LRVOLUME;
++    memcpy( caps, &out, min( size, sizeof(out) ) );
++    return MMSYSERR_NOERROR;
++}
++
++/**************************************************************************
++ *              modMessage
++ */
++DWORD WINAPI modMessage( UINT id, UINT msg, DWORD_PTR user, DWORD_PTR param1, DWORD_PTR param2 )
++{
++    struct client *client = user < MAX_CLIENTS ? &clients[user] : NULL;
++    DWORD ret;
++
++    TRACE( "%04x %04x %08Ix %08Ix %08Ix\n", id, msg, user, param1, param2 );
++
++    switch (msg)
++    {
++    case DRVM_INIT:
++    case DRVM_EXIT:
++    case DRVM_ENABLE:
++    case DRVM_DISABLE:
++        return MMSYSERR_NOERROR;
++    case MODM_GETNUMDEVS:
++        return find_soundfont() ? 1 : 0;
++    }
++    if (id != 0) return MMSYSERR_BADDEVICEID;
++
++    EnterCriticalSection( &cs );
++    switch (msg)
++    {
++    case MODM_GETDEVCAPS:
++        ret = get_caps( (MIDIOUTCAPSW *)param1, param2 );
++        break;
++    case MODM_OPEN:
++        ret = open_client( (DWORD_PTR *)user, (MIDIOPENDESC *)param1, param2 );
++        break;
++    case MODM_CLOSE:
++        ret = client && client->used ? close_client( client ) : MMSYSERR_INVALHANDLE;
++        break;
++    case MODM_DATA:
++        if (client && client->used) short_message( client, param1 );
++        ret = client && client->used ? MMSYSERR_NOERROR : MMSYSERR_INVALHANDLE;
++        break;
++    case MODM_LONGDATA:
++        ret = client && client->used ? long_message( client, (MIDIHDR *)param1, param2 ) : MMSYSERR_INVALHANDLE;
++        break;
++    case MODM_RESET:
++        if (synth)
++        {
++            int chan;
++            for (chan = 0; chan < 16; chan++) fluid_synth_all_notes_off( synth, chan );
++        }
++        ret = MMSYSERR_NOERROR;
++        break;
++    case MODM_GETVOLUME:
++        if (param1) *(DWORD *)param1 = volume;
++        ret = param1 ? MMSYSERR_NOERROR : MMSYSERR_INVALPARAM;
++        break;
++    case MODM_SETVOLUME:
++        volume = param1;
++        apply_volume();
++        ret = MMSYSERR_NOERROR;
++        break;
++    case MODM_PREPARE:
++    case MODM_UNPREPARE:
++    default:
++        ret = MMSYSERR_NOTSUPPORTED;  /* winmm prepares the headers itself */
++        break;
++    }
++    LeaveCriticalSection( &cs );
++    return ret;
++}
++
++/**************************************************************************
++ *              DriverProc
++ */
++LRESULT CALLBACK DriverProc( DWORD_PTR id, HDRVR driver, UINT msg, LPARAM param1, LPARAM param2 )
++{
++    switch (msg)
++    {
++    case DRV_LOAD:
++    case DRV_FREE:
++    case DRV_OPEN:
++    case DRV_CLOSE:
++    case DRV_ENABLE:
++    case DRV_DISABLE:
++    case DRV_QUERYCONFIGURE:
++    case DRV_CONFIGURE:
++        return 1;
++    case DRV_INSTALL:
++    case DRV_REMOVE:
++        return DRV_SUCCESS;
++    }
++    return DefDriverProc( id, driver, msg, param1, param2 );
++}
+diff --git a/dlls/winesynth.drv/winesynth.drv.spec b/dlls/winesynth.drv/winesynth.drv.spec
+new file mode 100644
+--- /dev/null
++++ b/dlls/winesynth.drv/winesynth.drv.spec
+@@ -0,0 +1,2 @@
++@ stdcall -private DriverProc(long long long long long)
++@ stdcall -private modMessage(long long long long long)
+diff --git a/dlls/winmm/lolvldrv.c b/dlls/winmm/lolvldrv.c
+--- a/dlls/winmm/lolvldrv.c
++++ b/dlls/winmm/lolvldrv.c
+@@ -90,6 +90,7 @@
+     DWORD			ret;
+     WINE_MM_DRIVER_PART*	part;
+     WINE_LLTYPE*		llType = &llTypes[mld->type];
++    UINT			dev;
+ 
+     TRACE("(%s %d %u 0x%08Ix 0x%08Ix 0x%08Ix)\n",
+ 	  llTypes[mld->type].typestr, mld->uDeviceID, wMsg,
+@@ -113,9 +114,12 @@
+ 
+     assert(part->fnMessage32);
+ 
++    /* a driver numbers its own devices from 0: with more than one driver of a type (a synthesizer and
++     * the ALSA MIDI ports), the global ID is past its first */
++    dev = (UINT16)mld->uDeviceID == (UINT16)-1 ? mld->uDeviceID : mld->uDeviceID - part->nIDMin;
+     TRACE("Calling message(dev=%d msg=%u usr=0x%08Ix p1=0x%08Ix p2=0x%08Ix)\n",
+-          mld->uDeviceID, wMsg, mld->dwDriverInstance, dwParam1, dwParam2);
+-    ret = part->fnMessage32(mld->uDeviceID, wMsg, mld->dwDriverInstance, dwParam1, dwParam2);
++          dev, wMsg, mld->dwDriverInstance, dwParam1, dwParam2);
++    ret = part->fnMessage32(dev, wMsg, mld->dwDriverInstance, dwParam1, dwParam2);
+     TRACE("=> %s\n", WINMM_ErrorToString(ret));
+ 
+     return ret;
+@@ -481,6 +485,8 @@
+  */
+ static void MMDRV_Init(void)
+ {
++    /* first, as Windows' own synthesizer is: MIDI output 0, which the MIDI mapper plays through */
++    MMDRV_Install("winesynth", "winesynth.drv", FALSE);
+     MMDRV_Install("mmdevapi", "mmdevapi.dll", FALSE);
+     MMDRV_Install("wavemapper", "msacm32.drv", TRUE);
+     MMDRV_Install("midimapper", "midimap.dll", TRUE);
+diff --git a/libs/fluidsynth/src/rvoice/fluid_iir_filter.c b/libs/fluidsynth/src/rvoice/fluid_iir_filter.c
+--- a/libs/fluidsynth/src/rvoice/fluid_iir_filter.c
++++ b/libs/fluidsynth/src/rvoice/fluid_iir_filter.c
+@@ -67,7 +67,6 @@
+     /* Range: SF2.01 section 8.1.3 # 8 (convert from cB to dB => /10) */
+     fluid_clip(q_dB, 0.0f, 96.0f);
+ 
+-#if 0 /* unused in Wine */
+     /* Short version: Modify the Q definition in a way, that a Q of 0
+      * dB leads to no resonance hump in the freq. response.
+      *
+@@ -83,8 +82,8 @@
+      * resonance peak not over the DC gain, but over the frequency
+      * response of a non-resonant filter.  This idea is implemented as
+      * follows: */
+-    q_dB -= 3.01f;
+-#endif /* unused in Wine */
++    if(fluid_soundfont_defaults) /* not in Wine's dmsynth */
++        q_dB -= 3.01f;
+ 
+     /* The 'sound font' Q is defined in dB. The filter needs a linear
+        q. Convert. */
+diff --git a/libs/fluidsynth/src/synth/fluid_gen.c b/libs/fluidsynth/src/synth/fluid_gen.c
+--- a/libs/fluidsynth/src/synth/fluid_gen.c
++++ b/libs/fluidsynth/src/synth/fluid_gen.c
+@@ -109,11 +109,10 @@
+         gen[i].flags = GEN_UNUSED;
+         gen[i].mod = 0.0;
+         gen[i].nrpn = (channel == NULL) ? 0.0 : fluid_channel_get_gen(channel, i);
+-#if 0 /* unused in Wine */
+-        gen[i].val = fluid_gen_info[i].def;
+-#else
+-        gen[i].val = 0.0;
+-#endif
++        if(fluid_soundfont_defaults)
++            gen[i].val = fluid_gen_info[i].def;
++        else /* Wine's dmsynth */
++            gen[i].val = 0.0;
+     }
+ }
+ 
+diff --git a/libs/fluidsynth/src/synth/fluid_synth.c b/libs/fluidsynth/src/synth/fluid_synth.c
+--- a/libs/fluidsynth/src/synth/fluid_synth.c
++++ b/libs/fluidsynth/src/synth/fluid_synth.c
+@@ -162,6 +162,8 @@
+  * explicitly overridden by the sound font in order to turn them off.
+  */
+ 
++int fluid_soundfont_defaults = 0;
++
+ static fluid_mod_t default_vel2att_mod;        /* SF2.01 section 8.4.1  */
+ /*not static */ fluid_mod_t default_vel2filter_mod;     /* SF2.01 section 8.4.2  */
+ static fluid_mod_t default_at2viblfo_mod;      /* SF2.01 section 8.4.3  */
+@@ -302,7 +304,7 @@
+ 
+     init_dither();
+ 
+-#if 0 /* unused in Wine */
++    /* Wine: the default modulators are set up always, and added only with fluid_soundfont_defaults */
+     /* custom_breath2att_mod is not a default modulator specified in SF2.01.
+      it is intended to replace default_vel2att_mod on demand using
+      API fluid_set_breath_mode() or command shell setbreathmode.
+@@ -483,7 +485,6 @@
+     fluid_mod_set_dest(&custom_balance_mod, GEN_CUSTOM_BALANCE);     /* Destination: stereo balance */
+     /* Amount: 96 dB of attenuation (on the opposite channel) */
+     fluid_mod_set_amount(&custom_balance_mod, FLUID_PEAK_ATTENUATION); /* Amount: 960 */
+-#endif /* unused in Wine */
+ 
+ #if defined(LIBINSTPATCH_SUPPORT)
+     /* defer libinstpatch init to fluid_instpatch.c to avoid #include "libinstpatch.h" */
+@@ -843,6 +844,8 @@
+     /* Setup the list of default modulators.
+      * Needs to happen after eventhandler has been set up, as fluid_synth_enter_api is called in the process */
+     synth->default_mod = NULL;
++    if(fluid_soundfont_defaults)
++    {
+     fluid_synth_add_default_mod(synth, &default_vel2att_mod, FLUID_SYNTH_ADD);
+     fluid_synth_add_default_mod(synth, &default_vel2filter_mod, FLUID_SYNTH_ADD);
+     fluid_synth_add_default_mod(synth, &default_at2viblfo_mod, FLUID_SYNTH_ADD);
+@@ -854,6 +857,7 @@
+     fluid_synth_add_default_mod(synth, &default_chorus_mod, FLUID_SYNTH_ADD);
+     fluid_synth_add_default_mod(synth, &default_pitch_bend_mod, FLUID_SYNTH_ADD);
+     fluid_synth_add_default_mod(synth, &custom_balance_mod, FLUID_SYNTH_ADD);
++    }
+ 
+     /* Create and initialize the Fx unit.*/
+     fluid_settings_getint(settings, "synth.ladspa.active", &with_ladspa);
+diff --git a/libs/fluidsynth/src/synth/fluid_voice.c b/libs/fluidsynth/src/synth/fluid_voice.c
+--- a/libs/fluidsynth/src/synth/fluid_voice.c
++++ b/libs/fluidsynth/src/synth/fluid_voice.c
+@@ -1398,18 +1398,12 @@
+     */
+     fluid_voice_gen_set(voice, GEN_EXCLUSIVECLASS, 0);
+ 
+-#if 0 /* unused in Wine */
+     /* Speed up the volume envelope */
+     /* The previously-used value of "-200" was found through listening tests
+        with hi-hat samples. This was changed to "-2000" after "-200" was shown
+-       to cause too long cut times in most cases. */
+-    fluid_voice_gen_set(voice, GEN_VOLENVRELEASE, -2000);
++       to cause too long cut times in most cases. Wine's dmsynth cuts at once. */
++    fluid_voice_gen_set(voice, GEN_VOLENVRELEASE, fluid_soundfont_defaults ? -2000 : -32768);
+     fluid_voice_update_param(voice, GEN_VOLENVRELEASE);
+-#else
+-    /* Speed up the volume envelope */
+-    fluid_voice_gen_set(voice, GEN_VOLENVRELEASE, -32768);
+-    fluid_voice_update_param(voice, GEN_VOLENVRELEASE);
+-#endif
+ 
+     at_tick = fluid_channel_get_min_note_length_ticks(voice->channel);
+     UPDATE_RVOICE_I1(fluid_rvoice_noteoff, at_tick);
+diff --git a/libs/fluidsynth/src/utils/fluid_sys.h b/libs/fluidsynth/src/utils/fluid_sys.h
+--- a/libs/fluidsynth/src/utils/fluid_sys.h
++++ b/libs/fluidsynth/src/utils/fluid_sys.h
+@@ -805,4 +805,8 @@
+ #ifdef __cplusplus
+ }
+ #endif
++/* Wine: dmsynth sets every generator and modulator itself, as DirectMusic does; the
++ * MIDI synthesizer driver sets this to play SoundFonts with their standard defaults */
++extern int fluid_soundfont_defaults;
++
+ #endif /* _FLUID_SYS_H */
