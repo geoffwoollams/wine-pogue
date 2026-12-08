@@ -48,7 +48,7 @@ UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplica
 | ✅ | Microsoft Solitaire Collection (`Microsoft.MicrosoftSolitaireCollection`) | Playable. |
 | ✅ | Project Spark (`Microsoft.Dakota`) | Playable. |
 | ⚠️ | Windows Calculator (`Microsoft.WindowsCalculator`) | Works, with Standard, Scientific, date calculation, currency converter, memory and history. Not yet stable. |
-| ⚠️ | Paint 3D (`Microsoft.MSPaint`) | Opens and draws its interface, canvas and text tool. Not yet stable. |
+| ⚠️ | Paint 3D (`Microsoft.MSPaint`) | Draws with its brushes, places 2D and 3D shapes and stickers, lists its textures and effect filters, and opens and saves images. The text tool places its box in the wrong spot. Not yet stable. |
 | ❌ | Microsoft Jigsaw (`Microsoft.MicrosoftJigsaw`) | Starts to its main page; Classic Jigsaw lists its puzzle packs and makes custom puzzles from the camera or a photo. Opening a puzzle pack doesn't finish loading yet. Not yet playable. |
 | ⚠️ | Windows Camera (`Microsoft.WindowsCamera`) | Shows the live preview, switches between photo and video, takes photos and records video. Not yet stable. |
 | ⚠️ | Media Player (`Microsoft.ZuneMusic`) | Shows its interface, home page and navigation pane. Not yet stable. |
