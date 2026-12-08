@@ -1,0 +1,646 @@
+Subject: windows.networking: StreamSocket has a StreamSocketControl.
+
+StreamSocket.Control returned E_NOTIMPL. The control keeps NoDelay, KeepAlive,
+OutboundBufferSizeInBytes, QualityOfService, OutboundUnicastHopLimit, IgnorableServerCertificateErrors
+(a vector of ChainValidationResult), SerializeConnectionAttempts, ClientCertificate and
+MinProtectionLevel, with Windows' defaults. The socket options are set when the socket connects, and a TLS
+session doesn't check the server's certificate when the app has listed errors to ignore.
+diff --git a/dlls/windows.networking/control.c b/dlls/windows.networking/control.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.networking/control.c
+@@ -0,0 +1,512 @@
++/* StreamSocketControl: a StreamSocket's settings, applied when it connects
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++#include "wine/iid_once.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(winsock);
++
++/* IStreamSocketControl 1-4 and the IVector<ChainValidationResult> of IgnorableServerCertificateErrors aren't in
++ * our headers: their tables are declared here. */
++static const GUID IID_IStreamSocketControl = {0xfe25adf1,0x92ab,0x4af3,{0x99,0x92,0x0f,0x4c,0x85,0xe3,0x6c,0xc4}};
++static const GUID IID_IStreamSocketControl2 = {0xc2d09a56,0x060f,0x44c1,{0xb8,0xe2,0x1f,0xbf,0x60,0xbd,0x62,0xc5}};
++static const GUID IID_IStreamSocketControl3 = {0xc56a444c,0x4e74,0x403e,{0x89,0x4c,0xb3,0x1c,0xae,0x5c,0x73,0x42}};
++static const GUID IID_IStreamSocketControl4 = {0x964e2b3d,0xec27,0x4888,{0xb3,0xce,0xc7,0x4b,0x41,0x84,0x23,0xad}};
++static const GUID IID_IVector_ChainValidationResult = {0xd7828cf7,0x4301,0x58d3,{0xaa,0xb5,0x06,0xe5,0xee,0xfc,0xf7,0x9f}};
++static const GUID IID_IVectorView_ChainValidationResult = {0xcb383486,0xc2bc,0x5756,{0x91,0x2d,0x6a,0x70,0x8a,0x07,0xe5,0xbd}};
++static const GUID IID_IIterable_ChainValidationResult = {0x2628f58f,0x3f02,0x54f2,{0x80,0x8f,0xe1,0x11,0x77,0x09,0xd6,0xd0}};
++static const GUID IID_IIterator_ChainValidationResult = {0x8bcad2b7,0x0e3b,0x5eae,{0xbf,0x69,0xe1,0xf6,0xd9,0xc8,0x88,0xf8}};
++
++/* ---- a list of ChainValidationResult (Int32 enum values): IVector, IVectorView and IIterable on one object ---- */
++
++struct result_list
++{
++    const void *const *vector_vtbl;
++    const void *const *view_vtbl;
++    const void *const *iterable_vtbl;
++    LONG ref;
++    SRWLOCK lock;
++    INT32 *items;
++    UINT32 count, size;
++};
++
++struct result_iterator
++{
++    const void *const *vtbl;
++    LONG ref;
++    struct result_list *list;
++    UINT32 index;
++};
++
++#define LIST_FROM( member ) CONTAINING_RECORD( iface, struct result_list, member )
++
++static HRESULT list_qi( struct result_list *list, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IVector_ChainValidationResult ))
++        *out = &list->vector_vtbl;
++    else if (IsEqualGUID( iid, &IID_IVectorView_ChainValidationResult )) *out = &list->view_vtbl;
++    else if (IsEqualGUID( iid, &IID_IIterable_ChainValidationResult )) *out = &list->iterable_vtbl;
++    else { *out = NULL; return E_NOINTERFACE; }
++    InterlockedIncrement( &list->ref );
++    return S_OK;
++}
++
++static ULONG list_release( struct result_list *list )
++{
++    ULONG ref = InterlockedDecrement( &list->ref );
++    if (!ref)
++    {
++        free( list->items );
++        free( list );
++    }
++    return ref;
++}
++
++static HRESULT list_get_at( struct result_list *list, UINT32 index, INT32 *value )
++{
++    HRESULT hr = S_OK;
++
++    if (!value) return E_POINTER;
++    AcquireSRWLockShared( &list->lock );
++    if (index < list->count) *value = list->items[index];
++    else hr = E_BOUNDS;
++    ReleaseSRWLockShared( &list->lock );
++    return hr;
++}
++
++static HRESULT list_index_of( struct result_list *list, INT32 value, UINT32 *index, boolean *found )
++{
++    UINT32 i;
++
++    AcquireSRWLockShared( &list->lock );
++    for (i = 0; i < list->count; i++) if (list->items[i] == value) break;
++    *found = i < list->count;
++    *index = *found ? i : 0;
++    ReleaseSRWLockShared( &list->lock );
++    return S_OK;
++}
++
++static HRESULT list_get_many( struct result_list *list, UINT32 start, UINT32 size, INT32 *items, UINT32 *count )
++{
++    UINT32 i;
++
++    AcquireSRWLockShared( &list->lock );
++    for (i = 0; start + i < list->count && i < size; i++) items[i] = list->items[start + i];
++    *count = i;
++    ReleaseSRWLockShared( &list->lock );
++    return S_OK;
++}
++
++static HRESULT list_insert( struct result_list *list, UINT32 index, INT32 value )
++{
++    HRESULT hr = S_OK;
++    INT32 *items;
++
++    AcquireSRWLockExclusive( &list->lock );
++    if (index > list->count) hr = E_BOUNDS;
++    else if (list->count == list->size && !(items = realloc( list->items, (list->size * 2 + 4) * sizeof(*items) )))
++        hr = E_OUTOFMEMORY;
++    else
++    {
++        if (list->count == list->size) { list->items = items; list->size = list->size * 2 + 4; }
++        memmove( list->items + index + 1, list->items + index, (list->count - index) * sizeof(*list->items) );
++        list->items[index] = value;
++        list->count++;
++    }
++    ReleaseSRWLockExclusive( &list->lock );
++    return hr;
++}
++
++static HRESULT list_remove( struct result_list *list, UINT32 index )
++{
++    HRESULT hr = S_OK;
++
++    AcquireSRWLockExclusive( &list->lock );
++    if (index >= list->count) hr = E_BOUNDS;
++    else
++    {
++        list->count--;
++        memmove( list->items + index, list->items + index + 1, (list->count - index) * sizeof(*list->items) );
++    }
++    ReleaseSRWLockExclusive( &list->lock );
++    return hr;
++}
++
++static HRESULT WINAPI iterator_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    struct result_iterator *it = iface;
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IIterator_ChainValidationResult ))
++    {
++        *out = it;
++        InterlockedIncrement( &it->ref );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++static ULONG WINAPI iterator_AddRef( void *iface ) { return InterlockedIncrement( &((struct result_iterator *)iface)->ref ); }
++static ULONG WINAPI iterator_Release( void *iface )
++{
++    struct result_iterator *it = iface;
++    ULONG ref = InterlockedDecrement( &it->ref );
++    if (!ref)
++    {
++        list_release( it->list );
++        free( it );
++    }
++    return ref;
++}
++static HRESULT WINAPI common_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI common_GetRuntimeClassName( void *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI common_GetTrustLevel( void *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++static HRESULT WINAPI iterator_get_Current( void *iface, INT32 *value )
++{
++    struct result_iterator *it = iface;
++    return list_get_at( it->list, it->index, value );
++}
++static HRESULT WINAPI iterator_get_HasCurrent( void *iface, boolean *value )
++{
++    struct result_iterator *it = iface;
++    *value = it->index < it->list->count;
++    return S_OK;
++}
++static HRESULT WINAPI iterator_MoveNext( void *iface, boolean *value )
++{
++    struct result_iterator *it = iface;
++    if (it->index < it->list->count) it->index++;
++    *value = it->index < it->list->count;
++    return S_OK;
++}
++static HRESULT WINAPI iterator_GetMany( void *iface, UINT32 size, INT32 *items, UINT32 *count )
++{
++    struct result_iterator *it = iface;
++    HRESULT hr = list_get_many( it->list, it->index, size, items, count );
++    it->index += *count;
++    return hr;
++}
++static const void *const iterator_vtbl[] =
++{
++    iterator_QueryInterface, iterator_AddRef, iterator_Release, common_GetIids, common_GetRuntimeClassName, common_GetTrustLevel,
++    iterator_get_Current, iterator_get_HasCurrent, iterator_MoveNext, iterator_GetMany,
++};
++
++static HRESULT list_first( struct result_list *list, void **out )
++{
++    struct result_iterator *it;
++
++    if (!(it = calloc( 1, sizeof(*it) ))) return E_OUTOFMEMORY;
++    it->vtbl = iterator_vtbl;
++    it->ref = 1;
++    it->list = list;
++    InterlockedIncrement( &list->ref );
++    *out = it;
++    return S_OK;
++}
++
++/* IVector */
++static HRESULT WINAPI vector_QueryInterface( void *iface, REFIID iid, void **out ) { return list_qi( LIST_FROM( vector_vtbl ), iid, out ); }
++static ULONG WINAPI vector_AddRef( void *iface ) { return InterlockedIncrement( &LIST_FROM( vector_vtbl )->ref ); }
++static ULONG WINAPI vector_Release( void *iface ) { return list_release( LIST_FROM( vector_vtbl ) ); }
++static HRESULT WINAPI vector_GetAt( void *iface, UINT32 index, INT32 *value ) { return list_get_at( LIST_FROM( vector_vtbl ), index, value ); }
++static HRESULT WINAPI vector_get_Size( void *iface, UINT32 *value ) { *value = LIST_FROM( vector_vtbl )->count; return S_OK; }
++static HRESULT WINAPI vector_GetView( void *iface, void **value )
++{
++    struct result_list *list = LIST_FROM( vector_vtbl );
++    *value = &list->view_vtbl;
++    InterlockedIncrement( &list->ref );
++    return S_OK;
++}
++static HRESULT WINAPI vector_IndexOf( void *iface, INT32 value, UINT32 *index, boolean *found )
++{ return list_index_of( LIST_FROM( vector_vtbl ), value, index, found ); }
++static HRESULT WINAPI vector_SetAt( void *iface, UINT32 index, INT32 value )
++{
++    struct result_list *list = LIST_FROM( vector_vtbl );
++    HRESULT hr = S_OK;
++    AcquireSRWLockExclusive( &list->lock );
++    if (index < list->count) list->items[index] = value;
++    else hr = E_BOUNDS;
++    ReleaseSRWLockExclusive( &list->lock );
++    return hr;
++}
++static HRESULT WINAPI vector_InsertAt( void *iface, UINT32 index, INT32 value ) { return list_insert( LIST_FROM( vector_vtbl ), index, value ); }
++static HRESULT WINAPI vector_RemoveAt( void *iface, UINT32 index ) { return list_remove( LIST_FROM( vector_vtbl ), index ); }
++static HRESULT WINAPI vector_Append( void *iface, INT32 value )
++{
++    struct result_list *list = LIST_FROM( vector_vtbl );
++    TRACE( "iface %p, value %d.\n", iface, value );
++    return list_insert( list, list->count, value );
++}
++static HRESULT WINAPI vector_RemoveAtEnd( void *iface )
++{
++    struct result_list *list = LIST_FROM( vector_vtbl );
++    return list->count ? list_remove( list, list->count - 1 ) : E_BOUNDS;
++}
++static HRESULT WINAPI vector_Clear( void *iface )
++{
++    struct result_list *list = LIST_FROM( vector_vtbl );
++    AcquireSRWLockExclusive( &list->lock );
++    list->count = 0;
++    ReleaseSRWLockExclusive( &list->lock );
++    return S_OK;
++}
++static HRESULT WINAPI vector_GetMany( void *iface, UINT32 start, UINT32 size, INT32 *items, UINT32 *count )
++{ return list_get_many( LIST_FROM( vector_vtbl ), start, size, items, count ); }
++static HRESULT WINAPI vector_ReplaceAll( void *iface, UINT32 count, INT32 *items )
++{
++    struct result_list *list = LIST_FROM( vector_vtbl );
++    UINT32 i;
++    vector_Clear( iface );
++    for (i = 0; i < count; i++) list_insert( list, i, items[i] );
++    return S_OK;
++}
++static const void *const vector_vtbl[] =
++{
++    vector_QueryInterface, vector_AddRef, vector_Release, common_GetIids, common_GetRuntimeClassName, common_GetTrustLevel,
++    vector_GetAt, vector_get_Size, vector_GetView, vector_IndexOf, vector_SetAt, vector_InsertAt, vector_RemoveAt,
++    vector_Append, vector_RemoveAtEnd, vector_Clear, vector_GetMany, vector_ReplaceAll,
++};
++
++/* IVectorView */
++static HRESULT WINAPI view_QueryInterface( void *iface, REFIID iid, void **out ) { return list_qi( LIST_FROM( view_vtbl ), iid, out ); }
++static ULONG WINAPI view_AddRef( void *iface ) { return InterlockedIncrement( &LIST_FROM( view_vtbl )->ref ); }
++static ULONG WINAPI view_Release( void *iface ) { return list_release( LIST_FROM( view_vtbl ) ); }
++static HRESULT WINAPI view_GetAt( void *iface, UINT32 index, INT32 *value ) { return list_get_at( LIST_FROM( view_vtbl ), index, value ); }
++static HRESULT WINAPI view_get_Size( void *iface, UINT32 *value ) { *value = LIST_FROM( view_vtbl )->count; return S_OK; }
++static HRESULT WINAPI view_IndexOf( void *iface, INT32 value, UINT32 *index, boolean *found )
++{ return list_index_of( LIST_FROM( view_vtbl ), value, index, found ); }
++static HRESULT WINAPI view_GetMany( void *iface, UINT32 start, UINT32 size, INT32 *items, UINT32 *count )
++{ return list_get_many( LIST_FROM( view_vtbl ), start, size, items, count ); }
++static const void *const view_vtbl[] =
++{
++    view_QueryInterface, view_AddRef, view_Release, common_GetIids, common_GetRuntimeClassName, common_GetTrustLevel,
++    view_GetAt, view_get_Size, view_IndexOf, view_GetMany,
++};
++
++/* IIterable */
++static HRESULT WINAPI iterable_QueryInterface( void *iface, REFIID iid, void **out ) { return list_qi( LIST_FROM( iterable_vtbl ), iid, out ); }
++static ULONG WINAPI iterable_AddRef( void *iface ) { return InterlockedIncrement( &LIST_FROM( iterable_vtbl )->ref ); }
++static ULONG WINAPI iterable_Release( void *iface ) { return list_release( LIST_FROM( iterable_vtbl ) ); }
++static HRESULT WINAPI iterable_First( void *iface, void **value ) { return list_first( LIST_FROM( iterable_vtbl ), value ); }
++static const void *const iterable_vtbl[] =
++{
++    iterable_QueryInterface, iterable_AddRef, iterable_Release, common_GetIids, common_GetRuntimeClassName, common_GetTrustLevel,
++    iterable_First,
++};
++
++/* ---- the control ---- */
++
++struct stream_control
++{
++    const void *const *control_vtbl;    /* IStreamSocketControl */
++    const void *const *control2_vtbl;
++    const void *const *control3_vtbl;
++    const void *const *control4_vtbl;
++    LONG ref;
++    boolean no_delay, keep_alive, serialize;
++    UINT32 outbound_buffer;
++    INT32 quality;                      /* SocketQualityOfService */
++    BYTE hop_limit;
++    INT32 min_protection;               /* SocketProtectionLevel */
++    IInspectable *client_certificate;
++    struct result_list *ignorable;
++};
++
++#define CONTROL_FROM( member ) CONTAINING_RECORD( iface, struct stream_control, member )
++
++static HRESULT control_qi( struct stream_control *impl, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IStreamSocketControl ))
++        *out = &impl->control_vtbl;
++    else if (IsEqualGUID( iid, &IID_IStreamSocketControl2 )) *out = &impl->control2_vtbl;
++    else if (IsEqualGUID( iid, &IID_IStreamSocketControl3 )) *out = &impl->control3_vtbl;
++    else if (IsEqualGUID( iid, &IID_IStreamSocketControl4 )) *out = &impl->control4_vtbl;
++    else
++    {
++        if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    InterlockedIncrement( &impl->ref );
++    return S_OK;
++}
++
++static ULONG control_release( struct stream_control *impl )
++{
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref)
++    {
++        if (impl->client_certificate) IInspectable_Release( impl->client_certificate );
++        list_release( impl->ignorable );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI control_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    static const WCHAR class_name[] = L"Windows.Networking.Sockets.StreamSocketControl";
++    return WindowsCreateString( class_name, ARRAY_SIZE(class_name) - 1, name );
++}
++
++#define CONTROL_IUNKNOWN( pfx, member )                                                                            \
++    static HRESULT WINAPI pfx##_QueryInterface( void *iface, REFIID iid, void **out ) { return control_qi( CONTROL_FROM( member ), iid, out ); } \
++    static ULONG WINAPI pfx##_AddRef( void *iface ) { return InterlockedIncrement( &CONTROL_FROM( member )->ref ); }   \
++    static ULONG WINAPI pfx##_Release( void *iface ) { return control_release( CONTROL_FROM( member ) ); }
++
++CONTROL_IUNKNOWN( control1, control_vtbl )
++CONTROL_IUNKNOWN( control2, control2_vtbl )
++CONTROL_IUNKNOWN( control3, control3_vtbl )
++CONTROL_IUNKNOWN( control4, control4_vtbl )
++
++#define GET_PUT( name, member, field, type )                                                                       \
++    static HRESULT WINAPI control_get_##name( void *iface, type *value )                                           \
++    { if (!value) return E_POINTER; *value = CONTROL_FROM( member )->field; return S_OK; }                          \
++    static HRESULT WINAPI control_put_##name( void *iface, type value )                                            \
++    { TRACE( "iface %p, " #name " %d.\n", iface, (int)value ); CONTROL_FROM( member )->field = value; return S_OK; }
++
++GET_PUT( NoDelay, control_vtbl, no_delay, boolean )
++GET_PUT( KeepAlive, control_vtbl, keep_alive, boolean )
++GET_PUT( OutboundBufferSizeInBytes, control_vtbl, outbound_buffer, UINT32 )
++GET_PUT( QualityOfService, control_vtbl, quality, INT32 )
++GET_PUT( OutboundUnicastHopLimit, control_vtbl, hop_limit, BYTE )
++GET_PUT( SerializeConnectionAttempts, control3_vtbl, serialize, boolean )
++GET_PUT( MinProtectionLevel, control4_vtbl, min_protection, INT32 )
++
++static const void *const control1_vtbl[] =
++{
++    control1_QueryInterface, control1_AddRef, control1_Release, common_GetIids, control_GetRuntimeClassName, common_GetTrustLevel,
++    control_get_NoDelay, control_put_NoDelay, control_get_KeepAlive, control_put_KeepAlive,
++    control_get_OutboundBufferSizeInBytes, control_put_OutboundBufferSizeInBytes,
++    control_get_QualityOfService, control_put_QualityOfService,
++    control_get_OutboundUnicastHopLimit, control_put_OutboundUnicastHopLimit,
++};
++
++static HRESULT WINAPI control_get_IgnorableServerCertificateErrors( void *iface, void **value )
++{
++    struct stream_control *impl = CONTROL_FROM( control2_vtbl );
++    if (!value) return E_POINTER;
++    *value = &impl->ignorable->vector_vtbl;
++    InterlockedIncrement( &impl->ignorable->ref );
++    return S_OK;
++}
++
++static const void *const control2_vtbl[] =
++{
++    control2_QueryInterface, control2_AddRef, control2_Release, common_GetIids, control_GetRuntimeClassName, common_GetTrustLevel,
++    control_get_IgnorableServerCertificateErrors,
++};
++
++static HRESULT WINAPI control_get_ClientCertificate( void *iface, IInspectable **value )
++{
++    struct stream_control *impl = CONTROL_FROM( control3_vtbl );
++    if (!value) return E_POINTER;
++    if ((*value = impl->client_certificate)) IInspectable_AddRef( *value );
++    return S_OK;
++}
++
++static HRESULT WINAPI control_put_ClientCertificate( void *iface, IInspectable *value )
++{
++    struct stream_control *impl = CONTROL_FROM( control3_vtbl );
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (value) IInspectable_AddRef( value );
++    if (impl->client_certificate) IInspectable_Release( impl->client_certificate );
++    impl->client_certificate = value;
++    return S_OK;
++}
++
++static const void *const control3_vtbl[] =
++{
++    control3_QueryInterface, control3_AddRef, control3_Release, common_GetIids, control_GetRuntimeClassName, common_GetTrustLevel,
++    control_get_SerializeConnectionAttempts, control_put_SerializeConnectionAttempts,
++    control_get_ClientCertificate, control_put_ClientCertificate,
++};
++
++static const void *const control4_vtbl[] =
++{
++    control4_QueryInterface, control4_AddRef, control4_Release, common_GetIids, control_GetRuntimeClassName, common_GetTrustLevel,
++    control_get_MinProtectionLevel, control_put_MinProtectionLevel,
++};
++
++/* a new control with Windows' defaults: Nagle on (NoDelay is true on Windows' StreamSocketControl), no keep-alive,
++ * the system's buffer size and hop limit, and certificate errors not ignored */
++HRESULT stream_control_create( struct stream_control **out )
++{
++    struct stream_control *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    if (!(impl->ignorable = calloc( 1, sizeof(*impl->ignorable) ))) { free( impl ); return E_OUTOFMEMORY; }
++    impl->ignorable->vector_vtbl = vector_vtbl;
++    impl->ignorable->view_vtbl = view_vtbl;
++    impl->ignorable->iterable_vtbl = iterable_vtbl;
++    impl->ignorable->ref = 1;
++    InitializeSRWLock( &impl->ignorable->lock );
++    impl->control_vtbl = control1_vtbl;
++    impl->control2_vtbl = control2_vtbl;
++    impl->control3_vtbl = control3_vtbl;
++    impl->control4_vtbl = control4_vtbl;
++    impl->ref = 1;
++    impl->no_delay = TRUE;
++    impl->serialize = TRUE;
++    impl->min_protection = SocketProtectionLevel_Tls10;
++    *out = impl;
++    return S_OK;
++}
++
++void stream_control_release( struct stream_control *control )
++{
++    if (control) control_release( control );
++}
++
++HRESULT stream_control_get( struct stream_control *control, IInspectable **value )
++{
++    *value = (IInspectable *)&control->control_vtbl;
++    InterlockedIncrement( &control->ref );
++    return S_OK;
++}
++
++/* the settings on a socket that is about to connect */
++void stream_control_apply( struct stream_control *control, SOCKET s )
++{
++    int value;
++
++    if (!control) return;
++    value = control->no_delay;
++    setsockopt( s, IPPROTO_TCP, TCP_NODELAY, (char *)&value, sizeof(value) );
++    value = control->keep_alive;
++    setsockopt( s, SOL_SOCKET, SO_KEEPALIVE, (char *)&value, sizeof(value) );
++    if (control->outbound_buffer)
++    {
++        value = control->outbound_buffer;
++        setsockopt( s, SOL_SOCKET, SO_SNDBUF, (char *)&value, sizeof(value) );
++    }
++    if (control->hop_limit)
++    {
++        value = control->hop_limit;
++        setsockopt( s, IPPROTO_IP, IP_TTL, (char *)&value, sizeof(value) );
++    }
++}
++
++/* whether the app said some certificate errors are to be ignored: the server's certificate isn't checked then */
++BOOL stream_control_ignores_certificate_errors( struct stream_control *control )
++{
++    return control && control->ignorable->count;
++}
+diff --git a/dlls/windows.networking/streamsocket.c b/dlls/windows.networking/streamsocket.c
+--- a/dlls/windows.networking/streamsocket.c
++++ b/dlls/windows.networking/streamsocket.c
+@@ -238,6 +238,7 @@
+     WCHAR host[256];          /* what ConnectAsync last connected to */
+     WCHAR service[64];
+     SocketProtectionLevel protection;
++    struct stream_control *control;   /* StreamSocketControl, made when asked for */
+     CRITICAL_SECTION cs;
+ };
+ 
+@@ -293,6 +294,7 @@
+     {
+         socket_close( impl );
+         if (impl->streams) IInspectable_Release( impl->streams );
++        stream_control_release( impl->control );
+         impl->cs.DebugInfo->Spare[0] = 0;
+         DeleteCriticalSection( &impl->cs );
+         free( impl );
+@@ -320,9 +322,16 @@
+ 
+ static HRESULT WINAPI socket_get_Control( IStreamSocket *iface, IInspectable **value )
+ {
+-    FIXME( "iface %p, value %p stub!\n", iface, value );
+-    *value = NULL;
+-    return E_NOTIMPL;
++    struct streamsocket *impl = impl_from_IStreamSocket( iface );
++    HRESULT hr = S_OK;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    EnterCriticalSection( &impl->cs );
++    if (!impl->control) hr = stream_control_create( &impl->control );
++    if (SUCCEEDED(hr)) hr = stream_control_get( impl->control, value );
++    LeaveCriticalSection( &impl->cs );
++    return hr;
+ }
+ 
+ static HRESULT WINAPI socket_get_Information( IStreamSocket *iface, IInspectable **value )
+@@ -413,7 +422,8 @@
+         s = impl->s;
+         LeaveCriticalSection( &impl->cs );
+         if (s == INVALID_SOCKET) return HRESULT_FROM_WIN32( WSAENOTCONN );
+-        if (FAILED(hr = tls_handshake( s, ctx->host, &tls ))) return hr;
++        if (FAILED(hr = tls_handshake( s, ctx->host, !stream_control_ignores_certificate_errors( impl->control ), &tls )))
++            return hr;
+         EnterCriticalSection( &impl->cs );
+         if (impl->streams) IInspectable_Release( impl->streams );
+         impl->streams = NULL;
+@@ -430,6 +440,9 @@
+     for (ai = list; ai; ai = ai->ai_next)
+     {
+         if ((s = socket( ai->ai_family, ai->ai_socktype, ai->ai_protocol )) == INVALID_SOCKET) { error = WSAGetLastError(); continue; }
++        EnterCriticalSection( &impl->cs );
++        stream_control_apply( impl->control, s );
++        LeaveCriticalSection( &impl->cs );
+         if (!connect( s, ai->ai_addr, ai->ai_addrlen )) break;
+         error = WSAGetLastError();
+         closesocket( s );
+@@ -437,7 +450,8 @@
+     }
+     FreeAddrInfoW( list );
+     if (s == INVALID_SOCKET) return HRESULT_FROM_WIN32( error ? error : WSAEHOSTUNREACH );
+-    if (level_is_tls( ctx->level ) && FAILED(hr = tls_handshake( s, ctx->host, &tls )))
++    if (level_is_tls( ctx->level ) &&
++        FAILED(hr = tls_handshake( s, ctx->host, !stream_control_ignores_certificate_errors( impl->control ), &tls )))
+     {
+         closesocket( s );
+         return hr;
+diff --git a/dlls/windows.networking/tls.c b/dlls/windows.networking/tls.c
+--- a/dlls/windows.networking/tls.c
++++ b/dlls/windows.networking/tls.c
+@@ -82,8 +82,9 @@
+     free( tls );
+ }
+ 
+-/* the client's side of the handshake, on s (connected); host is the name the certificate must carry */
+-HRESULT tls_handshake( SOCKET s, const WCHAR *host, struct tls_session **out )
++/* the client's side of the handshake, on s (connected); host is the name the certificate must carry, which is
++ * checked unless the app said to ignore certificate errors */
++HRESULT tls_handshake( SOCKET s, const WCHAR *host, BOOL validate, struct tls_session **out )
+ {
+     SCHANNEL_CRED cred = { 0 };
+     SecBufferDesc in_desc, out_desc;
+@@ -105,7 +106,7 @@
+     if (!grow( &tls->enc, &tls->enc_size, 16 * 1024 + 512 )) { tls_free( tls ); return E_OUTOFMEMORY; }
+ 
+     cred.dwVersion = SCHANNEL_CRED_VERSION;
+-    cred.dwFlags = SCH_CRED_NO_DEFAULT_CREDS | SCH_CRED_AUTO_CRED_VALIDATION;
++    cred.dwFlags = SCH_CRED_NO_DEFAULT_CREDS | (validate ? SCH_CRED_AUTO_CRED_VALIDATION : SCH_CRED_MANUAL_CRED_VALIDATION);
+     if ((status = AcquireCredentialsHandleW( NULL, (WCHAR *)UNISP_NAME_W, SECPKG_CRED_OUTBOUND, NULL, &cred, NULL, NULL,
+                                              &tls->cred, NULL )))
+     {
+diff --git a/dlls/windows.networking/private.h b/dlls/windows.networking/private.h
+--- a/dlls/windows.networking/private.h
++++ b/dlls/windows.networking/private.h
+@@ -61,7 +61,13 @@
+ HRESULT socket_streams_create( SOCKET s, BOOL datagram, const struct sockaddr *to, int to_len, IInspectable **out );
+ struct tls_session;
+ HRESULT socket_streams_create_tls( SOCKET s, struct tls_session *tls, IInspectable **out );
+-HRESULT tls_handshake( SOCKET s, const WCHAR *host, struct tls_session **out );
++HRESULT tls_handshake( SOCKET s, const WCHAR *host, BOOL validate, struct tls_session **out );
++struct stream_control;
++HRESULT stream_control_create( struct stream_control **out );
++void stream_control_release( struct stream_control *control );
++HRESULT stream_control_get( struct stream_control *control, IInspectable **value );
++void stream_control_apply( struct stream_control *control, SOCKET s );
++BOOL stream_control_ignores_certificate_errors( struct stream_control *control );
+ int tls_recv( struct tls_session *tls, SOCKET s, char *buffer, int len );
+ int tls_send( struct tls_session *tls, SOCKET s, const char *data, int len );
+ void tls_free( struct tls_session *tls );
+diff --git a/dlls/windows.networking/Makefile.in b/dlls/windows.networking/Makefile.in
+--- a/dlls/windows.networking/Makefile.in
++++ b/dlls/windows.networking/Makefile.in
+@@ -3,6 +3,7 @@
+ 
+ SOURCES = \
+ 	classes.idl \
++	control.c \
+ 	main.c \
+ 	datagram.c \
+ 	socketerror.c \
