@@ -1,0 +1,567 @@
+Subject: windows.ui, windows.ui.xaml: Composition key frame animations run over time on visuals
+
+A key frame animation started on a visual gave the property its final value at once, and XAML never drew its
+elements' composition visuals, so faded, scaled or slid elements jumped into place. Scalar and vector key frame
+animations on a visual's properties (Opacity, Scale, Offset, RotationAngle, CenterPoint, Size, Translation, ...) now
+move through their key frames over their duration, after their delay, for their iterations and in their direction,
+on a 60 Hz timer; StopAnimation stops them. XAML draws an element whose visual an app asked for with that visual's
+Opacity, Scale about its CenterPoint and Translation (once enabled), and draws again with each step.
+
+diff --git a/dlls/windows.ui/animation.c b/dlls/windows.ui/animation.c
+--- a/dlls/windows.ui/animation.c
++++ b/dlls/windows.ui/animation.c
+@@ -17,9 +17,11 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
+-/* Animations keep their key frames, timing and parameters. Starting one on a visual (composition.c) gives the property
+- * its last key frame's value at once, which is where the animation ends: elements faded or slid in end up shown, in
+- * place. Expression animations aren't evaluated. Batches complete after the longest animation started while they were
++/* Animations keep their key frames, timing and parameters. A key frame animation started on a visual's property
++ * (composition.c) moves it through its key frames over its duration, after its delay, for its iterations and in its
++ * direction, on a 60 Hz timer; XAML draws its elements' visuals with each step (__wine_composition_frame_callback).
++ * Other animations give the property the value they end on at once: elements faded or slid in end up shown, in place.
++ * Expression animations aren't evaluated. Batches complete after the longest animation started while they were
+  * open, raising Completed on the thread that ended them, as apps chain their next step on it. Property sets store
+  * values and answer TryGet* with the statuses Windows gives. */
+ 
+@@ -690,6 +692,9 @@
+ /* a natural motion animation (spring, bounce) has no key frames: it moves to its FinalValue */
+ #define IS_NATURAL_MOTION( kind ) ((kind) >= ANIM_SPRING_SCALAR)
+ 
++/* the values a kind's key frames hold */
++static const UINT32 kind_sizes[] = { 1, 2, 3, 4, 4, 4, 0, 1, 0, 1, 2, 3, 1, 2, 3 };
++
+ struct key_frame
+ {
+     FLOAT progress;
+@@ -1105,7 +1110,6 @@
+ /* the value the animation ends on: its last key frame, unless that is an expression */
+ BOOL animation_final_value( ICompositionAnimation *iface, FLOAT *v, UINT32 *count )
+ {
+-    static const UINT32 sizes[] = { 1, 2, 3, 4, 4, 4, 0, 1, 0, 1, 2, 3, 1, 2, 3 };
+     struct animation *anim = animation_from( iface );
+     const struct key_frame *frame;
+ 
+@@ -1116,11 +1120,178 @@
+         frame = &anim->frames[0];
+     if (frame->expression) return FALSE;
+     memcpy( v, frame->v, sizeof(frame->v) );
+-    *count = sizes[anim->kind];
++    *count = kind_sizes[anim->kind];
++    return TRUE;
++}
++
++/* ---- key frame animations running on visuals ---- */
++
++struct running
++{
++    struct list entry;
++    IVisual *visual;                     /* referenced, as is the animation */
++    WCHAR name[64];                      /* the property: "Opacity", "Offset.X", ... */
++    ICompositionAnimation *animation;
++    FLOAT from[4];                       /* the property's value when it started: key frames after progress 0 move from it */
++    ULONGLONG start;
++};
++
++static struct list running_list = LIST_INIT( running_list );
++static HANDLE running_timer;
++static void (CDECL *frame_callback)(void);
++static CRITICAL_SECTION running_cs;
++static CRITICAL_SECTION_DEBUG running_cs_debug =
++{
++    0, 0, &running_cs,
++    { &running_cs_debug.ProcessLocksList, &running_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": running_cs") }
++};
++static CRITICAL_SECTION running_cs = { &running_cs_debug, -1, 0, 0, 0, 0 };
++
++static void running_free( struct running *r )
++{
++    list_remove( &r->entry );
++    IVisual_Release( r->visual );
++    ICompositionAnimation_Release( r->animation );
++    free( r );
++}
++
++/* the value at now; FALSE while it waits for its delay; done once it has run all its iterations */
++static BOOL running_value( struct running *r, ULONGLONG now, FLOAT *v, BOOL *done )
++{
++    struct animation *anim = animation_from( r->animation );
++    ULONGLONG elapsed = now - r->start, delay = anim->delay.Duration / 10000, total, t, iter;
++    ULONGLONG duration = max( anim->duration.Duration / 10000, 1 );
++    const struct key_frame *a, *b = NULL;
++    struct key_frame start;
++    BOOL reverse;
++    FLOAT p, s;
++    UINT32 i;
++
++    *done = FALSE;
++    if (elapsed < delay)
++    {
++        if (anim->delay_behavior != 1 /* SetInitialValueBeforeDelay */) return FALSE;
++        elapsed = delay;
++    }
++    t = elapsed - delay;
++    iter = t / duration;
++    p = (FLOAT)(t % duration) / duration;
++    total = anim->iteration_behavior == 1 /* Forever */ ? ~(ULONGLONG)0 : max( anim->iteration_count, 1 );
++    if (iter >= total)
++    {
++        *done = TRUE;
++        iter = total - 1;
++        p = 1;
++    }
++    /* Reverse, or Alternate on its odd iterations and AlternateReverse on its even ones, run backwards */
++    reverse = anim->direction == 1 || (anim->direction == 2 && (iter & 1)) || (anim->direction == 3 && !(iter & 1));
++    if (reverse) p = 1 - p;
++
++    start.progress = 0;
++    memcpy( start.v, r->from, sizeof(start.v) );
++    for (i = 0, a = &start; i < anim->frame_count; i++)
++    {
++        b = &anim->frames[i];
++        if (p <= b->progress) break;
++        a = b;
++    }
++    if (i == anim->frame_count)
++    {
++        memcpy( v, a->v, sizeof(a->v) );
++        return TRUE;
++    }
++    s = b->progress > a->progress ? (p - a->progress) / (b->progress - a->progress) : 1;
++    s = s * s * (3 - 2 * s);   /* each step eases in and out, as Windows' default easing does */
++    for (i = 0; i < 4; i++) v[i] = a->v[i] + (b->v[i] - a->v[i]) * s;
+     return TRUE;
+ }
+ 
+-/* how long it runs, in milliseconds, or ~0u forever */
++static void CALLBACK running_tick( void *param, BOOLEAN fired )
++{
++    struct step { IVisual *visual; WCHAR name[64]; FLOAT v[4]; UINT32 count; } *steps = NULL;
++    ULONGLONG now = GetTickCount64();
++    struct running *r, *next;
++    UINT32 n = 0, i;
++    BOOL done;
++
++    EnterCriticalSection( &running_cs );
++    i = list_count( &running_list );
++    if (i) steps = malloc( i * sizeof(*steps) );
++    LIST_FOR_EACH_ENTRY_SAFE( r, next, &running_list, struct running, entry )
++    {
++        if (steps && running_value( r, now, steps[n].v, &done ))
++        {
++            IVisual_AddRef( (steps[n].visual = r->visual) );
++            lstrcpyW( steps[n].name, r->name );
++            steps[n].count = kind_sizes[animation_from( r->animation )->kind];
++            n++;
++        }
++        else done = !steps;
++        if (done) running_free( r );
++    }
++    if (list_empty( &running_list ) && running_timer)
++    {
++        DeleteTimerQueueTimer( NULL, running_timer, NULL );
++        running_timer = NULL;
++    }
++    LeaveCriticalSection( &running_cs );
++
++    for (i = 0; i < n; i++)
++    {
++        visual_set_animated( steps[i].visual, steps[i].name, steps[i].v, steps[i].count );
++        IVisual_Release( steps[i].visual );
++    }
++    free( steps );
++    if (n && frame_callback) frame_callback();
++}
++
++/* the animation runs on the visual's property from its value now; FALSE for one that doesn't run over time here */
++BOOL animation_run( ICompositionAnimation *iface, IVisual *visual, const WCHAR *name, const FLOAT *from, UINT32 count )
++{
++    struct animation *anim = animation_from( iface );
++    struct running *r, *cur, *next;
++    UINT32 i;
++
++    if (!anim || anim->kind > ANIM_QUATERNION || anim->kind == ANIM_COLOR || !anim->frame_count ||
++        anim->duration.Duration <= 0 || count != kind_sizes[anim->kind] || wcslen( name ) >= ARRAY_SIZE(r->name))
++        return FALSE;
++    for (i = 0; i < anim->frame_count; i++) if (anim->frames[i].expression) return FALSE;
++    if (!(r = calloc( 1, sizeof(*r) ))) return FALSE;
++    IVisual_AddRef( (r->visual = visual) );
++    ICompositionAnimation_AddRef( (r->animation = iface) );
++    lstrcpyW( r->name, name );
++    memcpy( r->from, from, count * sizeof(FLOAT) );
++    r->start = GetTickCount64();
++
++    TRACE( "visual %p, %s: animation %p runs.\n", visual, debugstr_w(name), iface );
++    EnterCriticalSection( &running_cs );
++    LIST_FOR_EACH_ENTRY_SAFE( cur, next, &running_list, struct running, entry )   /* it replaces one on the property */
++        if (cur->visual == visual && !wcsicmp( cur->name, name )) running_free( cur );
++    list_add_tail( &running_list, &r->entry );
++    if (!running_timer && !CreateTimerQueueTimer( &running_timer, NULL, running_tick, NULL, 0, 16, WT_EXECUTEDEFAULT ))
++        running_timer = NULL;
++    LeaveCriticalSection( &running_cs );
++    return TRUE;
++}
++
++/* StopAnimation: the property stays where the animation had it (its StopBehavior's default) */
++void animation_stop( IVisual *visual, const WCHAR *name )
++{
++    struct running *r, *next;
++
++    EnterCriticalSection( &running_cs );
++    LIST_FOR_EACH_ENTRY_SAFE( r, next, &running_list, struct running, entry )
++        if (r->visual == visual && (!name || !wcsicmp( r->name, name ))) running_free( r );
++    LeaveCriticalSection( &running_cs );
++}
++
++/* windows.ui.xaml: called after each step, from the timer's thread, to draw the frame */
++void CDECL __wine_composition_frame_callback( void (CDECL *callback)(void) )
++{
++    frame_callback = callback;
++}
++
+ static UINT32 animation_duration( ICompositionAnimation *iface )
+ {
+     struct animation *anim = animation_from( iface );
+diff --git a/dlls/windows.ui/composition.c b/dlls/windows.ui/composition.c
+--- a/dlls/windows.ui/composition.c
++++ b/dlls/windows.ui/composition.c
+@@ -194,18 +194,101 @@
+     return S_OK;
+ }
+ 
+-/* a visual's property, or one component of it ("Offset.X"), takes the value the animation ends on */
+-static void visual_animate( IVisual *visual, const WCHAR *name, const FLOAT *v, UINT32 count )
++/* the visual's Translation (in its property set, as XAML's elements keep it), or zero */
++static Vector3 visual_translation( IVisual *visual, ICompositionPropertySet **set )
++{
++    ICompositionObject *object;
++    CompositionGetValueStatus status;
++    Vector3 v3 = { 0 };
++
++    *set = NULL;
++    if (FAILED(IVisual_QueryInterface( visual, &IID_ICompositionObject, (void **)&object ))) return v3;
++    if (SUCCEEDED(ICompositionObject_get_Properties( object, set )) && *set)
++    {
++        HSTRING_HEADER header;
++        HSTRING str;
++
++        WindowsCreateStringReference( L"Translation", 11, &header, &str );
++        if (FAILED(ICompositionPropertySet_TryGetVector3( *set, str, &v3, &status )) ||
++            status != CompositionGetValueStatus_Succeeded)
++            memset( &v3, 0, sizeof(v3) );
++    }
++    ICompositionObject_Release( object );
++    return v3;
++}
++
++/* a visual's property, or one component of it ("Offset.X"), now: what an animation on it starts from */
++static BOOL visual_get_animated( IVisual *visual, const WCHAR *name, FLOAT *v, UINT32 count )
+ {
+     const WCHAR *dot = wcschr( name, '.' );
+     size_t len = dot ? dot - name : wcslen( name );
+     int comp = dot ? towupper( dot[1] ) - 'X' : -1;   /* X, Y, Z */
++    ICompositionPropertySet *set;
++    Vector3 v3;
++    Vector2 v2;
++
++#define IS( n ) (len == wcslen( n ) && !wcsnicmp( name, n, len ))
++    memset( v, 0, 4 * sizeof(*v) );
++    if (comp > 2 || (comp >= 0 && count != 1)) return FALSE;
++    if (IS( L"Opacity" ) && count == 1) return SUCCEEDED(IVisual_get_Opacity( visual, v ));
++    if (IS( L"RotationAngle" ) && count == 1) return SUCCEEDED(IVisual_get_RotationAngle( visual, v ));
++    if (IS( L"RotationAngleInDegrees" ) && count == 1) return SUCCEEDED(IVisual_get_RotationAngleInDegrees( visual, v ));
++    if (IS( L"Orientation" ) && count == 4) return SUCCEEDED(IVisual_get_Orientation( visual, (Quaternion *)v ));
++    if (IS( L"Offset" ) || IS( L"Scale" ) || IS( L"CenterPoint" ) || IS( L"RotationAxis" ) || IS( L"Translation" ))
++    {
++        if (IS( L"Offset" )) IVisual_get_Offset( visual, &v3 );
++        else if (IS( L"Scale" )) IVisual_get_Scale( visual, &v3 );
++        else if (IS( L"CenterPoint" )) IVisual_get_CenterPoint( visual, &v3 );
++        else if (IS( L"RotationAxis" )) IVisual_get_RotationAxis( visual, &v3 );
++        else
++        {
++            v3 = visual_translation( visual, &set );
++            if (set) ICompositionPropertySet_Release( set );
++        }
++        if (comp >= 0) v[0] = (&v3.X)[comp];
++        else if (count >= 2) { v[0] = v3.X; v[1] = v3.Y; v[2] = v3.Z; }
++        else return FALSE;
++        return TRUE;
++    }
++    if (IS( L"Size" ) || IS( L"AnchorPoint" ))
++    {
++        if (IS( L"Size" )) IVisual_get_Size( visual, &v2 );
++        else IVisual_get_AnchorPoint( visual, &v2 );
++        if (comp >= 0 && comp < 2) v[0] = (&v2.X)[comp];
++        else if (comp < 0 && count >= 2) { v[0] = v2.X; v[1] = v2.Y; }
++        else return FALSE;
++        return TRUE;
++    }
++    return FALSE;
++#undef IS
++}
++
++/* a visual's property, or one component of it ("Offset.X"), takes an animation's value */
++void visual_set_animated( IVisual *visual, const WCHAR *name, const FLOAT *v, UINT32 count )
++{
++    const WCHAR *dot = wcschr( name, '.' );
++    size_t len = dot ? dot - name : wcslen( name );
++    int comp = dot ? towupper( dot[1] ) - 'X' : -1;   /* X, Y, Z */
++    ICompositionPropertySet *set;
+     Vector3 v3;
+     Vector2 v2;
+ 
+ #define IS( n ) (len == wcslen( n ) && !wcsnicmp( name, n, len ))
+     if (comp > 2 || (comp >= 0 && count != 1)) return;
+-    if (IS( L"Opacity" ) && count == 1) IVisual_put_Opacity( visual, v[0] );
++    if (IS( L"Translation" ))
++    {
++        HSTRING_HEADER header;
++        HSTRING str;
++
++        v3 = visual_translation( visual, &set );
++        if (!set) return;
++        if (comp >= 0) (&v3.X)[comp] = v[0];
++        else if (count >= 2) { v3.X = v[0]; v3.Y = v[1]; if (count >= 3) v3.Z = v[2]; }
++        WindowsCreateStringReference( L"Translation", 11, &header, &str );
++        ICompositionPropertySet_InsertVector3( set, str, v3 );
++        ICompositionPropertySet_Release( set );
++    }
++    else if (IS( L"Opacity" ) && count == 1) IVisual_put_Opacity( visual, v[0] );
+     else if (IS( L"IsVisible" ) && count == 1) IVisual_put_IsVisible( visual, v[0] != 0 );
+     else if (IS( L"RotationAngle" ) && count == 1) IVisual_put_RotationAngle( visual, v[0] );
+     else if (IS( L"RotationAngleInDegrees" ) && count == 1) IVisual_put_RotationAngleInDegrees( visual, v[0] );
+@@ -253,7 +336,16 @@
+     if (!animation_final_value( animation, v, &count )) return S_OK;
+     if (SUCCEEDED(IInspectable_QueryInterface( obj->outer, &IID_IVisual, (void **)&visual )))
+     {
+-        visual_animate( visual, WindowsGetStringRawBuffer( name, NULL ), v, count );
++        const WCHAR *property = WindowsGetStringRawBuffer( name, NULL );
++        FLOAT from[4];
++
++        /* a key frame animation runs over time; others end at once */
++        if (!visual_get_animated( visual, property, from, count ) ||
++            !animation_run( animation, visual, property, from, count ))
++        {
++            animation_stop( visual, property );
++            visual_set_animated( visual, property, v, count );
++        }
+         IVisual_Release( visual );
+     }
+     else if (count == 4 && !wcsicmp( WindowsGetStringRawBuffer( name, NULL ), L"Color" ))
+@@ -271,7 +363,15 @@
+ 
+ static HRESULT WINAPI object_StopAnimation( ICompositionObject *iface, HSTRING name )
+ {
++    struct comp_object *obj = impl_from_ICompositionObject( iface );
++    IVisual *visual;
++
+     TRACE( "iface %p, name %s.\n", iface, debugstr_hstring( name ) );
++    if (SUCCEEDED(IInspectable_QueryInterface( obj->outer, &IID_IVisual, (void **)&visual )))
++    {
++        animation_stop( visual, WindowsGetStringRawBuffer( name, NULL ) );
++        IVisual_Release( visual );
++    }
+     return S_OK;
+ }
+ 
+diff --git a/dlls/windows.ui/private.h b/dlls/windows.ui/private.h
+--- a/dlls/windows.ui/private.h
++++ b/dlls/windows.ui/private.h
+@@ -71,6 +71,9 @@
+ extern HRESULT composition_create_batch( ICompositor *compositor, BOOL scoped, void **out );
+ extern BOOL animation_final_value( ICompositionAnimation *animation, FLOAT *v, UINT32 *count );
+ extern void animation_started( ICompositionAnimation *animation );
++extern BOOL animation_run( ICompositionAnimation *animation, IVisual *visual, const WCHAR *name, const FLOAT *from, UINT32 count );
++extern void animation_stop( IVisual *visual, const WCHAR *name );
++extern void visual_set_animated( IVisual *visual, const WCHAR *name, const FLOAT *v, UINT32 count );
+ extern HRESULT composition_create_inset_clip( ICompositor *compositor, FLOAT left, FLOAT top, FLOAT right, FLOAT bottom, IInsetClip **out );
+ extern HRESULT compositor_query_more( ICompositor *compositor, REFIID iid, void **out );
+ 
+diff --git a/dlls/windows.ui/windows.ui.spec b/dlls/windows.ui/windows.ui.spec
+--- a/dlls/windows.ui/windows.ui.spec
++++ b/dlls/windows.ui/windows.ui.spec
+@@ -5,3 +5,4 @@
+ @ stdcall -private DllUnregisterServer()
+ @ stub CreateControlInput
+ @ stub CreateControlInputEx
++@ cdecl __wine_composition_frame_callback(ptr)
+diff --git a/dlls/windows.ui.xaml/composition_preview.c b/dlls/windows.ui.xaml/composition_preview.c
+--- a/dlls/windows.ui.xaml/composition_preview.c
++++ b/dlls/windows.ui.xaml/composition_preview.c
+@@ -2,8 +2,9 @@
+  *
+  * WinUI 2 and apps animate elements through their Visuals (implicit show/hide animations, translation, shadows,
+  * pointer-driven effects). Each element gets a ContainerVisual of the shared Compositor, kept with its child visual,
+- * implicit animations and property sets. The XAML renderer doesn't draw composition trees, so these change nothing
+- * on screen, but the calls work and what was set reads back.
++ * implicit animations and property sets. The XAML renderer doesn't draw composition trees, but it draws an element
++ * with its visual's Opacity, Scale (about its CenterPoint) and Translation (once enabled), and again with each step
++ * of the animations running on them (windows.ui's __wine_composition_frame_callback).
+  *
+  * Copyright 2026 wine-uwp contributors
+  *
+@@ -26,6 +27,24 @@
+ #include "roapi.h"
+ #include "wine/list.h"
+ 
++/* windows.ui.composition.h, which windows.ui.xaml.h brings in without its short names */
++typedef __x_ABI_CWindows_CUI_CComposition_CIVisual IVisual;
++typedef __x_ABI_CWindows_CUI_CComposition_CICompositionObject ICompositionObject;
++typedef __x_ABI_CWindows_CUI_CComposition_CICompositionPropertySet ICompositionPropertySet;
++typedef __x_ABI_CWindows_CUI_CComposition_CCompositionGetValueStatus CompositionGetValueStatus;
++typedef __x_ABI_CWindows_CFoundation_CNumerics_CVector3 Vector3;
++#define IVisual_get_Opacity __x_ABI_CWindows_CUI_CComposition_CIVisual_get_Opacity
++#define IVisual_get_Scale __x_ABI_CWindows_CUI_CComposition_CIVisual_get_Scale
++#define IVisual_get_CenterPoint __x_ABI_CWindows_CUI_CComposition_CIVisual_get_CenterPoint
++#define IVisual_QueryInterface __x_ABI_CWindows_CUI_CComposition_CIVisual_QueryInterface
++#define IVisual_Release __x_ABI_CWindows_CUI_CComposition_CIVisual_Release
++#define ICompositionObject_get_Properties __x_ABI_CWindows_CUI_CComposition_CICompositionObject_get_Properties
++#define ICompositionObject_Release __x_ABI_CWindows_CUI_CComposition_CICompositionObject_Release
++#define ICompositionPropertySet_TryGetVector3 __x_ABI_CWindows_CUI_CComposition_CICompositionPropertySet_TryGetVector3
++#define ICompositionPropertySet_Release __x_ABI_CWindows_CUI_CComposition_CICompositionPropertySet_Release
++#define IID_ICompositionObject_local IID___x_ABI_CWindows_CUI_CComposition_CICompositionObject
++#define GET_VALUE_SUCCEEDED 0   /* CompositionGetValueStatus_Succeeded */
++
+ WINE_DEFAULT_DEBUG_CHANNEL(xaml);
+ 
+ static const GUID IID_ICompositor_local = {0xb403ca50,0x7f8c,0x4e83,{0x98,0x5f,0xcc,0x45,0x06,0x00,0x36,0xd8}};
+@@ -143,6 +162,76 @@
+     *field = value;
+ }
+ 
++static void CDECL composition_frame_step(void)
++{
++    window_invalidate_render();
++}
++
++/* windows.ui calls us back with each step of the animations it runs */
++static void frame_callback_init(void)
++{
++    static BOOL done;
++    void (CDECL *set_callback)( void (CDECL *)(void) );
++    HMODULE module;
++
++    if (done) return;
++    done = TRUE;
++    if ((module = GetModuleHandleW( L"windows.ui.dll" )) &&
++        (set_callback = (void *)GetProcAddress( module, "__wine_composition_frame_callback" )))
++        set_callback( composition_frame_step );
++}
++
++/* the element's visual as it draws: its opacity, and the transform its Scale (about its CenterPoint) and
++ * Translation add after the element's own (m, in the element's coordinates); FALSE for no transform */
++BOOL element_visual_render_state( struct xaml_element *element, float *opacity, float *m )
++{
++    struct element_composition *entry;
++    ICompositionPropertySet *set = NULL;
++    CompositionGetValueStatus status;
++    ICompositionObject *object;
++    Vector3 scale, center, translation = { 0 };
++    HSTRING_HEADER header;
++    BOOL translate = FALSE;
++    IVisual *visual = NULL;
++    HSTRING str;
++
++    *opacity = 1;
++    EnterCriticalSection( &preview_cs );
++    if ((entry = element_entry( element->outer )) && entry->visual)
++    {
++        IInspectable_QueryInterface( entry->visual, &IID_IVisual_local, (void **)&visual );
++        translate = entry->translation;
++    }
++    LeaveCriticalSection( &preview_cs );
++    if (!visual) return FALSE;
++    IVisual_get_Opacity( visual, opacity );
++    if (IVisual_get_Scale( visual, &scale ) != S_OK) scale.X = scale.Y = 1;
++    if (IVisual_get_CenterPoint( visual, &center ) != S_OK) center.X = center.Y = 0;
++    if (translate && SUCCEEDED(IVisual_QueryInterface( visual, &IID_ICompositionObject_local, (void **)&object )))
++    {
++        if (SUCCEEDED(ICompositionObject_get_Properties( object, &set )) && set)
++        {
++            WindowsCreateStringReference( L"Translation", 11, &header, &str );
++            if (FAILED(ICompositionPropertySet_TryGetVector3( set, str, &translation, &status )) ||
++                status != GET_VALUE_SUCCEEDED)
++                memset( &translation, 0, sizeof(translation) );
++            ICompositionPropertySet_Release( set );
++        }
++        ICompositionObject_Release( object );
++    }
++    IVisual_Release( visual );
++    if (*opacity < 0) *opacity = 0;
++    if (*opacity > 1) *opacity = 1;
++    if (scale.X == 1 && scale.Y == 1 && !translation.X && !translation.Y) return FALSE;
++    m[0] = scale.X;
++    m[1] = 0;
++    m[2] = 0;
++    m[3] = scale.Y;
++    m[4] = (element->bounds.x + center.X) * (1 - scale.X) + translation.X;
++    m[5] = (element->bounds.y + center.Y) * (1 - scale.Y) + translation.Y;
++    return TRUE;
++}
++
+ /* ---- the statics ---- */
+ 
+ static HRESULT WINAPI preview_GetElementVisual( void *iface, IInspectable *element, IInspectable **value )
+@@ -169,6 +258,12 @@
+     }
+     if (SUCCEEDED(hr)) IInspectable_AddRef( (*value = entry->visual) );
+     LeaveCriticalSection( &preview_cs );
++    if (SUCCEEDED(hr))
++    {
++        struct xaml_element *xe = element_from_object( element );
++        if (xe) xe->comp_visual = TRUE;   /* drawn with its visual's opacity and transform */
++        frame_callback_init();
++    }
+     return hr;
+ }
+ 
+diff --git a/dlls/windows.ui.xaml/element.c b/dlls/windows.ui.xaml/element.c
+--- a/dlls/windows.ui.xaml/element.c
++++ b/dlls/windows.ui.xaml/element.c
+@@ -2852,10 +2852,12 @@
+     void *saved_rt;
+     Rect r;
+ 
+-    float opacity = element->opacity, entering_dx = 0, entering_dy = 0, entering_alpha = 1;
++    float opacity = element->opacity, entering_dx = 0, entering_dy = 0, entering_alpha = 1, visual_alpha = 1, visual_m[6];
+     BOOL entering = element->transition_start && transitions_render_state( element, &entering_alpha, &entering_dx, &entering_dy );
++    BOOL visual_transform = element->comp_visual && element_visual_render_state( element, &visual_alpha, visual_m );
+ 
+     if (entering) opacity *= entering_alpha;   /* a theme transition playing its entrance */
++    opacity *= visual_alpha;                   /* its composition visual's, which apps animate */
+     if (element->visibility != Visibility_Visible || opacity <= 0) return;
+     if (ctx->rt && opacity < 1 && ctx->opacity_element != element)
+     {
+@@ -2880,9 +2882,10 @@
+         d2d_push_clip( ctx, &element->bounds );
+         layout_clipped = TRUE;
+     }
+-    if (ctx->rt && entering && (entering_dx || entering_dy))
++    if (ctx->rt && ((entering && (entering_dx || entering_dy)) || visual_transform))
+     {
+         float slide[6] = { 1, 0, 0, 1, entering_dx, entering_dy };
++        if (visual_transform) matrix_multiply( slide, visual_m, slide );
+         if (element_matrix( element, m )) matrix_multiply( m, slide, m );
+         else memcpy( m, slide, sizeof(slide) );
+         memcpy( saved_transform, ctx->transform, sizeof(saved_transform) );
+diff --git a/dlls/windows.ui.xaml/private.h b/dlls/windows.ui.xaml/private.h
+--- a/dlls/windows.ui.xaml/private.h
++++ b/dlls/windows.ui.xaml/private.h
+@@ -887,6 +887,7 @@
+     struct theme_ref *theme_refs;             /* {ThemeResource} values set on the element (xbf.c) */
+     UINT32 theme_ref_count;
+     IInspectable *data_context;               /* FrameworkElement.DataContext, or NULL to inherit */
++    BOOL comp_visual;                         /* an app has its composition visual (composition_preview.c) */
+     IInspectable *template_item;              /* a data template's root that binds its own DataContext: the item the
+                                                * template shows, which that binding reads; referenced */
+     IInspectable *tag;                        /* FrameworkElement.Tag */
+@@ -1079,6 +1080,7 @@
+ BOOL transform_matrix( IInspectable *transform, float *m );
+ BOOL geometry_clip_rect( IInspectable *clip, Rect *rect );
+ void matrix_multiply( const float *a, const float *b, float *out );
++BOOL element_visual_render_state( struct xaml_element *element, float *opacity, float *m );   /* composition_preview.c */
+ BOOL matrix_invert( const float *m, float *out );
+ void element_to_window( struct xaml_element *element, float *m );   /* element.c */
+ BOOL canvas_child_position( struct xaml_element *child, float *x, float *y );   /* panel.c */
