@@ -1,0 +1,247 @@
+Subject: windows.ui.xaml: A swap chain panel's last frame is drawn under XAML that covers it
+
+A SwapChainPanel's frames go to a window of its own, which hides under a modal popup and is cut away where XAML is
+drawn over it. With a dialog's translucent backdrop over all of it (Jigsaw's upgrade dialog) or a page over it
+(Paint 3D's menu), the frame was lost: the board showed black under the dialog, and Paint 3D's canvas grey until the
+picture changed. Windows' compositor goes on showing the frame and blends XAML over it; XAML now draws a snapshot of
+the swap chain's last frame under what covers most of the panel or under a modal popup. The app's D3D11 device is
+made multithread-protected, so the snapshot can be read on the UI thread while the app draws on its own.
+
+diff --git a/dlls/windows.ui.xaml/surface_d3d.c b/dlls/windows.ui.xaml/surface_d3d.c
+--- a/dlls/windows.ui.xaml/surface_d3d.c
++++ b/dlls/windows.ui.xaml/surface_d3d.c
+@@ -24,7 +24,7 @@
+ #include <string.h>
+ #include "windef.h"
+ #include "winbase.h"
+-#include "d3d11.h"
++#include "d3d11_4.h"
+ #include "dxgi1_2.h"
+ 
+ static const GUID IID_ID3D11Device_ = {0xdb6f6ddb,0xac77,0x4e88,{0x82,0x53,0x81,0x9d,0xf9,0xbb,0xf1,0x40}};
+@@ -149,6 +149,62 @@
+     IDXGISwapChain_Release( chain );
+ }
+ 
++/* the D3D11 device's multithread lock (ID3D11Multithread), taken around a read of a swap chain the app draws to on
++ * its own threads; NULL for one of another API */
++static IUnknown *swapchain_lock( IUnknown *swapchain )
++{
++    static const GUID IID_IDXGISwapChain_ = {0x310d36a0,0xd2e7,0x4c0a,{0xaa,0x04,0x6a,0x9d,0x23,0xb8,0x88,0x6a}};
++    static const GUID IID_ID3D11Device_ = {0xdb6f6ddb,0xac77,0x4e88,{0x82,0x53,0x81,0x9d,0xf9,0xbb,0xf1,0x40}};
++    static const GUID IID_ID3D11Multithread_ = {0x9b7e4e00,0x342c,0x4106,{0xa1,0x9f,0x4f,0x27,0x04,0xf6,0x89,0xf0}};
++    IUnknown *device = NULL, *multithread = NULL;
++    IDXGISwapChain *chain;
++
++    if (FAILED(IUnknown_QueryInterface( swapchain, &IID_IDXGISwapChain_, (void **)&chain ))) return NULL;
++    if (SUCCEEDED(IDXGISwapChain_GetDevice( chain, &IID_ID3D11Device_, (void **)&device )))
++    {
++        IUnknown_QueryInterface( device, &IID_ID3D11Multithread_, (void **)&multithread );
++        IUnknown_Release( device );
++    }
++    IDXGISwapChain_Release( chain );
++    return multithread;
++}
++
++/* has the app's D3D11 device lock itself on each call, so that a snapshot of its swap chain can be taken from the UI
++ * thread while it draws (swapchain.c) */
++void surface_d3d_swapchain_protect( IUnknown *swapchain )
++{
++    ID3D11Multithread *multithread = (ID3D11Multithread *)swapchain_lock( swapchain );
++
++    if (!multithread) return;
++    ID3D11Multithread_SetMultithreadProtected( multithread, TRUE );
++    ID3D11Multithread_Release( multithread );
++}
++
++/* the frame a swap chain presented last, as top-down BGRA pixels (malloc'd), or NULL */
++BYTE *surface_d3d_swapchain_snapshot( IUnknown *swapchain, UINT32 *width, UINT32 *height )
++{
++    static const GUID IID_IDXGISwapChain_ = {0x310d36a0,0xd2e7,0x4c0a,{0xaa,0x04,0x6a,0x9d,0x23,0xb8,0x88,0x6a}};
++    ID3D11Multithread *multithread = NULL;
++    DXGI_SWAP_CHAIN_DESC desc;
++    IDXGISwapChain *chain;
++    BYTE *bits = NULL;
++
++    if (FAILED(IUnknown_QueryInterface( swapchain, &IID_IDXGISwapChain_, (void **)&chain ))) return NULL;
++    if (SUCCEEDED(IDXGISwapChain_GetDesc( chain, &desc )) && desc.BufferDesc.Width && desc.BufferDesc.Height &&
++        (multithread = (ID3D11Multithread *)swapchain_lock( swapchain )) &&
++        (bits = calloc( desc.BufferDesc.Width * desc.BufferDesc.Height, 4 )))
++    {
++        ID3D11Multithread_Enter( multithread );
++        surface_d3d_swapchain_dump( swapchain, bits, desc.BufferDesc.Width, desc.BufferDesc.Height, 0, 0 );
++        ID3D11Multithread_Leave( multithread );
++        *width = desc.BufferDesc.Width;
++        *height = desc.BufferDesc.Height;
++    }
++    if (multithread) ID3D11Multithread_Release( multithread );
++    IDXGISwapChain_Release( chain );
++    return bits;
++}
++
+ /* the window a swap chain presents to, or NULL (swapchain.c) */
+ HWND surface_d3d_swapchain_hwnd( IUnknown *swapchain )
+ {
+diff --git a/dlls/windows.ui.xaml/swapchain.c b/dlls/windows.ui.xaml/swapchain.c
+--- a/dlls/windows.ui.xaml/swapchain.c
++++ b/dlls/windows.ui.xaml/swapchain.c
+@@ -70,6 +70,7 @@
+     struct input_source *source;   /* CreateCoreIndependentInputSource's: the pointer over the panel goes to it */
+     HRGN holes;             /* swapchain_update_overlay: the window's pixels XAML draws over, or NULL */
+     SIZE holes_size;        /* the window's size they were cut from */
++    struct image_pixels snapshot;   /* the last frame, drawn by XAML while the window is hidden under a modal popup */
+ };
+ 
+ static struct swapchain_panel **scale_pending;
+@@ -80,6 +81,14 @@
+ 
+ HWND surface_d3d_swapchain_hwnd( IUnknown *swapchain );   /* surface_d3d.c */
+ void surface_d3d_swapchain_dump( IUnknown *swapchain, BYTE *bits, LONG width, LONG height, LONG x, LONG y );
++void surface_d3d_swapchain_protect( IUnknown *swapchain );
++BYTE *surface_d3d_swapchain_snapshot( IUnknown *swapchain, UINT32 *width, UINT32 *height );
++
++static void panel_drop_snapshot( struct swapchain_panel *impl )
++{
++    free( impl->snapshot.bits );
++    memset( &impl->snapshot, 0, sizeof(impl->snapshot) );
++}
+ 
+ /* whether XAML leaves the window's drawing to a swap chain: one presenting to the core window, or a panel's window
+  * covering all of it (a game's), under which XAML's frame would never be seen */
+@@ -143,7 +152,7 @@
+ {
+     struct xaml_element *e, *root = impl->element;
+     struct layout_rect *b = &impl->element->bounds;
+-    BOOL shown = !!impl->swapchain && impl != active_panel;
++    BOOL shown = !!impl->swapchain && impl != active_panel, covered;
+ 
+     panel_ensure_window( impl );
+     if (!impl->hwnd) return;
+@@ -152,7 +161,25 @@
+         if (e->visibility != Visibility_Visible || e->opacity <= 0) shown = FALSE;
+         root = e;
+     }
+-    shown = shown && window_root_shown( root ) && b->width > 0 && b->height > 0;
++    shown = shown && b->width > 0 && b->height > 0;
++    /* under a modal popup (a ContentDialog's smoke over Jigsaw's board, Paint 3D's canvas) the window, which would
++     * be above the dialog, hides and XAML draws the frame it showed last, as Windows' compositor goes on showing it */
++    covered = shown && !window_root_shown( root ) && window_tree_live( impl->element );
++    shown = shown && !covered && window_root_shown( root );
++    if (covered && IsWindowVisible( impl->hwnd ) && !impl->snapshot.bits)
++    {
++        UINT32 width = 0, height = 0;
++
++        if ((impl->snapshot.bits = surface_d3d_swapchain_snapshot( impl->swapchain, &width, &height )))
++        {
++            impl->snapshot.width = width;
++            impl->snapshot.height = height;
++            impl->snapshot.stride = width * 4;
++            TRACE( "panel %p: under a modal popup, its last frame (%ux%u) drawn by XAML.\n", impl, width, height );
++            window_invalidate();
++        }
++    }
++    if (!covered && !shown && impl->snapshot.bits) panel_drop_snapshot( impl );
+     if (shown)
+         SetWindowPos( impl->hwnd, HWND_TOP, lroundf( b->x * scale ), lroundf( b->y * scale ),
+                       max( 1, lroundf( b->width * scale ) ), max( 1, lroundf( b->height * scale ) ),
+@@ -161,6 +188,13 @@
+         ShowWindow( impl->hwnd, SW_HIDE );
+ }
+ 
++/* the panel's last frame where its window is hidden under a modal popup (panel.c, before its children) */
++void swapchain_draw_snapshot( struct swapchain_panel *impl, struct layout_context *ctx )
++{
++    if (!impl->snapshot.bits || (impl->hwnd && IsWindowVisible( impl->hwnd ) && !impl->holes)) return;
++    draw_image( ctx, &impl->snapshot, &impl->element->bounds, 1.0f );
++}
++
+ /* after each layout: each panel's window over its element */
+ void swapchain_update_windows( float scale )
+ {
+@@ -178,6 +212,22 @@
+     ctx->overlay = CreateRectRgn( 0, 0, 0, 0 );
+ }
+ 
++/* the area of a region, in pixels */
++static LONGLONG region_area( HRGN region )
++{
++    DWORD size = GetRegionData( region, 0, NULL ), i;
++    RGNDATA *data = size ? malloc( size ) : NULL;
++    LONGLONG area = 0;
++
++    if (data && GetRegionData( region, size, data ))
++    {
++        RECT *r = (RECT *)data->Buffer;
++        for (i = 0; i < data->rdh.nCount; i++) area += (LONGLONG)(r[i].right - r[i].left) * (r[i].bottom - r[i].top);
++    }
++    free( data );
++    return area;
++}
++
+ /* after a frame: each shown panel's window gets a region without the pixels XAML drew over it, so the core window's
+  * drawing of them is seen there (Paint 3D's selection box, handles and menus over its 3D canvas) */
+ void swapchain_update_overlay( HRGN overlay )
+@@ -231,6 +281,24 @@
+             SetWindowRgn( impl->hwnd, all, FALSE );   /* the window owns the region */
+         }
+         else SetWindowRgn( impl->hwnd, NULL, FALSE );
++        /* XAML over most of it (a dialog's translucent backdrop over Jigsaw's board, Paint 3D's menu page): XAML draws
++         * the frame the window showed under what it draws there, where Windows' compositor blends the two */
++        if (holes && size.cx && size.cy && region_area( holes ) * 2 >= (LONGLONG)size.cx * size.cy)
++        {
++            if (!impl->snapshot.bits)
++            {
++                UINT32 width = 0, height = 0;
++                if ((impl->snapshot.bits = surface_d3d_swapchain_snapshot( impl->swapchain, &width, &height )))
++                {
++                    impl->snapshot.width = width;
++                    impl->snapshot.height = height;
++                    impl->snapshot.stride = width * 4;
++                    TRACE( "panel %p: XAML over most of it, its last frame (%ux%u) drawn under it.\n", impl, width, height );
++                    window_invalidate();
++                }
++            }
++        }
++        else if (impl->snapshot.bits) panel_drop_snapshot( impl );
+         InvalidateRgn( GetParent( impl->hwnd ), region, FALSE );
+         DeleteObject( region );
+     }
+@@ -444,6 +512,8 @@
+     if (swapchain) IUnknown_AddRef( swapchain );
+     if (impl->swapchain) IUnknown_Release( impl->swapchain );
+     impl->swapchain = swapchain;
++    panel_drop_snapshot( impl );
++    if (swapchain) surface_d3d_swapchain_protect( swapchain );
+     /* a swap chain on the panel's own window leaves the rest of the window to XAML; one on the core window takes it */
+     if (swapchain && (!impl->hwnd || surface_d3d_swapchain_hwnd( swapchain ) != impl->hwnd)) active_panel = impl;
+     else if (active_panel == impl) active_panel = NULL;
+@@ -524,6 +594,7 @@
+     }
+     if (impl->swapchain) IUnknown_Release( impl->swapchain );
+     if (impl->holes) DeleteObject( impl->holes );
++    panel_drop_snapshot( impl );
+     if (impl->scale_pending)
+     {
+         UINT32 i;
+diff --git a/dlls/windows.ui.xaml/panel.c b/dlls/windows.ui.xaml/panel.c
+--- a/dlls/windows.ui.xaml/panel.c
++++ b/dlls/windows.ui.xaml/panel.c
+@@ -990,6 +990,7 @@
+         element_draw_shape( ctx, &element->bounds, &element->corner_radius, FALSE, impl->background,
+                             impl->border_brush, &impl->border_thickness );
+     else element_fill( ctx, &element->bounds, impl->background );
++    if (impl->swapchain) swapchain_draw_snapshot( impl->swapchain, ctx );
+     if (impl->swapchain) swapchain_overlay_start( impl->swapchain, ctx );   /* what follows is drawn over its frames */
+     {
+         UINT32 *order = element_z_order( element, count );
+diff --git a/dlls/windows.ui.xaml/private.h b/dlls/windows.ui.xaml/private.h
+--- a/dlls/windows.ui.xaml/private.h
++++ b/dlls/windows.ui.xaml/private.h
+@@ -1238,6 +1238,7 @@
+ BOOL window_tree_live( struct xaml_element *element );   /* in the window's content or an open popup */
+ void webview_update_windows( float scale );   /* webview.c: the web views' windows follow their elements */
+ void swapchain_overlay_start( struct swapchain_panel *panel, struct layout_context *ctx );   /* render.c collects */
++void swapchain_draw_snapshot( struct swapchain_panel *panel, struct layout_context *ctx );
+ void swapchain_update_windows( float scale );   /* swapchain.c: the panels' windows follow their elements */
+ BOOL swapchain_takes_pointer( float x, float y );   /* swapchain.c: over a panel with an independent input source */
+ BOOL pointer_capturing( void );   /* pointer.c */
