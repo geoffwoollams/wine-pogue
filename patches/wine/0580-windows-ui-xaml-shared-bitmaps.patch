@@ -1,0 +1,300 @@
+Subject: windows.ui.xaml: Decode a BitmapImage's file when it is drawn, once for all images of it.
+
+A BitmapImage given a file decoded it at once, at full size, and kept its
+own pixels. Microsoft Jigsaw makes thousands of them for its puzzle
+boxes, stars and progress images (and lets few go), and as a 32-bit app
+without the large address flag it ran out of its 2 GB in a minute and
+crashed (std::bad_alloc). Now only the size of the file is read when the
+source is set; the pixels are decoded when the image is first drawn and
+are shared by every BitmapImage of the same file and decode size, kept
+while one of them still draws them. Layout uses the size alone.
+diff --git a/dlls/windows.ui.xaml/image.c b/dlls/windows.ui.xaml/image.c
+--- a/dlls/windows.ui.xaml/image.c
++++ b/dlls/windows.ui.xaml/image.c
+@@ -72,6 +72,9 @@
+     boolean autoplay;
+     struct event_list opened, failed, progress;
+     struct image_pixels pixels;
++    struct pixel_cache *cache;       /* the shared decoded pixels pixels.bits points into, if any */
++    WCHAR *file;                     /* a package or data file, decoded when first drawn */
++    UINT32 width, height;            /* its pixel size, known before it is decoded */
+     enum { IMAGE_EMPTY, IMAGE_LOADED, IMAGE_FAILED } state;
+     HSTRING error;
+     UINT32 generation;               /* bumped on each load, for the Images that show it */
+@@ -98,6 +101,18 @@
+     return factory;
+ }
+ 
++static void bitmap_drop_pixels( struct bitmap_image *bitmap );
++
++/* the size a frame of width x height decodes to with DecodePixelWidth / Height: one of them keeps the aspect ratio */
++static void decode_size( INT32 decode_width, INT32 decode_height, UINT width, UINT height, UINT *out_w, UINT *out_h )
++{
++    *out_w = width;
++    *out_h = height;
++    if (decode_width > 0 && decode_height > 0) { *out_w = decode_width; *out_h = decode_height; }
++    else if (decode_width > 0 && width) { *out_w = decode_width; *out_h = max( 1, MulDiv( height, *out_w, width ) ); }
++    else if (decode_height > 0 && height) { *out_h = decode_height; *out_w = max( 1, MulDiv( width, *out_h, height ) ); }
++}
++
+ static HRESULT decode( struct bitmap_image *bitmap, IWICBitmapDecoder *decoder )
+ {
+     IWICImagingFactory *factory = wic_factory();
+@@ -116,12 +131,7 @@
+         goto done;
+     source = (IWICBitmapSource *)converter;
+     IWICBitmapSource_GetSize( source, &width, &height );
+-    out_w = width;
+-    out_h = height;
+-    /* DecodePixelWidth / Height: one of them keeps the aspect ratio */
+-    if (bitmap->decode_width > 0 && bitmap->decode_height > 0) { out_w = bitmap->decode_width; out_h = bitmap->decode_height; }
+-    else if (bitmap->decode_width > 0) { out_w = bitmap->decode_width; out_h = max( 1, MulDiv( height, out_w, width ) ); }
+-    else if (bitmap->decode_height > 0) { out_h = bitmap->decode_height; out_w = max( 1, MulDiv( width, out_h, height ) ); }
++    decode_size( bitmap->decode_width, bitmap->decode_height, width, height, &out_w, &out_h );
+     if (out_w != width || out_h != height)
+     {
+         if (FAILED(hr = IWICImagingFactory_CreateBitmapScaler( factory, &scaler ))) goto done;
+@@ -134,11 +144,13 @@
+         free( bits );
+         goto done;
+     }
+-    free( bitmap->pixels.bits );
++    bitmap_drop_pixels( bitmap );
+     bitmap->pixels.bits = bits;
+     bitmap->pixels.width = out_w;
+     bitmap->pixels.height = out_h;
+     bitmap->pixels.stride = out_w * 4;
++    bitmap->width = out_w;
++    bitmap->height = out_h;
+     TRACE( "decoded %ux%u (from %ux%u).\n", out_w, out_h, width, height );
+ 
+ done:
+@@ -312,6 +324,104 @@
+     return TRUE;
+ }
+ 
++/* Decoded package files are shared by the BitmapImages showing the same file at the same size, and are only decoded
++ * when first drawn, as Windows does: a page of a few hundred pictures (Microsoft Jigsaw's puzzle packs, with their
++ * stars, badges and frames) decoded at once and each kept apart filled a 32-bit app's 2 GB. */
++struct pixel_cache
++{
++    struct list entry;
++    LONG ref;
++    WCHAR *file;
++    UINT32 width, height;
++    struct image_pixels pixels;
++};
++
++static struct list pixel_caches = LIST_INIT( pixel_caches );
++static CRITICAL_SECTION pixel_cache_cs;
++static CRITICAL_SECTION_DEBUG pixel_cache_cs_debug =
++{
++    0, 0, &pixel_cache_cs,
++    { &pixel_cache_cs_debug.ProcessLocksList, &pixel_cache_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": pixel_cache_cs") }
++};
++static CRITICAL_SECTION pixel_cache_cs = { &pixel_cache_cs_debug, -1, 0, 0, 0, 0 };
++
++/* drop a bitmap's pixels (its share of the cache, or its own) */
++static void bitmap_drop_pixels( struct bitmap_image *bitmap )
++{
++    struct pixel_cache *cache = bitmap->cache;
++
++    if (cache)
++    {
++        EnterCriticalSection( &pixel_cache_cs );
++        if (!--cache->ref)
++        {
++            list_remove( &cache->entry );
++            free( cache->pixels.bits );
++            free( cache->file );
++            free( cache );
++        }
++        LeaveCriticalSection( &pixel_cache_cs );
++    }
++    else free( bitmap->pixels.bits );
++    bitmap->cache = NULL;
++    memset( &bitmap->pixels, 0, sizeof(bitmap->pixels) );
++}
++
++/* the pixels of a bitmap loaded from a file, decoded now if they weren't yet */
++static BOOL bitmap_realize( struct bitmap_image *bitmap )
++{
++    IWICImagingFactory *factory = wic_factory();
++    IWICBitmapDecoder *decoder;
++    struct pixel_cache *cache;
++    struct bitmap_image tmp;
++    HRESULT hr;
++
++    if (bitmap->pixels.bits) return TRUE;
++    if (!bitmap->file || bitmap->state != IMAGE_LOADED || !factory) return FALSE;
++    EnterCriticalSection( &pixel_cache_cs );
++    LIST_FOR_EACH_ENTRY( cache, &pixel_caches, struct pixel_cache, entry )
++    {
++        if (cache->width != bitmap->width || cache->height != bitmap->height || wcsicmp( cache->file, bitmap->file ))
++            continue;
++        cache->ref++;
++        bitmap->cache = cache;
++        bitmap->pixels = cache->pixels;
++        LeaveCriticalSection( &pixel_cache_cs );
++        return TRUE;
++    }
++    LeaveCriticalSection( &pixel_cache_cs );
++
++    if (FAILED(hr = IWICImagingFactory_CreateDecoderFromFilename( factory, bitmap->file, NULL, GENERIC_READ,
++                                                                  WICDecodeMetadataCacheOnDemand, &decoder )))
++    {
++        WARN( "can't open %s again, hr %#lx.\n", debugstr_w(bitmap->file), hr );
++        return FALSE;
++    }
++    memset( &tmp, 0, sizeof(tmp) );
++    tmp.decode_width = bitmap->width;
++    tmp.decode_height = bitmap->height;
++    hr = decode( &tmp, decoder );
++    IWICBitmapDecoder_Release( decoder );
++    if (FAILED(hr) || !(cache = calloc( 1, sizeof(*cache) )) || !(cache->file = wcsdup( bitmap->file )))
++    {
++        WARN( "can't decode %s, hr %#lx.\n", debugstr_w(bitmap->file), hr );
++        if (cache) free( cache );
++        free( tmp.pixels.bits );
++        return FALSE;
++    }
++    cache->ref = 1;
++    cache->width = bitmap->width;
++    cache->height = bitmap->height;
++    cache->pixels = tmp.pixels;
++    EnterCriticalSection( &pixel_cache_cs );
++    list_add_head( &pixel_caches, &cache->entry );
++    LeaveCriticalSection( &pixel_cache_cs );
++    bitmap->cache = cache;
++    bitmap->pixels = cache->pixels;
++    return TRUE;
++}
++
+ static void schedule_notify( struct bitmap_image *bitmap );
+ 
+ static void load_failed( struct bitmap_image *bitmap, const WCHAR *message )
+@@ -372,8 +482,10 @@
+     BYTE *mem = NULL;
+     HRESULT hr;
+ 
+-    free( bitmap->pixels.bits );
+-    memset( &bitmap->pixels, 0, sizeof(bitmap->pixels) );
++    bitmap_drop_pixels( bitmap );
++    free( bitmap->file );
++    bitmap->file = NULL;
++    bitmap->width = bitmap->height = 0;
+     bitmap->state = IMAGE_EMPTY;
+     if (!bitmap->uri) { bitmap->generation++; window_invalidate(); return; }
+     IUriRuntimeClass_get_RawUri( bitmap->uri, &raw );
+@@ -408,9 +520,22 @@
+         load_failed( bitmap, L"AG_E_NETWORK_ERROR" );
+         return;
+     }
+-    hr = decode( bitmap, decoder );
++    /* only the size for now: the pixels are decoded when it is drawn (bitmap_realize) */
++    {
++        IWICBitmapFrameDecode *frame;
++        UINT width = 0, height = 0;
++
++        if (SUCCEEDED(hr = IWICBitmapDecoder_GetFrame( decoder, 0, &frame )))
++        {
++            hr = IWICBitmapFrameDecode_GetSize( frame, &width, &height );
++            IWICBitmapFrameDecode_Release( frame );
++        }
++        if (SUCCEEDED(hr) && (!width || !height)) hr = E_FAIL;
++        if (SUCCEEDED(hr)) decode_size( bitmap->decode_width, bitmap->decode_height, width, height,
++                                        &bitmap->width, &bitmap->height );
++    }
+     IWICBitmapDecoder_Release( decoder );
+-    if (FAILED(hr)) { load_failed( bitmap, L"E_UNKNOWN_ERROR" ); return; }
++    if (FAILED(hr) || !(bitmap->file = wcsdup( file ))) { load_failed( bitmap, L"E_UNKNOWN_ERROR" ); return; }
+     bitmap->state = IMAGE_LOADED;
+     bitmap->generation++;
+     element_property_changed( (IInspectable *)&bitmap->IBitmapImage_iface, L"PixelWidth" );
+@@ -656,7 +781,8 @@
+         event_list_clear( &impl->failed );
+         event_list_clear( &impl->progress );
+         WindowsDeleteString( impl->error );
+-        free( impl->pixels.bits );
++        bitmap_drop_pixels( impl );
++        free( impl->file );
+         xaml_weak_source_free( &impl->weak );
+         free( impl );
+     }
+@@ -941,6 +1067,8 @@
+         load_failed( bitmap, L"E_UNKNOWN_ERROR" );
+         return hr;
+     }
++    free( bitmap->file );   /* the stream's pictures replace the file's */
++    bitmap->file = NULL;
+     hr = decode( bitmap, decoder );
+     IWICBitmapDecoder_Release( decoder );
+     free( data );
+@@ -1079,13 +1207,13 @@
+ 
+ static HRESULT WINAPI bitmap_source_get_PixelWidth( IBitmapSource *iface, INT32 *value )
+ {
+-    *value = impl_from_IBitmapSource( iface )->pixels.width;
++    *value = impl_from_IBitmapSource( iface )->width;
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI bitmap_source_get_PixelHeight( IBitmapSource *iface, INT32 *value )
+ {
+-    *value = impl_from_IBitmapSource( iface )->pixels.height;
++    *value = impl_from_IBitmapSource( iface )->height;
+     return S_OK;
+ }
+ 
+@@ -1149,6 +1277,25 @@
+ 
+ BOOL writeable_bitmap_pixels( IInspectable *source, struct image_pixels *out );
+ 
++/* the pixel size of an ImageSource that has loaded, without decoding a BitmapImage's file yet */
++static BOOL image_source_size( IInspectable *source, UINT32 *width, UINT32 *height )
++{
++    struct bitmap_image *bitmap = bitmap_from_source( source );
++    struct image_pixels pixels;
++
++    if (bitmap)
++    {
++        if (bitmap->state != IMAGE_LOADED || !bitmap->width || !bitmap->height) return FALSE;
++        *width = bitmap->width;
++        *height = bitmap->height;
++        return TRUE;
++    }
++    if (!image_source_pixels( source, &pixels )) return FALSE;
++    *width = pixels.width;
++    *height = pixels.height;
++    return TRUE;
++}
++
+ /* the decoded pixels of an ImageSource, if it is one of our bitmaps and has loaded */
+ BOOL image_source_pixels( IInspectable *source, struct image_pixels *out )
+ {
+@@ -1156,7 +1303,7 @@
+ 
+     if (!bitmap) return writeable_bitmap_pixels( source, out ) || surface_image_pixels( source, out ) ||
+                         software_bitmap_source_pixels( source, out );
+-    if (bitmap->state != IMAGE_LOADED || !bitmap->pixels.bits) return FALSE;
++    if (bitmap->state != IMAGE_LOADED || !bitmap_realize( bitmap )) return FALSE;
+     *out = bitmap->pixels;
+     return TRUE;
+ }
+@@ -1298,11 +1445,11 @@
+ 
+ static BOOL image_size( struct image *impl, float *w, float *h )
+ {
+-    struct image_pixels pixels;
++    UINT32 width, height;
+ 
+-    if (!image_source_pixels( (IInspectable *)impl->source, &pixels )) return FALSE;
+-    *w = pixels.width;
+-    *h = pixels.height;
++    if (!image_source_size( (IInspectable *)impl->source, &width, &height )) return FALSE;
++    *w = width;
++    *h = height;
+     return TRUE;
+ }
+ 

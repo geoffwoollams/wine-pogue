@@ -1,0 +1,145 @@
+Subject: windows.ui.xaml: Raise FrameworkElement.Unloaded.
+
+Unloaded was never raised. Now an element taken out of the window's tree
+(a Page the Frame navigated away from, a closed Popup's child, a removed
+child) gets Unloaded after the next layout, with everything loaded under
+it, unless it is back in the tree by then, as on Windows; added again,
+it is Loaded again. Microsoft Jigsaw's difficulty view stops following
+the game's progress on Unloaded: without it, it reloaded the progress
+and rebuilt its tiles forty times a second while the puzzle was played,
+which kept the game page black.
+diff --git a/dlls/windows.ui.xaml/element.c b/dlls/windows.ui.xaml/element.c
+--- a/dlls/windows.ui.xaml/element.c
++++ b/dlls/windows.ui.xaml/element.c
+@@ -2289,6 +2289,8 @@
+     element->inherited_context = context;
+ }
+ 
++static void queue_unloaded( struct xaml_element *element );
++
+ void element_set_parent( struct xaml_element *child, struct xaml_element *parent )
+ {
+     if (!child) return;
+@@ -2296,6 +2298,7 @@
+     {
+         focus_element_removed( child );
+         pointer_element_removed( child );
++        if (child->loaded_done) queue_unloaded( child );
+     }
+     child->parent = parent;
+     if (parent && child->inherited_context)
+@@ -2383,7 +2386,7 @@
+ 
+ /* ---- Loaded and SizeChanged: queued during layout, raised after it ---- */
+ 
+-enum layout_event { LAYOUT_LOADED, LAYOUT_SIZE_CHANGED };
++enum layout_event { LAYOUT_LOADED, LAYOUT_SIZE_CHANGED, LAYOUT_UNLOADED };
+ 
+ struct pending_layout_event
+ {
+@@ -2413,6 +2416,61 @@
+     pending_events[pending_count++].kind = kind;
+ }
+ 
++/* an element taken out of the tree: Unloaded after the layout, unless it is back in the tree by then (a child moved
++ * from one parent to another, or a Popup's child to its layer, isn't unloaded) */
++static void queue_unloaded( struct xaml_element *element )
++{
++    queue_layout_event( element, LAYOUT_UNLOADED );
++}
++
++static void raise_routed( struct xaml_element *element, struct event_list *list )
++{
++    IRoutedEventArgs *routed;
++    IUnknown **handlers;
++    UINT32 i, count = list->count;
++    HRESULT hr;
++
++    if (!count || FAILED(routed_event_args_create( element->outer, &routed ))) return;
++    if ((handlers = calloc( count, sizeof(*handlers) )))
++    {
++        for (i = 0; i < count; i++) if ((handlers[i] = list->handlers[i])) IUnknown_AddRef( handlers[i] );
++        for (i = 0; i < count; i++)
++        {
++            if (!handlers[i]) continue;
++            if (FAILED(hr = IRoutedEventHandler_Invoke( (IRoutedEventHandler *)handlers[i], element->outer, routed )))
++                WARN( "handler %p failed, hr %#lx.\n", handlers[i], hr );
++            IUnknown_Release( handlers[i] );
++        }
++        free( handlers );
++    }
++    IRoutedEventArgs_Release( routed );
++}
++
++/* Unloaded for element and everything loaded under it, as on Windows when a subtree leaves the tree (a Page the Frame
++ * navigated away from, a closed dialog's content: Jigsaw's difficulty view stops following the game's progress
++ * there, and reloaded it in a loop while the puzzle was played). Added again, they are Loaded again. */
++static void unload_tree( struct xaml_element *element )
++{
++    UINT32 i, count;
++
++    if (!element->loaded_done) return;
++    element->loaded_done = FALSE;
++    element->loading_done = FALSE;
++    IUIElement_AddRef( &element->IUIElement_iface );
++    if (element->unloaded.count)
++    {
++        TRACE( "%s %p: Unloaded.\n", debugstr_w(element->class_name), element );
++        raise_routed( element, &element->unloaded );
++    }
++    count = element->ops->child_count ? element->ops->child_count( element ) : 0;
++    for (i = 0; i < count; i++)
++    {
++        struct xaml_element *child = element->ops->child_at( element, i );
++        if (child && child->parent == element) unload_tree( child );
++    }
++    IUIElement_Release( &element->IUIElement_iface );
++}
++
+ struct size_args
+ {
+     ISizeChangedEventArgs ISizeChangedEventArgs_iface;
+@@ -2612,7 +2670,9 @@
+         pending_count = pending_capacity = 0;
+         for (i = 0; i < count; i++)
+         {
+-            raise_layout_event( events[i].element, events[i].kind );
++            if (events[i].kind != LAYOUT_UNLOADED) raise_layout_event( events[i].element, events[i].kind );
++            else if (!events[i].element->parent || !window_tree_live( events[i].element ))
++                unload_tree( events[i].element );
+             IUIElement_Release( &events[i].element->IUIElement_iface );
+         }
+         free( events );
+diff --git a/dlls/windows.ui.xaml/window.c b/dlls/windows.ui.xaml/window.c
+--- a/dlls/windows.ui.xaml/window.c
++++ b/dlls/windows.ui.xaml/window.c
+@@ -120,6 +120,18 @@
+     return TRUE;
+ }
+ 
++/* whether element is in the tree the window shows: under its content, or an open popup */
++BOOL window_tree_live( struct xaml_element *element )
++{
++    UINT32 i;
++
++    if (!element || !current_window) return FALSE;
++    while (element->parent) element = element->parent;
++    if (element == window_content_element()) return TRUE;
++    for (i = 0; i < current_window->popup_count; i++) if (current_window->popups[i] == element) return TRUE;
++    return FALSE;
++}
++
+ /* where the keyboard focus may be: the topmost modal popup, or the content */
+ /* the view's CoreWindow, not referenced */
+ ICoreWindow *window_core_window(void)
+diff --git a/dlls/windows.ui.xaml/private.h b/dlls/windows.ui.xaml/private.h
+--- a/dlls/windows.ui.xaml/private.h
++++ b/dlls/windows.ui.xaml/private.h
+@@ -1213,6 +1213,7 @@
+ HWND window_current_hwnd(void);   /* window.c */
+ HRESULT xaml_read_stream( __x_ABI_CWindows_CStorage_CStreams_CIRandomAccessStream *stream, BYTE **data, UINT32 *size );   /* image.c */
+ BOOL window_root_shown( struct xaml_element *root );
++BOOL window_tree_live( struct xaml_element *element );   /* in the window's content or an open popup */
+ void webview_update_windows( float scale );   /* webview.c: the web views' windows follow their elements */
+ void swapchain_overlay_start( struct swapchain_panel *panel, struct layout_context *ctx );   /* render.c collects */
+ void swapchain_update_windows( float scale );   /* swapchain.c: the panels' windows follow their elements */
