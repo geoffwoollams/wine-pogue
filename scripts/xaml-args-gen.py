@@ -25,7 +25,8 @@ Input.AccessKeyDisplayDismissedEventArgs Input.AccessKeyInvokedEventArgs Input.G
 Input.LosingFocusEventArgs Input.NoFocusCandidateFoundEventArgs Input.CharacterReceivedRoutedEventArgs
 Input.ProcessKeyboardAcceleratorEventArgs BringIntoViewRequestedEventArgs DragEventArgs DragStartingEventArgs
 DropCompletedEventArgs DragUI DragUIOverride RoutedEventArgs Input.KeyboardAcceleratorInvokedEventArgs
-DataContextChangedEventArgs
+DataContextChangedEventArgs Controls.Primitives.DragStartedEventArgs Controls.Primitives.DragDeltaEventArgs
+Controls.Primitives.DragCompletedEventArgs
 '''.split()
 NS = 'Windows.UI.Xaml.'
 
