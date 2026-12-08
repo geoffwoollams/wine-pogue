@@ -1,0 +1,151 @@
+Subject: windows.networking.connectivity: Raise NetworkStatusChanged.
+
+NetworkInformation.NetworkStatusChanged kept no handlers. It now keeps
+them, with real tokens, and raises them (on a worker thread, null
+sender, as Windows does) when the machine's up adapters or their
+addresses change, sampled every three seconds. Thirteen of the tested
+apps register it to notice going online or offline.
+diff --git a/dlls/windows.networking.connectivity/network_information.c b/dlls/windows.networking.connectivity/network_information.c
+--- a/dlls/windows.networking.connectivity/network_information.c
++++ b/dlls/windows.networking.connectivity/network_information.c
+@@ -18,14 +18,14 @@
+  */
+ 
+ #include "private.h"
++#include "winsock2.h"
++#include "iphlpapi.h"
+ #include "initguid.h"
+ #include "netlistmgr.h"
+ #include "wine/iid_once.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(connectivity);
+ 
+-static EventRegistrationToken dummy_cookie = {.value = 0xdeadbeef};
+-
+ struct network_information_statics
+ {
+     IActivationFactory IActivationFactory_iface;
+@@ -873,17 +873,120 @@
+     return E_NOTIMPL;
+ }
+ 
++/* NetworkStatusChanged: raised on a thread pool thread, with a null sender, whenever the machine's addresses change
++ * (a network connected or lost, an address gained); watched by sampling them every few seconds */
++
++struct status_handler
++{
++    INetworkStatusChangedEventHandler *handler;
++    INT64 token;
++};
++
++static struct status_handler *status_handlers;
++static UINT32 status_handler_count;
++static INT64 status_next_token = 1;
++static HANDLE status_thread;
++static CRITICAL_SECTION status_cs;
++static CRITICAL_SECTION_DEBUG status_cs_debug =
++{
++    0, 0, &status_cs,
++    { &status_cs_debug.ProcessLocksList, &status_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": status_cs") }
++};
++static CRITICAL_SECTION status_cs = { &status_cs_debug, -1, 0, 0, 0, 0 };
++
++/* a digest of the adapters that are up and their unicast addresses */
++static UINT64 network_signature(void)
++{
++    ULONG size = 0, flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
++    IP_ADAPTER_ADDRESSES *addresses = NULL, *a;
++    IP_ADAPTER_UNICAST_ADDRESS *u;
++    UINT64 sig = 14695981039346656037ull;
++    ULONG ret;
++    int i;
++
++    if ((ret = GetAdaptersAddresses( AF_UNSPEC, flags, NULL, NULL, &size )) != ERROR_BUFFER_OVERFLOW) return 0;
++    if (!(addresses = malloc( size ))) return 0;
++    if (!GetAdaptersAddresses( AF_UNSPEC, flags, NULL, addresses, &size ))
++    {
++        for (a = addresses; a; a = a->Next)
++        {
++            if (a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
++            sig = (sig ^ a->IfIndex) * 1099511628211ull;
++            for (u = a->FirstUnicastAddress; u; u = u->Next)
++                for (i = 0; i < u->Address.iSockaddrLength; i++)
++                    sig = (sig ^ ((BYTE *)u->Address.lpSockaddr)[i]) * 1099511628211ull;
++        }
++    }
++    free( addresses );
++    return sig;
++}
++
++static DWORD WINAPI status_watch( void *arg )
++{
++    UINT64 last = network_signature(), now;
++    INetworkStatusChangedEventHandler **copy;
++    UINT32 i, count;
++
++    for (;;)
++    {
++        Sleep( 3000 );
++        if ((now = network_signature()) == last) continue;
++        last = now;
++        EnterCriticalSection( &status_cs );
++        count = status_handler_count;
++        if ((copy = malloc( max( count, 1 ) * sizeof(*copy) )))
++            for (i = 0; i < count; i++) INetworkStatusChangedEventHandler_AddRef( (copy[i] = status_handlers[i].handler) );
++        LeaveCriticalSection( &status_cs );
++        if (!copy) continue;
++        TRACE( "network changed, %u handlers.\n", count );
++        for (i = 0; i < count; i++)
++        {
++            INetworkStatusChangedEventHandler_Invoke( copy[i], NULL );
++            INetworkStatusChangedEventHandler_Release( copy[i] );
++        }
++        free( copy );
++    }
++    return 0;
++}
++
+ static HRESULT WINAPI network_information_statics_add_NetworkStatusChanged( INetworkInformationStatics *iface, INetworkStatusChangedEventHandler *handler,
+                                                                             EventRegistrationToken *cookie )
+ {
+-    FIXME( "iface %p, handler %p, cookie %p stub!\n", iface, handler, cookie );
+-    *cookie = dummy_cookie;
++    struct status_handler *handlers;
++
++    TRACE( "iface %p, handler %p, cookie %p.\n", iface, handler, cookie );
++    if (!handler || !cookie) return E_POINTER;
++    EnterCriticalSection( &status_cs );
++    if (!(handlers = realloc( status_handlers, (status_handler_count + 1) * sizeof(*handlers) )))
++    {
++        LeaveCriticalSection( &status_cs );
++        return E_OUTOFMEMORY;
++    }
++    status_handlers = handlers;
++    INetworkStatusChangedEventHandler_AddRef( (handlers[status_handler_count].handler = handler) );
++    cookie->value = handlers[status_handler_count++].token = status_next_token++;
++    if (!status_thread) status_thread = CreateThread( NULL, 0, status_watch, NULL, 0, NULL );
++    LeaveCriticalSection( &status_cs );
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI network_information_statics_remove_NetworkStatusChanged( INetworkInformationStatics *iface, EventRegistrationToken cookie )
+ {
+-    FIXME( "iface %p, cookie %#I64x stub!\n", iface, cookie.value );
++    INetworkStatusChangedEventHandler *handler = NULL;
++    UINT32 i;
++
++    TRACE( "iface %p, cookie %#I64x.\n", iface, cookie.value );
++    EnterCriticalSection( &status_cs );
++    for (i = 0; i < status_handler_count; i++)
++    {
++        if (status_handlers[i].token != cookie.value) continue;
++        handler = status_handlers[i].handler;
++        status_handlers[i] = status_handlers[--status_handler_count];
++        break;
++    }
++    LeaveCriticalSection( &status_cs );
++    if (handler) INetworkStatusChangedEventHandler_Release( handler );
+     return S_OK;
+ }
+ 
