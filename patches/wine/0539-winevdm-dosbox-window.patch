@@ -1,0 +1,878 @@
+Subject: winevdm: DOS games play in a window with our title bar, DOSBox-X drawing inside it
+
+DOS games got DOSBox-X's own window, with the desktop's frame and DOSBox-X's menu bar, while Windows 3.x programs
+have the Windows 11-style title bar (0538). With wine-pogue's DOSBox-X (its FEATURES file says "embed", from
+patches/dosbox-x/), winevdm makes the window itself: the game's name, minimise, full screen and close on a light
+bar, a thin frame to resize it by, and full screen with the bar sliding down from the top of the screen, as
+Windows 3.x programs have. DOSBox-X draws inside it (SDL_POGUE_EMBED_WINDOW, its X window), where a file says
+("x y w h", rewritten as the window changes, or "quit" when it is closed), and asks for full screen (Alt+Enter)
+in another, which winevdm follows. Games start full screen unless WINEDOSBOX_WINDOWED is set, as before;
+WINE_WIN16_FRAME=system, another DOSBox (WINEDOSBOX) or no X11 window keep DOSBox's own window.
+diff --git a/programs/winevdm/dosbox_window.c b/programs/winevdm/dosbox_window.c
+new file mode 100644
+--- /dev/null
++++ b/programs/winevdm/dosbox_window.c
+@@ -0,0 +1,690 @@
++/*
++ * winevdm's window for DOS games: DOSBox-X drawn inside it, under our title bar
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <wchar.h>
++
++#include "ntstatus.h"
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++#include "winnls.h"
++#include "wingdi.h"
++#include "winuser.h"
++#include "wine/debug.h"
++#include "dosbox_window.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(winevdm);
++
++/* wine-pogue's DOSBox-X (patches/dosbox-x/0001) draws inside another program's window: winevdm makes one with the
++ * title bar Windows 3.x programs get (user.exe16's titlebar.c): the game's name, then minimise, full screen and
++ * close, on a light bar, and a thin frame to resize it by.  Full screen fills the screen with the game, and moving
++ * the pointer to the top of the screen slides the bar down.  DOSBox-X is told where to draw in a file it reads
++ * (SDL_POGUE_EMBED_RECT: "x y w h" in the window, or "quit"), and asks for full screen (Alt+Enter) in another
++ * (SDL_POGUE_EMBED_REQUEST), which winevdm takes as a toggle: the bar's button changes it without DOSBox-X knowing. */
++
++#define BAR_HEIGHT 32
++#define FRAME 4                  /* the frame around the picture, which resizes the window */
++#define BUTTON_WIDTH 46
++#define DROPDOWN_ZONE 2          /* the pointer this close to the top of the screen brings the bar down */
++enum { BAR_MINIMIZE, BAR_FULLSCREEN, BAR_CLOSE, BAR_NONE };
++
++static HWND host, dropdown;
++static WCHAR rect_file[MAX_PATH], request_file[MAX_PATH];
++static BOOL fullscreen, quitting;
++static RECT windowed_rect;
++static int hot = BAR_NONE, pressed = BAR_NONE;
++static int drop_hot = BAR_NONE, drop_pressed = BAR_NONE, drop_shown;
++static BOOL drop_open;
++static HANDLE thread;
++static DWORD quit_time;
++
++static COLORREF mix_color( COLORREF a, COLORREF b, int percent_b )
++{
++    return RGB( (GetRValue(a) * (100 - percent_b) + GetRValue(b) * percent_b) / 100,
++                (GetGValue(a) * (100 - percent_b) + GetGValue(b) * percent_b) / 100,
++                (GetBValue(a) * (100 - percent_b) + GetBValue(b) * percent_b) / 100 );
++}
++
++/* the bar, as user.exe16's titlebar.c draws it: the window's icon and title, then minimise, full screen (restore:
++ * two squares) and close */
++static void draw_bar( HDC dc, int x, int y, int width, int height, int bar_hot, int bar_pressed, BOOL restore,
++                      BOOL inactive )
++{
++    static const COLORREF back = RGB(243, 243, 243), close_hot = RGB(196, 43, 28), close_pressed = RGB(200, 80, 70);
++    COLORREF text = inactive ? RGB(128, 128, 128) : RGB(0, 0, 0), glyph, fill;
++    HDC mem;
++    HBITMAP bitmap, old_bitmap;
++    HFONT font, old_font;
++    HPEN old_pen;
++    HBRUSH brush, old_brush;
++    RECT rect = { 0, 0, width, height };
++    WCHAR title[256];
++    HICON icon;
++    int i, cx, cy = height / 2, g = 5, icon_size = 20;
++
++    if (width <= 0 || height <= 0) return;
++    mem = CreateCompatibleDC( dc );
++    bitmap = CreateCompatibleBitmap( dc, width, height );
++    old_bitmap = SelectObject( mem, bitmap );
++    font = CreateFontW( -14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
++                        CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI" );
++    old_font = SelectObject( mem, font ? font : GetStockObject( DEFAULT_GUI_FONT ) );
++    old_brush = SelectObject( mem, GetStockObject( NULL_BRUSH ) );
++    old_pen = SelectObject( mem, CreatePen( PS_SOLID, 1, text ) );
++
++    brush = CreateSolidBrush( back );
++    FillRect( mem, &rect, brush );
++    DeleteObject( brush );
++
++    if ((icon = (HICON)GetClassLongPtrW( host, GCLP_HICONSM )) || (icon = (HICON)GetClassLongPtrW( host, GCLP_HICON )))
++        DrawIconEx( mem, 8, (height - icon_size) / 2, icon, icon_size, icon_size, 0, NULL, DI_NORMAL );
++    title[0] = 0;
++    GetWindowTextW( host, title, ARRAY_SIZE(title) );
++    SetBkMode( mem, TRANSPARENT );
++    SetTextColor( mem, text );
++    SetRect( &rect, icon ? 16 + icon_size : 12, 0, width - 3 * BUTTON_WIDTH - 8, height );
++    DrawTextW( mem, title, -1, &rect, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX );
++
++    for (i = 0; i < 3; i++)
++    {
++        SetRect( &rect, width - (3 - i) * BUTTON_WIDTH, 0, width - (2 - i) * BUTTON_WIDTH, height );
++        glyph = text;
++        fill = back;
++        if (bar_pressed == i && bar_hot == i)
++        {
++            fill = i == BAR_CLOSE ? close_pressed : mix_color( back, RGB(0, 0, 0), 22 );
++            if (i == BAR_CLOSE) glyph = RGB(255, 255, 255);
++        }
++        else if (bar_hot == i)
++        {
++            fill = i == BAR_CLOSE ? close_hot : mix_color( back, RGB(0, 0, 0), 12 );
++            if (i == BAR_CLOSE) glyph = RGB(255, 255, 255);
++        }
++        if (fill != back)
++        {
++            brush = CreateSolidBrush( fill );
++            FillRect( mem, &rect, brush );
++            DeleteObject( brush );
++        }
++        DeleteObject( SelectObject( mem, CreatePen( PS_SOLID, 1, glyph ) ) );
++        cx = (rect.left + rect.right) / 2;
++        switch (i)
++        {
++        case BAR_MINIMIZE:
++            MoveToEx( mem, cx - g, cy, NULL ); LineTo( mem, cx + g + 1, cy );
++            break;
++        case BAR_FULLSCREEN:
++            if (restore)
++            {
++                Rectangle( mem, cx - g + 3, cy - g, cx + g + 1, cy + g - 2 );
++                Rectangle( mem, cx - g, cy - g + 3, cx + g - 2, cy + g + 1 );
++            }
++            else Rectangle( mem, cx - g, cy - g, cx + g + 1, cy + g + 1 );
++            break;
++        case BAR_CLOSE:
++            MoveToEx( mem, cx - g, cy - g, NULL ); LineTo( mem, cx + g + 1, cy + g + 1 );
++            MoveToEx( mem, cx + g, cy - g, NULL ); LineTo( mem, cx - g - 1, cy + g + 1 );
++            break;
++        }
++    }
++    BitBlt( dc, x, y, width, height, mem, 0, 0, SRCCOPY );
++    DeleteObject( SelectObject( mem, old_pen ) );
++    SelectObject( mem, old_brush );
++    SelectObject( mem, old_font );
++    if (font) DeleteObject( font );
++    SelectObject( mem, old_bitmap );
++    DeleteObject( bitmap );
++    DeleteDC( mem );
++}
++
++/* writes a file whole, replacing it in one step, so DOSBox-X never reads half of it */
++static void write_file( const WCHAR *name, const char *text )
++{
++    WCHAR temp[MAX_PATH];
++    DWORD written;
++    HANDLE file;
++
++    swprintf( temp, ARRAY_SIZE(temp), L"%s.new", name );
++    file = CreateFileW( temp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, 0 );
++    if (file == INVALID_HANDLE_VALUE) return;
++    WriteFile( file, text, strlen( text ), &written, NULL );
++    CloseHandle( file );
++    MoveFileExW( temp, name, MOVEFILE_REPLACE_EXISTING );
++}
++
++/* where DOSBox-X draws: under the bar and inside the frame, or the whole window full screen */
++static void get_picture_rect( RECT *rect )
++{
++    GetClientRect( host, rect );
++    if (fullscreen) return;
++    rect->left += FRAME;
++    rect->right -= FRAME;
++    rect->top += BAR_HEIGHT;
++    rect->bottom -= FRAME;
++    if (rect->right <= rect->left) rect->right = rect->left + 1;
++    if (rect->bottom <= rect->top) rect->bottom = rect->top + 1;
++}
++
++static void write_rect(void)
++{
++    char text[64];
++    RECT rect;
++
++    if (quitting) return;
++    get_picture_rect( &rect );
++    sprintf( text, "%ld %ld %ld %ld\n", rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top );
++    write_file( rect_file, text );
++}
++
++static void dropdown_hide(void)
++{
++    drop_open = FALSE;
++    drop_shown = 0;
++    drop_hot = drop_pressed = BAR_NONE;
++    if (dropdown) ShowWindow( dropdown, SW_HIDE );
++}
++
++static void set_fullscreen( BOOL on )
++{
++    MONITORINFO info = { sizeof(info) };
++
++    if (on == fullscreen) return;
++    TRACE( "full screen %u\n", on );
++    if (on)
++    {
++        if (IsIconic( host )) ShowWindow( host, SW_RESTORE );
++        GetWindowRect( host, &windowed_rect );
++        GetMonitorInfoW( MonitorFromWindow( host, MONITOR_DEFAULTTONEAREST ), &info );
++        fullscreen = TRUE;
++        /* a plain popup the size of the screen, as games' full screen windows are: the window manager keeps a
++         * resizable one inside the work area, under the taskbar */
++        SetWindowLongW( host, GWL_STYLE, GetWindowLongW( host, GWL_STYLE ) & ~WS_THICKFRAME );
++        SetWindowPos( host, HWND_TOP, info.rcMonitor.left, info.rcMonitor.top,
++                      info.rcMonitor.right - info.rcMonitor.left, info.rcMonitor.bottom - info.rcMonitor.top,
++                      SWP_FRAMECHANGED );
++        SetForegroundWindow( host );
++    }
++    else
++    {
++        fullscreen = FALSE;
++        dropdown_hide();
++        SetWindowLongW( host, GWL_STYLE, GetWindowLongW( host, GWL_STYLE ) | WS_THICKFRAME );
++        SetWindowPos( host, 0, windowed_rect.left, windowed_rect.top, windowed_rect.right - windowed_rect.left,
++                      windowed_rect.bottom - windowed_rect.top, SWP_NOZORDER | SWP_FRAMECHANGED );
++    }
++    write_rect();
++    InvalidateRect( host, NULL, TRUE );
++}
++
++static void bar_action( int button )
++{
++    switch (button)
++    {
++    case BAR_MINIMIZE: PostMessageW( host, WM_SYSCOMMAND, SC_MINIMIZE, 0 ); break;
++    case BAR_FULLSCREEN: set_fullscreen( !fullscreen ); break;
++    case BAR_CLOSE: PostMessageW( host, WM_SYSCOMMAND, SC_CLOSE, 0 ); break;
++    }
++}
++
++/* which button a point in the window is on */
++static int button_at( int x, int y )
++{
++    RECT rect;
++
++    GetClientRect( host, &rect );
++    if (fullscreen || y < 0 || y >= BAR_HEIGHT || x >= rect.right || x < rect.right - 3 * BUTTON_WIDTH) return BAR_NONE;
++    return (x - (rect.right - 3 * BUTTON_WIDTH)) / BUTTON_WIDTH;
++}
++
++static void paint_bar(void)
++{
++    RECT rect;
++    HDC dc;
++
++    if (fullscreen || !(dc = GetDC( host ))) return;
++    GetClientRect( host, &rect );
++    draw_bar( dc, 0, 0, rect.right, BAR_HEIGHT, hot, pressed, FALSE, GetActiveWindow() != host );
++    ReleaseDC( host, dc );
++}
++
++static void set_hot( int button )
++{
++    TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, host, 0 };
++
++    if (button != BAR_NONE) TrackMouseEvent( &tme );
++    if (hot == button) return;
++    hot = button;
++    paint_bar();
++}
++
++static void paint( HDC dc )
++{
++    RECT rect, side;
++    HBRUSH brush;
++
++    GetClientRect( host, &rect );
++    if (fullscreen)
++    {
++        FillRect( dc, &rect, GetStockObject( BLACK_BRUSH ) );
++        return;
++    }
++    draw_bar( dc, 0, 0, rect.right, BAR_HEIGHT, hot, pressed, FALSE, GetActiveWindow() != host );
++    brush = CreateSolidBrush( RGB(243, 243, 243) );
++    SetRect( &side, 0, BAR_HEIGHT, FRAME, rect.bottom ); FillRect( dc, &side, brush );
++    SetRect( &side, rect.right - FRAME, BAR_HEIGHT, rect.right, rect.bottom ); FillRect( dc, &side, brush );
++    SetRect( &side, 0, rect.bottom - FRAME, rect.right, rect.bottom ); FillRect( dc, &side, brush );
++    DeleteObject( brush );
++    get_picture_rect( &side );
++    FillRect( dc, &side, GetStockObject( BLACK_BRUSH ) );
++    brush = CreateSolidBrush( RGB(180, 180, 180) );
++    FrameRect( dc, &rect, brush );
++    DeleteObject( brush );
++}
++
++static LRESULT hit_test( LPARAM lparam )
++{
++    POINT pt = { (short)LOWORD( lparam ), (short)HIWORD( lparam ) };
++    RECT rect;
++    int edge = 0;
++
++    if (fullscreen) return HTCLIENT;
++    ScreenToClient( host, &pt );
++    GetClientRect( host, &rect );
++    if (button_at( pt.x, pt.y ) != BAR_NONE) return HTCLIENT;
++    if (pt.x < FRAME + 4) edge |= 1;
++    else if (pt.x >= rect.right - FRAME - 4) edge |= 2;
++    if (pt.y < FRAME) edge |= 4;
++    else if (pt.y >= rect.bottom - FRAME) edge |= 8;
++    switch (edge)
++    {
++    case 1: return pt.y < BAR_HEIGHT ? HTCAPTION : HTLEFT;
++    case 2: return pt.y < BAR_HEIGHT ? HTCAPTION : HTRIGHT;
++    case 4: return HTTOP;
++    case 5: return HTTOPLEFT;
++    case 6: return HTTOPRIGHT;
++    case 8: return HTBOTTOM;
++    case 9: return HTBOTTOMLEFT;
++    case 10: return HTBOTTOMRIGHT;
++    }
++    if (pt.y < BAR_HEIGHT) return HTCAPTION;
++    return HTCLIENT;
++}
++
++
++/* full screen: the bar slides down from the top of the screen */
++
++static void dropdown_place(void)
++{
++    MONITORINFO info = { sizeof(info) };
++
++    GetMonitorInfoW( MonitorFromWindow( host, MONITOR_DEFAULTTONEAREST ), &info );
++    SetWindowPos( dropdown, HWND_TOPMOST, info.rcMonitor.left, info.rcMonitor.top - BAR_HEIGHT + drop_shown,
++                  info.rcMonitor.right - info.rcMonitor.left, BAR_HEIGHT,
++                  SWP_NOACTIVATE | (drop_shown ? SWP_SHOWWINDOW : SWP_HIDEWINDOW) );
++}
++
++static int dropdown_button_at( int x )
++{
++    RECT rect;
++
++    GetClientRect( dropdown, &rect );
++    if (x < rect.right - 3 * BUTTON_WIDTH || x >= rect.right) return BAR_NONE;
++    return (x - (rect.right - 3 * BUTTON_WIDTH)) / BUTTON_WIDTH;
++}
++
++static LRESULT CALLBACK dropdown_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
++{
++    PAINTSTRUCT ps;
++    RECT rect;
++    int button;
++
++    switch (msg)
++    {
++    case WM_MOUSEACTIVATE:
++        return MA_NOACTIVATE;
++    case WM_PAINT:
++        BeginPaint( hwnd, &ps );
++        GetClientRect( hwnd, &rect );
++        draw_bar( ps.hdc, 0, 0, rect.right, rect.bottom, drop_hot, drop_pressed, TRUE, FALSE );
++        EndPaint( hwnd, &ps );
++        return 0;
++    case WM_ERASEBKGND:
++        return 1;
++    case WM_MOUSEMOVE:
++        button = dropdown_button_at( (short)LOWORD( lparam ) );
++        if (button != drop_hot)
++        {
++            drop_hot = button;
++            InvalidateRect( hwnd, NULL, FALSE );
++        }
++        return 0;
++    case WM_LBUTTONDOWN:
++        drop_pressed = dropdown_button_at( (short)LOWORD( lparam ) );
++        SetCapture( hwnd );
++        InvalidateRect( hwnd, NULL, FALSE );
++        return 0;
++    case WM_LBUTTONUP:
++        button = dropdown_button_at( (short)LOWORD( lparam ) );
++        ReleaseCapture();
++        if (button == drop_pressed && button != BAR_NONE)
++        {
++            dropdown_hide();
++            if (button == BAR_FULLSCREEN) set_fullscreen( FALSE );
++            else bar_action( button );
++        }
++        drop_pressed = BAR_NONE;
++        InvalidateRect( hwnd, NULL, FALSE );
++        return 0;
++    case WM_LBUTTONDBLCLK:
++        if (dropdown_button_at( (short)LOWORD( lparam ) ) == BAR_NONE)
++        {
++            dropdown_hide();
++            set_fullscreen( FALSE );
++        }
++        return 0;
++    }
++    return DefWindowProcW( hwnd, msg, wparam, lparam );
++}
++
++static void dropdown_tick(void)
++{
++    MONITORINFO info = { sizeof(info) };
++    HWND foreground = GetForegroundWindow();
++    RECT rect = { 0 };
++    POINT pt;
++    BOOL at_top;
++
++    if (!fullscreen || IsIconic( host ) || (foreground && foreground != host && foreground != dropdown))
++    {
++        if (drop_shown) dropdown_hide();
++        return;
++    }
++    GetCursorPos( &pt );
++    GetMonitorInfoW( MonitorFromWindow( host, MONITOR_DEFAULTTONEAREST ), &info );
++    at_top = pt.x >= info.rcMonitor.left && pt.x < info.rcMonitor.right && pt.y < info.rcMonitor.top + DROPDOWN_ZONE;
++    if (dropdown && IsWindowVisible( dropdown )) GetWindowRect( dropdown, &rect );
++    if (!drop_open && at_top) drop_open = TRUE;
++    else if (drop_open && !PtInRect( &rect, pt ) && GetCapture() != dropdown && !(drop_shown < BAR_HEIGHT && at_top))
++        drop_open = FALSE;
++
++    if (drop_open && drop_shown < BAR_HEIGHT) drop_shown = min( BAR_HEIGHT, drop_shown + BAR_HEIGHT / 4 );
++    else if (!drop_open && drop_shown) drop_shown = max( 0, drop_shown - BAR_HEIGHT / 4 );
++    else return;
++
++    if (!dropdown)
++        dropdown = CreateWindowExW( WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"WineDosBoxTitleBar", L"",
++                                    WS_POPUP, 0, 0, 1, 1, host, 0, 0, NULL );
++    if (!dropdown) return;
++    if (!drop_shown) drop_hot = BAR_NONE;
++    dropdown_place();
++    InvalidateRect( dropdown, NULL, FALSE );
++}
++
++/* DOSBox-X asked for full screen (Alt+Enter), or quit */
++static void check_dosbox(void)
++{
++    char buffer[32];
++    DWORD size = 0;
++    HANDLE file;
++
++    if (WaitForSingleObject( thread, 0 ) == WAIT_OBJECT_0)
++    {
++        DestroyWindow( host );
++        return;
++    }
++    if (quitting && GetTickCount() - quit_time > 5000)
++    {
++        WARN( "DOSBox-X did not quit, closing its window\n" );
++        DestroyWindow( host );
++        return;
++    }
++    file = CreateFileW( request_file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
++                        OPEN_EXISTING, 0, 0 );
++    if (file == INVALID_HANDLE_VALUE) return;
++    ReadFile( file, buffer, sizeof(buffer) - 1, &size, NULL );
++    CloseHandle( file );
++    DeleteFileW( request_file );
++    buffer[size] = 0;
++    if (!strncmp( buffer, "fullscreen", 10 )) set_fullscreen( !fullscreen );
++}
++
++static LRESULT CALLBACK host_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
++{
++    PAINTSTRUCT ps;
++    int button;
++
++    switch (msg)
++    {
++    case WM_NCCALCSIZE:
++        return 0;  /* all of it is client area: the bar and frame are drawn here */
++    case WM_NCHITTEST:
++        return hit_test( lparam );
++    case WM_NCACTIVATE:
++        paint_bar();
++        return TRUE;
++    case WM_ACTIVATE:
++        paint_bar();
++        return 0;
++    case WM_PAINT:
++        BeginPaint( hwnd, &ps );
++        paint( ps.hdc );
++        EndPaint( hwnd, &ps );
++        return 0;
++    case WM_ERASEBKGND:
++        return 1;
++    case WM_SIZE:
++        if (wparam != SIZE_MINIMIZED) write_rect();
++        InvalidateRect( hwnd, NULL, FALSE );
++        return 0;
++    case WM_MOUSEMOVE:
++        set_hot( button_at( (short)LOWORD( lparam ), (short)HIWORD( lparam ) ) );
++        return 0;
++    case WM_MOUSELEAVE:
++        set_hot( BAR_NONE );
++        return 0;
++    case WM_LBUTTONDOWN:
++        if ((pressed = button_at( (short)LOWORD( lparam ), (short)HIWORD( lparam ) )) != BAR_NONE)
++        {
++            SetCapture( hwnd );
++            paint_bar();
++        }
++        return 0;
++    case WM_LBUTTONUP:
++        button = button_at( (short)LOWORD( lparam ), (short)HIWORD( lparam ) );
++        if (GetCapture() == hwnd) ReleaseCapture();
++        if (pressed != BAR_NONE && button == pressed)
++        {
++            pressed = BAR_NONE;
++            paint_bar();
++            bar_action( button );
++            return 0;
++        }
++        pressed = BAR_NONE;
++        paint_bar();
++        return 0;
++    case WM_NCLBUTTONDBLCLK:
++        if (wparam == HTCAPTION)  /* as Windows 11 maximises: full screen */
++        {
++            set_fullscreen( TRUE );
++            return 0;
++        }
++        break;
++    case WM_TIMER:
++        if (wparam == 1) check_dosbox();
++        else dropdown_tick();
++        return 0;
++    case WM_KEYDOWN:
++    case WM_KEYUP:
++    case WM_SYSKEYDOWN:
++    case WM_SYSKEYUP:
++    case WM_CHAR:
++    case WM_SYSCHAR:
++        return 0;  /* the keyboard is DOSBox-X's: it reads the same key presses */
++    case WM_SYSCOMMAND:
++        if ((wparam & 0xfff0) == SC_KEYMENU) return 0;
++        if ((wparam & 0xfff0) == SC_MAXIMIZE)
++        {
++            set_fullscreen( TRUE );
++            return 0;
++        }
++        break;
++    case WM_CLOSE:
++        /* DOSBox-X quits (it asks nothing: quit warning=false), and winevdm with it */
++        if (!quitting)
++        {
++            quitting = TRUE;
++            quit_time = GetTickCount();
++            write_file( rect_file, "quit\n" );
++        }
++        return 0;
++    case WM_DESTROY:
++        if (dropdown) DestroyWindow( dropdown );
++        PostQuitMessage( 0 );
++        return 0;
++    }
++    return DefWindowProcW( hwnd, msg, wparam, lparam );
++}
++
++/***********************************************************************
++ *           dosbox_window_create
++ *
++ * Makes the window DOSBox-X will draw in, full screen or windowed, and gives the variables that tell DOSBox-X
++ * about it, in env's form ("NAME=value"); FALSE when DOSBox-X cannot draw in it (no X11 window).
++ */
++BOOL dosbox_window_create( const char *appname, BOOL start_fullscreen, char env[4][MAX_PATH + 32] )
++{
++    WNDCLASSW cls = { 0 };
++    MONITORINFO info = { sizeof(info) };
++    WCHAR title[MAX_PATH], temp[MAX_PATH], *p;
++    char *unix_rect, *unix_request;
++    const char *name;
++    ULONG_PTR xwindow;
++    int scale, width, height, i;
++    RECT work;
++
++    cls.style = CS_DBLCLKS;
++    cls.lpfnWndProc = host_proc;
++    cls.hCursor = LoadCursorW( 0, (const WCHAR *)IDC_ARROW );
++    cls.hIcon = LoadIconW( GetModuleHandleW( NULL ), MAKEINTRESOURCEW(1) );
++    if (!cls.hIcon) cls.hIcon = LoadIconW( 0, (const WCHAR *)IDI_APPLICATION );
++    cls.lpszClassName = L"WineDosBox";
++    if (!RegisterClassW( &cls )) return FALSE;
++    cls.hIcon = 0;
++    cls.lpfnWndProc = dropdown_proc;
++    cls.lpszClassName = L"WineDosBoxTitleBar";
++    RegisterClassW( &cls );
++
++    /* the game's name: its file name, as DOS showed it */
++    name = strrchr( appname, '\\' ) ? strrchr( appname, '\\' ) + 1 : appname;
++    MultiByteToWideChar( CP_ACP, 0, name, -1, title, ARRAY_SIZE(title) );
++    if ((p = wcsrchr( title, '.' ))) *p = 0;
++    for (p = title; *p; p++) *p = towupper( *p );
++
++    /* the picture as large as fits in 640x480 steps, at most twice 640x480 */
++    GetMonitorInfoW( MonitorFromPoint( (POINT){ 0, 0 }, MONITOR_DEFAULTTOPRIMARY ), &info );
++    work = info.rcWork;
++    for (scale = 4; scale > 2; scale--)
++        if (320 * scale + 2 * FRAME <= (work.right - work.left) * 9 / 10 &&
++            240 * scale + BAR_HEIGHT + FRAME <= (work.bottom - work.top) * 9 / 10) break;
++    width = 320 * scale + 2 * FRAME;
++    height = 240 * scale + BAR_HEIGHT + FRAME;
++
++    host = CreateWindowExW( WS_EX_APPWINDOW, L"WineDosBox", title,
++                            WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX,
++                            work.left + (work.right - work.left - width) / 2, work.top + (work.bottom - work.top - height) / 2,
++                            width, height, 0, 0, 0, NULL );
++    if (!host) return FALSE;
++    ShowWindow( host, SW_SHOWNORMAL );
++    UpdateWindow( host );
++    if (!(xwindow = (ULONG_PTR)GetPropW( host, L"__wine_x11_whole_window" )))
++    {
++        WARN( "no X11 window, DOSBox-X opens its own\n" );
++        DestroyWindow( host );
++        host = 0;
++        return FALSE;
++    }
++
++    GetTempPathW( MAX_PATH, temp );
++    if (!GetTempFileNameW( temp, L"dbx", 0, rect_file ) || !GetTempFileNameW( temp, L"dbx", 0, request_file ))
++    {
++        DestroyWindow( host );
++        host = 0;
++        return FALSE;
++    }
++    DeleteFileW( request_file );
++    if (start_fullscreen) set_fullscreen( TRUE );
++    write_rect();
++    unix_rect = wine_get_unix_file_name( rect_file );
++    unix_request = wine_get_unix_file_name( request_file );
++    if (!unix_rect || !unix_request || strlen( unix_rect ) >= MAX_PATH || strlen( unix_request ) >= MAX_PATH)
++    {
++        DestroyWindow( host );
++        host = 0;
++        return FALSE;
++    }
++    i = 0;
++    sprintf( env[i++], "SDL_POGUE_EMBED_WINDOW=0x%lx", (unsigned long)xwindow );
++    sprintf( env[i++], "SDL_POGUE_EMBED_RECT=%s", unix_rect );
++    sprintf( env[i++], "SDL_POGUE_EMBED_REQUEST=%s", unix_request );
++    sprintf( env[i++], "SDL_VIDEODRIVER=x11" );
++    HeapFree( GetProcessHeap(), 0, unix_rect );
++    HeapFree( GetProcessHeap(), 0, unix_request );
++    TRACE( "window %p, X window %lx\n", host, (unsigned long)xwindow );
++    return TRUE;
++}
++
++static DWORD WINAPI spawn_thread( void *args )
++{
++    return __wine_unix_spawnvp( args, 2 /* quits with winevdm */ );
++}
++
++/***********************************************************************
++ *           dosbox_window_run
++ *
++ * Runs DOSBox-X in the window made by dosbox_window_create, until it quits.
++ */
++NTSTATUS dosbox_window_run( char **args )
++{
++    DWORD ret = STATUS_OBJECT_NAME_NOT_FOUND;
++    MSG msg;
++
++    if (!host) return __wine_unix_spawnvp( args, 2 /* quits with winevdm */ );
++    if (!(thread = CreateThread( NULL, 0, spawn_thread, args, 0, NULL )))
++    {
++        DestroyWindow( host );
++        return ret;
++    }
++    SetTimer( host, 1, 100, NULL );
++    SetTimer( host, 2, 30, NULL );
++    while (GetMessageW( &msg, 0, 0, 0 ))
++    {
++        TranslateMessage( &msg );
++        DispatchMessageW( &msg );
++    }
++    host = 0;
++    if (WaitForSingleObject( thread, 2000 ) == WAIT_OBJECT_0) GetExitCodeThread( thread, &ret );
++    else ret = 0;
++    CloseHandle( thread );
++    DeleteFileW( rect_file );
++    DeleteFileW( request_file );
++    return ret;
++}
+diff --git a/programs/winevdm/dosbox_window.h b/programs/winevdm/dosbox_window.h
+new file mode 100644
+--- /dev/null
++++ b/programs/winevdm/dosbox_window.h
+@@ -0,0 +1,25 @@
++/*
++ * winevdm's window for DOS games
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINEVDM_DOSBOX_WINDOW_H
++#define __WINEVDM_DOSBOX_WINDOW_H
++
++extern BOOL dosbox_window_create( const char *appname, BOOL start_fullscreen, char env[4][MAX_PATH + 32] );
++extern NTSTATUS dosbox_window_run( char **args );
++
++#endif
+diff --git a/programs/winevdm/Makefile.in b/programs/winevdm/Makefile.in
+--- a/programs/winevdm/Makefile.in
++++ b/programs/winevdm/Makefile.in
+@@ -1,9 +1,10 @@
+ MODULE    = winevdm.exe
+-IMPORTS   = user32 kernel
++IMPORTS   = user32 gdi32 kernel
+ ENABLE_ARCHS = $(WIN16_ARCH)
+ 
+ EXTRADLLFLAGS = -mwindows
+ 
+ SOURCES = \
++	dosbox_window.c \
+ 	winevdm.c \
+ 	winevdm.rc
+diff --git a/programs/winevdm/winevdm.c b/programs/winevdm/winevdm.c
+--- a/programs/winevdm/winevdm.c
++++ b/programs/winevdm/winevdm.c
+@@ -32,6 +32,7 @@
+ #include "wincon.h"
+ #include "xinput.h"
+ #include "wine/debug.h"
++#include "dosbox_window.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(winevdm);
+ 
+@@ -53,6 +54,58 @@
+  * dosbox_home is that folder whether or not it is there, where any DOSBox-X keeps its config folder */
+ static char *pogue_dosbox, *dosbox_home;
+ 
++/* the DOSBox-X that draws in winevdm's own window (dosbox_window.c): "pogue" or WINEDOSBOX's path, or NULL; the
++ * window is made, and embed_env set, before the config is written */
++static const char *embed_program;
++static char embed_env[4][MAX_PATH + 32];
++
++/* whether the DOSBox-X build in this folder (a Unix path) has wine-pogue's patches for drawing in another window:
++ * its FEATURES file (scripts/build-dosbox-x.sh) says "embed" */
++static BOOL dosbox_can_embed( const char *dir )
++{
++    WCHAR path[MAX_PATH + 32];
++    char buffer[256];
++    DWORD size = 0;
++    HANDLE file;
++    int len;
++
++    if (!dir || strlen( dir ) >= MAX_PATH) return FALSE;
++    lstrcpyW( path, L"\\\\?\\unix" );
++    len = lstrlenW( path );
++    if (!MultiByteToWideChar( CP_UNIXCP, 0, dir, -1, path + len, MAX_PATH )) return FALSE;
++    lstrcatW( path, L"/FEATURES" );
++    file = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, 0 );
++    if (file == INVALID_HANDLE_VALUE) return FALSE;
++    ReadFile( file, buffer, sizeof(buffer) - 1, &size, NULL );
++    CloseHandle( file );
++    buffer[size] = 0;
++    return strstr( buffer, "embed" ) != NULL;
++}
++
++/* which DOSBox-X will draw in winevdm's window: wine-pogue's, or one named by its path in WINEDOSBOX (a build
++ * folder's bin/dosbox-x); none with WINE_WIN16_FRAME=system, which keeps the desktop's frames */
++static const char *find_embed_program( void )
++{
++    static char env[MAX_PATH];
++    char frame[16], dir[MAX_PATH], *p;
++    DWORD len;
++
++    if (GetEnvironmentVariableA( "WINE_WIN16_FRAME", frame, sizeof(frame) ) && !lstrcmpiA( frame, "system" ))
++        return NULL;
++    len = GetEnvironmentVariableA( "WINEDOSBOX", env, sizeof(env) );
++    if (len && len < sizeof(env))
++    {
++        /* <folder>/bin/dosbox-x */
++        strcpy( dir, env );
++        if (!(p = strrchr( dir, '/' ))) return NULL;
++        *p = 0;
++        if (!(p = strrchr( dir, '/' ))) return NULL;
++        *p = 0;
++        return dosbox_can_embed( dir ) ? env : NULL;
++    }
++    return dosbox_can_embed( pogue_dosbox ) ? "pogue" : NULL;
++}
++
+ /* whether a spawn failed because the program is not installed (126 and 127: env could not run it) */
+ static BOOL dosbox_missing( NTSTATUS status )
+ {
+@@ -144,8 +197,9 @@
+ static NTSTATUS run_dosbox( const char *name, BOOL userconf, char *config_file )
+ {
+     char config_home[MAX_PATH + 32], data_home[MAX_PATH + 32], program[MAX_PATH + 32];
+-    const char *args[12];
+-    unsigned int n = 0;
++    const char *args[20];
++    unsigned int i, n = 0;
++    BOOL embed = embed_program && !strcmp( name, embed_program );
+ 
+     if (!strcmp( name, "pogue" ))
+     {
+@@ -164,6 +218,11 @@
+             args[n++] = data_home;
+         }
+     }
++    if (embed)
++    {
++        if (!n) args[n++] = "env";
++        for (i = 0; i < ARRAY_SIZE(embed_env); i++) args[n++] = embed_env[i];
++    }
+     args[n++] = name;
+     if (userconf) args[n++] = "-userconf";
+     args[n++] = "-conf";
+@@ -176,7 +235,8 @@
+         args[n++] = "-nopromptfolder";
+     }
+     args[n] = NULL;
+-    return __wine_unix_spawnvp( (char **)args, TRUE );
++    if (embed) return dosbox_window_run( (char **)args );
++    return __wine_unix_spawnvp( (char **)args, 2 /* quits with winevdm */ );
+ }
+ 
+ /* runs wine-pogue's DOSBox-X, or the DOSBox named in WINEDOSBOX, or the first one installed on the system, with the
+@@ -654,7 +714,7 @@
+ 
+     mapper = write_dosbox_mapper( config );
+     find_pogue_dosbox();
+-    buffer = HeapAlloc( GetProcessHeap(), 0, sizeof("[sdl]\nfullscreen=true\nmapperfile_sdl2=") + 2048 + 2 * MAX_PATH +
++    buffer = HeapAlloc( GetProcessHeap(), 0, sizeof("[sdl]\nfullscreen=true\nshowmenu=false\nmapperfile_sdl2=") + 2048 + 2 * MAX_PATH +
+                         (mapper ? strlen( mapper ) : 0) + sizeof("[dosbox]\nquit warning=false") + sizeof("[autoexec]\n@echo off") +
+                         sizeof("mount -z c >nul") + sizeof("config -securemode >nul\ncls") +
+                         26 * (strlen(prefix) + sizeof("mount c \"/dosdevices/c:\" >nul") + 4 * MAX_PATH) +
+@@ -663,7 +723,13 @@
+     p = buffer;
+     /* games start fullscreen, as they did on DOS, unless WINEDOSBOX_WINDOWED is set */
+     p += sprintf( p, "[sdl]\n" );
+-    if (!GetEnvironmentVariableA( "WINEDOSBOX_WINDOWED", NULL, 0 )) p += sprintf( p, "fullscreen=true\n" );
++    /* wine-pogue's DOSBox-X draws in winevdm's window, with our title bar; the window is full screen instead, and
++     * DOSBox-X's menu bar is not shown (its settings are wine-pogue's) */
++    if ((embed_program = find_embed_program()) &&
++        !dosbox_window_create( appname, !GetEnvironmentVariableA( "WINEDOSBOX_WINDOWED", NULL, 0 ), embed_env ))
++        embed_program = NULL;
++    if (embed_program) p += sprintf( p, "showmenu=false\n" );
++    else if (!GetEnvironmentVariableA( "WINEDOSBOX_WINDOWED", NULL, 0 )) p += sprintf( p, "fullscreen=true\n" );
+     /* only DOSBox-X reads mapperfile_sdl2: the other builds write mapper files of their own kind */
+     if (mapper) p += sprintf( p, "mapperfile_sdl2=%s\n", mapper );
+     p = write_dosbox_settings( p, appname );
