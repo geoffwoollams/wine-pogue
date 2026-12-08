@@ -1,0 +1,282 @@
+Subject: windows.media.devices: Raise DefaultAudioRender/CaptureDeviceChanged.
+
+MediaDevice's default audio device events kept no handlers. They now
+keep them, with real tokens, and raise them from an IMMNotificationClient
+when the default render or capture endpoint of a role changes, with
+DefaultAudio*DeviceChangedEventArgs carrying the new device's id and
+role. Games (Asphalt 7, Minion Rush, Minecraft) register them to move
+their audio to a new default output.
+diff --git a/dlls/windows.media.devices/main.c b/dlls/windows.media.devices/main.c
+--- a/dlls/windows.media.devices/main.c
++++ b/dlls/windows.media.devices/main.c
+@@ -307,24 +307,239 @@
+     return get_default_device_id(eRender, role, value);
+ }
+ 
++/* DefaultAudioCaptureDeviceChanged and DefaultAudioRenderDeviceChanged: raised from mmdevapi's
++ * IMMNotificationClient when the default endpoint of a role changes, with its new id */
++
++typedef ITypedEventHandler_IInspectable_DefaultAudioRenderDeviceChangedEventArgs device_handler;   /* both alike */
++#define device_handler_AddRef ITypedEventHandler_IInspectable_DefaultAudioRenderDeviceChangedEventArgs_AddRef
++#define device_handler_Release ITypedEventHandler_IInspectable_DefaultAudioRenderDeviceChangedEventArgs_Release
++#define device_handler_Invoke ITypedEventHandler_IInspectable_DefaultAudioRenderDeviceChangedEventArgs_Invoke
++
++struct device_handler_entry
++{
++    device_handler *handler;
++    INT64 token;
++    EDataFlow flow;
++};
++
++static struct device_handler_entry *device_handlers;
++static UINT32 device_handler_count;
++static INT64 device_next_token = 1;
++static IMMDeviceEnumerator *device_enumerator;
++static CRITICAL_SECTION device_cs;
++static CRITICAL_SECTION_DEBUG device_cs_debug =
++{
++    0, 0, &device_cs,
++    { &device_cs_debug.ProcessLocksList, &device_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": device_cs") }
++};
++static CRITICAL_SECTION device_cs = { &device_cs_debug, -1, 0, 0, 0, 0 };
++
++struct device_changed_args
++{
++    IDefaultAudioDeviceChangedEventArgs IDefaultAudioDeviceChangedEventArgs_iface;
++    LONG ref;
++    HSTRING id;
++    AudioDeviceRole role;
++    EDataFlow flow;
++};
++
++static inline struct device_changed_args *impl_from_IDefaultAudioDeviceChangedEventArgs( IDefaultAudioDeviceChangedEventArgs *iface )
++{
++    return CONTAINING_RECORD( iface, struct device_changed_args, IDefaultAudioDeviceChangedEventArgs_iface );
++}
++
++static HRESULT WINAPI device_args_QueryInterface( IDefaultAudioDeviceChangedEventArgs *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IDefaultAudioDeviceChangedEventArgs ))
++    {
++        IInspectable_AddRef( (*out = iface) );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI device_args_AddRef( IDefaultAudioDeviceChangedEventArgs *iface )
++{
++    return InterlockedIncrement( &impl_from_IDefaultAudioDeviceChangedEventArgs( iface )->ref );
++}
++
++static ULONG WINAPI device_args_Release( IDefaultAudioDeviceChangedEventArgs *iface )
++{
++    struct device_changed_args *impl = impl_from_IDefaultAudioDeviceChangedEventArgs( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref)
++    {
++        WindowsDeleteString( impl->id );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI device_args_GetIids( IDefaultAudioDeviceChangedEventArgs *iface, ULONG *count, IID **iids )
++{
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI device_args_GetRuntimeClassName( IDefaultAudioDeviceChangedEventArgs *iface, HSTRING *name )
++{
++    const WCHAR *class_name = impl_from_IDefaultAudioDeviceChangedEventArgs( iface )->flow == eRender ?
++                              RuntimeClass_Windows_Media_Devices_DefaultAudioRenderDeviceChangedEventArgs :
++                              RuntimeClass_Windows_Media_Devices_DefaultAudioCaptureDeviceChangedEventArgs;
++    return WindowsCreateString( class_name, wcslen( class_name ), name );
++}
++
++static HRESULT WINAPI device_args_GetTrustLevel( IDefaultAudioDeviceChangedEventArgs *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI device_args_get_Id( IDefaultAudioDeviceChangedEventArgs *iface, HSTRING *value )
++{
++    return WindowsDuplicateString( impl_from_IDefaultAudioDeviceChangedEventArgs( iface )->id, value );
++}
++
++static HRESULT WINAPI device_args_get_Role( IDefaultAudioDeviceChangedEventArgs *iface, AudioDeviceRole *value )
++{
++    *value = impl_from_IDefaultAudioDeviceChangedEventArgs( iface )->role;
++    return S_OK;
++}
++
++static const struct IDefaultAudioDeviceChangedEventArgsVtbl device_args_vtbl =
++{
++    device_args_QueryInterface,
++    device_args_AddRef,
++    device_args_Release,
++    device_args_GetIids,
++    device_args_GetRuntimeClassName,
++    device_args_GetTrustLevel,
++    device_args_get_Id,
++    device_args_get_Role,
++};
++
++static HRESULT WINAPI notify_QueryInterface( IMMNotificationClient *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IMMNotificationClient ))
++    {
++        *out = iface;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI notify_AddRef( IMMNotificationClient *iface ) { return 2; }
++static ULONG WINAPI notify_Release( IMMNotificationClient *iface ) { return 1; }
++
++static HRESULT WINAPI notify_OnDeviceStateChanged( IMMNotificationClient *iface, const WCHAR *id, DWORD state ) { return S_OK; }
++static HRESULT WINAPI notify_OnDeviceAdded( IMMNotificationClient *iface, const WCHAR *id ) { return S_OK; }
++static HRESULT WINAPI notify_OnDeviceRemoved( IMMNotificationClient *iface, const WCHAR *id ) { return S_OK; }
++static HRESULT WINAPI notify_OnPropertyValueChanged( IMMNotificationClient *iface, const WCHAR *id, const PROPERTYKEY key ) { return S_OK; }
++
++static HRESULT WINAPI notify_OnDefaultDeviceChanged( IMMNotificationClient *iface, EDataFlow flow, ERole role, const WCHAR *id )
++{
++    struct device_changed_args *args;
++    device_handler **copy;
++    UINT32 i, count = 0;
++
++    TRACE( "flow %u, role %u, id %s.\n", flow, role, debugstr_w(id) );
++    /* eConsole is AudioDeviceRole.Default; eMultimedia changes with it */
++    if ((flow != eRender && flow != eCapture) || role == eMultimedia) return S_OK;
++    if (!(args = calloc( 1, sizeof(*args) ))) return S_OK;
++    args->IDefaultAudioDeviceChangedEventArgs_iface.lpVtbl = &device_args_vtbl;
++    args->ref = 1;
++    args->flow = flow;
++    args->role = role == eCommunications ? AudioDeviceRole_Communications : AudioDeviceRole_Default;
++    if (FAILED(get_default_device_id( flow, args->role, &args->id ))) args->id = NULL;
++
++    EnterCriticalSection( &device_cs );
++    if ((copy = malloc( max( device_handler_count, 1 ) * sizeof(*copy) )))
++        for (i = 0; i < device_handler_count; i++)
++            if (device_handlers[i].flow == flow) device_handler_AddRef( (copy[count++] = device_handlers[i].handler) );
++    LeaveCriticalSection( &device_cs );
++    for (i = 0; copy && i < count; i++)
++    {
++        device_handler_Invoke( copy[i], NULL, &args->IDefaultAudioDeviceChangedEventArgs_iface );
++        device_handler_Release( copy[i] );
++    }
++    free( copy );
++    IDefaultAudioDeviceChangedEventArgs_Release( &args->IDefaultAudioDeviceChangedEventArgs_iface );
++    return S_OK;
++}
++
++static const IMMNotificationClientVtbl notify_vtbl =
++{
++    notify_QueryInterface,
++    notify_AddRef,
++    notify_Release,
++    notify_OnDeviceStateChanged,
++    notify_OnDeviceAdded,
++    notify_OnDeviceRemoved,
++    notify_OnDefaultDeviceChanged,
++    notify_OnPropertyValueChanged,
++};
++
++static IMMNotificationClient notify_client = { &notify_vtbl };
++
++static HRESULT add_device_handler( EDataFlow flow, device_handler *handler, EventRegistrationToken *token )
++{
++    struct device_handler_entry *entries;
++
++    if (!handler || !token) return E_POINTER;
++    EnterCriticalSection( &device_cs );
++    if (!device_enumerator &&
++        SUCCEEDED(CoCreateInstance( &CLSID_MMDeviceEnumerator, NULL, CLSCTX_INPROC_SERVER, &IID_IMMDeviceEnumerator,
++                                    (void **)&device_enumerator )))
++        IMMDeviceEnumerator_RegisterEndpointNotificationCallback( device_enumerator, &notify_client );
++    if (!(entries = realloc( device_handlers, (device_handler_count + 1) * sizeof(*entries) )))
++    {
++        LeaveCriticalSection( &device_cs );
++        return E_OUTOFMEMORY;
++    }
++    device_handlers = entries;
++    entries[device_handler_count].flow = flow;
++    device_handler_AddRef( (entries[device_handler_count].handler = handler) );
++    token->value = entries[device_handler_count++].token = device_next_token++;
++    LeaveCriticalSection( &device_cs );
++    return S_OK;
++}
++
++static HRESULT remove_device_handler( EventRegistrationToken token )
++{
++    device_handler *handler = NULL;
++    UINT32 i;
++
++    EnterCriticalSection( &device_cs );
++    for (i = 0; i < device_handler_count; i++)
++    {
++        if (device_handlers[i].token != token.value) continue;
++        handler = device_handlers[i].handler;
++        device_handlers[i] = device_handlers[--device_handler_count];
++        break;
++    }
++    LeaveCriticalSection( &device_cs );
++    if (handler) device_handler_Release( handler );
++    return S_OK;
++}
++
+ static HRESULT WINAPI media_device_statics_add_DefaultAudioCaptureDeviceChanged(
+         IMediaDeviceStatics *iface,
+         ITypedEventHandler_IInspectable_DefaultAudioCaptureDeviceChangedEventArgs *handler,
+         EventRegistrationToken *token)
+ {
+-    FIXME("iface %p, handler %p token %p stub!\n", iface, handler, token);
+-    if(!token)
+-        return E_POINTER;
+-    token->value = 1;
+-    return S_OK;
++    TRACE("iface %p, handler %p token %p.\n", iface, handler, token);
++    return add_device_handler( eCapture, (device_handler *)handler, token );
+ }
+ 
+ static HRESULT WINAPI media_device_statics_remove_DefaultAudioCaptureDeviceChanged(
+         IMediaDeviceStatics *iface,
+         EventRegistrationToken token)
+ {
+-    FIXME("iface %p, token %#I64x stub!\n", iface, token.value);
+-    return S_OK;
++    TRACE("iface %p, token %#I64x.\n", iface, token.value);
++    return remove_device_handler( token );
+ }
+ 
+ static HRESULT WINAPI media_device_statics_add_DefaultAudioRenderDeviceChanged(
+@@ -332,19 +547,16 @@
+         ITypedEventHandler_IInspectable_DefaultAudioRenderDeviceChangedEventArgs *handler,
+         EventRegistrationToken *token)
+ {
+-    FIXME("iface %p, handler %p token %p stub!\n", iface, handler, token);
+-    if(!token)
+-        return E_POINTER;
+-    token->value = 1;
+-    return S_OK;
++    TRACE("iface %p, handler %p token %p.\n", iface, handler, token);
++    return add_device_handler( eRender, handler, token );
+ }
+ 
+ static HRESULT WINAPI media_device_statics_remove_DefaultAudioRenderDeviceChanged(
+         IMediaDeviceStatics *iface,
+         EventRegistrationToken token)
+ {
+-    FIXME("iface %p, token %#I64x stub!\n", iface, token.value);
+-    return S_OK;
++    TRACE("iface %p, token %#I64x.\n", iface, token.value);
++    return remove_device_handler( token );
+ }
+ 
+ static IMediaDeviceStaticsVtbl media_device_statics_vtbl = {
