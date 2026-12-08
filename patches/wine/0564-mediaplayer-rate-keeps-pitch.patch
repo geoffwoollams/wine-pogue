@@ -1,0 +1,260 @@
+Subject: windows.media.playback.mediaplayer: other playback rates keep the audio's pitch
+
+A playback rate handed the samples to the audio device at the rate times their sample rate, so faster playback
+also sounded higher and slower playback lower. Windows keeps the pitch. Float audio is now stretched in time
+(WSOLA: 40 ms pieces overlapping by 10 ms, each placed where it best continues the last), so it plays faster or
+slower at its own pitch; 16-bit audio, which the decoder gives only when it can't give float, keeps the old way.
+
+diff --git a/dlls/windows.media.playback.mediaplayer/playback.c b/dlls/windows.media.playback.mediaplayer/playback.c
+--- a/dlls/windows.media.playback.mediaplayer/playback.c
++++ b/dlls/windows.media.playback.mediaplayer/playback.c
+@@ -20,6 +20,10 @@
+ #include "private.h"
+ #include "video.h"
+ 
++#include "mmreg.h"
++#include "ks.h"
++#include "ksmedia.h"
++
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(mediaplayer);
+@@ -28,8 +32,29 @@
+  * first audio stream as float PCM and writes it to a shared-mode WASAPI stream, and decodes the first video stream
+  * to YUV, which video.c turns into the player's current BGRA frame when its time comes. The audio clock is the
+  * player's clock: Position is where playback started plus what the device has played since, times the playback
+- * rate (the audio is handed to the device at the rate times its sample rate, so it plays faster or slower and its
+- * pitch moves with it). Without an audio stream, or without an audio device, the system clock runs instead. */
++ * rate. At another rate float audio is stretched in time (WSOLA: overlapping pieces of the decoded sound, each
++ * placed where it best matches the last, taken further apart or closer together than they are played), so it plays
++ * faster or slower at its own pitch, as on Windows; 16-bit audio is handed to the device at the rate times its
++ * sample rate, and its pitch moves with it. Without an audio stream, or without an audio device, the system clock
++ * runs instead. */
++
++/* the time stretcher: pieces of SEGMENT_MS overlapping by OVERLAP_MS, each looked for within SEARCH_MS */
++#define SEGMENT_MS 40
++#define OVERLAP_MS 10
++#define SEARCH_MS 15
++
++struct stretch
++{
++    float *in;                  /* decoded frames not used yet, from in_pos on */
++    UINT32 in_frames, in_capacity;
++    double in_pos;              /* where the next piece is looked for, in frames of in */
++    float *tail;                /* the end of the last piece, faded into the next; OVERLAP frames */
++    BOOL has_tail;
++    UINT32 channels, segment, overlap, search;
++};
++
++static void stretch_reset( struct stretch *st );
++
+ 
+ struct live_handler
+ {
+@@ -74,6 +99,9 @@
+     INT64 next_frame_time, last_frame_time;
+ 
+     DOUBLE rate;                            /* the rate the audio device was set up for */
++    BOOL stretching;                        /* the audio is stretched to it; else the device plays it faster */
++    UINT32 sample_rate;
++    struct stretch stretch;
+ 
+     /* a live source (a camera): its frames are shown as they come, it never ends */
+     struct live_handler live_handler;
+@@ -371,12 +399,23 @@
+     hr = MFCreateWaveFormatExFromMFMediaType( type, &format, &size, 0 );
+     IMFMediaType_Release( type );
+     if (FAILED(hr)) return hr;
++    pb->stretching = FALSE;
+     if (pb->rate != 1.0)
+     {
+-        /* the device is told the samples come faster or slower; it resamples them to its own rate */
+-        format->nSamplesPerSec = max( 1000, (DWORD)(format->nSamplesPerSec * pb->rate + 0.5) );
+-        format->nAvgBytesPerSec = format->nSamplesPerSec * format->nBlockAlign;
++        WAVEFORMATEXTENSIBLE *ext = (WAVEFORMATEXTENSIBLE *)format;
++        BOOL is_float = format->wBitsPerSample == 32 && (format->wFormatTag == WAVE_FORMAT_IEEE_FLOAT ||
++                        (format->wFormatTag == WAVE_FORMAT_EXTENSIBLE && size >= sizeof(*ext) &&
++                         IsEqualGUID( &ext->SubFormat, &KSDATAFORMAT_SUBTYPE_IEEE_FLOAT )));
++
++        if (is_float) pb->stretching = TRUE;   /* stretched in time at its own rate */
++        else
++        {
++            /* the device is told the samples come faster or slower; it resamples them to its own rate */
++            format->nSamplesPerSec = max( 1000, (DWORD)(format->nSamplesPerSec * pb->rate + 0.5) );
++            format->nAvgBytesPerSec = format->nSamplesPerSec * format->nBlockAlign;
++        }
+     }
++    pb->sample_rate = format->nSamplesPerSec;
+ 
+     if (SUCCEEDED(hr = CoCreateInstance( &CLSID_MMDeviceEnumerator, NULL, CLSCTX_INPROC_SERVER, &IID_IMMDeviceEnumerator,
+                                          (void **)&enumerator )))
+@@ -400,6 +439,7 @@
+ 
+     pb->block_align = format->nBlockAlign;
+     pb->channels = format->nChannels;
++    stretch_reset( &pb->stretch );
+     TRACE( "audio: %u channels, %lu Hz, %u bits, tag %#x, buffer %u frames, hr %#lx.\n", format->nChannels,
+            format->nSamplesPerSec, format->wBitsPerSample, format->wFormatTag, pb->buffer_frames, hr );
+     CoTaskMemFree( format );
+@@ -633,6 +673,7 @@
+     var.hVal.QuadPart = position;
+     if (pb->reader) IMFSourceReader_SetCurrentPosition( pb->reader, &GUID_NULL, &var );
+     pb->data_size = pb->data_offset = 0;
++    stretch_reset( &pb->stretch );
+     pb->eos = FALSE;
+     if (pb->next_frame) IMFSample_Release( pb->next_frame );
+     pb->next_frame = NULL;
+@@ -977,6 +1018,122 @@
+ 
+ /* ---- playing ---- */
+ 
++static void stretch_reset( struct stretch *st )
++{
++    st->in_frames = 0;
++    st->in_pos = 0;
++    st->has_tail = FALSE;
++}
++
++static void stretch_free( struct stretch *st )
++{
++    free( st->in );
++    free( st->tail );
++    memset( st, 0, sizeof(*st) );
++}
++
++/* where in in the next piece best continues the tail: the offset within the search range whose start correlates most
++ * with it, all channels mixed */
++static UINT32 stretch_best_offset( const struct stretch *st, const float *base )
++{
++    UINT32 best = 0, k, i, c, step = max( 1, st->overlap / 64 );
++    double best_score = -1e300, score;
++
++    if (!st->has_tail) return 0;
++    for (k = 0; k < st->search; k++)
++    {
++        score = 0;
++        for (i = 0; i < st->overlap; i += step)
++        {
++            float a = 0, b = 0;
++            for (c = 0; c < st->channels; c++)
++            {
++                a += st->tail[i * st->channels + c];
++                b += base[(k + i) * st->channels + c];
++            }
++            score += a * b;
++        }
++        if (score > best_score)
++        {
++            best_score = score;
++            best = k;
++        }
++    }
++    return best;
++}
++
++/* the decoded frames, stretched to the rate: what to play, in *out (malloc'ed), *out_frames long */
++static void stretch_run( struct stretch *st, double rate, UINT32 sample_rate, UINT32 channels, const float *src,
++                         UINT32 frames, float **out, UINT32 *out_frames )
++{
++    UINT32 need, hop_out, piece, k, i, c, done = 0, capacity;
++    float *dst = NULL, *grown;
++    double hop_in;
++
++    *out = NULL;
++    *out_frames = 0;
++    if (st->channels != channels || !st->tail)
++    {
++        stretch_free( st );
++        st->channels = channels;
++        st->segment = max( 64, sample_rate * SEGMENT_MS / 1000 );
++        st->overlap = max( 16, sample_rate * OVERLAP_MS / 1000 );
++        st->search = max( 1, sample_rate * SEARCH_MS / 1000 );
++        if (!(st->tail = calloc( st->overlap * channels, sizeof(float) ))) return;
++    }
++    if (st->in_frames + frames > st->in_capacity)
++    {
++        UINT32 size = max( st->in_frames + frames, st->in_capacity * 2 );
++        if (!(grown = realloc( st->in, size * channels * sizeof(float) ))) return;
++        st->in = grown;
++        st->in_capacity = size;
++    }
++    memcpy( st->in + st->in_frames * channels, src, frames * channels * sizeof(float) );
++    st->in_frames += frames;
++
++    hop_out = st->segment - st->overlap;
++    hop_in = hop_out * rate;
++    need = st->search + st->segment;
++    capacity = (UINT32)(frames / rate) + 2 * st->segment;
++    if (!(dst = malloc( capacity * channels * sizeof(float) ))) return;
++    while ((UINT32)st->in_pos + need <= st->in_frames)
++    {
++        const float *base = st->in + (UINT32)st->in_pos * channels, *piece_start;
++
++        if (done + hop_out > capacity)
++        {
++            capacity = capacity * 2 + hop_out;
++            if (!(grown = realloc( dst, capacity * channels * sizeof(float) ))) break;
++            dst = grown;
++        }
++        k = stretch_best_offset( st, base );
++        piece_start = base + k * channels;
++        /* the tail fades into the piece's start, then the piece plays up to its own tail */
++        for (i = 0; i < st->overlap; i++)
++        {
++            float w = st->has_tail ? (float)i / st->overlap : 1.0f;
++            for (c = 0; c < channels; c++)
++                dst[(done + i) * channels + c] = st->tail[i * channels + c] * (1 - w) + piece_start[i * channels + c] * w;
++        }
++        piece = hop_out - st->overlap;
++        memcpy( dst + (done + st->overlap) * channels, piece_start + st->overlap * channels, piece * channels * sizeof(float) );
++        memcpy( st->tail, piece_start + hop_out * channels, st->overlap * channels * sizeof(float) );
++        st->has_tail = TRUE;
++        done += hop_out;
++        st->in_pos += hop_in;
++    }
++    /* what was used goes */
++    if ((k = (UINT32)st->in_pos))
++    {
++        k = min( k, st->in_frames );
++        memmove( st->in, st->in + k * channels, (st->in_frames - k) * channels * sizeof(float) );
++        st->in_frames -= k;
++        st->in_pos -= k;
++    }
++    *out = dst;
++    *out_frames = done;
++}
++
+ static BOOL read_audio( struct playback *pb )
+ {
+     DWORD index, flags = 0;
+@@ -1021,6 +1178,22 @@
+             pb->data_size = length;
+             pb->data_offset = 0;
+             IMFMediaBuffer_Unlock( buffer );
++            if (pb->stretching && pb->channels && length)
++            {
++                float *stretched;
++                UINT32 frames;
++
++                stretch_run( &pb->stretch, pb->rate, pb->sample_rate, pb->channels, (const float *)pb->data,
++                             length / (pb->channels * sizeof(float)), &stretched, &frames );
++                pb->data_size = 0;
++                if (stretched)
++                {
++                    free( pb->data );
++                    pb->data = (BYTE *)stretched;
++                    pb->data_size = frames * pb->channels * sizeof(float);
++                    pb->data_capacity = pb->data_size;
++                }
++            }
+         }
+         IMFMediaBuffer_Release( buffer );
+     }
+@@ -1415,6 +1588,7 @@
+     close_media( &pb );
+     if (pb.list) IMediaPlaybackList_Release( &pb.list->IMediaPlaybackList_iface );
+     free( pb.data );
++    stretch_free( &pb.stretch );
+     MFShutdown();
+     if (SUCCEEDED(init)) CoUninitialize();
+ 
