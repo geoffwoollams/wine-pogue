@@ -149,3 +149,14 @@ info "Packing dist/$DOSBOX_X_ASSET"
 tar -C "$BUILD" --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 -cf - dosbox-x | xz -T0 -9e > "$REPO/dist/$DOSBOX_X_ASSET"
 (cd "$REPO/dist" && sha256sum "$DOSBOX_X_ASSET" > "$DOSBOX_X_ASSET.sha256")
 info "Built $OUT ($(du -sh "$OUT" | cut -f1)) and dist/$DOSBOX_X_ASSET ($(du -h "$REPO/dist/$DOSBOX_X_ASSET" | cut -f1)): sha256 $(cut -d' ' -f1 "$REPO/dist/$DOSBOX_X_ASSET.sha256")"
+
+# on this (the developer's) machine the build is installed at once, as win16rt would unpack it, so DOS games try it
+# before it is published: win16rt keeps an installed build newer than the one downloads.txt names
+DATA="${XDG_DATA_HOME:-$HOME/.local/share}/wine-pogue"
+info "Installing it into $DATA/dosbox-x"
+mkdir -p "$DATA"
+rm -rf "$DATA/dosbox-x.new" "$DATA/dosbox-x.old"
+cp -a "$OUT" "$DATA/dosbox-x.new"
+printf '%s' "$DOSBOX_X_RELEASE" > "$DATA/dosbox-x.new/.release"
+[ ! -d "$DATA/dosbox-x" ] || mv "$DATA/dosbox-x" "$DATA/dosbox-x.old"
+mv "$DATA/dosbox-x.new" "$DATA/dosbox-x" && rm -rf "$DATA/dosbox-x.old"
