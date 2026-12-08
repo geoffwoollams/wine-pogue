@@ -1,0 +1,675 @@
+Subject: windows.media.devices, twinapi.appcore: CameraCaptureUI takes photos with the camera
+
+CameraCaptureUI.CaptureFileAsync was a stub. It now shows a camera
+window over the app (windows.media.devices, on its MediaCapture): a live
+picture with Take photo and Cancel. The mouse, a tap, Space or Enter, or
+a controller's A takes the photo; Escape, closing or B cancels. The photo
+is saved in the app's TempState as CCapture.jpg (or .png / .jxr), cut to
+the size or aspect ratio the app asked for and no larger than its
+maximum resolution, and given to the app as a StorageFile; cancelling,
+having no camera or asking for a video gives null, as on Windows.
+diff --git a/dlls/windows.media.devices/camera_ui.c b/dlls/windows.media.devices/camera_ui.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.media.devices/camera_ui.c
+@@ -0,0 +1,386 @@
++/*
++ * The camera window of CameraCaptureUI (twinapi.appcore's CameraCaptureUI.CaptureFileAsync calls it)
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "capture_private.h"
++#include "winuser.h"
++#include "wingdi.h"
++#include "xinput.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(capture);
++
++/* On Windows CameraCaptureUI is the Camera app, shown over the app: a live picture, a shutter button and a way back.
++ * This is the same as a window of its own over the app's window, which waits (the app's thread runs its message
++ * loop meanwhile). A photo is taken with the button, a click or tap on the picture, Space or Enter, or a
++ * controller's A; Escape, the Cancel button, closing the window or a controller's B take none. The photo is the
++ * picture shown, cut to the size or aspect ratio the app asked for and made no larger than its maximum resolution. */
++
++struct camera_ui_params
++{
++    UINT32 format;           /* CameraCaptureUIPhotoFormat: 0 JPEG, 1 PNG, 2 JPEG XR */
++    UINT32 max_resolution;   /* CameraCaptureUIMaxPhotoResolution */
++    float crop_width, crop_height, aspect_width, aspect_height;
++};
++
++enum { ID_TAKE = 1, ID_CANCEL = 2, TIMER_FRAME = 1 };
++#define BAR_HEIGHT 56
++
++struct camera_ui
++{
++    HWND hwnd, take, cancel;
++    IMediaCapture *capture;
++    BYTE *frame;
++    UINT32 width, height;
++    BOOL taken, done;
++    DWORD (WINAPI *xinput_get_state)( DWORD index, XINPUT_STATE *state );
++    WORD pad_buttons;
++};
++
++static void preview_rect( HWND hwnd, RECT *rect )
++{
++    GetClientRect( hwnd, rect );
++    rect->bottom = max( rect->top, rect->bottom - BAR_HEIGHT );
++}
++
++static void finish( struct camera_ui *ui, BOOL take )
++{
++    if (ui->done) return;
++    if (take && !ui->frame) return;   /* nothing to take yet */
++    ui->taken = take;
++    ui->done = TRUE;
++}
++
++static void new_frame( struct camera_ui *ui )
++{
++    UINT32 width, height;
++    BYTE *bits;
++    RECT rect;
++
++    if (!ui->capture || FAILED(capture_take_frame( ui->capture, &bits, &width, &height ))) return;
++    free( ui->frame );
++    ui->frame = bits;
++    ui->width = width;
++    ui->height = height;
++    preview_rect( ui->hwnd, &rect );
++    InvalidateRect( ui->hwnd, &rect, FALSE );
++}
++
++static void poll_controllers( struct camera_ui *ui )
++{
++    XINPUT_STATE state;
++    WORD buttons = 0, pressed;
++    DWORD i;
++
++    if (!ui->xinput_get_state) return;
++    for (i = 0; i < XUSER_MAX_COUNT; i++)
++        if (!ui->xinput_get_state( i, &state )) buttons |= state.Gamepad.wButtons;
++    pressed = buttons & ~ui->pad_buttons;
++    ui->pad_buttons = buttons;
++    if (pressed & XINPUT_GAMEPAD_A) finish( ui, TRUE );
++    else if (pressed & (XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_BACK)) finish( ui, FALSE );
++}
++
++static void paint( struct camera_ui *ui, HDC hdc )
++{
++    BITMAPINFO info = {{ sizeof(BITMAPINFOHEADER) }};
++    RECT rect, pic;
++    HFONT font, old;
++    int w, h;
++
++    preview_rect( ui->hwnd, &rect );
++    if (!ui->frame)
++    {
++        FillRect( hdc, &rect, GetStockObject( BLACK_BRUSH ) );
++        SetBkMode( hdc, TRANSPARENT );
++        SetTextColor( hdc, RGB( 255, 255, 255 ) );
++        font = CreateFontW( -20, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI" );
++        old = SelectObject( hdc, font );
++        DrawTextW( hdc, ui->capture ? L"Starting the camera\x2026" : L"We can't find your camera.\nCheck that it's connected.",
++                   -1, &rect, DT_CENTER | DT_VCENTER | (ui->capture ? DT_SINGLELINE : 0) );
++        SelectObject( hdc, old );
++        DeleteObject( font );
++        return;
++    }
++    /* the whole picture, as large as fits, with black bars where the shapes differ */
++    w = rect.right - rect.left;
++    h = rect.bottom - rect.top;
++    if ((UINT64)w * ui->height > (UINT64)h * ui->width) w = MulDiv( h, ui->width, ui->height );
++    else h = MulDiv( w, ui->height, ui->width );
++    pic.left = rect.left + (rect.right - rect.left - w) / 2;
++    pic.top = rect.top + (rect.bottom - rect.top - h) / 2;
++    pic.right = pic.left + w;
++    pic.bottom = pic.top + h;
++    ExcludeClipRect( hdc, pic.left, pic.top, pic.right, pic.bottom );
++    FillRect( hdc, &rect, GetStockObject( BLACK_BRUSH ) );
++    SelectClipRgn( hdc, NULL );
++    info.bmiHeader.biWidth = ui->width;
++    info.bmiHeader.biHeight = -(int)ui->height;
++    info.bmiHeader.biPlanes = 1;
++    info.bmiHeader.biBitCount = 32;
++    SetStretchBltMode( hdc, HALFTONE );
++    StretchDIBits( hdc, pic.left, pic.top, w, h, 0, 0, ui->width, ui->height, ui->frame, &info, DIB_RGB_COLORS, SRCCOPY );
++}
++
++static void layout( struct camera_ui *ui )
++{
++    RECT rect;
++    int y;
++
++    GetClientRect( ui->hwnd, &rect );
++    y = rect.bottom - BAR_HEIGHT + 10;
++    MoveWindow( ui->take, (rect.right - 360) / 2, y, 170, BAR_HEIGHT - 20, TRUE );
++    MoveWindow( ui->cancel, (rect.right - 360) / 2 + 190, y, 170, BAR_HEIGHT - 20, TRUE );
++}
++
++static LRESULT CALLBACK camera_wndproc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
++{
++    struct camera_ui *ui = (struct camera_ui *)GetWindowLongPtrW( hwnd, GWLP_USERDATA );
++    PAINTSTRUCT ps;
++    POINT pt;
++    RECT rect;
++    HDC hdc;
++
++    switch (msg)
++    {
++    case WM_NCCREATE:
++        SetWindowLongPtrW( hwnd, GWLP_USERDATA, (LONG_PTR)((CREATESTRUCTW *)lparam)->lpCreateParams );
++        break;
++    case WM_SIZE:
++        if (ui) layout( ui );
++        InvalidateRect( hwnd, NULL, TRUE );
++        return 0;
++    case WM_TIMER:
++        if (!ui) break;
++        new_frame( ui );
++        poll_controllers( ui );
++        return 0;
++    case WM_ERASEBKGND:
++        GetClientRect( hwnd, &rect );
++        rect.top = max( rect.top, rect.bottom - BAR_HEIGHT );
++        FillRect( (HDC)wparam, &rect, GetSysColorBrush( COLOR_BTNFACE ) );
++        return 1;
++    case WM_PAINT:
++        hdc = BeginPaint( hwnd, &ps );
++        if (ui) paint( ui, hdc );
++        EndPaint( hwnd, &ps );
++        return 0;
++    case WM_LBUTTONUP:   /* a click or tap on the picture takes it */
++        pt.x = (short)LOWORD( lparam );
++        pt.y = (short)HIWORD( lparam );
++        preview_rect( hwnd, &rect );
++        if (ui && PtInRect( &rect, pt )) finish( ui, TRUE );
++        return 0;
++    case WM_COMMAND:
++        if (!ui) break;
++        if (LOWORD( wparam ) == ID_TAKE) finish( ui, TRUE );
++        else if (LOWORD( wparam ) == ID_CANCEL) finish( ui, FALSE );
++        return 0;
++    case WM_CLOSE:
++        if (ui) finish( ui, FALSE );
++        return 0;
++    }
++    return DefWindowProcW( hwnd, msg, wparam, lparam );
++}
++
++static IMediaCapture *open_camera_capture(void)
++{
++    IMediaCaptureVideoPreview *preview;
++    IInspectable *inspectable;
++    IMediaCapture *capture;
++    IAsyncAction *action;
++    HSTRING name;
++    HRESULT hr;
++
++    WindowsCreateString( L"Windows.Media.Capture.MediaCapture", 34, &name );
++    hr = RoActivateInstance( name, &inspectable );
++    WindowsDeleteString( name );
++    if (FAILED(hr)) return NULL;
++    hr = IInspectable_QueryInterface( inspectable, &IID_IMediaCapture, (void **)&capture );
++    IInspectable_Release( inspectable );
++    if (FAILED(hr)) return NULL;
++    /* this DLL's actions are done when they are given */
++    if (SUCCEEDED(hr = IMediaCapture_InitializeAsync( capture, &action )))
++    {
++        hr = IAsyncAction_GetResults( action );
++        IAsyncAction_Release( action );
++    }
++    if (SUCCEEDED(hr) && SUCCEEDED(hr = IMediaCapture_QueryInterface( capture, &IID_IMediaCaptureVideoPreview, (void **)&preview )))
++    {
++        if (SUCCEEDED(hr = IMediaCaptureVideoPreview_StartPreviewAsync( preview, &action )))
++        {
++            hr = IAsyncAction_GetResults( action );
++            IAsyncAction_Release( action );
++        }
++        IMediaCaptureVideoPreview_Release( preview );
++    }
++    if (FAILED(hr))
++    {
++        WARN( "no camera: %#lx\n", hr );
++        IMediaCapture_Release( capture );
++        return NULL;
++    }
++    return capture;
++}
++
++static void close_camera_capture( IMediaCapture *capture )
++{
++    IClosable *closable;
++
++    if (SUCCEEDED(IMediaCapture_QueryInterface( capture, &IID_IClosable, (void **)&closable )))
++    {
++        IClosable_Close( closable );
++        IClosable_Release( closable );
++    }
++    IMediaCapture_Release( capture );
++}
++
++/* the part of the picture the app asked for, as a new BGRA picture: the middle of it at the crop size's or the
++ * aspect ratio's shape, at the crop size, or no larger than the maximum resolution */
++static BYTE *cut_photo( const struct camera_ui *ui, const struct camera_ui_params *params, UINT32 *out_width,
++                        UINT32 *out_height, UINT32 *want_width, UINT32 *want_height )
++{
++    static const UINT32 max_sizes[][2] = { {0, 0}, {320, 240}, {640, 480}, {1024, 768}, {2048, 1536}, {2560, 1920} };
++    float aw = 0, ah = 0;
++    UINT32 w = ui->width, h = ui->height, x0, y0, y, max_w = 0, max_h = 0;
++    BYTE *bits;
++
++    *want_width = *want_height = 0;
++    if (params->crop_width >= 1 && params->crop_height >= 1) aw = params->crop_width, ah = params->crop_height;
++    else if (params->aspect_width > 0 && params->aspect_height > 0) aw = params->aspect_width, ah = params->aspect_height;
++    if (aw && ah)
++    {
++        if (w * ah > h * aw) w = max( 1, (UINT32)(h * aw / ah + 0.5f) );
++        else h = max( 1, (UINT32)(w * ah / aw + 0.5f) );
++    }
++    x0 = (ui->width - w) / 2;
++    y0 = (ui->height - h) / 2;
++    if (!(bits = malloc( w * h * 4 ))) return NULL;
++    for (y = 0; y < h; y++) memcpy( bits + y * w * 4, ui->frame + ((y0 + y) * ui->width + x0) * 4, w * 4 );
++    *out_width = w;
++    *out_height = h;
++
++    if (params->crop_width >= 1 && params->crop_height >= 1)
++    {
++        *want_width = (UINT32)params->crop_width;
++        *want_height = (UINT32)params->crop_height;
++    }
++    else if (params->max_resolution && params->max_resolution < ARRAY_SIZE(max_sizes))
++    {
++        max_w = max_sizes[params->max_resolution][0];
++        max_h = max_sizes[params->max_resolution][1];
++        if (w > h ? (w > max_w || h > max_h) : (w > max_h || h > max_w))
++        {
++            if (w < h) { UINT32 t = max_w; max_w = max_h; max_h = t; }   /* a portrait picture */
++            if ((UINT64)w * max_h > (UINT64)h * max_w) { *want_width = max_w; *want_height = max( 1, MulDiv( h, max_w, w ) ); }
++            else { *want_height = max_h; *want_width = max( 1, MulDiv( w, max_h, h ) ); }
++        }
++    }
++    return bits;
++}
++
++/* S_OK: a photo was saved at path; S_FALSE: none was taken (cancelled, or no camera) */
++HRESULT WINAPI wine_camera_capture_ui( HWND owner, const struct camera_ui_params *params, const WCHAR *path )
++{
++    static const WCHAR class_name[] = L"WineCameraCaptureUI";
++    WNDCLASSW wc = {0};
++    struct camera_ui ui = {0};
++    UINT32 width, height, want_width, want_height;
++    HMODULE xinput;
++    RECT rect, work;
++    BOOL owner_enabled = FALSE;
++    HRESULT hr = S_FALSE;
++    BYTE *bits;
++    MSG msg;
++    int cx = 960, cy = 540 + BAR_HEIGHT;
++
++    TRACE( "owner %p, path %s\n", owner, debugstr_w(path) );
++
++    ui.capture = open_camera_capture();
++    if ((xinput = LoadLibraryW( L"xinput1_4.dll" )) || (xinput = LoadLibraryW( L"xinput1_3.dll" )))
++        ui.xinput_get_state = (void *)GetProcAddress( xinput, "XInputGetState" );
++    if (ui.xinput_get_state)   /* buttons already down (the one that opened this) are not presses */
++    {
++        XINPUT_STATE state;
++        DWORD i;
++        for (i = 0; i < XUSER_MAX_COUNT; i++)
++            if (!ui.xinput_get_state( i, &state )) ui.pad_buttons |= state.Gamepad.wButtons;
++    }
++
++    wc.lpfnWndProc = camera_wndproc;
++    wc.hInstance = GetModuleHandleW( L"windows.media.devices.dll" );
++    wc.hCursor = LoadCursorW( NULL, (const WCHAR *)IDC_ARROW );
++    wc.lpszClassName = class_name;
++    RegisterClassW( &wc );
++
++    /* over the middle of the app's window, or of the screen */
++    SystemParametersInfoW( SPI_GETWORKAREA, 0, &work, 0 );
++    if (!owner || !GetWindowRect( owner, &rect )) rect = work;
++    rect.left = max( work.left, rect.left + (rect.right - rect.left - cx) / 2 );
++    rect.top = max( work.top, rect.top + (rect.bottom - rect.top - cy) / 2 );
++    SetRect( &work, 0, 0, cx, cy );
++    AdjustWindowRectEx( &work, WS_OVERLAPPEDWINDOW, FALSE, 0 );
++    ui.hwnd = CreateWindowExW( 0, class_name, L"Camera", WS_OVERLAPPEDWINDOW, rect.left, rect.top,
++                               work.right - work.left, work.bottom - work.top, owner, NULL, wc.hInstance, &ui );
++    if (!ui.hwnd) goto done;
++    ui.take = CreateWindowW( L"BUTTON", L"Take photo", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 0, 0, 0, 0,
++                             ui.hwnd, (HMENU)ID_TAKE, wc.hInstance, NULL );
++    ui.cancel = CreateWindowW( L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, ui.hwnd, (HMENU)ID_CANCEL,
++                               wc.hInstance, NULL );
++    if (!ui.capture) EnableWindow( ui.take, FALSE );
++    layout( &ui );
++    if (owner) owner_enabled = !EnableWindow( owner, FALSE );
++    ShowWindow( ui.hwnd, SW_SHOWNORMAL );
++    SetForegroundWindow( ui.hwnd );
++    SetFocus( ui.capture ? ui.take : ui.cancel );
++    SetTimer( ui.hwnd, TIMER_FRAME, 33, NULL );
++
++    while (!ui.done && GetMessageW( &msg, NULL, 0, 0 ))
++    {
++        if (msg.message == WM_KEYDOWN && (msg.hwnd == ui.hwnd || IsChild( ui.hwnd, msg.hwnd )))
++        {
++            if (msg.wParam == VK_ESCAPE) { finish( &ui, FALSE ); continue; }
++            if (msg.wParam == VK_SPACE || msg.wParam == VK_RETURN)
++            {
++                if (GetFocus() == ui.cancel) finish( &ui, FALSE );
++                else finish( &ui, TRUE );
++                continue;
++            }
++        }
++        TranslateMessage( &msg );
++        DispatchMessageW( &msg );
++    }
++    if (!ui.done) PostQuitMessage( msg.wParam );   /* WM_QUIT is the app's: leave it for its loop */
++    KillTimer( ui.hwnd, TIMER_FRAME );
++
++    if (ui.taken && ui.frame && (bits = cut_photo( &ui, params, &width, &height, &want_width, &want_height )))
++    {
++        hr = photo_save( bits, width, height, params->format, want_width, want_height, path );
++        TRACE( "photo %ux%u (asked %ux%u) -> %s: %#lx\n", width, height, want_width, want_height, debugstr_w(path), hr );
++        free( bits );
++        if (FAILED(hr)) ERR( "could not save the photo: %#lx\n", hr );
++    }
++
++done:
++    if (owner && owner_enabled) EnableWindow( owner, TRUE );
++    if (ui.hwnd) DestroyWindow( ui.hwnd );
++    if (owner) SetForegroundWindow( owner );
++    if (ui.capture) close_camera_capture( ui.capture );
++    free( ui.frame );
++    return hr;
++}
+diff --git a/dlls/windows.media.devices/photo.c b/dlls/windows.media.devices/photo.c
+--- a/dlls/windows.media.devices/photo.c
++++ b/dlls/windows.media.devices/photo.c
+@@ -141,6 +141,29 @@
+     return hr;
+ }
+ 
++/* the camera window's photo (camera_ui.c): BGRA bits as a JPEG (format 0), PNG (1) or JPEG XR (2) file */
++HRESULT photo_save( BYTE *bits, UINT32 width, UINT32 height, UINT32 format, UINT32 want_width, UINT32 want_height,
++                    const WCHAR *path )
++{
++    const GUID *container = format == 1 ? &GUID_ContainerFormatPng : format == 2 ? &GUID_ContainerFormatWmp
++                                                                                  : &GUID_ContainerFormatJpeg;
++    struct photo photo = {0};
++    DWORD written;
++    HANDLE handle;
++    HRESULT hr;
++
++    if (FAILED(hr = encode( bits, width, height, container, want_width, want_height, &photo ))) return hr;
++    handle = CreateFileW( path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, 0, NULL );
++    if (handle == INVALID_HANDLE_VALUE) hr = HRESULT_FROM_WIN32( GetLastError() );
++    else
++    {
++        if (!WriteFile( handle, photo.data, photo.size, &written, NULL )) hr = HRESULT_FROM_WIN32( GetLastError() );
++        CloseHandle( handle );
++    }
++    free( photo.data );
++    return hr;
++}
++
+ static HRESULT write_to_stream( IRandomAccessStream *stream, const struct photo *photo )
+ {
+     IStream *out;
+diff --git a/dlls/windows.media.devices/capture_private.h b/dlls/windows.media.devices/capture_private.h
+--- a/dlls/windows.media.devices/capture_private.h
++++ b/dlls/windows.media.devices/capture_private.h
+@@ -105,6 +105,8 @@
+ extern HRESULT done_action( HRESULT error, IAsyncAction **out );
+ extern HRESULT done_async_create( const IID *iid, BOOL operation, HRESULT error, IUnknown *result, void **out );
+ extern HRESULT capture_take_frame( IMediaCapture *capture, BYTE **bits, UINT32 *width, UINT32 *height );
++extern HRESULT photo_save( BYTE *bits, UINT32 width, UINT32 height, UINT32 format, UINT32 want_width,
++                           UINT32 want_height, const WCHAR *path );
+ extern HRESULT photo_to_stream( IMediaCapture *capture, IImageEncodingProperties *type, IRandomAccessStream *stream,
+                                 IAsyncAction **value );
+ extern HRESULT photo_to_file( IMediaCapture *capture, IImageEncodingProperties *type, IStorageFile *file,
+diff --git a/dlls/windows.media.devices/Makefile.in b/dlls/windows.media.devices/Makefile.in
+--- a/dlls/windows.media.devices/Makefile.in
++++ b/dlls/windows.media.devices/Makefile.in
+@@ -1,8 +1,9 @@
+ MODULE = windows.media.devices.dll
+-IMPORTS = combase ole32 oleaut32 shcore mf mfplat mfuuid strmiids uuid
++IMPORTS = combase ole32 oleaut32 shcore mf mfplat mfuuid strmiids uuid user32 gdi32
+ 
+ SOURCES = \
+ 	audio.c \
++	camera_ui.c \
+ 	capture.c \
+ 	capture.idl \
+ 	controller.c \
+diff --git a/dlls/windows.media.devices/windows.media.devices.spec b/dlls/windows.media.devices/windows.media.devices.spec
+--- a/dlls/windows.media.devices/windows.media.devices.spec
++++ b/dlls/windows.media.devices/windows.media.devices.spec
+@@ -1,3 +1,4 @@
+ 1 stdcall -private DllCanUnloadNow()
+ 2 stdcall -private DllGetActivationFactory(ptr ptr)
+ 3 stdcall -private DllGetClassObject(ptr ptr ptr)
++@ stdcall -private wine_camera_capture_ui(ptr ptr wstr)
+diff --git a/dlls/twinapi.appcore/camera_capture_ui.c b/dlls/twinapi.appcore/camera_capture_ui.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/twinapi.appcore/camera_capture_ui.c
+@@ -0,0 +1,170 @@
++/*
++ * Windows.Media.Capture.CameraCaptureUI.CaptureFileAsync
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#define WIDL_using_Windows_Storage
++#include "private.h"
++#include "roapi.h"
++#include "windows.storage.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
++
++extern HRESULT completed_ptr_operation( void *ptr, void **out );
++
++/* what windows.media.devices' camera window (wine_camera_capture_ui) takes */
++struct camera_ui_params
++{
++    UINT32 format;           /* CameraCaptureUIPhotoFormat: 0 JPEG, 1 PNG, 2 JPEG XR */
++    UINT32 max_resolution;   /* CameraCaptureUIMaxPhotoResolution */
++    float crop_width, crop_height, aspect_width, aspect_height;
++};
++
++typedef HRESULT (WINAPI *get_obj_fn)( void *iface, void **value );
++typedef HRESULT (WINAPI *get_int_fn)( void *iface, INT32 *value );
++typedef HRESULT (WINAPI *get_size_fn)( void *iface, float value[2] );
++#define SLOT(obj, n) ((*(void ***)(obj))[n])
++
++/* the photo settings the app set on the CameraCaptureUI (its PhotoSettings, slot 6: Format 6, MaxResolution 8,
++ * CroppedSizeInPixels 10, CroppedAspectRatio 12) */
++static void read_settings( void *ui, struct camera_ui_params *params )
++{
++    void *settings = NULL;
++    INT32 value;
++    float size[2];
++
++    memset( params, 0, sizeof(*params) );
++    if (FAILED(((get_obj_fn)SLOT( ui, 6 ))( ui, &settings )) || !settings) return;
++    if (SUCCEEDED(((get_int_fn)SLOT( settings, 6 ))( settings, &value ))) params->format = value;
++    if (SUCCEEDED(((get_int_fn)SLOT( settings, 8 ))( settings, &value ))) params->max_resolution = value;
++    if (SUCCEEDED(((get_size_fn)SLOT( settings, 10 ))( settings, size )))
++    {
++        params->crop_width = size[0];
++        params->crop_height = size[1];
++    }
++    if (SUCCEEDED(((get_size_fn)SLOT( settings, 12 ))( settings, size )))
++    {
++        params->aspect_width = size[0];
++        params->aspect_height = size[1];
++    }
++    IUnknown_Release( (IUnknown *)settings );
++}
++
++/* a new file name in the app's TempState, as Windows saves the photo there (CCapture.jpg, CCapture (2).jpg, ...) */
++static HRESULT photo_path( const WCHAR *ext, WCHAR *path, DWORD size )
++{
++    IApplicationDataStatics *statics;
++    IApplicationData *data;
++    IStorageFolder *folder;
++    IStorageItem *item;
++    HSTRING name, dir = NULL;
++    HRESULT hr;
++    int i;
++
++    WindowsCreateString( L"Windows.Storage.ApplicationData", 31, &name );
++    hr = RoGetActivationFactory( name, &IID_IApplicationDataStatics, (void **)&statics );
++    WindowsDeleteString( name );
++    if (FAILED(hr)) return hr;
++    if (SUCCEEDED(hr = IApplicationDataStatics_get_Current( statics, &data )))
++    {
++        if (SUCCEEDED(hr = IApplicationData_get_TemporaryFolder( data, (IStorageFolder **)&folder )))
++        {
++            if (SUCCEEDED(hr = IStorageFolder_QueryInterface( folder, &IID_IStorageItem, (void **)&item )))
++            {
++                hr = IStorageItem_get_Path( item, &dir );
++                IStorageItem_Release( item );
++            }
++            IStorageFolder_Release( folder );
++        }
++        IApplicationData_Release( data );
++    }
++    IApplicationDataStatics_Release( statics );
++    if (FAILED(hr)) return hr;
++    CreateDirectoryW( WindowsGetStringRawBuffer( dir, NULL ), NULL );
++    for (i = 1; i < 1000; i++)
++    {
++        if (i == 1) swprintf( path, size, L"%s\\CCapture%s", WindowsGetStringRawBuffer( dir, NULL ), ext );
++        else swprintf( path, size, L"%s\\CCapture (%d)%s", WindowsGetStringRawBuffer( dir, NULL ), i, ext );
++        if (GetFileAttributesW( path ) == INVALID_FILE_ATTRIBUTES) break;
++    }
++    WindowsDeleteString( dir );
++    return S_OK;
++}
++
++/* the StorageFile at a path, as the IAsyncOperation<StorageFile> the app waits for */
++static HRESULT file_operation( const WCHAR *path, void **result )
++{
++    IStorageFileStatics *statics;
++    HSTRING name, str;
++    HRESULT hr;
++
++    WindowsCreateString( L"Windows.Storage.StorageFile", 27, &name );
++    hr = RoGetActivationFactory( name, &IID_IStorageFileStatics, (void **)&statics );
++    WindowsDeleteString( name );
++    if (FAILED(hr)) return hr;
++    WindowsCreateString( path, wcslen( path ), &str );
++    hr = IStorageFileStatics_GetFileFromPathAsync( statics, str, (void *)result );
++    WindowsDeleteString( str );
++    IStorageFileStatics_Release( statics );
++    return hr;
++}
++
++/* CaptureFileAsync( mode ): the camera's own window (windows.media.devices) shows the camera; the photo taken is the
++ * StorageFile the operation gives, and a cancelled one (or no camera) gives null, as on Windows. Videos are not taken:
++ * a video-only request answers as cancelled, and PhotoOrVideo takes a photo. */
++HRESULT camera_capture_file( void *iface, INT32 mode, IInspectable **result )
++{
++    HRESULT (WINAPI *capture_ui)( HWND owner, const struct camera_ui_params *params, const WCHAR *path );
++    struct camera_ui_params params;
++    static const WCHAR *exts[] = { L".jpg", L".png", L".jxr" };
++    WCHAR path[MAX_PATH];
++    HMODULE module;
++    HRESULT hr;
++
++    TRACE( "iface %p, mode %d\n", iface, mode );
++    if (!result) return E_POINTER;
++    if (mode == 2)
++    {
++        FIXME( "video capture not supported: answering as cancelled\n" );
++        return completed_ptr_operation( NULL, (void **)result );
++    }
++    read_settings( iface, &params );
++    if (params.format > 2) params.format = 0;
++    TRACE( "format %u, max resolution %u, crop %gx%g, aspect %g:%g\n", params.format, params.max_resolution,
++           params.crop_width, params.crop_height, params.aspect_width, params.aspect_height );
++    if (FAILED(hr = photo_path( exts[params.format], path, ARRAY_SIZE(path) )))
++    {
++        ERR( "no temporary folder: %#lx\n", hr );
++        return completed_ptr_operation( NULL, (void **)result );
++    }
++    if (!(module = LoadLibraryW( L"windows.media.devices.dll" )) ||
++        !(capture_ui = (void *)GetProcAddress( module, "wine_camera_capture_ui" )))
++    {
++        ERR( "no camera window\n" );
++        return completed_ptr_operation( NULL, (void **)result );
++    }
++    hr = capture_ui( GetActiveWindow(), &params, path );
++    if (hr != S_OK)
++    {
++        TRACE( "no photo: %#lx\n", hr );
++        return completed_ptr_operation( NULL, (void **)result );
++    }
++    TRACE( "photo %s\n", debugstr_w( path ) );
++    return file_operation( path, (void **)result );
++}
+diff --git a/dlls/twinapi.appcore/objects_gen.c b/dlls/twinapi.appcore/objects_gen.c
+--- a/dlls/twinapi.appcore/objects_gen.c
++++ b/dlls/twinapi.appcore/objects_gen.c
+@@ -37,6 +37,7 @@
+ extern HRESULT background_download_create( IInspectable *uri, IInspectable *file, IInspectable **result );   /* background_transfer.c */
+ extern HRESULT background_current_downloads( IInspectable **result );
+ extern HRESULT secondary_tiles_none( IInspectable **result );   /* launcher.c */
++extern HRESULT camera_capture_file( void *iface, INT32 mode, IInspectable **result );   /* camera_capture_ui.c */
+ 
+ #include "wine/debug.h"
+ 
+@@ -10678,8 +10679,7 @@
+ 
+ static HRESULT WINAPI gen_Windows_Media_Capture_CameraCaptureUI_ICameraCaptureUI_CaptureFileAsync( void *iface, INT32 p_mode, IInspectable * *result )
+ {
+-    FIXME( "iface %p stub!\n", iface );
+-    return E_NOTIMPL;
++    return camera_capture_file( iface, p_mode, result );
+ }
+ 
+ static const struct gen_class gen_Windows_Media_Capture_CameraCaptureUIPhotoCaptureSettings_class;
+diff --git a/dlls/twinapi.appcore/Makefile.in b/dlls/twinapi.appcore/Makefile.in
+--- a/dlls/twinapi.appcore/Makefile.in
++++ b/dlls/twinapi.appcore/Makefile.in
+@@ -16,6 +16,7 @@
+ 	auth_probe.c \
+ 	background_transfer.c \
+ 	background.c \
++	camera_capture_ui.c \
+ 	causality.c \
+ 	classes.idl \
+ 	client_device_information.c \
