@@ -1,0 +1,505 @@
+Subject: mcicda: Play CD music from a CD image (WINE_CD_IMAGE)
+
+Games with CD music (red book audio tracks) play it through MCI's cdaudio device, which needs a real drive with
+the disc in it, and players have their games' discs as images.  With WINE_CD_IMAGE naming a .cue sheet (BINARY
+tracks, in one file or one per track, or WAVE tracks; pregaps and data tracks of 2048, 2336 or 2352-byte sectors)
+or an .iso, the cdaudio device opens the image in place of a drive: device_io answers the drive's ioctls from it
+(the table of contents, raw audio sectors, the position and seeking), and the tracks play through DirectSound as a
+real drive's do when read digitally.  Pogue sets it from a game's CD image setting.
+diff --git a/dlls/mcicda/mcicda.c b/dlls/mcicda/mcicda.c
+--- a/dlls/mcicda/mcicda.c
++++ b/dlls/mcicda/mcicda.c
+@@ -51,7 +51,7 @@
+ /* Must be >= 2 */
+ #define CDDA_FRAG_COUNT  (3)
+ 
+-typedef struct {
++typedef struct WINE_MCICDAUDIO {
+     UINT		wDevID;
+     int     		nUseCount;          /* Incremented for each shared open */
+     BOOL  		fShareable;         /* TRUE if first open was shareable */
+@@ -69,6 +69,7 @@
+     IDirectSoundBuffer *dsBuf;
+ 
+     CRITICAL_SECTION cs;
++    struct cd_image *image;     /* a CD image (WINE_CD_IMAGE) in place of a drive; handle is the image then */
+ } WINE_MCICDAUDIO;
+ 
+ /*-----------------------------------------------------------------------*/
+@@ -76,10 +77,384 @@
+ typedef HRESULT(WINAPI*LPDIRECTSOUNDCREATE)(LPCGUID,LPDIRECTSOUND*,LPUNKNOWN);
+ static LPDIRECTSOUNDCREATE pDirectSoundCreate;
+ 
++
++/* A CD image in place of a drive: games with CD music (red book audio) play it from a .cue sheet and its tracks
++ * (BINARY raw sectors, or WAVE files of CD audio), as from the disc.  WINE_CD_IMAGE names the .cue (a Windows or a
++ * Unix path); Pogue sets it from a game's CD image setting.  device_io answers the drive's ioctls from the image:
++ * the table of contents, raw audio sectors (played through DirectSound, as a real drive's are), the position and
++ * seeking.  A plain .iso has no audio tracks: its one data track is all there is. */
++
++#define MAX_IMAGE_TRACKS 99
++
++struct image_track
++{
++    BOOL   audio;
++    DWORD  start;           /* first sector (LBA) on the disc: INDEX 01 */
++    DWORD  length;          /* sectors */
++    HANDLE file;
++    ULONGLONG offset;       /* the byte offset in the file of the track's start */
++    DWORD  sector_size;     /* 2352 for audio and raw data, 2336 or 2048 for other data */
++};
++
++struct cd_image
++{
++    struct cd_image *next;
++    UINT   count;
++    struct image_track tracks[MAX_IMAGE_TRACKS];
++    HANDLE files[MAX_IMAGE_TRACKS];
++    UINT   file_count;
++    struct WINE_MCICDAUDIO *owner;
++    DWORD  pos;             /* the position (an absolute frame, LBA + 150) when not playing */
++};
++
++static struct cd_image *open_images;
++static CRITICAL_SECTION image_cs;
++static CRITICAL_SECTION_DEBUG image_cs_debug =
++{
++    0, 0, &image_cs, { &image_cs_debug.ProcessLocksList, &image_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": image_cs") }
++};
++static CRITICAL_SECTION image_cs = { &image_cs_debug, -1, 0, 0, 0, 0 };
++
++static struct cd_image *image_of_handle(HANDLE dev)
++{
++    struct cd_image *image;
++
++    EnterCriticalSection(&image_cs);
++    for (image = open_images; image; image = image->next) if ((HANDLE)image == dev) break;
++    LeaveCriticalSection(&image_cs);
++    return image;
++}
++
++/* opens a file named by a .cue sheet or WINE_CD_IMAGE: a Unix path, or a Windows one */
++static HANDLE open_image_file(const char *name)
++{
++    char path[MAX_PATH + 16];
++
++    if (name[0] == '/') snprintf(path, sizeof(path), "\\\\?\\unix%s", name);
++    else lstrcpynA(path, name, sizeof(path));
++    return CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, 0);
++}
++
++static ULONGLONG file_size(HANDLE file)
++{
++    LARGE_INTEGER size;
++    return GetFileSizeEx(file, &size) ? size.QuadPart : 0;
++}
++
++/* a WAVE file's PCM data offset and size (CD audio: 44.1 kHz, 16-bit stereo) */
++static BOOL wave_data(HANDLE file, ULONGLONG *offset, ULONGLONG *size)
++{
++    DWORD header[3], chunk[2], read, pos = 12;
++
++    SetFilePointer(file, 0, NULL, FILE_BEGIN);
++    if (!ReadFile(file, header, sizeof(header), &read, NULL) || read != sizeof(header) ||
++        header[0] != 0x46464952 /* RIFF */ || header[2] != 0x45564157 /* WAVE */)
++        return FALSE;
++    for (;;)
++    {
++        SetFilePointer(file, pos, NULL, FILE_BEGIN);
++        if (!ReadFile(file, chunk, sizeof(chunk), &read, NULL) || read != sizeof(chunk)) return FALSE;
++        if (chunk[0] == 0x61746164 /* data */)
++        {
++            *offset = pos + 8;
++            *size = min(chunk[1], file_size(file) - *offset);
++            return TRUE;
++        }
++        pos += 8 + ((chunk[1] + 1) & ~1);
++    }
++}
++
++static DWORD parse_msf(const char *text)
++{
++    unsigned int m = 0, s = 0, f = 0;
++    sscanf(text, "%u:%u:%u", &m, &s, &f);
++    return (m * 60 + s) * CDFRAMES_PERSEC + f;
++}
++
++static void free_image(struct cd_image *image)
++{
++    UINT i;
++    for (i = 0; i < image->file_count; i++) CloseHandle(image->files[i]);
++    HeapFree(GetProcessHeap(), 0, image);
++}
++
++/* the sectors of the file's tracks from the first of them on: each ends where the next starts, the last with the
++ * file; then the disc goes on after the file */
++static DWORD end_file_tracks(struct cd_image *image, UINT first, ULONGLONG data_offset, ULONGLONG size)
++{
++    struct image_track *last;
++    UINT i;
++
++    if (first >= image->count) return 0;
++    for (i = first; i + 1 < image->count; i++)
++        image->tracks[i].length = image->tracks[i + 1].start - image->tracks[i].start;
++    last = &image->tracks[image->count - 1];
++    if (last->sector_size && size > last->offset - data_offset)
++        last->length = (size - (last->offset - data_offset)) / last->sector_size;
++    return last->start + last->length;
++}
++
++/* reads a .cue sheet (or a plain .iso, one data track) into an image */
++static struct cd_image *load_image(const char *name)
++{
++    struct cd_image *image;
++    char *text, *line, *next, dir[MAX_PATH], *slash;
++    const char *ext = strrchr(name, '.');
++    HANDLE cue, file = INVALID_HANDLE_VALUE;
++    ULONGLONG size = 0, data_offset = 0;
++    DWORD read, disc_base = 0, file_disc_base = 0, pregap_total = 0;
++    struct image_track *track = NULL;
++    UINT i, file_first = 0;
++
++    if (!(image = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*image)))) return NULL;
++    if ((cue = open_image_file(name)) == INVALID_HANDLE_VALUE)
++    {
++        WARN("can't open %s\n", debugstr_a(name));
++        HeapFree(GetProcessHeap(), 0, image);
++        return NULL;
++    }
++    if (!ext || _stricmp(ext, ".cue"))
++    {
++        /* an .iso: one data track of 2048-byte sectors */
++        image->files[image->file_count++] = cue;
++        image->count = 1;
++        image->tracks[0].file = cue;
++        image->tracks[0].sector_size = 2048;
++        image->tracks[0].length = file_size(cue) / 2048;
++        return image;
++    }
++
++    size = file_size(cue);
++    if (size > 256 * 1024 || !(text = HeapAlloc(GetProcessHeap(), 0, size + 1)) ||
++        !ReadFile(cue, text, size, &read, NULL))
++    {
++        CloseHandle(cue);
++        HeapFree(GetProcessHeap(), 0, image);
++        return NULL;
++    }
++    CloseHandle(cue);
++    text[read] = 0;
++    size = 0;
++    lstrcpynA(dir, name, sizeof(dir));
++    if ((slash = strrchr(dir, '/')) || (slash = strrchr(dir, '\\'))) slash[1] = 0;
++    else dir[0] = 0;
++
++    for (line = text; line && *line; line = next)
++    {
++        char *p, word[16];
++
++        if ((next = strpbrk(line, "\r\n")))
++        {
++            *next++ = 0;
++            while (*next == '\r' || *next == '\n') next++;
++        }
++        while (*line == ' ' || *line == '\t') line++;
++        if (sscanf(line, "%15s", word) != 1) continue;
++        p = line + strlen(word);
++        while (*p == ' ' || *p == '\t') p++;
++
++        if (!_stricmp(word, "FILE"))
++        {
++            char file_name[MAX_PATH], path[2 * MAX_PATH], *end;
++            BOOL wave;
++
++            if (file != INVALID_HANDLE_VALUE)
++                disc_base = max(disc_base, end_file_tracks(image, file_first, data_offset, size));
++            if (*p == '"')
++            {
++                p++;
++                end = strchr(p, '"');
++            }
++            else end = strpbrk(p, " \t");
++            if (end) *end = 0;
++            lstrcpynA(file_name, p, sizeof(file_name));
++            if (file_name[0] == '/' || (file_name[0] && file_name[1] == ':')) lstrcpynA(path, file_name, sizeof(path));
++            else snprintf(path, sizeof(path), "%s%s", dir, file_name);
++            wave = end && strstr(end + 1, "WAVE") != NULL;
++            file = INVALID_HANDLE_VALUE;
++            if (image->file_count == MAX_IMAGE_TRACKS ||
++                (file = open_image_file(path)) == INVALID_HANDLE_VALUE)
++            {
++                WARN("can't open the image's file %s\n", debugstr_a(path));
++                continue;
++            }
++            image->files[image->file_count++] = file;
++            data_offset = 0;
++            size = file_size(file);
++            if (wave && !wave_data(file, &data_offset, &size)) WARN("%s isn't a WAVE file\n", debugstr_a(path));
++            file_first = image->count;
++            file_disc_base = disc_base;
++            /* pregaps before the tracks of this file: the files before end where their last track ends */
++            pregap_total = 0;
++            track = NULL;
++        }
++        else if (!_stricmp(word, "TRACK") && file != INVALID_HANDLE_VALUE && image->count < MAX_IMAGE_TRACKS)
++        {
++            track = &image->tracks[image->count++];
++            track->file = file;
++            track->audio = strstr(p, "AUDIO") != NULL;
++            if (track->audio || strstr(p, "/2352")) track->sector_size = 2352;
++            else if (strstr(p, "/2336")) track->sector_size = 2336;
++            else track->sector_size = 2048;
++        }
++        else if (!_stricmp(word, "PREGAP") && track)
++            pregap_total += parse_msf(p);
++        else if (!_stricmp(word, "INDEX") && track)
++        {
++            unsigned int index = 0;
++            char msf[16];
++            DWORD in_file;
++
++            if (sscanf(p, "%u %15s", &index, msf) != 2 || index != 1) continue;
++            in_file = parse_msf(msf);
++            track->offset = data_offset + (ULONGLONG)in_file * track->sector_size;
++            track->start = file_disc_base + in_file + pregap_total;
++        }
++    }
++    if (file != INVALID_HANDLE_VALUE) end_file_tracks(image, file_first, data_offset, size);
++    HeapFree(GetProcessHeap(), 0, text);
++
++    if (!image->count)
++    {
++        free_image(image);
++        return NULL;
++    }
++    for (i = 0; i < image->count; i++)
++        TRACE("track %u: %s, sectors %lu+%lu\n", i + 1, image->tracks[i].audio ? "audio" : "data",
++              image->tracks[i].start, image->tracks[i].length);
++    return image;
++}
++
++static void image_msf(DWORD frame, UCHAR *address)
++{
++    address[0] = 0;
++    address[1] = frame / CDFRAMES_PERMIN;
++    address[2] = (frame / CDFRAMES_PERSEC) % 60;
++    address[3] = frame % CDFRAMES_PERSEC;
++}
++
++static DWORD image_end(struct cd_image *image)
++{
++    struct image_track *last = &image->tracks[image->count - 1];
++    return last->start + last->length;
++}
++
++static DWORD image_position(struct cd_image *image, UCHAR *status);
++
++static BOOL image_io(struct cd_image *image, DWORD code, void *in, DWORD insize, void *out, DWORD outsize, DWORD *retsize)
++{
++    UINT i;
++
++    *retsize = 0;
++    switch (code)
++    {
++    case IOCTL_CDROM_READ_TOC:
++    {
++        CDROM_TOC *toc = out;
++        WORD length;
++
++        if (outsize < sizeof(*toc)) break;
++        memset(toc, 0, sizeof(*toc));
++        toc->FirstTrack = 1;
++        toc->LastTrack = image->count;
++        for (i = 0; i <= image->count; i++)
++        {
++            TRACK_DATA *data = &toc->TrackData[i];
++
++            data->Adr = 1;
++            data->Control = i < image->count && !image->tracks[i].audio ? 4 : 0;
++            data->TrackNumber = i < image->count ? i + 1 : 0xaa;
++            image_msf((i < image->count ? image->tracks[i].start : image_end(image)) + 150, data->Address);
++        }
++        length = 2 + (image->count + 1) * sizeof(TRACK_DATA);
++        toc->Length[0] = length >> 8;
++        toc->Length[1] = length & 0xff;
++        *retsize = sizeof(*toc);
++        return TRUE;
++    }
++    case IOCTL_CDROM_RAW_READ:
++    {
++        const RAW_READ_INFO *info = in;
++        DWORD lba, n;
++        BYTE *dst = out;
++
++        if (insize < sizeof(*info) || outsize < info->SectorCount * RAW_SECTOR_SIZE) break;
++        /* the player's sectors count from the first track's start */
++        lba = info->DiskOffset.QuadPart / 2048 + image->tracks[0].start;
++        for (n = 0; n < info->SectorCount; n++, lba++, dst += RAW_SECTOR_SIZE)
++        {
++            struct image_track *track = NULL;
++            LARGE_INTEGER at;
++            DWORD read = 0;
++
++            for (i = 0; i < image->count; i++)
++                if (lba >= image->tracks[i].start && lba < image->tracks[i].start + image->tracks[i].length)
++                    track = &image->tracks[i];
++            memset(dst, 0, RAW_SECTOR_SIZE);
++            if (!track || !track->audio) continue;
++            at.QuadPart = track->offset + (ULONGLONG)(lba - track->start) * track->sector_size;
++            if (SetFilePointerEx(track->file, at, NULL, FILE_BEGIN))
++                ReadFile(track->file, dst, RAW_SECTOR_SIZE, &read, NULL);
++        }
++        *retsize = info->SectorCount * RAW_SECTOR_SIZE;
++        return TRUE;
++    }
++    case IOCTL_CDROM_READ_Q_CHANNEL:
++    {
++        SUB_Q_CHANNEL_DATA *data = out;
++        DWORD pos;
++        UCHAR status;
++        UINT number = 1;
++
++        if (outsize < sizeof(SUB_Q_CURRENT_POSITION)) break;
++        memset(data, 0, sizeof(SUB_Q_CURRENT_POSITION));
++        pos = image_position(image, &status);
++        for (i = 0; i < image->count; i++) if (pos >= image->tracks[i].start + 150) number = i + 1;
++        data->CurrentPosition.Header.AudioStatus = status;
++        data->CurrentPosition.FormatCode = IOCTL_CDROM_CURRENT_POSITION;
++        data->CurrentPosition.TrackNumber = number;
++        data->CurrentPosition.IndexNumber = 1;
++        data->CurrentPosition.Control = image->tracks[number - 1].audio ? 0 : 4;
++        data->CurrentPosition.ADR = 1;
++        image_msf(pos, data->CurrentPosition.AbsoluteAddress);
++        image_msf(pos - min(pos, image->tracks[number - 1].start + 150), data->CurrentPosition.TrackRelativeAddress);
++        *retsize = sizeof(SUB_Q_CURRENT_POSITION);
++        return TRUE;
++    }
++    case IOCTL_CDROM_SEEK_AUDIO_MSF:
++    {
++        const CDROM_SEEK_AUDIO_MSF *seek = in;
++
++        if (insize < sizeof(*seek)) break;
++        image->pos = (seek->M * 60 + seek->S) * CDFRAMES_PERSEC + seek->F;
++        return TRUE;
++    }
++    case IOCTL_CDROM_STOP_AUDIO:
++    case IOCTL_CDROM_PAUSE_AUDIO:
++    case IOCTL_CDROM_RESUME_AUDIO:
++    case IOCTL_STORAGE_EJECT_MEDIA:
++    case IOCTL_STORAGE_LOAD_MEDIA:
++        return TRUE;
++    }
++    /* IOCTL_CDROM_PLAY_AUDIO_MSF among them: an image plays only through DirectSound */
++    SetLastError(ERROR_NOT_SUPPORTED);
++    return FALSE;
++}
++
+ static BOOL device_io(HANDLE dev, DWORD code, void *inbuffer, DWORD insize, void *outbuffer, DWORD outsize, DWORD *retsize, OVERLAPPED *overlapped)
+ {
+     const char *str;
+-    BOOL ret = DeviceIoControl(dev, code, inbuffer, insize, outbuffer, outsize, retsize, overlapped);
++    struct cd_image *image;
++    BOOL ret;
++
++    if ((image = image_of_handle(dev)))
++    {
++        ret = image_io(image, code, inbuffer, insize, outbuffer, outsize, retsize);
++        TRACE("image %p, code %#lx -> %d\n", image, code, ret);
++        return ret;
++    }
++    ret = DeviceIoControl(dev, code, inbuffer, insize, outbuffer, outsize, retsize, overlapped);
+ 
+ #define XX(x) case (x): str = #x; break
+     switch (code)
+@@ -174,6 +549,58 @@
+ 
+ 
+ 
++/* the position now, an absolute frame: the player's next sector while it plays */
++static DWORD image_position(struct cd_image *image, UCHAR *status)
++{
++    WINE_MCICDAUDIO *wmcda = image->owner;
++
++    *status = AUDIO_STATUS_NO_STATUS;
++    if (wmcda->hThread)
++    {
++        DWORD dsstatus = 0;
++
++        image->pos = wmcda->start + image->tracks[0].start + 150;
++        if (WaitForSingleObject(wmcda->stopEvent, 0) == WAIT_OBJECT_0) *status = AUDIO_STATUS_PLAY_COMPLETE;
++        else if (wmcda->dsBuf && SUCCEEDED(IDirectSoundBuffer_GetStatus(wmcda->dsBuf, &dsstatus)) &&
++                 !(dsstatus & DSBSTATUS_PLAYING))
++            *status = AUDIO_STATUS_PAUSED;
++        else *status = AUDIO_STATUS_IN_PROGRESS;
++    }
++    return image->pos;
++}
++
++/* WINE_CD_IMAGE's image, or NULL */
++static struct cd_image *open_env_image(WINE_MCICDAUDIO *wmcda)
++{
++    char name[MAX_PATH];
++    struct cd_image *image;
++    DWORD len = GetEnvironmentVariableA("WINE_CD_IMAGE", name, sizeof(name));
++
++    if (!len || len >= sizeof(name) || !(image = load_image(name))) return NULL;
++    image->owner = wmcda;
++    image->pos = image->tracks[0].start + 150;
++    EnterCriticalSection(&image_cs);
++    image->next = open_images;
++    open_images = image;
++    LeaveCriticalSection(&image_cs);
++    return image;
++}
++
++static void close_image(struct cd_image *image)
++{
++    struct cd_image **p;
++
++    EnterCriticalSection(&image_cs);
++    for (p = &open_images; *p; p = &(*p)->next)
++        if (*p == image)
++        {
++            *p = image->next;
++            break;
++        }
++    LeaveCriticalSection(&image_cs);
++    free_image(image);
++}
++
+ /**************************************************************************
+  * 				MCICDA_drvOpen			[internal]
+  */
+@@ -461,6 +888,17 @@
+ 	wmcda->nUseCount = 1;
+ 	wmcda->fShareable = dwFlags & MCI_OPEN_SHAREABLE;
+     }
++    /* a CD image (WINE_CD_IMAGE) stands for any drive the program names */
++    if (wmcda->image || (wmcda->nUseCount == 1 && (wmcda->image = open_env_image(wmcda))))
++    {
++        TRACE("playing a CD image\n");
++        wmcda->wNotifyDeviceID = dwDeviceID;
++        wmcda->dwTimeFormat = MCI_FORMAT_MSF;
++        wmcda->handle = (HANDLE)wmcda->image;
++        if (dwFlags & MCI_NOTIFY)
++            mciDriverNotify(HWND_32(LOWORD(lpOpenParms->dwCallback)), dwDeviceID, MCI_NOTIFY_SUCCESSFUL);
++        return 0;
++    }
+     if (dwFlags & MCI_OPEN_ELEMENT) {
+         if (dwFlags & MCI_OPEN_ELEMENT_ID) {
+             WARN("MCI_OPEN_ELEMENT_ID %p! Abort\n", lpOpenParms->lpstrElementName);
+@@ -539,7 +977,12 @@
+     MCICDA_Stop(wDevID, MCI_WAIT, NULL);
+ 
+     if (--wmcda->nUseCount == 0) {
+-	CloseHandle(wmcda->handle);
++	if (wmcda->image)
++	{
++	    close_image(wmcda->image);
++	    wmcda->image = NULL;
++	}
++	else CloseHandle(wmcda->handle);
+     }
+     if ((dwParam & MCI_NOTIFY) && lpParms)
+ 	MCICDA_Notify(lpParms->dwCallback, wmcda, MCI_NOTIFY_SUCCESSFUL);
