@@ -1,0 +1,189 @@
+Subject: windows.ui.xaml: BitmapImage downloads http(s) images.
+
+A BitmapImage whose UriSource is an http(s) address now downloads it
+on a thread into the internet cache and loads it from there on the UI
+thread (ImageOpened, or ImageFailed when the download fails), as
+WinUI's does. Jigsaw's Jam collections show their covers from its
+content server.
+diff --git a/dlls/windows.ui.xaml/image.c b/dlls/windows.ui.xaml/image.c
+--- a/dlls/windows.ui.xaml/image.c
++++ b/dlls/windows.ui.xaml/image.c
+@@ -76,6 +76,7 @@
+     WCHAR *file;                     /* a package or data file, decoded when first drawn */
+     UINT32 width, height;            /* its pixel size, known before it is decoded */
+     enum { IMAGE_EMPTY, IMAGE_LOADED, IMAGE_FAILED } state;
++    BOOL downloading;                /* an http(s) image on its way (struct download) */
+     HSTRING error;
+     UINT32 generation;               /* bumped on each load, for the Images that show it */
+     UINT_PTR timer;
+@@ -473,6 +474,124 @@
+     return decoder;
+ }
+ 
++static void load_file( struct bitmap_image *bitmap, const WCHAR *file );
++
++/* ---- http(s) images: downloaded on a thread into the internet cache (where they stay for the next time), then
++ * loaded as a file on the UI thread, as WinUI's BitmapImage downloads them ---- */
++
++struct download
++{
++    struct list entry;
++    struct bitmap_image *bitmap;     /* referenced */
++    IUriRuntimeClass *uri;           /* the address it was asked for: the image may have been given another since */
++    WCHAR *url;
++    WCHAR file[MAX_PATH];
++    HRESULT hr;
++    BOOL done;
++};
++
++static struct list downloads = LIST_INIT( downloads );
++static CRITICAL_SECTION download_cs;
++static CRITICAL_SECTION_DEBUG download_cs_debug =
++{
++    0, 0, &download_cs,
++    { &download_cs_debug.ProcessLocksList, &download_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": download_cs") }
++};
++static CRITICAL_SECTION download_cs = { &download_cs_debug, -1, 0, 0, 0, 0 };
++static UINT_PTR download_timer;
++
++static DWORD WINAPI download_thread( void *arg )
++{
++    typedef HRESULT (WINAPI *download_fn)( IUnknown *, const WCHAR *, WCHAR *, DWORD, DWORD, void * );
++    static download_fn to_cache_file;
++    struct download *d = arg;
++    HMODULE module;
++
++    CoInitializeEx( NULL, COINIT_MULTITHREADED );
++    if (!to_cache_file && (module = LoadLibraryW( L"urlmon.dll" )))
++        to_cache_file = (download_fn)GetProcAddress( module, "URLDownloadToCacheFileW" );
++    d->hr = to_cache_file ? to_cache_file( NULL, d->url, d->file, ARRAY_SIZE(d->file), 0, NULL ) : E_NOTIMPL;
++    TRACE( "%s: %#lx, %s.\n", debugstr_w(d->url), d->hr, debugstr_w(d->file) );
++    CoUninitialize();
++    EnterCriticalSection( &download_cs );
++    d->done = TRUE;
++    LeaveCriticalSection( &download_cs );
++    return 0;
++}
++
++static void CALLBACK download_proc( HWND hwnd, UINT msg, UINT_PTR id, DWORD time )
++{
++    struct download *d, *next;
++    struct list done = LIST_INIT( done );
++    BOOL left;
++
++    EnterCriticalSection( &download_cs );
++    LIST_FOR_EACH_ENTRY_SAFE( d, next, &downloads, struct download, entry )
++    {
++        if (!d->done) continue;
++        list_remove( &d->entry );
++        list_add_tail( &done, &d->entry );
++    }
++    left = !list_empty( &downloads );
++    LeaveCriticalSection( &download_cs );
++    if (!left)
++    {
++        KillTimer( NULL, download_timer );
++        download_timer = 0;
++    }
++    LIST_FOR_EACH_ENTRY_SAFE( d, next, &done, struct download, entry )
++    {
++        struct bitmap_image *bitmap = d->bitmap;
++
++        list_remove( &d->entry );
++        if (bitmap->uri == d->uri && bitmap->downloading)
++        {
++            bitmap->downloading = FALSE;
++            if (SUCCEEDED(d->hr)) load_file( bitmap, d->file );
++            else
++            {
++                WARN( "can't download %s, hr %#lx.\n", debugstr_w(d->url), d->hr );
++                load_failed( bitmap, L"E_NETWORK_ERROR" );
++            }
++        }
++        IUriRuntimeClass_Release( d->uri );
++        IBitmapImage_Release( &bitmap->IBitmapImage_iface );
++        free( d->url );
++        free( d );
++    }
++}
++
++/* TRUE if uri is an http(s) address, now on its way */
++static BOOL start_download( struct bitmap_image *bitmap, const WCHAR *uri )
++{
++    struct download *d;
++    HANDLE thread;
++
++    if (wcsnicmp( uri, L"http://", 7 ) && wcsnicmp( uri, L"https://", 8 )) return FALSE;
++    if (!(d = calloc( 1, sizeof(*d) )) || !(d->url = wcsdup( uri )))
++    {
++        free( d );
++        return FALSE;
++    }
++    TRACE( "downloading %s.\n", debugstr_w(uri) );
++    d->bitmap = bitmap;
++    IBitmapImage_AddRef( &bitmap->IBitmapImage_iface );
++    IUriRuntimeClass_AddRef( (d->uri = bitmap->uri) );
++    bitmap->downloading = TRUE;
++    EnterCriticalSection( &download_cs );
++    list_add_tail( &downloads, &d->entry );
++    LeaveCriticalSection( &download_cs );
++    if (!download_timer) download_timer = SetTimer( NULL, 0, 50, download_proc );
++    if ((thread = CreateThread( NULL, 0, download_thread, d, 0, NULL ))) CloseHandle( thread );
++    else
++    {
++        d->hr = E_FAIL;
++        d->done = TRUE;
++    }
++    return TRUE;
++}
++
+ static void load_uri( struct bitmap_image *bitmap )
+ {
+     IWICImagingFactory *factory = wic_factory();
+@@ -487,6 +606,7 @@
+     bitmap->file = NULL;
+     bitmap->width = bitmap->height = 0;
+     bitmap->state = IMAGE_EMPTY;
++    bitmap->downloading = FALSE;
+     if (!bitmap->uri) { bitmap->generation++; window_invalidate(); return; }
+     IUriRuntimeClass_get_RawUri( bitmap->uri, &raw );
+     if (factory && (decoder = xbl_decoder( factory, WindowsGetStringRawBuffer( raw, NULL ), &mem )))
+@@ -504,6 +624,11 @@
+         window_invalidate();
+         return;
+     }
++    if (start_download( bitmap, WindowsGetStringRawBuffer( raw, NULL ) ))
++    {
++        WindowsDeleteString( raw );
++        return;
++    }
+     if (!resolve_app_uri( WindowsGetStringRawBuffer( raw, NULL ), file, ARRAY_SIZE(file) ))
+     {
+         FIXME( "image URI %s isn't supported.\n", debugstr_hstring(raw) );
+@@ -513,6 +638,16 @@
+     }
+     TRACE( "%s from %s.\n", debugstr_hstring(raw), debugstr_w(file) );
+     WindowsDeleteString( raw );
++    load_file( bitmap, file );
++}
++
++/* a picture file (the package's, the app's data or a downloaded copy): its size now, its pixels when drawn */
++static void load_file( struct bitmap_image *bitmap, const WCHAR *file )
++{
++    IWICImagingFactory *factory = wic_factory();
++    IWICBitmapDecoder *decoder;
++    HRESULT hr;
++
+     if (!factory || FAILED(hr = IWICImagingFactory_CreateDecoderFromFilename( factory, file, NULL, GENERIC_READ,
+                                                                               WICDecodeMetadataCacheOnDemand, &decoder )))
+     {
+@@ -828,7 +963,7 @@
+     TRACE( "iface %p, value %p.\n", iface, value );
+     /* the same address again (a binding evaluated again) keeps the picture: decoding it again each time made
+      * the window lay itself out on every frame */
+-    if (value == impl->uri && impl->state != IMAGE_EMPTY) return S_OK;
++    if (value == impl->uri && (impl->state != IMAGE_EMPTY || impl->downloading)) return S_OK;
+     if (value && impl->uri && impl->state == IMAGE_LOADED &&
+         SUCCEEDED(IUriRuntimeClass_get_RawUri( impl->uri, &old_raw )) &&
+         SUCCEEDED(IUriRuntimeClass_get_RawUri( value, &new_raw )))
