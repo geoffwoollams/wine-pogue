@@ -1,0 +1,1865 @@
+Subject: windows.storage.applicationdata: Files' music, video, picture and document properties
+
+GetMusicPropertiesAsync, GetVideoPropertiesAsync, GetImagePropertiesAsync and GetDocumentPropertiesAsync read a file's
+tags and stream headers (ID3 and MPEG frames, FLAC, Ogg, WAV, AVI, MP4/M4A, Matroska, ASF, PNG, GIF, BMP, JPEG with
+EXIF), as Windows' property handlers do, instead of giving empty objects. RetrievePropertiesAsync gives the same
+values under their property system names (System.Title, System.Music.Artist, System.Media.Duration, ...) and, as on
+Windows, every property asked for, a null for those the file doesn't have: Media Player looks each one up and shows
+a file's title, artist and album with them.
+
+diff --git a/dlls/windows.storage.applicationdata/mediaprops.c b/dlls/windows.storage.applicationdata/mediaprops.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.storage.applicationdata/mediaprops.c
+@@ -0,0 +1,1037 @@
++/* Windows.Storage.FileProperties: a file's music, video, image and document properties
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* StorageItemContentProperties' GetMusicPropertiesAsync and the others read what Windows' property handlers read:
++ * the tags and stream headers of the common containers (MP3's ID3, MP4/M4A/MOV's atoms, FLAC and Ogg's Vorbis
++ * comments, WAV, Matroska/WebM, AVI, ASF/WMA/WMV) and the size of a picture (PNG, JPEG with its EXIF, GIF, BMP).
++ * What a file doesn't have stays empty, zero or null, as on Windows. Media Player lists its library and play queue
++ * with them (title, artist, album, duration). */
++
++#include <stdlib.h>
++#include <string.h>
++
++#include "private.h"
++#include "roapi.h"
++#include "wine/debug.h"
++
++#include "stringvector.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(data);
++
++BOOL file_properties_set_string( IInspectable *object, const WCHAR *name, HSTRING value );   /* basicprops_gen.c */
++BOOL file_properties_set_object( IInspectable *object, const WCHAR *name, IInspectable *value );
++
++enum media_kind { MEDIA_MUSIC, MEDIA_VIDEO, MEDIA_IMAGE, MEDIA_DOCUMENT };
++
++/* what was read, before it goes into the properties object */
++struct media_info
++{
++    WCHAR *title, *artist, *album, *album_artist, *genre, *composer, *publisher, *subtitle, *comment;
++    WCHAR *camera_make, *camera_model;
++    UINT32 track, year, bitrate, width, height, orientation;
++    UINT64 duration;   /* 100 ns units */
++    INT64 date_taken;  /* FILETIME, 0 if none */
++};
++
++static void info_free( struct media_info *info )
++{
++    free( info->title ); free( info->artist ); free( info->album ); free( info->album_artist ); free( info->genre );
++    free( info->composer ); free( info->publisher ); free( info->subtitle ); free( info->comment );
++    free( info->camera_make ); free( info->camera_model );
++}
++
++/* ---- text ---- */
++
++static WCHAR *from_utf8( const BYTE *data, UINT32 len )
++{
++    WCHAR *str;
++    int n;
++
++    while (len && !data[len - 1]) len--;
++    if (!len) return NULL;
++    n = MultiByteToWideChar( CP_UTF8, 0, (const char *)data, len, NULL, 0 );
++    if (!(str = malloc( (n + 1) * sizeof(WCHAR) ))) return NULL;
++    MultiByteToWideChar( CP_UTF8, 0, (const char *)data, len, str, n );
++    str[n] = 0;
++    return str;
++}
++
++static WCHAR *from_latin1( const BYTE *data, UINT32 len )
++{
++    WCHAR *str;
++    UINT32 i;
++
++    while (len && !data[len - 1]) len--;
++    if (!len || !(str = malloc( (len + 1) * sizeof(WCHAR) ))) return NULL;
++    for (i = 0; i < len; i++) str[i] = data[i];
++    str[len] = 0;
++    return str;
++}
++
++static WCHAR *from_utf16( const BYTE *data, UINT32 len, BOOL big_endian )
++{
++    WCHAR *str;
++    UINT32 i, n = len / 2;
++
++    if (n && data[0] == 0xff && data[1] == 0xfe) { big_endian = FALSE; data += 2; n--; }
++    else if (n && data[0] == 0xfe && data[1] == 0xff) { big_endian = TRUE; data += 2; n--; }
++    if (!(str = malloc( (n + 1) * sizeof(WCHAR) ))) return NULL;
++    for (i = 0; i < n; i++) str[i] = big_endian ? (data[2 * i] << 8) | data[2 * i + 1] : data[2 * i] | (data[2 * i + 1] << 8);
++    str[n] = 0;
++    while (n && !str[n - 1]) str[--n] = 0;
++    if (!n) { free( str ); return NULL; }
++    return str;
++}
++
++static void set_text( WCHAR **field, WCHAR *value )
++{
++    if (!value) return;
++    if (*field) { free( value ); return; }   /* the first tag that has it wins */
++    *field = value;
++}
++
++static UINT32 leading_number( const WCHAR *str )
++{
++    UINT32 n = 0;
++    if (!str) return 0;
++    while (*str == ' ') str++;
++    while (*str >= '0' && *str <= '9') n = n * 10 + (*str++ - '0');
++    return n;
++}
++
++/* ---- the file ---- */
++
++struct file
++{
++    HANDLE handle;
++    UINT64 size;
++};
++
++static BOOL file_read( struct file *f, UINT64 offset, void *buf, UINT32 len )
++{
++    LARGE_INTEGER pos;
++    DWORD done;
++
++    if (offset >= f->size || len > f->size - offset) return FALSE;
++    pos.QuadPart = offset;
++    return SetFilePointerEx( f->handle, pos, NULL, FILE_BEGIN ) && ReadFile( f->handle, buf, len, &done, NULL ) && done == len;
++}
++
++static BYTE *file_alloc_read( struct file *f, UINT64 offset, UINT32 len )
++{
++    BYTE *buf;
++    if (len > 64 * 1024 * 1024 || !(buf = malloc( len + 2 ))) return NULL;
++    if (!file_read( f, offset, buf, len )) { free( buf ); return NULL; }
++    buf[len] = buf[len + 1] = 0;
++    return buf;
++}
++
++static UINT32 be32( const BYTE *p ) { return (p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3]; }
++static UINT16 be16( const BYTE *p ) { return (p[0] << 8) | p[1]; }
++static UINT64 be64( const BYTE *p ) { return ((UINT64)be32( p ) << 32) | be32( p + 4 ); }
++static UINT32 le32( const BYTE *p ) { return p[0] | (p[1] << 8) | (p[2] << 16) | ((UINT32)p[3] << 24); }
++static UINT16 le16( const BYTE *p ) { return p[0] | (p[1] << 8); }
++static UINT64 le64( const BYTE *p ) { return le32( p ) | ((UINT64)le32( p + 4 ) << 32); }
++
++/* ---- ID3 (MP3) ---- */
++
++static WCHAR *id3_text( const BYTE *data, UINT32 len )
++{
++    if (!len) return NULL;
++    switch (data[0])
++    {
++    case 0: return from_latin1( data + 1, len - 1 );
++    case 1: return from_utf16( data + 1, len - 1, FALSE );
++    case 2: return from_utf16( data + 1, len - 1, TRUE );
++    default: return from_utf8( data + 1, len - 1 );
++    }
++}
++
++static UINT32 syncsafe( const BYTE *p ) { return (p[0] << 21) | (p[1] << 14) | (p[2] << 7) | p[3]; }
++
++/* ID3v2.2 to 2.4 at the start; returns its size */
++static UINT32 read_id3v2( struct file *f, struct media_info *info )
++{
++    BYTE header[10], *tag;
++    UINT32 size, pos, version;
++
++    if (!file_read( f, 0, header, 10 ) || memcmp( header, "ID3", 3 ) || header[3] < 2 || header[3] > 4) return 0;
++    version = header[3];
++    size = syncsafe( header + 6 );
++    if (!(tag = file_alloc_read( f, 10, size ))) return size + 10;
++    for (pos = 0; pos + (version == 2 ? 6 : 10) <= size;)
++    {
++        char id[5] = {0};
++        UINT32 len, hdr = version == 2 ? 6 : 10;
++        WCHAR *text;
++
++        if (!tag[pos]) break;
++        if (version == 2)
++        {
++            memcpy( id, tag + pos, 3 );
++            len = (tag[pos + 3] << 16) | (tag[pos + 4] << 8) | tag[pos + 5];
++        }
++        else
++        {
++            memcpy( id, tag + pos, 4 );
++            len = version == 4 ? syncsafe( tag + pos + 4 ) : be32( tag + pos + 4 );
++        }
++        if (len > size - pos - hdr) break;
++        if (id[0] == 'T' && (text = id3_text( tag + pos + hdr, len )))
++        {
++            if (!strcmp( id, "TIT2" ) || !strcmp( id, "TT2" )) set_text( &info->title, text );
++            else if (!strcmp( id, "TPE1" ) || !strcmp( id, "TP1" )) set_text( &info->artist, text );
++            else if (!strcmp( id, "TALB" ) || !strcmp( id, "TAL" )) set_text( &info->album, text );
++            else if (!strcmp( id, "TPE2" ) || !strcmp( id, "TP2" )) set_text( &info->album_artist, text );
++            else if (!strcmp( id, "TCOM" ) || !strcmp( id, "TCM" )) set_text( &info->composer, text );
++            else if (!strcmp( id, "TPUB" ) || !strcmp( id, "TPB" )) set_text( &info->publisher, text );
++            else if (!strcmp( id, "TIT3" ) || !strcmp( id, "TT3" )) set_text( &info->subtitle, text );
++            else if (!strcmp( id, "TCON" ) || !strcmp( id, "TCO" ))
++            {
++                /* "(17)Rock" or "Rock": the name */
++                WCHAR *name = text;
++                if (*name == '(' && wcschr( name, ')' ) && wcschr( name, ')' )[1]) name = wcschr( name, ')' ) + 1;
++                set_text( &info->genre, wcsdup( name ) );
++                free( text );
++            }
++            else if (!strcmp( id, "TRCK" ) || !strcmp( id, "TRK" ))
++            {
++                if (!info->track) info->track = leading_number( text );
++                free( text );
++            }
++            else if (!strcmp( id, "TYER" ) || !strcmp( id, "TYE" ) || !strcmp( id, "TDRC" ))
++            {
++                if (!info->year) info->year = leading_number( text );
++                free( text );
++            }
++            else if (!strcmp( id, "TLEN" ))
++            {
++                if (!info->duration) info->duration = (UINT64)leading_number( text ) * 10000;
++                free( text );
++            }
++            else free( text );
++        }
++        pos += hdr + len;
++    }
++    free( tag );
++    return size + 10 + (header[5] & 0x10 ? 10 : 0);
++}
++
++static void read_id3v1( struct file *f, struct media_info *info )
++{
++    BYTE tag[128];
++
++    if (f->size < 128 || !file_read( f, f->size - 128, tag, 128 ) || memcmp( tag, "TAG", 3 )) return;
++    set_text( &info->title, from_latin1( tag + 3, 30 ) );
++    set_text( &info->artist, from_latin1( tag + 33, 30 ) );
++    set_text( &info->album, from_latin1( tag + 63, 30 ) );
++    if (!info->year)
++    {
++        WCHAR *year = from_latin1( tag + 93, 4 );
++        info->year = leading_number( year );
++        free( year );
++    }
++    if (!info->track && !tag[125] && tag[126]) info->track = tag[126];
++}
++
++/* MPEG audio frames: the duration from a Xing/Info or VBRI header, else from the first frame's bit rate */
++static void read_mpeg_audio( struct file *f, UINT32 start, struct media_info *info )
++{
++    static const UINT16 rates_v1[3][16] =
++    {
++        { 0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448 },
++        { 0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384 },
++        { 0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320 },
++    };
++    static const UINT16 rates_v2[2][16] =
++    {
++        { 0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256 },
++        { 0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160 },
++    };
++    static const UINT32 sample_rates[4][3] = { { 11025, 12000, 8000 }, { 0 }, { 22050, 24000, 16000 }, { 44100, 48000, 32000 } };
++    BYTE buf[4096];
++    UINT32 i, version, layer, rate, sample_rate, samples, side, frames;
++    UINT64 audio;
++
++    if (!file_read( f, start, buf, min( sizeof(buf), f->size - start ) ) || f->size - start < 64) return;
++    for (i = 0; i + 4 < min( sizeof(buf), f->size - start ); i++)
++        if (buf[i] == 0xff && (buf[i + 1] & 0xe0) == 0xe0 && (buf[i + 1] & 0x18) != 0x08 && (buf[i + 1] & 0x06) &&
++            (buf[i + 2] & 0xf0) != 0xf0 && (buf[i + 2] & 0x0c) != 0x0c) break;
++    if (i + 4 >= min( sizeof(buf), f->size - start )) return;
++    version = (buf[i + 1] >> 3) & 3;   /* 3: MPEG 1, 2: MPEG 2, 0: MPEG 2.5 */
++    layer = 4 - ((buf[i + 1] >> 1) & 3);
++    rate = version == 3 ? rates_v1[layer - 1][buf[i + 2] >> 4] : rates_v2[layer == 1 ? 0 : 1][buf[i + 2] >> 4];
++    sample_rate = sample_rates[version][(buf[i + 2] >> 2) & 3];
++    if (!sample_rate) return;
++    samples = layer == 1 ? 384 : layer == 3 && version != 3 ? 576 : 1152;
++    side = version == 3 ? ((buf[i + 3] >> 6) == 3 ? 17 : 32) : ((buf[i + 3] >> 6) == 3 ? 9 : 17);
++    frames = 0;
++    if (i + 4 + side + 12 < sizeof(buf) && (!memcmp( buf + i + 4 + side, "Xing", 4 ) || !memcmp( buf + i + 4 + side, "Info", 4 )) &&
++        (be32( buf + i + 8 + side ) & 1))
++        frames = be32( buf + i + 12 + side );
++    else if (i + 36 + 18 < sizeof(buf) && !memcmp( buf + i + 36, "VBRI", 4 ))
++        frames = be32( buf + i + 36 + 14 );
++    audio = f->size - start - i;
++    if (frames)
++    {
++        info->duration = (UINT64)frames * samples * 10000000 / sample_rate;
++        if (info->duration) info->bitrate = (UINT32)(audio * 8 * 10000000 / info->duration);
++    }
++    else if (rate)
++    {
++        info->bitrate = rate * 1000;
++        if (!info->duration) info->duration = audio * 8 * 10000000 / info->bitrate;
++    }
++}
++
++/* ---- Vorbis comments (FLAC, Ogg) ---- */
++
++static void vorbis_comments( const BYTE *data, UINT32 len, struct media_info *info )
++{
++    UINT32 pos, count, i, n;
++
++    if (len < 8) return;
++    pos = 4 + le32( data );   /* vendor */
++    if (pos + 4 > len) return;
++    count = le32( data + pos );
++    pos += 4;
++    for (i = 0; i < count && pos + 4 <= len; i++)
++    {
++        const char *eq;
++        WCHAR *value;
++        char key[32];
++        UINT32 key_len;
++
++        n = le32( data + pos );
++        pos += 4;
++        if (n > len - pos) break;
++        if ((eq = memchr( data + pos, '=', n )) && (key_len = eq - (const char *)(data + pos)) < sizeof(key))
++        {
++            memcpy( key, data + pos, key_len );
++            key[key_len] = 0;
++            value = from_utf8( (const BYTE *)eq + 1, n - key_len - 1 );
++            if (!value) ;
++            else if (!_stricmp( key, "TITLE" )) set_text( &info->title, value );
++            else if (!_stricmp( key, "ARTIST" )) set_text( &info->artist, value );
++            else if (!_stricmp( key, "ALBUM" )) set_text( &info->album, value );
++            else if (!_stricmp( key, "ALBUMARTIST" ) || !_stricmp( key, "ALBUM ARTIST" )) set_text( &info->album_artist, value );
++            else if (!_stricmp( key, "GENRE" )) set_text( &info->genre, value );
++            else if (!_stricmp( key, "COMPOSER" )) set_text( &info->composer, value );
++            else if (!_stricmp( key, "PUBLISHER" ) || !_stricmp( key, "LABEL" )) set_text( &info->publisher, value );
++            else if (!_stricmp( key, "TRACKNUMBER" )) { if (!info->track) info->track = leading_number( value ); free( value ); }
++            else if (!_stricmp( key, "DATE" ) || !_stricmp( key, "YEAR" )) { if (!info->year) info->year = leading_number( value ); free( value ); }
++            else free( value );
++        }
++        pos += n;
++    }
++}
++
++static void read_flac( struct file *f, struct media_info *info )
++{
++    BYTE header[4], *block;
++    UINT64 pos = 4;
++    UINT32 len;
++    BOOL last = FALSE;
++
++    while (!last && file_read( f, pos, header, 4 ))
++    {
++        last = header[0] & 0x80;
++        len = (header[1] << 16) | (header[2] << 8) | header[3];
++        if ((header[0] & 0x7f) == 0 && len >= 18 && (block = file_alloc_read( f, pos + 4, 18 )))
++        {
++            UINT32 sample_rate = (block[10] << 12) | (block[11] << 4) | (block[12] >> 4);
++            UINT64 total = ((UINT64)(block[13] & 0x0f) << 32) | be32( block + 14 );
++            if (sample_rate && total) info->duration = total * 10000000 / sample_rate;
++            free( block );
++        }
++        else if ((header[0] & 0x7f) == 4 && (block = file_alloc_read( f, pos + 4, len )))
++        {
++            vorbis_comments( block, len, info );
++            free( block );
++        }
++        pos += 4 + len;
++    }
++    if (info->duration) info->bitrate = (UINT32)(f->size * 8 * 10000000 / info->duration);
++}
++
++/* Ogg: the Vorbis or Opus comment packet in the first pages, the duration from the last page's granule position */
++static void read_ogg( struct file *f, struct media_info *info )
++{
++    BYTE *head, *tail;
++    UINT32 head_len = min( f->size, 65536 ), tail_len = min( f->size, 65536 ), i, rate = 0;
++    BOOL opus = FALSE;
++
++    if (!(head = file_alloc_read( f, 0, head_len ))) return;
++    for (i = 0; i + 16 < head_len; i++)
++    {
++        if (!memcmp( head + i, "\x01vorbis", 7 ) && i + 16 < head_len) rate = le32( head + i + 12 );
++        else if (!memcmp( head + i, "OpusHead", 8 )) { opus = TRUE; rate = 48000; }
++        else if (!memcmp( head + i, "\x03vorbis", 7 )) vorbis_comments( head + i + 7, head_len - i - 7, info );
++        else if (!memcmp( head + i, "OpusTags", 8 )) vorbis_comments( head + i + 8, head_len - i - 8, info );
++    }
++    free( head );
++    if (!rate || !(tail = file_alloc_read( f, f->size - tail_len, tail_len ))) return;
++    for (i = tail_len - 14; i > 0; i--)
++    {
++        if (memcmp( tail + i, "OggS", 4 )) continue;
++        info->duration = (le64( tail + i + 6 ) - (opus ? 312 : 0)) * 10000000 / rate;
++        break;
++    }
++    free( tail );
++    (void)opus;
++}
++
++/* ---- WAV, AVI (RIFF) ---- */
++
++static void read_riff( struct file *f, struct media_info *info, BOOL avi )
++{
++    BYTE chunk[8], *data;
++    UINT64 pos = 12;
++    UINT32 byte_rate = 0, len;
++
++    while (file_read( f, pos, chunk, 8 ))
++    {
++        len = le32( chunk + 4 );
++        if (!memcmp( chunk, "fmt ", 4 ) && (data = file_alloc_read( f, pos + 8, min( len, 16 ) )))
++        {
++            if (len >= 12) byte_rate = le32( data + 8 );
++            free( data );
++        }
++        else if (!memcmp( chunk, "data", 4 ) && byte_rate)
++        {
++            info->duration = (UINT64)min( len, f->size - pos - 8 ) * 10000000 / byte_rate;
++            info->bitrate = byte_rate * 8;
++        }
++        else if (!memcmp( chunk, "LIST", 4 ) && (data = file_alloc_read( f, pos + 8, min( len, 65536 ) )))
++        {
++            UINT32 i, n, sub = min( len, 65536 );
++            if (!memcmp( data, "hdrl", 4 ) && avi && sub >= 4 + 8 + 40 && !memcmp( data + 4, "avih", 4 ))
++            {
++                UINT32 usec = le32( data + 12 ), frames = le32( data + 12 + 16 );
++                info->width = le32( data + 12 + 32 );
++                info->height = le32( data + 12 + 36 );
++                info->duration = (UINT64)usec * frames * 10;
++            }
++            else if (!memcmp( data, "INFO", 4 ))
++            {
++                for (i = 4; i + 8 <= sub; i += 8 + ((n + 1) & ~1))
++                {
++                    n = le32( data + i + 4 );
++                    if (n > sub - i - 8) break;
++                    if (!memcmp( data + i, "INAM", 4 )) set_text( &info->title, from_utf8( data + i + 8, n ) );
++                    else if (!memcmp( data + i, "IART", 4 )) set_text( &info->artist, from_utf8( data + i + 8, n ) );
++                    else if (!memcmp( data + i, "IPRD", 4 )) set_text( &info->album, from_utf8( data + i + 8, n ) );
++                    else if (!memcmp( data + i, "IGNR", 4 )) set_text( &info->genre, from_utf8( data + i + 8, n ) );
++                }
++            }
++            free( data );
++        }
++        pos += 8 + ((UINT64)len + 1) / 2 * 2;
++    }
++    if (avi && info->duration) info->bitrate = (UINT32)(f->size * 8 * 10000000 / info->duration);
++}
++
++/* ---- MP4, M4A, MOV (ISO base media) ---- */
++
++static void mp4_ilst( const BYTE *data, UINT32 len, struct media_info *info )
++{
++    UINT32 pos = 0, size, n;
++
++    while (pos + 8 <= len && (size = be32( data + pos )) >= 8 && size <= len - pos)
++    {
++        const BYTE *box = data + pos;
++        /* each item holds a "data" box: size, "data", type, locale, value */
++        if (size >= 24 && !memcmp( box + 12, "data", 4 ))
++        {
++            const BYTE *value = box + 24;
++            n = be32( box + 8 ) - 16;
++            if (n > size - 24) n = size - 24;
++            if (!memcmp( box + 4, "\xa9nam", 4 )) set_text( &info->title, from_utf8( value, n ) );
++            else if (!memcmp( box + 4, "\xa9" "ART", 4 )) set_text( &info->artist, from_utf8( value, n ) );
++            else if (!memcmp( box + 4, "\xa9" "alb", 4 )) set_text( &info->album, from_utf8( value, n ) );
++            else if (!memcmp( box + 4, "aART", 4 )) set_text( &info->album_artist, from_utf8( value, n ) );
++            else if (!memcmp( box + 4, "\xa9gen", 4 )) set_text( &info->genre, from_utf8( value, n ) );
++            else if (!memcmp( box + 4, "\xa9wrt", 4 )) set_text( &info->composer, from_utf8( value, n ) );
++            else if (!memcmp( box + 4, "\xa9" "day", 4 ))
++            {
++                WCHAR *year = from_utf8( value, n );
++                if (!info->year) info->year = leading_number( year );
++                free( year );
++            }
++            else if (!memcmp( box + 4, "trkn", 4 ) && n >= 4 && !info->track) info->track = be16( value + 2 );
++        }
++        pos += size;
++    }
++}
++
++static void mp4_boxes( struct file *f, UINT64 start, UINT64 end, struct media_info *info, int depth )
++{
++    BYTE header[16], *data;
++    UINT64 pos = start, size;
++    UINT32 hdr;
++
++    while (depth < 8 && pos + 8 <= end && file_read( f, pos, header, 8 ))
++    {
++        size = be32( header );
++        hdr = 8;
++        if (size == 1 && file_read( f, pos + 8, header + 8, 8 )) { size = be64( header + 8 ); hdr = 16; }
++        else if (!size) size = end - pos;
++        if (size < hdr || size > end - pos) break;
++        if (!memcmp( header + 4, "moov", 4 ) || !memcmp( header + 4, "trak", 4 ) || !memcmp( header + 4, "udta", 4 ) ||
++            !memcmp( header + 4, "mdia", 4 ))
++            mp4_boxes( f, pos + hdr, pos + size, info, depth + 1 );
++        else if (!memcmp( header + 4, "meta", 4 ))
++            mp4_boxes( f, pos + hdr + 4, pos + size, info, depth + 1 );   /* a full box: version and flags first */
++        else if (!memcmp( header + 4, "ilst", 4 ) && size < 16 * 1024 * 1024 && (data = file_alloc_read( f, pos + hdr, size - hdr )))
++        {
++            mp4_ilst( data, size - hdr, info );
++            free( data );
++        }
++        else if (!memcmp( header + 4, "mvhd", 4 ) && (data = file_alloc_read( f, pos + hdr, min( size - hdr, 32 ) )))
++        {
++            UINT32 scale;
++            UINT64 duration;
++            if (data[0] == 1) { scale = be32( data + 20 ); duration = be64( data + 24 ); }
++            else { scale = be32( data + 12 ); duration = be32( data + 16 ); }
++            if (scale) info->duration = duration * 10000000 / scale;
++            free( data );
++        }
++        else if (!memcmp( header + 4, "tkhd", 4 ) && (data = file_alloc_read( f, pos + hdr, min( size - hdr, 96 ) )))
++        {
++            UINT32 off = data[0] == 1 ? 88 : 76;   /* width and height, 16.16 fixed point, at the end */
++            if (size - hdr >= off + 8 && be32( data + off ) >> 16 && !info->width)
++            {
++                info->width = be32( data + off ) >> 16;
++                info->height = be32( data + off + 4 ) >> 16;
++            }
++            free( data );
++        }
++        pos += size;
++    }
++}
++
++/* ---- Matroska, WebM (EBML) ---- */
++
++static BOOL ebml_number( struct file *f, UINT64 *pos, UINT64 *value, BOOL keep_marker )
++{
++    BYTE first, rest[7];
++    UINT32 len = 1, i;
++
++    if (!file_read( f, *pos, &first, 1 ) || !first) return FALSE;
++    while (!(first & (0x80 >> (len - 1)))) len++;
++    if (len > 1 && !file_read( f, *pos + 1, rest, len - 1 )) return FALSE;
++    *value = keep_marker ? first : first & (0xff >> len);
++    for (i = 0; i < len - 1; i++) *value = (*value << 8) | rest[i];
++    *pos += len;
++    return TRUE;
++}
++
++static void mkv_elements( struct file *f, UINT64 start, UINT64 end, struct media_info *info, UINT64 *scale, double *duration, int depth )
++{
++    UINT64 pos = start, id, size;
++    BYTE buf[16], *data;
++
++    while (depth < 6 && pos < end && ebml_number( f, &pos, &id, TRUE ) && ebml_number( f, &pos, &size, FALSE ))
++    {
++        if (size > end - pos) size = end - pos;
++        switch (id)
++        {
++        case 0x18538067: /* Segment */
++        case 0x1549a966: /* Info */
++        case 0x1654ae6b: /* Tracks */
++        case 0xae:       /* TrackEntry */
++        case 0xe0:       /* Video */
++            mkv_elements( f, pos, pos + size, info, scale, duration, depth + 1 );
++            break;
++        case 0x2ad7b1:   /* TimecodeScale */
++            if (size <= 8 && file_read( f, pos, buf, size )) { UINT32 i; *scale = 0; for (i = 0; i < size; i++) *scale = (*scale << 8) | buf[i]; }
++            break;
++        case 0x4489:     /* Duration, a float */
++            if (size == 4 && file_read( f, pos, buf, 4 )) { UINT32 v = be32( buf ); float d; memcpy( &d, &v, 4 ); *duration = d; }
++            else if (size == 8 && file_read( f, pos, buf, 8 )) { UINT64 v = be64( buf ); memcpy( duration, &v, 8 ); }
++            break;
++        case 0x7ba9:     /* Title */
++            if (size < 4096 && (data = file_alloc_read( f, pos, size ))) { set_text( &info->title, from_utf8( data, size ) ); free( data ); }
++            break;
++        case 0xb0: case 0xba:   /* PixelWidth, PixelHeight */
++            if (size <= 4 && file_read( f, pos, buf, size ))
++            {
++                UINT32 i, v = 0;
++                for (i = 0; i < size; i++) v = (v << 8) | buf[i];
++                if (id == 0xb0 && !info->width) info->width = v;
++                else if (id == 0xba && !info->height) info->height = v;
++            }
++            break;
++        case 0x1f43b675: /* Cluster: the media, nothing more to read */
++            return;
++        }
++        pos += size;
++    }
++}
++
++/* ---- ASF (WMA, WMV) ---- */
++
++static void read_asf( struct file *f, struct media_info *info )
++{
++    static const BYTE file_props[16] = { 0xa1,0xdc,0xab,0x8c,0x47,0xa9,0xcf,0x11,0x8e,0xe4,0x00,0xc0,0x0c,0x20,0x53,0x65 };
++    static const BYTE content_desc[16] = { 0x33,0x26,0xb2,0x75,0x8e,0x66,0xcf,0x11,0xa6,0xd9,0x00,0xaa,0x00,0x62,0xce,0x6c };
++    static const BYTE stream_props[16] = { 0x91,0x07,0xdc,0xb7,0xb7,0xa9,0xcf,0x11,0x8e,0xe6,0x00,0xc0,0x0c,0x20,0x53,0x65 };
++    static const BYTE video_media[16] = { 0xc0,0xef,0x19,0xbc,0x4d,0x5b,0xcf,0x11,0xa8,0xfd,0x00,0x80,0x5f,0x5c,0x44,0x2b };
++    BYTE header[30], *data;
++    UINT64 pos = 30, size;
++    UINT32 count, i;
++
++    if (!file_read( f, 0, header, 30 )) return;
++    count = le32( header + 24 );
++    for (i = 0; i < count && file_read( f, pos, header, 24 ); i++)
++    {
++        size = le64( header + 16 );
++        if (size < 24 || size > 1024 * 1024) break;
++        if (!(data = file_alloc_read( f, pos + 24, size - 24 ))) break;
++        if (!memcmp( header, file_props, 16 ) && size - 24 >= 80)
++        {
++            UINT64 play = le64( data + 40 ), preroll = le64( data + 56 );
++            info->duration = play > preroll * 10000 ? play - preroll * 10000 : play;
++            info->bitrate = le32( data + 76 );
++        }
++        else if (!memcmp( header, content_desc, 16 ) && size - 24 >= 10)
++        {
++            UINT32 title = le16( data ), author = le16( data + 2 ), off = 10;
++            if (off + title <= size - 24) set_text( &info->title, from_utf16( data + off, title, FALSE ) );
++            off += title;
++            if (off + author <= size - 24) set_text( &info->artist, from_utf16( data + off, author, FALSE ) );
++        }
++        else if (!memcmp( header, stream_props, 16 ) && size - 24 >= 54 + 11 && !memcmp( data, video_media, 16 ) && !info->width)
++        {
++            info->width = le32( data + 54 );
++            info->height = le32( data + 58 );
++        }
++        free( data );
++        pos += size;
++    }
++}
++
++/* ---- pictures ---- */
++
++static void exif_ifd( const BYTE *tiff, UINT32 len, UINT32 off, BOOL le, struct media_info *info, int depth )
++{
++    UINT32 count, i;
++
++    if (depth > 2 || off + 2 > len) return;
++    count = le ? le16( tiff + off ) : be16( tiff + off );
++    for (i = 0; i < count && off + 2 + i * 12 + 12 <= len; i++)
++    {
++        const BYTE *e = tiff + off + 2 + i * 12;
++        UINT16 tag = le ? le16( e ) : be16( e ), type = le ? le16( e + 2 ) : be16( e + 2 );
++        UINT32 n = le ? le32( e + 4 ) : be32( e + 4 ), value = le ? le32( e + 8 ) : be32( e + 8 );
++        const BYTE *str = n > 4 ? (value + n <= len ? tiff + value : NULL) : e + 8;
++
++        if (tag == 0x8769) exif_ifd( tiff, len, value, le, info, depth + 1 );   /* the Exif IFD */
++        else if (tag == 0x112 && type == 3) info->orientation = le ? le16( e + 8 ) : be16( e + 8 );
++        else if (type == 2 && str && (tag == 0x10f || tag == 0x110))
++            set_text( tag == 0x10f ? &info->camera_make : &info->camera_model, from_utf8( str, n ) );
++        else if (type == 2 && str && (tag == 0x9003 || tag == 0x132) && n >= 19 && !info->date_taken)
++        {
++            /* "YYYY:MM:DD HH:MM:SS", local time */
++            SYSTEMTIME st = {0};
++            FILETIME local, utc;
++            char buf[20];
++            memcpy( buf, str, 19 );
++            buf[19] = 0;
++            if (sscanf( buf, "%hu:%hu:%hu %hu:%hu:%hu", &st.wYear, &st.wMonth, &st.wDay, &st.wHour, &st.wMinute, &st.wSecond ) == 6 &&
++                SystemTimeToFileTime( &st, &local ) && LocalFileTimeToFileTime( &local, &utc ))
++                info->date_taken = ((INT64)utc.dwHighDateTime << 32) | utc.dwLowDateTime;
++        }
++    }
++}
++
++static void read_jpeg( struct file *f, struct media_info *info )
++{
++    BYTE marker[4], *data;
++    UINT64 pos = 2;
++    UINT32 len;
++
++    while (file_read( f, pos, marker, 4 ) && marker[0] == 0xff)
++    {
++        len = be16( marker + 2 );
++        if (marker[1] == 0xe1 && len > 8 && (data = file_alloc_read( f, pos + 4, len - 2 )))
++        {
++            if (!memcmp( data, "Exif\0\0", 6 ) && len - 2 >= 14)
++            {
++                const BYTE *tiff = data + 6;
++                BOOL le = tiff[0] == 'I';
++                exif_ifd( tiff, len - 8, le ? le32( tiff + 4 ) : be32( tiff + 4 ), le, info, 0 );
++            }
++            free( data );
++        }
++        else if (marker[1] >= 0xc0 && marker[1] <= 0xcf && marker[1] != 0xc4 && marker[1] != 0xc8 && marker[1] != 0xcc &&
++                 (data = file_alloc_read( f, pos + 4, 5 )))
++        {
++            info->height = be16( data + 1 );
++            info->width = be16( data + 3 );
++            free( data );
++            break;
++        }
++        if (marker[1] == 0xda) break;
++        pos += 2 + len;
++    }
++}
++
++static void read_picture( struct file *f, const BYTE *head, UINT32 len, struct media_info *info )
++{
++    if (len >= 24 && !memcmp( head, "\x89PNG", 4 )) { info->width = be32( head + 16 ); info->height = be32( head + 20 ); }
++    else if (len >= 10 && !memcmp( head, "GIF8", 4 )) { info->width = le16( head + 6 ); info->height = le16( head + 8 ); }
++    else if (len >= 26 && !memcmp( head, "BM", 2 )) { info->width = le32( head + 18 ); info->height = abs( (INT32)le32( head + 22 ) ); }
++    else if (len >= 2 && head[0] == 0xff && head[1] == 0xd8) read_jpeg( f, info );
++}
++
++/* ---- all of it ---- */
++
++static void read_media( const WCHAR *path, struct media_info *info )
++{
++    struct file f;
++    LARGE_INTEGER size;
++    BYTE head[64] = {0};
++    UINT32 len;
++
++    memset( info, 0, sizeof(*info) );
++    f.handle = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL );
++    if (f.handle == INVALID_HANDLE_VALUE) return;
++    if (!GetFileSizeEx( f.handle, &size )) size.QuadPart = 0;
++    f.size = size.QuadPart;
++    len = min( f.size, sizeof(head) );
++    if (len && file_read( &f, 0, head, len ))
++    {
++        if (!memcmp( head, "ID3", 3 ))
++        {
++            UINT32 start = read_id3v2( &f, info );
++            read_mpeg_audio( &f, start, info );
++            read_id3v1( &f, info );
++        }
++        else if (!memcmp( head, "fLaC", 4 )) read_flac( &f, info );
++        else if (!memcmp( head, "OggS", 4 )) read_ogg( &f, info );
++        else if (len >= 12 && !memcmp( head, "RIFF", 4 ) && !memcmp( head + 8, "WAVE", 4 )) read_riff( &f, info, FALSE );
++        else if (len >= 12 && !memcmp( head, "RIFF", 4 ) && !memcmp( head + 8, "AVI ", 4 )) read_riff( &f, info, TRUE );
++        else if (len >= 8 && !memcmp( head + 4, "ftyp", 4 )) mp4_boxes( &f, 0, f.size, info, 0 );
++        else if (!memcmp( head, "\x1a\x45\xdf\xa3", 4 ))
++        {
++            UINT64 scale = 1000000;
++            double duration = 0;
++            mkv_elements( &f, 0, f.size, info, &scale, &duration, 0 );
++            info->duration = (UINT64)(duration * scale / 100);
++        }
++        else if (len >= 16 && !memcmp( head, "\x30\x26\xb2\x75\x8e\x66\xcf\x11", 8 )) read_asf( &f, info );
++        else if (head[0] == 0xff && (head[1] & 0xe0) == 0xe0 && head[1] != 0xd8)
++        {
++            read_mpeg_audio( &f, 0, info );
++            read_id3v1( &f, info );
++        }
++        else read_picture( &f, head, len, info );
++    }
++    CloseHandle( f.handle );
++    TRACE( "%s: title %s, artist %s, album %s, duration %I64u, %ux%u.\n", debugstr_w(path), debugstr_w(info->title),
++           debugstr_w(info->artist), debugstr_w(info->album), info->duration, info->width, info->height );
++}
++
++/* ---- the properties objects ---- */
++
++static void put_string( IInspectable *props, const WCHAR *name, const WCHAR *value )
++{
++    HSTRING str;
++    if (!value || FAILED(WindowsCreateString( value, wcslen( value ), &str ))) return;
++    file_properties_set_string( props, name, str );
++    WindowsDeleteString( str );
++}
++
++/* IVector<String> properties (Genre, Composers, Keywords, ...): a list with the value, or an empty one */
++static void put_list( IInspectable *props, const WCHAR *name, const WCHAR *value )
++{
++    struct string_vector *vector;
++    HSTRING str;
++
++    if (FAILED(string_vector_create( &vector ))) return;
++    if (value && SUCCEEDED(WindowsCreateString( value, wcslen( value ), &str )))
++    {
++        IVector_HSTRING_Append( &vector->IVector_HSTRING_iface, str );
++        WindowsDeleteString( str );
++    }
++    file_properties_set_object( props, name, (IInspectable *)&vector->IVector_HSTRING_iface );
++    IVector_HSTRING_Release( &vector->IVector_HSTRING_iface );
++}
++
++static IInspectable *music_properties( const struct media_info *info )
++{
++    IInspectable *props = file_properties_create( L"Windows.Storage.FileProperties.MusicProperties" );
++
++    if (!props) return NULL;
++    put_string( props, L"Title", info->title );
++    put_string( props, L"Artist", info->artist );
++    put_string( props, L"Album", info->album );
++    put_string( props, L"AlbumArtist", info->album_artist );
++    put_string( props, L"Subtitle", info->subtitle );
++    put_string( props, L"Publisher", info->publisher );
++    put_list( props, L"Genre", info->genre );
++    put_list( props, L"Composers", info->composer );
++    put_list( props, L"Conductors", NULL );
++    put_list( props, L"Producers", NULL );
++    put_list( props, L"Writers", NULL );
++    file_properties_set_value( props, L"TrackNumber", &info->track, sizeof(info->track) );
++    file_properties_set_value( props, L"Year", &info->year, sizeof(info->year) );
++    file_properties_set_value( props, L"Bitrate", &info->bitrate, sizeof(info->bitrate) );
++    file_properties_set_value( props, L"Duration", &info->duration, sizeof(info->duration) );
++    return props;
++}
++
++static IInspectable *video_properties( const struct media_info *info )
++{
++    IInspectable *props = file_properties_create( L"Windows.Storage.FileProperties.VideoProperties" );
++    UINT32 orientation = 0;   /* VideoOrientation_Normal */
++
++    if (!props) return NULL;
++    put_string( props, L"Title", info->title );
++    put_string( props, L"Subtitle", info->subtitle );
++    put_string( props, L"Publisher", info->publisher );
++    put_list( props, L"Keywords", NULL );
++    put_list( props, L"Producers", NULL );
++    put_list( props, L"Writers", NULL );
++    put_list( props, L"Directors", info->artist );
++    file_properties_set_value( props, L"Width", &info->width, sizeof(info->width) );
++    file_properties_set_value( props, L"Height", &info->height, sizeof(info->height) );
++    file_properties_set_value( props, L"Year", &info->year, sizeof(info->year) );
++    file_properties_set_value( props, L"Bitrate", &info->bitrate, sizeof(info->bitrate) );
++    file_properties_set_value( props, L"Duration", &info->duration, sizeof(info->duration) );
++    file_properties_set_value( props, L"Orientation", &orientation, sizeof(orientation) );
++    return props;
++}
++
++static IInspectable *image_properties( const struct media_info *info )
++{
++    IInspectable *props = file_properties_create( L"Windows.Storage.FileProperties.ImageProperties" );
++    UINT32 orientation = info->orientation ? info->orientation : 1;   /* PhotoOrientation_Normal */
++
++    if (!props) return NULL;
++    put_string( props, L"Title", info->title );
++    put_string( props, L"CameraManufacturer", info->camera_make );
++    put_string( props, L"CameraModel", info->camera_model );
++    put_list( props, L"Keywords", NULL );
++    put_list( props, L"PeopleNames", NULL );
++    file_properties_set_value( props, L"Width", &info->width, sizeof(info->width) );
++    file_properties_set_value( props, L"Height", &info->height, sizeof(info->height) );
++    file_properties_set_value( props, L"Orientation", &orientation, sizeof(orientation) );
++    file_properties_set_value( props, L"DateTaken", &info->date_taken, sizeof(info->date_taken) );
++    return props;
++}
++
++static IInspectable *document_properties( const struct media_info *info )
++{
++    IInspectable *props = file_properties_create( L"Windows.Storage.FileProperties.DocumentProperties" );
++
++    if (!props) return NULL;
++    put_string( props, L"Title", info->title );
++    put_string( props, L"Comment", info->comment );
++    put_list( props, L"Author", info->artist );
++    put_list( props, L"Keywords", NULL );
++    return props;
++}
++
++/* the completed operation of GetMusicPropertiesAsync, GetVideoPropertiesAsync, ... for a file */
++HRESULT media_properties_operation( const WCHAR *path, int kind, void **operation )
++{
++    static const GUID *const op_iids[] =
++    {
++        &IID___FIAsyncOperation_1_Windows__CStorage__CFileProperties__CMusicProperties,
++        &IID___FIAsyncOperation_1_Windows__CStorage__CFileProperties__CVideoProperties,
++        &IID___FIAsyncOperation_1_Windows__CStorage__CFileProperties__CImageProperties,
++        &IID___FIAsyncOperation_1_Windows__CStorage__CFileProperties__CDocumentProperties,
++    };
++    static const GUID *const iids[] =
++    {
++        &IID_IMusicProperties, &IID_IVideoProperties, &IID_IImageProperties, &IID_IDocumentProperties,
++    };
++    IInspectable *props = NULL, *iface = NULL;
++    struct media_info info;
++    HRESULT hr;
++
++    if (kind < MEDIA_MUSIC || kind > MEDIA_DOCUMENT) return E_INVALIDARG;
++    read_media( path, &info );
++    switch (kind)
++    {
++    case MEDIA_MUSIC: props = music_properties( &info ); break;
++    case MEDIA_VIDEO: props = video_properties( &info ); break;
++    case MEDIA_IMAGE: props = image_properties( &info ); break;
++    case MEDIA_DOCUMENT: props = document_properties( &info ); break;
++    }
++    info_free( &info );
++    if (!props) return E_OUTOFMEMORY;
++    hr = IInspectable_QueryInterface( props, iids[kind], (void **)&iface );
++    IInspectable_Release( props );
++    if (FAILED(hr)) return hr;
++    hr = storage_operation_create( op_iids[kind], S_OK, (IUnknown *)iface, operation );
++    IInspectable_Release( iface );
++    return hr;
++}
++
++/* ---- StorageItemExtraProperties.RetrievePropertiesAsync's System.* properties ---- */
++
++struct media_values
++{
++    struct media_info info;
++    const WCHAR *path;
++    IPropertyValueStatics *statics;
++};
++
++static IInspectable *box_string( IPropertyValueStatics *statics, const WCHAR *value )
++{
++    IInspectable *boxed = NULL;
++    HSTRING str;
++
++    if (!value || FAILED(WindowsCreateString( value, wcslen( value ), &str ))) return NULL;
++    IPropertyValueStatics_CreateString( statics, str, &boxed );
++    WindowsDeleteString( str );
++    return boxed;
++}
++
++/* the property system's multi-value strings (System.Music.Artist, Genre, Composer): a String[] of one */
++static IInspectable *box_strings( IPropertyValueStatics *statics, const WCHAR *value )
++{
++    IInspectable *boxed = NULL;
++    HSTRING str;
++
++    if (!value || FAILED(WindowsCreateString( value, wcslen( value ), &str ))) return NULL;
++    IPropertyValueStatics_CreateStringArray( statics, 1, &str, &boxed );
++    WindowsDeleteString( str );
++    return boxed;
++}
++
++static IInspectable *box_uint32( IPropertyValueStatics *statics, UINT32 value )
++{
++    IInspectable *boxed = NULL;
++    if (value) IPropertyValueStatics_CreateUInt32( statics, value, &boxed );
++    return boxed;
++}
++
++/* the value of one of the media properties of the property system for the file, or NULL if it has none (Windows
++ * leaves those out of the map) */
++static IInspectable *media_value( struct media_values *values, const WCHAR *name )
++{
++    IPropertyValueStatics *statics = values->statics;
++    const struct media_info *info = &values->info;
++    IInspectable *boxed = NULL;
++
++    if (!wcsicmp( name, L"System.Title" )) return box_string( statics, info->title );
++    if (!wcsicmp( name, L"System.Music.AlbumTitle" )) return box_string( statics, info->album );
++    if (!wcsicmp( name, L"System.Music.AlbumArtist" )) return box_string( statics, info->album_artist );
++    if (!wcsicmp( name, L"System.Music.Artist" ) || !wcsicmp( name, L"System.Author" ))
++        return box_strings( statics, info->artist );
++    if (!wcsicmp( name, L"System.Music.DisplayArtist" ))
++        return box_string( statics, info->album_artist ? info->album_artist : info->artist );
++    if (!wcsicmp( name, L"System.Music.Genre" )) return box_strings( statics, info->genre );
++    if (!wcsicmp( name, L"System.Music.Composer" )) return box_strings( statics, info->composer );
++    if (!wcsicmp( name, L"System.Media.Publisher" )) return box_string( statics, info->publisher );
++    if (!wcsicmp( name, L"System.Media.SubTitle" )) return box_string( statics, info->subtitle );
++    if (!wcsicmp( name, L"System.Comment" )) return box_string( statics, info->comment );
++    if (!wcsicmp( name, L"System.Music.TrackNumber" )) return box_uint32( statics, info->track );
++    if (!wcsicmp( name, L"System.Media.Year" )) return box_uint32( statics, info->year );
++    if (!wcsicmp( name, L"System.Audio.EncodingBitrate" ) || !wcsicmp( name, L"System.Video.EncodingBitrate" ) ||
++        !wcsicmp( name, L"System.Video.TotalBitrate" ))
++        return box_uint32( statics, info->bitrate );
++    if (!wcsicmp( name, L"System.Video.FrameWidth" ) || !wcsicmp( name, L"System.Image.HorizontalSize" ))
++        return box_uint32( statics, info->width );
++    if (!wcsicmp( name, L"System.Video.FrameHeight" ) || !wcsicmp( name, L"System.Image.VerticalSize" ))
++        return box_uint32( statics, info->height );
++    if (!wcsicmp( name, L"System.Image.Dimensions" ) && info->width && info->height)
++    {
++        WCHAR buf[48];
++        swprintf( buf, ARRAY_SIZE(buf), L"%u x %u", info->width, info->height );
++        return box_string( statics, buf );
++    }
++    if (!wcsicmp( name, L"System.Photo.CameraManufacturer" )) return box_string( statics, info->camera_make );
++    if (!wcsicmp( name, L"System.Photo.CameraModel" )) return box_string( statics, info->camera_model );
++    if (!wcsicmp( name, L"System.Photo.Orientation" ) && info->orientation)
++    {
++        IPropertyValueStatics_CreateUInt16( statics, info->orientation, &boxed );
++        return boxed;
++    }
++    if (!wcsicmp( name, L"System.Photo.DateTaken" ) && info->date_taken)
++    {
++        DateTime date = { info->date_taken };
++        IPropertyValueStatics_CreateDateTime( statics, date, &boxed );
++        return boxed;
++    }
++    if (!wcsicmp( name, L"System.Media.Duration" ) && info->duration)
++    {
++        IPropertyValueStatics_CreateUInt64( statics, info->duration, &boxed );
++        return boxed;
++    }
++    /* the file's extension, as the property system gives it (".mp3") */
++    if (!wcsicmp( name, L"System.ItemType" ) || !wcsicmp( name, L"System.FileExtension" ))
++    {
++        const WCHAR *dot = wcsrchr( values->path, '.' ), *slash = wcsrchr( values->path, '\\' );
++        return dot && (!slash || dot > slash) ? box_string( statics, dot ) : NULL;
++    }
++    return NULL;
++}
++
++/* puts the media properties among names into the map; FALSE for the names it doesn't know, for the caller to try */
++BOOL media_properties_put( const WCHAR *path, const WCHAR *name, IMap_HSTRING_IInspectable *map, void **cache )
++{
++    static const WCHAR *const prefixes[] =
++    {
++        L"System.Title", L"System.Music.", L"System.Media.", L"System.Audio.", L"System.Video.", L"System.Image.",
++        L"System.Photo.", L"System.Comment", L"System.Author", L"System.ItemType", L"System.FileExtension",
++    };
++    struct media_values *values = *cache;
++    IInspectable *boxed;
++    boolean replaced;
++    HSTRING key;
++    UINT32 i;
++
++    for (i = 0; i < ARRAY_SIZE(prefixes); i++) if (!wcsnicmp( name, prefixes[i], wcslen( prefixes[i] ) )) break;
++    if (i == ARRAY_SIZE(prefixes)) return FALSE;
++    if (!values)
++    {
++        HSTRING_HEADER header;
++        HSTRING class_name;
++
++        if (!(values = calloc( 1, sizeof(*values) ))) return TRUE;
++        values->path = path;
++        WindowsCreateStringReference( L"Windows.Foundation.PropertyValue", 32, &header, &class_name );
++        RoGetActivationFactory( class_name, &IID_IPropertyValueStatics, (void **)&values->statics );
++        read_media( path, &values->info );
++        *cache = values;
++    }
++    if (!values->statics || !(boxed = media_value( values, name ))) return TRUE;
++    if (SUCCEEDED(WindowsCreateString( name, wcslen( name ), &key )))
++    {
++        IMap_HSTRING_IInspectable_Insert( map, key, boxed, &replaced );
++        WindowsDeleteString( key );
++    }
++    IInspectable_Release( boxed );
++    return TRUE;
++}
++
++void media_properties_done( void *cache )
++{
++    struct media_values *values = cache;
++
++    if (!values) return;
++    info_free( &values->info );
++    if (values->statics) IPropertyValueStatics_Release( values->statics );
++    free( values );
++}
+diff --git a/dlls/windows.storage.applicationdata/basicprops_gen.c b/dlls/windows.storage.applicationdata/basicprops_gen.c
+--- a/dlls/windows.storage.applicationdata/basicprops_gen.c
++++ b/dlls/windows.storage.applicationdata/basicprops_gen.c
+@@ -1,5 +1,5 @@
+ /* Generated by scripts/winrt-bag-gen.py from Windows metadata: do not edit, run the script again.
+- * Windows.Storage.FileProperties.BasicProperties */
++ * --channel=data Windows.Storage.FileProperties.BasicProperties Windows.Storage.FileProperties.MusicProperties Windows.Storage.FileProperties.VideoProperties Windows.Storage.FileProperties.ImageProperties Windows.Storage.FileProperties.DocumentProperties */
+ 
+ #include <stdarg.h>
+ #include "windef.h"
+@@ -19,7 +19,11 @@
+ 
+ static const GUID IID_bag_IAsyncAction = {0x5a648006,0x843a,0x4da9,{0x86,0x5b,0x9d,0x26,0xe5,0xdf,0xad,0x7b}};
+ static const GUID IID_bag_Windows_Storage_FileProperties_IBasicProperties = {0xd05d55db,0x785e,0x4a66,{0xbe,0x02,0x9b,0xee,0xc5,0x8a,0xea,0x81}};
++static const GUID IID_bag_Windows_Storage_FileProperties_IDocumentProperties = {0x7eab19bc,0x1821,0x4923,{0xb4,0xa9,0x0a,0xea,0x40,0x4d,0x00,0x70}};
++static const GUID IID_bag_Windows_Storage_FileProperties_IImageProperties = {0x523c9424,0xfcff,0x4275,{0xaf,0xee,0xec,0xdb,0x9a,0xb4,0x79,0x73}};
++static const GUID IID_bag_Windows_Storage_FileProperties_IMusicProperties = {0xbc8aab62,0x66ec,0x419a,{0xbc,0x5d,0xca,0x65,0xa4,0xcb,0x46,0xda}};
+ static const GUID IID_bag_Windows_Storage_FileProperties_IStorageItemExtraProperties = {0xc54361b2,0x54cd,0x432b,{0xbd,0xbc,0x4b,0x19,0xc4,0xb4,0x70,0xd7}};
++static const GUID IID_bag_Windows_Storage_FileProperties_IVideoProperties = {0x719ae507,0x68de,0x4db8,{0x97,0xde,0x49,0x99,0x8c,0x05,0x9f,0x2f}};
+ static const GUID IID_bag_p_127e39c7_07c1_58e5_b48e_3a4729839fec = {0x127e39c7,0x07c1,0x58e5,{0xb4,0x8e,0x3a,0x47,0x29,0x83,0x9f,0xec}};
+ 
+ /* a new object of a class, as one of its interfaces */
+@@ -31,6 +35,10 @@
+ }
+ 
+ static const struct bag_class bag_class_Windows_Storage_FileProperties_BasicProperties;
++static const struct bag_class bag_class_Windows_Storage_FileProperties_MusicProperties;
++static const struct bag_class bag_class_Windows_Storage_FileProperties_VideoProperties;
++static const struct bag_class bag_class_Windows_Storage_FileProperties_ImageProperties;
++static const struct bag_class bag_class_Windows_Storage_FileProperties_DocumentProperties;
+ 
+ static HRESULT WINAPI bag_Windows_Storage_FileProperties_BasicProperties_IBasicProperties_get_Size( void *iface, UINT64 *value )
+ {
+@@ -87,9 +95,586 @@
+ static const struct bag_class *const bag_autos_Windows_Storage_FileProperties_BasicProperties[] = { NULL, NULL, NULL };
+ static const struct bag_class bag_class_Windows_Storage_FileProperties_BasicProperties = { L"Windows.Storage.FileProperties.BasicProperties", 2, bag_iids_Windows_Storage_FileProperties_BasicProperties, bag_vtbls_Windows_Storage_FileProperties_BasicProperties, 3, bag_names_Windows_Storage_FileProperties_BasicProperties, bag_kinds_Windows_Storage_FileProperties_BasicProperties, bag_autos_Windows_Storage_FileProperties_BasicProperties, FALSE, NULL, NULL, NULL };
+ 
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_get_Album( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 0, value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_put_Album( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 0, value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_get_Artist( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 1, value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_put_Artist( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 1, value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_get_Genre( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_object( iface, 2, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_get_TrackNumber( void *iface, UINT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 3, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_put_TrackNumber( void *iface, UINT32 value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_value( iface, 3, &value, sizeof(value) );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_get_Title( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 4, value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_put_Title( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 4, value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_get_Rating( void *iface, UINT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 5, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_put_Rating( void *iface, UINT32 value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_value( iface, 5, &value, sizeof(value) );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_get_Duration( void *iface, bag_struct8_8 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 6, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_get_Bitrate( void *iface, UINT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 7, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_get_AlbumArtist( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 8, value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_put_AlbumArtist( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 8, value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_get_Composers( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_object( iface, 9, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_get_Conductors( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_object( iface, 10, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_get_Subtitle( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 11, value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_put_Subtitle( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 11, value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_get_Producers( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_object( iface, 12, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_get_Publisher( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 13, value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_put_Publisher( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 13, value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_get_Writers( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_object( iface, 14, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_get_Year( void *iface, UINT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 15, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_put_Year( void *iface, UINT32 value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_value( iface, 15, &value, sizeof(value) );
++}
++/* implements Windows.Storage.FileProperties.IMusicProperties */
++static const void *const bag_vtbl_Windows_Storage_FileProperties_MusicProperties_Windows_Storage_FileProperties_IMusicProperties[] =
++{
++    BAG_HEAD,
++    bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_get_Album,
++    bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_put_Album,
++    bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_get_Artist,
++    bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_put_Artist,
++    bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_get_Genre,
++    bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_get_TrackNumber,
++    bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_put_TrackNumber,
++    bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_get_Title,
++    bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_put_Title,
++    bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_get_Rating,
++    bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_put_Rating,
++    bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_get_Duration,
++    bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_get_Bitrate,
++    bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_get_AlbumArtist,
++    bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_put_AlbumArtist,
++    bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_get_Composers,
++    bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_get_Conductors,
++    bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_get_Subtitle,
++    bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_put_Subtitle,
++    bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_get_Producers,
++    bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_get_Publisher,
++    bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_put_Publisher,
++    bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_get_Writers,
++    bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_get_Year,
++    bag_Windows_Storage_FileProperties_MusicProperties_IMusicProperties_put_Year,
++};
++
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_MusicProperties_IStorageItemExtraProperties_RetrievePropertiesAsync( void *iface, IInspectable * propertiesToRetrieve, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_async_new( &IID_bag_p_127e39c7_07c1_58e5_b48e_3a4729839fec, BAG_RESULT_OBJECT, NULL, NULL, 0, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_MusicProperties_IStorageItemExtraProperties_SavePropertiesAsync( void *iface, IInspectable * propertiesToSave, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_async_new( &IID_bag_IAsyncAction, BAG_RESULT_NONE, NULL, NULL, 0, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_MusicProperties_IStorageItemExtraProperties_SavePropertiesAsyncOverloadDefault( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_async_new( &IID_bag_IAsyncAction, BAG_RESULT_NONE, NULL, NULL, 0, (void **)value );
++}
++/* implements Windows.Storage.FileProperties.IStorageItemExtraProperties */
++static const void *const bag_vtbl_Windows_Storage_FileProperties_MusicProperties_Windows_Storage_FileProperties_IStorageItemExtraProperties[] =
++{
++    BAG_HEAD,
++    bag_Windows_Storage_FileProperties_MusicProperties_IStorageItemExtraProperties_RetrievePropertiesAsync,
++    bag_Windows_Storage_FileProperties_MusicProperties_IStorageItemExtraProperties_SavePropertiesAsync,
++    bag_Windows_Storage_FileProperties_MusicProperties_IStorageItemExtraProperties_SavePropertiesAsyncOverloadDefault,
++};
++
++static const GUID *const bag_iids_Windows_Storage_FileProperties_MusicProperties[] = { &IID_bag_Windows_Storage_FileProperties_IMusicProperties, &IID_bag_Windows_Storage_FileProperties_IStorageItemExtraProperties };
++static const void *const *const bag_vtbls_Windows_Storage_FileProperties_MusicProperties[] = { bag_vtbl_Windows_Storage_FileProperties_MusicProperties_Windows_Storage_FileProperties_IMusicProperties, bag_vtbl_Windows_Storage_FileProperties_MusicProperties_Windows_Storage_FileProperties_IStorageItemExtraProperties };
++static const WCHAR *const bag_names_Windows_Storage_FileProperties_MusicProperties[] = { L"Album", L"Artist", L"Genre", L"TrackNumber", L"Title", L"Rating", L"Duration", L"Bitrate", L"AlbumArtist", L"Composers", L"Conductors", L"Subtitle", L"Producers", L"Publisher", L"Writers", L"Year", NULL };
++static const BYTE bag_kinds_Windows_Storage_FileProperties_MusicProperties[] = { BAG_STRING, BAG_STRING, BAG_OBJECT, BAG_VALUE, BAG_STRING, BAG_VALUE, BAG_VALUE, BAG_VALUE, BAG_STRING, BAG_OBJECT, BAG_OBJECT, BAG_STRING, BAG_OBJECT, BAG_STRING, BAG_OBJECT, BAG_VALUE };
++static const struct bag_class *const bag_autos_Windows_Storage_FileProperties_MusicProperties[] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
++static const struct bag_class bag_class_Windows_Storage_FileProperties_MusicProperties = { L"Windows.Storage.FileProperties.MusicProperties", 2, bag_iids_Windows_Storage_FileProperties_MusicProperties, bag_vtbls_Windows_Storage_FileProperties_MusicProperties, 16, bag_names_Windows_Storage_FileProperties_MusicProperties, bag_kinds_Windows_Storage_FileProperties_MusicProperties, bag_autos_Windows_Storage_FileProperties_MusicProperties, FALSE, NULL, NULL, NULL };
++
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_VideoProperties_IVideoProperties_get_Rating( void *iface, UINT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 0, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_VideoProperties_IVideoProperties_put_Rating( void *iface, UINT32 value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_value( iface, 0, &value, sizeof(value) );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_VideoProperties_IVideoProperties_get_Keywords( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_object( iface, 1, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_VideoProperties_IVideoProperties_get_Width( void *iface, UINT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 2, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_VideoProperties_IVideoProperties_get_Height( void *iface, UINT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 3, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_VideoProperties_IVideoProperties_get_Duration( void *iface, bag_struct8_8 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 4, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_VideoProperties_IVideoProperties_get_Latitude( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_object( iface, 5, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_VideoProperties_IVideoProperties_get_Longitude( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_object( iface, 6, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_VideoProperties_IVideoProperties_get_Title( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 7, value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_VideoProperties_IVideoProperties_put_Title( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 7, value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_VideoProperties_IVideoProperties_get_Subtitle( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 8, value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_VideoProperties_IVideoProperties_put_Subtitle( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 8, value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_VideoProperties_IVideoProperties_get_Producers( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_object( iface, 9, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_VideoProperties_IVideoProperties_get_Publisher( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 10, value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_VideoProperties_IVideoProperties_put_Publisher( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 10, value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_VideoProperties_IVideoProperties_get_Writers( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_object( iface, 11, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_VideoProperties_IVideoProperties_get_Year( void *iface, UINT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 12, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_VideoProperties_IVideoProperties_put_Year( void *iface, UINT32 value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_value( iface, 12, &value, sizeof(value) );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_VideoProperties_IVideoProperties_get_Bitrate( void *iface, UINT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 13, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_VideoProperties_IVideoProperties_get_Directors( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_object( iface, 14, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_VideoProperties_IVideoProperties_get_Orientation( void *iface, INT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 15, value, sizeof(*value) );
++}
++/* implements Windows.Storage.FileProperties.IVideoProperties */
++static const void *const bag_vtbl_Windows_Storage_FileProperties_VideoProperties_Windows_Storage_FileProperties_IVideoProperties[] =
++{
++    BAG_HEAD,
++    bag_Windows_Storage_FileProperties_VideoProperties_IVideoProperties_get_Rating,
++    bag_Windows_Storage_FileProperties_VideoProperties_IVideoProperties_put_Rating,
++    bag_Windows_Storage_FileProperties_VideoProperties_IVideoProperties_get_Keywords,
++    bag_Windows_Storage_FileProperties_VideoProperties_IVideoProperties_get_Width,
++    bag_Windows_Storage_FileProperties_VideoProperties_IVideoProperties_get_Height,
++    bag_Windows_Storage_FileProperties_VideoProperties_IVideoProperties_get_Duration,
++    bag_Windows_Storage_FileProperties_VideoProperties_IVideoProperties_get_Latitude,
++    bag_Windows_Storage_FileProperties_VideoProperties_IVideoProperties_get_Longitude,
++    bag_Windows_Storage_FileProperties_VideoProperties_IVideoProperties_get_Title,
++    bag_Windows_Storage_FileProperties_VideoProperties_IVideoProperties_put_Title,
++    bag_Windows_Storage_FileProperties_VideoProperties_IVideoProperties_get_Subtitle,
++    bag_Windows_Storage_FileProperties_VideoProperties_IVideoProperties_put_Subtitle,
++    bag_Windows_Storage_FileProperties_VideoProperties_IVideoProperties_get_Producers,
++    bag_Windows_Storage_FileProperties_VideoProperties_IVideoProperties_get_Publisher,
++    bag_Windows_Storage_FileProperties_VideoProperties_IVideoProperties_put_Publisher,
++    bag_Windows_Storage_FileProperties_VideoProperties_IVideoProperties_get_Writers,
++    bag_Windows_Storage_FileProperties_VideoProperties_IVideoProperties_get_Year,
++    bag_Windows_Storage_FileProperties_VideoProperties_IVideoProperties_put_Year,
++    bag_Windows_Storage_FileProperties_VideoProperties_IVideoProperties_get_Bitrate,
++    bag_Windows_Storage_FileProperties_VideoProperties_IVideoProperties_get_Directors,
++    bag_Windows_Storage_FileProperties_VideoProperties_IVideoProperties_get_Orientation,
++};
++
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_VideoProperties_IStorageItemExtraProperties_RetrievePropertiesAsync( void *iface, IInspectable * propertiesToRetrieve, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_async_new( &IID_bag_p_127e39c7_07c1_58e5_b48e_3a4729839fec, BAG_RESULT_OBJECT, NULL, NULL, 0, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_VideoProperties_IStorageItemExtraProperties_SavePropertiesAsync( void *iface, IInspectable * propertiesToSave, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_async_new( &IID_bag_IAsyncAction, BAG_RESULT_NONE, NULL, NULL, 0, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_VideoProperties_IStorageItemExtraProperties_SavePropertiesAsyncOverloadDefault( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_async_new( &IID_bag_IAsyncAction, BAG_RESULT_NONE, NULL, NULL, 0, (void **)value );
++}
++/* implements Windows.Storage.FileProperties.IStorageItemExtraProperties */
++static const void *const bag_vtbl_Windows_Storage_FileProperties_VideoProperties_Windows_Storage_FileProperties_IStorageItemExtraProperties[] =
++{
++    BAG_HEAD,
++    bag_Windows_Storage_FileProperties_VideoProperties_IStorageItemExtraProperties_RetrievePropertiesAsync,
++    bag_Windows_Storage_FileProperties_VideoProperties_IStorageItemExtraProperties_SavePropertiesAsync,
++    bag_Windows_Storage_FileProperties_VideoProperties_IStorageItemExtraProperties_SavePropertiesAsyncOverloadDefault,
++};
++
++static const GUID *const bag_iids_Windows_Storage_FileProperties_VideoProperties[] = { &IID_bag_Windows_Storage_FileProperties_IVideoProperties, &IID_bag_Windows_Storage_FileProperties_IStorageItemExtraProperties };
++static const void *const *const bag_vtbls_Windows_Storage_FileProperties_VideoProperties[] = { bag_vtbl_Windows_Storage_FileProperties_VideoProperties_Windows_Storage_FileProperties_IVideoProperties, bag_vtbl_Windows_Storage_FileProperties_VideoProperties_Windows_Storage_FileProperties_IStorageItemExtraProperties };
++static const WCHAR *const bag_names_Windows_Storage_FileProperties_VideoProperties[] = { L"Rating", L"Keywords", L"Width", L"Height", L"Duration", L"Latitude", L"Longitude", L"Title", L"Subtitle", L"Producers", L"Publisher", L"Writers", L"Year", L"Bitrate", L"Directors", L"Orientation", NULL };
++static const BYTE bag_kinds_Windows_Storage_FileProperties_VideoProperties[] = { BAG_VALUE, BAG_OBJECT, BAG_VALUE, BAG_VALUE, BAG_VALUE, BAG_OBJECT, BAG_OBJECT, BAG_STRING, BAG_STRING, BAG_OBJECT, BAG_STRING, BAG_OBJECT, BAG_VALUE, BAG_VALUE, BAG_OBJECT, BAG_VALUE };
++static const struct bag_class *const bag_autos_Windows_Storage_FileProperties_VideoProperties[] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
++static const struct bag_class bag_class_Windows_Storage_FileProperties_VideoProperties = { L"Windows.Storage.FileProperties.VideoProperties", 2, bag_iids_Windows_Storage_FileProperties_VideoProperties, bag_vtbls_Windows_Storage_FileProperties_VideoProperties, 16, bag_names_Windows_Storage_FileProperties_VideoProperties, bag_kinds_Windows_Storage_FileProperties_VideoProperties, bag_autos_Windows_Storage_FileProperties_VideoProperties, FALSE, NULL, NULL, NULL };
++
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_ImageProperties_IImageProperties_get_Rating( void *iface, UINT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 0, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_ImageProperties_IImageProperties_put_Rating( void *iface, UINT32 value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_value( iface, 0, &value, sizeof(value) );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_ImageProperties_IImageProperties_get_Keywords( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_object( iface, 1, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_ImageProperties_IImageProperties_get_DateTaken( void *iface, bag_struct8_8 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 2, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_ImageProperties_IImageProperties_put_DateTaken( void *iface, bag_struct8_8 value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_value( iface, 2, &value, sizeof(value) );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_ImageProperties_IImageProperties_get_Width( void *iface, UINT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 3, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_ImageProperties_IImageProperties_get_Height( void *iface, UINT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 4, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_ImageProperties_IImageProperties_get_Title( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 5, value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_ImageProperties_IImageProperties_put_Title( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 5, value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_ImageProperties_IImageProperties_get_Latitude( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_object( iface, 6, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_ImageProperties_IImageProperties_get_Longitude( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_object( iface, 7, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_ImageProperties_IImageProperties_get_CameraManufacturer( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 8, value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_ImageProperties_IImageProperties_put_CameraManufacturer( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 8, value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_ImageProperties_IImageProperties_get_CameraModel( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 9, value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_ImageProperties_IImageProperties_put_CameraModel( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 9, value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_ImageProperties_IImageProperties_get_Orientation( void *iface, INT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 10, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_ImageProperties_IImageProperties_get_PeopleNames( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_object( iface, 11, (void **)value );
++}
++/* implements Windows.Storage.FileProperties.IImageProperties */
++static const void *const bag_vtbl_Windows_Storage_FileProperties_ImageProperties_Windows_Storage_FileProperties_IImageProperties[] =
++{
++    BAG_HEAD,
++    bag_Windows_Storage_FileProperties_ImageProperties_IImageProperties_get_Rating,
++    bag_Windows_Storage_FileProperties_ImageProperties_IImageProperties_put_Rating,
++    bag_Windows_Storage_FileProperties_ImageProperties_IImageProperties_get_Keywords,
++    bag_Windows_Storage_FileProperties_ImageProperties_IImageProperties_get_DateTaken,
++    bag_Windows_Storage_FileProperties_ImageProperties_IImageProperties_put_DateTaken,
++    bag_Windows_Storage_FileProperties_ImageProperties_IImageProperties_get_Width,
++    bag_Windows_Storage_FileProperties_ImageProperties_IImageProperties_get_Height,
++    bag_Windows_Storage_FileProperties_ImageProperties_IImageProperties_get_Title,
++    bag_Windows_Storage_FileProperties_ImageProperties_IImageProperties_put_Title,
++    bag_Windows_Storage_FileProperties_ImageProperties_IImageProperties_get_Latitude,
++    bag_Windows_Storage_FileProperties_ImageProperties_IImageProperties_get_Longitude,
++    bag_Windows_Storage_FileProperties_ImageProperties_IImageProperties_get_CameraManufacturer,
++    bag_Windows_Storage_FileProperties_ImageProperties_IImageProperties_put_CameraManufacturer,
++    bag_Windows_Storage_FileProperties_ImageProperties_IImageProperties_get_CameraModel,
++    bag_Windows_Storage_FileProperties_ImageProperties_IImageProperties_put_CameraModel,
++    bag_Windows_Storage_FileProperties_ImageProperties_IImageProperties_get_Orientation,
++    bag_Windows_Storage_FileProperties_ImageProperties_IImageProperties_get_PeopleNames,
++};
++
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_ImageProperties_IStorageItemExtraProperties_RetrievePropertiesAsync( void *iface, IInspectable * propertiesToRetrieve, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_async_new( &IID_bag_p_127e39c7_07c1_58e5_b48e_3a4729839fec, BAG_RESULT_OBJECT, NULL, NULL, 0, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_ImageProperties_IStorageItemExtraProperties_SavePropertiesAsync( void *iface, IInspectable * propertiesToSave, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_async_new( &IID_bag_IAsyncAction, BAG_RESULT_NONE, NULL, NULL, 0, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_ImageProperties_IStorageItemExtraProperties_SavePropertiesAsyncOverloadDefault( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_async_new( &IID_bag_IAsyncAction, BAG_RESULT_NONE, NULL, NULL, 0, (void **)value );
++}
++/* implements Windows.Storage.FileProperties.IStorageItemExtraProperties */
++static const void *const bag_vtbl_Windows_Storage_FileProperties_ImageProperties_Windows_Storage_FileProperties_IStorageItemExtraProperties[] =
++{
++    BAG_HEAD,
++    bag_Windows_Storage_FileProperties_ImageProperties_IStorageItemExtraProperties_RetrievePropertiesAsync,
++    bag_Windows_Storage_FileProperties_ImageProperties_IStorageItemExtraProperties_SavePropertiesAsync,
++    bag_Windows_Storage_FileProperties_ImageProperties_IStorageItemExtraProperties_SavePropertiesAsyncOverloadDefault,
++};
++
++static const GUID *const bag_iids_Windows_Storage_FileProperties_ImageProperties[] = { &IID_bag_Windows_Storage_FileProperties_IImageProperties, &IID_bag_Windows_Storage_FileProperties_IStorageItemExtraProperties };
++static const void *const *const bag_vtbls_Windows_Storage_FileProperties_ImageProperties[] = { bag_vtbl_Windows_Storage_FileProperties_ImageProperties_Windows_Storage_FileProperties_IImageProperties, bag_vtbl_Windows_Storage_FileProperties_ImageProperties_Windows_Storage_FileProperties_IStorageItemExtraProperties };
++static const WCHAR *const bag_names_Windows_Storage_FileProperties_ImageProperties[] = { L"Rating", L"Keywords", L"DateTaken", L"Width", L"Height", L"Title", L"Latitude", L"Longitude", L"CameraManufacturer", L"CameraModel", L"Orientation", L"PeopleNames", NULL };
++static const BYTE bag_kinds_Windows_Storage_FileProperties_ImageProperties[] = { BAG_VALUE, BAG_OBJECT, BAG_VALUE, BAG_VALUE, BAG_VALUE, BAG_STRING, BAG_OBJECT, BAG_OBJECT, BAG_STRING, BAG_STRING, BAG_VALUE, BAG_OBJECT };
++static const struct bag_class *const bag_autos_Windows_Storage_FileProperties_ImageProperties[] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
++static const struct bag_class bag_class_Windows_Storage_FileProperties_ImageProperties = { L"Windows.Storage.FileProperties.ImageProperties", 2, bag_iids_Windows_Storage_FileProperties_ImageProperties, bag_vtbls_Windows_Storage_FileProperties_ImageProperties, 12, bag_names_Windows_Storage_FileProperties_ImageProperties, bag_kinds_Windows_Storage_FileProperties_ImageProperties, bag_autos_Windows_Storage_FileProperties_ImageProperties, FALSE, NULL, NULL, NULL };
++
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_DocumentProperties_IDocumentProperties_get_Author( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_object( iface, 0, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_DocumentProperties_IDocumentProperties_get_Title( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 1, value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_DocumentProperties_IDocumentProperties_put_Title( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 1, value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_DocumentProperties_IDocumentProperties_get_Keywords( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_object( iface, 2, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_DocumentProperties_IDocumentProperties_get_Comment( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 3, value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_DocumentProperties_IDocumentProperties_put_Comment( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 3, value );
++}
++/* implements Windows.Storage.FileProperties.IDocumentProperties */
++static const void *const bag_vtbl_Windows_Storage_FileProperties_DocumentProperties_Windows_Storage_FileProperties_IDocumentProperties[] =
++{
++    BAG_HEAD,
++    bag_Windows_Storage_FileProperties_DocumentProperties_IDocumentProperties_get_Author,
++    bag_Windows_Storage_FileProperties_DocumentProperties_IDocumentProperties_get_Title,
++    bag_Windows_Storage_FileProperties_DocumentProperties_IDocumentProperties_put_Title,
++    bag_Windows_Storage_FileProperties_DocumentProperties_IDocumentProperties_get_Keywords,
++    bag_Windows_Storage_FileProperties_DocumentProperties_IDocumentProperties_get_Comment,
++    bag_Windows_Storage_FileProperties_DocumentProperties_IDocumentProperties_put_Comment,
++};
++
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_DocumentProperties_IStorageItemExtraProperties_RetrievePropertiesAsync( void *iface, IInspectable * propertiesToRetrieve, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_async_new( &IID_bag_p_127e39c7_07c1_58e5_b48e_3a4729839fec, BAG_RESULT_OBJECT, NULL, NULL, 0, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_DocumentProperties_IStorageItemExtraProperties_SavePropertiesAsync( void *iface, IInspectable * propertiesToSave, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_async_new( &IID_bag_IAsyncAction, BAG_RESULT_NONE, NULL, NULL, 0, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_Storage_FileProperties_DocumentProperties_IStorageItemExtraProperties_SavePropertiesAsyncOverloadDefault( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_async_new( &IID_bag_IAsyncAction, BAG_RESULT_NONE, NULL, NULL, 0, (void **)value );
++}
++/* implements Windows.Storage.FileProperties.IStorageItemExtraProperties */
++static const void *const bag_vtbl_Windows_Storage_FileProperties_DocumentProperties_Windows_Storage_FileProperties_IStorageItemExtraProperties[] =
++{
++    BAG_HEAD,
++    bag_Windows_Storage_FileProperties_DocumentProperties_IStorageItemExtraProperties_RetrievePropertiesAsync,
++    bag_Windows_Storage_FileProperties_DocumentProperties_IStorageItemExtraProperties_SavePropertiesAsync,
++    bag_Windows_Storage_FileProperties_DocumentProperties_IStorageItemExtraProperties_SavePropertiesAsyncOverloadDefault,
++};
++
++static const GUID *const bag_iids_Windows_Storage_FileProperties_DocumentProperties[] = { &IID_bag_Windows_Storage_FileProperties_IDocumentProperties, &IID_bag_Windows_Storage_FileProperties_IStorageItemExtraProperties };
++static const void *const *const bag_vtbls_Windows_Storage_FileProperties_DocumentProperties[] = { bag_vtbl_Windows_Storage_FileProperties_DocumentProperties_Windows_Storage_FileProperties_IDocumentProperties, bag_vtbl_Windows_Storage_FileProperties_DocumentProperties_Windows_Storage_FileProperties_IStorageItemExtraProperties };
++static const WCHAR *const bag_names_Windows_Storage_FileProperties_DocumentProperties[] = { L"Author", L"Title", L"Keywords", L"Comment", NULL };
++static const BYTE bag_kinds_Windows_Storage_FileProperties_DocumentProperties[] = { BAG_OBJECT, BAG_STRING, BAG_OBJECT, BAG_STRING };
++static const struct bag_class *const bag_autos_Windows_Storage_FileProperties_DocumentProperties[] = { NULL, NULL, NULL, NULL };
++static const struct bag_class bag_class_Windows_Storage_FileProperties_DocumentProperties = { L"Windows.Storage.FileProperties.DocumentProperties", 2, bag_iids_Windows_Storage_FileProperties_DocumentProperties, bag_vtbls_Windows_Storage_FileProperties_DocumentProperties, 4, bag_names_Windows_Storage_FileProperties_DocumentProperties, bag_kinds_Windows_Storage_FileProperties_DocumentProperties, bag_autos_Windows_Storage_FileProperties_DocumentProperties, FALSE, NULL, NULL, NULL };
++
+ static const struct bag_class *const bag_classes[] =
+ {
+     &bag_class_Windows_Storage_FileProperties_BasicProperties,
++    &bag_class_Windows_Storage_FileProperties_MusicProperties,
++    &bag_class_Windows_Storage_FileProperties_VideoProperties,
++    &bag_class_Windows_Storage_FileProperties_ImageProperties,
++    &bag_class_Windows_Storage_FileProperties_DocumentProperties,
++    NULL
++};
++
++/* the type of each property slot (winrt-bag-gen.py slot_codes) */
++static const char *const bag_codes[] =
++{
++    "qxx",
++    "ssoisixisoososoi",
++    "ioiixoossosoiioi",
++    "ioxiisoossio",
++    "osos",
+     NULL
+ };
+ 
+@@ -130,6 +715,14 @@
+     return TRUE;
+ }
+ 
++BOOL file_properties_set_string( IInspectable *object, const WCHAR *name, HSTRING value )
++{
++    int i = file_properties_is_ours( object ) ? bag_slot( bag_from( object )->cls, name ) : -1;
++    if (i < 0 || bag_from( object )->cls->kinds[i] != BAG_STRING) return FALSE;
++    bag_put_string( object, i, value );
++    return TRUE;
++}
++
+ BOOL file_properties_get_value( IInspectable *object, const WCHAR *name, void *value, size_t size )
+ {
+     int i = file_properties_is_ours( object ) ? bag_slot( bag_from( object )->cls, name ) : -1;
+@@ -138,5 +731,69 @@
+     return TRUE;
+ }
+ 
++BOOL file_properties_get_object( IInspectable *object, const WCHAR *name, IInspectable **value )
++{
++    int i = file_properties_is_ours( object ) ? bag_slot( bag_from( object )->cls, name ) : -1;
++    if (i < 0 || bag_from( object )->cls->kinds[i] != BAG_OBJECT) return FALSE;
++    bag_get_object( object, i, (void **)value );
++    return TRUE;
++}
++
++BOOL file_properties_get_string( IInspectable *object, const WCHAR *name, HSTRING *value )
++{
++    int i = file_properties_is_ours( object ) ? bag_slot( bag_from( object )->cls, name ) : -1;
++    if (i < 0 || bag_from( object )->cls->kinds[i] != BAG_STRING) return FALSE;
++    bag_get_string( object, i, value );
++    return TRUE;
++}
++
++/* markup's value for a property: text (strings, booleans, numbers, "#AARRGGBB" colours), a number or an object */
++BOOL file_properties_set_markup( IInspectable *object, const WCHAR *name, const WCHAR *str, const double *number,
++                       IInspectable *value )
++{
++    const struct bag_class *cls;
++    UINT32 c;
++    double d;
++    int i;
++
++    if (!file_properties_is_ours( object )) return FALSE;
++    cls = bag_from( object )->cls;
++    if ((i = bag_slot( cls, name )) < 0) return FALSE;
++    for (c = 0; bag_classes[c] && bag_classes[c] != cls; c++);
++    if (!bag_classes[c]) return FALSE;
++    d = number ? *number : str ? wcstod( str, NULL ) : 0;
++    switch (bag_codes[c][i])
++    {
++    case 's':
++    {
++        HSTRING h = NULL;
++        if (!str) return FALSE;
++        WindowsCreateString( str, wcslen( str ), &h );
++        bag_put_string( object, i, h );
++        WindowsDeleteString( h );
++        return TRUE;
++    }
++    case 'o': if (!value && str) return FALSE; bag_put_object( object, i, value ); return TRUE;
++    case 'b': { boolean b = str ? !wcsicmp( str, L"True" ) : d != 0; bag_put_value( object, i, &b, sizeof(b) ); return TRUE; }
++    case 'd': if (!number && !str) return FALSE; bag_put_value( object, i, &d, sizeof(d) ); return TRUE;
++    case 'f': { FLOAT f = d; if (!number && !str) return FALSE; bag_put_value( object, i, &f, sizeof(f) ); return TRUE; }
++    case 'i': { INT32 n = d; if (!number && !(str && (iswdigit( *str ) || *str == '-'))) return FALSE;
++                bag_put_value( object, i, &n, sizeof(n) ); return TRUE; }
++    case 'q': { INT64 n = d; if (!number && !str) return FALSE; bag_put_value( object, i, &n, sizeof(n) ); return TRUE; }
++    case 'c':
++    {
++        UINT32 argb;
++        BYTE rgba[4];
++        if (!str || *str != '#') return FALSE;
++        argb = wcstoul( str + 1, NULL, 16 );
++        if (wcslen( str ) == 7) argb |= 0xff000000;
++        rgba[0] = argb >> 24; rgba[1] = argb >> 16; rgba[2] = argb >> 8; rgba[3] = argb;
++        bag_put_value( object, i, rgba, sizeof(rgba) );
++        return TRUE;
++    }
++    }
++    return FALSE;
++}
++
+ /* classes to register:
+  */
+diff --git a/dlls/windows.storage.applicationdata/storagefile.c b/dlls/windows.storage.applicationdata/storagefile.c
+--- a/dlls/windows.storage.applicationdata/storagefile.c
++++ b/dlls/windows.storage.applicationdata/storagefile.c
+@@ -917,30 +917,34 @@
+ 
+ static HRESULT WINAPI content_GetMusicPropertiesAsync( IStorageItemContentProperties *iface, IAsyncOperation_MusicProperties **op )
+ {
+-    FIXME( "%s: music properties aren't read.\n", debugstr_w( impl_from_IStorageItemContentProperties( iface )->path ) );
+-    *op = NULL;
+-    return E_NOTIMPL;
++    struct content_properties *impl = impl_from_IStorageItemContentProperties( iface );
++
++    TRACE( "iface %p, path %s.\n", iface, debugstr_w( impl->path ) );
++    return media_properties_operation( impl->path, 0, (void **)op );
+ }
+ 
+ static HRESULT WINAPI content_GetVideoPropertiesAsync( IStorageItemContentProperties *iface, IAsyncOperation_VideoProperties **op )
+ {
+-    FIXME( "%s: video properties aren't read.\n", debugstr_w( impl_from_IStorageItemContentProperties( iface )->path ) );
+-    *op = NULL;
+-    return E_NOTIMPL;
++    struct content_properties *impl = impl_from_IStorageItemContentProperties( iface );
++
++    TRACE( "iface %p, path %s.\n", iface, debugstr_w( impl->path ) );
++    return media_properties_operation( impl->path, 1, (void **)op );
+ }
+ 
+ static HRESULT WINAPI content_GetImagePropertiesAsync( IStorageItemContentProperties *iface, IAsyncOperation_ImageProperties **op )
+ {
+-    FIXME( "%s: image properties aren't read.\n", debugstr_w( impl_from_IStorageItemContentProperties( iface )->path ) );
+-    *op = NULL;
+-    return E_NOTIMPL;
++    struct content_properties *impl = impl_from_IStorageItemContentProperties( iface );
++
++    TRACE( "iface %p, path %s.\n", iface, debugstr_w( impl->path ) );
++    return media_properties_operation( impl->path, 2, (void **)op );
+ }
+ 
+ static HRESULT WINAPI content_GetDocumentPropertiesAsync( IStorageItemContentProperties *iface, IAsyncOperation_DocumentProperties **op )
+ {
+-    FIXME( "%s: document properties aren't read.\n", debugstr_w( impl_from_IStorageItemContentProperties( iface )->path ) );
+-    *op = NULL;
+-    return E_NOTIMPL;
++    struct content_properties *impl = impl_from_IStorageItemContentProperties( iface );
++
++    TRACE( "iface %p, path %s.\n", iface, debugstr_w( impl->path ) );
++    return media_properties_operation( impl->path, 3, (void **)op );
+ }
+ 
+ static const IStorageItemContentPropertiesVtbl content_vtbl =
+@@ -973,8 +977,8 @@
+     IPropertyValueStatics_Release( statics );
+ }
+ 
+-/* the properties asked for that are known here: the free space and capacity of the item's drive, a file's size; the
+- * others are left out, as Windows does for properties an item doesn't have */
++/* the properties asked for that are known here: the free space and capacity of the item's drive, a file's size, its
++ * media tags and stream properties (System.Title, System.Music.Artist, System.Media.Duration, ...); the others are null, as Windows does for properties an item doesn't have */
+ static HRESULT WINAPI extra_RetrievePropertiesAsync( IStorageItemExtraProperties *iface, IIterable_HSTRING *names,
+                                                      IAsyncOperation_IMap_HSTRING_IInspectable **op )
+ {
+@@ -984,7 +988,8 @@
+     WIN32_FILE_ATTRIBUTE_DATA data;
+     IIterator_HSTRING *iter = NULL;
+     IPropertySet *set;
+-    boolean has = FALSE;
++    boolean has = FALSE, found;
++    void *media = NULL;
+     HSTRING name;
+     HRESULT hr;
+ 
+@@ -1007,8 +1012,13 @@
+         else if (!wcsicmp( str, L"System.Size" ) && !impl->folder &&
+                  GetFileAttributesExW( impl->path, GetFileExInfoStandard, &data ))
+             map_put_uint64( map, str, ((UINT64)data.nFileSizeHigh << 32) | data.nFileSizeLow );
++        else if (!impl->folder) media_properties_put( impl->path, str, map, &media );
++        /* Windows gives every property asked for, a null for those the item has none of (Media Player looks each up) */
++        if (SUCCEEDED(IMap_HSTRING_IInspectable_HasKey( map, name, &found )) && !found)
++            IMap_HSTRING_IInspectable_Insert( map, name, NULL, &found );
+         WindowsDeleteString( name );
+     }
++    media_properties_done( media );
+     if (iter) IIterator_HSTRING_Release( iter );
+     /* the operation takes the map's reference */
+     return storage_operation_create( &IID_IAsyncOperation_IMap_HSTRING_IInspectable, S_OK, (IUnknown *)map, (void **)op );
+diff --git a/dlls/windows.storage.applicationdata/private.h b/dlls/windows.storage.applicationdata/private.h
+--- a/dlls/windows.storage.applicationdata/private.h
++++ b/dlls/windows.storage.applicationdata/private.h
+@@ -65,6 +65,9 @@
+ extern HRESULT entry_vector_create( int kind, IUnknown **items, UINT32 count, IUnknown **view );   /* 0 folders, 1 files, 2 items */
+ extern HRESULT storage_value_operation_create( const GUID *iid, const void *value, UINT32 size, void **out );
+ extern HRESULT basic_properties_operation( const WCHAR *path, void **operation );   /* storagefile.c */
++extern HRESULT media_properties_operation( const WCHAR *path, int kind, void **operation );   /* mediaprops.c: 0 music, 1 video, 2 image, 3 document */
++extern BOOL media_properties_put( const WCHAR *path, const WCHAR *name, IMap_HSTRING_IInspectable *map, void **cache );
++extern void media_properties_done( void *cache );
+ extern IInspectable *file_properties_create( const WCHAR *name );   /* basicprops_gen.c */
+ extern BOOL file_properties_set_value( IInspectable *object, const WCHAR *name, const void *value, size_t size );
+ extern HRESULT query_operations_create( IUnknown *folder, const WCHAR *path, void **out );   /* query.c */
+diff --git a/dlls/windows.storage.applicationdata/Makefile.in b/dlls/windows.storage.applicationdata/Makefile.in
+--- a/dlls/windows.storage.applicationdata/Makefile.in
++++ b/dlls/windows.storage.applicationdata/Makefile.in
+@@ -9,6 +9,7 @@
+ 	filestatics.c \
+ 	library.c \
+ 	main.c \
++	mediaprops.c \
+ 	storagefile.c \
+ 	storagefolder_gen.c \
+ 	pickers.c \

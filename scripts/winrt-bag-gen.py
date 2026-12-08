@@ -7,6 +7,7 @@ Usage: winrt-bag-gen.py WINDOWS.WINMD PREFIX CLASS... > dlls/<dll>/<prefix>_gen.
   --hand IInterface.Method=function   the DLL's function does that method: it takes the method's arguments after iface
   --default=Class.Property=value   a property's value in a new object, when it isn't zero (a number, true or false)
   --no-statics   leaves the classes' statics to the DLL (XAML's dependency properties, statics_gen.c)
+  --channel=NAME   the debug channel (the prefix unless given)
 
 For classes whose job is to do nothing on Wine (ETW logging: LoggingChannel, LoggingFields, ...), or to hold what the app
 gives them. Every interface of a class is on its objects with the metadata's IIDs and vtable order, so 32-bit apps get
@@ -46,12 +47,13 @@ class Gen:
             k, v = s[7:].split('=')
             self.hand[k] = v
         self.no_statics = '--no-statics' in specs
+        self.channel = next((s[10:] for s in specs if s.startswith('--channel=')), None)
         self.defaults = {}
         for s in [s for s in specs if s.startswith('--default=')]:
             k, v = s[10:].split('=')
             cls, prop = k.rsplit('.', 1)
             self.defaults.setdefault(cls, []).append((prop, v))
-        specs = [s for s in specs if not s.startswith(('--hand=', '--default=')) and s != '--no-statics']
+        specs = [s for s in specs if not s.startswith(('--hand=', '--default=', '--channel=')) and s != '--no-statics']
         drop = [s[1:] for s in specs if s.startswith('-')]
         for s in specs:
             if s.startswith('-'): continue
@@ -379,7 +381,7 @@ class Gen:
                 '#include <stdarg.h>\n#include "windef.h"\n#include "winbase.h"\n#define COBJMACROS\n'
                 '#include "winstring.h"\n#include "activation.h"\n#include "roapi.h"\n'
                 '#define WIDL_using_Windows_Foundation\n#include "windows.foundation.h"\n#include "wine/debug.h"\n'
-                '#include "wine/winrt_bag.h"\n\nWINE_DEFAULT_DEBUG_CHANNEL(%s);\n\n' % self.prefix]
+                '#include "wine/winrt_bag.h"\n\nWINE_DEFAULT_DEBUG_CHANNEL(%s);\n\n' % (self.channel or self.prefix)]
         for s in sorted(self.structs):
             size, align = map(int, re.match(r'bag_struct(\d+)_(\d+)', s).groups())
             elem = {1: 'BYTE', 2: 'UINT16', 4: 'UINT32', 8: 'UINT64'}[align]
@@ -416,6 +418,10 @@ class Gen:
                 '    int i = %(p)s_is_ours( object ) ? bag_slot( bag_from( object )->cls, name ) : -1;\n'
                 '    if (i < 0 || bag_from( object )->cls->kinds[i] != BAG_OBJECT) return FALSE;\n'
                 '    bag_put_object( object, i, value );\n    return TRUE;\n}\n\n'
+                'BOOL %(p)s_set_string( IInspectable *object, const WCHAR *name, HSTRING value )\n{\n'
+                '    int i = %(p)s_is_ours( object ) ? bag_slot( bag_from( object )->cls, name ) : -1;\n'
+                '    if (i < 0 || bag_from( object )->cls->kinds[i] != BAG_STRING) return FALSE;\n'
+                '    bag_put_string( object, i, value );\n    return TRUE;\n}\n\n'
                 'BOOL %(p)s_get_value( IInspectable *object, const WCHAR *name, void *value, size_t size )\n{\n'
                 '    int i = %(p)s_is_ours( object ) ? bag_slot( bag_from( object )->cls, name ) : -1;\n'
                 '    if (i < 0 || bag_from( object )->cls->kinds[i] != BAG_VALUE) return FALSE;\n'
