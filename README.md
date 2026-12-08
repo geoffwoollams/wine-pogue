@@ -18,6 +18,7 @@ UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplica
 - A small `Windows.UI.Composition`: `Compositor`, `ContainerVisual` and `SpriteVisual` trees with colour and surface brushes (a `MediaPlayer`'s surface, stretched and aligned), shown over the app's window through `CreateTargetForCurrentView` or `ICompositorDesktopInterop`, above a game's swap chain; animations, property sets, easing functions and batches complete as apps expect
 - web views (XAML `WebView`, and WebView2 with `WINE_UWP_WEBVIEW2=wine`) drawn by Wine Gecko, with scripts written for current browsers converted as they load, so the casual games' ad pages run
 - toasts shown as desktop notifications, with their click and dismiss events
+- the camera window apps open to take a photo (`CameraCaptureUI`): a live picture from your webcam, taken with a click, tap, Space, Enter or a controller's A
 - file and folder pickers (Wine's own file dialogs, which a game controller can drive too), the lists in which apps remember the files you picked (`AccessCache`), and `KnownFolders` (your Pictures, Music, Videos and Documents folders)
 - the app's splash screen (its manifest's image and colour, the title bar in that colour too) while it loads, as Windows shows it
 - our own title bar, drawn like Windows 11's, in its light or dark theme or in the colours the app sets (`ApplicationView.TitleBar`): above the app in a window (or just its caption buttons over an app that draws its own title bar, as Calculator does, with the app's title bar dragging the window), and sliding down from the top of the screen in full screen (minimise, full screen/restore, close, drag to move, drag down to leave full screen), window titles from `ms-resource:` names, the launch size an app asks for, and games' own full screen buttons
@@ -48,7 +49,7 @@ UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplica
 | ✅ | Project Spark (`Microsoft.Dakota`) | Playable. |
 | ⚠️ | Windows Calculator (`Microsoft.WindowsCalculator`) | Works, with Standard, Scientific, date calculation, currency converter, memory and history. Not yet stable. |
 | ⚠️ | Paint 3D (`Microsoft.MSPaint`) | Opens and draws its interface, canvas and text tool. Not yet stable. |
-| ❌ | Microsoft Jigsaw (`Microsoft.MicrosoftJigsaw`) | Settings, awards and statistics, and game tiles with their captions show. Not yet playable. |
+| ❌ | Microsoft Jigsaw (`Microsoft.MicrosoftJigsaw`) | Starts to its main page; Classic Jigsaw lists its puzzle packs and makes custom puzzles from the camera or a photo. Opening a puzzle pack doesn't finish loading yet. Not yet playable. |
 | ⚠️ | Windows Camera (`Microsoft.WindowsCamera`) | Shows the live preview, switches between photo and video, takes photos and records video. Not yet stable. |
 | ⚠️ | Media Player (`Microsoft.ZuneMusic`) | Shows its interface, home page and navigation pane. Not yet stable. |
 | ⚠️ | Weather (`Microsoft.BingWeather`) | Shows its navigation pane, command bar and MSN forecast page. Not yet stable. |

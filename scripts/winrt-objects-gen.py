@@ -40,6 +40,8 @@ BODIES = {
         '    return secondary_tiles_none( result );\n',
     'gen_Windows_UI_StartScreen_SecondaryTile_ISecondaryTileStatics_FindAllForPackageAsync':
         '    return secondary_tiles_none( result );\n',
+    'gen_Windows_Media_Capture_CameraCaptureUI_ICameraCaptureUI_CaptureFileAsync':
+        '    return camera_capture_file( iface, p_mode, result );\n',
     'gen_Windows_UI_ViewManagement_ApplicationViewTransferContext_IApplicationViewTransferContextStatics_get_DataPackageFormatId':
         '    return WindowsCreateString( L"ApplicationViewTransferContext", 30, result );\n',
 }
@@ -447,6 +449,7 @@ extern HRESULT completed_action( void **out );   /* current_app.c */
 extern HRESULT background_download_create( IInspectable *uri, IInspectable *file, IInspectable **result );   /* background_transfer.c */
 extern HRESULT background_current_downloads( IInspectable **result );
 extern HRESULT secondary_tiles_none( IInspectable **result );   /* launcher.c */
+extern HRESULT camera_capture_file( void *iface, INT32 mode, IInspectable **result );   /* camera_capture_ui.c */
 
 #include "wine/debug.h"
 
