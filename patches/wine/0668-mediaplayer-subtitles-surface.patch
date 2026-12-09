@@ -1,0 +1,436 @@
+Subject: windows.media.playback.mediaplayer: IMediaPlayer6 subtitle rendering and IMediaPlayer7's AudioStateMonitor
+
+An app that draws the video itself (frame server mode) asks the player for the subtitles too: SubtitleFrameChanged
+tells it they changed and RenderSubtitlesToSurface draws them into its texture. Neither interface was there. The
+subtitles shown are now drawn as Windows' default caption style does (white with a black outline, centred near
+the bottom, word wrapped) into a clear texture, and the event is raised when they change. IMediaPlayer7 gives the
+player's AudioStateMonitor, whose sound level stays Full: nothing here ducks or mutes an app.
+diff --git a/dlls/windows.media.playback.mediaplayer/Makefile.in b/dlls/windows.media.playback.mediaplayer/Makefile.in
+--- a/dlls/windows.media.playback.mediaplayer/Makefile.in
++++ b/dlls/windows.media.playback.mediaplayer/Makefile.in
+@@ -1,5 +1,5 @@
+ MODULE  = windows.media.playback.mediaplayer.dll
+-IMPORTS = combase user32 ole32 shcore mfplat mfreadwrite mfuuid uuid
++IMPORTS = combase user32 gdi32 ole32 shcore mfplat mfreadwrite mfuuid uuid
+ 
+ SOURCES = \
+ 	classes.idl \
+diff --git a/dlls/windows.media.playback.mediaplayer/main.c b/dlls/windows.media.playback.mediaplayer/main.c
+--- a/dlls/windows.media.playback.mediaplayer/main.c
++++ b/dlls/windows.media.playback.mediaplayer/main.c
+@@ -73,6 +73,10 @@
+         *out = &impl->IMediaPlayerSource_iface;
+     else if (IsEqualGUID( iid, &IID_IMediaPlayerSource2 ))
+         *out = &impl->IMediaPlayerSource2_iface;
++    else if (IsEqualGUID( iid, &IID_IMediaPlayer6 ))
++        *out = &impl->player6_vtbl;
++    else if (IsEqualGUID( iid, &IID_IMediaPlayer7 ))
++        *out = &impl->player7_vtbl;
+     else if (IsEqualGUID( iid, &IID_IClosable ))
+         *out = &impl->IClosable_iface;
+     else
+@@ -1805,6 +1809,9 @@
+     impl->spherical_fov = 90.0;   /* FrameFormat None, ProjectionMode Spherical */
+     impl->spherical_orientation[3] = 1.0f;   /* identity */
+     impl->session3_vtbl = session3_vtbl;
++    impl->player6_vtbl = player6_vtbl;
++    impl->player7_vtbl = player7_vtbl;
++    impl->audio_state_vtbl = audio_state_vtbl;
+     impl->ref = 1;
+     for (i = 0; i < ARRAY_SIZE(impl->events); i++) event_list_init( &impl->events[i] );
+     InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
+diff --git a/dlls/windows.media.playback.mediaplayer/private.h b/dlls/windows.media.playback.mediaplayer/private.h
+--- a/dlls/windows.media.playback.mediaplayer/private.h
++++ b/dlls/windows.media.playback.mediaplayer/private.h
+@@ -275,6 +275,8 @@
+     EV_SESSION_BUFFERED_RANGES, EV_SESSION_PLAYED_RANGES, EV_SESSION_SEEKABLE_RANGES, EV_SESSION_RATES,
+     /* IMediaPlayer5's, and the private one of IWineMediaPlayerVideo */
+     EV_VIDEO_FRAME, EV_PRIVATE_FRAME,
++    /* IMediaPlayer6's */
++    EV_SUBTITLE_FRAME,
+     EV_COUNT
+ };
+ 
+@@ -346,6 +348,9 @@
+     boolean mirroring;          /* IMediaPlaybackSession2.IsMirroring: frames shown flipped left to right */
+     const void *const *session2_vtbl;   /* IMediaPlaybackSession2 (main.c) */
+     const void *const *session3_vtbl;   /* IMediaPlaybackSession3 (main.c) */
++    const void *const *player6_vtbl;    /* IMediaPlayer6 (surface.c) */
++    const void *const *player7_vtbl;    /* IMediaPlayer7 (surface.c) */
++    const void *const *audio_state_vtbl;   /* its AudioStateMonitor (surface.c) */
+     INT32 rotation;             /* IMediaPlaybackSession3.PlaybackRotation */
+     void *command_manager;      /* commands.c, freed with the player */
+     void *controls_hookup;      /* commands.c: the player's handlers on its transport controls */
+@@ -382,6 +387,8 @@
+ extern const IWineMediaPlayerVideoVtbl player_video_vtbl;
+ extern const struct IMediaPlayer4Vtbl player4_vtbl;
+ extern const struct IMediaPlayer5Vtbl player5_vtbl;
++extern const void *const player6_vtbl[], *const player7_vtbl[], *const audio_state_vtbl[];   /* surface.c */
++extern const GUID IID_IMediaPlayer6, IID_IMediaPlayer7;
+ extern const struct IMediaPlayerEffectsVtbl effects_vtbl;
+ extern const struct IMediaPlayerEffects2Vtbl effects2_vtbl;
+ HRESULT media_player_create_surface( struct media_player *player, IInspectable *compositor, IMediaPlayerSurface **out );
+diff --git a/dlls/windows.media.playback.mediaplayer/surface.c b/dlls/windows.media.playback.mediaplayer/surface.c
+--- a/dlls/windows.media.playback.mediaplayer/surface.c
++++ b/dlls/windows.media.playback.mediaplayer/surface.c
+@@ -77,6 +77,7 @@
+ /* takes text (allocated, or NULL) as the subtitle to show */
+ void media_player_set_subtitle( struct media_player *impl, WCHAR *text )
+ {
++    BOOL changed = FALSE;
+     WCHAR *old;
+ 
+     AcquireSRWLockExclusive( &impl->frame_lock );
+@@ -87,8 +88,11 @@
+         impl->subtitle = text;
+         impl->subtitle_serial++;
+         text = old;
++        changed = TRUE;
+     }
+     ReleaseSRWLockExclusive( &impl->frame_lock );
++    /* IMediaPlayer6.SubtitleFrameChanged: what RenderSubtitlesToSurface draws changed */
++    if (changed) media_player_raise( impl, EV_SUBTITLE_FRAME, NULL );
+     free( text );
+ }
+ 
+@@ -225,6 +229,140 @@
+     player5_CopyFrameToStereoscopicVideoSurfaces,
+ };
+ 
++/* ---- IMediaPlayer6: the subtitles drawn by the app, in frame server mode ---- */
++
++const GUID IID_IMediaPlayer6 = {0xe0caa086, 0xae65, 0x414c, {0xb0, 0x10, 0x8b, 0xc5, 0x5f, 0x00, 0xe6, 0x92}};
++const GUID IID_IMediaPlayer7 = {0x5d1dc478, 0x4500, 0x4531, {0xb3, 0xf4, 0x77, 0x7a, 0x71, 0x49, 0x1f, 0x7f}};
++static const GUID IID_IAudioStateMonitor = {0x1d13d136, 0x0199, 0x4cdc, {0xb8, 0x4e, 0xe7, 0x2c, 0x2b, 0x58, 0x1e, 0xce}};
++
++static struct media_player *impl_from_player6( void *iface ) { return CONTAINING_RECORD( iface, struct media_player, player6_vtbl ); }
++static struct media_player *impl_from_player7( void *iface ) { return CONTAINING_RECORD( iface, struct media_player, player7_vtbl ); }
++static struct media_player *impl_from_audio_state( void *iface ) { return CONTAINING_RECORD( iface, struct media_player, audio_state_vtbl ); }
++
++static HRESULT WINAPI player6_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    return IMediaPlayer_QueryInterface( &impl_from_player6( iface )->IMediaPlayer_iface, iid, out );
++}
++static ULONG WINAPI player6_AddRef( void *iface ) { return IMediaPlayer_AddRef( &impl_from_player6( iface )->IMediaPlayer_iface ); }
++static ULONG WINAPI player6_Release( void *iface ) { return IMediaPlayer_Release( &impl_from_player6( iface )->IMediaPlayer_iface ); }
++static HRESULT WINAPI player6_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI player6_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    return IMediaPlayer_GetRuntimeClassName( &impl_from_player6( iface )->IMediaPlayer_iface, name );
++}
++static HRESULT WINAPI player6_GetTrustLevel( void *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI player6_add_SubtitleFrameChanged( void *iface, ITypedEventHandler_MediaPlayer_IInspectable *handler,
++                                                         EventRegistrationToken *token )
++{
++    TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token );
++    return event_list_add( &impl_from_player6( iface )->events[EV_SUBTITLE_FRAME], handler, token );
++}
++
++static HRESULT WINAPI player6_remove_SubtitleFrameChanged( void *iface, EventRegistrationToken token )
++{
++    return event_list_remove( &impl_from_player6( iface )->events[EV_SUBTITLE_FRAME], token );
++}
++
++static HRESULT WINAPI player6_RenderSubtitlesToSurface( void *iface, IDirect3DSurface *destination, boolean *value )
++{
++    TRACE( "iface %p, destination %p, value %p.\n", iface, destination, value );
++    if (!value) return E_POINTER;
++    return copy_subtitles_to_surface( impl_from_player6( iface ), destination, NULL, value );
++}
++
++static HRESULT WINAPI player6_RenderSubtitlesToSurfaceWithTargetRectangle( void *iface, IDirect3DSurface *destination, Rect target,
++                                                                           boolean *value )
++{
++    TRACE( "iface %p, destination %p, target %s, value %p.\n", iface, destination,
++           wine_dbg_sprintf( "(%f,%f %fx%f)", target.X, target.Y, target.Width, target.Height ), value );
++    if (!value) return E_POINTER;
++    return copy_subtitles_to_surface( impl_from_player6( iface ), destination, &target, value );
++}
++
++/* implements Windows.Media.Playback.IMediaPlayer6 */
++const void *const player6_vtbl[] =
++{
++    player6_QueryInterface, player6_AddRef, player6_Release, player6_GetIids, player6_GetRuntimeClassName, player6_GetTrustLevel,
++    player6_add_SubtitleFrameChanged, player6_remove_SubtitleFrameChanged,
++    player6_RenderSubtitlesToSurface, player6_RenderSubtitlesToSurfaceWithTargetRectangle,
++};
++
++/* ---- IMediaPlayer7: the player's AudioStateMonitor; nothing here lowers or mutes an app's sound, so its
++ * SoundLevel stays Full ---- */
++
++static HRESULT WINAPI player7_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    return IMediaPlayer_QueryInterface( &impl_from_player7( iface )->IMediaPlayer_iface, iid, out );
++}
++static ULONG WINAPI player7_AddRef( void *iface ) { return IMediaPlayer_AddRef( &impl_from_player7( iface )->IMediaPlayer_iface ); }
++static ULONG WINAPI player7_Release( void *iface ) { return IMediaPlayer_Release( &impl_from_player7( iface )->IMediaPlayer_iface ); }
++static HRESULT WINAPI player7_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    return IMediaPlayer_GetRuntimeClassName( &impl_from_player7( iface )->IMediaPlayer_iface, name );
++}
++
++static HRESULT WINAPI player7_get_AudioStateMonitor( void *iface, IInspectable **value )
++{
++    struct media_player *impl = impl_from_player7( iface );
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = (IInspectable *)&impl->audio_state_vtbl;
++    IInspectable_AddRef( *value );
++    return S_OK;
++}
++
++/* implements Windows.Media.Playback.IMediaPlayer7 */
++const void *const player7_vtbl[] =
++{
++    player7_QueryInterface, player7_AddRef, player7_Release, player6_GetIids, player7_GetRuntimeClassName, player6_GetTrustLevel,
++    player7_get_AudioStateMonitor,
++};
++
++static HRESULT WINAPI audio_state_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IAudioStateMonitor ))
++    {
++        IMediaPlayer_AddRef( &impl_from_audio_state( iface )->IMediaPlayer_iface );
++        *out = iface;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++static ULONG WINAPI audio_state_AddRef( void *iface ) { return IMediaPlayer_AddRef( &impl_from_audio_state( iface )->IMediaPlayer_iface ); }
++static ULONG WINAPI audio_state_Release( void *iface ) { return IMediaPlayer_Release( &impl_from_audio_state( iface )->IMediaPlayer_iface ); }
++static HRESULT WINAPI audio_state_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    return WindowsCreateString( L"Windows.Media.Audio.AudioStateMonitor", 37, name );
++}
++
++static HRESULT WINAPI audio_state_add_SoundLevelChanged( void *iface, IUnknown *handler, EventRegistrationToken *token )
++{
++    TRACE( "iface %p, handler %p: the level doesn't change.\n", iface, handler );
++    if (!handler || !token) return E_POINTER;
++    token->value = 1;
++    return S_OK;
++}
++
++static HRESULT WINAPI audio_state_remove_SoundLevelChanged( void *iface, EventRegistrationToken token ) { return S_OK; }
++
++static HRESULT WINAPI audio_state_get_SoundLevel( void *iface, SoundLevel *value )
++{
++    if (!value) return E_POINTER;
++    *value = SoundLevel_Full;
++    return S_OK;
++}
++
++/* implements Windows.Media.Audio.IAudioStateMonitor */
++const void *const audio_state_vtbl[] =
++{
++    audio_state_QueryInterface, audio_state_AddRef, audio_state_Release, player6_GetIids, audio_state_GetRuntimeClassName,
++    player6_GetTrustLevel, audio_state_add_SoundLevelChanged, audio_state_remove_SoundLevelChanged, audio_state_get_SoundLevel,
++};
++
+ /* ---- IMediaPlayerEffects ---- */
+ 
+ DEFINE_IINSPECTABLE( effects, IMediaPlayerEffects, struct media_player, IMediaPlayer_iface )
+diff --git a/dlls/windows.media.playback.mediaplayer/video.c b/dlls/windows.media.playback.mediaplayer/video.c
+--- a/dlls/windows.media.playback.mediaplayer/video.c
++++ b/dlls/windows.media.playback.mediaplayer/video.c
+@@ -193,9 +193,104 @@
+     return hr;
+ }
+ 
++static HRESULT write_surface( struct media_player *player, IDirect3DSurface *surface, const Rect *target, BOOL subtitles,
++                              boolean *drawn );
++
++/* the subtitles now shown, drawn as Windows' default caption style does: white, with a black outline, centred near
++ * the bottom of width x height, into premultiplied BGRA that is clear elsewhere; FALSE when there are none */
++BOOL media_player_draw_subtitles( struct media_player *player, BYTE *data, UINT32 stride, UINT32 width, UINT32 height )
++{
++    BITMAPINFO info = {{sizeof(info.bmiHeader)}};
++    UINT32 x, y, *mask;
++    HFONT font, old_font;
++    WCHAR *text = NULL;
++    HBITMAP bitmap;
++    RECT rect;
++    HDC dc;
++    int dx, dy;
++
++    for (y = 0; y < height; y++) memset( data + y * stride, 0, width * 4 );
++    AcquireSRWLockShared( &player->frame_lock );
++    if (player->subtitle && player->subtitle[0]) text = wcsdup( player->subtitle );
++    ReleaseSRWLockShared( &player->frame_lock );
++    if (!text) return FALSE;
++
++    info.bmiHeader.biWidth = width;
++    info.bmiHeader.biHeight = -(LONG)height;
++    info.bmiHeader.biPlanes = 1;
++    info.bmiHeader.biBitCount = 32;
++    dc = CreateCompatibleDC( NULL );
++    if (!(bitmap = CreateDIBSection( dc, &info, DIB_RGB_COLORS, (void **)&mask, NULL, 0 )))
++    {
++        DeleteDC( dc );
++        free( text );
++        return FALSE;
++    }
++    SelectObject( dc, bitmap );
++    font = CreateFontW( -(int)max( 12, height / 18 ), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
++                        ANTIALIASED_QUALITY, 0, L"Segoe UI" );
++    old_font = SelectObject( dc, font );
++    SetBkMode( dc, TRANSPARENT );
++    SetTextColor( dc, RGB(255, 255, 255) );
++    memset( mask, 0, (size_t)width * height * 4 );
++    rect.left = width / 20;
++    rect.right = width - width / 20;
++    rect.top = 0;
++    rect.bottom = height - height / 20;
++    /* the text's lines, bottom aligned: measured first, then drawn in the rectangle's lower part */
++    {
++        RECT measure = rect;
++        DrawTextW( dc, text, -1, &measure, DT_CENTER | DT_WORDBREAK | DT_CALCRECT );
++        rect.top = max( 0, rect.bottom - (measure.bottom - measure.top) );
++    }
++    DrawTextW( dc, text, -1, &rect, DT_CENTER | DT_WORDBREAK );
++    GdiFlush();
++
++    /* the text's coverage is its brightness; the outline is the coverage two pixels around it */
++    for (y = 0; y < height; y++)
++    {
++        UINT32 *out = (UINT32 *)(data + y * stride);
++        for (x = 0; x < width; x++)
++        {
++            BYTE text_alpha = mask[y * width + x] & 0xff, alpha = text_alpha;
++            for (dy = -2; dy <= 2 && alpha < 0xff; dy++)
++            {
++                if ((int)y + dy < 0 || (int)y + dy >= (int)height) continue;
++                for (dx = -2; dx <= 2; dx++)
++                {
++                    BYTE a;
++                    if ((int)x + dx < 0 || (int)x + dx >= (int)width) continue;
++                    a = mask[(y + dy) * width + x + dx] & 0xff;
++                    if (a > alpha) alpha = a;
++                }
++            }
++            out[x] = (alpha << 24) | (text_alpha << 16) | (text_alpha << 8) | text_alpha;
++        }
++    }
++
++    SelectObject( dc, old_font );
++    DeleteObject( font );
++    DeleteObject( bitmap );
++    DeleteDC( dc );
++    free( text );
++    return TRUE;
++}
++
+ /* frame server mode: the frame into the app's texture, in target (pixels; the whole texture when NULL) */
+ HRESULT copy_frame_to_surface( struct media_player *player, IDirect3DSurface *surface, const Rect *target )
+ {
++    return write_surface( player, surface, target, FALSE, NULL );
++}
++
++/* frame server mode: the subtitles into the app's texture; *drawn tells whether there were any */
++HRESULT copy_subtitles_to_surface( struct media_player *player, IDirect3DSurface *surface, const Rect *target, boolean *drawn )
++{
++    return write_surface( player, surface, target, TRUE, drawn );
++}
++
++static HRESULT write_surface( struct media_player *player, IDirect3DSurface *surface, const Rect *target, BOOL subtitles,
++                              boolean *drawn )
++{
+     IDirect3DDxgiInterfaceAccess *access;
+     ID3D11DeviceContext *context;
+     ID3D11Texture2D *texture;
+@@ -207,6 +302,7 @@
+     BYTE *data;
+     HRESULT hr;
+ 
++    if (drawn) *drawn = FALSE;
+     if (!surface) return E_POINTER;
+     if (FAILED(hr = IDirect3DSurface_QueryInterface( surface, &IID_IDirect3DDxgiInterfaceAccess, (void **)&access ))) return hr;
+     hr = IDirect3DDxgiInterfaceAccess_GetInterface( access, &IID_ID3D11Texture2D, (void **)&texture );
+@@ -261,7 +357,12 @@
+         ID3D11Texture2D_Release( texture );
+         return E_OUTOFMEMORY;
+     }
+-    media_player_copy_frame( player, data, width * 4, width, height, TRUE );
++    if (subtitles)
++    {
++        BOOL any = media_player_draw_subtitles( player, data, width * 4, width, height );
++        if (drawn) *drawn = any;
++    }
++    else media_player_copy_frame( player, data, width * 4, width, height, TRUE );
+     if (swap)
+         for (i = 0; i < width * height; i++)
+         {
+diff --git a/dlls/windows.media.playback.mediaplayer/video.h b/dlls/windows.media.playback.mediaplayer/video.h
+--- a/dlls/windows.media.playback.mediaplayer/video.h
++++ b/dlls/windows.media.playback.mediaplayer/video.h
+@@ -32,5 +32,6 @@
+ 
+ BOOL convert_frame( const struct video_format *format, const BYTE *src, LONG pitch, BYTE *dst );
+ HRESULT copy_frame_to_surface( struct media_player *player, IDirect3DSurface *surface, const Rect *target );
++HRESULT copy_subtitles_to_surface( struct media_player *player, IDirect3DSurface *surface, const Rect *target, boolean *drawn );
+ 
+ #endif
+diff --git a/dlls/windows.media.playback.mediaplayer/tests/mediaplayer.c b/dlls/windows.media.playback.mediaplayer/tests/mediaplayer.c
+--- a/dlls/windows.media.playback.mediaplayer/tests/mediaplayer.c
++++ b/dlls/windows.media.playback.mediaplayer/tests/mediaplayer.c
+@@ -372,6 +372,48 @@
+     DeleteFileW( path );
+ }
+ 
++static void test_player6_player7(void)
++{
++    static const GUID IID_IMediaPlayer6 = {0xe0caa086, 0xae65, 0x414c, {0xb0, 0x10, 0x8b, 0xc5, 0x5f, 0x00, 0xe6, 0x92}};
++    static const GUID IID_IMediaPlayer7 = {0x5d1dc478, 0x4500, 0x4531, {0xb3, 0xf4, 0x77, 0x7a, 0x71, 0x49, 0x1f, 0x7f}};
++    void *player6, *player7, *monitor;
++    EventRegistrationToken token;
++    IMediaPlayer *player;
++    IInspectable *object;
++    INT32 level;
++    HSTRING str;
++    HRESULT hr;
++
++    WindowsCreateString( L"Windows.Media.Playback.MediaPlayer", 34, &str );
++    RoActivateInstance( str, &object );
++    WindowsDeleteString( str );
++    IInspectable_QueryInterface( object, &IID_IMediaPlayer, (void **)&player );
++    IInspectable_Release( object );
++
++    hr = IMediaPlayer_QueryInterface( player, &IID_IMediaPlayer6, &player6 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    if (hr == S_OK)
++    {
++        hr = CALL( player6, 6, &marker_handler, &token );   /* add_SubtitleFrameChanged: any handler will do */
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        hr = CALL( player6, 7, token );
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        IUnknown_Release( (IUnknown *)player6 );
++    }
++    hr = IMediaPlayer_QueryInterface( player, &IID_IMediaPlayer7, &player7 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    if (hr == S_OK)
++    {
++        hr = CALL( player7, 6, &monitor );   /* get_AudioStateMonitor */
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        hr = CALL( monitor, 8, &level );   /* get_SoundLevel */
++        ok( hr == S_OK && level == 2 /* Full */, "got hr %#lx, level %d.\n", hr, level );
++        IUnknown_Release( (IUnknown *)monitor );
++        IUnknown_Release( (IUnknown *)player7 );
++    }
++    IMediaPlayer_Release( player );
++}
++
+ START_TEST(mediaplayer)
+ {
+     HRESULT hr;
+@@ -382,6 +424,7 @@
+     test_MediaPlayer_Statics();
+     test_markers();
+     test_system_controls();
++    test_player6_player7();
+ 
+     RoUninitialize();
+ }
