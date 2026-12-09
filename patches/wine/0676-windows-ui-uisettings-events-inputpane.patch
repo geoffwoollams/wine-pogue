@@ -1,0 +1,450 @@
+Subject: windows.ui: UISettings change events, user settings and IUISettings6; InputPane fixes
+
+UISettings' change events (TextScaleFactor, ColorValues, AdvancedEffects,
+AutoHideScrollBars, and IUISettings6's AnimationsEnabled and MessageDuration)
+now keep their handlers and remove them by token instead of returning one fixed
+token. TextScaleFactor, AdvancedEffectsEnabled and AutoHideScrollBars read the
+user's settings where Windows keeps them, with Windows' defaults (scroll bars
+hide on their own). GetColorValue returns E_INVALIDARG for Complement, as
+Windows does, rather than E_NOTIMPL; the class reports its runtime class name.
+
+InputPane.TryHide never set its result, so apps read whatever was in memory;
+it and TryShow now say no keyboard was shown or hidden. Adds
+IInputPaneControl.Visible.
+diff --git a/dlls/windows.ui/uisettings.c b/dlls/windows.ui/uisettings.c
+--- a/dlls/windows.ui/uisettings.c
++++ b/dlls/windows.ui/uisettings.c
+@@ -26,7 +26,9 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(ui);
+ 
+-static EventRegistrationToken dummy_cookie = {.value = 0xdeadbeef};
++/* the settings' change events: handlers are kept (the values don't change while an app runs, so none is raised) */
++enum settings_event { EVENT_TEXT_SCALE, EVENT_COLORS, EVENT_EFFECTS, EVENT_SCROLLBARS, EVENT_ANIMATIONS,
++                      EVENT_MESSAGE_DURATION, EVENT_COUNT };
+ 
+ struct uisettings
+ {
+@@ -35,9 +37,61 @@
+     IUISettings3 IUISettings3_iface;
+     IUISettings4 IUISettings4_iface;
+     IUISettings5 IUISettings5_iface;
++    IUISettings6 IUISettings6_iface;
+     struct weak_reference_source weak_reference_source;
++    CRITICAL_SECTION cs;
++    IUnknown **handlers[EVENT_COUNT];  /* token = event << 24 | index + 1 */
++    UINT32 handler_count[EVENT_COUNT];
+ };
+ 
++static HRESULT handler_add( struct uisettings *impl, enum settings_event event, void *handler, EventRegistrationToken *token )
++{
++    IUnknown **list;
++
++    if (!handler || !token) return E_POINTER;
++    EnterCriticalSection( &impl->cs );
++    if (!(list = realloc( impl->handlers[event], (impl->handler_count[event] + 1) * sizeof(*list) )))
++    {
++        LeaveCriticalSection( &impl->cs );
++        return E_OUTOFMEMORY;
++    }
++    impl->handlers[event] = list;
++    IUnknown_AddRef( (IUnknown *)handler );
++    list[impl->handler_count[event]++] = handler;
++    token->value = ((INT64)event << 24) | impl->handler_count[event];
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT handler_remove( struct uisettings *impl, enum settings_event event, EventRegistrationToken token )
++{
++    UINT32 index = (token.value & 0xffffff) - 1;
++    IUnknown *old = NULL;
++
++    if ((token.value >> 24) != event) return S_OK;
++    EnterCriticalSection( &impl->cs );
++    if (index < impl->handler_count[event])
++    {
++        old = impl->handlers[event][index];
++        impl->handlers[event][index] = NULL;
++    }
++    LeaveCriticalSection( &impl->cs );
++    if (old) IUnknown_Release( old );
++    return S_OK;
++}
++
++/* a DWORD of the user's settings */
++static DWORD settings_dword( const WCHAR *subkey, const WCHAR *name, DWORD def )
++{
++    DWORD ret = def, len = sizeof(ret), type;
++    HKEY hkey;
++
++    if (RegOpenKeyExW( HKEY_CURRENT_USER, subkey, 0, KEY_QUERY_VALUE, &hkey )) return def;
++    if (RegQueryValueExW( hkey, name, NULL, &type, (BYTE *)&ret, &len ) || type != REG_DWORD) ret = def;
++    RegCloseKey( hkey );
++    return ret;
++}
++
+ static inline struct uisettings *impl_from_IUISettings( IUISettings *iface )
+ {
+     return CONTAINING_RECORD( iface, struct uisettings, IUISettings_iface );
+@@ -74,6 +128,10 @@
+     {
+         *out = &impl->IUISettings5_iface;
+     }
++    else if (IsEqualGUID( iid, &IID_IUISettings6 ))
++    {
++        *out = &impl->IUISettings6_iface;
++    }
+     else if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+     {
+         *out = &impl->weak_reference_source.IWeakReferenceSource_iface;
+@@ -104,7 +162,19 @@
+ 
+     TRACE( "iface %p, ref %lu.\n", iface, ref );
+ 
+-    if (!ref) free( impl );
++    if (!ref)
++    {
++        UINT32 event, i;
++
++        for (event = 0; event < EVENT_COUNT; event++)
++        {
++            for (i = 0; i < impl->handler_count[event]; i++)
++                if (impl->handlers[event][i]) IUnknown_Release( impl->handlers[event][i] );
++            free( impl->handlers[event] );
++        }
++        DeleteCriticalSection( &impl->cs );
++        free( impl );
++    }
+     return ref;
+ }
+ 
+@@ -116,14 +186,14 @@
+ 
+ static HRESULT WINAPI uisettings_GetRuntimeClassName( IUISettings *iface, HSTRING *class_name )
+ {
+-    FIXME( "iface %p, class_name %p stub!\n", iface, class_name );
+-    return E_NOTIMPL;
++    static const WCHAR name[] = L"Windows.UI.ViewManagement.UISettings";
++    return WindowsCreateString( name, wcslen( name ), class_name );
+ }
+ 
+ static HRESULT WINAPI uisettings_GetTrustLevel( IUISettings *iface, TrustLevel *trust_level )
+ {
+-    FIXME( "iface %p, trust_level %p stub!\n", iface, trust_level );
+-    return E_NOTIMPL;
++    *trust_level = BaseTrust;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI uisettings_get_HandPreference( IUISettings *iface, enum HandPreference *value )
+@@ -297,25 +367,28 @@
+ 
+ DEFINE_IINSPECTABLE( uisettings2, IUISettings2, struct uisettings, IUISettings_iface );
+ 
++/* Settings > Accessibility > Text size, a percentage from 100 to 225 */
+ static HRESULT WINAPI uisettings2_get_TextScaleFactor( IUISettings2 *iface, DOUBLE *value )
+ {
+-    FIXME( "iface %p, value %p stub!\n", iface, value );
+-    *value = 1.0;
++    DWORD percent = settings_dword( L"Software\\Microsoft\\Accessibility", L"TextScaleFactor", 100 );
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (percent < 100 || percent > 225) percent = 100;
++    *value = percent / 100.0;
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI uisettings2_add_TextScaleFactorChanged( IUISettings2 *iface, ITypedEventHandler_UISettings_IInspectable *handler,
+         EventRegistrationToken *cookie )
+ {
+-    FIXME( "iface %p, handler %p, cookie %p stub!\n", iface, handler, cookie );
+-    *cookie = dummy_cookie;
+-    return S_OK;
++    TRACE( "iface %p, handler %p, cookie %p.\n", iface, handler, cookie );
++    return handler_add( impl_from_IUISettings2( iface ), EVENT_TEXT_SCALE, handler, cookie );
+ }
+ 
+ static HRESULT WINAPI uisettings2_remove_TextScaleFactorChanged( IUISettings2 *iface, EventRegistrationToken cookie )
+ {
+-    FIXME( "iface %p, cookie %#I64x stub!\n", iface, cookie.value );
+-    return S_OK;
++    TRACE( "iface %p, cookie %#I64x.\n", iface, cookie.value );
++    return handler_remove( impl_from_IUISettings2( iface ), EVENT_TEXT_SCALE, cookie );
+ }
+ 
+ static const struct IUISettings2Vtbl uisettings2_vtbl =
+@@ -431,8 +504,9 @@
+         get_accent_palette_color( 0, value );
+         break;
+     default:
+-        FIXME( "type %d not implemented.\n", type );
+-        return E_NOTIMPL;
++        /* Complement isn't supported on Windows either */
++        WARN( "type %d not supported.\n", type );
++        return E_INVALIDARG;
+     }
+ 
+     TRACE( "Returning value.A = %d, value.R = %d, value.G = %d, value.B = %d\n", value->A, value->R, value->G, value->B );
+@@ -441,15 +515,14 @@
+ 
+ static HRESULT WINAPI uisettings3_add_ColorValuesChanged( IUISettings3 *iface, ITypedEventHandler_UISettings_IInspectable *handler, EventRegistrationToken *cookie )
+ {
+-    FIXME( "iface %p, handler %p, cookie %p stub!\n", iface, handler, cookie );
+-    *cookie = dummy_cookie;
+-    return S_OK;
++    TRACE( "iface %p, handler %p, cookie %p.\n", iface, handler, cookie );
++    return handler_add( impl_from_IUISettings3( iface ), EVENT_COLORS, handler, cookie );
+ }
+ 
+ static HRESULT WINAPI uisettings3_remove_ColorValuesChanged( IUISettings3 *iface, EventRegistrationToken cookie )
+ {
+-    FIXME( "iface %p, cookie %#I64x stub!\n", iface, cookie.value );
+-    return S_OK;
++    TRACE( "iface %p, cookie %#I64x.\n", iface, cookie.value );
++    return handler_remove( impl_from_IUISettings3( iface ), EVENT_COLORS, cookie );
+ }
+ 
+ static const struct IUISettings3Vtbl uisettings3_vtbl =
+@@ -469,24 +542,24 @@
+ 
+ DEFINE_IINSPECTABLE( uisettings4, IUISettings4, struct uisettings, IUISettings_iface );
+ 
++/* Settings > Personalization > Colors > Transparency effects */
+ static HRESULT WINAPI uisettings4_get_AdvancedEffectsEnabled( IUISettings4 *iface, boolean *value )
+ {
+-    FIXME( "iface %p, value %p stub!.\n", iface, value );
+-    *value = TRUE;
++    TRACE( "iface %p, value %p.\n", iface, value );
++    *value = !!settings_dword( L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"EnableTransparency", 1 );
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI uisettings4_add_AdvancedEffectsEnabledChanged( IUISettings4 *iface, ITypedEventHandler_UISettings_IInspectable *handler, EventRegistrationToken *cookie )
+ {
+-    FIXME( "iface %p, handler %p, cookie %p stub!\n", iface, handler, cookie );
+-    *cookie = dummy_cookie;
+-    return S_OK;
++    TRACE( "iface %p, handler %p, cookie %p.\n", iface, handler, cookie );
++    return handler_add( impl_from_IUISettings4( iface ), EVENT_EFFECTS, handler, cookie );
+ }
+ 
+ static HRESULT WINAPI uisettings4_remove_AdvancedEffectsEnabledChanged( IUISettings4 *iface, EventRegistrationToken cookie )
+ {
+-    FIXME( "iface %p, cookie %#I64x stub!\n", iface, cookie.value );
+-    return S_OK;
++    TRACE( "iface %p, cookie %#I64x.\n", iface, cookie.value );
++    return handler_remove( impl_from_IUISettings4( iface ), EVENT_EFFECTS, cookie );
+ }
+ 
+ static const struct IUISettings4Vtbl uisettings4_vtbl =
+@@ -506,25 +579,25 @@
+ 
+ DEFINE_IINSPECTABLE( uisettings5, IUISettings5, struct uisettings, IUISettings_iface );
+ 
++/* Settings > Accessibility > Visual effects > Always show scrollbars (off by default: they hide) */
+ static HRESULT WINAPI uisettings5_get_AutoHideScrollBars( IUISettings5 *iface, boolean *value )
+ {
+-    FIXME( "iface %p, value %p stub!.\n", iface, value );
+-    *value = FALSE;
++    TRACE( "iface %p, value %p.\n", iface, value );
++    *value = !!settings_dword( L"Control Panel\\Accessibility", L"DynamicScrollbars", 1 );
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI uisettings5_add_AutoHideScrollBarsChanged( IUISettings5 *iface, ITypedEventHandler_UISettings_UISettingsAutoHideScrollBarsChangedEventArgs *handler,
+                                                                  EventRegistrationToken *cookie )
+ {
+-    FIXME( "iface %p, handler %p, cookie %p stub!\n", iface, handler, cookie );
+-    *cookie = dummy_cookie;
+-    return S_OK;
++    TRACE( "iface %p, handler %p, cookie %p.\n", iface, handler, cookie );
++    return handler_add( impl_from_IUISettings5( iface ), EVENT_SCROLLBARS, handler, cookie );
+ }
+ 
+ static HRESULT WINAPI uisettings5_remove_AutoHideScrollBarsChanged( IUISettings5 *iface, EventRegistrationToken cookie )
+ {
+-    FIXME( "iface %p, cookie %#I64x stub!\n", iface, cookie.value );
+-    return S_OK;
++    TRACE( "iface %p, cookie %#I64x.\n", iface, cookie.value );
++    return handler_remove( impl_from_IUISettings5( iface ), EVENT_SCROLLBARS, cookie );
+ }
+ 
+ static const struct IUISettings5Vtbl uisettings5_vtbl =
+@@ -542,6 +615,50 @@
+     uisettings5_remove_AutoHideScrollBarsChanged,
+ };
+ 
++DEFINE_IINSPECTABLE( uisettings6, IUISettings6, struct uisettings, IUISettings_iface );
++
++static HRESULT WINAPI uisettings6_add_AnimationsEnabledChanged( IUISettings6 *iface,
++        ITypedEventHandler_UISettings_UISettingsAnimationsEnabledChangedEventArgs *handler, EventRegistrationToken *cookie )
++{
++    TRACE( "iface %p, handler %p, cookie %p.\n", iface, handler, cookie );
++    return handler_add( impl_from_IUISettings6( iface ), EVENT_ANIMATIONS, handler, cookie );
++}
++
++static HRESULT WINAPI uisettings6_remove_AnimationsEnabledChanged( IUISettings6 *iface, EventRegistrationToken cookie )
++{
++    TRACE( "iface %p, cookie %#I64x.\n", iface, cookie.value );
++    return handler_remove( impl_from_IUISettings6( iface ), EVENT_ANIMATIONS, cookie );
++}
++
++static HRESULT WINAPI uisettings6_add_MessageDurationChanged( IUISettings6 *iface,
++        ITypedEventHandler_UISettings_UISettingsMessageDurationChangedEventArgs *handler, EventRegistrationToken *cookie )
++{
++    TRACE( "iface %p, handler %p, cookie %p.\n", iface, handler, cookie );
++    return handler_add( impl_from_IUISettings6( iface ), EVENT_MESSAGE_DURATION, handler, cookie );
++}
++
++static HRESULT WINAPI uisettings6_remove_MessageDurationChanged( IUISettings6 *iface, EventRegistrationToken cookie )
++{
++    TRACE( "iface %p, cookie %#I64x.\n", iface, cookie.value );
++    return handler_remove( impl_from_IUISettings6( iface ), EVENT_MESSAGE_DURATION, cookie );
++}
++
++static const struct IUISettings6Vtbl uisettings6_vtbl =
++{
++    uisettings6_QueryInterface,
++    uisettings6_AddRef,
++    uisettings6_Release,
++    /* IInspectable methods */
++    uisettings6_GetIids,
++    uisettings6_GetRuntimeClassName,
++    uisettings6_GetTrustLevel,
++    /* IUISettings6 methods */
++    uisettings6_add_AnimationsEnabledChanged,
++    uisettings6_remove_AnimationsEnabledChanged,
++    uisettings6_add_MessageDurationChanged,
++    uisettings6_remove_MessageDurationChanged,
++};
++
+ struct uisettings_statics
+ {
+     IActivationFactory IActivationFactory_iface;
+@@ -625,11 +742,14 @@
+     impl->IUISettings3_iface.lpVtbl = &uisettings3_vtbl;
+     impl->IUISettings4_iface.lpVtbl = &uisettings4_vtbl;
+     impl->IUISettings5_iface.lpVtbl = &uisettings5_vtbl;
++    impl->IUISettings6_iface.lpVtbl = &uisettings6_vtbl;
++    InitializeCriticalSection( &impl->cs );
+ 
+     if (FAILED(hr = weak_reference_source_init( &impl->weak_reference_source,
+                                                 (IUnknown *)&impl->IUISettings_iface )))
+     {
+         *instance = NULL;
++        DeleteCriticalSection( &impl->cs );
+         free( impl );
+         return hr;
+     }
+diff --git a/dlls/windows.ui/inputpane.c b/dlls/windows.ui/inputpane.c
+--- a/dlls/windows.ui/inputpane.c
++++ b/dlls/windows.ui/inputpane.c
+@@ -30,7 +30,9 @@
+ {
+     IInputPane IInputPane_iface;
+     IInputPane2 IInputPane2_iface;
++    IInputPaneControl IInputPaneControl_iface;
+     LONG ref;
++    boolean visible;   /* IInputPaneControl.Visible: whether the app wants the keyboard shown */
+ };
+ 
+ static inline struct inputpane *impl_from_IInputPane( IInputPane *iface )
+@@ -57,6 +59,10 @@
+     {
+         *out = &impl->IInputPane2_iface;
+     }
++    else if (IsEqualGUID( iid, &IID_IInputPaneControl ))
++    {
++        *out = &impl->IInputPaneControl_iface;
++    }
+ 
+     if (!*out)
+     {
+@@ -95,14 +101,14 @@
+ 
+ static HRESULT WINAPI inputpane_GetRuntimeClassName( IInputPane *iface, HSTRING *class_name )
+ {
+-    FIXME( "iface %p, class_name %p stub!\n", iface, class_name );
+-    return E_NOTIMPL;
++    static const WCHAR name[] = L"Windows.UI.ViewManagement.InputPane";
++    return WindowsCreateString( name, wcslen( name ), class_name );
+ }
+ 
+ static HRESULT WINAPI inputpane_GetTrustLevel( IInputPane *iface, TrustLevel *trust_level )
+ {
+-    FIXME( "iface %p, trust_level %p stub!\n", iface, trust_level );
+-    return E_NOTIMPL;
++    *trust_level = BaseTrust;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI inputpane_add_Showing( IInputPane *iface, ITypedEventHandler_InputPane_InputPaneVisibilityEventArgs *handler, EventRegistrationToken *token )
+@@ -164,16 +170,20 @@
+ 
+ DEFINE_IINSPECTABLE( inputpane2, IInputPane2, struct inputpane, IInputPane_iface );
+ 
++/* there is no touch keyboard: it can't be shown, and is never up to hide */
+ static HRESULT WINAPI inputpane2_TryShow( IInputPane2 *iface, boolean *result )
+ {
+-    FIXME( "iface %p, result %p stub!\n", iface, result );
++    TRACE( "iface %p, result %p: no touch keyboard.\n", iface, result );
++    if (!result) return E_POINTER;
+     *result = FALSE;
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI inputpane2_TryHide( IInputPane2 *iface, boolean *result )
+ {
+-    FIXME( "iface %p, result %p stub!\n", iface, result );
++    TRACE( "iface %p, result %p: no touch keyboard.\n", iface, result );
++    if (!result) return E_POINTER;
++    *result = FALSE;
+     return S_OK;
+ }
+ 
+@@ -207,6 +217,36 @@
+     return CONTAINING_RECORD( iface, struct inputpane_statics, IActivationFactory_iface );
+ }
+ 
++DEFINE_IINSPECTABLE( inputpane_control, IInputPaneControl, struct inputpane, IInputPane_iface );
++
++static HRESULT WINAPI inputpane_control_get_Visible( IInputPaneControl *iface, boolean *value )
++{
++    if (!value) return E_POINTER;
++    *value = impl_from_IInputPaneControl( iface )->visible;
++    return S_OK;
++}
++
++static HRESULT WINAPI inputpane_control_put_Visible( IInputPaneControl *iface, boolean value )
++{
++    TRACE( "iface %p, value %d.\n", iface, value );
++    impl_from_IInputPaneControl( iface )->visible = value;
++    return S_OK;
++}
++
++static const struct IInputPaneControlVtbl inputpane_control_vtbl =
++{
++    inputpane_control_QueryInterface,
++    inputpane_control_AddRef,
++    inputpane_control_Release,
++    /* IInspectable methods */
++    inputpane_control_GetIids,
++    inputpane_control_GetRuntimeClassName,
++    inputpane_control_GetTrustLevel,
++    /* IInputPaneControl methods */
++    inputpane_control_get_Visible,
++    inputpane_control_put_Visible,
++};
++
+ static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
+ {
+     struct inputpane_statics *impl = impl_from_IActivationFactory( iface );
+@@ -292,6 +332,7 @@
+ 
+     impl->IInputPane_iface.lpVtbl = &inputpane_vtbl;
+     impl->IInputPane2_iface.lpVtbl = &inputpane2_vtbl;
++    impl->IInputPaneControl_iface.lpVtbl = &inputpane_control_vtbl;
+     impl->ref = 1;
+ 
+     *instance = (IInspectable *)&impl->IInputPane_iface;
