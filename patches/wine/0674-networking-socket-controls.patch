@@ -1,0 +1,683 @@
+Subject: windows.networking: datagram control settings, CancelIO, transfer ownership and adapters
+
+Games doing LAN discovery and multiplayer set DatagramSocketControl options
+before binding: they were lost (each Control was a new object) and Control2/3
+(inbound buffer size, don't fragment, MulticastOnly) were missing. They now
+belong to the socket and are applied to it (SO_RCVBUF, IP_TTL, IP_DONTFRAGMENT,
+low-latency TOS).
+
+Adds IDatagramSocket3, IStreamSocket3 and IStreamSocketListener3 (CancelIOAsync,
+EnableTransferOwnership and TransferOwnership, which keep the socket since apps
+are never suspended here), IStreamSocket2's ConnectAsync with an adapter,
+IStreamSocketListener2's BindServiceNameAsync with a protection level and
+adapter, IStreamSocketListenerControl2 (NoDelay, KeepAlive, send buffer, hop
+limit, applied to each accepted connection) and MessageReceived's
+GetDataStream.
+diff --git a/dlls/windows.networking/Makefile.in b/dlls/windows.networking/Makefile.in
+--- a/dlls/windows.networking/Makefile.in
++++ b/dlls/windows.networking/Makefile.in
+@@ -1,5 +1,5 @@
+ MODULE = windows.networking.dll
+-IMPORTS = combase ws2_32 winhttp secur32
++IMPORTS = combase ws2_32 winhttp secur32 shcore
+ 
+ SOURCES = \
+ 	classes.idl \
+diff --git a/dlls/windows.networking/datagram.c b/dlls/windows.networking/datagram.c
+--- a/dlls/windows.networking/datagram.c
++++ b/dlls/windows.networking/datagram.c
+@@ -19,6 +19,7 @@
+  */
+ 
+ #include "private.h"
++#include "shcore.h"
+ #include "wine/iid_once.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(winsock);
+@@ -31,8 +32,14 @@
+     IDatagramSocket IDatagramSocket_iface;
+     IDatagramSocket2 IDatagramSocket2_iface;
+     IClosable IClosable_iface;
++    IDatagramSocket3 IDatagramSocket3_iface;
+     LONG ref;
+     CRITICAL_SECTION cs;
++    /* DatagramSocketControl's settings, applied to the socket when it is made and when they change */
++    SocketQualityOfService quality;
++    BYTE hops;
++    UINT32 inbound_size;
++    boolean dont_fragment, multicast_only;
+     SOCKET s;
+     HANDLE thread;
+     BOOL connected;
+@@ -46,6 +53,7 @@
+ static inline struct datagram *impl_from_IDatagramSocket( IDatagramSocket *iface ) { return CONTAINING_RECORD( iface, struct datagram, IDatagramSocket_iface ); }
+ static inline struct datagram *impl_from_IDatagramSocket2( IDatagramSocket2 *iface ) { return CONTAINING_RECORD( iface, struct datagram, IDatagramSocket2_iface ); }
+ static inline struct datagram *impl_from_IClosable( IClosable *iface ) { return CONTAINING_RECORD( iface, struct datagram, IClosable_iface ); }
++static inline struct datagram *impl_from_IDatagramSocket3( IDatagramSocket3 *iface ) { return CONTAINING_RECORD( iface, struct datagram, IDatagramSocket3_iface ); }
+ 
+ /* ---- the arguments of MessageReceived ---- */
+ 
+@@ -126,11 +134,43 @@
+     return hr;
+ }
+ 
++/* the datagram as a stream to read from: an in-memory stream holding a copy */
+ static HRESULT WINAPI args_GetDataStream( IDatagramSocketMessageReceivedEventArgs *iface, IInputStream **value )
+ {
+-    FIXME( "iface %p, value %p stub!\n", iface, value );
++    static const WCHAR name[] = L"Windows.Storage.Streams.InMemoryRandomAccessStream";
++    struct message_args *impl = impl_from_args( iface );
++    IRandomAccessStream *stream = NULL;
++    IBufferByteAccess *access;
++    IInspectable *instance;
++    UINT32 length = 0;
++    IStream *writer;
++    HSTRING str;
++    BYTE *data;
++    HRESULT hr;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
+     *value = NULL;
+-    return E_NOTIMPL;
++    IBuffer_get_Length( impl->buffer, &length );
++    if (FAILED(hr = IBuffer_QueryInterface( impl->buffer, &IID_IBufferByteAccess, (void **)&access ))) return hr;
++    hr = IBufferByteAccess_Buffer( access, &data );
++    IBufferByteAccess_Release( access );
++    if (FAILED(hr)) return hr;
++    if (FAILED(hr = WindowsCreateString( name, wcslen( name ), &str ))) return hr;
++    hr = RoActivateInstance( str, &instance );
++    WindowsDeleteString( str );
++    if (FAILED(hr)) return hr;
++    hr = IInspectable_QueryInterface( instance, &IID_IRandomAccessStream, (void **)&stream );
++    IInspectable_Release( instance );
++    if (FAILED(hr)) return hr;
++    if (SUCCEEDED(hr = CreateStreamOverRandomAccessStream( (IUnknown *)stream, &IID_IStream, (void **)&writer )))
++    {
++        hr = IStream_Write( writer, data, length, NULL );
++        IStream_Release( writer );
++    }
++    if (SUCCEEDED(hr)) hr = IRandomAccessStream_GetInputStreamAt( stream, 0, value );
++    IRandomAccessStream_Release( stream );
++    return hr;
+ }
+ 
+ static const IDatagramSocketMessageReceivedEventArgsVtbl args_vtbl =
+@@ -231,6 +271,32 @@
+     if (thread) { WaitForSingleObject( thread, 1000 ); CloseHandle( thread ); }
+ }
+ 
++/* the control's settings on the socket, if there is one yet; called with cs held */
++static void datagram_apply_options( struct datagram *impl )
++{
++    DWORD value;
++
++    if (impl->s == INVALID_SOCKET) return;
++    if (impl->hops)
++    {
++        value = impl->hops;
++        setsockopt( impl->s, IPPROTO_IP, IP_TTL, (char *)&value, sizeof(value) );
++        setsockopt( impl->s, IPPROTO_IP, IP_MULTICAST_TTL, (char *)&value, sizeof(value) );
++    }
++    if (impl->inbound_size)
++    {
++        value = impl->inbound_size;
++        setsockopt( impl->s, SOL_SOCKET, SO_RCVBUF, (char *)&value, sizeof(value) );
++    }
++    value = impl->dont_fragment;
++    setsockopt( impl->s, IPPROTO_IP, IP_DONTFRAGMENT, (char *)&value, sizeof(value) );
++    if (impl->quality == SocketQualityOfService_LowLatency)
++    {
++        value = 0xb8;   /* DSCP EF, as Windows marks low-latency traffic */
++        setsockopt( impl->s, IPPROTO_IP, IP_TOS, (char *)&value, sizeof(value) );
++    }
++}
++
+ /* the socket is made when it is first needed, in the family of what it binds or connects to */
+ static HRESULT datagram_open( struct datagram *impl, int family )
+ {
+@@ -244,9 +310,11 @@
+         LeaveCriticalSection( &impl->cs );
+         return HRESULT_FROM_WIN32( WSAGetLastError() );
+     }
++    /* several sockets may share a port (MulticastOnly asks for it; LAN discovery relies on it) */
+     setsockopt( s, SOL_SOCKET, SO_REUSEADDR, (char *)&on, sizeof(on) );
+     setsockopt( s, SOL_SOCKET, SO_BROADCAST, (char *)&on, sizeof(on) );
+     impl->s = s;
++    datagram_apply_options( impl );
+     LeaveCriticalSection( &impl->cs );
+     return S_OK;
+ }
+@@ -359,21 +427,39 @@
+ 
+ /* ---- Control and Information: kept values, and the socket's names ---- */
+ 
+-struct control { IDatagramSocketControl IDatagramSocketControl_iface; LONG ref; SocketQualityOfService quality; BYTE hops; };
++/* DatagramSocketControl: the socket's own settings, which apply to it as they change */
++struct control
++{
++    IDatagramSocketControl IDatagramSocketControl_iface;
++    const void *const *control2_vtbl;
++    const void *const *control3_vtbl;
++    LONG ref;
++    struct datagram *socket;   /* a reference */
++};
++
++static const GUID IID_IDatagramSocketControl2_ = {0x33ead5c2, 0x979c, 0x4415, {0x82, 0xa1, 0x3c, 0xfa, 0xf6, 0x46, 0xc1, 0x92}};
++static const GUID IID_IDatagramSocketControl3_ = {0xd4eb8256, 0x1f6d, 0x4598, {0x9b, 0x57, 0xd4, 0x2a, 0x00, 0x1d, 0xf3, 0x49}};
+ 
+ static inline struct control *impl_from_control( IDatagramSocketControl *iface ) { return CONTAINING_RECORD( iface, struct control, IDatagramSocketControl_iface ); }
+ 
+ static HRESULT WINAPI control_QueryInterface( IDatagramSocketControl *iface, REFIID iid, void **out )
+ {
++    struct control *impl = impl_from_control( iface );
++
+     if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
+         IsEqualGUID( iid, &IID_IDatagramSocketControl ))
++        *out = &impl->IDatagramSocketControl_iface;
++    else if (IsEqualGUID( iid, &IID_IDatagramSocketControl2_ ))
++        *out = &impl->control2_vtbl;
++    else if (IsEqualGUID( iid, &IID_IDatagramSocketControl3_ ))
++        *out = &impl->control3_vtbl;
++    else
+     {
+-        *out = iface;
+-        IUnknown_AddRef( iface );
+-        return S_OK;
++        *out = NULL;
++        return E_NOINTERFACE;
+     }
+-    *out = NULL;
+-    return E_NOINTERFACE;
++    InterlockedIncrement( &impl->ref );
++    return S_OK;
+ }
+ 
+ static ULONG WINAPI control_AddRef( IDatagramSocketControl *iface ) { return InterlockedIncrement( &impl_from_control( iface )->ref ); }
+@@ -382,17 +468,49 @@
+ {
+     struct control *impl = impl_from_control( iface );
+     ULONG ref = InterlockedDecrement( &impl->ref );
+-    if (!ref) free( impl );
++    if (!ref)
++    {
++        IDatagramSocket_Release( &impl->socket->IDatagramSocket_iface );
++        free( impl );
++    }
+     return ref;
+ }
+ 
+ static HRESULT WINAPI control_GetIids( IDatagramSocketControl *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
+-static HRESULT WINAPI control_GetRuntimeClassName( IDatagramSocketControl *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI control_GetRuntimeClassName( IDatagramSocketControl *iface, HSTRING *name )
++{
++    return WindowsCreateString( L"Windows.Networking.Sockets.DatagramSocketControl", 48, name );
++}
+ static HRESULT WINAPI control_GetTrustLevel( IDatagramSocketControl *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
+-static HRESULT WINAPI control_get_QualityOfService( IDatagramSocketControl *iface, SocketQualityOfService *value ) { *value = impl_from_control( iface )->quality; return S_OK; }
+-static HRESULT WINAPI control_put_QualityOfService( IDatagramSocketControl *iface, SocketQualityOfService value ) { impl_from_control( iface )->quality = value; return S_OK; }
+-static HRESULT WINAPI control_get_OutboundUnicastHopLimit( IDatagramSocketControl *iface, BYTE *value ) { *value = impl_from_control( iface )->hops; return S_OK; }
+-static HRESULT WINAPI control_put_OutboundUnicastHopLimit( IDatagramSocketControl *iface, BYTE value ) { impl_from_control( iface )->hops = value; return S_OK; }
++
++#define CONTROL_PROPERTY( name, type, field )                                                                        \
++    static HRESULT control_get_##name##_( struct datagram *impl, type *value )                                     \
++    {                                                                                                              \
++        if (!value) return E_POINTER;                                                                              \
++        EnterCriticalSection( &impl->cs );                                                                         \
++        *value = impl->field;                                                                                      \
++        LeaveCriticalSection( &impl->cs );                                                                         \
++        return S_OK;                                                                                               \
++    }                                                                                                              \
++    static HRESULT control_put_##name##_( struct datagram *impl, type value )                                      \
++    {                                                                                                              \
++        EnterCriticalSection( &impl->cs );                                                                         \
++        impl->field = value;                                                                                       \
++        datagram_apply_options( impl );                                                                            \
++        LeaveCriticalSection( &impl->cs );                                                                         \
++        return S_OK;                                                                                               \
++    }
++
++CONTROL_PROPERTY( QualityOfService, SocketQualityOfService, quality )
++CONTROL_PROPERTY( OutboundUnicastHopLimit, BYTE, hops )
++CONTROL_PROPERTY( InboundBufferSizeInBytes, UINT32, inbound_size )
++CONTROL_PROPERTY( DontFragment, boolean, dont_fragment )
++CONTROL_PROPERTY( MulticastOnly, boolean, multicast_only )
++
++static HRESULT WINAPI control_get_QualityOfService( IDatagramSocketControl *iface, SocketQualityOfService *value ) { return control_get_QualityOfService_( impl_from_control( iface )->socket, value ); }
++static HRESULT WINAPI control_put_QualityOfService( IDatagramSocketControl *iface, SocketQualityOfService value ) { return control_put_QualityOfService_( impl_from_control( iface )->socket, value ); }
++static HRESULT WINAPI control_get_OutboundUnicastHopLimit( IDatagramSocketControl *iface, BYTE *value ) { return control_get_OutboundUnicastHopLimit_( impl_from_control( iface )->socket, value ); }
++static HRESULT WINAPI control_put_OutboundUnicastHopLimit( IDatagramSocketControl *iface, BYTE value ) { return control_put_OutboundUnicastHopLimit_( impl_from_control( iface )->socket, value ); }
+ 
+ static const IDatagramSocketControlVtbl control_vtbl =
+ {
+@@ -401,6 +519,44 @@
+     control_get_OutboundUnicastHopLimit, control_put_OutboundUnicastHopLimit,
+ };
+ 
++#define CONTROL_IUNKNOWN( pfx, member )                                                                            \
++    static struct control *pfx##_from( void *iface ) { return CONTAINING_RECORD( iface, struct control, member ); } \
++    static HRESULT WINAPI pfx##_QueryInterface( void *iface, REFIID iid, void **out )                             \
++    { return control_QueryInterface( &pfx##_from( iface )->IDatagramSocketControl_iface, iid, out ); }             \
++    static ULONG WINAPI pfx##_AddRef( void *iface ) { return control_AddRef( &pfx##_from( iface )->IDatagramSocketControl_iface ); } \
++    static ULONG WINAPI pfx##_Release( void *iface ) { return control_Release( &pfx##_from( iface )->IDatagramSocketControl_iface ); } \
++    static HRESULT WINAPI pfx##_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }             \
++    static HRESULT WINAPI pfx##_GetRuntimeClassName( void *iface, HSTRING *name )                                \
++    { return control_GetRuntimeClassName( &pfx##_from( iface )->IDatagramSocketControl_iface, name ); }            \
++    static HRESULT WINAPI pfx##_GetTrustLevel( void *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++CONTROL_IUNKNOWN( control2, control2_vtbl )
++CONTROL_IUNKNOWN( control3, control3_vtbl )
++
++static HRESULT WINAPI control2_get_InboundBufferSizeInBytes( void *iface, UINT32 *value ) { return control_get_InboundBufferSizeInBytes_( control2_from( iface )->socket, value ); }
++static HRESULT WINAPI control2_put_InboundBufferSizeInBytes( void *iface, UINT32 value ) { return control_put_InboundBufferSizeInBytes_( control2_from( iface )->socket, value ); }
++static HRESULT WINAPI control2_get_DontFragment( void *iface, boolean *value ) { return control_get_DontFragment_( control2_from( iface )->socket, value ); }
++static HRESULT WINAPI control2_put_DontFragment( void *iface, boolean value ) { return control_put_DontFragment_( control2_from( iface )->socket, value ); }
++
++/* implements Windows.Networking.Sockets.IDatagramSocketControl2 */
++static const void *const control2_vtbl[] =
++{
++    control2_QueryInterface, control2_AddRef, control2_Release, control2_GetIids, control2_GetRuntimeClassName,
++    control2_GetTrustLevel, control2_get_InboundBufferSizeInBytes, control2_put_InboundBufferSizeInBytes,
++    control2_get_DontFragment, control2_put_DontFragment,
++};
++
++/* sharing the port with other sockets: they always may here (SO_REUSEADDR), so it is only kept */
++static HRESULT WINAPI control3_get_MulticastOnly( void *iface, boolean *value ) { return control_get_MulticastOnly_( control3_from( iface )->socket, value ); }
++static HRESULT WINAPI control3_put_MulticastOnly( void *iface, boolean value ) { return control_put_MulticastOnly_( control3_from( iface )->socket, value ); }
++
++/* implements Windows.Networking.Sockets.IDatagramSocketControl3 */
++static const void *const control3_vtbl[] =
++{
++    control3_QueryInterface, control3_AddRef, control3_Release, control3_GetIids, control3_GetRuntimeClassName,
++    control3_GetTrustLevel, control3_get_MulticastOnly, control3_put_MulticastOnly,
++};
++
+ struct information { IDatagramSocketInformation IDatagramSocketInformation_iface; LONG ref; struct datagram *socket; };
+ 
+ static inline struct information *impl_from_information( IDatagramSocketInformation *iface ) { return CONTAINING_RECORD( iface, struct information, IDatagramSocketInformation_iface ); }
+@@ -484,6 +640,7 @@
+         IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IDatagramSocket ))
+         *out = &impl->IDatagramSocket_iface;
+     else if (IsEqualGUID( iid, &IID_IDatagramSocket2 )) *out = &impl->IDatagramSocket2_iface;
++    else if (IsEqualGUID( iid, &IID_IDatagramSocket3 )) *out = &impl->IDatagramSocket3_iface;
+     else if (IsEqualGUID( iid, &IID_IClosable )) *out = &impl->IClosable_iface;
+     else
+     {
+@@ -532,9 +689,14 @@
+ {
+     struct control *impl;
+ 
++    if (!value) return E_POINTER;
+     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
+     impl->IDatagramSocketControl_iface.lpVtbl = &control_vtbl;
++    impl->control2_vtbl = control2_vtbl;
++    impl->control3_vtbl = control3_vtbl;
+     impl->ref = 1;
++    impl->socket = impl_from_IDatagramSocket( iface );
++    IDatagramSocket_AddRef( iface );
+     *value = &impl->IDatagramSocketControl_iface;
+     return S_OK;
+ }
+@@ -692,6 +854,7 @@
+ 
+ FORWARD( datagram2, IDatagramSocket2, impl_from_IDatagramSocket2 )
+ FORWARD( closable, IClosable, impl_from_IClosable )
++FORWARD( datagram3, IDatagramSocket3, impl_from_IDatagramSocket3 )
+ 
+ static HRESULT WINAPI datagram2_BindServiceNameAndAdapterAsync( IDatagramSocket2 *iface, HSTRING service,
+                                                                 INetworkAdapter *adapter, IAsyncAction **value )
+@@ -705,6 +868,55 @@
+     datagram2_GetTrustLevel, datagram2_BindServiceNameAndAdapterAsync,
+ };
+ 
++/* no operation is left waiting on the socket: what is pending completes on its own thread */
++static HRESULT WINAPI datagram3_CancelIOAsync( IDatagramSocket3 *iface, IAsyncAction **value )
++{
++    TRACE( "iface %p.\n", iface );
++    return async_action_create( S_OK, value );
++}
++
++/* handing the socket to the socket broker while the app is suspended: the app is never suspended here, so it keeps
++ * the socket itself */
++static HRESULT WINAPI datagram3_EnableTransferOwnership( IDatagramSocket3 *iface, GUID task )
++{
++    TRACE( "iface %p, task %s.\n", iface, debugstr_guid( &task ) );
++    return S_OK;
++}
++
++static HRESULT WINAPI datagram3_EnableTransferOwnershipWithConnectedStandbyAction( IDatagramSocket3 *iface, GUID task,
++                                                                                   SocketActivityConnectedStandbyAction action )
++{
++    TRACE( "iface %p, task %s, action %d.\n", iface, debugstr_guid( &task ), action );
++    return S_OK;
++}
++
++static HRESULT WINAPI datagram3_TransferOwnership( IDatagramSocket3 *iface, HSTRING id )
++{
++    TRACE( "iface %p, id %s.\n", iface, debugstr_hstring( id ) );
++    return S_OK;
++}
++
++static HRESULT WINAPI datagram3_TransferOwnershipWithContext( IDatagramSocket3 *iface, HSTRING id, ISocketActivityContext *context )
++{
++    TRACE( "iface %p, id %s, context %p.\n", iface, debugstr_hstring( id ), context );
++    return S_OK;
++}
++
++static HRESULT WINAPI datagram3_TransferOwnershipWithContextAndKeepAliveTime( IDatagramSocket3 *iface, HSTRING id,
++                                                                              ISocketActivityContext *context, TimeSpan time )
++{
++    TRACE( "iface %p, id %s, context %p.\n", iface, debugstr_hstring( id ), context );
++    return S_OK;
++}
++
++static const IDatagramSocket3Vtbl datagram3_vtbl =
++{
++    datagram3_QueryInterface, datagram3_AddRef, datagram3_Release, datagram3_GetIids, datagram3_GetRuntimeClassName,
++    datagram3_GetTrustLevel, datagram3_CancelIOAsync, datagram3_EnableTransferOwnership,
++    datagram3_EnableTransferOwnershipWithConnectedStandbyAction, datagram3_TransferOwnership,
++    datagram3_TransferOwnershipWithContext, datagram3_TransferOwnershipWithContextAndKeepAliveTime,
++};
++
+ static HRESULT WINAPI closable_Close( IClosable *iface )
+ {
+     TRACE( "iface %p.\n", iface );
+@@ -748,6 +960,7 @@
+     impl->IDatagramSocket_iface.lpVtbl = &datagram_vtbl;
+     impl->IDatagramSocket2_iface.lpVtbl = &datagram2_vtbl;
+     impl->IClosable_iface.lpVtbl = &closable_vtbl;
++    impl->IDatagramSocket3_iface.lpVtbl = &datagram3_vtbl;
+     impl->ref = 1;
+     impl->s = INVALID_SOCKET;
+     InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
+diff --git a/dlls/windows.networking/streamsocket.c b/dlls/windows.networking/streamsocket.c
+--- a/dlls/windows.networking/streamsocket.c
++++ b/dlls/windows.networking/streamsocket.c
+@@ -232,6 +232,8 @@
+ {
+     IStreamSocket IStreamSocket_iface;
+     IClosable IClosable_iface;
++    const void *const *socket2_vtbl;
++    const void *const *socket3_vtbl;
+     LONG ref;
+     SOCKET s;                 /* INVALID_SOCKET until connected */
+     IInspectable *streams;    /* IInputStream and IOutputStream */
+@@ -252,6 +254,9 @@
+     return CONTAINING_RECORD( iface, struct streamsocket, IClosable_iface );
+ }
+ 
++static const GUID IID_IStreamSocket2_ = {0x29d0e575, 0xf314, 0x4d09, {0xad, 0xf0, 0x0f, 0xbd, 0x96, 0x7f, 0xbd, 0x9f}};
++static const GUID IID_IStreamSocket3_ = {0x3f430b00, 0x9d28, 0x4854, {0xba, 0xc3, 0x23, 0x01, 0x94, 0x1e, 0xc2, 0x23}};
++
+ static HRESULT WINAPI socket_QueryInterface( IStreamSocket *iface, REFIID iid, void **out )
+ {
+     struct streamsocket *impl = impl_from_IStreamSocket( iface );
+@@ -263,6 +268,10 @@
+         *out = &impl->IStreamSocket_iface;
+     else if (IsEqualGUID( iid, &IID_IClosable ))
+         *out = &impl->IClosable_iface;
++    else if (IsEqualGUID( iid, &IID_IStreamSocket2_ ))
++        *out = &impl->socket2_vtbl;
++    else if (IsEqualGUID( iid, &IID_IStreamSocket3_ ))
++        *out = &impl->socket3_vtbl;
+     else
+     {
+         if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+@@ -594,6 +603,61 @@
+     closable_Close,
+ };
+ 
++/* IStreamSocket2 and 3 */
++
++#define SOCKET_IUNKNOWN( pfx, member )                                                                              \
++    static struct streamsocket *pfx##_from( void *iface ) { return CONTAINING_RECORD( iface, struct streamsocket, member ); } \
++    static HRESULT WINAPI pfx##_QueryInterface( void *iface, REFIID iid, void **out )                              \
++    { return socket_QueryInterface( &pfx##_from( iface )->IStreamSocket_iface, iid, out ); }                     \
++    static ULONG WINAPI pfx##_AddRef( void *iface ) { return socket_AddRef( &pfx##_from( iface )->IStreamSocket_iface ); } \
++    static ULONG WINAPI pfx##_Release( void *iface ) { return socket_Release( &pfx##_from( iface )->IStreamSocket_iface ); } \
++    static HRESULT WINAPI pfx##_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }             \
++    static HRESULT WINAPI pfx##_GetRuntimeClassName( void *iface, HSTRING *name )                                \
++    { return socket_GetRuntimeClassName( &pfx##_from( iface )->IStreamSocket_iface, name ); }                    \
++    static HRESULT WINAPI pfx##_GetTrustLevel( void *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++SOCKET_IUNKNOWN( socket2, socket2_vtbl )
++SOCKET_IUNKNOWN( socket3, socket3_vtbl )
++
++/* the host's routing picks the adapter */
++static HRESULT WINAPI socket2_ConnectWithProtectionLevelAndAdapterAsync( void *iface, IHostName *host, HSTRING service,
++                                                                         SocketProtectionLevel level, IInspectable *adapter,
++                                                                         IAsyncAction **value )
++{
++    TRACE( "iface %p, host %p, service %s, level %d, adapter %p.\n", iface, host, debugstr_hstring( service ), level, adapter );
++    return connect_start( socket2_from( iface ), host, WindowsGetStringRawBuffer( service, NULL ), level, FALSE, value );
++}
++
++/* implements Windows.Networking.Sockets.IStreamSocket2 */
++static const void *const socket2_vtbl[] =
++{
++    socket2_QueryInterface, socket2_AddRef, socket2_Release, socket2_GetIids, socket2_GetRuntimeClassName,
++    socket2_GetTrustLevel, socket2_ConnectWithProtectionLevelAndAdapterAsync,
++};
++
++static HRESULT WINAPI socket3_CancelIOAsync( void *iface, IAsyncAction **value )
++{
++    TRACE( "iface %p.\n", iface );
++    return async_action_create( S_OK, value );
++}
++
++/* the socket broker takes sockets over while the app is suspended: apps are never suspended here */
++static HRESULT WINAPI socket3_EnableTransferOwnership( void *iface, GUID task ) { return S_OK; }
++static HRESULT WINAPI socket3_EnableTransferOwnershipWithConnectedStandbyAction( void *iface, GUID task, INT32 action ) { return S_OK; }
++static HRESULT WINAPI socket3_TransferOwnership( void *iface, HSTRING id ) { return S_OK; }
++static HRESULT WINAPI socket3_TransferOwnershipWithContext( void *iface, HSTRING id, IInspectable *context ) { return S_OK; }
++static HRESULT WINAPI socket3_TransferOwnershipWithContextAndKeepAliveTime( void *iface, HSTRING id, IInspectable *context,
++                                                                            TimeSpan time ) { return S_OK; }
++
++/* implements Windows.Networking.Sockets.IStreamSocket3 */
++static const void *const socket3_vtbl[] =
++{
++    socket3_QueryInterface, socket3_AddRef, socket3_Release, socket3_GetIids, socket3_GetRuntimeClassName,
++    socket3_GetTrustLevel, socket3_CancelIOAsync, socket3_EnableTransferOwnership,
++    socket3_EnableTransferOwnershipWithConnectedStandbyAction, socket3_TransferOwnership,
++    socket3_TransferOwnershipWithContext, socket3_TransferOwnershipWithContextAndKeepAliveTime,
++};
++
+ /* the activation factory */
+ 
+ static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
+@@ -642,6 +706,8 @@
+     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
+     impl->IStreamSocket_iface.lpVtbl = &socket_vtbl;
+     impl->IClosable_iface.lpVtbl = &closable_vtbl;
++    impl->socket2_vtbl = socket2_vtbl;
++    impl->socket3_vtbl = socket3_vtbl;
+     impl->ref = 1;
+     impl->s = INVALID_SOCKET;
+     InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
+diff --git a/dlls/windows.networking/streamsocketlistener.c b/dlls/windows.networking/streamsocketlistener.c
+--- a/dlls/windows.networking/streamsocketlistener.c
++++ b/dlls/windows.networking/streamsocketlistener.c
+@@ -33,8 +33,15 @@
+     IClosable IClosable_iface;
+     IStreamSocketListenerControl IStreamSocketListenerControl_iface;
+     IStreamSocketListenerInformation IStreamSocketListenerInformation_iface;
++    const void *const *listener2_vtbl;
++    const void *const *listener3_vtbl;
++    const void *const *control2_vtbl;
+     LONG ref;
+     INT32 quality;
++    /* StreamSocketListenerControl2: what each accepted connection gets */
++    boolean no_delay, keep_alive;
++    UINT32 outbound_size;
++    BYTE hops;
+     HSTRING port;
+     LONG next_token;
+     SOCKET s;                          /* listening, or INVALID_SOCKET */
+@@ -121,6 +128,20 @@
+     args_get_Socket,
+ };
+ 
++static void listener_apply_options( struct listener *impl, SOCKET c )
++{
++    DWORD value;
++
++    EnterCriticalSection( &impl->cs );
++    value = impl->no_delay;
++    setsockopt( c, IPPROTO_TCP, TCP_NODELAY, (char *)&value, sizeof(value) );
++    value = impl->keep_alive;
++    setsockopt( c, SOL_SOCKET, SO_KEEPALIVE, (char *)&value, sizeof(value) );
++    if ((value = impl->outbound_size)) setsockopt( c, SOL_SOCKET, SO_SNDBUF, (char *)&value, sizeof(value) );
++    if ((value = impl->hops)) setsockopt( c, IPPROTO_IP, IP_TTL, (char *)&value, sizeof(value) );
++    LeaveCriticalSection( &impl->cs );
++}
++
+ typedef HRESULT (WINAPI *handler_invoke)( IUnknown *handler, IInspectable *sender, IInspectable *args );
+ 
+ /* the accepting thread: each connection becomes a StreamSocket handed to every ConnectionReceived handler */
+@@ -145,6 +166,7 @@
+             Sleep( 50 );
+             continue;
+         }
++        listener_apply_options( impl, c );
+         if (FAILED(streamsocket_from_socket( c, &socket ))) { closesocket( c ); continue; }
+         if (!(args = calloc( 1, sizeof(*args) ))) { IStreamSocket_Release( socket ); continue; }
+         args->IStreamSocketListenerConnectionReceivedEventArgs_iface.lpVtbl = &args_vtbl;
+@@ -237,6 +259,10 @@
+     return S_OK;
+ }
+ 
++static const GUID IID_IStreamSocketListener2_ = {0x658dc13e, 0xbb3e, 0x4458, {0xb2, 0x32, 0xed, 0x10, 0x88, 0x69, 0x4b, 0x98}};
++static const GUID IID_IStreamSocketListener3_ = {0x4798201c, 0xbdf8, 0x4919, {0x85, 0x42, 0x28, 0xd4, 0x50, 0xe7, 0x45, 0x07}};
++static const GUID IID_IStreamSocketListenerControl2_ = {0x948bb665, 0x2c3e, 0x404b, {0xb8, 0xb0, 0x8e, 0xb2, 0x49, 0xa2, 0xb0, 0xa1}};
++
+ static HRESULT WINAPI listener_QueryInterface( IStreamSocketListener *iface, REFIID iid, void **out )
+ {
+     struct listener *impl = impl_from_IStreamSocketListener( iface );
+@@ -252,6 +278,12 @@
+         *out = &impl->IStreamSocketListenerControl_iface;
+     else if (IsEqualGUID( iid, &IID_IStreamSocketListenerInformation ))
+         *out = &impl->IStreamSocketListenerInformation_iface;
++    else if (IsEqualGUID( iid, &IID_IStreamSocketListener2_ ))
++        *out = &impl->listener2_vtbl;
++    else if (IsEqualGUID( iid, &IID_IStreamSocketListener3_ ))
++        *out = &impl->listener3_vtbl;
++    else if (IsEqualGUID( iid, &IID_IStreamSocketListenerControl2_ ))
++        *out = &impl->control2_vtbl;
+     else
+     {
+         if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+@@ -515,6 +547,103 @@
+     information_get_LocalPort,
+ };
+ 
++/* IStreamSocketListener2 and 3, IStreamSocketListenerControl2 */
++
++#define LISTENER_IUNKNOWN( pfx, member )                                                                            \
++    static struct listener *pfx##_from( void *iface ) { return CONTAINING_RECORD( iface, struct listener, member ); } \
++    static HRESULT WINAPI pfx##_QueryInterface( void *iface, REFIID iid, void **out )                              \
++    { return listener_QueryInterface( &pfx##_from( iface )->IStreamSocketListener_iface, iid, out ); }             \
++    static ULONG WINAPI pfx##_AddRef( void *iface ) { return listener_AddRef( &pfx##_from( iface )->IStreamSocketListener_iface ); } \
++    static ULONG WINAPI pfx##_Release( void *iface ) { return listener_Release( &pfx##_from( iface )->IStreamSocketListener_iface ); } \
++    static HRESULT WINAPI pfx##_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }             \
++    static HRESULT WINAPI pfx##_GetRuntimeClassName( void *iface, HSTRING *name )                                \
++    { return listener_GetRuntimeClassName( &pfx##_from( iface )->IStreamSocketListener_iface, name ); }            \
++    static HRESULT WINAPI pfx##_GetTrustLevel( void *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++LISTENER_IUNKNOWN( listener2, listener2_vtbl )
++LISTENER_IUNKNOWN( listener3, listener3_vtbl )
++LISTENER_IUNKNOWN( lcontrol2, control2_vtbl )
++
++/* a TLS server needs a certificate the app can't give here: such listeners accept plain connections */
++static HRESULT WINAPI listener2_BindServiceNameWithProtectionLevelAsync( void *iface, HSTRING service, SocketProtectionLevel level,
++                                                                         IAsyncAction **value )
++{
++    TRACE( "iface %p, service %s, level %d.\n", iface, debugstr_hstring( service ), level );
++    if (level != SocketProtectionLevel_PlainSocket) FIXME( "protection level %d not supported, listening plainly.\n", level );
++    return bind_start( listener2_from( iface ), NULL, service, value );
++}
++
++/* bound on every adapter: the one asked for is among them */
++static HRESULT WINAPI listener2_BindServiceNameWithProtectionLevelAndAdapterAsync( void *iface, HSTRING service,
++                                                                                   SocketProtectionLevel level, IInspectable *adapter,
++                                                                                   IAsyncAction **value )
++{
++    TRACE( "iface %p, service %s, level %d, adapter %p.\n", iface, debugstr_hstring( service ), level, adapter );
++    return listener2_BindServiceNameWithProtectionLevelAsync( iface, service, level, value );
++}
++
++/* implements Windows.Networking.Sockets.IStreamSocketListener2 */
++static const void *const listener2_vtbl[] =
++{
++    listener2_QueryInterface, listener2_AddRef, listener2_Release, listener2_GetIids, listener2_GetRuntimeClassName,
++    listener2_GetTrustLevel, listener2_BindServiceNameWithProtectionLevelAsync,
++    listener2_BindServiceNameWithProtectionLevelAndAdapterAsync,
++};
++
++static HRESULT WINAPI listener3_CancelIOAsync( void *iface, IAsyncAction **value )
++{
++    TRACE( "iface %p.\n", iface );
++    return async_action_create( S_OK, value );
++}
++
++/* the socket broker takes sockets over while the app is suspended: apps are never suspended here */
++static HRESULT WINAPI listener3_EnableTransferOwnership( void *iface, GUID task ) { return S_OK; }
++static HRESULT WINAPI listener3_EnableTransferOwnershipWithConnectedStandbyAction( void *iface, GUID task, INT32 action ) { return S_OK; }
++static HRESULT WINAPI listener3_TransferOwnership( void *iface, HSTRING id ) { return S_OK; }
++static HRESULT WINAPI listener3_TransferOwnershipWithContext( void *iface, HSTRING id, IInspectable *context ) { return S_OK; }
++
++/* implements Windows.Networking.Sockets.IStreamSocketListener3 */
++static const void *const listener3_vtbl[] =
++{
++    listener3_QueryInterface, listener3_AddRef, listener3_Release, listener3_GetIids, listener3_GetRuntimeClassName,
++    listener3_GetTrustLevel, listener3_CancelIOAsync, listener3_EnableTransferOwnership,
++    listener3_EnableTransferOwnershipWithConnectedStandbyAction, listener3_TransferOwnership,
++    listener3_TransferOwnershipWithContext,
++};
++
++#define LCONTROL_PROPERTY( name, type, field )                                                                      \
++    static HRESULT WINAPI lcontrol2_get_##name( void *iface, type *value )                                         \
++    {                                                                                                              \
++        struct listener *impl = lcontrol2_from( iface );                                                           \
++        if (!value) return E_POINTER;                                                                              \
++        EnterCriticalSection( &impl->cs );                                                                         \
++        *value = impl->field;                                                                                      \
++        LeaveCriticalSection( &impl->cs );                                                                         \
++        return S_OK;                                                                                               \
++    }                                                                                                              \
++    static HRESULT WINAPI lcontrol2_put_##name( void *iface, type value )                                          \
++    {                                                                                                              \
++        struct listener *impl = lcontrol2_from( iface );                                                           \
++        EnterCriticalSection( &impl->cs );                                                                         \
++        impl->field = value;                                                                                       \
++        LeaveCriticalSection( &impl->cs );                                                                         \
++        return S_OK;                                                                                               \
++    }
++
++LCONTROL_PROPERTY( NoDelay, boolean, no_delay )
++LCONTROL_PROPERTY( KeepAlive, boolean, keep_alive )
++LCONTROL_PROPERTY( OutboundBufferSizeInBytes, UINT32, outbound_size )
++LCONTROL_PROPERTY( OutboundUnicastHopLimit, BYTE, hops )
++
++/* implements Windows.Networking.Sockets.IStreamSocketListenerControl2 */
++static const void *const lcontrol2_vtbl[] =
++{
++    lcontrol2_QueryInterface, lcontrol2_AddRef, lcontrol2_Release, lcontrol2_GetIids, lcontrol2_GetRuntimeClassName,
++    lcontrol2_GetTrustLevel, lcontrol2_get_NoDelay, lcontrol2_put_NoDelay, lcontrol2_get_KeepAlive, lcontrol2_put_KeepAlive,
++    lcontrol2_get_OutboundBufferSizeInBytes, lcontrol2_put_OutboundBufferSizeInBytes,
++    lcontrol2_get_OutboundUnicastHopLimit, lcontrol2_put_OutboundUnicastHopLimit,
++};
++
+ /* the activation factory */
+ 
+ static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
+@@ -565,6 +694,10 @@
+     impl->IClosable_iface.lpVtbl = &closable_vtbl;
+     impl->IStreamSocketListenerControl_iface.lpVtbl = &control_vtbl;
+     impl->IStreamSocketListenerInformation_iface.lpVtbl = &information_vtbl;
++    impl->listener2_vtbl = listener2_vtbl;
++    impl->listener3_vtbl = listener3_vtbl;
++    impl->control2_vtbl = lcontrol2_vtbl;
++    impl->no_delay = TRUE;   /* as on Windows */
+     impl->ref = 1;
+     impl->s = INVALID_SOCKET;
+     InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
