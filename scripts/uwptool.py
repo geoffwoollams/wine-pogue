@@ -2109,18 +2109,23 @@ def extract_package(source, root):
     z = open_package_file(source)
     names = set(z.namelist())
     if "AppxMetadata/AppxBundleManifest.xml" in names:
-        # a bundle: its x64 (or neutral) application package; the resource packages (languages, scales) aren't needed
+        # a bundle: its application package that runs here, x64 before x86 before neutral (as 64-bit Windows picks);
+        # the resource packages (languages, scales) aren't needed
         bundle = z.read("AppxMetadata/AppxBundleManifest.xml").decode("utf-8", "replace")
-        chosen = None
+        rank = {"x64": 3, "x86": 2, "neutral": 1}
+        chosen, best, others = None, 0, set()
         for tag in re.findall(r"<(?:\w+:)?Package\b[^>]*>", bundle):
             attrs = dict(re.findall(r'(\w+)="([^"]*)"', tag))
             if attrs.get("Type", "application").lower() != "application":
                 continue
             arch = attrs.get("Architecture", "neutral").lower()
-            if arch == "x64" or (arch == "neutral" and not chosen):
-                chosen = attrs.get("FileName")
+            if rank.get(arch, 0) > best:
+                chosen, best = attrs.get("FileName"), rank[arch]
+            elif arch not in rank:
+                others.add(arch)
         if not chosen:
-            sys.exit("%s has no x64 application package" % source)
+            sys.exit("%s has only %s application packages; only x64, x86 and neutral ones run here"
+                     % (source, " and ".join(sorted(others)) or "no"))
         inner = urllib.parse.unquote(chosen)
         member = chosen if chosen in names else inner
         print("Using %s from the bundle" % inner, file=sys.stderr)
@@ -2133,7 +2138,7 @@ def extract_package(source, root):
         sys.exit("%s: no package identity in AppxManifest.xml" % source)
     name, version, arch, _ = ident
     if arch not in ("x64", "x86", "neutral"):
-        sys.exit("%s is a %s package; only x64 and x86 ones run here" % (source, arch))
+        sys.exit("%s is a %s package; only x64, x86 and neutral ones run here" % (source, arch))
     dest = os.path.join(root, name)
     manifest = os.path.join(dest, "AppxManifest.xml")
     if os.path.exists(manifest):
