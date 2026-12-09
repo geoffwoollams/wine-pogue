@@ -148,7 +148,7 @@ The bar hides again once the mouse leaves it. You can also drag its name to move
 
 ## Requirements
 
-x86-64 Linux with a Vulkan GPU and driver that vkd3d-proton supports (recent Mesa RADV/ANV or NVIDIA proprietary), `python3`, and Wine's usual runtime libraries on the host (Vulkan loader, FreeType, X11/Wayland, PulseAudio/ALSA, GnuTLS). For game music and video you also need GStreamer 1.x with its base, good, bad, ugly and libav plugins (WMA, MP3, Ogg, WebM, H.264; on Debian and Ubuntu: `gstreamer1.0-plugins-{base,good,bad,ugly} gstreamer1.0-libav`). Without GStreamer, games run but those sounds and videos are silent or missing. wine-pogue is built on Debian trixie, so a 2025 or newer distribution is best.
+x86-64 Linux with a Vulkan GPU and driver that vkd3d-proton supports (recent Mesa RADV/ANV or NVIDIA proprietary), `python3`, and Wine's usual runtime libraries on the host (Vulkan loader, FreeType, X11/Wayland, PulseAudio/ALSA, GnuTLS). For game music and video you also need GStreamer 1.x with its base, good, bad, ugly and libav plugins (WMA, MP3, Ogg, WebM, H.264; on Debian and Ubuntu: `gstreamer1.0-plugins-{base,good,bad,ugly} gstreamer1.0-libav`). Without GStreamer, games run but those sounds and videos are silent or missing. wine-pogue is built on Ubuntu 22.04, so it needs glibc 2.35 or newer: Ubuntu 22.04, Linux Mint 21, Debian 12, Fedora 36 or anything newer. With Linux 6.14 or newer and its `ntsync` module loaded (`sudo modprobe ntsync`; some distributions load it by themselves), Wine waits for threads and events with the kernel's NT synchronization, as Windows does, which is faster in many games; without it Wine uses its own, slower way.
 
 **Framework packages.** Apps need the framework packages their `AppxManifest.xml` lists as dependencies: the VC++ runtime (`Microsoft.VCLibs.140.00`) for C++/CX apps, and for some apps .NET Native (`Microsoft.NET.Native.Framework.2.2` and `Microsoft.NET.Native.Runtime.2.2`) or WinUI 2 (`Microsoft.UI.Xaml.2.8`). They are Microsoft's, so releases don't include them. These are handled for you:
 
@@ -324,7 +324,7 @@ In Pogue, a game's sidebar has **Last log**, **Crash backtrace** (after a crash)
 
 ## Build from source
 
-For developers. Needs Docker (the build runs in a Debian container, so you don't need Wine's build dependencies), about 10 GB of disk, and **GE-Proton 11-16** (for vkd3d-proton and two WinRT DLLs) installed where Steam or Lutris keeps compatibility tools, for example with ProtonUp-Qt, or anywhere if you set `GE_PROTON=/path/to/GE-Proton11-16`.
+For developers. Needs Docker (the build runs in an Ubuntu 22.04 container, so you don't need Wine's build dependencies), about 10 GB of disk, and **GE-Proton 11-16** (for vkd3d-proton and two WinRT DLLs) installed where Steam or Lutris keeps compatibility tools, for example with ProtonUp-Qt, or anywhere if you set `GE_PROTON=/path/to/GE-Proton11-16`.
 
 ```bash
 git clone https://github.com/geoffwoollams/wine-pogue.git

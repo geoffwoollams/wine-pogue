@@ -48,6 +48,14 @@ fi
 fetch "$SOUNDFONT_URL" "$SOUNDFONT_FILE" "$SOUNDFONT_SHA256"
 fetch "$SOUNDFONT_LICENSE_URL" "$SOUNDFONT_FILE.LICENSE.txt" "$SOUNDFONT_LICENSE_SHA256"
 
+# made in another build container (another distribution or glibc): FluidSynth, SDL2 and DOSBox-X are built again
+BUILD_ENV=$(sha256sum < "$REPO/docker/Dockerfile.dosbox-x" | cut -c1-16)
+if [ "$(cat "$BUILD/obj/dosbox-x/.build-env" 2>/dev/null)" != "$BUILD_ENV" ]; then
+    [ ! -d "$BUILD/obj/dosbox-x" ] || info "The build container changed: building DOSBox-X from the start"
+    rm -rf "$BUILD/obj/dosbox-x" && mkdir -p "$BUILD/obj/dosbox-x"
+    echo "$BUILD_ENV" > "$BUILD/obj/dosbox-x/.build-env"
+fi
+
 # wine-pogue's changes (patches/dosbox-x/*.patch, applied in order) go on a copy of the source, which the build
 # runs in, so the clone stays clean; new or changed patches start the build over
 PATCH_SUM=$(cat "$REPO"/patches/dosbox-x/*.patch 2>/dev/null | sha256sum | cut -d' ' -f1)
@@ -109,7 +117,9 @@ docker run --rm -u "$(id -u):$(id -g)" -v "$BUILD:/build" -e FLUIDSYNTH_VERSION=
     export PATH=$obj/tree/vs/sdl2/linux-host/bin:$PATH
     if [ ! -f Makefile ]; then
         chmod +x configure
-        CPPFLAGS="-I$deps/include" LDFLAGS="-L$deps/lib -Wl,-rpath,\$ORIGIN/../lib" LIBS="-lstdc++ -lm -lpthread" \
+        # the C++ runtime linked in (and its symbols kept inside), so players need no particular libstdc++
+        CPPFLAGS="-I$deps/include" LDFLAGS="-L$deps/lib -Wl,-rpath,\$ORIGIN/../lib -static-libstdc++ -static-libgcc -Wl,--exclude-libs,ALL" \
+            LIBS="-lm -lpthread" \
             ./configure --prefix=/usr --enable-sdl2 --disable-avcodec --disable-libslirp --disable-alsa-midi \
             --disable-freetype --disable-debug --disable-printer
     fi
@@ -142,7 +152,7 @@ printf 'DOSBox-X %s (%s)\nFluidSynth %s\nGeneralUser GS %s\n' "${DOSBOX_X_TAG#do
     "$FLUIDSYNTH_VERSION" "$SOUNDFONT_VERSION" > "$OUT/VERSION"
 
 # only libraries every desktop has, and Wine needs too, may be left to the system
-bad=$(ldd "$OUT/bin/dosbox-x" | awk '{print $1}' | grep -v -E '^(linux-vdso|/lib64/ld-linux-x86-64|libc|libm|libstdc\+\+|libgcc_s|libpthread|libdl|librt|libX11|libxcb|libXau|libXdmcp|libXext|libXrandr|libXrender|libGL|libGLX|libGLdispatch|libOpenGL|libEGL|libasound)\.so' || true)
+bad=$(ldd "$OUT/bin/dosbox-x" | awk '{print $1}' | grep -v -E '^(linux-vdso|/lib64/ld-linux-x86-64|libc|libm|libpthread|libdl|librt|libX11|libxcb|libXau|libXdmcp|libXext|libXrandr|libXrender|libGL|libGLX|libGLdispatch|libOpenGL|libEGL|libasound)\.so' || true)
 [ -z "$bad" ] || die "dosbox-x needs libraries players may not have: $bad"
 
 info "Packing dist/$DOSBOX_X_ASSET"

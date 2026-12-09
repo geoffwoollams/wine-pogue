@@ -60,6 +60,14 @@ fetch_web_tools
 
 info "Building the build container"
 docker build -q -t wine-pogue-build -f "$REPO/docker/Dockerfile.wine" "$REPO/docker" >/dev/null
+# objects made in another build container (another distribution, glibc or headers) are not reused: they could need a
+# newer glibc than the container gives, or miss features its headers have
+BUILD_ENV=$(cat "$REPO/docker/Dockerfile.wine" "$REPO"/docker/include/linux/*.h | sha256sum | cut -c1-16)
+if [ "$(cat "$BUILD/obj/wine/.build-env" 2>/dev/null)" != "$BUILD_ENV" ]; then
+    info "The build container changed: building Wine from the start"
+    rm -rf "$BUILD/obj/wine" "$BUILD"/obj/quickjs-* && mkdir -p "$BUILD/obj/wine"
+    echo "$BUILD_ENV" > "$BUILD/obj/wine/.build-env"
+fi
 
 info "Configuring and building Wine ($JOBS jobs; a first build takes a while)"
 docker run --rm -u "$(id -u):$(id -g)" -v "$BUILD:/build" -w /build/obj/wine wine-pogue-build bash -c "
