@@ -1,0 +1,381 @@
+Subject: combase: Implement RoGetParameterizedTypeInstanceIID.
+
+The IID of a parameterized WinRT interface or delegate instance (IVector<String>, TypedEventHandler<A, B>...) is a
+version 5 UUID: SHA-1 of the namespace 11f47ad5-7b73-42c0-abae-878b1e16adee and the instance's type signature, which
+is built from what the caller's IRoMetaDataLocator says each type name is. The CLR's WinRT interop asks for these for
+every generic WinRT interface an IL-only app uses (JsonObject's IMap<String, IJsonValue>, IAsyncOperation<T>...).
+Also RoFreeParameterizedTypeExtra and RoParameterizedTypeExtraGetTypeSignature, which give back the signature.
+
+diff --git a/dlls/combase/roapi.c b/dlls/combase/roapi.c
+--- a/dlls/combase/roapi.c
++++ b/dlls/combase/roapi.c
+@@ -552,6 +552,282 @@
+     return hr;
+ }
+ 
++/* The IID of a parameterized interface or delegate instance (IVector<String>, TypedEventHandler<A, B>...): a
++ * name-based UUID (version 5, SHA-1) of its type signature, e.g. "pinterface({913337e9-...};string)", in the
++ * namespace 11f47ad5-7b73-42c0-abae-878b1e16adee. What each type name is (interface, struct, enum, runtime class...)
++ * comes from the caller's metadata locator. */
++
++typedef struct
++{
++    ULONG Unknown[6];
++    ULONG State[5];
++    ULONG Count[2];
++    UCHAR Buffer[64];
++} SHA_CTX;
++
++void WINAPI A_SHAInit(SHA_CTX *ctx);
++void WINAPI A_SHAUpdate(SHA_CTX *ctx, const unsigned char *data, UINT size);
++void WINAPI A_SHAFinal(SHA_CTX *ctx, ULONG *result);
++
++struct type_signature
++{
++    const IRoMetaDataLocator *locator;
++    char *sig;
++    size_t len, size;
++    HRESULT hr;
++    unsigned int depth;
++};
++
++struct signature_builder
++{
++    IRoSimpleMetaDataBuilder IRoSimpleMetaDataBuilder_iface;
++    struct type_signature *ts;
++    BOOL called;
++    BOOL parameterized;     /* SetParameterizedInterface/Delegate: the arguments follow in the name list */
++    BOOL delegate;
++    GUID piid;
++    UINT32 arg_count;
++};
++
++static void sig_append(struct type_signature *ts, const char *str)
++{
++    size_t len = strlen(str);
++    char *tmp;
++
++    if (FAILED(ts->hr)) return;
++    if (ts->len + len + 1 > ts->size)
++    {
++        size_t size = max(ts->size * 2, ts->len + len + 64);
++        if (!(tmp = realloc(ts->sig, size))) { ts->hr = E_OUTOFMEMORY; return; }
++        ts->sig = tmp;
++        ts->size = size;
++    }
++    memcpy(ts->sig + ts->len, str, len + 1);
++    ts->len += len;
++}
++
++static void sig_append_w(struct type_signature *ts, const WCHAR *str)
++{
++    char buf[512];
++    if (!WideCharToMultiByte(CP_UTF8, 0, str, -1, buf, sizeof(buf), NULL, NULL)) { ts->hr = E_INVALIDARG; return; }
++    sig_append(ts, buf);
++}
++
++static void sig_append_guid(struct type_signature *ts, const GUID *guid)
++{
++    char buf[39];
++    sprintf(buf, "{%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}", guid->Data1, guid->Data2, guid->Data3,
++            guid->Data4[0], guid->Data4[1], guid->Data4[2], guid->Data4[3], guid->Data4[4], guid->Data4[5],
++            guid->Data4[6], guid->Data4[7]);
++    sig_append(ts, buf);
++}
++
++static const char *fundamental_signature(const WCHAR *name)
++{
++    static const struct { const WCHAR *name; const char *sig; } types[] =
++    {
++        { L"Boolean", "b1" }, { L"Char16", "c2" }, { L"UInt8", "u1" }, { L"Int8", "i1" }, { L"Int16", "i2" },
++        { L"UInt16", "u2" }, { L"Int32", "i4" }, { L"UInt32", "u4" }, { L"Int64", "i8" }, { L"UInt64", "u8" },
++        { L"Single", "f4" }, { L"Double", "f8" }, { L"String", "string" }, { L"Guid", "g16" },
++        { L"Object", "cinterface(IInspectable)" },
++    };
++    unsigned int i;
++    for (i = 0; i < ARRAY_SIZE(types); i++)
++        if (!wcscmp(name, types[i].name)) return types[i].sig;
++    return NULL;
++}
++
++static void append_type(struct type_signature *ts, UINT32 count, const WCHAR **names, UINT32 *index);
++
++static inline struct signature_builder *impl_from_IRoSimpleMetaDataBuilder(IRoSimpleMetaDataBuilder *iface)
++{
++    return CONTAINING_RECORD(iface, struct signature_builder, IRoSimpleMetaDataBuilder_iface);
++}
++
++static HRESULT builder_called(struct signature_builder *builder)
++{
++    if (builder->called) return E_UNEXPECTED;
++    builder->called = TRUE;
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE builder_SetWinRtInterface(IRoSimpleMetaDataBuilder *iface, GUID iid)
++{
++    struct signature_builder *builder = impl_from_IRoSimpleMetaDataBuilder(iface);
++    if (FAILED(builder_called(builder))) return E_UNEXPECTED;
++    sig_append_guid(builder->ts, &iid);
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE builder_SetDelegate(IRoSimpleMetaDataBuilder *iface, GUID iid)
++{
++    struct signature_builder *builder = impl_from_IRoSimpleMetaDataBuilder(iface);
++    if (FAILED(builder_called(builder))) return E_UNEXPECTED;
++    sig_append(builder->ts, "delegate(");
++    sig_append_guid(builder->ts, &iid);
++    sig_append(builder->ts, ")");
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE builder_SetInterfaceGroupSimpleDefault(IRoSimpleMetaDataBuilder *iface,
++        const WCHAR *name, const WCHAR *default_name, const GUID *default_iid)
++{
++    struct signature_builder *builder = impl_from_IRoSimpleMetaDataBuilder(iface);
++    if (FAILED(builder_called(builder))) return E_UNEXPECTED;
++    sig_append(builder->ts, "ig(");
++    sig_append_w(builder->ts, name);
++    sig_append(builder->ts, ";");
++    if (default_iid) sig_append_guid(builder->ts, default_iid);
++    sig_append(builder->ts, ")");
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE builder_SetInterfaceGroupParameterizedDefault(IRoSimpleMetaDataBuilder *iface,
++        const WCHAR *name, UINT32 count, const WCHAR **names)
++{
++    struct signature_builder *builder = impl_from_IRoSimpleMetaDataBuilder(iface);
++    UINT32 index = 0;
++    if (FAILED(builder_called(builder))) return E_UNEXPECTED;
++    sig_append(builder->ts, "ig(");
++    sig_append_w(builder->ts, name);
++    sig_append(builder->ts, ";");
++    append_type(builder->ts, count, names, &index);
++    sig_append(builder->ts, ")");
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE builder_SetRuntimeClassSimpleDefault(IRoSimpleMetaDataBuilder *iface,
++        const WCHAR *name, const WCHAR *default_name, const GUID *default_iid)
++{
++    struct signature_builder *builder = impl_from_IRoSimpleMetaDataBuilder(iface);
++    if (FAILED(builder_called(builder))) return E_UNEXPECTED;
++    sig_append(builder->ts, "rc(");
++    sig_append_w(builder->ts, name);
++    sig_append(builder->ts, ";");
++    if (default_iid) sig_append_guid(builder->ts, default_iid);
++    sig_append(builder->ts, ")");
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE builder_SetRuntimeClassParameterizedDefault(IRoSimpleMetaDataBuilder *iface,
++        const WCHAR *name, UINT32 count, const WCHAR **names)
++{
++    struct signature_builder *builder = impl_from_IRoSimpleMetaDataBuilder(iface);
++    UINT32 index = 0;
++    if (FAILED(builder_called(builder))) return E_UNEXPECTED;
++    sig_append(builder->ts, "rc(");
++    sig_append_w(builder->ts, name);
++    sig_append(builder->ts, ";");
++    append_type(builder->ts, count, names, &index);
++    sig_append(builder->ts, ")");
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE builder_SetStruct(IRoSimpleMetaDataBuilder *iface, const WCHAR *name,
++        UINT32 field_count, const WCHAR **field_names)
++{
++    struct signature_builder *builder = impl_from_IRoSimpleMetaDataBuilder(iface);
++    UINT32 i, index;
++    if (FAILED(builder_called(builder))) return E_UNEXPECTED;
++    sig_append(builder->ts, "struct(");
++    sig_append_w(builder->ts, name);
++    for (i = 0; i < field_count; i++)
++    {
++        sig_append(builder->ts, ";");
++        index = 0;
++        append_type(builder->ts, 1, &field_names[i], &index);
++    }
++    sig_append(builder->ts, ")");
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE builder_SetEnum(IRoSimpleMetaDataBuilder *iface, const WCHAR *name, const WCHAR *base)
++{
++    struct signature_builder *builder = impl_from_IRoSimpleMetaDataBuilder(iface);
++    const char *base_sig = base ? fundamental_signature(base) : NULL;
++    if (FAILED(builder_called(builder))) return E_UNEXPECTED;
++    sig_append(builder->ts, "enum(");
++    sig_append_w(builder->ts, name);
++    sig_append(builder->ts, ";");
++    sig_append(builder->ts, base_sig ? base_sig : "i4");
++    sig_append(builder->ts, ")");
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE builder_SetParameterizedInterface(IRoSimpleMetaDataBuilder *iface, GUID piid,
++        UINT32 arg_count)
++{
++    struct signature_builder *builder = impl_from_IRoSimpleMetaDataBuilder(iface);
++    if (FAILED(builder_called(builder))) return E_UNEXPECTED;
++    builder->parameterized = TRUE;
++    builder->piid = piid;
++    builder->arg_count = arg_count;
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE builder_SetParameterizedDelegate(IRoSimpleMetaDataBuilder *iface, GUID piid,
++        UINT32 arg_count)
++{
++    struct signature_builder *builder = impl_from_IRoSimpleMetaDataBuilder(iface);
++    HRESULT hr = builder_SetParameterizedInterface(iface, piid, arg_count);
++    builder->delegate = TRUE;
++    return hr;
++}
++
++static const IRoSimpleMetaDataBuilderVtbl signature_builder_vtbl =
++{
++    builder_SetWinRtInterface,
++    builder_SetDelegate,
++    builder_SetInterfaceGroupSimpleDefault,
++    builder_SetInterfaceGroupParameterizedDefault,
++    builder_SetRuntimeClassSimpleDefault,
++    builder_SetRuntimeClassParameterizedDefault,
++    builder_SetStruct,
++    builder_SetEnum,
++    builder_SetParameterizedInterface,
++    builder_SetParameterizedDelegate,
++};
++
++/* appends the signature of names[*index] and, for a parameterized type, of its arguments that follow it */
++static void append_type(struct type_signature *ts, UINT32 count, const WCHAR **names, UINT32 *index)
++{
++    struct signature_builder builder = {{&signature_builder_vtbl}, ts};
++    IRoMetaDataLocator *locator = (IRoMetaDataLocator *)ts->locator;
++    const char *fundamental;
++    const WCHAR *name;
++    UINT32 i;
++    HRESULT hr;
++
++    if (FAILED(ts->hr)) return;
++    if (*index >= count || ++ts->depth > 64) { ts->hr = E_INVALIDARG; return; }
++    name = names[(*index)++];
++
++    if ((fundamental = fundamental_signature(name)))
++        sig_append(ts, fundamental);
++    else if (FAILED(hr = locator->lpVtbl->Locate(locator, name, &builder.IRoSimpleMetaDataBuilder_iface)))
++    {
++        WARN("could not locate %s, hr %#lx\n", debugstr_w(name), hr);
++        ts->hr = hr;
++    }
++    else if (!builder.called)
++    {
++        WARN("nothing known about %s\n", debugstr_w(name));
++        ts->hr = E_INVALIDARG;
++    }
++    else if (builder.parameterized)
++    {
++        sig_append(ts, "pinterface(");   /* parameterized delegates too */
++        sig_append_guid(ts, &builder.piid);
++        for (i = 0; i < builder.arg_count && SUCCEEDED(ts->hr); i++)
++        {
++            sig_append(ts, ";");
++            append_type(ts, count, names, index);
++        }
++        sig_append(ts, ")");
++    }
++    ts->depth--;
++}
++
+ /***********************************************************************
+  *      RoGetParameterizedTypeInstanceIID (combase.@)
+  */
+@@ -559,10 +835,61 @@
+                                                  const IRoMetaDataLocator *meta_data_locator, GUID *iid,
+                                                  ROPARAMIIDHANDLE *hiid)
+ {
+-    FIXME("stub: %d %p %p %p %p\n", name_element_count, name_elements, meta_data_locator, iid, hiid);
+-    if (iid) *iid = GUID_NULL;
+-    if (hiid) *hiid = INVALID_HANDLE_VALUE;
+-    return E_NOTIMPL;
++    static const BYTE winrt_pinterface_namespace[16] =
++        { 0x11, 0xf4, 0x7a, 0xd5, 0x7b, 0x73, 0x42, 0xc0, 0xab, 0xae, 0x87, 0x8b, 0x1e, 0x16, 0xad, 0xee };
++    struct type_signature ts = { meta_data_locator };
++    UINT32 index = 0;
++    ULONG hash[5];
++    BYTE *bytes = (BYTE *)hash;
++    SHA_CTX sha;
++
++    TRACE("%u %p %p %p %p\n", name_element_count, name_elements, meta_data_locator, iid, hiid);
++
++    if (hiid) *hiid = NULL;
++    if (!iid || !name_element_count || !name_elements || !meta_data_locator) return E_INVALIDARG;
++    *iid = GUID_NULL;
++
++    append_type(&ts, name_element_count, name_elements, &index);
++    if (SUCCEEDED(ts.hr) && index != name_element_count) ts.hr = E_INVALIDARG;
++    if (FAILED(ts.hr))
++    {
++        free(ts.sig);
++        return ts.hr;
++    }
++
++    A_SHAInit(&sha);
++    A_SHAUpdate(&sha, winrt_pinterface_namespace, sizeof(winrt_pinterface_namespace));
++    A_SHAUpdate(&sha, (const unsigned char *)ts.sig, ts.len);
++    A_SHAFinal(&sha, hash);
++    bytes[6] = (bytes[6] & 0x0f) | 0x50;
++    bytes[8] = (bytes[8] & 0x3f) | 0x80;
++    iid->Data1 = (bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3];
++    iid->Data2 = (bytes[4] << 8) | bytes[5];
++    iid->Data3 = (bytes[6] << 8) | bytes[7];
++    memcpy(iid->Data4, bytes + 8, 8);
++    TRACE("%s -> %s\n", debugstr_a(ts.sig), debugstr_guid(iid));
++
++    if (hiid) *hiid = ts.sig;   /* RoParameterizedTypeExtraGetTypeSignature gives it back */
++    else free(ts.sig);
++    return S_OK;
++}
++
++/***********************************************************************
++ *      RoFreeParameterizedTypeExtra (combase.@)
++ */
++void WINAPI RoFreeParameterizedTypeExtra(ROPARAMIIDHANDLE extra)
++{
++    TRACE("%p\n", extra);
++    free(extra);
++}
++
++/***********************************************************************
++ *      RoParameterizedTypeExtraGetTypeSignature (combase.@)
++ */
++const char * WINAPI RoParameterizedTypeExtraGetTypeSignature(ROPARAMIIDHANDLE extra)
++{
++    TRACE("%p\n", extra);
++    return extra;
+ }
+ 
+ /***********************************************************************
+diff --git a/dlls/combase/combase.spec b/dlls/combase/combase.spec
+--- a/dlls/combase/combase.spec
++++ b/dlls/combase/combase.spec
+@@ -291,7 +291,7 @@
+ @ stdcall RoCaptureErrorContext(long)
+ @ stub RoClearError
+ @ stdcall RoFailFastWithErrorContext(long)
+-@ stub RoFreeParameterizedTypeExtra
++@ stdcall RoFreeParameterizedTypeExtra(ptr)
+ @ stub RoGetActivatableClassRegistration
+ @ stdcall RoGetActivationFactory(ptr ptr ptr)
+ @ stdcall RoGetAgileReference(long ptr ptr ptr)
+@@ -306,7 +306,7 @@
+ @ stdcall RoOriginateError(long ptr)
+ @ stdcall RoOriginateErrorW(long long ptr)
+ @ stdcall RoOriginateLanguageException(long ptr ptr)
+-@ stub RoParameterizedTypeExtraGetTypeSignature
++@ stdcall RoParameterizedTypeExtraGetTypeSignature(ptr)
+ @ stdcall RoRegisterActivationFactories(ptr ptr long ptr)
+ @ stdcall RoRegisterForApartmentShutdown(ptr ptr ptr)
+ @ stub RoReportCapabilityCheckFailure

@@ -1,0 +1,376 @@
+Subject: wintypes: RoResolveNamespace finds metadata by the namespaces a .winmd defines, also in package folders.
+
+It matched namespaces against file names only, and ignored windowsMetaDataDir and the package graph folders. The CLR
+calls it for every WinRT namespace an IL-only app uses: the system's metadata may be the Windows SDK's per-contract
+files (wine-pogue installs those, each in a folder of its own under System32\WinMetaData, named for a namespace
+prefix of all its types, which the CLR requires), and an app's own WinRT components sit in its package folder under
+any name. The namespaces of each file are read from its metadata tables, once per process.
+
+diff --git a/dlls/wintypes/main.c b/dlls/wintypes/main.c
+--- a/dlls/wintypes/main.c
++++ b/dlls/wintypes/main.c
+@@ -2135,6 +2135,221 @@
+     return S_OK;
+ }
+ 
++/* The namespaces a .winmd file defines types in, read from its metadata: the system's metadata may be split by
++ * namespace (Windows' own System32\WinMetaData) or by API contract (the Windows SDK's reference .winmd files), and an
++ * app's components are named however the app likes, so a file's name says little. Cached for the process. */
++struct winmd_namespaces
++{
++    struct list entry;
++    WCHAR *path;
++    char *names;    /* "ns1\0ns2\0...\0" */
++};
++
++static struct list winmd_cache = LIST_INIT(winmd_cache);
++static CRITICAL_SECTION winmd_cs;
++static CRITICAL_SECTION_DEBUG winmd_cs_debug =
++{
++    0, 0, &winmd_cs,
++    { &winmd_cs_debug.ProcessLocksList, &winmd_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": winmd_cs") }
++};
++static CRITICAL_SECTION winmd_cs = { &winmd_cs_debug, -1, 0, 0, 0, 0 };
++
++static const BYTE *winmd_rva(const BYTE *base, SIZE_T size, const IMAGE_SECTION_HEADER *sec, UINT nsec, DWORD rva, DWORD len)
++{
++    UINT i;
++    for (i = 0; i < nsec; i++)
++        if (rva >= sec[i].VirtualAddress && rva - sec[i].VirtualAddress < max(sec[i].SizeOfRawData, sec[i].Misc.VirtualSize))
++        {
++            DWORD off = rva - sec[i].VirtualAddress + sec[i].PointerToRawData;
++            return off <= size && len <= size - off ? base + off : NULL;
++        }
++    return NULL;
++}
++
++static char *read_winmd_namespaces(const BYTE *base, SIZE_T size)
++{
++    static const BYTE coded_bits[] = { 0, 2, 2 };   /* ResolutionScope (Module, ModuleRef, AssemblyRef, TypeRef), TypeDefOrRef */
++    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
++    const IMAGE_NT_HEADERS32 *nt;
++    const IMAGE_SECTION_HEADER *sec;
++    const IMAGE_DATA_DIRECTORY *dir;
++    const IMAGE_COR20_HEADER *cor;
++    const BYTE *root, *tables = NULL, *strings = NULL, *p, *row;
++    DWORD strings_size = 0, rows[64] = {0}, root_size, nstreams, i, j;
++    UINT64 valid;
++    UINT str_size, guid_size, scope_size, typedefref_size, field_size, method_size, module_row, typeref_row, typedef_row;
++    char *names = NULL, *tmp, *last = NULL;
++    SIZE_T names_len = 0;
++
++    if (size < sizeof(*dos) || dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew > size - sizeof(IMAGE_NT_HEADERS64))
++        return NULL;
++    nt = (const IMAGE_NT_HEADERS32 *)(base + dos->e_lfanew);
++    if (nt->Signature != IMAGE_NT_SIGNATURE) return NULL;
++    if (nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC)
++        dir = &((const IMAGE_NT_HEADERS64 *)nt)->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR];
++    else
++        dir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR];
++    sec = (const IMAGE_SECTION_HEADER *)((const BYTE *)&nt->OptionalHeader + nt->FileHeader.SizeOfOptionalHeader);
++    if ((const BYTE *)(sec + nt->FileHeader.NumberOfSections) > base + size) return NULL;
++    if (!(cor = (const IMAGE_COR20_HEADER *)winmd_rva(base, size, sec, nt->FileHeader.NumberOfSections,
++                                                       dir->VirtualAddress, sizeof(*cor)))) return NULL;
++    root_size = ((const DWORD *)&cor->MetaData)[1];   /* .Size: "Size" is a WinRT type name here */
++    if (!(root = winmd_rva(base, size, sec, nt->FileHeader.NumberOfSections, cor->MetaData.VirtualAddress, root_size)))
++        return NULL;
++    if (root_size < 20 || *(const DWORD *)root != 0x424a5342) return NULL;
++    p = root + 16 + *(const DWORD *)(root + 12);
++    if (p + 4 > root + root_size) return NULL;
++    nstreams = *(const WORD *)(p + 2);
++    p += 4;
++    for (i = 0; i < nstreams && p + 8 < root + root_size; i++)
++    {
++        DWORD off = ((const DWORD *)p)[0], len = ((const DWORD *)p)[1];
++        const char *name = (const char *)p + 8;
++        SIZE_T name_len = strnlen(name, root + root_size - (const BYTE *)name);
++        if (off <= root_size && len <= root_size - off)
++        {
++            if (!strcmp(name, "#~") || !strcmp(name, "#-")) tables = root + off;
++            else if (!strcmp(name, "#Strings")) { strings = root + off; strings_size = len; }
++        }
++        p += 8 + ((name_len + 4) & ~3);
++    }
++    if (!tables || !strings) return NULL;
++
++    str_size = (tables[6] & 1) ? 4 : 2;
++    guid_size = (tables[6] & 2) ? 4 : 2;
++    valid = *(const UINT64 *)(tables + 8);
++    p = tables + 24;
++    for (i = 0; i < 64; i++) if (valid & ((UINT64)1 << i)) { rows[i] = *(const DWORD *)p; p += 4; }
++    if (tables[6] & 0x40) p += 4;
++    /* coded and table indexes are 2 bytes unless a table they can point into has too many rows */
++    j = max(max(rows[0x00], rows[0x1a]), max(rows[0x23], rows[0x01]));
++    scope_size = j < (1u << (16 - coded_bits[1])) ? 2 : 4;
++    j = max(max(rows[0x02], rows[0x01]), rows[0x1b]);
++    typedefref_size = j < (1u << (16 - coded_bits[2])) ? 2 : 4;
++    field_size = rows[0x04] < 0x10000 ? 2 : 4;
++    method_size = rows[0x06] < 0x10000 ? 2 : 4;
++    module_row = 2 + str_size + 3 * guid_size;
++    typeref_row = scope_size + 2 * str_size;
++    typedef_row = 4 + 2 * str_size + typedefref_size + field_size + method_size;
++    row = p + rows[0x00] * module_row + rows[0x01] * typeref_row;
++
++    for (i = 0; i < rows[0x02]; i++, row += typedef_row)
++    {
++        const BYTE *ns_index = row + 4 + str_size;
++        DWORD ns = str_size == 4 ? *(const DWORD *)ns_index : *(const WORD *)ns_index;
++        const char *nsA;
++        SIZE_T len;
++
++        if (row + typedef_row > base + size) break;
++        if (!ns || ns >= strings_size) continue;
++        nsA = (const char *)strings + ns;
++        len = strnlen(nsA, strings_size - ns);
++        if (last && !strcmp(last, nsA)) continue;
++        /* types of one namespace are usually together, but not always */
++        for (tmp = names; tmp && tmp < names + names_len; tmp += strlen(tmp) + 1)
++            if (!strcmp(tmp, nsA)) break;
++        if (tmp && tmp < names + names_len) { last = tmp; continue; }
++        if (!(tmp = realloc(names, names_len + len + 2))) break;
++        names = tmp;
++        memcpy(names + names_len, nsA, len);
++        names[names_len + len] = 0;
++        last = names + names_len;
++        names_len += len + 1;
++        names[names_len] = 0;
++    }
++    if (!names && (names = malloc(2))) names[0] = names[1] = 0;
++    return names;
++}
++
++static const char *get_winmd_namespaces(const WCHAR *path)
++{
++    struct winmd_namespaces *cached;
++    const char *ret = NULL;
++    HANDLE file, mapping;
++    LARGE_INTEGER size;
++    const BYTE *base;
++
++    EnterCriticalSection(&winmd_cs);
++    LIST_FOR_EACH_ENTRY(cached, &winmd_cache, struct winmd_namespaces, entry)
++        if (!wcsicmp(cached->path, path)) { ret = cached->names; goto done; }
++
++    file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
++    if (file == INVALID_HANDLE_VALUE) goto done;
++    if (GetFileSizeEx(file, &size) && size.QuadPart &&
++        (mapping = CreateFileMappingW(file, NULL, PAGE_READONLY, 0, 0, NULL)))
++    {
++        if ((base = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0)))
++        {
++            if ((cached = calloc(1, sizeof(*cached))))
++            {
++                cached->path = wcsdup(path);
++                cached->names = read_winmd_namespaces(base, size.QuadPart);
++                if (!cached->names) WARN("%s: no metadata\n", debugstr_w(path));
++                list_add_tail(&winmd_cache, &cached->entry);
++                ret = cached->names;
++            }
++            UnmapViewOfFile(base);
++        }
++        CloseHandle(mapping);
++    }
++    CloseHandle(file);
++done:
++    LeaveCriticalSection(&winmd_cs);
++    return ret;
++}
++
++static BOOL winmd_defines(const WCHAR *path, const char *name)
++{
++    const char *names = get_winmd_namespaces(path);
++    for (; names && *names; names += strlen(names) + 1)
++        if (!strcmp(names, name)) return TRUE;
++    return FALSE;
++}
++
++/* adds the .winmd files of a folder that define types in the namespace; with subdirs, also those of its subfolders,
++ * where wine-pogue keeps the Windows SDK's metadata: the CLR wants a file named after a namespace prefix of all its
++ * types, which for most contract files is just "Windows", so each one gets a folder of its own */
++static HRESULT add_winmd_files(const WCHAR *dir, const char *name, BOOL subdirs, HSTRING **paths, UINT32 *count)
++{
++    WCHAR pattern[MAX_PATH], full_path[MAX_PATH];
++    WIN32_FIND_DATAW find_data;
++    HRESULT hr = S_OK;
++    HANDLE hsearch;
++    UINT32 i;
++    void *tmp;
++
++    if (subdirs && SUCCEEDED(PathCchCombine(pattern, ARRAY_SIZE(pattern), dir, L"*")) &&
++        (hsearch = FindFirstFileW(pattern, &find_data)) != INVALID_HANDLE_VALUE)
++    {
++        do
++        {
++            if (!(find_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || find_data.cFileName[0] == '.') continue;
++            if (FAILED(PathCchCombine(full_path, ARRAY_SIZE(full_path), dir, find_data.cFileName))) continue;
++            if (FAILED(hr = add_winmd_files(full_path, name, FALSE, paths, count))) break;
++        } while (FindNextFileW(hsearch, &find_data));
++        FindClose(hsearch);
++        if (FAILED(hr)) return hr;
++    }
++    if (FAILED(PathCchCombine(pattern, ARRAY_SIZE(pattern), dir, L"*.winmd"))) return S_OK;
++    if ((hsearch = FindFirstFileW(pattern, &find_data)) == INVALID_HANDLE_VALUE) return S_OK;
++    do
++    {
++        if (find_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
++        if (FAILED(PathCchCombine(full_path, ARRAY_SIZE(full_path), dir, find_data.cFileName))) continue;
++        if (!winmd_defines(full_path, name)) continue;
++        for (i = 0; i < *count; i++)
++            if (!wcsicmp(WindowsGetStringRawBuffer((*paths)[i], NULL), full_path)) break;
++        if (i < *count) continue;
++        if (!(tmp = CoTaskMemRealloc(*paths, sizeof(**paths) * (*count + 1)))) { hr = E_OUTOFMEMORY; break; }
++        *paths = tmp;
++        if (FAILED(hr = WindowsCreateString(full_path, wcslen(full_path), &(*paths)[*count]))) break;
++        (*count)++;
++    } while (FindNextFileW(hsearch, &find_data));
++    FindClose(hsearch);
++    return hr;
++}
++
+ HRESULT WINAPI RoResolveNamespace(HSTRING name, HSTRING windowsMetaDataDir,
+                                   DWORD packageGraphDirsCount, const HSTRING *packageGraphDirs,
+                                   DWORD *metaDataFilePathsCount, HSTRING **metaDataFilePaths,
+@@ -2142,16 +2357,16 @@
+ {
+     WCHAR system_path[MAX_PATH], metadata_path[MAX_PATH];
+     UINT32 nameW_len, i, paths_count = 0;
+-    WIN32_FIND_DATAW find_data;
+     BOOL has_null, is_wow64;
+     HSTRING *paths = NULL;
+     const WCHAR *nameW;
+     HRESULT hr = S_OK;
+-    HANDLE hsearch;
++    char *nameA;
++    int len;
+ 
+-    FIXME("name %s, windowsMetaDataDir %s, metaDataFilePaths %p, subNamespaces %p semi-stub!\n",
+-            debugstr_hstring(name), debugstr_hstring(windowsMetaDataDir),
+-            metaDataFilePaths, subNamespaces);
++    TRACE("name %s, windowsMetaDataDir %s, %lu package dirs, metaDataFilePaths %p, subNamespaces %p\n",
++          debugstr_hstring(name), debugstr_hstring(windowsMetaDataDir), packageGraphDirsCount,
++          metaDataFilePaths, subNamespaces);
+ 
+     if (metaDataFilePathsCount)
+         *metaDataFilePathsCount = 0;
+@@ -2173,81 +2388,46 @@
+         return E_INVALIDARG;
+     if (!!subNamespacesCount != !!subNamespaces)
+         return E_INVALIDARG;
++    if (subNamespaces)
++        FIXME("sub-namespaces not reported\n");
++    if (!metaDataFilePaths)
++        return S_OK;
+ 
+-
+-    if (!IsWow64Process(GetCurrentProcess(), &is_wow64))
+-        return HRESULT_FROM_WIN32(GetLastError());
+-    if (is_wow64)
++    if (!WindowsIsStringEmpty(windowsMetaDataDir))
++        lstrcpynW(metadata_path, WindowsGetStringRawBuffer(windowsMetaDataDir, NULL), ARRAY_SIZE(metadata_path));
++    else
+     {
+-        WCHAR windows_path[MAX_PATH];
++        if (!IsWow64Process(GetCurrentProcess(), &is_wow64))
++            return HRESULT_FROM_WIN32(GetLastError());
++        if (is_wow64)
++        {
++            WCHAR windows_path[MAX_PATH];
+ 
+-        GetWindowsDirectoryW(windows_path, MAX_PATH);
+-        hr = PathCchCombine(system_path, ARRAY_SIZE(system_path), windows_path, L"Sysnative");
++            GetWindowsDirectoryW(windows_path, MAX_PATH);
++            hr = PathCchCombine(system_path, ARRAY_SIZE(system_path), windows_path, L"Sysnative");
++            if (FAILED(hr))
++                return hr;
++        }
++        else
++            GetSystemDirectoryW(system_path, ARRAY_SIZE(system_path));
++        hr = PathCchCombine(metadata_path, ARRAY_SIZE(metadata_path), system_path, L"WinMetaData");
+         if (FAILED(hr))
+             return hr;
+     }
+-    else
+-        GetSystemDirectoryW(system_path, ARRAY_SIZE(system_path));
+-    hr = PathCchCombine(metadata_path, ARRAY_SIZE(metadata_path), system_path, L"WinMetaData\\*.winmd");
+-    if (FAILED(hr))
+-        return hr;
+-
+-    hsearch = FindFirstFileW(metadata_path, &find_data);
+-    if (hsearch == INVALID_HANDLE_VALUE)
+-        hr = HRESULT_FROM_WIN32(GetLastError());
+ 
+     nameW = WindowsGetStringRawBuffer(name, &nameW_len);
+-    hr = PathCchCombine(metadata_path, ARRAY_SIZE(metadata_path), system_path, L"WinMetaData");
+-    while (hr == S_OK)
+-    {
+-        const WCHAR *file_name = find_data.cFileName;
+-        ULONG file_name_len = wcslen(file_name), file_ns_len = file_name_len - 6;
+-
+-        /* According to Microsoft's WinRT metadata documentation, "All of the WinRT types in a given WinMD file must be
+-         * under a namespace that matches the name of the WinMD file". We add a WinMD file to the list if:
+-         * - The file's namespace starts with the requested namespace (file=windows.foundation.winmd,
+-         *   name=windows.foundation.collections), or
+-         * - The requested namespace starts with the file's namespace (file=windows.ui.xaml.winmd, name=windows.ui).
+-         * If an exact match is found, then only that file is returned.
+-         * Native does not check if there are any types with the namespace in the returned files, only that the
+-         * either namespace is nested under the other one.
+-         */
+-        if (!(find_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && file_name_len > 6 &&
+-            !wcsnicmp(file_name, nameW, min(file_ns_len, nameW_len)))
+-        {
+-            WCHAR full_path[MAX_PATH];
+-            void *tmp;
++    len = WideCharToMultiByte(CP_UTF8, 0, nameW, nameW_len, NULL, 0, NULL, NULL);
++    if (!(nameA = malloc(len + 1)))
++        return E_OUTOFMEMORY;
++    WideCharToMultiByte(CP_UTF8, 0, nameW, nameW_len, nameA, len, NULL, NULL);
++    nameA[len] = 0;
++
++    /* the system's metadata, then the app's own components */
++    hr = add_winmd_files(metadata_path, nameA, TRUE, &paths, &paths_count);
++    for (i = 0; SUCCEEDED(hr) && i < packageGraphDirsCount; i++)
++        hr = add_winmd_files(WindowsGetStringRawBuffer(packageGraphDirs[i], NULL), nameA, FALSE, &paths, &paths_count);
++    free(nameA);
+ 
+-            /* Exact match, so only this file path needs to be returned. */
+-            if (file_ns_len == nameW_len)
+-            {
+-                for (i = 0; i < paths_count; i++)
+-                    WindowsDeleteString(paths[i]);
+-                paths_count = 0;
+-            }
+-            tmp = CoTaskMemRealloc(paths, sizeof(*paths) * (paths_count + 1));
+-            if (!tmp)
+-            {
+-                hr = E_OUTOFMEMORY;
+-                break;
+-            }
+-            paths = tmp;
+-            hr = PathCchCombine(full_path, ARRAY_SIZE(full_path), metadata_path, file_name);
+-            if (FAILED(hr) || FAILED(hr = WindowsCreateString(full_path, wcslen(full_path), &paths[paths_count])))
+-                break;
+-            paths_count++;
+-            if (file_ns_len == nameW_len)
+-                break;
+-        }
+-        if (!FindNextFileW(hsearch, &find_data))
+-        {
+-            DWORD err = GetLastError();
+-            if (err == ERROR_NO_MORE_FILES)
+-                break;
+-            hr = HRESULT_FROM_WIN32(err);
+-        }
+-    }
+-    FindClose(hsearch);
+     if (FAILED(hr))
+     {
+         for (i = 0; i < paths_count; i++)
+@@ -2262,6 +2442,7 @@
+     else
+         hr = RO_E_METADATA_NAME_NOT_FOUND;
+ 
++    TRACE("%s: %u files, hr %#lx\n", debugstr_hstring(name), paths_count, hr);
+     return hr;
+ }
+ 
