@@ -1,0 +1,699 @@
+Subject: windows.media.playback.mediaplayer: MediaSource State, StateChanged, Reset, OpenAsync and Uri
+
+Streaming and video apps watch a MediaSource's State (Initial, Opening, Opened, Failed, Closed) and its
+StateChanged event, open it ahead of playing with OpenAsync to learn its duration, and read back the Uri it was
+made from: IMediaSource3, 4 and 5 were missing. A source's state now follows what happens to it: Opening when a
+player or OpenAsync reads it, Opened or Failed after, Closed on Close, Initial again after Reset. OpenAsync reads
+the media on the thread pool, through a new IAsyncAction helper (async.c) that completes when the work is done.
+diff --git a/dlls/windows.media.playback.mediaplayer/Makefile.in b/dlls/windows.media.playback.mediaplayer/Makefile.in
+--- a/dlls/windows.media.playback.mediaplayer/Makefile.in
++++ b/dlls/windows.media.playback.mediaplayer/Makefile.in
+@@ -2,6 +2,7 @@
+ IMPORTS = combase user32 gdi32 ole32 shcore mfplat mfreadwrite mfuuid uuid
+ 
+ SOURCES = \
++	async.c \
+ 	classes.idl \
+ 	commands.c \
+ 	display.c \
+diff --git a/dlls/windows.media.playback.mediaplayer/async.c b/dlls/windows.media.playback.mediaplayer/async.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.media.playback.mediaplayer/async.c
+@@ -0,0 +1,244 @@
++/* IAsyncAction run on the thread pool
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(mediaplayer);
++
++struct async_action
++{
++    IAsyncAction IAsyncAction_iface;
++    IAsyncInfo IAsyncInfo_iface;
++    LONG ref;
++    CRITICAL_SECTION cs;
++    AsyncStatus status;
++    HRESULT error;
++    IAsyncActionCompletedHandler *completed;
++    BOOL completed_called;
++    HRESULT (*work)( void *context );
++    void (*free_context)( void *context );
++    void *context;
++};
++
++static inline struct async_action *impl_from_IAsyncAction( IAsyncAction *iface )
++{
++    return CONTAINING_RECORD( iface, struct async_action, IAsyncAction_iface );
++}
++
++static HRESULT WINAPI action_QueryInterface( IAsyncAction *iface, REFIID iid, void **out )
++{
++    struct async_action *impl = impl_from_IAsyncAction( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IAsyncAction ))
++        *out = &impl->IAsyncAction_iface;
++    else if (IsEqualGUID( iid, &IID_IAsyncInfo ))
++        *out = &impl->IAsyncInfo_iface;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI action_AddRef( IAsyncAction *iface )
++{
++    return InterlockedIncrement( &impl_from_IAsyncAction( iface )->ref );
++}
++
++static ULONG WINAPI action_Release( IAsyncAction *iface )
++{
++    struct async_action *impl = impl_from_IAsyncAction( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        if (impl->completed) IAsyncActionCompletedHandler_Release( impl->completed );
++        if (impl->free_context) impl->free_context( impl->context );
++        DeleteCriticalSection( &impl->cs );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI action_GetIids( IAsyncAction *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI action_GetRuntimeClassName( IAsyncAction *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI action_GetTrustLevel( IAsyncAction *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++/* the handler is called once, when both it is set and the work is done */
++static void call_completed( struct async_action *impl )
++{
++    IAsyncActionCompletedHandler *handler = NULL;
++    AsyncStatus status;
++
++    EnterCriticalSection( &impl->cs );
++    if (impl->completed && impl->status != Started && !impl->completed_called)
++    {
++        impl->completed_called = TRUE;
++        IAsyncActionCompletedHandler_AddRef( (handler = impl->completed) );
++    }
++    status = impl->status;
++    LeaveCriticalSection( &impl->cs );
++    if (!handler) return;
++    IAsyncActionCompletedHandler_Invoke( handler, &impl->IAsyncAction_iface, status );
++    IAsyncActionCompletedHandler_Release( handler );
++}
++
++static HRESULT WINAPI action_put_Completed( IAsyncAction *iface, IAsyncActionCompletedHandler *handler )
++{
++    struct async_action *impl = impl_from_IAsyncAction( iface );
++
++    TRACE( "iface %p, handler %p.\n", iface, handler );
++    if (!handler) return E_POINTER;
++    EnterCriticalSection( &impl->cs );
++    if (impl->completed)
++    {
++        LeaveCriticalSection( &impl->cs );
++        return E_ILLEGAL_DELEGATE_ASSIGNMENT;
++    }
++    IAsyncActionCompletedHandler_AddRef( (impl->completed = handler) );
++    LeaveCriticalSection( &impl->cs );
++    call_completed( impl );
++    return S_OK;
++}
++
++static HRESULT WINAPI action_get_Completed( IAsyncAction *iface, IAsyncActionCompletedHandler **handler )
++{
++    struct async_action *impl = impl_from_IAsyncAction( iface );
++
++    EnterCriticalSection( &impl->cs );
++    if ((*handler = impl->completed)) IAsyncActionCompletedHandler_AddRef( *handler );
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI action_GetResults( IAsyncAction *iface )
++{
++    struct async_action *impl = impl_from_IAsyncAction( iface );
++    HRESULT hr;
++
++    EnterCriticalSection( &impl->cs );
++    if (impl->status == Started) hr = E_ILLEGAL_METHOD_CALL;
++    else if (impl->status == Canceled) hr = E_ABORT;
++    else hr = impl->error;
++    LeaveCriticalSection( &impl->cs );
++    return hr;
++}
++
++static const IAsyncActionVtbl action_vtbl =
++{
++    action_QueryInterface, action_AddRef, action_Release, action_GetIids, action_GetRuntimeClassName, action_GetTrustLevel,
++    action_put_Completed, action_get_Completed, action_GetResults,
++};
++
++DEFINE_IINSPECTABLE( action_info, IAsyncInfo, struct async_action, IAsyncAction_iface )
++
++static HRESULT WINAPI action_info_get_Id( IAsyncInfo *iface, UINT32 *id )
++{
++    *id = 1;
++    return S_OK;
++}
++
++static HRESULT WINAPI action_info_get_Status( IAsyncInfo *iface, AsyncStatus *status )
++{
++    struct async_action *impl = impl_from_IAsyncInfo( iface );
++
++    EnterCriticalSection( &impl->cs );
++    *status = impl->status;
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI action_info_get_ErrorCode( IAsyncInfo *iface, HRESULT *error )
++{
++    struct async_action *impl = impl_from_IAsyncInfo( iface );
++
++    EnterCriticalSection( &impl->cs );
++    *error = impl->status == Error ? impl->error : S_OK;
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++/* the work goes on: only the app stops waiting for it */
++static HRESULT WINAPI action_info_Cancel( IAsyncInfo *iface )
++{
++    struct async_action *impl = impl_from_IAsyncInfo( iface );
++
++    EnterCriticalSection( &impl->cs );
++    if (impl->status == Started) impl->status = Canceled;
++    LeaveCriticalSection( &impl->cs );
++    call_completed( impl );
++    return S_OK;
++}
++
++static HRESULT WINAPI action_info_Close( IAsyncInfo *iface ) { return S_OK; }
++
++static const IAsyncInfoVtbl action_info_vtbl =
++{
++    action_info_QueryInterface, action_info_AddRef, action_info_Release, action_info_GetIids, action_info_GetRuntimeClassName,
++    action_info_GetTrustLevel, action_info_get_Id, action_info_get_Status, action_info_get_ErrorCode, action_info_Cancel,
++    action_info_Close,
++};
++
++static void CALLBACK action_run( TP_CALLBACK_INSTANCE *instance, void *context )
++{
++    struct async_action *impl = context;
++    HRESULT hr = impl->work( impl->context );
++
++    EnterCriticalSection( &impl->cs );
++    if (impl->status == Started)
++    {
++        impl->error = hr;
++        impl->status = FAILED(hr) ? Error : Completed;
++    }
++    LeaveCriticalSection( &impl->cs );
++    call_completed( impl );
++    IAsyncAction_Release( &impl->IAsyncAction_iface );
++}
++
++/* work( context ) runs on the thread pool; free_context( context ) when the action goes */
++HRESULT async_action_run( HRESULT (*work)( void *context ), void *context, void (*free_context)( void *context ),
++                          IAsyncAction **out )
++{
++    struct async_action *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) )))
++    {
++        if (free_context) free_context( context );
++        return E_OUTOFMEMORY;
++    }
++    impl->IAsyncAction_iface.lpVtbl = &action_vtbl;
++    impl->IAsyncInfo_iface.lpVtbl = &action_info_vtbl;
++    impl->ref = 2;   /* the app's, and the work's */
++    InitializeCriticalSection( &impl->cs );
++    impl->status = Started;
++    impl->work = work;
++    impl->context = context;
++    impl->free_context = free_context;
++    if (!TrySubmitThreadpoolCallback( action_run, impl, NULL ))
++    {
++        impl->ref = 1;
++        IAsyncAction_Release( &impl->IAsyncAction_iface );
++        return HRESULT_FROM_WIN32( GetLastError() );
++    }
++    *out = &impl->IAsyncAction_iface;
++    return S_OK;
++}
+diff --git a/dlls/windows.media.playback.mediaplayer/private.h b/dlls/windows.media.playback.mediaplayer/private.h
+--- a/dlls/windows.media.playback.mediaplayer/private.h
++++ b/dlls/windows.media.playback.mediaplayer/private.h
+@@ -133,6 +133,12 @@
+     BOOL bound;                       /* its Binding event was raised */
+     void *external_text;              /* ExternalTimedTextSources and ExternalTimedMetadataTracks (timedtext.c), or NULL */
+     void *external_tracks;
++    const void *const *source3_vtbl;  /* IMediaSource3, 4 and 5 (source.c) */
++    const void *const *source4_vtbl;
++    const void *const *source5_vtbl;
++    INT32 state;                      /* MediaSourceState, under cs */
++    struct event_list state_changed;
++    IUriRuntimeClass *uri;            /* MediaSource.CreateFromUri's */
+ };
+ 
+ struct media_source *media_source_from_inspectable( IInspectable *object );   /* adds a reference, NULL if not ours */
+@@ -140,6 +146,10 @@
+ HRESULT media_source_create_stream( IRandomAccessStream *stream, const WCHAR *content_type, IMediaSource2 **out );
+ HRESULT media_source_create_reader( struct media_source *source, IMFSourceReader **reader );
+ void media_source_opened( struct media_source *source, INT64 duration, HRESULT hr );
++void media_source_set_state( struct media_source *source, INT32 state );
++/* async.c */
++HRESULT async_action_run( HRESULT (*work)( void *context ), void *context, void (*free_context)( void *context ),
++                          IAsyncAction **out );
+ HRESULT url_from_uri( IUriRuntimeClass *uri, WCHAR **url, HRESULT *error );
+ HRESULT url_from_file( IStorageFile *file, WCHAR **url );
+ extern IActivationFactory *media_source_factory;
+diff --git a/dlls/windows.media.playback.mediaplayer/source.c b/dlls/windows.media.playback.mediaplayer/source.c
+--- a/dlls/windows.media.playback.mediaplayer/source.c
++++ b/dlls/windows.media.playback.mediaplayer/source.c
+@@ -41,6 +41,222 @@
+     return CONTAINING_RECORD( iface, struct media_source, IMediaSource2_iface );
+ }
+ 
++/* ---- IMediaSource3, 4 and 5 ---- */
++
++static const GUID IID_IMediaSource3_ = {0xb59f0d9b, 0x4b6e, 0x41ed, {0xbb, 0xb4, 0x7c, 0x75, 0x09, 0xa9, 0x94, 0xad}};
++static const GUID IID_IMediaSource4_ = {0xbdafad57, 0x8eff, 0x4c63, {0x85, 0xa6, 0x84, 0xde, 0x0a, 0xe3, 0xe4, 0xf2}};
++static const GUID IID_IMediaSource5_ = {0x331a22ae, 0xed2e, 0x4a22, {0x94, 0xc8, 0xb7, 0x43, 0xa9, 0x2b, 0x30, 0x22}};
++static const GUID IID_IMediaSourceStateChangedEventArgs_ = {0x0a30af82, 0x9071, 0x4bac, {0xbc, 0x39, 0xca, 0x2a, 0x93, 0xb7, 0x17, 0xa9}};
++
++struct state_args
++{
++    const void *const *vtbl;
++    LONG ref;
++    INT32 old_state, new_state;
++};
++
++static struct state_args *state_args_from( void *iface ) { return CONTAINING_RECORD( iface, struct state_args, vtbl ); }
++
++static HRESULT WINAPI state_args_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IMediaSourceStateChangedEventArgs_ ))
++    {
++        InterlockedIncrement( &state_args_from( iface )->ref );
++        *out = iface;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++static ULONG WINAPI state_args_AddRef( void *iface ) { return InterlockedIncrement( &state_args_from( iface )->ref ); }
++static ULONG WINAPI state_args_Release( void *iface )
++{
++    struct state_args *impl = state_args_from( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref) free( impl );
++    return ref;
++}
++static HRESULT WINAPI source_x_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI state_args_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    return WindowsCreateString( L"Windows.Media.Core.MediaSourceStateChangedEventArgs", 51, name );
++}
++static HRESULT WINAPI source_x_GetTrustLevel( void *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++static HRESULT WINAPI state_args_get_OldState( void *iface, INT32 *value ) { *value = state_args_from( iface )->old_state; return S_OK; }
++static HRESULT WINAPI state_args_get_NewState( void *iface, INT32 *value ) { *value = state_args_from( iface )->new_state; return S_OK; }
++
++/* implements Windows.Media.Core.IMediaSourceStateChangedEventArgs */
++static const void *const state_args_vtbl[] =
++{
++    state_args_QueryInterface, state_args_AddRef, state_args_Release, source_x_GetIids, state_args_GetRuntimeClassName,
++    source_x_GetTrustLevel, state_args_get_OldState, state_args_get_NewState,
++};
++
++void media_source_set_state( struct media_source *source, INT32 state )
++{
++    struct state_args *args;
++    INT32 old;
++
++    EnterCriticalSection( &source->cs );
++    old = source->state;
++    source->state = state;
++    LeaveCriticalSection( &source->cs );
++    if (old == state || !(args = calloc( 1, sizeof(*args) ))) return;
++    args->vtbl = state_args_vtbl;
++    args->ref = 1;
++    args->old_state = old;
++    args->new_state = state;
++    event_list_invoke( &source->state_changed, &source->IMediaSource2_iface, &args->vtbl );
++    state_args_Release( &args->vtbl );
++}
++
++static struct media_source *source_from3( void *iface ) { return CONTAINING_RECORD( iface, struct media_source, source3_vtbl ); }
++static struct media_source *source_from4( void *iface ) { return CONTAINING_RECORD( iface, struct media_source, source4_vtbl ); }
++static struct media_source *source_from5( void *iface ) { return CONTAINING_RECORD( iface, struct media_source, source5_vtbl ); }
++
++#define SOURCE_X_IUNKNOWN( pfx, from )                                                                                  \
++    static HRESULT WINAPI pfx##_QueryInterface( void *iface, REFIID iid, void **out )                                   \
++    { return IMediaSource2_QueryInterface( &from( iface )->IMediaSource2_iface, iid, out ); }                          \
++    static ULONG WINAPI pfx##_AddRef( void *iface ) { return IMediaSource2_AddRef( &from( iface )->IMediaSource2_iface ); } \
++    static ULONG WINAPI pfx##_Release( void *iface ) { return IMediaSource2_Release( &from( iface )->IMediaSource2_iface ); } \
++    static HRESULT WINAPI pfx##_GetRuntimeClassName( void *iface, HSTRING *name )                                       \
++    { return IMediaSource2_GetRuntimeClassName( &from( iface )->IMediaSource2_iface, name ); }
++
++SOURCE_X_IUNKNOWN( source3, source_from3 )
++SOURCE_X_IUNKNOWN( source4, source_from4 )
++SOURCE_X_IUNKNOWN( source5, source_from5 )
++
++static HRESULT WINAPI source3_add_StateChanged( void *iface, IUnknown *handler, EventRegistrationToken *token )
++{
++    TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token );
++    return event_list_add( &source_from3( iface )->state_changed, handler, token );
++}
++
++static HRESULT WINAPI source3_remove_StateChanged( void *iface, EventRegistrationToken token )
++{
++    return event_list_remove( &source_from3( iface )->state_changed, token );
++}
++
++static HRESULT WINAPI source3_get_State( void *iface, INT32 *value )
++{
++    struct media_source *impl = source_from3( iface );
++
++    if (!value) return E_POINTER;
++    EnterCriticalSection( &impl->cs );
++    *value = impl->state;
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++/* the source is opened again by the next player, or OpenAsync */
++static HRESULT WINAPI source3_Reset( void *iface )
++{
++    struct media_source *impl = source_from3( iface );
++
++    TRACE( "iface %p.\n", iface );
++    EnterCriticalSection( &impl->cs );
++    impl->open = FALSE;
++    impl->duration = 0;
++    LeaveCriticalSection( &impl->cs );
++    media_source_set_state( impl, 0 /* Initial */ );
++    return S_OK;
++}
++
++/* implements Windows.Media.Core.IMediaSource3 */
++static const void *const source3_vtbl[] =
++{
++    source3_QueryInterface, source3_AddRef, source3_Release, source_x_GetIids, source3_GetRuntimeClassName,
++    source_x_GetTrustLevel, source3_add_StateChanged, source3_remove_StateChanged, source3_get_State, source3_Reset,
++};
++
++/* made from a URL, a file or a stream: not from these */
++static HRESULT WINAPI source4_get_null( void *iface, IInspectable **value )
++{
++    if (!value) return E_POINTER;
++    *value = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI source4_get_Uri( void *iface, IUriRuntimeClass **value )
++{
++    struct media_source *impl = source_from4( iface );
++
++    if (!value) return E_POINTER;
++    if ((*value = impl->uri)) IUriRuntimeClass_AddRef( *value );
++    return S_OK;
++}
++
++/* opened ahead of a player: the media read, its duration known */
++static HRESULT open_source( void *context )
++{
++    struct media_source *impl = context;
++    IMFSourceReader *reader;
++    PROPVARIANT var;
++    INT64 duration = 0;
++    HRESULT hr;
++
++    HRESULT init;
++
++    if (impl->live)
++    {
++        media_source_opened( impl, 0, S_OK );
++        return S_OK;
++    }
++    init = CoInitializeEx( NULL, COINIT_MULTITHREADED );
++    MFStartup( MF_VERSION, MFSTARTUP_FULL );
++    if (SUCCEEDED(hr = media_source_create_reader( impl, &reader )))
++    {
++        PropVariantInit( &var );
++        if (SUCCEEDED(IMFSourceReader_GetPresentationAttribute( reader, MF_SOURCE_READER_MEDIASOURCE, &MF_PD_DURATION, &var )))
++            duration = var.uhVal.QuadPart;
++        PropVariantClear( &var );
++        IMFSourceReader_Release( reader );
++    }
++    MFShutdown();
++    if (SUCCEEDED(init)) CoUninitialize();
++    media_source_opened( impl, duration, hr );
++    return hr;
++}
++
++static void release_source( void *context )
++{
++    struct media_source *impl = context;
++    IMediaSource2_Release( &impl->IMediaSource2_iface );
++}
++
++static HRESULT WINAPI source4_OpenAsync( void *iface, IAsyncAction **value )
++{
++    struct media_source *impl = source_from4( iface );
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    IMediaSource2_AddRef( &impl->IMediaSource2_iface );
++    return async_action_run( open_source, impl, release_source, value );
++}
++
++/* implements Windows.Media.Core.IMediaSource4 */
++static const void *const source4_vtbl[] =
++{
++    source4_QueryInterface, source4_AddRef, source4_Release, source_x_GetIids, source4_GetRuntimeClassName,
++    source_x_GetTrustLevel, source4_get_null, source4_get_null, source4_get_null, source4_get_Uri, source4_OpenAsync,
++};
++
++/* not made from a BackgroundDownloader download */
++static HRESULT WINAPI source5_get_DownloadOperation( void *iface, IInspectable **value )
++{
++    if (!value) return E_POINTER;
++    *value = NULL;
++    return S_OK;
++}
++
++/* implements Windows.Media.Core.IMediaSource5 */
++static const void *const source5_vtbl[] =
++{
++    source5_QueryInterface, source5_AddRef, source5_Release, source_x_GetIids, source5_GetRuntimeClassName,
++    source_x_GetTrustLevel, source5_get_DownloadOperation,
++};
++
+ static HRESULT WINAPI media_source_QueryInterface( IMediaSource2 *iface, REFIID iid, void **out )
+ {
+     struct media_source *impl = impl_from_IMediaSource2( iface );
+@@ -56,6 +272,12 @@
+         *out = &impl->IClosable_iface;
+     else if (IsEqualGUID( iid, &IID_media_source_impl ))
+         *out = &impl->IMediaSource2_iface;
++    else if (IsEqualGUID( iid, &IID_IMediaSource3_ ))
++        *out = &impl->source3_vtbl;
++    else if (IsEqualGUID( iid, &IID_IMediaSource4_ ))
++        *out = &impl->source4_vtbl;
++    else if (IsEqualGUID( iid, &IID_IMediaSource5_ ))
++        *out = &impl->source5_vtbl;
+     else
+     {
+         if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+@@ -84,6 +306,8 @@
+     if (!ref)
+     {
+         event_list_clear( &impl->open_completed );
++        event_list_clear( &impl->state_changed );
++        if (impl->uri) IUriRuntimeClass_Release( impl->uri );
+         if (impl->stream) IRandomAccessStream_Release( impl->stream );
+         if (impl->stream_reference) IRandomAccessStreamReference_Release( impl->stream_reference );
+         if (impl->live) IWineMediaPlayerVideo_Release( impl->live );
+@@ -249,6 +473,7 @@
+     EnterCriticalSection( &impl->cs );
+     impl->open = FALSE;
+     LeaveCriticalSection( &impl->cs );
++    media_source_set_state( impl, 4 /* Closed */ );
+     return S_OK;
+ }
+ 
+@@ -275,6 +500,10 @@
+     InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
+     impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": media_source.cs");
+     event_list_init( &impl->open_completed );
++    event_list_init( &impl->state_changed );
++    impl->source3_vtbl = source3_vtbl;
++    impl->source4_vtbl = source4_vtbl;
++    impl->source5_vtbl = source5_vtbl;
+     *out = impl;
+     return S_OK;
+ }
+@@ -323,6 +552,7 @@
+     source->open = SUCCEEDED(hr);
+     if (SUCCEEDED(hr)) source->duration = duration;
+     LeaveCriticalSection( &source->cs );
++    media_source_set_state( source, SUCCEEDED(hr) ? 2 /* Opened */ : 3 /* Failed */ );
+ 
+     /* MediaSourceOpenOperationCompletedEventArgs.Error is the only member; it is NULL on success */
+     if (SUCCEEDED(hr)) event_list_invoke( &source->open_completed, &source->IMediaSource2_iface, NULL );
+@@ -617,6 +847,7 @@
+     HRESULT hr;
+ 
+     *reader = NULL;
++    media_source_set_state( source, 1 /* Opening */ );
+     if (source->binder && FAILED(hr = media_binder_bind( source ))) return hr;
+     if (FAILED(source->open_error)) return source->open_error;
+     if (source->url)
+@@ -967,6 +1198,7 @@
+     if (FAILED(hr = url_from_uri( uri, &url, &error ))) return hr;
+     hr = media_source_create_url( url, error, value );
+     free( url );
++    if (SUCCEEDED(hr)) IUriRuntimeClass_AddRef( (impl_from_IMediaSource2( *value )->uri = uri) );
+     return hr;
+ }
+ 
+diff --git a/dlls/windows.media.playback.mediaplayer/tests/mediaplayer.c b/dlls/windows.media.playback.mediaplayer/tests/mediaplayer.c
+--- a/dlls/windows.media.playback.mediaplayer/tests/mediaplayer.c
++++ b/dlls/windows.media.playback.mediaplayer/tests/mediaplayer.c
+@@ -414,6 +414,102 @@
+     IMediaPlayer_Release( player );
+ }
+ 
++static HANDLE state_event;
++static INT32 last_state = -1;
++
++static HRESULT WINAPI state_handler_QueryInterface( IUnknown *iface, REFIID iid, void **out ) { *out = iface; return S_OK; }
++static ULONG WINAPI state_handler_AddRef( IUnknown *iface ) { return 2; }
++static ULONG WINAPI state_handler_Release( IUnknown *iface ) { return 1; }
++static HRESULT WINAPI state_handler_Invoke( IUnknown *iface, IInspectable *sender, IInspectable *args )
++{
++    HRESULT hr = CALL( args, 7, &last_state );   /* IMediaSourceStateChangedEventArgs.NewState */
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    if (last_state == 2 || last_state == 3) SetEvent( state_event );
++    return S_OK;
++}
++static const void *state_handler_vtbl[] = { state_handler_QueryInterface, state_handler_AddRef, state_handler_Release, state_handler_Invoke };
++static const void **state_handler = state_handler_vtbl;
++
++static void test_media_source_state(void)
++{
++    static const GUID IID_IMediaSource3 = {0xb59f0d9b, 0x4b6e, 0x41ed, {0xbb, 0xb4, 0x7c, 0x75, 0x09, 0xa9, 0x94, 0xad}};
++    static const GUID IID_IMediaSource4 = {0xbdafad57, 0x8eff, 0x4c63, {0x85, 0xa6, 0x84, 0xde, 0x0a, 0xe3, 0xe4, 0xf2}};
++    IUriRuntimeClassFactory *uri_factory;
++    static const GUID IID_IMediaSourceStatics = {0xf77d6fa4, 0x4652, 0x410e, {0xb1, 0xd8, 0xe9, 0xa5, 0xe2, 0x45, 0xa4, 0x5c}};
++    IInspectable *statics, *source;
++    IUriRuntimeClass *uri, *got;
++    void *source3 = NULL, *source4;
++    IAsyncAction *action;
++    EventRegistrationToken token;
++    WCHAR path[MAX_PATH], link[MAX_PATH + 16], *p;
++    INT32 state = -1;
++    boolean open;
++    HSTRING str;
++    HRESULT hr;
++    DWORD ret;
++
++    if (!(statics = activate( L"Windows.Media.Core.MediaSource", &IID_IMediaSourceStatics )))
++    {
++        win_skip( "no MediaSource.\n" );
++        return;
++    }
++    GetTempPathW( MAX_PATH, path );
++    wcscat( path, L"state.wav" );
++    write_wav( path );
++    wcscpy( link, L"file:///" );
++    wcscat( link, path );
++    for (p = link; *p; p++) if (*p == '\\') *p = '/';
++    uri_factory = (IUriRuntimeClassFactory *)activate( L"Windows.Foundation.Uri", &IID_IUriRuntimeClassFactory );
++    WindowsCreateString( link, wcslen( link ), &str );
++    IUriRuntimeClassFactory_CreateUri( uri_factory, str, &uri );
++    WindowsDeleteString( str );
++    hr = CALL( statics, 13, uri, &source );   /* CreateFromUri */
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++
++    hr = IInspectable_QueryInterface( source, &IID_IMediaSource3, &source3 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IInspectable_QueryInterface( source, &IID_IMediaSource4, &source4 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    if (FAILED(hr)) goto done;
++    hr = CALL( source3, 8, &state );   /* get_State */
++    ok( hr == S_OK && state == 0 /* Initial */, "got hr %#lx, state %d.\n", hr, state );
++    got = NULL;
++    hr = CALL( source4, 9, &got );   /* get_Uri */
++    ok( hr == S_OK && got == uri, "got hr %#lx, uri %p.\n", hr, got );
++    if (got) IUriRuntimeClass_Release( got );
++
++    state_event = CreateEventW( NULL, FALSE, FALSE, NULL );
++    hr = CALL( source3, 6, &state_handler, &token );   /* add_StateChanged */
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = CALL( source4, 10, &action );   /* OpenAsync */
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ret = WaitForSingleObject( state_event, 5000 );
++    ok( !ret, "not opened.\n" );
++    ok( last_state == 2 /* Opened */, "got state %d.\n", last_state );
++    hr = CALL( source, 10, &open );   /* IMediaSource2.IsOpen */
++    ok( hr == S_OK && open, "got hr %#lx, open %d.\n", hr, open );
++    Sleep( 50 );
++    hr = IAsyncAction_GetResults( action );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    IAsyncAction_Release( action );
++
++    hr = CALL( source3, 9 );   /* Reset */
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = CALL( source3, 8, &state );
++    ok( hr == S_OK && state == 0, "got hr %#lx, state %d.\n", hr, state );
++    hr = CALL( source3, 7, token );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    CloseHandle( state_event );
++    IUnknown_Release( (IUnknown *)source4 );
++done:
++    if (source3) IUnknown_Release( (IUnknown *)source3 );
++    IInspectable_Release( source );
++    IUriRuntimeClass_Release( uri );
++    IUriRuntimeClassFactory_Release( uri_factory );
++    IInspectable_Release( statics );
++    DeleteFileW( path );
++}
++
+ START_TEST(mediaplayer)
+ {
+     HRESULT hr;
+@@ -425,6 +521,7 @@
+     test_markers();
+     test_system_controls();
+     test_player6_player7();
++    test_media_source_state();
+ 
+     RoUninitialize();
+ }
