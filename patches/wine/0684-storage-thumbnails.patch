@@ -1,0 +1,1262 @@
+Subject: windows.storage.applicationdata: thumbnails, scaled image thumbnails, KnownFolders statics 3 and 4
+
+StorageFile and StorageFolder GetThumbnailAsync failed with E_NOTIMPL, so
+photo viewers, Paint 3D's file lists and Media Player's library had no
+pictures or album art. A thumbnail is now what Windows' thumbnail cache gives:
+a picture scaled so its longest edge is the size asked for (never enlarged,
+turned as its EXIF orientation says), a music or video file's embedded album
+art (ID3 APIC, MP4 covr, FLAC PICTURE, read with the other tags), a frame a
+little way into a video through Media Foundation, and otherwise the shell's
+icon for the file's type or for a folder. The StorageItemThumbnail is a
+read-only stream over a PNG with its content type and IThumbnailProperties
+(original size, picture or icon). IStorageItemProperties2's
+GetScaledImageAsThumbnailAsync gives the picture itself in every view.
+
+KnownFolders gains GetFolderAsync, GetFolderForUserAsync and
+RequestAccessAsync: the same folders as its properties, with Downloads and
+Screenshots, Allowed where the folder exists and DeniedBySystem for those a
+PC does not have.
+diff --git a/dlls/windows.storage.applicationdata/thumbnail.c b/dlls/windows.storage.applicationdata/thumbnail.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.storage.applicationdata/thumbnail.c
+@@ -0,0 +1,787 @@
++/*
++ * StorageFile and StorageFolder thumbnails
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/*
++ * GetThumbnailAsync and GetScaledImageAsThumbnailAsync give what Windows' thumbnail cache gives: a picture scaled
++ * so its longest edge is the size asked for (never enlarged), a music or video file's embedded album art, a frame
++ * from a video, and otherwise the icon of the file's type or of a folder. The StorageItemThumbnail is a read-only
++ * stream over the picture (PNG here, which keeps an icon's transparency) with its content type and its
++ * IThumbnailProperties: the original size, and whether it is a picture or an icon.
++ */
++
++#include <stdlib.h>
++#include <string.h>
++
++#include "private.h"
++#include "objbase.h"
++#include "wincodec.h"
++#include "shellapi.h"
++#include "commctrl.h"
++#include "commoncontrols.h"
++#include "robuffer.h"
++#include "mfapi.h"
++#include "mfidl.h"
++#include "mfreadwrite.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(data);
++
++BOOL media_cover_art( const WCHAR *path, BYTE **data, UINT32 *size );   /* mediaprops.c */
++BOOL media_picture_size( const WCHAR *path, UINT32 *width, UINT32 *height, UINT32 *orientation );
++
++static const GUID IID_IBufferByteAccess_local = {0x905a0fef,0xbc53,0x11df,{0x8c,0x49,0x00,0x1e,0x4f,0xc6,0x86,0xda}};
++static const GUID IID_IThumbnailProperties_local = {0x693dd42f,0xdbe7,0x49b5,{0xb3,0xb3,0x28,0x93,0xac,0x5d,0x34,0x23}};
++static const GUID IID_IAsyncOperation_StorageItemThumbnail_local =
++    {0x11c7cc5e,0xc04e,0x50e7,{0xa6,0x5e,0x6f,0x69,0x03,0x69,0x0c,0x16}};
++
++enum thumbnail_mode { MODE_PICTURES, MODE_VIDEOS, MODE_MUSIC, MODE_DOCUMENTS, MODE_LIST, MODE_SINGLE_ITEM };
++enum thumbnail_type { TYPE_IMAGE, TYPE_ICON };
++
++/* ===== the StorageItemThumbnail: a stream over the picture in memory ===== */
++
++struct thumbnail
++{
++    IRandomAccessStream IRandomAccessStream_iface;
++    IInputStream IInputStream_iface;
++    IOutputStream IOutputStream_iface;
++    IClosable IClosable_iface;
++    IContentTypeProvider IContentTypeProvider_iface;
++    const void *const *IThumbnailProperties_vtbl;
++    LONG ref;
++    struct thumbnail_data *data;   /* shared with clones */
++    UINT64 position;
++    BOOL closed;
++};
++
++struct thumbnail_data
++{
++    LONG ref;
++    BYTE *bytes;
++    UINT32 size;
++    UINT32 original_width, original_height;
++    enum thumbnail_type type;
++    BOOL smaller;
++};
++
++static void thumbnail_data_release( struct thumbnail_data *data )
++{
++    if (InterlockedDecrement( &data->ref )) return;
++    free( data->bytes );
++    free( data );
++}
++
++static HRESULT thumbnail_create( struct thumbnail_data *data, UINT64 position, struct thumbnail **out );
++
++static inline struct thumbnail *impl_from_IRandomAccessStream( IRandomAccessStream *iface )
++{
++    return CONTAINING_RECORD( iface, struct thumbnail, IRandomAccessStream_iface );
++}
++
++static HRESULT WINAPI thumb_QueryInterface( IRandomAccessStream *iface, REFIID iid, void **out )
++{
++    struct thumbnail *impl = impl_from_IRandomAccessStream( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IRandomAccessStream ) ||
++        IsEqualGUID( iid, &IID_IRandomAccessStreamWithContentType ))
++        *out = &impl->IRandomAccessStream_iface;
++    else if (IsEqualGUID( iid, &IID_IInputStream )) *out = &impl->IInputStream_iface;
++    else if (IsEqualGUID( iid, &IID_IOutputStream )) *out = &impl->IOutputStream_iface;
++    else if (IsEqualGUID( iid, &IID_IClosable )) *out = &impl->IClosable_iface;
++    else if (IsEqualGUID( iid, &IID_IContentTypeProvider )) *out = &impl->IContentTypeProvider_iface;
++    else if (IsEqualGUID( iid, &IID_IThumbnailProperties_local )) *out = &impl->IThumbnailProperties_vtbl;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    InterlockedIncrement( &impl->ref );
++    return S_OK;
++}
++
++static ULONG WINAPI thumb_AddRef( IRandomAccessStream *iface )
++{
++    return InterlockedIncrement( &impl_from_IRandomAccessStream( iface )->ref );
++}
++
++static ULONG WINAPI thumb_Release( IRandomAccessStream *iface )
++{
++    struct thumbnail *impl = impl_from_IRandomAccessStream( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        thumbnail_data_release( impl->data );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI thumb_GetIids( IRandomAccessStream *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI thumb_GetRuntimeClassName( IRandomAccessStream *iface, HSTRING *name )
++{
++    static const WCHAR class_name[] = L"Windows.Storage.FileProperties.StorageItemThumbnail";
++    return WindowsCreateString( class_name, wcslen( class_name ), name );
++}
++static HRESULT WINAPI thumb_GetTrustLevel( IRandomAccessStream *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI thumb_get_Size( IRandomAccessStream *iface, UINT64 *value )
++{
++    if (!value) return E_POINTER;
++    *value = impl_from_IRandomAccessStream( iface )->data->size;
++    return S_OK;
++}
++
++static HRESULT WINAPI thumb_put_Size( IRandomAccessStream *iface, UINT64 value ) { return E_ACCESSDENIED; }
++
++static HRESULT WINAPI thumb_GetInputStreamAt( IRandomAccessStream *iface, UINT64 position, IInputStream **value )
++{
++    struct thumbnail *impl = impl_from_IRandomAccessStream( iface ), *clone;
++    HRESULT hr;
++
++    if (!value) return E_POINTER;
++    if (impl->closed) return RO_E_CLOSED;
++    if (FAILED(hr = thumbnail_create( impl->data, position, &clone ))) return hr;
++    *value = &clone->IInputStream_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI thumb_GetOutputStreamAt( IRandomAccessStream *iface, UINT64 position, IOutputStream **value )
++{
++    if (value) *value = NULL;
++    return E_ACCESSDENIED;
++}
++
++static HRESULT WINAPI thumb_get_Position( IRandomAccessStream *iface, UINT64 *value )
++{
++    if (!value) return E_POINTER;
++    *value = impl_from_IRandomAccessStream( iface )->position;
++    return S_OK;
++}
++
++static HRESULT WINAPI thumb_Seek( IRandomAccessStream *iface, UINT64 position )
++{
++    impl_from_IRandomAccessStream( iface )->position = position;
++    return S_OK;
++}
++
++static HRESULT WINAPI thumb_CloneStream( IRandomAccessStream *iface, IRandomAccessStream **value )
++{
++    struct thumbnail *impl = impl_from_IRandomAccessStream( iface ), *clone;
++    HRESULT hr;
++
++    if (!value) return E_POINTER;
++    if (impl->closed) return RO_E_CLOSED;
++    if (FAILED(hr = thumbnail_create( impl->data, 0, &clone ))) return hr;
++    *value = &clone->IRandomAccessStream_iface;
++    return S_OK;
++}
++
++static HRESULT WINAPI thumb_get_CanRead( IRandomAccessStream *iface, boolean *value )
++{
++    *value = TRUE;
++    return S_OK;
++}
++
++static HRESULT WINAPI thumb_get_CanWrite( IRandomAccessStream *iface, boolean *value )
++{
++    *value = FALSE;
++    return S_OK;
++}
++
++static const IRandomAccessStreamVtbl thumb_vtbl =
++{
++    thumb_QueryInterface, thumb_AddRef, thumb_Release, thumb_GetIids, thumb_GetRuntimeClassName, thumb_GetTrustLevel,
++    thumb_get_Size, thumb_put_Size, thumb_GetInputStreamAt, thumb_GetOutputStreamAt, thumb_get_Position, thumb_Seek,
++    thumb_CloneStream, thumb_get_CanRead, thumb_get_CanWrite,
++};
++
++#define DEFINE_THUMB_IINSPECTABLE( pfx, type, field )                                                             \
++    static inline struct thumbnail *pfx##_impl( type *iface ) { return CONTAINING_RECORD( iface, struct thumbnail, field ); } \
++    static HRESULT WINAPI pfx##_QueryInterface( type *iface, REFIID iid, void **out )                             \
++    { return thumb_QueryInterface( &pfx##_impl( iface )->IRandomAccessStream_iface, iid, out ); }                 \
++    static ULONG WINAPI pfx##_AddRef( type *iface ) { return thumb_AddRef( &pfx##_impl( iface )->IRandomAccessStream_iface ); } \
++    static ULONG WINAPI pfx##_Release( type *iface ) { return thumb_Release( &pfx##_impl( iface )->IRandomAccessStream_iface ); } \
++    static HRESULT WINAPI pfx##_GetIids( type *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }            \
++    static HRESULT WINAPI pfx##_GetRuntimeClassName( type *iface, HSTRING *name )                                 \
++    { return thumb_GetRuntimeClassName( &pfx##_impl( iface )->IRandomAccessStream_iface, name ); }                \
++    static HRESULT WINAPI pfx##_GetTrustLevel( type *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++DEFINE_THUMB_IINSPECTABLE( thumb_input, IInputStream, IInputStream_iface )
++
++static HRESULT WINAPI thumb_input_ReadAsync( IInputStream *iface, IBuffer *buffer, UINT32 count,
++                                             InputStreamOptions options,
++                                             IAsyncOperationWithProgress_IBuffer_UINT32 **operation )
++{
++    struct thumbnail *impl = thumb_input_impl( iface );
++    IBufferByteAccess *access;
++    UINT32 capacity = 0, done = 0;
++    BYTE *bytes = NULL;
++    HRESULT hr;
++
++    if (!buffer || !operation) return E_POINTER;
++    if (impl->closed) return RO_E_CLOSED;
++    IBuffer_get_Capacity( buffer, &capacity );
++    if (count > capacity) return E_INVALIDARG;
++    if (SUCCEEDED(IBuffer_QueryInterface( buffer, &IID_IBufferByteAccess_local, (void **)&access )))
++    {
++        IBufferByteAccess_Buffer( access, &bytes );
++        IBufferByteAccess_Release( access );
++    }
++    if (count && !bytes) return E_INVALIDARG;
++    if (impl->position < impl->data->size) done = min( count, impl->data->size - impl->position );
++    if (done) memcpy( bytes, impl->data->bytes + impl->position, done );
++    impl->position += done;
++    IBuffer_put_Length( buffer, done );
++    IBuffer_AddRef( buffer );
++    hr = storage_progress_create( &IID_IAsyncOperationWithProgress_IBuffer_UINT32, S_OK, (IUnknown *)buffer,
++                                  (void **)operation );
++    return hr;
++}
++
++static const IInputStreamVtbl thumb_input_vtbl =
++{
++    thumb_input_QueryInterface, thumb_input_AddRef, thumb_input_Release, thumb_input_GetIids,
++    thumb_input_GetRuntimeClassName, thumb_input_GetTrustLevel, thumb_input_ReadAsync,
++};
++
++DEFINE_THUMB_IINSPECTABLE( thumb_output, IOutputStream, IOutputStream_iface )
++
++static HRESULT WINAPI thumb_output_WriteAsync( IOutputStream *iface, IBuffer *buffer,
++                                               IAsyncOperationWithProgress_UINT32_UINT32 **operation )
++{
++    return E_ACCESSDENIED;
++}
++
++static HRESULT WINAPI thumb_output_FlushAsync( IOutputStream *iface, IAsyncOperation_boolean **operation )
++{
++    return E_ACCESSDENIED;
++}
++
++static const IOutputStreamVtbl thumb_output_vtbl =
++{
++    thumb_output_QueryInterface, thumb_output_AddRef, thumb_output_Release, thumb_output_GetIids,
++    thumb_output_GetRuntimeClassName, thumb_output_GetTrustLevel, thumb_output_WriteAsync, thumb_output_FlushAsync,
++};
++
++DEFINE_THUMB_IINSPECTABLE( thumb_closable, IClosable, IClosable_iface )
++
++static HRESULT WINAPI thumb_closable_Close( IClosable *iface )
++{
++    thumb_closable_impl( iface )->closed = TRUE;
++    return S_OK;
++}
++
++static const IClosableVtbl thumb_closable_vtbl =
++{
++    thumb_closable_QueryInterface, thumb_closable_AddRef, thumb_closable_Release, thumb_closable_GetIids,
++    thumb_closable_GetRuntimeClassName, thumb_closable_GetTrustLevel, thumb_closable_Close,
++};
++
++DEFINE_THUMB_IINSPECTABLE( thumb_content, IContentTypeProvider, IContentTypeProvider_iface )
++
++static HRESULT WINAPI thumb_content_get_ContentType( IContentTypeProvider *iface, HSTRING *value )
++{
++    static const WCHAR png[] = L"image/png";
++    if (!value) return E_POINTER;
++    return WindowsCreateString( png, wcslen( png ), value );
++}
++
++static const IContentTypeProviderVtbl thumb_content_vtbl =
++{
++    thumb_content_QueryInterface, thumb_content_AddRef, thumb_content_Release, thumb_content_GetIids,
++    thumb_content_GetRuntimeClassName, thumb_content_GetTrustLevel, thumb_content_get_ContentType,
++};
++
++/* implements Windows.Storage.FileProperties.IThumbnailProperties */
++static inline struct thumbnail *thumb_props_impl( void *iface )
++{
++    return CONTAINING_RECORD( iface, struct thumbnail, IThumbnailProperties_vtbl );
++}
++static HRESULT WINAPI thumb_props_QueryInterface( void *iface, REFIID iid, void **out )
++{ return thumb_QueryInterface( &thumb_props_impl( iface )->IRandomAccessStream_iface, iid, out ); }
++static ULONG WINAPI thumb_props_AddRef( void *iface ) { return thumb_AddRef( &thumb_props_impl( iface )->IRandomAccessStream_iface ); }
++static ULONG WINAPI thumb_props_Release( void *iface ) { return thumb_Release( &thumb_props_impl( iface )->IRandomAccessStream_iface ); }
++static HRESULT WINAPI thumb_props_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI thumb_props_GetRuntimeClassName( void *iface, HSTRING *name )
++{ return thumb_GetRuntimeClassName( &thumb_props_impl( iface )->IRandomAccessStream_iface, name ); }
++static HRESULT WINAPI thumb_props_GetTrustLevel( void *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI thumb_props_get_OriginalWidth( void *iface, UINT32 *value )
++{
++    if (!value) return E_POINTER;
++    *value = thumb_props_impl( iface )->data->original_width;
++    return S_OK;
++}
++
++static HRESULT WINAPI thumb_props_get_OriginalHeight( void *iface, UINT32 *value )
++{
++    if (!value) return E_POINTER;
++    *value = thumb_props_impl( iface )->data->original_height;
++    return S_OK;
++}
++
++static HRESULT WINAPI thumb_props_get_ReturnedSmallerCachedSize( void *iface, boolean *value )
++{
++    if (!value) return E_POINTER;
++    *value = thumb_props_impl( iface )->data->smaller;
++    return S_OK;
++}
++
++static HRESULT WINAPI thumb_props_get_Type( void *iface, INT32 *value )
++{
++    if (!value) return E_POINTER;
++    *value = thumb_props_impl( iface )->data->type;
++    return S_OK;
++}
++
++static const void *const thumb_props_vtbl[] =
++{
++    thumb_props_QueryInterface, thumb_props_AddRef, thumb_props_Release, thumb_props_GetIids,
++    thumb_props_GetRuntimeClassName, thumb_props_GetTrustLevel,
++    thumb_props_get_OriginalWidth, thumb_props_get_OriginalHeight, thumb_props_get_ReturnedSmallerCachedSize,
++    thumb_props_get_Type,
++};
++
++static HRESULT thumbnail_create( struct thumbnail_data *data, UINT64 position, struct thumbnail **out )
++{
++    struct thumbnail *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IRandomAccessStream_iface.lpVtbl = &thumb_vtbl;
++    impl->IInputStream_iface.lpVtbl = &thumb_input_vtbl;
++    impl->IOutputStream_iface.lpVtbl = &thumb_output_vtbl;
++    impl->IClosable_iface.lpVtbl = &thumb_closable_vtbl;
++    impl->IContentTypeProvider_iface.lpVtbl = &thumb_content_vtbl;
++    impl->IThumbnailProperties_vtbl = thumb_props_vtbl;
++    impl->ref = 1;
++    impl->data = data;
++    InterlockedIncrement( &data->ref );
++    impl->position = position;
++    *out = impl;
++    return S_OK;
++}
++
++/* ===== making the picture ===== */
++
++static IWICImagingFactory *wic_factory(void)
++{
++    IWICImagingFactory *factory = NULL;
++
++    CoCreateInstance( &CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER, &IID_IWICImagingFactory, (void **)&factory );
++    return factory;
++}
++
++/* the source turned as EXIF orientation 1-8 says */
++static IWICBitmapSource *oriented( IWICImagingFactory *factory, IWICBitmapSource *source, UINT32 orientation )
++{
++    static const WICBitmapTransformOptions transforms[9] =
++    {
++        WICBitmapTransformRotate0, WICBitmapTransformRotate0, WICBitmapTransformFlipHorizontal,
++        WICBitmapTransformRotate180, WICBitmapTransformFlipVertical,
++        WICBitmapTransformRotate90 | WICBitmapTransformFlipHorizontal, WICBitmapTransformRotate90,
++        WICBitmapTransformRotate270 | WICBitmapTransformFlipHorizontal, WICBitmapTransformRotate270,
++    };
++    IWICBitmapFlipRotator *rotator;
++
++    if (orientation < 2 || orientation > 8) return source;
++    if (FAILED(IWICImagingFactory_CreateBitmapFlipRotator( factory, &rotator ))) return source;
++    if (FAILED(IWICBitmapFlipRotator_Initialize( rotator, source, transforms[orientation] )))
++    {
++        IWICBitmapFlipRotator_Release( rotator );
++        return source;
++    }
++    IWICBitmapSource_Release( source );
++    return (IWICBitmapSource *)rotator;
++}
++
++/* scales the longest edge down to size and encodes a PNG */
++static HRESULT encode_png( IWICImagingFactory *factory, IWICBitmapSource *source, UINT32 size,
++                           struct thumbnail_data *data )
++{
++    WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
++    IWICBitmapSource *converted = NULL;
++    IWICBitmapScaler *scaler = NULL;
++    IWICBitmapFrameEncode *frame = NULL;
++    IWICBitmapEncoder *encoder = NULL;
++    IStream *stream = NULL;
++    UINT width, height, w, h;
++    STATSTG stat;
++    LARGE_INTEGER zero = {{0}};
++    ULONG done;
++    HRESULT hr;
++
++    if (FAILED(hr = IWICBitmapSource_GetSize( source, &width, &height ))) return hr;
++    if (!width || !height) return E_FAIL;
++    w = width;
++    h = height;
++    if (size && max( w, h ) > size)
++    {
++        if (w >= h) { h = max( 1, (UINT)((UINT64)h * size / w) ); w = size; }
++        else { w = max( 1, (UINT)((UINT64)w * size / h) ); h = size; }
++    }
++    if (FAILED(hr = WICConvertBitmapSource( &GUID_WICPixelFormat32bppBGRA, source, &converted ))) return hr;
++    if (w != width || h != height)
++    {
++        if (SUCCEEDED(hr = IWICImagingFactory_CreateBitmapScaler( factory, &scaler )))
++            hr = IWICBitmapScaler_Initialize( scaler, converted, w, h, WICBitmapInterpolationModeFant );
++        if (FAILED(hr)) goto done;
++    }
++    if (FAILED(hr = CreateStreamOnHGlobal( NULL, TRUE, &stream ))) goto done;
++    if (FAILED(hr = IWICImagingFactory_CreateEncoder( factory, &GUID_ContainerFormatPng, NULL, &encoder ))) goto done;
++    if (FAILED(hr = IWICBitmapEncoder_Initialize( encoder, stream, WICBitmapEncoderNoCache ))) goto done;
++    if (FAILED(hr = IWICBitmapEncoder_CreateNewFrame( encoder, &frame, NULL ))) goto done;
++    if (FAILED(hr = IWICBitmapFrameEncode_Initialize( frame, NULL ))) goto done;
++    if (FAILED(hr = IWICBitmapFrameEncode_SetSize( frame, w, h ))) goto done;
++    if (FAILED(hr = IWICBitmapFrameEncode_SetPixelFormat( frame, &format ))) goto done;
++    if (FAILED(hr = IWICBitmapFrameEncode_WriteSource( frame, scaler ? (IWICBitmapSource *)scaler : converted, NULL )))
++        goto done;
++    if (FAILED(hr = IWICBitmapFrameEncode_Commit( frame ))) goto done;
++    if (FAILED(hr = IWICBitmapEncoder_Commit( encoder ))) goto done;
++    if (FAILED(hr = IStream_Stat( stream, &stat, STATFLAG_NONAME ))) goto done;
++    if (!(data->bytes = malloc( stat.cbSize.LowPart )))
++    {
++        hr = E_OUTOFMEMORY;
++        goto done;
++    }
++    IStream_Seek( stream, zero, STREAM_SEEK_SET, NULL );
++    if (FAILED(hr = IStream_Read( stream, data->bytes, stat.cbSize.LowPart, &done ))) goto done;
++    data->size = done;
++    data->smaller = size && max( w, h ) < size;
++
++done:
++    if (frame) IWICBitmapFrameEncode_Release( frame );
++    if (encoder) IWICBitmapEncoder_Release( encoder );
++    if (stream) IStream_Release( stream );
++    if (scaler) IWICBitmapScaler_Release( scaler );
++    if (converted) IWICBitmapSource_Release( converted );
++    return hr;
++}
++
++static HRESULT decode_frame( IWICImagingFactory *factory, IWICBitmapDecoder *decoder, IWICBitmapSource **source )
++{
++    IWICBitmapFrameDecode *frame;
++    HRESULT hr;
++
++    if (FAILED(hr = IWICBitmapDecoder_GetFrame( decoder, 0, &frame ))) return hr;
++    *source = (IWICBitmapSource *)frame;
++    return S_OK;
++}
++
++/* a picture file */
++static HRESULT picture_thumbnail( IWICImagingFactory *factory, const WCHAR *path, UINT32 size,
++                                  struct thumbnail_data *data )
++{
++    IWICBitmapDecoder *decoder;
++    IWICBitmapSource *source;
++    UINT32 width = 0, height = 0, orientation = 0;
++    HRESULT hr;
++
++    if (FAILED(hr = IWICImagingFactory_CreateDecoderFromFilename( factory, path, NULL, GENERIC_READ,
++                                                                  WICDecodeMetadataCacheOnDemand, &decoder )))
++        return hr;
++    hr = decode_frame( factory, decoder, &source );
++    IWICBitmapDecoder_Release( decoder );
++    if (FAILED(hr)) return hr;
++    media_picture_size( path, &width, &height, &orientation );
++    source = oriented( factory, source, orientation );
++    if (SUCCEEDED(hr = encode_png( factory, source, size, data )))
++    {
++        UINT w = 0, h = 0;
++        IWICBitmapSource_GetSize( source, &w, &h );
++        data->original_width = w;
++        data->original_height = h;
++        data->type = TYPE_IMAGE;
++    }
++    IWICBitmapSource_Release( source );
++    return hr;
++}
++
++/* a picture in memory: a music or video file's album art */
++static HRESULT memory_thumbnail( IWICImagingFactory *factory, const BYTE *bytes, UINT32 len, UINT32 size,
++                                 struct thumbnail_data *data )
++{
++    IWICBitmapDecoder *decoder = NULL;
++    IWICBitmapSource *source;
++    IWICStream *stream;
++    HRESULT hr;
++    UINT w = 0, h = 0;
++
++    if (FAILED(hr = IWICImagingFactory_CreateStream( factory, &stream ))) return hr;
++    if (SUCCEEDED(hr = IWICStream_InitializeFromMemory( stream, (BYTE *)bytes, len )))
++        hr = IWICImagingFactory_CreateDecoderFromStream( factory, (IStream *)stream, NULL,
++                                                         WICDecodeMetadataCacheOnDemand, &decoder );
++    if (SUCCEEDED(hr))
++    {
++        hr = decode_frame( factory, decoder, &source );
++        IWICBitmapDecoder_Release( decoder );
++    }
++    if (SUCCEEDED(hr))
++    {
++        if (SUCCEEDED(hr = encode_png( factory, source, size, data )))
++        {
++            IWICBitmapSource_GetSize( source, &w, &h );
++            data->original_width = w;
++            data->original_height = h;
++            data->type = TYPE_IMAGE;
++        }
++        IWICBitmapSource_Release( source );
++    }
++    IWICStream_Release( stream );
++    return hr;
++}
++
++/* a frame a tenth of the way into a video (at most 10 seconds in), through Media Foundation */
++static HRESULT video_thumbnail( IWICImagingFactory *factory, const WCHAR *path, UINT32 size,
++                                struct thumbnail_data *data )
++{
++    IMFSourceReader *reader = NULL;
++    IMFAttributes *attributes = NULL;
++    IMFMediaType *type = NULL;
++    IMFSample *sample = NULL;
++    IMFMediaBuffer *buffer = NULL;
++    IWICBitmap *bitmap = NULL;
++    PROPVARIANT var;
++    DWORD flags, index, length;
++    UINT64 frame_size = 0;
++    UINT32 width, height;
++    LONGLONG timestamp;
++    BYTE *bytes;
++    HRESULT hr;
++    int tries;
++
++    if (FAILED(hr = MFStartup( MF_VERSION, MFSTARTUP_LITE ))) return hr;
++    if (FAILED(hr = MFCreateAttributes( &attributes, 1 ))) goto done;
++    IMFAttributes_SetUINT32( attributes, &MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE );
++    if (FAILED(hr = MFCreateSourceReaderFromURL( path, attributes, &reader ))) goto done;
++    IMFSourceReader_SetStreamSelection( reader, MF_SOURCE_READER_ALL_STREAMS, FALSE );
++    IMFSourceReader_SetStreamSelection( reader, MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE );
++    if (FAILED(hr = MFCreateMediaType( &type ))) goto done;
++    IMFMediaType_SetGUID( type, &MF_MT_MAJOR_TYPE, &MFMediaType_Video );
++    IMFMediaType_SetGUID( type, &MF_MT_SUBTYPE, &MFVideoFormat_RGB32 );
++    if (FAILED(hr = IMFSourceReader_SetCurrentMediaType( reader, MF_SOURCE_READER_FIRST_VIDEO_STREAM, NULL, type )))
++        goto done;
++    IMFMediaType_Release( type );
++    type = NULL;
++
++    PropVariantInit( &var );
++    if (SUCCEEDED(IMFSourceReader_GetPresentationAttribute( reader, MF_SOURCE_READER_MEDIASOURCE, &MF_PD_DURATION,
++                                                            &var )) && var.vt == VT_UI8 && var.uhVal.QuadPart)
++    {
++        PROPVARIANT position;
++        position.vt = VT_I8;
++        position.hVal.QuadPart = min( var.uhVal.QuadPart / 10, 100000000 );
++        IMFSourceReader_SetCurrentPosition( reader, &GUID_NULL, &position );
++    }
++    PropVariantClear( &var );
++
++    for (tries = 0; tries < 30 && !sample; tries++)
++    {
++        if (FAILED(hr = IMFSourceReader_ReadSample( reader, MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &index, &flags,
++                                                    &timestamp, &sample ))) goto done;
++        if (flags & MF_SOURCE_READERF_ENDOFSTREAM) break;
++    }
++    if (!sample)
++    {
++        hr = E_FAIL;
++        goto done;
++    }
++    if (FAILED(hr = IMFSourceReader_GetCurrentMediaType( reader, MF_SOURCE_READER_FIRST_VIDEO_STREAM, &type ))) goto done;
++    IMFMediaType_GetUINT64( type, &MF_MT_FRAME_SIZE, &frame_size );
++    width = frame_size >> 32;
++    height = (UINT32)frame_size;
++    if (!width || !height)
++    {
++        hr = E_FAIL;
++        goto done;
++    }
++    if (FAILED(hr = IMFSample_ConvertToContiguousBuffer( sample, &buffer ))) goto done;
++    if (FAILED(hr = IMFMediaBuffer_Lock( buffer, &bytes, NULL, &length ))) goto done;
++    if (length >= width * height * 4)
++    {
++        LONG stride = width * 4;
++        UINT32 stride_attr;
++
++        /* a negative default stride: the rows go bottom-up */
++        if (SUCCEEDED(IMFMediaType_GetUINT32( type, &MF_MT_DEFAULT_STRIDE, &stride_attr ))) stride = (INT32)stride_attr;
++        /* some decoders give the stride in pixels */
++        if (stride && abs( stride ) < (LONG)width * 4) stride = stride < 0 ? -(LONG)width * 4 : (LONG)width * 4;
++        if (!stride) stride = width * 4;
++        TRACE( "frame %ux%u, %lu bytes, stride %ld.\n", width, height, length, stride );
++        if (stride < 0)
++            hr = IWICImagingFactory_CreateBitmapFromMemory( factory, width, height, &GUID_WICPixelFormat32bppBGR,
++                                                            -stride, -stride * height,
++                                                            bytes + (UINT64)-stride * (height - 1), &bitmap );
++        else
++            hr = IWICImagingFactory_CreateBitmapFromMemory( factory, width, height, &GUID_WICPixelFormat32bppBGR,
++                                                            stride, stride * height, bytes, &bitmap );
++    }
++    else hr = E_FAIL;
++    IMFMediaBuffer_Unlock( buffer );
++    if (FAILED(hr)) goto done;
++    if (SUCCEEDED(hr = encode_png( factory, (IWICBitmapSource *)bitmap, size, data )))
++    {
++        data->original_width = width;
++        data->original_height = height;
++        data->type = TYPE_IMAGE;
++    }
++
++done:
++    if (FAILED(hr)) WARN( "no frame from %s, hr %#lx.\n", debugstr_w(path), hr );
++    if (bitmap) IWICBitmap_Release( bitmap );
++    if (buffer) IMFMediaBuffer_Release( buffer );
++    if (sample) IMFSample_Release( sample );
++    if (type) IMFMediaType_Release( type );
++    if (reader) IMFSourceReader_Release( reader );
++    if (attributes) IMFAttributes_Release( attributes );
++    MFShutdown();
++    return hr;
++}
++
++/* the icon of the file's type, or of a folder, from the shell's image lists */
++static HRESULT icon_thumbnail( IWICImagingFactory *factory, const WCHAR *path, BOOL folder, UINT32 size,
++                               struct thumbnail_data *data )
++{
++    SHFILEINFOW info = {0};
++    IImageList *list;
++    IWICBitmap *bitmap;
++    HICON icon = NULL;
++    DWORD attributes = folder ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
++    int kind = size > 48 ? SHIL_JUMBO : size > 32 ? SHIL_EXTRALARGE : SHIL_LARGE;
++    UINT w = 0, h = 0;
++    HRESULT hr;
++
++    if (SHGetFileInfoW( path, attributes, &info, sizeof(info), SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES ) &&
++        SUCCEEDED(SHGetImageList( kind, &IID_IImageList, (void **)&list )))
++    {
++        IImageList_GetIcon( list, info.iIcon, ILD_TRANSPARENT, &icon );
++        IImageList_Release( list );
++    }
++    if (!icon && SHGetFileInfoW( path, attributes, &info, sizeof(info),
++                                 SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES ))
++        icon = info.hIcon;
++    if (!icon) return E_FAIL;
++
++    hr = IWICImagingFactory_CreateBitmapFromHICON( factory, icon, &bitmap );
++    DestroyIcon( icon );
++    if (FAILED(hr)) return hr;
++    if (SUCCEEDED(hr = encode_png( factory, (IWICBitmapSource *)bitmap, size, data )))
++    {
++        IWICBitmap_GetSize( bitmap, &w, &h );
++        data->original_width = w;
++        data->original_height = h;
++        data->type = TYPE_ICON;
++        data->smaller = FALSE;
++    }
++    IWICBitmap_Release( bitmap );
++    return hr;
++}
++
++static BOOL has_extension( const WCHAR *path, const WCHAR *const *list )
++{
++    const WCHAR *ext = wcsrchr( path, '.' );
++
++    if (!ext || wcschr( ext, '\\' )) return FALSE;
++    for (; *list; list++) if (!wcsicmp( ext, *list )) return TRUE;
++    return FALSE;
++}
++
++static const WCHAR *const picture_extensions[] =
++{
++    L".jpg", L".jpeg", L".jpe", L".jfif", L".png", L".gif", L".bmp", L".dib", L".tif", L".tiff", L".ico", L".wdp",
++    L".jxr", L".dds", L".heic", L".heif", L".webp", NULL
++};
++static const WCHAR *const music_extensions[] =
++{
++    L".mp3", L".m4a", L".aac", L".flac", L".wma", L".wav", L".ogg", L".oga", L".opus", L".alac", L".aiff", L".aif",
++    NULL
++};
++static const WCHAR *const video_extensions[] =
++{
++    L".mp4", L".m4v", L".mov", L".mkv", L".webm", L".avi", L".wmv", L".asf", L".3gp", L".3g2", L".mpg", L".mpeg",
++    L".ts", L".m2ts", L".mts", NULL
++};
++
++/* the default sizes when none is asked for */
++static UINT32 default_size( int mode )
++{
++    switch (mode)
++    {
++    case MODE_PICTURES:
++    case MODE_VIDEOS: return 190;
++    case MODE_SINGLE_ITEM: return 256;
++    default: return 40;
++    }
++}
++
++HRESULT thumbnail_operation( const WCHAR *path, BOOL folder, int mode, UINT32 size, int options, BOOL scaled_image,
++                             void **operation )
++{
++    struct thumbnail_data *data;
++    struct thumbnail *thumbnail;
++    IWICImagingFactory *factory;
++    BYTE *cover;
++    UINT32 cover_size;
++    HRESULT hr = E_FAIL, init;
++
++    TRACE( "path %s, folder %d, mode %d, size %u, options %#x, scaled %d.\n", debugstr_w(path), folder, mode, size,
++           options, scaled_image );
++
++    if (!operation) return E_POINTER;
++    if (mode < MODE_PICTURES || mode > MODE_SINGLE_ITEM) return E_INVALIDARG;
++    if (!size) size = default_size( mode );
++    if (!(data = calloc( 1, sizeof(*data) ))) return E_OUTOFMEMORY;
++    data->ref = 1;
++
++    init = CoInitializeEx( NULL, COINIT_MULTITHREADED );
++    if ((factory = wic_factory()))
++    {
++        /* the documents view shows the icon, as Windows does, unless the picture itself is asked for */
++        BOOL picture_wanted = scaled_image || mode != MODE_DOCUMENTS;
++
++        if (!folder && picture_wanted && has_extension( path, picture_extensions ))
++            hr = picture_thumbnail( factory, path, size, data );
++        if (FAILED(hr) && !folder && picture_wanted && (has_extension( path, music_extensions ) ||
++                                                        has_extension( path, video_extensions )) &&
++            media_cover_art( path, &cover, &cover_size ))
++        {
++            hr = memory_thumbnail( factory, cover, cover_size, size, data );
++            free( cover );
++        }
++        if (FAILED(hr) && !folder && picture_wanted && has_extension( path, video_extensions ))
++            hr = video_thumbnail( factory, path, size, data );
++        if (FAILED(hr)) hr = icon_thumbnail( factory, path, folder, size, data );
++        IWICImagingFactory_Release( factory );
++    }
++    if (SUCCEEDED(init)) CoUninitialize();
++
++    if (FAILED(hr))
++    {
++        /* as Windows when there is no thumbnail: a null one */
++        WARN( "no thumbnail for %s, hr %#lx.\n", debugstr_w(path), hr );
++        thumbnail_data_release( data );
++        return storage_operation_create( &IID_IAsyncOperation_StorageItemThumbnail_local, S_OK, NULL, operation );
++    }
++    hr = thumbnail_create( data, 0, &thumbnail );
++    thumbnail_data_release( data );
++    if (FAILED(hr)) return hr;
++    return storage_operation_create( &IID_IAsyncOperation_StorageItemThumbnail_local, S_OK,
++                                     (IUnknown *)&thumbnail->IRandomAccessStream_iface, operation );
++}
+diff --git a/dlls/windows.storage.applicationdata/mediaprops.c b/dlls/windows.storage.applicationdata/mediaprops.c
+--- a/dlls/windows.storage.applicationdata/mediaprops.c
++++ b/dlls/windows.storage.applicationdata/mediaprops.c
+@@ -47,13 +47,42 @@
+     UINT32 track, year, bitrate, width, height, orientation;
+     UINT64 duration;   /* 100 ns units */
+     INT64 date_taken;  /* FILETIME, 0 if none */
++    BYTE *cover;       /* the embedded picture (front cover first), for thumbnails */
++    UINT32 cover_size;
++    BOOL cover_front;
+ };
+ 
+ static void info_free( struct media_info *info )
+ {
+     free( info->title ); free( info->artist ); free( info->album ); free( info->album_artist ); free( info->genre );
+     free( info->composer ); free( info->publisher ); free( info->subtitle ); free( info->comment );
+-    free( info->camera_make ); free( info->camera_model );
++    free( info->camera_make ); free( info->camera_model ); free( info->cover );
++}
++
++/* keeps the first picture, or the front cover (picture type 3) when one comes later */
++static void set_cover( struct media_info *info, const BYTE *data, UINT32 size, BOOL front )
++{
++    BYTE *copy;
++
++    if (!size || size > 32 * 1024 * 1024 || (info->cover && (info->cover_front || !front))) return;
++    if (!(copy = malloc( size ))) return;
++    memcpy( copy, data, size );
++    free( info->cover );
++    info->cover = copy;
++    info->cover_size = size;
++    info->cover_front = front;
++}
++
++/* the end of a terminated string of an ID3 text encoding, or NULL */
++static const BYTE *id3_skip_string( const BYTE *p, const BYTE *end, BYTE encoding )
++{
++    if (encoding == 1 || encoding == 2)
++    {
++        for (; p + 1 < end; p += 2) if (!p[0] && !p[1]) return p + 2;
++        return NULL;
++    }
++    for (; p < end; p++) if (!*p) return p + 1;
++    return NULL;
+ }
+ 
+ /* ---- text ---- */
+@@ -193,7 +222,17 @@
+             len = version == 4 ? syncsafe( tag + pos + 4 ) : be32( tag + pos + 4 );
+         }
+         if (len > size - pos - hdr) break;
+-        if (id[0] == 'T' && (text = id3_text( tag + pos + hdr, len )))
++        if ((!strcmp( id, "APIC" ) || !strcmp( id, "PIC" )) && len > 4)
++        {
++            const BYTE *p = tag + pos + hdr, *end = p + len, *type;
++            BYTE encoding = *p++;
++
++            /* APIC: encoding, MIME type, picture type, description, data; PIC: a 3 letter format for the MIME type */
++            type = version == 2 ? p + 3 : id3_skip_string( p, end, 0 );
++            if (type && type < end && (p = id3_skip_string( type + 1, end, encoding )) && p < end)
++                set_cover( info, p, end - p, *type == 3 );
++        }
++        else if (id[0] == 'T' && (text = id3_text( tag + pos + hdr, len )))
+         {
+             if (!strcmp( id, "TIT2" ) || !strcmp( id, "TT2" )) set_text( &info->title, text );
+             else if (!strcmp( id, "TPE1" ) || !strcmp( id, "TP1" )) set_text( &info->artist, text );
+@@ -365,6 +404,18 @@
+             vorbis_comments( block, len, info );
+             free( block );
+         }
++        else if ((header[0] & 0x7f) == 6 && len >= 32 && (block = file_alloc_read( f, pos + 4, len )))
++        {
++            /* PICTURE: type, MIME type, description, width, height, depth, colours, data */
++            UINT32 off = 4, n;
++            if ((n = be32( block + off )) <= len - off - 4) off += 4 + n;
++            else off = len;
++            if (off + 4 <= len && (n = be32( block + off )) <= len - off - 4) off += 4 + n + 16;
++            else off = len;
++            if (off + 4 <= len && (n = be32( block + off )) <= len - off - 4)
++                set_cover( info, block + off + 4, n, be32( block ) == 3 );
++            free( block );
++        }
+         pos += 4 + len;
+     }
+     if (info->duration) info->bitrate = (UINT32)(f->size * 8 * 10000000 / info->duration);
+@@ -475,6 +526,7 @@
+                 free( year );
+             }
+             else if (!memcmp( box + 4, "trkn", 4 ) && n >= 4 && !info->track) info->track = be16( value + 2 );
++            else if (!memcmp( box + 4, "covr", 4 )) set_cover( info, value, n, TRUE );
+         }
+         pos += size;
+     }
+@@ -749,6 +801,32 @@
+            debugstr_w(info->artist), debugstr_w(info->album), info->duration, info->width, info->height );
+ }
+ 
++/* the picture a music or video file carries (its album art), for its thumbnail */
++BOOL media_cover_art( const WCHAR *path, BYTE **data, UINT32 *size )
++{
++    struct media_info info;
++
++    read_media( path, &info );
++    *data = info.cover;
++    *size = info.cover_size;
++    info.cover = NULL;
++    info_free( &info );
++    return !!*data;
++}
++
++/* a picture's size, for a thumbnail's original size */
++BOOL media_picture_size( const WCHAR *path, UINT32 *width, UINT32 *height, UINT32 *orientation )
++{
++    struct media_info info;
++
++    read_media( path, &info );
++    *width = info.width;
++    *height = info.height;
++    *orientation = info.orientation;
++    info_free( &info );
++    return *width && *height;
++}
++
+ /* ---- the properties objects ---- */
+ 
+ static void put_string( IInspectable *props, const WCHAR *name, const WCHAR *value )
+diff --git a/dlls/windows.storage.applicationdata/storagefile.c b/dlls/windows.storage.applicationdata/storagefile.c
+--- a/dlls/windows.storage.applicationdata/storagefile.c
++++ b/dlls/windows.storage.applicationdata/storagefile.c
+@@ -218,6 +218,12 @@
+     return done_create(DONE_ACTION, &IID_IAsyncAction, hr, NULL, NULL, 0, (void **)out);
+ }
+ 
++/* a completed IAsyncOperationWithProgress<T, P> with interface result object (taken over) */
++HRESULT storage_progress_create( const GUID *iid, HRESULT hr, IUnknown *object, void **out )
++{
++    return done_create(DONE_PROGRESS, iid, hr, object, NULL, 0, out);
++}
++
+ HRESULT storage_action_create( HRESULT hr, IAsyncAction **out )
+ {
+     return done_action(hr, out);
+@@ -778,12 +784,15 @@
+ struct item_properties
+ {
+     const void *const *lpVtbl;
++    const void *const *properties2_vtbl;   /* IStorageItemProperties2 */
+     LONG ref;
+     IUnknown *outer;
+     BOOL folder;
+     WCHAR path[MAX_PATH];
+ };
+ 
++const GUID IID_IStorageItemProperties2_local = {0x8e86a951,0x04b9,0x4bd2,{0x92,0x9d,0xfe,0xf3,0xf7,0x16,0x21,0xd0}};
++
+ static HRESULT WINAPI item_properties_QueryInterface(struct item_properties *impl, REFIID iid, void **out)
+ {
+     if (IsEqualGUID(iid, &IID_IStorageItemProperties))
+@@ -792,6 +801,12 @@
+         *out = impl;
+         return S_OK;
+     }
++    if (IsEqualGUID(iid, &IID_IStorageItemProperties2_local))
++    {
++        InterlockedIncrement(&impl->ref);
++        *out = &impl->properties2_vtbl;
++        return S_OK;
++    }
+     return IUnknown_QueryInterface(impl->outer, iid, out);
+ }
+ static ULONG WINAPI item_properties_AddRef(struct item_properties *impl) { return InterlockedIncrement(&impl->ref); }
+@@ -808,20 +823,18 @@
+ static HRESULT WINAPI item_properties_GetIids(struct item_properties *impl, ULONG *count, IID **iids) { return E_NOTIMPL; }
+ static HRESULT WINAPI item_properties_GetRuntimeClassName(struct item_properties *impl, HSTRING *name) { return E_NOTIMPL; }
+ static HRESULT WINAPI item_properties_GetTrustLevel(struct item_properties *impl, TrustLevel *level) { *level = BaseTrust; return S_OK; }
++/* thumbnail.c; ThumbnailOptions_ResizeThumbnail (2) is the default */
+ static HRESULT WINAPI item_properties_GetThumbnailAsyncOverloadDefaultSizeDefaultOptions(struct item_properties *impl, int mode, void **operation)
+ {
+-    FIXME("%s, mode %d stub!\n", debugstr_w(impl->path), mode);
+-    return E_NOTIMPL;
++    return thumbnail_operation(impl->path, impl->folder, mode, 0, 2, FALSE, operation);
+ }
+ static HRESULT WINAPI item_properties_GetThumbnailAsyncOverloadDefaultOptions(struct item_properties *impl, int mode, UINT32 size, void **operation)
+ {
+-    FIXME("%s, mode %d, size %u stub!\n", debugstr_w(impl->path), mode, size);
+-    return E_NOTIMPL;
++    return thumbnail_operation(impl->path, impl->folder, mode, size, 2, FALSE, operation);
+ }
+ static HRESULT WINAPI item_properties_GetThumbnailAsync(struct item_properties *impl, int mode, UINT32 size, int options, void **operation)
+ {
+-    FIXME("%s, mode %d, size %u, options %d stub!\n", debugstr_w(impl->path), mode, size, options);
+-    return E_NOTIMPL;
++    return thumbnail_operation(impl->path, impl->folder, mode, size, options, FALSE, operation);
+ }
+ /* a file's name without its extension, or a folder's name */
+ static HRESULT WINAPI item_properties_get_DisplayName(struct item_properties *impl, HSTRING *value)
+@@ -1068,6 +1081,43 @@
+     item_properties_get_FolderRelativeId, item_properties_get_Properties,
+ };
+ 
++/* IStorageItemProperties2: GetScaledImageAsThumbnailAsync, the picture itself where there is one */
++static struct item_properties *properties2_impl(void *iface)
++{ return CONTAINING_RECORD(iface, struct item_properties, properties2_vtbl); }
++static HRESULT WINAPI properties2_QueryInterface(void *iface, REFIID iid, void **out)
++{ return item_properties_QueryInterface(properties2_impl(iface), iid, out); }
++static ULONG WINAPI properties2_AddRef(void *iface) { return item_properties_AddRef(properties2_impl(iface)); }
++static ULONG WINAPI properties2_Release(void *iface) { return item_properties_Release(properties2_impl(iface)); }
++static HRESULT WINAPI properties2_GetIids(void *iface, ULONG *count, IID **iids) { return E_NOTIMPL; }
++static HRESULT WINAPI properties2_GetRuntimeClassName(void *iface, HSTRING *name)
++{ return item_properties_GetRuntimeClassName(properties2_impl(iface), name); }
++static HRESULT WINAPI properties2_GetTrustLevel(void *iface, TrustLevel *level) { *level = BaseTrust; return S_OK; }
++static HRESULT WINAPI properties2_GetScaledImageAsThumbnailAsyncOverloadDefaultSizeDefaultOptions(void *iface, int mode, void **operation)
++{
++    struct item_properties *impl = properties2_impl(iface);
++    return thumbnail_operation(impl->path, impl->folder, mode, 0, 2, TRUE, operation);
++}
++static HRESULT WINAPI properties2_GetScaledImageAsThumbnailAsyncOverloadDefaultOptions(void *iface, int mode, UINT32 size, void **operation)
++{
++    struct item_properties *impl = properties2_impl(iface);
++    return thumbnail_operation(impl->path, impl->folder, mode, size, 2, TRUE, operation);
++}
++static HRESULT WINAPI properties2_GetScaledImageAsThumbnailAsync(void *iface, int mode, UINT32 size, int options, void **operation)
++{
++    struct item_properties *impl = properties2_impl(iface);
++    return thumbnail_operation(impl->path, impl->folder, mode, size, options, TRUE, operation);
++}
++
++/* implements Windows.Storage.IStorageItemProperties2 */
++static const void *const properties2_vtbl[] =
++{
++    properties2_QueryInterface, properties2_AddRef, properties2_Release,
++    properties2_GetIids, properties2_GetRuntimeClassName, properties2_GetTrustLevel,
++    properties2_GetScaledImageAsThumbnailAsyncOverloadDefaultSizeDefaultOptions,
++    properties2_GetScaledImageAsThumbnailAsyncOverloadDefaultOptions,
++    properties2_GetScaledImageAsThumbnailAsync,
++};
++
+ /* IStorageItem2 on files and folders: the folder an item is in, and whether two items are the same */
+ const GUID IID_IStorageItem2_local = {0x53f926d2,0x083c,0x4283,{0xb4,0x5b,0x81,0xc0,0x07,0x23,0x7e,0x44}};
+ 
+@@ -1342,6 +1392,7 @@
+     *out = NULL;
+     if (!(impl = calloc(1, sizeof(*impl)))) return E_OUTOFMEMORY;
+     impl->lpVtbl = item_properties_vtbl;
++    impl->properties2_vtbl = properties2_vtbl;
+     impl->ref = 1;
+     impl->outer = outer;
+     IUnknown_AddRef(outer);
+@@ -1384,8 +1435,15 @@
+         *out = &impl->IInputStreamReference_iface;
+     else if (IsEqualGUID(iid, &IID_IStorageFile2))
+         *out = &impl->IStorageFile2_iface;
+-    else if (IsEqualGUID(iid, &IID_IStorageItemProperties))
+-        return item_properties_create((IUnknown *)&impl->IStorageFile_iface, impl->path, FALSE, out);
++    else if (IsEqualGUID(iid, &IID_IStorageItemProperties) || IsEqualGUID(iid, &IID_IStorageItemProperties2_local))
++    {
++        void *props;
++        HRESULT hr = item_properties_create((IUnknown *)&impl->IStorageFile_iface, impl->path, FALSE, &props);
++        if (FAILED(hr)) return hr;
++        hr = IUnknown_QueryInterface((IUnknown *)props, iid, out);
++        IUnknown_Release((IUnknown *)props);
++        return hr;
++    }
+     else if (IsEqualGUID(iid, &IID_IStorageItemHandleAccess))
+         return handle_access_create((IUnknown *)&impl->IStorageFile_iface, impl->path, FALSE, out);
+     else if (IsEqualGUID(iid, &IID_IStorageItem2_local))
+diff --git a/dlls/windows.storage.applicationdata/storagefolder_gen.c b/dlls/windows.storage.applicationdata/storagefolder_gen.c
+--- a/dlls/windows.storage.applicationdata/storagefolder_gen.c
++++ b/dlls/windows.storage.applicationdata/storagefolder_gen.c
+@@ -24,8 +24,15 @@
+         *out = &impl->IStorageItem_iface;
+     else if (IsEqualGUID(iid, &IID_IStorageFolder2))
+         *out = &impl->IStorageFolder2_iface;
+-    else if (IsEqualGUID(iid, &IID_IStorageItemProperties))
+-        return item_properties_create((IUnknown *)&impl->IStorageFolder_iface, impl->path, TRUE, out);
++    else if (IsEqualGUID(iid, &IID_IStorageItemProperties) || IsEqualGUID(iid, &IID_IStorageItemProperties2_local))
++    {
++        void *props;
++        HRESULT hr = item_properties_create((IUnknown *)&impl->IStorageFolder_iface, impl->path, TRUE, &props);
++        if (FAILED(hr)) return hr;
++        hr = IUnknown_QueryInterface((IUnknown *)props, iid, out);
++        IUnknown_Release((IUnknown *)props);
++        return hr;
++    }
+     else if (IsEqualGUID(iid, &IID_IStorageFolderQueryOperations))
+         return query_operations_create((IUnknown *)&impl->IStorageFolder_iface, impl->path, out);
+     else if (IsEqualGUID(iid, &IID_IStorageFolderHandleAccess))
+diff --git a/dlls/windows.storage.applicationdata/accesscache.c b/dlls/windows.storage.applicationdata/accesscache.c
+--- a/dlls/windows.storage.applicationdata/accesscache.c
++++ b/dlls/windows.storage.applicationdata/accesscache.c
+@@ -868,8 +868,15 @@
+     IKnownFoldersCameraRollStatics IKnownFoldersCameraRollStatics_iface;
+     IKnownFoldersPlaylistsStatics IKnownFoldersPlaylistsStatics_iface;
+     IKnownFoldersSavedPicturesStatics IKnownFoldersSavedPicturesStatics_iface;
++    const void *const *statics3_vtbl;   /* IKnownFoldersStatics3 */
++    const void *const *statics4_vtbl;   /* IKnownFoldersStatics4 */
+ };
+ 
++static const GUID IID_IKnownFoldersStatics3_local = {0xc5194341,0x9742,0x4ed5,{0x82,0x3d,0xfc,0x14,0x01,0x14,0x87,0x64}};
++static const GUID IID_IKnownFoldersStatics4_local = {0x1722e6bf,0x9ff9,0x4b21,{0xbe,0xd5,0x90,0xec,0xb1,0x3a,0x19,0x2e}};
++static const GUID IID_IAsyncOperation_KnownFoldersAccessStatus_local =
++    {0xd7f094b5,0x0ea2,0x5654,{0x85,0xb9,0x38,0xee,0x5d,0xe9,0x0f,0xfa}};
++
+ static HRESULT known_folder( const KNOWNFOLDERID *id, const WCHAR *sub, IStorageFolder **value )
+ {
+     WCHAR path[MAX_PATH], *root;
+@@ -921,6 +928,10 @@
+         *out = &impl->IKnownFoldersPlaylistsStatics_iface;
+     else if (IsEqualGUID( iid, &IID_IKnownFoldersSavedPicturesStatics ))
+         *out = &impl->IKnownFoldersSavedPicturesStatics_iface;
++    else if (IsEqualGUID( iid, &IID_IKnownFoldersStatics3_local ))
++        *out = &impl->statics3_vtbl;
++    else if (IsEqualGUID( iid, &IID_IKnownFoldersStatics4_local ))
++        *out = &impl->statics4_vtbl;
+     else
+     {
+         if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
+@@ -1004,8 +1015,100 @@
+     saved_GetTrustLevel, (void *)saved_get_SavedPictures,
+ };
+ 
++/* KnownFolderId: the same folders as the properties above */
++static HRESULT folder_by_id( INT32 id, IStorageFolder **value )
++{
++    switch (id)
++    {
++    case 0: return known_folder( &FOLDERID_Videos, L"Captures", value );          /* AppCaptures */
++    case 1: return known_folder( &FOLDERID_Pictures, L"Camera Roll", value );     /* CameraRoll */
++    case 2: return known_folder( &FOLDERID_Documents, NULL, value );              /* DocumentsLibrary */
++    case 5: return known_folder( &FOLDERID_Music, NULL, value );                  /* MusicLibrary */
++    case 6: return known_folder( &FOLDERID_Documents, L"3D Objects", value );     /* Objects3D */
++    case 7: return known_folder( &FOLDERID_Pictures, NULL, value );               /* PicturesLibrary */
++    case 8: return known_folder( &FOLDERID_Music, L"Playlists", value );          /* Playlists */
++    case 11: return known_folder( &FOLDERID_Pictures, L"Saved Pictures", value ); /* SavedPictures */
++    case 12: return known_folder( &FOLDERID_Screenshots, NULL, value );           /* Screenshots */
++    case 13: return known_folder( &FOLDERID_Videos, NULL, value );                /* VideosLibrary */
++    case 16: return known_folder( &FOLDERID_Downloads, NULL, value );             /* DownloadsFolder */
++    case 3: case 4: case 9: case 10: case 14: case 15:   /* HomeGroup, media servers, calls, removable, app mods */
++        return absent_folder( value );
++    default:
++        *value = NULL;
++        return E_INVALIDARG;
++    }
++}
++
++static HRESULT folder_operation( INT32 id, void **operation )
++{
++    IStorageFolder *folder = NULL;
++    HRESULT hr;
++
++    if (!operation) return E_POINTER;
++    hr = folder_by_id( id, &folder );
++    return storage_operation_create( &IID_IAsyncOperation_StorageFolder, hr, (IUnknown *)folder, operation );
++}
++
++static HRESULT access_operation( INT32 id, void **operation )
++{
++    IStorageFolder *folder = NULL;
++    INT32 status;
++
++    if (!operation) return E_POINTER;
++    /* KnownFoldersAccessStatus: Allowed, or DeniedBySystem where the PC has no such folder */
++    status = SUCCEEDED(folder_by_id( id, &folder )) ? 4 : 0;
++    if (folder) IStorageFolder_Release( folder );
++    return storage_value_operation_create( &IID_IAsyncOperation_KnownFoldersAccessStatus_local, &status,
++                                           sizeof(status), operation );
++}
++
++#define KNOWN_UNTYPED( prefix, field )                                                                              static struct known_factory *prefix##_impl( void *iface ) { return CONTAINING_RECORD( iface, struct known_factory, field ); }     static HRESULT WINAPI prefix##_QueryInterface( void *iface, REFIID iid, void **out )                            { return known_QueryInterface( &prefix##_impl( iface )->IActivationFactory_iface, iid, out ); }                 static ULONG WINAPI prefix##_AddRef( void *iface ) { return 2; }                                                static ULONG WINAPI prefix##_Release( void *iface ) { return 1; }                                               static HRESULT WINAPI prefix##_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }           static HRESULT WINAPI prefix##_GetRuntimeClassName( void *iface, HSTRING *name ) { return E_NOTIMPL; }          static HRESULT WINAPI prefix##_GetTrustLevel( void *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++KNOWN_UNTYPED( known3, statics3_vtbl )
++
++static HRESULT WINAPI known3_GetFolderForUserAsync( void *iface, IInspectable *user, INT32 id, void **operation )
++{
++    TRACE( "user %p, id %d.\n", user, id );
++    return folder_operation( id, operation );
++}
++
++/* implements Windows.Storage.IKnownFoldersStatics3 */
++static const void *const known3_vtbl[] =
++{
++    known3_QueryInterface, known3_AddRef, known3_Release, known3_GetIids, known3_GetRuntimeClassName,
++    known3_GetTrustLevel, known3_GetFolderForUserAsync,
++};
++
++KNOWN_UNTYPED( known4, statics4_vtbl )
++
++static HRESULT WINAPI known4_RequestAccessAsync( void *iface, INT32 id, void **operation )
++{
++    TRACE( "id %d.\n", id );
++    return access_operation( id, operation );
++}
++
++static HRESULT WINAPI known4_RequestAccessForUserAsync( void *iface, IInspectable *user, INT32 id, void **operation )
++{
++    TRACE( "user %p, id %d.\n", user, id );
++    return access_operation( id, operation );
++}
++
++static HRESULT WINAPI known4_GetFolderAsync( void *iface, INT32 id, void **operation )
++{
++    TRACE( "id %d.\n", id );
++    return folder_operation( id, operation );
++}
++
++/* implements Windows.Storage.IKnownFoldersStatics4 */
++static const void *const known4_vtbl[] =
++{
++    known4_QueryInterface, known4_AddRef, known4_Release, known4_GetIids, known4_GetRuntimeClassName,
++    known4_GetTrustLevel, known4_RequestAccessAsync, known4_RequestAccessForUserAsync, known4_GetFolderAsync,
++};
++
+ static struct known_factory known =
+ {
+-    { &known_vtbl }, { &known1_vtbl }, { &known2_vtbl }, { &camera_vtbl }, { &playlists_vtbl }, { &saved_vtbl }
++    { &known_vtbl }, { &known1_vtbl }, { &known2_vtbl }, { &camera_vtbl }, { &playlists_vtbl }, { &saved_vtbl },
++    known3_vtbl, known4_vtbl,
+ };
+ IActivationFactory *known_folders_factory = &known.IActivationFactory_iface;
+diff --git a/dlls/windows.storage.applicationdata/private.h b/dlls/windows.storage.applicationdata/private.h
+--- a/dlls/windows.storage.applicationdata/private.h
++++ b/dlls/windows.storage.applicationdata/private.h
+@@ -60,6 +60,10 @@
+ extern HRESULT storage_file_operation( HRESULT hr, IStorageFile *file, IAsyncOperation_StorageFile **operation );
+ extern HRESULT storage_operation_create( const GUID *iid, HRESULT hr, IUnknown *object, void **out );
+ extern HRESULT storage_action_create( HRESULT hr, IAsyncAction **out );
++extern HRESULT storage_progress_create( const GUID *iid, HRESULT hr, IUnknown *object, void **out );
++extern HRESULT thumbnail_operation( const WCHAR *path, BOOL folder, int mode, UINT32 size, int options,
++                                    BOOL scaled_image, void **operation );   /* thumbnail.c */
++extern const GUID IID_IStorageItemProperties2_local;
+ extern IActivationFactory *storage_library_factory;   /* library.c */
+ extern HRESULT storage_file_vector_create( IUnknown **files, UINT32 count, IUnknown **view );
+ extern HRESULT entry_vector_create( int kind, IUnknown **items, UINT32 count, IUnknown **view );   /* 0 folders, 1 files, 2 items */
+diff --git a/dlls/windows.storage.applicationdata/Makefile.in b/dlls/windows.storage.applicationdata/Makefile.in
+--- a/dlls/windows.storage.applicationdata/Makefile.in
++++ b/dlls/windows.storage.applicationdata/Makefile.in
+@@ -1,5 +1,6 @@
+ MODULE  = windows.storage.applicationdata.dll
+-IMPORTS = combase ole32 shell32 user32 advapi32 uuid
++IMPORTS = combase ole32 shell32 user32 advapi32 uuid mfuuid
++DELAYIMPORTS = windowscodecs mfplat mfreadwrite
+ 
+ SOURCES = \
+ 	basicprops_gen.c \
+@@ -12,6 +13,7 @@
+ 	mediaprops.c \
+ 	storagefile.c \
+ 	storagefolder_gen.c \
++	thumbnail.c \
+ 	pickers.c \
+ 	propertyset.c \
+ 	query.c \
