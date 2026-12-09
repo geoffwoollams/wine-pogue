@@ -231,7 +231,8 @@ DEFAULTS = {('SemanticZoom', 'IsZoomedInViewActive'): True, ('SemanticZoom', 'Ca
             ('ColorPicker', 'IsHexInputVisible'): True, ('ColorPicker', 'IsColorPreviewVisible'): True,
             ('ColorPicker', 'MaxHue'): 359, ('ColorPicker', 'MaxSaturation'): 100, ('ColorPicker', 'MaxValue'): 100,
             ('ColorPicker', 'MinSaturation'): 0, ('KeyboardAccelerator', 'IsEnabled'): True, ('ColorPicker', 'IsMoreButtonVisible'): False,
-            ('Control', 'IsEnabled'): True, ('Control', 'IsTabStop'): True}
+            ('Control', 'IsEnabled'): True, ('Control', 'IsTabStop'): True,
+            ('Control', 'HorizontalContentAlignment'): 1, ('Control', 'VerticalContentAlignment'): 1}
 
 HAND.update({('IConnectedAnimationServiceStatics', 'GetForCurrentView'): 'connected_service_get',
              ('ISelectorStatics', 'GetIsSelectionActive'): 'selector_is_selection_active',
