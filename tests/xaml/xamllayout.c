@@ -310,9 +310,10 @@ static void CALLBACK verify(HWND unused, UINT msg, UINT_PTR id, DWORD time)
     save_screenshot("xamllayout.bmp");
     printf("client %dx%d\n", width, height);
 
-    /* sizes from Grid star and Auto sizing */
-    check(close_to(actual(grid, FALSE), 1280) && close_to(actual(grid, TRUE), 720), "Grid fills the window (%.1fx%.1f)",
-          actual(grid, FALSE), actual(grid, TRUE));
+    /* sizes from Grid star and Auto sizing; the window's client area is 1280x720 unless the screen is too small for it
+     * with its title bar (a 1280x720 headless display: 1280x688) */
+    check(close_to(actual(grid, FALSE), width) && close_to(actual(grid, TRUE), height), "Grid fills the window (%.1fx%.1f, client %dx%d)",
+          actual(grid, FALSE), actual(grid, TRUE), width, height);
     check(close_to(actual(blue, FALSE), 1280.0 * 2 / 3), "2* column is two thirds wide (%.2f)", actual(blue, FALSE));
     IGrid_get_RowDefinitions(grid, &rows);
     IVector_RowDefinition_GetAt(rows, 0, &row);
@@ -323,7 +324,7 @@ static void CALLBACK verify(HWND unused, UINT msg, UINT_PTR id, DWORD time)
     IRowDefinition_Release(row);
     IVector_RowDefinition_Release(rows);
     check(close_to(row0, actual(stack, TRUE) + 20), "Auto row is the StackPanel plus its margin (%.1f, panel %.1f)", row0, actual(stack, TRUE));
-    check(close_to(row0 + row1, 720), "* row takes the rest (%.1f + %.1f)", row0, row1);
+    check(close_to(row0 + row1, height), "* row takes the rest (%.1f + %.1f)", row0, row1);
     check(close_to(actual(green, TRUE), row1) && close_to(actual(green, FALSE), 1280), "ColumnSpan 2 Border fills the bottom row (%.1fx%.1f)",
           actual(green, FALSE), actual(green, TRUE));
     check(close_to(actual(blue, TRUE), row0), "Border stretches to the Auto row's height (%.1f)", actual(blue, TRUE));

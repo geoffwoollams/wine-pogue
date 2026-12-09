@@ -707,8 +707,18 @@ static BOOL center_of(DWORD rgb, POINT *pt)
     return TRUE;
 }
 
+/* the cursor goes there too (tests run on a headless display, never the desktop): a mouse move Wine makes up itself,
+ * as windows change, reports where the cursor is, and would take the pointer away from the element again */
+static void move_cursor(int x, int y)
+{
+    POINT screen = { x, y };
+    ClientToScreen(hwnd, &screen);
+    SetCursorPos(screen.x, screen.y);
+}
+
 static void hover(POINT pt)
 {
+    move_cursor(pt.x, pt.y);
     SendMessageW(hwnd, WM_MOUSEMOVE, 0, MAKELPARAM(pt.x, pt.y));
 }
 
@@ -721,6 +731,7 @@ static void click_at(POINT pt)
 
 static void leave(void)
 {
+    move_cursor(5, 5);
     SendMessageW(hwnd, WM_MOUSEMOVE, 0, MAKELPARAM(5, 5));
     SendMessageW(hwnd, WM_MOUSELEAVE, 0, 0);
 }
@@ -1605,8 +1616,10 @@ static const WCHAR part6_xaml[] =
 
 static void check_part6(struct main_page *page)
 {
-    struct data_object data, a, b, c;
-    struct item_list list = { { &list_vtbl }, { &iter_vtbl } };
+    /* static: the page keeps this tree, its DataContext and its items until the process ends (later checks lay it out
+     * again), so they must outlive this function */
+    static struct data_object data, a, b, c;
+    static struct item_list list = { { &list_vtbl }, { &iter_vtbl } };
     IInspectable *root, *object, *fade;
     IFrameworkElement2 *page_grid = page_root(page);
     IPanel *grid_panel;
@@ -3165,7 +3178,8 @@ static void check_api_surface(void)
 {
     static const GUID IID_IRoutedEventArgsFactory_ = {0xb61c4d87,0x70e5,0x412e,{0xb5,0x20,0x1a,0x41,0xee,0x76,0xbb,0xf4}};
     static const GUID IID_IDataTemplateStatics2_ = {0x8af77d73,0xaa01,0x471e,{0xbe,0xdd,0x8b,0xad,0x86,0x21,0x9b,0x77}};
-    struct dc_handler outer_handler = { dc_vtbl }, inner_handler = { dc_vtbl };
+    /* static: the elements stay in the page with these handlers registered until the process ends */
+    static struct dc_handler outer_handler = { dc_vtbl }, inner_handler = { dc_vtbl };
     IInspectable *panel, *text, *vm1, *vm2, *source;
     IFrameworkElement *panel_fe, *text_fe;
     IFrameworkElement2 *panel_fe2, *text_fe2;
