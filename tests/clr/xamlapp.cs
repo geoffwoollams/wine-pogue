@@ -1,10 +1,12 @@
 // IL-only XAML test app: what a Windows 8.1 / pre-.NET Native C# XAML app does through the CLR's WinRT interop.
 // An App derived from Application (WinRT composition: the CLR object is the outer object, OnLaunched an override
 // called from native XAML), a Page subclass, a Button Click handler, a binding to a managed view model
-// (INotifyPropertyChanged and ICustomPropertyProvider made by the CLR), a DispatcherTimer and Window.Current.
+// (INotifyPropertyChanged and ICustomPropertyProvider made by the CLR), a DispatcherTimer, Window.Current and the back
+// key (SystemNavigationManager.BackRequested, from the keyboard's browser back key).
 // Built by tests/clr/build.sh, run by tests/clr/run.sh; prints one line per check, exit status 0 when all passed.
 using System;
 using System.ComponentModel;
+using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using Windows.ApplicationModel.Activation;
 using Windows.UI.Xaml;
@@ -51,6 +53,10 @@ class App : Application
     static int failed;
     MainPage page;
     int ticks;
+    bool backRequested;
+
+    [DllImport("user32.dll")] static extern IntPtr GetActiveWindow();
+    [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr hwnd, uint msg, IntPtr wparam, IntPtr lparam);
 
     static void Check(string name, bool ok)
     {
@@ -65,6 +71,11 @@ class App : Application
         Window.Current.Content = page;
         Window.Current.Activate();
         Check("Window.Current.Content is the page", ReferenceEquals(Window.Current.Content, page));
+        Windows.UI.Core.SystemNavigationManager.GetForCurrentView().BackRequested += (s, e) =>
+        {
+            backRequested = true;
+            e.Handled = true;   // handled: the app stays
+        };
         var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
         timer.Tick += (s, e) => Step(timer);
         timer.Start();
@@ -90,6 +101,10 @@ class App : Application
         case 3:
             Check("Button.Click handler", page.Clicked);
             Check("layout ran", page.ActualWidth > 0 && page.Button.ActualHeight > 0);
+            PostMessageW(GetActiveWindow(), 0x0100 /* WM_KEYDOWN */, (IntPtr)0xa6 /* VK_BROWSER_BACK */, (IntPtr)1);
+            break;
+        case 4:
+            Check("back key raises BackRequested", backRequested);
             timer.Stop();
             Console.WriteLine(failed == 0 ? "all checks passed" : failed + " check(s) FAILED");
             Environment.ExitCode = failed == 0 ? 0 : 1;
