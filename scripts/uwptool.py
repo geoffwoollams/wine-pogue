@@ -5,7 +5,13 @@
   uwptool.py vclibs SOURCE DEST           copy the VC++ UWP runtime (*_app.dll) from a VCLibs .appx or folder
   uwptool.py registry PACKAGE_DIR APP_DIR print a REGEDIT4 file with the WinRT class registrations to import
   uwptool.py info PACKAGE_DIR              print the package name and the executable of its first application (name<TAB>exe)
-uwptool.py msil-check PACKAGE_DIR        print why the app can't start when its executable is .NET IL (nothing otherwise)
+  uwptool.py msil-check PACKAGE_DIR        print why the app can't start when its executable is .NET IL that CoreCLR won't run
+                                           (nothing otherwise)
+  uwptool.py clr-arch PACKAGE_DIR          print x64 or x86 when the app is IL-only .NET for the Windows Runtime (Windows 8.x,
+                                           Windows Phone 8.1, UWP without .NET Native), which runs on CoreCLR; nothing otherwise
+  uwptool.py install-clr DRIVE_C STORE ARCH...
+                                           install CoreCLR (x64, x86) and the WinRT metadata into a prefix, downloading them
+                                           into STORE/clr; print INSTALLED/HAVE/FAILED<TAB>what<TAB>version or error
   uwptool.py native-copy SRC DEST         copy a Wine PE DLL so Wine loads it as a native DLL (clears the builtin marker)
   uwptool.py resolve PACKAGE_DIR PATH      print PATH inside the package with its real case (Windows ignores case), or fail
   uwptool.py appinfo PACKAGE_DIR           print the app's display name and its best icon file (name<TAB>icon path, or name<TAB>)
@@ -25,7 +31,7 @@ uwptool.py msil-check PACKAGE_DIR        print why the app can't start when its 
   uwptool.py fetch-frameworks STORE        download and import every framework of FRAMEWORK_DOWNLOADS, x64 and x86, that
                                            STORE has no copy of at that version or newer (a new installation's first
                                            setup); print DOWNLOADED/HAVE/FAILED<TAB>name<TAB>arch<TAB>version or error
-  uwptool.py arch PACKAGE_DIR              print x86 for a 32-bit app, otherwise x64
+  uwptool.py arch PACKAGE_DIR              print x86 for a 32-bit app (a .NET one preferring 32-bit too), otherwise x64
   uwptool.py components PACKAGE_DIR        describe the package's managed WinRT components (CLRHost.dll classes) for wpnapps.dll
   uwptool.py runner-prepare PACKAGE_DIR STORE DRIVE_C
                                            what Wine runs when an app is started straight from its folder (Lutris, Heroic):
@@ -544,6 +550,233 @@ def download_frameworks(package_dir, store):
             print("FAILED\t%s\t%s" % (name, e), flush=True)
 
 
+# The .NET runtime for IL-only Windows Runtime apps (Windows 8.x and Windows Phone 8.1 C#/VB apps, UWP apps built
+# without .NET Native): Microsoft's CoreCLR 3.1, the last with WinRT interop, which Wine's mscoree starts for them,
+# and the Windows Runtime metadata its interop reads (Windows keeps it in System32\WinMetaData; here the Windows SDK's
+# per-contract .winmd files). From Microsoft's NuGet packages, whole (the runtime's files are spread over the archive);
+# downloads.txt's "clr/<name>" entries come first. Kept in the store's clr folder, installed into each prefix.
+CLR_DOWNLOADS = {
+    "Microsoft.NETCore.App/x64": ("3.1.32", NUGET + "microsoft.netcore.app.runtime.win-x64/3.1.32/"
+                                  "microsoft.netcore.app.runtime.win-x64.3.1.32.nupkg",
+                                  "1cefabea41de8d5507bb24add822556ed461a3b603dba636ead819d4df005563"),
+    "Microsoft.NETCore.App/x86": ("3.1.32", NUGET + "microsoft.netcore.app.runtime.win-x86/3.1.32/"
+                                  "microsoft.netcore.app.runtime.win-x86.3.1.32.nupkg",
+                                  "27001f8a7898ab737c3f68a19158a4399bfd692c4d4f3ba02cb6b2c5cd392227"),
+    "WinMetadata/any": ("10.0.26100.7705", NUGET + "microsoft.windows.sdk.contracts/10.0.26100.7705/"
+                        "microsoft.windows.sdk.contracts.10.0.26100.7705.nupkg",
+                        "00b4b6c7b8b78b176d9b03a0f03f82295d6c489c1174fdf787b9b681da1c243a"),
+}
+# what an IL-only executable's TargetFrameworkAttribute says when it is a Windows Runtime app (not Windows Phone 8.0
+# Silverlight, "WindowsPhone,Version="): the same test as Wine's mscoree
+CLR_WINRT_FRAMEWORKS = (b".NETCore,Version=", b"WindowsPhoneApp,Version=")
+
+
+def clr_offers(key):
+    """(version, sha256, sources) to try for one of CLR_DOWNLOADS: downloads.txt's first, then the built-in one"""
+    offers = [(e["version"], e["sha256"], e["sources"]) for e in load_downloads() if e["name"] == "clr/" + key][-1:]
+    if key in CLR_DOWNLOADS:
+        version, url, sha256 = CLR_DOWNLOADS[key]
+        offers.append((version, sha256, [(url, None)]))
+    return offers
+
+
+def fetch_clr(key, store):
+    """the checked NuGet package of one of CLR_DOWNLOADS in the store's clr folder, downloaded when it isn't there:
+    (version, path); raises when no source gives it"""
+    folder = os.path.join(store, "clr")
+    os.makedirs(folder, exist_ok=True)
+    errors = []
+    for version, sha256, sources in clr_offers(key):
+        path = os.path.join(folder, "%s-%s.nupkg" % (key.replace("/", "-"), version))
+        if os.path.exists(path):
+            with open(path, "rb") as f:
+                if hashlib.sha256(f.read()).hexdigest() == sha256:
+                    return version, path
+        for url, member in sources:
+            try:
+                fetch_source(url, member, path + ".part")
+                with open(path + ".part", "rb") as f:
+                    digest = hashlib.sha256(f.read()).hexdigest()
+                if digest != sha256:
+                    errors.append("%s: checksum mismatch (%s)" % (url, digest))
+                    continue
+                os.replace(path + ".part", path)
+                return version, path
+            except Exception as e:
+                errors.append("%s: %s" % (url, e))
+            finally:
+                if os.path.exists(path + ".part"):
+                    os.remove(path + ".part")
+    raise OSError("; ".join(errors) or "no download of %s" % key)
+
+
+def pe_clr_info(path):
+    """(is the file an IL-only .NET image, its COR20 flags, is it PE32+, its metadata bytes) or None"""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+        pe = struct.unpack_from("<I", data, 0x3c)[0]
+        if data[pe:pe + 4] != b"PE\0\0":
+            return None
+        nsec, optsz = struct.unpack_from("<H", data, pe + 6)[0], struct.unpack_from("<H", data, pe + 20)[0]
+        magic = struct.unpack_from("<H", data, pe + 24)[0]
+        dirs = pe + 24 + (112 if magic == 0x20b else 96)
+        clr_rva, clr_size = struct.unpack_from("<II", data, dirs + 14 * 8)
+        if not clr_rva:
+            return None
+        secs = [struct.unpack_from("<IIII", data, pe + 24 + optsz + 40 * i + 8) for i in range(nsec)]
+
+        def offset(rva):
+            for vsize, va, rsize, raw in secs:
+                if va <= rva < va + max(vsize, rsize):
+                    return rva - va + raw
+            raise ValueError("bad RVA")
+        cor = offset(clr_rva)
+        md_rva, md_size, flags = struct.unpack_from("<III", data, cor + 8)
+        md = data[offset(md_rva):offset(md_rva) + md_size]
+        return bool(flags & 1), flags, magic == 0x20b, md
+    except (OSError, struct.error, ValueError):
+        return None
+
+
+def clr_app_arch(package_dir):
+    """x64 or x86 when the package's executable is an IL-only Windows Runtime app that Wine runs on CoreCLR (x86 for
+    one that must or prefers to run as 32-bit, as Windows runs it), None otherwise"""
+    try:
+        manifest = open(os.path.join(package_dir, "AppxManifest.xml"), encoding="utf-8").read()
+    except OSError:
+        return None
+    exe = re.search(r"<Application\b[^>]*\bExecutable=\"([^\"]+)\"", manifest)
+    path = exe and find_case_insensitive(package_dir, exe.group(1).replace("\\", "/"))
+    info = path and pe_clr_info(path)
+    if not info or not info[0] or not any(f in info[3] for f in CLR_WINRT_FRAMEWORKS):
+        return None
+    return "x86" if not info[2] and info[1] & (0x2 | 0x20000) else "x64"   # 32BITREQUIRED, 32BITPREFERRED
+
+
+def winmd_namespaces(data):
+    """the namespaces a .winmd file (bytes) defines types in"""
+    pe = struct.unpack_from("<I", data, 0x3c)[0]
+    nsec, optsz = struct.unpack_from("<H", data, pe + 6)[0], struct.unpack_from("<H", data, pe + 20)[0]
+    magic = struct.unpack_from("<H", data, pe + 24)[0]
+    dirs = pe + 24 + (112 if magic == 0x20b else 96)
+    clr_rva = struct.unpack_from("<I", data, dirs + 14 * 8)[0]
+    secs = [struct.unpack_from("<IIII", data, pe + 24 + optsz + 40 * i + 8) for i in range(nsec)]
+
+    def offset(rva):
+        for vsize, va, rsize, raw in secs:
+            if va <= rva < va + max(vsize, rsize):
+                return rva - va + raw
+        raise ValueError("bad RVA")
+    md_rva, md_size = struct.unpack_from("<II", data, offset(clr_rva) + 8)
+    root = offset(md_rva)
+    p = root + 16 + struct.unpack_from("<I", data, root + 12)[0]
+    streams = {}
+    for _ in range(struct.unpack_from("<H", data, p + 2)[0]):
+        off, size = struct.unpack_from("<II", data, p + 4)
+        end = data.index(b"\0", p + 12)
+        streams[data[p + 12:end].decode()] = (root + off, size)
+        p += 8 + ((end - (p + 12) + 4) & ~3)
+    tables, strings = streams.get("#~", streams.get("#-"))[0], streams["#Strings"][0]
+    heap = data[tables + 6]
+    str_size, guid_size = 4 if heap & 1 else 2, 4 if heap & 2 else 2
+    valid = struct.unpack_from("<Q", data, tables + 8)[0]
+    rows, q = {}, tables + 24
+    for i in range(64):
+        if valid >> i & 1:
+            rows[i] = struct.unpack_from("<I", data, q)[0]
+            q += 4
+    if heap & 0x40:
+        q += 4
+    r = rows.get
+    scope = 2 if max(r(0x00, 0), r(0x1a, 0), r(0x23, 0), r(0x01, 0)) < 1 << 14 else 4
+    tdor = 2 if max(r(0x02, 0), r(0x01, 0), r(0x1b, 0)) < 1 << 14 else 4
+    field, method = 2 if r(0x04, 0) < 1 << 16 else 4, 2 if r(0x06, 0) < 1 << 16 else 4
+    row = q + r(0x00, 0) * (2 + str_size + 3 * guid_size) + r(0x01, 0) * (scope + 2 * str_size)
+    size = 4 + 2 * str_size + tdor + field + method
+    found = set()
+    for i in range(r(0x02, 0)):
+        at = row + i * size + 4 + str_size
+        ns = struct.unpack_from("<I" if str_size == 4 else "<H", data, at)[0]
+        if ns:
+            found.add(data[strings + ns:data.index(b"\0", strings + ns)].decode("utf-8", "replace"))
+    return found
+
+
+def install_clr(drive_c, store, archs):
+    r"""install CoreCLR for each architecture into the prefix (Program Files\dotnet\shared\Microsoft.NETCore.App\<ver>,
+    Program Files (x86) for x86) and the WinRT metadata into System32\WinMetaData, each SDK contract file in a folder
+    of its own named for it, under the name of a namespace prefix of all its types, which the CLR requires (Windows'
+    own files are split that way: Windows.Foundation.winmd ...); RoResolveNamespace looks in those folders. Prints
+    INSTALLED/HAVE/FAILED<TAB>what<TAB>version or error; returns False when something failed."""
+    ok = True
+    for arch in archs:
+        key = "Microsoft.NETCore.App/" + arch
+        try:
+            version = clr_offers(key)[0][0]
+            dest = os.path.join(drive_c, "Program Files (x86)" if arch == "x86" else "Program Files", "dotnet", "shared",
+                                "Microsoft.NETCore.App", version)
+            if os.path.exists(os.path.join(dest, ".wine-pogue")):
+                print("HAVE\t%s\t%s" % (key, version), flush=True)
+                continue
+            version, nupkg = fetch_clr(key, store)
+            os.makedirs(dest, exist_ok=True)
+            prefixes = ("runtimes/win-%s/lib/netcoreapp3.1/" % arch, "runtimes/win-%s/native/" % arch)
+            with zipfile.ZipFile(nupkg) as z:
+                for member in z.namelist():
+                    folder = next((p for p in prefixes if member.startswith(p)), None)
+                    rel = member[len(folder):] if folder else ""
+                    if not rel or "/" in rel:
+                        continue
+                    with z.open(member) as src, open(os.path.join(dest, rel), "wb") as out:
+                        shutil.copyfileobj(src, out)
+            open(os.path.join(dest, ".wine-pogue"), "w").write("%s\n" % version)
+            print("INSTALLED\t%s\t%s" % (key, version), flush=True)
+        except Exception as e:
+            print("FAILED\t%s\t%s" % (key, e), flush=True)
+            ok = False
+    key = "WinMetadata/any"
+    try:
+        metadata = os.path.join(drive_c, "windows", "system32", "WinMetaData")
+        marker = os.path.join(metadata, ".wine-pogue")
+        version = clr_offers(key)[0][0]
+        try:
+            installed = open(marker).read().split()
+        except OSError:
+            installed = []
+        if installed[:1] == [version]:
+            print("HAVE\t%s\t%s" % (key, version), flush=True)
+            return ok
+        version, nupkg = fetch_clr(key, store)
+        for folder in installed[1:]:   # an older version's folders
+            shutil.rmtree(os.path.join(metadata, folder), ignore_errors=True)
+        folders = []
+        with zipfile.ZipFile(nupkg) as z:
+            for member in z.namelist():
+                if not member.startswith("ref/netstandard2.0/") or not member.lower().endswith(".winmd"):
+                    continue
+                data = z.read(member)
+                spaces = [ns.split(".") for ns in winmd_namespaces(data)]
+                common = spaces[0] if spaces else ["Windows"]
+                for ns in spaces[1:]:
+                    n = 0
+                    while n < min(len(common), len(ns)) and common[n] == ns[n]:
+                        n += 1
+                    common = common[:n]
+                folder = os.path.basename(member)[:-6]
+                os.makedirs(os.path.join(metadata, folder), exist_ok=True)
+                with open(os.path.join(metadata, folder, ".".join(common or ["Windows"]) + ".winmd"), "wb") as out:
+                    out.write(data)
+                folders.append(folder)
+        with open(marker, "w") as f:
+            f.write("%s\n%s\n" % (version, "\n".join(folders)))
+        print("INSTALLED\t%s\t%s" % (key, version), flush=True)
+    except Exception as e:
+        print("FAILED\t%s\t%s" % (key, e), flush=True)
+        ok = False
+    return ok
+
+
 def stored_version(store, name, arch):
     """the newest version of a framework the store has for an architecture (or neutral), or None"""
     best = None
@@ -677,7 +910,7 @@ def runner_prepare(package_dir, store, drive_c):
     when a framework it depends on isn't in the store. Imports the framework packages in the package's redist folder,
     downloads the public ones still missing, writes the managed components' description (C:\\uwp-<package>.components),
     links percent-encoded file names under their real ones, and warns about executables and DLLs that aren't the
-    package's own."""
+    package's own, and installs CoreCLR into the prefix for an IL-only .NET app."""
     name = (manifest_identity(read_manifest(os.path.join(package_dir, "AppxManifest.xml"))) or ("",))[0]
     if any(not folder for _, _, folder in matched_frameworks(package_dir, store)):
         redist = os.path.join(package_dir, "redist")
@@ -696,6 +929,12 @@ def runner_prepare(package_dir, store, drive_c):
     note = msil_note(package_dir)
     if note:
         print("warning: " + note, flush=True)
+    clr_ok = True
+    clr_arch = clr_app_arch(package_dir)
+    if clr_arch and os.path.isdir(drive_c):   # an IL-only .NET app: CoreCLR and the WinRT metadata into the prefix
+        print("%s is a .NET app for the Windows Runtime: installing the .NET Core runtime (%s)" % (name, clr_arch),
+              flush=True)
+        clr_ok = install_clr(drive_c, store, [clr_arch])
     text = components(package_dir)
     if text and name and os.path.isdir(drive_c):
         with open(os.path.join(drive_c, "uwp-%s.components" % name), "w") as f:
@@ -714,7 +953,7 @@ def runner_prepare(package_dir, store, drive_c):
                   "installed" % rel)
         if os.path.basename(rel).lower().startswith(("vcruntime", "msvcp", "vccorlib", "concrt")):
             print("         (the VC++ runtime comes from the Microsoft.VCLibs framework instead, so it isn't used)")
-    if name and os.path.isdir(drive_c):
+    if name and os.path.isdir(drive_c) and clr_ok:   # (a failed runtime download is tried again next start)
         with open(os.path.join(drive_c, "uwp-%s.prepared" % name), "w") as f:
             f.write("".join("%s\t%s\n" % o for o in odd))
 
@@ -1078,8 +1317,8 @@ def msil_note(package_dir):
     except OSError:
         return None
     exe = re.search(r"<Application\b[^>]*\bExecutable=\"([^\"]+)\"", manifest)
-    if not exe or "Microsoft.NET.Native" in manifest:
-        return None
+    if not exe or "Microsoft.NET.Native" in manifest or clr_app_arch(package_dir):
+        return None   # .NET Native, or IL that runs on CoreCLR
     path = find_case_insensitive(package_dir, exe.group(1).replace("\\", "/"))
     try:
         with open(path, "rb") as f:
@@ -1094,11 +1333,10 @@ def msil_note(package_dir):
         return None
     if not clr_rva or not clr_size:
         return None
-    return ("%s is a .NET program that was never compiled to native code (an IL-only package: a Windows 8.x C# app, or "
-            "a package taken from outside the Store, which compiles .NET apps with .NET Native before installing them). "
-            "Wine has no .NET runtime with WinRT support, so it can't start; the Store's own package of the app, "
-            "installed on Windows and copied from C:\\Program Files\\WindowsApps, is the one that runs."
-            % exe.group(1))
+    return ("%s is a .NET program that was never compiled to native code and isn't made for the Windows Runtime (its "
+            "TargetFramework is neither .NETCore nor WindowsPhoneApp), so wine-pogue doesn't start it on CoreCLR; "
+            "the Store's own package of the app, installed on Windows and copied from C:\\Program Files\\WindowsApps, "
+            "may be a different build that runs." % exe.group(1))
 
 
 def png_width(path):
@@ -1902,6 +2140,12 @@ if __name__ == "__main__":
         extract_package(sys.argv[2], sys.argv[3])
     elif len(sys.argv) == 3 and sys.argv[1] == "info":
         info(sys.argv[2])
+    elif len(sys.argv) == 3 and sys.argv[1] == "clr-arch":
+        arch = clr_app_arch(sys.argv[2])
+        if arch:
+            print(arch)
+    elif len(sys.argv) >= 5 and sys.argv[1] == "install-clr":
+        sys.exit(0 if install_clr(sys.argv[2], sys.argv[3], sys.argv[4:]) else 1)
     elif len(sys.argv) == 3 and sys.argv[1] == "msil-check":
         note = msil_note(sys.argv[2])
         if note:
@@ -1936,7 +2180,8 @@ if __name__ == "__main__":
         native_copy(sys.argv[2], sys.argv[3])
     elif len(sys.argv) == 3 and sys.argv[1] == "arch":
         ident = manifest_identity(read_manifest(os.path.join(sys.argv[2], "AppxManifest.xml")))
-        print("x86" if ident and ident[2] == "x86" else "x64")
+        # a neutral package of a .NET app that runs as 32-bit (Any CPU preferring 32-bit) needs the 32-bit DLLs too
+        print("x86" if ident and ident[2] == "x86" or clr_app_arch(sys.argv[2]) == "x86" else "x64")
     elif len(sys.argv) == 3 and sys.argv[1] == "components":
         sys.stdout.write(components(sys.argv[2]))
     elif len(sys.argv) in (4, 5) and sys.argv[1] == "registry":

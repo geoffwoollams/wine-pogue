@@ -69,6 +69,18 @@ fi
 # frameworks installed since the app was set up (downloaded when it first started) are linked into its folder now
 [ -f "$SRC_DIR/AppxManifest.xml" ] && python3 -I "$REPO/scripts/uwptool.py" link-frameworks "$SRC_DIR" "$FRAMEWORKS" "$APP" >/dev/null 2>&1
 
+# An IL-only .NET app (Windows 8.x or Windows Phone 8.1 C#/VB, UWP built without .NET Native) runs on CoreCLR, which
+# Wine's mscoree starts for it: the runtime and the WinRT metadata go into the prefix (downloaded once into the store)
+CLR_ARCH="$(python3 -I "$REPO/scripts/uwptool.py" clr-arch "$APP" 2>/dev/null || true)"
+if [ -n "$CLR_ARCH" ]; then
+    while IFS=$'\t' read -r state what detail; do
+        case "$state" in
+            INSTALLED) info "Installed $what $detail (.NET for this app)" ;;
+            FAILED) echo "warning: could not install $what, which this .NET app needs: $detail" >&2 ;;
+        esac
+    done < <(python3 -I "$REPO/scripts/uwptool.py" install-clr "$PREFIX/drive_c" "$FRAMEWORKS" "$CLR_ARCH")
+fi
+
 wine_env
 # A prefix set up by an older version has GE-Proton's wintypes as a native wintypes.dll: keep it for its DataReader only,
 # under the name setup-prefix.sh now uses, and put ours back (ours boxes values the way .NET apps need)
@@ -103,7 +115,10 @@ for pair in "$DXVK_DXGI:system32/dxgi.dll" "$DXVK_D3D11:system32/d3d11.dll" "$DX
         rm -f "$installed" && cp --no-preserve=mode "$ours" "$installed"
     fi
 done
-export WINEDLLOVERRIDES="${UWP_DLLOVERRIDES:-mscoree=d;dxgi=n;d3d11=n;d3d10core=n;d3d12=n;d3d12core=n;windows.storage=n}"
+# mscoree (Wine's .NET loader) is off, so nothing offers to install Wine Mono, except for the .NET apps it starts on CoreCLR
+MSCOREE="mscoree=d;"
+[ -n "$CLR_ARCH" ] && MSCOREE=""
+export WINEDLLOVERRIDES="${UWP_DLLOVERRIDES:-${MSCOREE}dxgi=n;d3d11=n;d3d10core=n;d3d12=n;d3d12core=n;windows.storage=n}"
 # A build from source logs for development (fixmes and the CoreWindow's traces, which grow by megabytes a minute); a
 # release logs only errors. WINEDEBUG set by the user wins either way.
 if [ -f "$BUILD/obj/wine/Makefile" ]; then export WINEDEBUG="${WINEDEBUG:-err+all,fixme+all,+twinapi}"

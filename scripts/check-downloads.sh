@@ -1,8 +1,8 @@
 #!/bin/bash
 # Checks that everything wine-pogue downloads on players' machines can still be downloaded and still matches its
 # SHA-256: every source of every entry of downloads.txt (which players fetch from the main branch), the Windows 3.x
-# runtimes and DOSBox-X built into win16rt.exe (read from its patches) and the framework packages built into
-# uwptool.py (FRAMEWORK_DOWNLOADS). Run before each release and after changing downloads.txt; exits non-zero on any
+# runtimes and DOSBox-X built into win16rt.exe (read from its patches), and the framework packages and CoreCLR
+# downloads built into uwptool.py (FRAMEWORK_DOWNLOADS, CLR_DOWNLOADS). Run before each release and after changing downloads.txt; exits non-zero on any
 # failure.
 # Usage: scripts/check-downloads.sh
 set -uo pipefail
@@ -86,6 +86,24 @@ while read -r name arch; do
     fi
     rm -rf "$TMP/store"
 done < "$TMP/frameworks"
+
+# uwptool.py's CoreCLR runtimes and WinRT metadata (CLR_DOWNLOADS), each downloaded and checked by uwptool itself
+python3 -I - "$REPO/scripts" "$TMP/clr" <<'EOF' || fail=1
+import shutil, sys
+sys.path.insert(0, sys.argv[1])
+import uwptool
+uwptool.load_downloads = lambda: []   # the built-in entries only: downloads.txt's were checked above
+bad = 0
+for key in uwptool.CLR_DOWNLOADS:
+    try:
+        version, _ = uwptool.fetch_clr(key, sys.argv[2])
+        print("ok    clr/%s %s" % (key, version))
+    except Exception as e:
+        print("FAIL  clr/%s: %s" % (key, e))
+        bad = 1
+    shutil.rmtree(sys.argv[2], ignore_errors=True)
+sys.exit(bad)
+EOF
 
 [ $fail = 0 ] && echo "All downloads are available and match their checksums." || echo "Some downloads failed: fix their addresses or checksums before releasing." >&2
 exit $fail

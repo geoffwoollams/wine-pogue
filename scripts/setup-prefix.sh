@@ -278,6 +278,17 @@ while IFS=$'\t' read -r state name version; do
                  ;;
     esac
 done < <(python3 -I "$REPO/scripts/uwptool.py" link-frameworks "$PKG_DIR" "$FRAMEWORKS" "$APP")
+# an IL-only .NET app runs on CoreCLR: the runtime and the WinRT metadata (see run-app.sh, which checks them each start)
+CLR_ARCH="$(python3 -I "$REPO/scripts/uwptool.py" clr-arch "$PKG_DIR" || true)"
+if [ -n "$CLR_ARCH" ] && [ "$DOWNLOAD" = 1 ]; then
+    info "$PKG_NAME is a .NET app for the Windows Runtime ($CLR_ARCH): it runs on Microsoft's .NET Core runtime"
+    while IFS=$'\t' read -r state what detail; do
+        case "$state" in
+            INSTALLED) info "Installed $what $detail" ;;
+            FAILED) echo "warning: could not install $what, which this app needs: $detail" >&2 ;;
+        esac
+    done < <(python3 -I "$REPO/scripts/uwptool.py" install-clr "$PREFIX/drive_c" "$FRAMEWORKS" "$CLR_ARCH")
+fi
 mkdir -p "$SOURCES"
 printf '%s\n%s\n%s\n%s\n' "$PKG_DIR" "" "$OWN_PREFIX" "$SLOT" > "$SOURCES/$PKG_NAME.source"
 

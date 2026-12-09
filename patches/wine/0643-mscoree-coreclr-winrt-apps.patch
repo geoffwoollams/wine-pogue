@@ -1,0 +1,356 @@
+Subject: mscoree: Start IL-only Windows Runtime apps with CoreCLR.
+
+Windows 8.1 and Windows Phone 8.1 Store apps written in C# or VB, and UWP apps built without .NET Native, have an
+IL-only main executable that uses the Windows Runtime through the CLR's WinRT interop, which Mono doesn't have: they
+failed with "mscoree.dll not found" or ran into Mono's missing interop. An executable whose TargetFrameworkAttribute
+says .NETCore (Windows 8, 8.1, UWP) or WindowsPhoneApp (Windows Phone 8.1) now runs on Microsoft's CoreCLR 3.1, the
+last one with WinRT interop, found where Windows keeps it (Program Files\dotnet\shared\Microsoft.NETCore.App\3.1.x).
+WINE_POGUE_CLR=coreclr or mono chooses for any executable; WINE_POGUE_CORECLR_DIR names another runtime folder;
+WINE_POGUE_CLR_DEBUG=1 logs the C++ exceptions CoreCLR throws with their stacks.
+diff --git a/dlls/mscoree/assembly.c b/dlls/mscoree/assembly.c
+--- a/dlls/mscoree/assembly.c
++++ b/dlls/mscoree/assembly.c
+@@ -290,6 +290,12 @@
+     return S_OK;
+ }
+ 
++HRESULT assembly_get_metadata(ASSEMBLY *assembly, const BYTE **data, ULONG *size)
++{
++    *size = assembly_datadir_get_data(assembly, &assembly->corhdr->MetaData, (void **)data);
++    return *size ? S_OK : E_FAIL;
++}
++
+ HRESULT assembly_get_vtable_fixups(ASSEMBLY *assembly, VTableFixup **fixups, DWORD *count)
+ {
+     ULONG size;
+diff --git a/dlls/mscoree/coreclr.c b/dlls/mscoree/coreclr.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/mscoree/coreclr.c
+@@ -0,0 +1,283 @@
++/*
++ * Starting IL-only Windows Runtime apps with CoreCLR
++ *
++ * Windows 8.1 and Windows Phone 8.1 Store apps written in C# or VB, and UWP apps built without .NET Native, have an
++ * IL-only main executable that calls the Windows Runtime through the CLR's WinRT interop (projected collections,
++ * IInspectable marshalling, composable classes). Mono has no WinRT interop, so these run on Microsoft's CoreCLR 3.1,
++ * the last one with WinRT interop built in, installed where Windows keeps it:
++ * Program Files\dotnet\shared\Microsoft.NETCore.App\3.1.x (Program Files (x86) for 32-bit processes).
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <stdlib.h>
++
++#define COBJMACROS
++#include "windef.h"
++#include "winbase.h"
++#include "winuser.h"
++#include "winnls.h"
++#include "shlobj.h"
++#include "ole2.h"
++
++#include "cor.h"
++#include "mscoree.h"
++#include "corhdr.h"
++#include "metahost.h"
++#include "cordebug.h"
++#include "wine/list.h"
++#include "mscoree_private.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL( mscoree );
++
++/* coreclrhost.h: __stdcall on x86 */
++typedef int (__stdcall *coreclr_initialize_fn)( const char *exe_path, const char *domain_name, int count,
++                                              const char **keys, const char **values, void **host, unsigned int *domain );
++typedef int (__stdcall *coreclr_execute_assembly_fn)( void *host, unsigned int domain, int argc, const char **argv,
++                                                    const char *assembly, unsigned int *exit_code );
++typedef int (__stdcall *coreclr_shutdown_2_fn)( void *host, unsigned int domain, int *latched_exit_code );
++
++/* the app framework its TargetFrameworkAttribute names, as the blob heap keeps it */
++static const char *const winrt_frameworks[] =
++{
++    ".NETCore,Version=",          /* Windows 8 / 8.1 Store apps (v4.5, v4.5.1) and UWP (v5.0) */
++    "WindowsPhoneApp,Version=",   /* Windows Phone 8.1 Store apps (not 8.0 Silverlight, "WindowsPhone,Version=") */
++};
++
++static BOOL find_bytes( const BYTE *data, ULONG size, const char *str )
++{
++    ULONG len = strlen( str ), i;
++    if (size < len) return FALSE;
++    for (i = 0; i <= size - len; i++)
++        if (data[i] == (BYTE)str[0] && !memcmp( data + i, str, len )) return TRUE;
++    return FALSE;
++}
++
++BOOL coreclr_wanted( HMODULE module )
++{
++    ASSEMBLY *assembly;
++    const BYTE *metadata;
++    char env[16];
++    ULONG size;
++    BOOL ret = FALSE;
++    unsigned int i;
++
++    if (GetEnvironmentVariableA( "WINE_POGUE_CLR", env, sizeof(env) ) && env[0])
++    {
++        if (!_stricmp( env, "coreclr" )) return TRUE;
++        if (!_stricmp( env, "mono" )) return FALSE;
++    }
++    if (FAILED(assembly_from_hmodule( &assembly, module ))) return FALSE;
++    if (SUCCEEDED(assembly_get_metadata( assembly, &metadata, &size )))
++        for (i = 0; i < ARRAY_SIZE(winrt_frameworks) && !ret; i++)
++            ret = find_bytes( metadata, size, winrt_frameworks[i] );
++    assembly_release( assembly );
++    TRACE( "%p: %s\n", module, ret ? "Windows Runtime app, CoreCLR" : "Mono" );
++    return ret;
++}
++
++/* "3.1.32" > "3.1.4" */
++static int compare_versions( const WCHAR *a, const WCHAR *b )
++{
++    while (*a || *b)
++    {
++        unsigned long x = wcstoul( a, (WCHAR **)&a, 10 ), y = wcstoul( b, (WCHAR **)&b, 10 );
++        if (x != y) return x < y ? -1 : 1;
++        if (*a == '.') a++;
++        else if (*a) return 0;
++        if (*b == '.') b++;
++        else if (*b) return 0;
++    }
++    return 0;
++}
++
++static BOOL find_runtime( WCHAR *dir, DWORD len )
++{
++    WCHAR pattern[MAX_PATH], best[64] = L"";
++    WIN32_FIND_DATAW data;
++    HANDLE find;
++
++    if (GetEnvironmentVariableW( L"WINE_POGUE_CORECLR_DIR", dir, len ) && dir[0])
++        return GetFileAttributesW( dir ) != INVALID_FILE_ATTRIBUTES;
++
++    if (FAILED(SHGetFolderPathW( NULL, CSIDL_PROGRAM_FILES, NULL, SHGFP_TYPE_CURRENT, dir ))) return FALSE;
++    wcscat( dir, L"\\dotnet\\shared\\Microsoft.NETCore.App\\" );
++    swprintf( pattern, ARRAY_SIZE(pattern), L"%s3.1.*", dir );
++    if ((find = FindFirstFileW( pattern, &data )) == INVALID_HANDLE_VALUE) return FALSE;
++    do
++    {
++        WCHAR coreclr[MAX_PATH];
++        if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || wcslen( data.cFileName ) >= ARRAY_SIZE(best)) continue;
++        swprintf( coreclr, ARRAY_SIZE(coreclr), L"%s%s\\coreclr.dll", dir, data.cFileName );
++        if (GetFileAttributesW( coreclr ) == INVALID_FILE_ATTRIBUTES) continue;
++        if (!best[0] || compare_versions( data.cFileName, best ) > 0) wcscpy( best, data.cFileName );
++    } while (FindNextFileW( find, &data ));
++    FindClose( find );
++    if (!best[0]) return FALSE;
++    wcscat( dir, best );
++    return TRUE;
++}
++
++static char *strdup_utf8( const WCHAR *str )
++{
++    int len = WideCharToMultiByte( CP_UTF8, 0, str, -1, NULL, 0, NULL, NULL );
++    char *ret = malloc( len );
++    if (ret) WideCharToMultiByte( CP_UTF8, 0, str, -1, ret, len, NULL, NULL );
++    return ret;
++}
++
++/* the runtime's own assemblies: its *.dll files, but not the native ones */
++static WCHAR *trusted_assemblies( const WCHAR *dir )
++{
++    static const WCHAR *const native[] = { L"api-ms-win-", L"clr", L"coreclr", L"dbgshim", L"hostfxr", L"hostpolicy",
++                                           L"Microsoft.DiaSymReader.Native", L"mscor", L"ucrtbase" };
++    WCHAR pattern[MAX_PATH], *list = NULL, *tmp;
++    WIN32_FIND_DATAW data;
++    size_t used = 0, size = 0, len;
++    unsigned int i;
++    HANDLE find;
++
++    swprintf( pattern, ARRAY_SIZE(pattern), L"%s\\*.dll", dir );
++    if ((find = FindFirstFileW( pattern, &data )) == INVALID_HANDLE_VALUE) return NULL;
++    do
++    {
++        for (i = 0; i < ARRAY_SIZE(native); i++)
++            if (!wcsnicmp( data.cFileName, native[i], wcslen( native[i] ) )) break;
++        if (i < ARRAY_SIZE(native) && wcsicmp( data.cFileName, L"mscorlib.dll" )) continue;
++        len = wcslen( dir ) + 1 + wcslen( data.cFileName ) + 1;
++        if (used + len + 1 > size)
++        {
++            size = max( size * 2, used + len + 4096 );
++            if (!(tmp = realloc( list, size * sizeof(WCHAR) ))) break;
++            list = tmp;
++        }
++        used += swprintf( list + used, size - used, L"%s\\%s;", dir, data.cFileName );
++    } while (FindNextFileW( find, &data ));
++    FindClose( find );
++    return list;
++}
++
++/* WINE_POGUE_CLR_DEBUG=1: log every C++ exception CoreCLR throws (they become .NET exceptions such as
++ * BadImageFormatException) with its stack as module+offset, to be looked up in Microsoft's public coreclr.pdb, and
++ * the text the exception object points to (often a type or assembly name) */
++static LONG CALLBACK debug_handler( EXCEPTION_POINTERS *ptrs )
++{
++    EXCEPTION_RECORD *rec = ptrs->ExceptionRecord;
++    const BYTE *obj;
++    unsigned int i, j;
++    if (rec->ExceptionCode != 0xe06d7363 || rec->NumberParameters < 2 || !rec->ExceptionInformation[1])
++        return EXCEPTION_CONTINUE_SEARCH;
++    obj = (const BYTE *)rec->ExceptionInformation[1];
++    {
++        void *frames[24];
++        USHORT n = RtlCaptureStackBackTrace( 0, ARRAY_SIZE(frames), frames, NULL );
++        for (i = 0; i < n; i++)
++        {
++            HMODULE mod = NULL;
++            WCHAR name[MAX_PATH] = L"?";
++            GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++                                frames[i], &mod );
++            if (mod) GetModuleFileNameW( mod, name, MAX_PATH );
++            ERR( "exception frame %u: %s+%Ix\n", i, debugstr_w(wcsrchr( name, '\\' ) ? wcsrchr( name, '\\' ) + 1 : name),
++                 (ULONG_PTR)frames[i] - (ULONG_PTR)mod );
++        }
++    }
++    for (i = 0; i < 0xa0; i += sizeof(ULONG_PTR))
++    {
++        ULONG_PTR v = *(const ULONG_PTR *)(obj + i);
++        char text[80];
++        if (v <= 0x10000 || IsBadReadPtr( (void *)v, 64 )) continue;
++        for (j = 0; j < 60 && ((const WCHAR *)v)[j] >= 32 && ((const WCHAR *)v)[j] < 127; j++)
++            text[j] = ((const WCHAR *)v)[j];
++        text[j] = 0;
++        if (j > 3) ERR( "exception object +%02x: %s\n", i, text );
++    }
++    return EXCEPTION_CONTINUE_SEARCH;
++}
++
++int coreclr_exe_main( HMODULE module, int argc, char **argv )
++{
++    WCHAR runtime[MAX_PATH], exe[MAX_PATH], app_dir[MAX_PATH], buf[2 * MAX_PATH + 8], *tpa, *p;
++    coreclr_initialize_fn coreclr_initialize;
++    coreclr_execute_assembly_fn coreclr_execute_assembly;
++    coreclr_shutdown_2_fn coreclr_shutdown_2;
++    const char *keys[6], *values[6];
++    char *exe_utf8;
++    unsigned int domain = 0, exit_code = 0;
++    int latched = 0, hr, count = 0, i;
++    void *host = NULL;
++    HMODULE coreclr;
++
++    GetModuleFileNameW( module, exe, ARRAY_SIZE(exe) );
++    wcscpy( app_dir, exe );
++    if ((p = wcsrchr( app_dir, '\\' ))) p[1] = 0;
++
++    if (!find_runtime( runtime, ARRAY_SIZE(runtime) ))
++    {
++        ERR( "%s is a Windows Runtime app written for .NET: it needs the .NET Core 3.1 runtime in "
++             "Program Files%s\\dotnet\\shared\\Microsoft.NETCore.App\\3.1.x, which is missing\n",
++             debugstr_w(exe), sizeof(void *) == 4 ? " (x86)" : "" );
++        return 0x80131700; /* CLR_E_SHIM_RUNTIMELOAD */
++    }
++    swprintf( buf, ARRAY_SIZE(buf), L"%s\\coreclr.dll", runtime );
++    if (!(coreclr = LoadLibraryExW( buf, NULL, LOAD_WITH_ALTERED_SEARCH_PATH )))
++    {
++        ERR( "could not load %s, error %lu\n", debugstr_w(buf), GetLastError() );
++        return 0x80131700;
++    }
++    coreclr_initialize = (void *)GetProcAddress( coreclr, "coreclr_initialize" );
++    coreclr_execute_assembly = (void *)GetProcAddress( coreclr, "coreclr_execute_assembly" );
++    coreclr_shutdown_2 = (void *)GetProcAddress( coreclr, "coreclr_shutdown_2" );
++    if (!coreclr_initialize || !coreclr_execute_assembly || !coreclr_shutdown_2)
++    {
++        ERR( "%s is not a usable CoreCLR\n", debugstr_w(buf) );
++        return 0x80131700;
++    }
++    TRACE( "running %s on %s\n", debugstr_w(exe), debugstr_w(runtime) );
++
++    if (!(tpa = trusted_assemblies( runtime ))) return 0x80131700;
++    keys[count] = "TRUSTED_PLATFORM_ASSEMBLIES"; values[count++] = strdup_utf8( tpa );
++    /* the app's own assemblies and WinRT components (.winmd) sit beside the exe */
++    keys[count] = "APP_PATHS"; values[count++] = strdup_utf8( app_dir );
++    keys[count] = "APP_CONTEXT_BASE_DIRECTORY"; values[count++] = strdup_utf8( app_dir );
++    keys[count] = "PLATFORM_RESOURCE_ROOTS"; values[count++] = strdup_utf8( app_dir );
++    swprintf( buf, ARRAY_SIZE(buf), L"%s;%s", app_dir, runtime );
++    keys[count] = "NATIVE_DLL_SEARCH_DIRECTORIES"; values[count++] = strdup_utf8( buf );
++    free( tpa );
++
++    if (GetEnvironmentVariableA( "WINE_POGUE_CLR_DEBUG", NULL, 0 )) AddVectoredExceptionHandler( 1, debug_handler );
++    exe_utf8 = strdup_utf8( exe );
++    hr = coreclr_initialize( exe_utf8, "wine-pogue", count, keys, values, &host, &domain );
++    if (hr < 0)
++        ERR( "coreclr_initialize failed, hr %#x\n", hr );
++    else
++    {
++        hr = coreclr_execute_assembly( host, domain, argc > 1 ? argc - 1 : 0, (const char **)argv + 1,
++                                       exe_utf8, &exit_code );
++        if (hr < 0)
++        {
++            ERR( "coreclr_execute_assembly failed, hr %#x\n", hr );
++            exit_code = hr;
++        }
++        coreclr_shutdown_2( host, domain, &latched );
++        if (hr < 0) exit_code = hr;
++    }
++    for (i = 0; i < count; i++) free( (char *)values[i] );
++    free( exe_utf8 );
++    return hr < 0 ? hr : (int)exit_code;
++}
+diff --git a/dlls/mscoree/corruntimehost.c b/dlls/mscoree/corruntimehost.c
+--- a/dlls/mscoree/corruntimehost.c
++++ b/dlls/mscoree/corruntimehost.c
+@@ -1423,6 +1423,15 @@
+ 
+     get_utf8_args(&argc, &argv);
+ 
++    /* Windows 8.1, Windows Phone 8.1 and UWP apps built without .NET Native: Microsoft's CoreCLR, whose WinRT interop
++     * they need (Mono has none) */
++    if (coreclr_wanted(GetModuleHandleW(NULL)))
++    {
++        exit_code = coreclr_exe_main(GetModuleHandleW(NULL), argc, argv);
++        free(argv);
++        ExitProcess(exit_code);
++    }
++
+     GetModuleFileNameW(NULL, filename, MAX_PATH);
+ 
+     TRACE("%s argc=%i\n", debugstr_w(filename), argc);
+diff --git a/dlls/mscoree/Makefile.in b/dlls/mscoree/Makefile.in
+--- a/dlls/mscoree/Makefile.in
++++ b/dlls/mscoree/Makefile.in
+@@ -7,6 +7,7 @@
+ 	assembly.c \
+ 	config.c \
+ 	cordebug.c \
++	coreclr.c \
+ 	corruntimehost.c \
+ 	metadata.c \
+ 	metahost.c \
+diff --git a/dlls/mscoree/mscoree_private.h b/dlls/mscoree/mscoree_private.h
+--- a/dlls/mscoree/mscoree_private.h
++++ b/dlls/mscoree/mscoree_private.h
+@@ -42,6 +42,9 @@
+ extern HRESULT assembly_from_hmodule(ASSEMBLY **out, HMODULE hmodule);
+ extern HRESULT assembly_release(ASSEMBLY *assembly);
+ extern HRESULT assembly_get_runtime_version(ASSEMBLY *assembly, LPSTR *version);
++extern HRESULT assembly_get_metadata(ASSEMBLY *assembly, const BYTE **data, ULONG *size);
++extern BOOL coreclr_wanted(HMODULE module);
++extern int coreclr_exe_main(HMODULE module, int argc, char **argv);
+ extern HRESULT assembly_get_vtable_fixups(ASSEMBLY *assembly, VTableFixup **fixups, DWORD *count);
+ extern HRESULT assembly_get_native_entrypoint(ASSEMBLY *assembly, NativeEntryPointFunc *func);
+ 
