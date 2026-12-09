@@ -1,0 +1,1486 @@
+Subject: windows.media.playback.mediaplayer: Played, buffered and seekable ranges, and PlaybackMediaMarkers
+
+MediaPlaybackSession's GetBufferedRanges, GetPlayedRanges and GetSeekableRanges returned E_NOTIMPL and their
+Changed events never fired; MediaPlayer.PlaybackMediaMarkers returned E_NOTIMPL, and PlaybackMediaMarker's
+factory (a generic object in twinapi.appcore) could not make a marker. The player now keeps the ranges played
+(merged, raising PlayedRangesChanged as they grow), reports the whole media as buffered and seekable once it is
+opened, and keeps the app's markers in time order, raising PlaybackMediaMarkerReached for each one playback
+passes, as Windows does. PlaybackMediaMarker is now this DLL's class.
+diff --git a/dlls/windows.media.playback.mediaplayer/Makefile.in b/dlls/windows.media.playback.mediaplayer/Makefile.in
+--- a/dlls/windows.media.playback.mediaplayer/Makefile.in
++++ b/dlls/windows.media.playback.mediaplayer/Makefile.in
+@@ -8,7 +8,9 @@
+ 	events.c \
+ 	item.c \
+ 	main.c \
++	markers.c \
+ 	playback.c \
++	ranges.c \
+ 	source.c \
+ 	surface.c \
+ 	timed.c \
+diff --git a/dlls/windows.media.playback.mediaplayer/classes.idl b/dlls/windows.media.playback.mediaplayer/classes.idl
+--- a/dlls/windows.media.playback.mediaplayer/classes.idl
++++ b/dlls/windows.media.playback.mediaplayer/classes.idl
+@@ -27,6 +27,7 @@
+     runtimeclass MediaPlayer;
+     runtimeclass MediaPlaybackItem;
+     runtimeclass MediaPlaybackList;
++    runtimeclass PlaybackMediaMarker;
+ }
+ 
+ namespace Windows.Media.Core {
+diff --git a/dlls/windows.media.playback.mediaplayer/main.c b/dlls/windows.media.playback.mediaplayer/main.c
+--- a/dlls/windows.media.playback.mediaplayer/main.c
++++ b/dlls/windows.media.playback.mediaplayer/main.c
+@@ -104,6 +104,7 @@
+     free( impl->frame );
+     free( impl->subtitle );
+     free( impl->command_manager );
++    if (impl->markers) IPlaybackMediaMarkerSequence_Release( impl->markers );
+     impl->cs.DebugInfo->Spare[0] = 0;
+     DeleteCriticalSection( &impl->cs );
+     ISystemMediaTransportControls_Release( impl->controls );
+@@ -198,6 +199,7 @@
+     impl->media = media;
+     impl->generation++;
+     impl->opened = impl->ended = FALSE;
++    impl->played_count = 0;
+     impl->duration = 0;
+     impl->video_width = impl->video_height = 0;
+     impl->base_position = 0;
+@@ -529,9 +531,16 @@
+ 
+ static HRESULT WINAPI media_player_get_PlaybackMediaMarkers( IMediaPlayer *iface, IPlaybackMediaMarkerSequence **value )
+ {
+-    FIXME( "iface %p, value %p stub!\n", iface, value );
+-    *value = NULL;
+-    return E_NOTIMPL;
++    struct media_player *impl = impl_from_IMediaPlayer( iface );
++    HRESULT hr = S_OK;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    EnterCriticalSection( &impl->cs );
++    if (!impl->markers) hr = marker_sequence_create( &impl->markers );
++    if ((*value = impl->markers)) IPlaybackMediaMarkerSequence_AddRef( *value );
++    LeaveCriticalSection( &impl->cs );
++    return hr;
+ }
+ 
+ #define PLAYER_EVENT( name, type, event ) \
+@@ -1272,15 +1281,22 @@
+ 
+ static HRESULT WINAPI session2_GetTrustLevel( void *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
+ 
+-/* the ranges are not tracked: their Changed events never fire */
+-static HRESULT WINAPI session2_add_RangesChanged( void *iface, IUnknown *handler, EventRegistrationToken *token )
+-{
+-    TRACE( "iface %p, handler %p.\n", iface, handler );
+-    token->value = 1;
+-    return S_OK;
+-}
++#define SESSION2_EVENT( name, event ) \
++    static HRESULT WINAPI session2_add_##name( void *iface, ITypedEventHandler_MediaPlaybackSession_IInspectable *handler, \
++                                              EventRegistrationToken *token ) \
++    { \
++        TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token ); \
++        return event_list_add( &impl_from_session2( iface )->events[event], handler, token ); \
++    } \
++    static HRESULT WINAPI session2_remove_##name( void *iface, EventRegistrationToken token ) \
++    { \
++        return event_list_remove( &impl_from_session2( iface )->events[event], token ); \
++    }
+ 
+-static HRESULT WINAPI session2_remove_RangesChanged( void *iface, EventRegistrationToken token ) { return S_OK; }
++SESSION2_EVENT( BufferedRangesChanged, EV_SESSION_BUFFERED_RANGES )
++SESSION2_EVENT( PlayedRangesChanged, EV_SESSION_PLAYED_RANGES )
++SESSION2_EVENT( SeekableRangesChanged, EV_SESSION_SEEKABLE_RANGES )
++SESSION2_EVENT( SupportedPlaybackRatesChanged, EV_SESSION_RATES )
+ 
+ /* MediaPlaybackSphericalVideoProjection: 360 degree video is not rendered, its settings are kept */
+ static const GUID IID_IMediaPlaybackSphericalVideoProjection = {0xd405b37c, 0x6f0e, 0x4661, {0xb8, 0xee, 0xd4, 0x87, 0xba, 0x97, 0x52, 0xd5}};
+@@ -1387,6 +1403,7 @@
+     return S_OK;
+ }
+ 
++/* implements Windows.Media.Playback.IMediaPlaybackSphericalVideoProjection */
+ static const void *const spherical_vtbl[] =
+ {
+     spherical_QueryInterface, spherical_AddRef, spherical_Release,
+@@ -1426,11 +1443,44 @@
+     return S_OK;
+ }
+ 
+-static HRESULT WINAPI session2_GetRanges( void *iface, IInspectable **value )
++/* what is opened is a local file or a stream read as it plays: all of it is there and can be sought */
++static HRESULT whole_media_ranges( struct media_player *impl, IInspectable **value )
+ {
+-    FIXME( "iface %p: the ranges are not tracked.\n", iface );
+-    *value = NULL;
+-    return E_NOTIMPL;
++    struct media_time_range range = {0};
++    BOOL some;
++
++    EnterCriticalSection( &impl->cs );
++    some = impl->opened && impl->duration > 0;
++    range.end = impl->duration;
++    LeaveCriticalSection( &impl->cs );
++    return media_time_ranges_create( &range, some ? 1 : 0, value );
++}
++
++static HRESULT WINAPI session2_GetBufferedRanges( void *iface, IInspectable **value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    return whole_media_ranges( impl_from_session2( iface ), value );
++}
++
++static HRESULT WINAPI session2_GetPlayedRanges( void *iface, IInspectable **value )
++{
++    struct media_player *impl = impl_from_session2( iface );
++    HRESULT hr;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    EnterCriticalSection( &impl->cs );
++    hr = media_time_ranges_create( impl->played, impl->played_count, value );
++    LeaveCriticalSection( &impl->cs );
++    return hr;
++}
++
++static HRESULT WINAPI session2_GetSeekableRanges( void *iface, IInspectable **value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    return whole_media_ranges( impl_from_session2( iface ), value );
+ }
+ 
+ static HRESULT WINAPI session2_IsSupportedPlaybackRateRange( void *iface, DOUBLE rate1, DOUBLE rate2, boolean *value )
+@@ -1439,20 +1489,21 @@
+     return S_OK;
+ }
+ 
++/* implements Windows.Media.Playback.IMediaPlaybackSession2 */
+ static const void *const session2_vtbl[] =
+ {
+     session2_QueryInterface, session2_AddRef, session2_Release,
+     session2_GetIids, session2_GetRuntimeClassName, session2_GetTrustLevel,
+-    session2_add_RangesChanged, session2_remove_RangesChanged,   /* BufferedRangesChanged */
+-    session2_add_RangesChanged, session2_remove_RangesChanged,   /* PlayedRangesChanged */
+-    session2_add_RangesChanged, session2_remove_RangesChanged,   /* SeekableRangesChanged */
+-    session2_add_RangesChanged, session2_remove_RangesChanged,   /* SupportedPlaybackRatesChanged */
++    session2_add_BufferedRangesChanged, session2_remove_BufferedRangesChanged,
++    session2_add_PlayedRangesChanged, session2_remove_PlayedRangesChanged,
++    session2_add_SeekableRangesChanged, session2_remove_SeekableRangesChanged,
++    session2_add_SupportedPlaybackRatesChanged, session2_remove_SupportedPlaybackRatesChanged,
+     session2_get_SphericalVideoProjection,
+     session2_get_IsMirroring,
+     session2_put_IsMirroring,
+-    session2_GetRanges,   /* GetBufferedRanges */
+-    session2_GetRanges,   /* GetPlayedRanges */
+-    session2_GetRanges,   /* GetSeekableRanges */
++    session2_GetBufferedRanges,
++    session2_GetPlayedRanges,
++    session2_GetSeekableRanges,
+     session2_IsSupportedPlaybackRateRange,
+ };
+ 
+@@ -1802,6 +1853,8 @@
+         IActivationFactory_QueryInterface( timed_text_source_factory, &IID_IActivationFactory, (void **)factory );
+     else if (!wcscmp( buffer, L"Windows.Media.Core.TimedMetadataTrack" ))
+         IActivationFactory_QueryInterface( timed_track_factory, &IID_IActivationFactory, (void **)factory );
++    else if (!wcscmp( buffer, L"Windows.Media.Playback.PlaybackMediaMarker" ))
++        IActivationFactory_QueryInterface( playback_marker_factory, &IID_IActivationFactory, (void **)factory );
+     else if (!wcscmp( buffer, L"Windows.Media.Core.MediaBinder" ))
+         IActivationFactory_QueryInterface( media_binder_factory, &IID_IActivationFactory, (void **)factory );
+ 
+diff --git a/dlls/windows.media.playback.mediaplayer/markers.c b/dlls/windows.media.playback.mediaplayer/markers.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.media.playback.mediaplayer/markers.c
+@@ -0,0 +1,654 @@
++/* WinRT Windows.Media.Playback.MediaPlayer.PlaybackMediaMarkers
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(mediaplayer);
++
++/* the markers an app puts on the player, kept in time order (markers of any implementation: the app's own, or
++ * PlaybackMediaMarker's); PlaybackMediaMarkerReached is raised for each one playback passes */
++struct marker_sequence
++{
++    IPlaybackMediaMarkerSequence IPlaybackMediaMarkerSequence_iface;
++    IIterable_PlaybackMediaMarker IIterable_PlaybackMediaMarker_iface;
++    LONG ref;
++    CRITICAL_SECTION cs;
++    struct marker_entry { IPlaybackMediaMarker *marker; INT64 time; } *markers;
++    UINT32 count, capacity;
++    UINT32 serial;          /* raised when the markers change: iterators check it */
++};
++
++static struct marker_sequence *impl_from_IPlaybackMediaMarkerSequence( IPlaybackMediaMarkerSequence *iface )
++{
++    return CONTAINING_RECORD( iface, struct marker_sequence, IPlaybackMediaMarkerSequence_iface );
++}
++
++static struct marker_sequence *impl_from_IIterable_PlaybackMediaMarker( IIterable_PlaybackMediaMarker *iface )
++{
++    return CONTAINING_RECORD( iface, struct marker_sequence, IIterable_PlaybackMediaMarker_iface );
++}
++
++static void clear_markers( struct marker_sequence *impl )
++{
++    UINT32 i;
++    for (i = 0; i < impl->count; i++) IPlaybackMediaMarker_Release( impl->markers[i].marker );
++    impl->count = 0;
++}
++
++static HRESULT WINAPI sequence_QueryInterface( IPlaybackMediaMarkerSequence *iface, REFIID iid, void **out )
++{
++    struct marker_sequence *impl = impl_from_IPlaybackMediaMarkerSequence( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IPlaybackMediaMarkerSequence ))
++        *out = &impl->IPlaybackMediaMarkerSequence_iface;
++    else if (IsEqualGUID( iid, &IID_IIterable_PlaybackMediaMarker ))
++        *out = &impl->IIterable_PlaybackMediaMarker_iface;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    InterlockedIncrement( &impl->ref );
++    return S_OK;
++}
++
++static ULONG WINAPI sequence_AddRef( IPlaybackMediaMarkerSequence *iface )
++{
++    return InterlockedIncrement( &impl_from_IPlaybackMediaMarkerSequence( iface )->ref );
++}
++
++static ULONG WINAPI sequence_Release( IPlaybackMediaMarkerSequence *iface )
++{
++    struct marker_sequence *impl = impl_from_IPlaybackMediaMarkerSequence( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        clear_markers( impl );
++        free( impl->markers );
++        impl->cs.DebugInfo->Spare[0] = 0;
++        DeleteCriticalSection( &impl->cs );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI sequence_GetIids( IPlaybackMediaMarkerSequence *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI sequence_GetRuntimeClassName( IPlaybackMediaMarkerSequence *iface, HSTRING *name )
++{
++    static const WCHAR class_name[] = L"Windows.Media.Playback.PlaybackMediaMarkerSequence";
++    return WindowsCreateString( class_name, wcslen( class_name ), name );
++}
++
++static HRESULT WINAPI sequence_GetTrustLevel( IPlaybackMediaMarkerSequence *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI sequence_get_Size( IPlaybackMediaMarkerSequence *iface, UINT32 *value )
++{
++    struct marker_sequence *impl = impl_from_IPlaybackMediaMarkerSequence( iface );
++
++    if (!value) return E_POINTER;
++    EnterCriticalSection( &impl->cs );
++    *value = impl->count;
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI sequence_Insert( IPlaybackMediaMarkerSequence *iface, IPlaybackMediaMarker *marker )
++{
++    struct marker_sequence *impl = impl_from_IPlaybackMediaMarkerSequence( iface );
++    struct marker_entry *markers;
++    TimeSpan time = {0};
++    UINT32 i;
++
++    TRACE( "iface %p, marker %p.\n", iface, marker );
++    if (!marker) return E_POINTER;
++    IPlaybackMediaMarker_get_Time( marker, &time );
++
++    EnterCriticalSection( &impl->cs );
++    if (impl->count == impl->capacity)
++    {
++        UINT32 capacity = max( 8, impl->capacity * 2 );
++        if (!(markers = realloc( impl->markers, capacity * sizeof(*markers) )))
++        {
++            LeaveCriticalSection( &impl->cs );
++            return E_OUTOFMEMORY;
++        }
++        impl->markers = markers;
++        impl->capacity = capacity;
++    }
++    for (i = impl->count; i && impl->markers[i - 1].time > time.Duration; i--);
++    memmove( &impl->markers[i + 1], &impl->markers[i], (impl->count - i) * sizeof(*impl->markers) );
++    IPlaybackMediaMarker_AddRef( (impl->markers[i].marker = marker) );
++    impl->markers[i].time = time.Duration;
++    impl->count++;
++    impl->serial++;
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI sequence_Clear( IPlaybackMediaMarkerSequence *iface )
++{
++    struct marker_sequence *impl = impl_from_IPlaybackMediaMarkerSequence( iface );
++
++    TRACE( "iface %p.\n", iface );
++    EnterCriticalSection( &impl->cs );
++    clear_markers( impl );
++    impl->serial++;
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static const struct IPlaybackMediaMarkerSequenceVtbl sequence_vtbl =
++{
++    sequence_QueryInterface, sequence_AddRef, sequence_Release,
++    sequence_GetIids, sequence_GetRuntimeClassName, sequence_GetTrustLevel,
++    sequence_get_Size, sequence_Insert, sequence_Clear,
++};
++
++/* IIterator<PlaybackMediaMarker>: over a copy of the markers taken when it was made */
++struct marker_iterator
++{
++    IIterator_PlaybackMediaMarker IIterator_PlaybackMediaMarker_iface;
++    LONG ref;
++    UINT32 index, count;
++    IPlaybackMediaMarker *markers[];
++};
++
++static struct marker_iterator *impl_from_IIterator_PlaybackMediaMarker( IIterator_PlaybackMediaMarker *iface )
++{
++    return CONTAINING_RECORD( iface, struct marker_iterator, IIterator_PlaybackMediaMarker_iface );
++}
++
++static HRESULT WINAPI miter_QueryInterface( IIterator_PlaybackMediaMarker *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IIterator_PlaybackMediaMarker ))
++    {
++        IIterator_PlaybackMediaMarker_AddRef( (*out = iface) );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI miter_AddRef( IIterator_PlaybackMediaMarker *iface )
++{
++    return InterlockedIncrement( &impl_from_IIterator_PlaybackMediaMarker( iface )->ref );
++}
++
++static ULONG WINAPI miter_Release( IIterator_PlaybackMediaMarker *iface )
++{
++    struct marker_iterator *impl = impl_from_IIterator_PlaybackMediaMarker( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    UINT32 i;
++
++    if (!ref)
++    {
++        for (i = 0; i < impl->count; i++) IPlaybackMediaMarker_Release( impl->markers[i] );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI miter_GetIids( IIterator_PlaybackMediaMarker *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI miter_GetRuntimeClassName( IIterator_PlaybackMediaMarker *iface, HSTRING *name )
++{
++    static const WCHAR class_name[] = L"Windows.Foundation.Collections.IIterator`1<Windows.Media.Playback.PlaybackMediaMarker>";
++    return WindowsCreateString( class_name, wcslen( class_name ), name );
++}
++
++static HRESULT WINAPI miter_GetTrustLevel( IIterator_PlaybackMediaMarker *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI miter_get_Current( IIterator_PlaybackMediaMarker *iface, IPlaybackMediaMarker **value )
++{
++    struct marker_iterator *impl = impl_from_IIterator_PlaybackMediaMarker( iface );
++
++    if (!value) return E_POINTER;
++    *value = NULL;
++    if (impl->index >= impl->count) return E_BOUNDS;
++    IPlaybackMediaMarker_AddRef( (*value = impl->markers[impl->index]) );
++    return S_OK;
++}
++
++static HRESULT WINAPI miter_get_HasCurrent( IIterator_PlaybackMediaMarker *iface, boolean *value )
++{
++    struct marker_iterator *impl = impl_from_IIterator_PlaybackMediaMarker( iface );
++    *value = impl->index < impl->count;
++    return S_OK;
++}
++
++static HRESULT WINAPI miter_MoveNext( IIterator_PlaybackMediaMarker *iface, boolean *value )
++{
++    struct marker_iterator *impl = impl_from_IIterator_PlaybackMediaMarker( iface );
++
++    if (impl->index < impl->count) impl->index++;
++    *value = impl->index < impl->count;
++    return S_OK;
++}
++
++static HRESULT WINAPI miter_GetMany( IIterator_PlaybackMediaMarker *iface, UINT32 size, IPlaybackMediaMarker **items, UINT32 *count )
++{
++    struct marker_iterator *impl = impl_from_IIterator_PlaybackMediaMarker( iface );
++
++    *count = 0;
++    while (impl->index < impl->count && *count < size)
++        IPlaybackMediaMarker_AddRef( (items[(*count)++] = impl->markers[impl->index++]) );
++    return S_OK;
++}
++
++static const struct IIterator_PlaybackMediaMarkerVtbl miter_vtbl =
++{
++    miter_QueryInterface, miter_AddRef, miter_Release,
++    miter_GetIids, miter_GetRuntimeClassName, miter_GetTrustLevel,
++    miter_get_Current, miter_get_HasCurrent, miter_MoveNext, miter_GetMany,
++};
++
++static HRESULT WINAPI miterable_QueryInterface( IIterable_PlaybackMediaMarker *iface, REFIID iid, void **out )
++{
++    return sequence_QueryInterface( &impl_from_IIterable_PlaybackMediaMarker( iface )->IPlaybackMediaMarkerSequence_iface, iid, out );
++}
++
++static ULONG WINAPI miterable_AddRef( IIterable_PlaybackMediaMarker *iface )
++{
++    return sequence_AddRef( &impl_from_IIterable_PlaybackMediaMarker( iface )->IPlaybackMediaMarkerSequence_iface );
++}
++
++static ULONG WINAPI miterable_Release( IIterable_PlaybackMediaMarker *iface )
++{
++    return sequence_Release( &impl_from_IIterable_PlaybackMediaMarker( iface )->IPlaybackMediaMarkerSequence_iface );
++}
++
++static HRESULT WINAPI miterable_GetIids( IIterable_PlaybackMediaMarker *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI miterable_GetRuntimeClassName( IIterable_PlaybackMediaMarker *iface, HSTRING *name )
++{
++    return sequence_GetRuntimeClassName( &impl_from_IIterable_PlaybackMediaMarker( iface )->IPlaybackMediaMarkerSequence_iface, name );
++}
++
++static HRESULT WINAPI miterable_GetTrustLevel( IIterable_PlaybackMediaMarker *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI miterable_First( IIterable_PlaybackMediaMarker *iface, IIterator_PlaybackMediaMarker **value )
++{
++    struct marker_sequence *impl = impl_from_IIterable_PlaybackMediaMarker( iface );
++    struct marker_iterator *iter;
++    UINT32 i;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    EnterCriticalSection( &impl->cs );
++    if (!(iter = calloc( 1, offsetof( struct marker_iterator, markers[impl->count] ) )))
++    {
++        LeaveCriticalSection( &impl->cs );
++        return E_OUTOFMEMORY;
++    }
++    iter->IIterator_PlaybackMediaMarker_iface.lpVtbl = &miter_vtbl;
++    iter->ref = 1;
++    iter->count = impl->count;
++    for (i = 0; i < impl->count; i++) IPlaybackMediaMarker_AddRef( (iter->markers[i] = impl->markers[i].marker) );
++    LeaveCriticalSection( &impl->cs );
++    *value = &iter->IIterator_PlaybackMediaMarker_iface;
++    return S_OK;
++}
++
++static const struct IIterable_PlaybackMediaMarkerVtbl miterable_vtbl =
++{
++    miterable_QueryInterface, miterable_AddRef, miterable_Release,
++    miterable_GetIids, miterable_GetRuntimeClassName, miterable_GetTrustLevel,
++    miterable_First,
++};
++
++HRESULT marker_sequence_create( IPlaybackMediaMarkerSequence **out )
++{
++    struct marker_sequence *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IPlaybackMediaMarkerSequence_iface.lpVtbl = &sequence_vtbl;
++    impl->IIterable_PlaybackMediaMarker_iface.lpVtbl = &miterable_vtbl;
++    impl->ref = 1;
++    InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
++    impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": marker_sequence.cs");
++    *out = &impl->IPlaybackMediaMarkerSequence_iface;
++    return S_OK;
++}
++
++/* PlaybackMediaMarkerReachedEventArgs */
++struct marker_args
++{
++    IPlaybackMediaMarkerReachedEventArgs IPlaybackMediaMarkerReachedEventArgs_iface;
++    LONG ref;
++    IPlaybackMediaMarker *marker;
++};
++
++static struct marker_args *impl_from_IPlaybackMediaMarkerReachedEventArgs( IPlaybackMediaMarkerReachedEventArgs *iface )
++{
++    return CONTAINING_RECORD( iface, struct marker_args, IPlaybackMediaMarkerReachedEventArgs_iface );
++}
++
++static HRESULT WINAPI margs_QueryInterface( IPlaybackMediaMarkerReachedEventArgs *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IPlaybackMediaMarkerReachedEventArgs ))
++    {
++        IPlaybackMediaMarkerReachedEventArgs_AddRef( (*out = iface) );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI margs_AddRef( IPlaybackMediaMarkerReachedEventArgs *iface )
++{
++    return InterlockedIncrement( &impl_from_IPlaybackMediaMarkerReachedEventArgs( iface )->ref );
++}
++
++static ULONG WINAPI margs_Release( IPlaybackMediaMarkerReachedEventArgs *iface )
++{
++    struct marker_args *impl = impl_from_IPlaybackMediaMarkerReachedEventArgs( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        IPlaybackMediaMarker_Release( impl->marker );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI margs_GetIids( IPlaybackMediaMarkerReachedEventArgs *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI margs_GetRuntimeClassName( IPlaybackMediaMarkerReachedEventArgs *iface, HSTRING *name )
++{
++    static const WCHAR class_name[] = L"Windows.Media.Playback.PlaybackMediaMarkerReachedEventArgs";
++    return WindowsCreateString( class_name, wcslen( class_name ), name );
++}
++
++static HRESULT WINAPI margs_GetTrustLevel( IPlaybackMediaMarkerReachedEventArgs *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI margs_get_PlaybackMediaMarker( IPlaybackMediaMarkerReachedEventArgs *iface, IPlaybackMediaMarker **value )
++{
++    if (!value) return E_POINTER;
++    IPlaybackMediaMarker_AddRef( (*value = impl_from_IPlaybackMediaMarkerReachedEventArgs( iface )->marker) );
++    return S_OK;
++}
++
++static const struct IPlaybackMediaMarkerReachedEventArgsVtbl margs_vtbl =
++{
++    margs_QueryInterface, margs_AddRef, margs_Release,
++    margs_GetIids, margs_GetRuntimeClassName, margs_GetTrustLevel,
++    margs_get_PlaybackMediaMarker,
++};
++
++/* playback went from from to to (from < to, without a seek between): PlaybackMediaMarkerReached for each marker
++ * passed, in time order; a marker at from itself counts when from is where playback started */
++void marker_sequence_passed( IPlaybackMediaMarkerSequence *iface, struct media_player *player, INT64 from, INT64 to,
++                             BOOL from_included )
++{
++    struct marker_sequence *impl = impl_from_IPlaybackMediaMarkerSequence( iface );
++    IPlaybackMediaMarker *reached[16];
++    struct marker_args *args;
++    UINT32 i, count = 0;
++
++    if (to <= from && !from_included) return;
++    EnterCriticalSection( &impl->cs );
++    for (i = 0; i < impl->count && count < ARRAY_SIZE(reached); i++)
++    {
++        INT64 time = impl->markers[i].time;
++        if (time > to) break;
++        if (time < from || (time == from && !from_included)) continue;
++        IPlaybackMediaMarker_AddRef( (reached[count++] = impl->markers[i].marker) );
++    }
++    LeaveCriticalSection( &impl->cs );
++
++    for (i = 0; i < count; i++)
++    {
++        TRACE( "marker %p reached.\n", reached[i] );
++        if (!(args = calloc( 1, sizeof(*args) )))
++        {
++            IPlaybackMediaMarker_Release( reached[i] );
++            continue;
++        }
++        args->IPlaybackMediaMarkerReachedEventArgs_iface.lpVtbl = &margs_vtbl;
++        args->ref = 1;
++        args->marker = reached[i];
++        media_player_raise( player, EV_MARKER_REACHED, &args->IPlaybackMediaMarkerReachedEventArgs_iface );
++        IPlaybackMediaMarkerReachedEventArgs_Release( &args->IPlaybackMediaMarkerReachedEventArgs_iface );
++    }
++}
++
++/* PlaybackMediaMarker */
++struct marker
++{
++    IPlaybackMediaMarker IPlaybackMediaMarker_iface;
++    LONG ref;
++    TimeSpan time;
++    HSTRING type, text;
++};
++
++static struct marker *impl_from_IPlaybackMediaMarker( IPlaybackMediaMarker *iface )
++{
++    return CONTAINING_RECORD( iface, struct marker, IPlaybackMediaMarker_iface );
++}
++
++static HRESULT WINAPI marker_QueryInterface( IPlaybackMediaMarker *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IPlaybackMediaMarker ))
++    {
++        IPlaybackMediaMarker_AddRef( (*out = iface) );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI marker_AddRef( IPlaybackMediaMarker *iface )
++{
++    return InterlockedIncrement( &impl_from_IPlaybackMediaMarker( iface )->ref );
++}
++
++static ULONG WINAPI marker_Release( IPlaybackMediaMarker *iface )
++{
++    struct marker *impl = impl_from_IPlaybackMediaMarker( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        WindowsDeleteString( impl->type );
++        WindowsDeleteString( impl->text );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI marker_GetIids( IPlaybackMediaMarker *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI marker_GetRuntimeClassName( IPlaybackMediaMarker *iface, HSTRING *name )
++{
++    static const WCHAR class_name[] = L"Windows.Media.Playback.PlaybackMediaMarker";
++    return WindowsCreateString( class_name, wcslen( class_name ), name );
++}
++
++static HRESULT WINAPI marker_GetTrustLevel( IPlaybackMediaMarker *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI marker_get_Time( IPlaybackMediaMarker *iface, TimeSpan *value )
++{
++    if (!value) return E_POINTER;
++    *value = impl_from_IPlaybackMediaMarker( iface )->time;
++    return S_OK;
++}
++
++static HRESULT WINAPI marker_get_MediaMarkerType( IPlaybackMediaMarker *iface, HSTRING *value )
++{
++    if (!value) return E_POINTER;
++    return WindowsDuplicateString( impl_from_IPlaybackMediaMarker( iface )->type, value );
++}
++
++static HRESULT WINAPI marker_get_Text( IPlaybackMediaMarker *iface, HSTRING *value )
++{
++    if (!value) return E_POINTER;
++    return WindowsDuplicateString( impl_from_IPlaybackMediaMarker( iface )->text, value );
++}
++
++static const struct IPlaybackMediaMarkerVtbl marker_vtbl =
++{
++    marker_QueryInterface, marker_AddRef, marker_Release,
++    marker_GetIids, marker_GetRuntimeClassName, marker_GetTrustLevel,
++    marker_get_Time, marker_get_MediaMarkerType, marker_get_Text,
++};
++
++static HRESULT create_marker( TimeSpan time, HSTRING type, HSTRING text, IPlaybackMediaMarker **out )
++{
++    struct marker *impl;
++
++    if (!out) return E_POINTER;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IPlaybackMediaMarker_iface.lpVtbl = &marker_vtbl;
++    impl->ref = 1;
++    impl->time = time;
++    WindowsDuplicateString( type, &impl->type );
++    WindowsDuplicateString( text, &impl->text );
++    *out = &impl->IPlaybackMediaMarker_iface;
++    return S_OK;
++}
++
++struct marker_factory
++{
++    IActivationFactory IActivationFactory_iface;
++    IPlaybackMediaMarkerFactory IPlaybackMediaMarkerFactory_iface;
++};
++
++static HRESULT WINAPI mfactory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct marker_factory *impl = CONTAINING_RECORD( iface, struct marker_factory, IActivationFactory_iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IActivationFactory ))
++        *out = &impl->IActivationFactory_iface;
++    else if (IsEqualGUID( iid, &IID_IPlaybackMediaMarkerFactory ))
++        *out = &impl->IPlaybackMediaMarkerFactory_iface;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    return S_OK;
++}
++
++static ULONG WINAPI mfactory_AddRef( IActivationFactory *iface ) { return 2; }
++static ULONG WINAPI mfactory_Release( IActivationFactory *iface ) { return 1; }
++static HRESULT WINAPI mfactory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI mfactory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name )
++{
++    return marker_GetRuntimeClassName( NULL, name );
++}
++
++static HRESULT WINAPI mfactory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++/* PlaybackMediaMarker has no default constructor */
++static HRESULT WINAPI mfactory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    *instance = NULL;
++    return E_NOTIMPL;
++}
++
++static const struct IActivationFactoryVtbl mfactory_vtbl =
++{
++    mfactory_QueryInterface, mfactory_AddRef, mfactory_Release,
++    mfactory_GetIids, mfactory_GetRuntimeClassName, mfactory_GetTrustLevel,
++    mfactory_ActivateInstance,
++};
++
++static struct marker_factory *impl_from_IPlaybackMediaMarkerFactory( IPlaybackMediaMarkerFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct marker_factory, IPlaybackMediaMarkerFactory_iface );
++}
++
++static HRESULT WINAPI marker_factory_QueryInterface( IPlaybackMediaMarkerFactory *iface, REFIID iid, void **out )
++{
++    return mfactory_QueryInterface( &impl_from_IPlaybackMediaMarkerFactory( iface )->IActivationFactory_iface, iid, out );
++}
++
++static ULONG WINAPI marker_factory_AddRef( IPlaybackMediaMarkerFactory *iface ) { return 2; }
++static ULONG WINAPI marker_factory_Release( IPlaybackMediaMarkerFactory *iface ) { return 1; }
++static HRESULT WINAPI marker_factory_GetIids( IPlaybackMediaMarkerFactory *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI marker_factory_GetRuntimeClassName( IPlaybackMediaMarkerFactory *iface, HSTRING *name )
++{
++    return marker_GetRuntimeClassName( NULL, name );
++}
++
++static HRESULT WINAPI marker_factory_GetTrustLevel( IPlaybackMediaMarkerFactory *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI marker_factory_CreateFromTime( IPlaybackMediaMarkerFactory *iface, TimeSpan value, IPlaybackMediaMarker **marker )
++{
++    TRACE( "iface %p, value %I64d, marker %p.\n", iface, value.Duration, marker );
++    return create_marker( value, NULL, NULL, marker );
++}
++
++static HRESULT WINAPI marker_factory_Create( IPlaybackMediaMarkerFactory *iface, TimeSpan value, HSTRING type, HSTRING text,
++                                             IPlaybackMediaMarker **marker )
++{
++    TRACE( "iface %p, value %I64d, type %s, text %s, marker %p.\n", iface, value.Duration, debugstr_hstring( type ),
++           debugstr_hstring( text ), marker );
++    return create_marker( value, type, text, marker );
++}
++
++static const struct IPlaybackMediaMarkerFactoryVtbl marker_factory_vtbl =
++{
++    marker_factory_QueryInterface, marker_factory_AddRef, marker_factory_Release,
++    marker_factory_GetIids, marker_factory_GetRuntimeClassName, marker_factory_GetTrustLevel,
++    marker_factory_CreateFromTime, marker_factory_Create,
++};
++
++static struct marker_factory marker_factory = { {&mfactory_vtbl}, {&marker_factory_vtbl} };
++IActivationFactory *playback_marker_factory = &marker_factory.IActivationFactory_iface;
+diff --git a/dlls/windows.media.playback.mediaplayer/playback.c b/dlls/windows.media.playback.mediaplayer/playback.c
+--- a/dlls/windows.media.playback.mediaplayer/playback.c
++++ b/dlls/windows.media.playback.mediaplayer/playback.c
+@@ -72,6 +72,9 @@
+ struct playback
+ {
+     DWORD position_raised;         /* when PositionChanged was last raised while playing (tick count) */
++    INT64 played_from;             /* the position the played range being added to starts from */
++    INT64 marker_from;             /* the position PlaybackMediaMarkers were last checked up to */
++    BOOL marker_from_included;     /* a marker right there is still to be raised: playback starts from it */
+     struct media_player *player;
+     UINT32 generation;
+     BOOL opened_unshown;      /* opened to play, still Opening until it does */
+@@ -990,6 +993,11 @@
+     pump_video( pb, pb->start_time, TRUE );   /* the first picture, shown while paused */
+     media_source_opened( media, pb->duration, S_OK );
+     raise( pb, EV_SESSION_DURATION, NULL );
++    pb->played_from = pb->start_time;
++    pb->marker_from = pb->start_time;
++    pb->marker_from_included = TRUE;
++    raise( pb, EV_SESSION_BUFFERED_RANGES, NULL );
++    raise( pb, EV_SESSION_SEEKABLE_RANGES, NULL );
+     if (width && height) raise( pb, EV_SESSION_VIDEO_SIZE, NULL );
+     raise( pb, EV_MEDIA_OPENED, NULL );
+     if (pb->list && item && is_current( pb )) playback_list_item_opened( pb->list, item );
+@@ -1313,6 +1321,9 @@
+     player->base_position = position;
+     player->clock_running = FALSE;
+     LeaveCriticalSection( &player->cs );
++    pb->played_from = position;   /* what plays from here is a new played range */
++    pb->marker_from = position;
++    pb->marker_from_included = TRUE;
+ 
+     pump_video( pb, position, TRUE );
+     if (running)
+@@ -1592,12 +1603,33 @@
+                 media_player_set_subtitle( player, timed_list_presented_text( pb.item->timed_tracks ) );
+             }
+             if (pb.live) present_live( &pb );
++            if (position > pb.marker_from || (position == pb.marker_from && pb.marker_from_included))
++            {
++                IPlaybackMediaMarkerSequence *markers;
++
++                EnterCriticalSection( &player->cs );
++                if ((markers = player->markers)) IPlaybackMediaMarkerSequence_AddRef( markers );
++                LeaveCriticalSection( &player->cs );
++                if (markers)
++                {
++                    marker_sequence_passed( markers, player, pb.marker_from, position, pb.marker_from_included );
++                    IPlaybackMediaMarkerSequence_Release( markers );
++                }
++                pb.marker_from = position;
++                pb.marker_from_included = FALSE;
++            }
+             /* Windows raises PositionChanged while it plays, not only on seeks: Media Player's elapsed and
+              * remaining times follow it */
+             if (GetTickCount() - pb.position_raised >= 250)
+             {
++                BOOL played;
++
+                 pb.position_raised = GetTickCount();
+                 raise( &pb, EV_SESSION_POSITION, NULL );
++                EnterCriticalSection( &player->cs );
++                played = media_player_played( player, pb.played_from, position );
++                LeaveCriticalSection( &player->cs );
++                if (played) raise( &pb, EV_SESSION_PLAYED_RANGES, NULL );
+             }
+             if (reached_end( &pb ))
+             {
+diff --git a/dlls/windows.media.playback.mediaplayer/private.h b/dlls/windows.media.playback.mediaplayer/private.h
+--- a/dlls/windows.media.playback.mediaplayer/private.h
++++ b/dlls/windows.media.playback.mediaplayer/private.h
+@@ -256,6 +256,12 @@
+ extern IActivationFactory *playback_list_factory;
+ 
+ /* Windows.Media.Playback.MediaPlayer and its MediaPlaybackSession */
++/* Windows.Media.MediaTimeRange */
++struct media_time_range
++{
++    INT64 start, end;
++};
++
+ enum player_event
+ {
+     EV_MEDIA_OPENED, EV_MEDIA_ENDED, EV_MEDIA_FAILED, EV_STATE_CHANGED, EV_MARKER_REACHED, EV_RATE_CHANGED,
+@@ -264,6 +270,8 @@
+     EV_SESSION_STATE, EV_SESSION_RATE, EV_SESSION_SEEK, EV_SESSION_BUFFERING_STARTED, EV_SESSION_BUFFERING_ENDED,
+     EV_SESSION_BUFFERING_PROGRESS, EV_SESSION_DOWNLOAD_PROGRESS, EV_SESSION_DURATION, EV_SESSION_POSITION,
+     EV_SESSION_VIDEO_SIZE,
++    /* IMediaPlaybackSession2's */
++    EV_SESSION_BUFFERED_RANGES, EV_SESSION_PLAYED_RANGES, EV_SESSION_SEEKABLE_RANGES, EV_SESSION_RATES,
+     /* IMediaPlayer5's, and the private one of IWineMediaPlayerVideo */
+     EV_VIDEO_FRAME, EV_PRIVATE_FRAME,
+     EV_COUNT
+@@ -345,9 +353,19 @@
+     DOUBLE spherical_fov;
+     FLOAT spherical_orientation[4];
+     Size surface_size;
++    /* IMediaPlaybackSession2.GetPlayedRanges, sorted, under cs */
++    struct media_time_range played[32];
++    UINT32 played_count;
++    IPlaybackMediaMarkerSequence *markers;   /* MediaPlayer.PlaybackMediaMarkers, made when first asked for */
+ };
+ 
+ void media_player_destroy( struct media_player *player );
++HRESULT media_time_ranges_create( const struct media_time_range *ranges, UINT32 count, IInspectable **out );   /* ranges.c */
++BOOL media_player_played( struct media_player *player, INT64 from, INT64 to );   /* ranges.c, cs held */
++HRESULT marker_sequence_create( IPlaybackMediaMarkerSequence **out );   /* markers.c */
++extern IActivationFactory *playback_marker_factory;   /* markers.c */
++void marker_sequence_passed( IPlaybackMediaMarkerSequence *iface, struct media_player *player, INT64 from, INT64 to,
++                             BOOL from_included );
+ HRESULT media_player_command_manager( struct media_player *player, IInspectable **value );   /* commands.c */
+ void media_player_start_thread( struct media_player *player );   /* called with player->cs held */
+ INT64 media_player_position( struct media_player *player );        /* called with player->cs held */
+diff --git a/dlls/windows.media.playback.mediaplayer/ranges.c b/dlls/windows.media.playback.mediaplayer/ranges.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.media.playback.mediaplayer/ranges.c
+@@ -0,0 +1,297 @@
++/* WinRT Windows.Media.Playback.MediaPlaybackSession time ranges (IMediaPlaybackSession2)
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(mediaplayer);
++
++/* IVectorView<MediaTimeRange> and IIterable<MediaTimeRange>, IIterator<MediaTimeRange>: parameterized IIDs of
++ * struct(Windows.Media.MediaTimeRange;struct(Windows.Foundation.TimeSpan;i8);struct(Windows.Foundation.TimeSpan;i8)) */
++static const GUID IID_IVectorView_MediaTimeRange = {0x2628205b, 0xa57a, 0x5179, {0x92, 0xe6, 0x9b, 0x6e, 0x13, 0xcb, 0x8d, 0x0d}};
++static const GUID IID_IIterable_MediaTimeRange = {0x268204e2, 0x9d52, 0x5e7b, {0xa5, 0x4b, 0x86, 0x9c, 0x63, 0xde, 0xfc, 0x8e}};
++static const GUID IID_IIterator_MediaTimeRange = {0x29b8d190, 0x5e46, 0x5873, {0xaf, 0xc0, 0x8f, 0x2f, 0x40, 0xfb, 0xe8, 0xfd}};
++
++struct range_view
++{
++    const void *const *view_vtbl;       /* IVectorView<MediaTimeRange> */
++    const void *const *iterable_vtbl;   /* IIterable<MediaTimeRange> */
++    LONG ref;
++    UINT32 count;
++    struct media_time_range ranges[];
++};
++
++struct range_iterator
++{
++    const void *const *vtbl;            /* IIterator<MediaTimeRange> */
++    LONG ref;
++    struct range_view *view;
++    UINT32 index;
++};
++
++static struct range_view *view_from_view( void *iface ) { return CONTAINING_RECORD( iface, struct range_view, view_vtbl ); }
++static struct range_view *view_from_iterable( void *iface ) { return CONTAINING_RECORD( iface, struct range_view, iterable_vtbl ); }
++
++static HRESULT view_query( struct range_view *view, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IVectorView_MediaTimeRange ))
++        *out = &view->view_vtbl;
++    else if (IsEqualGUID( iid, &IID_IIterable_MediaTimeRange ))
++        *out = &view->iterable_vtbl;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    InterlockedIncrement( &view->ref );
++    return S_OK;
++}
++
++static ULONG view_release( struct range_view *view )
++{
++    ULONG ref = InterlockedDecrement( &view->ref );
++    if (!ref) free( view );
++    return ref;
++}
++
++static HRESULT WINAPI view_QueryInterface( void *iface, REFIID iid, void **out ) { return view_query( view_from_view( iface ), iid, out ); }
++static ULONG WINAPI view_AddRef( void *iface ) { return InterlockedIncrement( &view_from_view( iface )->ref ); }
++static ULONG WINAPI view_Release( void *iface ) { return view_release( view_from_view( iface ) ); }
++static HRESULT WINAPI view_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI view_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    static const WCHAR class_name[] = L"Windows.Foundation.Collections.IVectorView`1<Windows.Media.MediaTimeRange>";
++    return WindowsCreateString( class_name, wcslen( class_name ), name );
++}
++
++static HRESULT WINAPI view_GetTrustLevel( void *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI view_GetAt( void *iface, UINT32 index, struct media_time_range *value )
++{
++    struct range_view *view = view_from_view( iface );
++
++    TRACE( "iface %p, index %u.\n", iface, index );
++    if (!value) return E_POINTER;
++    if (index >= view->count) return E_BOUNDS;
++    *value = view->ranges[index];
++    return S_OK;
++}
++
++static HRESULT WINAPI view_get_Size( void *iface, UINT32 *value )
++{
++    if (!value) return E_POINTER;
++    *value = view_from_view( iface )->count;
++    return S_OK;
++}
++
++static HRESULT WINAPI view_IndexOf( void *iface, struct media_time_range element, UINT32 *index, boolean *found )
++{
++    struct range_view *view = view_from_view( iface );
++    UINT32 i;
++
++    *index = 0;
++    *found = FALSE;
++    for (i = 0; i < view->count; i++)
++    {
++        if (view->ranges[i].start != element.start || view->ranges[i].end != element.end) continue;
++        *index = i;
++        *found = TRUE;
++        break;
++    }
++    return S_OK;
++}
++
++static HRESULT WINAPI view_GetMany( void *iface, UINT32 start, UINT32 size, struct media_time_range *items, UINT32 *count )
++{
++    struct range_view *view = view_from_view( iface );
++    UINT32 i;
++
++    *count = 0;
++    if (start > view->count) return E_BOUNDS;
++    for (i = start; i < view->count && *count < size; i++) items[(*count)++] = view->ranges[i];
++    return S_OK;
++}
++
++/* implements Windows.Foundation.Collections.IVectorView`1<Windows.Media.MediaTimeRange> */
++static const void *const view_vtbl[] =
++{
++    view_QueryInterface, view_AddRef, view_Release,
++    view_GetIids, view_GetRuntimeClassName, view_GetTrustLevel,
++    view_GetAt, view_get_Size, view_IndexOf, view_GetMany,
++};
++
++static struct range_iterator *iterator_from( void *iface ) { return CONTAINING_RECORD( iface, struct range_iterator, vtbl ); }
++
++static HRESULT WINAPI iterator_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IIterator_MediaTimeRange ))
++    {
++        InterlockedIncrement( &iterator_from( iface )->ref );
++        *out = iface;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI iterator_AddRef( void *iface ) { return InterlockedIncrement( &iterator_from( iface )->ref ); }
++
++static ULONG WINAPI iterator_Release( void *iface )
++{
++    struct range_iterator *iter = iterator_from( iface );
++    ULONG ref = InterlockedDecrement( &iter->ref );
++
++    if (!ref)
++    {
++        view_release( iter->view );
++        free( iter );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI iterator_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    static const WCHAR class_name[] = L"Windows.Foundation.Collections.IIterator`1<Windows.Media.MediaTimeRange>";
++    return WindowsCreateString( class_name, wcslen( class_name ), name );
++}
++
++static HRESULT WINAPI iterator_get_Current( void *iface, struct media_time_range *value )
++{
++    struct range_iterator *iter = iterator_from( iface );
++
++    if (iter->index >= iter->view->count) return E_BOUNDS;
++    *value = iter->view->ranges[iter->index];
++    return S_OK;
++}
++
++static HRESULT WINAPI iterator_get_HasCurrent( void *iface, boolean *value )
++{
++    struct range_iterator *iter = iterator_from( iface );
++    *value = iter->index < iter->view->count;
++    return S_OK;
++}
++
++static HRESULT WINAPI iterator_MoveNext( void *iface, boolean *value )
++{
++    struct range_iterator *iter = iterator_from( iface );
++
++    if (iter->index < iter->view->count) iter->index++;
++    *value = iter->index < iter->view->count;
++    return S_OK;
++}
++
++static HRESULT WINAPI iterator_GetMany( void *iface, UINT32 size, struct media_time_range *items, UINT32 *count )
++{
++    struct range_iterator *iter = iterator_from( iface );
++
++    *count = 0;
++    while (iter->index < iter->view->count && *count < size) items[(*count)++] = iter->view->ranges[iter->index++];
++    return S_OK;
++}
++
++/* implements Windows.Foundation.Collections.IIterator`1<Windows.Media.MediaTimeRange> */
++static const void *const iterator_vtbl[] =
++{
++    iterator_QueryInterface, iterator_AddRef, iterator_Release,
++    view_GetIids, iterator_GetRuntimeClassName, view_GetTrustLevel,
++    iterator_get_Current, iterator_get_HasCurrent, iterator_MoveNext, iterator_GetMany,
++};
++
++static HRESULT WINAPI iterable_QueryInterface( void *iface, REFIID iid, void **out ) { return view_query( view_from_iterable( iface ), iid, out ); }
++static ULONG WINAPI iterable_AddRef( void *iface ) { return InterlockedIncrement( &view_from_iterable( iface )->ref ); }
++static ULONG WINAPI iterable_Release( void *iface ) { return view_release( view_from_iterable( iface ) ); }
++
++static HRESULT WINAPI iterable_First( void *iface, void **value )
++{
++    struct range_view *view = view_from_iterable( iface );
++    struct range_iterator *iter;
++
++    if (!(iter = calloc( 1, sizeof(*iter) ))) return E_OUTOFMEMORY;
++    iter->vtbl = iterator_vtbl;
++    iter->ref = 1;
++    InterlockedIncrement( &view->ref );
++    iter->view = view;
++    *value = &iter->vtbl;
++    return S_OK;
++}
++
++/* implements Windows.Foundation.Collections.IIterable`1<Windows.Media.MediaTimeRange> */
++static const void *const iterable_vtbl[] =
++{
++    iterable_QueryInterface, iterable_AddRef, iterable_Release,
++    view_GetIids, view_GetRuntimeClassName, view_GetTrustLevel,
++    iterable_First,
++};
++
++/* a read-only list of the ranges given, copied */
++HRESULT media_time_ranges_create( const struct media_time_range *ranges, UINT32 count, IInspectable **out )
++{
++    struct range_view *view;
++
++    if (!(view = malloc( offsetof( struct range_view, ranges[count] ) ))) return E_OUTOFMEMORY;
++    view->view_vtbl = view_vtbl;
++    view->iterable_vtbl = iterable_vtbl;
++    view->ref = 1;
++    view->count = count;
++    if (count) memcpy( view->ranges, ranges, count * sizeof(*ranges) );
++    *out = (IInspectable *)&view->view_vtbl;
++    return S_OK;
++}
++
++/* the playback thread's position moved on from from to to (to < from: a seek): the played ranges grow, and are kept
++ * sorted and merged; called with player->cs held. TRUE when they changed. */
++BOOL media_player_played( struct media_player *player, INT64 from, INT64 to )
++{
++    struct media_time_range *r;
++    UINT32 i, j;
++
++    if (to <= from) return FALSE;
++    for (i = 0; i < player->played_count; i++)
++    {
++        r = &player->played[i];
++        if (from > r->end || to < r->start) continue;
++        if (from >= r->start && to <= r->end) return FALSE;
++        r->start = min( r->start, from );
++        r->end = max( r->end, to );
++        /* it may now reach the ranges after it */
++        for (j = i + 1; j < player->played_count && player->played[j].start <= r->end;)
++        {
++            r->end = max( r->end, player->played[j].end );
++            memmove( &player->played[j], &player->played[j + 1], (player->played_count - j - 1) * sizeof(*r) );
++            player->played_count--;
++        }
++        return TRUE;
++    }
++    if (player->played_count == ARRAY_SIZE(player->played))
++    {
++        /* too many: the last two become one */
++        player->played[player->played_count - 2].end = player->played[player->played_count - 1].end;
++        player->played_count--;
++    }
++    for (i = 0; i < player->played_count && player->played[i].start < from; i++);
++    memmove( &player->played[i + 1], &player->played[i], (player->played_count - i) * sizeof(*r) );
++    player->played[i].start = from;
++    player->played[i].end = to;
++    player->played_count++;
++    return TRUE;
++}
+diff --git a/dlls/windows.media.playback.mediaplayer/tests/mediaplayer.c b/dlls/windows.media.playback.mediaplayer/tests/mediaplayer.c
+--- a/dlls/windows.media.playback.mediaplayer/tests/mediaplayer.c
++++ b/dlls/windows.media.playback.mediaplayer/tests/mediaplayer.c
+@@ -46,6 +46,191 @@
+     if (SUCCEEDED(hr)) IUnknown_Release( unk );
+ }
+ 
++static HANDLE marker_event;
++static IPlaybackMediaMarker *marker_seen;
++
++static HRESULT WINAPI marker_handler_QueryInterface( ITypedEventHandler_MediaPlayer_PlaybackMediaMarkerReachedEventArgs *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_ITypedEventHandler_MediaPlayer_PlaybackMediaMarkerReachedEventArgs ))
++    {
++        *out = iface;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI marker_handler_AddRef( ITypedEventHandler_MediaPlayer_PlaybackMediaMarkerReachedEventArgs *iface ) { return 2; }
++static ULONG WINAPI marker_handler_Release( ITypedEventHandler_MediaPlayer_PlaybackMediaMarkerReachedEventArgs *iface ) { return 1; }
++
++static HRESULT WINAPI marker_handler_Invoke( ITypedEventHandler_MediaPlayer_PlaybackMediaMarkerReachedEventArgs *iface,
++                                             IMediaPlayer *sender, IPlaybackMediaMarkerReachedEventArgs *args )
++{
++    HRESULT hr;
++
++    ok( !!sender, "no sender.\n" );
++    hr = IPlaybackMediaMarkerReachedEventArgs_get_PlaybackMediaMarker( args, &marker_seen );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    SetEvent( marker_event );
++    return S_OK;
++}
++
++static const ITypedEventHandler_MediaPlayer_PlaybackMediaMarkerReachedEventArgsVtbl marker_handler_vtbl =
++{
++    marker_handler_QueryInterface, marker_handler_AddRef, marker_handler_Release, marker_handler_Invoke,
++};
++static ITypedEventHandler_MediaPlayer_PlaybackMediaMarkerReachedEventArgs marker_handler = { &marker_handler_vtbl };
++
++/* two seconds of 8 kHz 16-bit mono silence */
++static void write_wav( const WCHAR *path )
++{
++    static const UINT32 rate = 8000, samples = 16000;
++    DWORD header[11], written;
++    void *data = calloc( samples, 2 );
++    HANDLE file;
++
++    header[0] = 0x46464952; header[1] = 36 + samples * 2; header[2] = 0x45564157; header[3] = 0x20746d66;
++    header[4] = 16; header[5] = 0x00010001; header[6] = rate; header[7] = rate * 2; header[8] = 0x00100002;
++    header[9] = 0x61746164; header[10] = samples * 2;
++    file = CreateFileW( path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL );
++    ok( file != INVALID_HANDLE_VALUE, "can't create %s.\n", debugstr_w(path) );
++    WriteFile( file, header, sizeof(header), &written, NULL );
++    WriteFile( file, data, samples * 2, &written, NULL );
++    CloseHandle( file );
++    free( data );
++}
++
++static IInspectable *activate( const WCHAR *name, const IID *iid )
++{
++    IInspectable *factory = NULL;
++    HSTRING str;
++
++    WindowsCreateString( name, wcslen( name ), &str );
++    RoGetActivationFactory( str, iid, (void **)&factory );
++    WindowsDeleteString( str );
++    return factory;
++}
++
++static void test_markers(void)
++{
++    static const GUID IID_IMediaPlaybackSession2 = {0xf8ba7c79, 0x1fc8, 0x4097, {0xad, 0x70, 0xc0, 0xfa, 0x18, 0xcc, 0x00, 0x50}};
++    IPlaybackMediaMarkerFactory *marker_factory;
++    IUriRuntimeClassFactory *uri_factory;
++    IPlaybackMediaMarkerSequence *markers;
++    IMediaPlaybackSession *session;
++    IPlaybackMediaMarker *marker;
++    IMediaPlayer3 *player3;
++    IMediaPlayer *player;
++    IInspectable *object;
++    IUriRuntimeClass *uri;
++    EventRegistrationToken token;
++    WCHAR path[MAX_PATH], link[MAX_PATH + 16], *p;
++    TimeSpan time = {5000000};
++    UINT32 size;
++    HSTRING str;
++    HRESULT hr;
++    DWORD ret;
++
++    if (!(marker_factory = (IPlaybackMediaMarkerFactory *)activate( L"Windows.Media.Playback.PlaybackMediaMarker", &IID_IPlaybackMediaMarkerFactory )))
++    {
++        win_skip( "no PlaybackMediaMarker.\n" );
++        return;
++    }
++    GetTempPathW( MAX_PATH, path );
++    wcscat( path, L"markers.wav" );
++    write_wav( path );
++    wcscpy( link, L"file:///" );
++    wcscat( link, path );
++    for (p = link; *p; p++) if (*p == '\\') *p = '/';
++
++    WindowsCreateString( L"Windows.Media.Playback.MediaPlayer", 34, &str );
++    hr = RoActivateInstance( str, &object );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    WindowsDeleteString( str );
++    hr = IInspectable_QueryInterface( object, &IID_IMediaPlayer, (void **)&player );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    IInspectable_Release( object );
++
++    hr = IMediaPlayer_get_PlaybackMediaMarkers( player, &markers );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    check_interface( markers, &IID_IIterable_PlaybackMediaMarker, TRUE );
++    hr = IPlaybackMediaMarkerFactory_CreateFromTime( marker_factory, time, &marker );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IPlaybackMediaMarkerSequence_Insert( markers, marker );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IPlaybackMediaMarkerSequence_get_Size( markers, &size );
++    ok( hr == S_OK && size == 1, "got hr %#lx, size %u.\n", hr, size );
++
++    marker_event = CreateEventW( NULL, FALSE, FALSE, NULL );
++    hr = IMediaPlayer_add_PlaybackMediaMarkerReached( player, &marker_handler, &token );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++
++    uri_factory = (IUriRuntimeClassFactory *)activate( L"Windows.Foundation.Uri", &IID_IUriRuntimeClassFactory );
++    WindowsCreateString( link, wcslen( link ), &str );
++    hr = IUriRuntimeClassFactory_CreateUri( uri_factory, str, &uri );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    WindowsDeleteString( str );
++    hr = IMediaPlayer_SetUriSource( player, uri );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IMediaPlayer_Play( player );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++
++    ret = WaitForSingleObject( marker_event, 5000 );
++    ok( !ret, "marker not reached.\n" );
++    ok( marker_seen == marker, "got marker %p.\n", marker_seen );
++    if (marker_seen) IPlaybackMediaMarker_Release( marker_seen );
++    Sleep( 400 );
++
++    hr = IMediaPlayer_QueryInterface( player, &IID_IMediaPlayer3, (void **)&player3 );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IMediaPlayer3_get_PlaybackSession( player3, &session );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IMediaPlaybackSession_QueryInterface( session, &IID_IMediaPlaybackSession2, (void **)&object );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    if (hr == S_OK)
++    {
++        /* IMediaPlaybackSession2: GetBufferedRanges, GetPlayedRanges, GetSeekableRanges at 16, 17, 18 */
++        typedef HRESULT (WINAPI *get_ranges)( IInspectable *, IVectorView_IInspectable ** );
++        IVectorView_IInspectable *ranges;
++        get_ranges *vtbl = *(get_ranges **)object;
++
++        hr = vtbl[17]( object, &ranges );
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        if (hr == S_OK)
++        {
++            IVectorView_IInspectable_get_Size( ranges, &size );
++            ok( size == 1, "got %u played ranges.\n", size );
++            IVectorView_IInspectable_Release( ranges );
++        }
++        hr = vtbl[18]( object, &ranges );
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        if (hr == S_OK)
++        {
++            IVectorView_IInspectable_get_Size( ranges, &size );
++            ok( size == 1, "got %u seekable ranges.\n", size );
++            IVectorView_IInspectable_Release( ranges );
++        }
++        IInspectable_Release( object );
++    }
++    IMediaPlaybackSession_Release( session );
++    IMediaPlayer3_Release( player3 );
++
++    IMediaPlayer_remove_PlaybackMediaMarkerReached( player, token );
++    IMediaPlayer_Pause( player );
++    IPlaybackMediaMarkerSequence_Clear( markers );
++    hr = IPlaybackMediaMarkerSequence_get_Size( markers, &size );
++    ok( hr == S_OK && !size, "got hr %#lx, size %u.\n", hr, size );
++    IPlaybackMediaMarkerSequence_Release( markers );
++    IPlaybackMediaMarker_Release( marker );
++    IUriRuntimeClass_Release( uri );
++    IUriRuntimeClassFactory_Release( uri_factory );
++    IPlaybackMediaMarkerFactory_Release( marker_factory );
++    IMediaPlayer_Release( player );
++    CloseHandle( marker_event );
++    DeleteFileW( path );
++}
++
+ static void test_MediaPlayer_Statics(void)
+ {
+     static const WCHAR *media_player_name = L"Windows.Media.Playback.MediaPlayer";
+@@ -116,6 +301,7 @@
+     ok( hr == S_OK, "RoInitialize failed, hr %#lx\n", hr );
+ 
+     test_MediaPlayer_Statics();
++    test_markers();
+ 
+     RoUninitialize();
+ }
+diff --git a/dlls/twinapi.appcore/classes.idl b/dlls/twinapi.appcore/classes.idl
+--- a/dlls/twinapi.appcore/classes.idl
++++ b/dlls/twinapi.appcore/classes.idl
+@@ -2168,7 +2168,6 @@
+     {
+         [default] interface IInspectable;
+     }
+-    runtimeclass PlaybackMediaMarker;
+ }
+ 
+ namespace Windows.Media.Protection {
