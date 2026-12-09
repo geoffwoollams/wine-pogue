@@ -1,0 +1,311 @@
+Subject: windows.media.playback.backgroundmediaplayer: Messages between foreground and background, IsMediaPlaying, Shutdown
+
+Apps written for background audio before the single-process model talk to their background task with
+BackgroundMediaPlayer.SendMessageToBackground/ToForeground; every method but Current returned E_NOTIMPL. Both
+sides run in the app's process, so a message is raised on the other side's handlers on a thread pool thread,
+with a MediaPlayerDataReceivedEventArgs holding the ValueSet sent. IsMediaPlaying reads the player's state and
+Shutdown stops and closes the player, Current making a new one afterwards.
+diff --git a/dlls/windows.media.playback.backgroundmediaplayer/main.c b/dlls/windows.media.playback.backgroundmediaplayer/main.c
+--- a/dlls/windows.media.playback.backgroundmediaplayer/main.c
++++ b/dlls/windows.media.playback.backgroundmediaplayer/main.c
+@@ -185,58 +185,284 @@
+     return S_OK;
+ }
+ 
++/* the app's foreground and its background audio task run in one process (the single-process model): a message sent
++ * to one side is raised on the other's handlers, on a thread pool thread, as on Windows */
++struct handler_entry
++{
++    IEventHandler_MediaPlayerDataReceivedEventArgs *handler;
++    EventRegistrationToken token;
++};
++
++struct handler_list
++{
++    struct handler_entry *entries;
++    UINT32 count, capacity;
++};
++
++static struct handler_list from_background, from_foreground;   /* under media_player_cs */
++static INT64 next_token = 1;
++
++static HRESULT handler_add( struct handler_list *list, IEventHandler_MediaPlayerDataReceivedEventArgs *handler,
++                            EventRegistrationToken *token )
++{
++    struct handler_entry *entries;
++
++    if (!handler || !token) return E_POINTER;
++    EnterCriticalSection( &media_player_cs );
++    if (list->count == list->capacity)
++    {
++        UINT32 capacity = max( 4, list->capacity * 2 );
++        if (!(entries = realloc( list->entries, capacity * sizeof(*entries) )))
++        {
++            LeaveCriticalSection( &media_player_cs );
++            return E_OUTOFMEMORY;
++        }
++        list->entries = entries;
++        list->capacity = capacity;
++    }
++    IEventHandler_MediaPlayerDataReceivedEventArgs_AddRef( handler );
++    list->entries[list->count].handler = handler;
++    list->entries[list->count].token.value = next_token++;
++    *token = list->entries[list->count++].token;
++    LeaveCriticalSection( &media_player_cs );
++    return S_OK;
++}
++
++static HRESULT handler_remove( struct handler_list *list, EventRegistrationToken token )
++{
++    IEventHandler_MediaPlayerDataReceivedEventArgs *handler = NULL;
++    UINT32 i;
++
++    EnterCriticalSection( &media_player_cs );
++    for (i = 0; i < list->count; i++)
++    {
++        if (list->entries[i].token.value != token.value) continue;
++        handler = list->entries[i].handler;
++        memmove( &list->entries[i], &list->entries[i + 1], (list->count - i - 1) * sizeof(*list->entries) );
++        list->count--;
++        break;
++    }
++    LeaveCriticalSection( &media_player_cs );
++    if (handler) IEventHandler_MediaPlayerDataReceivedEventArgs_Release( handler );
++    return S_OK;
++}
++
++/* MediaPlayerDataReceivedEventArgs */
++struct data_args
++{
++    IMediaPlayerDataReceivedEventArgs IMediaPlayerDataReceivedEventArgs_iface;
++    LONG ref;
++    IPropertySet *data;
++};
++
++static inline struct data_args *impl_from_IMediaPlayerDataReceivedEventArgs( IMediaPlayerDataReceivedEventArgs *iface )
++{
++    return CONTAINING_RECORD( iface, struct data_args, IMediaPlayerDataReceivedEventArgs_iface );
++}
++
++static HRESULT WINAPI data_args_QueryInterface( IMediaPlayerDataReceivedEventArgs *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IMediaPlayerDataReceivedEventArgs ))
++    {
++        IMediaPlayerDataReceivedEventArgs_AddRef( (*out = iface) );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI data_args_AddRef( IMediaPlayerDataReceivedEventArgs *iface )
++{
++    return InterlockedIncrement( &impl_from_IMediaPlayerDataReceivedEventArgs( iface )->ref );
++}
++
++static ULONG WINAPI data_args_Release( IMediaPlayerDataReceivedEventArgs *iface )
++{
++    struct data_args *impl = impl_from_IMediaPlayerDataReceivedEventArgs( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        if (impl->data) IPropertySet_Release( impl->data );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI data_args_GetIids( IMediaPlayerDataReceivedEventArgs *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI data_args_GetRuntimeClassName( IMediaPlayerDataReceivedEventArgs *iface, HSTRING *name )
++{
++    static const WCHAR class_name[] = L"Windows.Media.Playback.MediaPlayerDataReceivedEventArgs";
++    return WindowsCreateString( class_name, wcslen( class_name ), name );
++}
++
++static HRESULT WINAPI data_args_GetTrustLevel( IMediaPlayerDataReceivedEventArgs *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI data_args_get_Data( IMediaPlayerDataReceivedEventArgs *iface, IPropertySet **value )
++{
++    struct data_args *impl = impl_from_IMediaPlayerDataReceivedEventArgs( iface );
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    if ((*value = impl->data)) IPropertySet_AddRef( *value );
++    return S_OK;
++}
++
++static const struct IMediaPlayerDataReceivedEventArgsVtbl data_args_vtbl =
++{
++    data_args_QueryInterface, data_args_AddRef, data_args_Release,
++    data_args_GetIids, data_args_GetRuntimeClassName, data_args_GetTrustLevel,
++    data_args_get_Data,
++};
++
++struct delivery
++{
++    IMediaPlayerDataReceivedEventArgs *args;
++    IEventHandler_MediaPlayerDataReceivedEventArgs **handlers;
++    UINT32 count;
++};
++
++static DWORD WINAPI deliver_thread( void *arg )
++{
++    struct delivery *delivery = arg;
++    UINT32 i;
++
++    for (i = 0; i < delivery->count; i++)
++    {
++        IEventHandler_MediaPlayerDataReceivedEventArgs_Invoke( delivery->handlers[i], NULL, delivery->args );
++        IEventHandler_MediaPlayerDataReceivedEventArgs_Release( delivery->handlers[i] );
++    }
++    IMediaPlayerDataReceivedEventArgs_Release( delivery->args );
++    free( delivery->handlers );
++    free( delivery );
++    return 0;
++}
++
++static HRESULT send_message( struct handler_list *list, IPropertySet *value )
++{
++    struct delivery *delivery;
++    struct data_args *args;
++    UINT32 i;
++
++    if (!(args = calloc( 1, sizeof(*args) ))) return E_OUTOFMEMORY;
++    args->IMediaPlayerDataReceivedEventArgs_iface.lpVtbl = &data_args_vtbl;
++    args->ref = 1;
++    if ((args->data = value)) IPropertySet_AddRef( value );
++
++    if (!(delivery = calloc( 1, sizeof(*delivery) )))
++    {
++        IMediaPlayerDataReceivedEventArgs_Release( &args->IMediaPlayerDataReceivedEventArgs_iface );
++        return E_OUTOFMEMORY;
++    }
++    delivery->args = &args->IMediaPlayerDataReceivedEventArgs_iface;
++
++    EnterCriticalSection( &media_player_cs );
++    if (list->count && (delivery->handlers = malloc( list->count * sizeof(*delivery->handlers) )))
++    {
++        for (i = 0; i < list->count; i++)
++        {
++            delivery->handlers[i] = list->entries[i].handler;
++            IEventHandler_MediaPlayerDataReceivedEventArgs_AddRef( delivery->handlers[i] );
++        }
++        delivery->count = list->count;
++    }
++    LeaveCriticalSection( &media_player_cs );
++
++    TRACE( "%u handler(s).\n", delivery->count );
++    if (!QueueUserWorkItem( deliver_thread, delivery, WT_EXECUTEDEFAULT )) deliver_thread( delivery );
++    return S_OK;
++}
++
+ static HRESULT WINAPI background_media_player_statics_add_MessageReceivedFromBackground( IBackgroundMediaPlayerStatics *iface,
+                                                                                          IEventHandler_MediaPlayerDataReceivedEventArgs *value,
+                                                                                          EventRegistrationToken *token )
+ {
+-    FIXME( "iface %p, value %p, token %p stub!\n", iface, value, token );
+-    return E_NOTIMPL;
++    TRACE( "iface %p, value %p, token %p.\n", iface, value, token );
++    return handler_add( &from_background, value, token );
+ }
+ 
+ static HRESULT WINAPI background_media_player_statics_remove_MessageReceivedFromBackground( IBackgroundMediaPlayerStatics *iface, EventRegistrationToken token )
+ {
+-    FIXME( "iface %p, token %#I64x stub!\n", iface, token.value );
+-    return E_NOTIMPL;
++    TRACE( "iface %p, token %#I64x.\n", iface, token.value );
++    return handler_remove( &from_background, token );
+ }
+ 
+ static HRESULT WINAPI background_media_player_statics_add_MessageReceivedFromForeground( IBackgroundMediaPlayerStatics *iface,
+                                                                                          IEventHandler_MediaPlayerDataReceivedEventArgs *value,
+                                                                                          EventRegistrationToken *token )
+ {
+-    FIXME( "iface %p, value %p, token %p stub!\n", iface, value, token );
+-    return E_NOTIMPL;
++    TRACE( "iface %p, value %p, token %p.\n", iface, value, token );
++    return handler_add( &from_foreground, value, token );
+ }
+ 
+ static HRESULT WINAPI background_media_player_statics_remove_MessageReceivedFromForeground( IBackgroundMediaPlayerStatics *iface, EventRegistrationToken token )
+ {
+-    FIXME( "iface %p, token %#I64x stub!\n", iface, token.value );
+-    return E_NOTIMPL;
++    TRACE( "iface %p, token %#I64x.\n", iface, token.value );
++    return handler_remove( &from_foreground, token );
+ }
+ 
+ static HRESULT WINAPI background_media_player_statics_SendMessageToBackground( IBackgroundMediaPlayerStatics *iface, IPropertySet *value )
+ {
+-    FIXME( "iface %p, value %p stub!\n", iface, value );
+-    return E_NOTIMPL;
++    TRACE( "iface %p, value %p.\n", iface, value );
++    return send_message( &from_foreground, value );
+ }
+ 
+ static HRESULT WINAPI background_media_player_statics_SendMessageToForeground( IBackgroundMediaPlayerStatics *iface, IPropertySet *value )
+ {
+-    FIXME( "iface %p, value %p stub!\n", iface, value );
+-    return E_NOTIMPL;
++    TRACE( "iface %p, value %p.\n", iface, value );
++    return send_message( &from_background, value );
+ }
+ 
+ static HRESULT WINAPI background_media_player_statics_IsMediaPlaying( IBackgroundMediaPlayerStatics *iface, boolean *value )
+ {
+-    FIXME( "iface %p, value %p stub!\n", iface, value );
+-    return E_NOTIMPL;
++    struct background_media_player_statics *impl = impl_from_IBackgroundMediaPlayerStatics( iface );
++    MediaPlayerState state = MediaPlayerState_Closed;
++    IMediaPlayer *player;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    EnterCriticalSection( &media_player_cs );
++    if ((player = impl->media_player)) IMediaPlayer_AddRef( player );
++    LeaveCriticalSection( &media_player_cs );
++    if (player)
++    {
++        IMediaPlayer_get_CurrentState( player, &state );
++        IMediaPlayer_Release( player );
++    }
++    *value = state == MediaPlayerState_Playing || state == MediaPlayerState_Buffering;
++    return S_OK;
+ }
+ 
++/* the background audio task ends: its player stops and is let go; Current makes a new one */
+ static HRESULT WINAPI background_media_player_statics_Shutdown( IBackgroundMediaPlayerStatics *iface )
+ {
+-    FIXME( "iface %p stub!\n", iface );
+-    return E_NOTIMPL;
++    struct background_media_player_statics *impl = impl_from_IBackgroundMediaPlayerStatics( iface );
++    IClosable *closable;
++    IMediaPlayer *player;
++
++    TRACE( "iface %p.\n", iface );
++    EnterCriticalSection( &media_player_cs );
++    player = impl->media_player;
++    impl->media_player = NULL;
++    LeaveCriticalSection( &media_player_cs );
++    if (!player) return S_OK;
++    IMediaPlayer_Pause( player );
++    if (SUCCEEDED(IMediaPlayer_QueryInterface( player, &IID_IClosable, (void **)&closable )))
++    {
++        IClosable_Close( closable );
++        IClosable_Release( closable );
++    }
++    IMediaPlayer_Release( player );
++    return S_OK;
+ }
+ 
++/* implements Windows.Media.Playback.IBackgroundMediaPlayerStatics */
+ static const struct IBackgroundMediaPlayerStaticsVtbl background_media_player_statics_vtbl =
+ {
+     /* IUnknown methods */
