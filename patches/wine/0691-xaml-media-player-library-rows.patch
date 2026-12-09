@@ -1,0 +1,1560 @@
+Subject: windows.ui.xaml, windows.storage.applicationdata: Media Player's music library lists its songs
+
+Media Player's library page was empty, then showed empty rows. What it needed, done as Windows does it:
+- StorageFile's RetrievePropertiesAsync gives the file's dates and attributes (System.DateModified, DateCreated,
+  DateAccessed, ItemDate, Search.GatherTime, FileAttributes): the library scan compares GatherTime with its last scan.
+- SemanticZoom shows its ZoomedInView (or ZoomedOutView, switched with Ctrl+minus / Ctrl+plus); a GroupStyle with
+  HidesIfEmpty hides the groups with no items.
+- Windows.UI.Xaml.Data.ItemIndexRange, made by apps (composable), and a list whose ItemsSource implements
+  IItemsRangeInfo is told the range of items in view after each layout (RangesChanged).
+- ListViewBase raises ChoosingItemContainer (an app hands over its own container), ChoosingGroupHeaderContainer and
+  ContainerContentChanging, and runs the callbacks registered for later phases (RegisterUpdateCallback) after layout.
+- An element made in code takes its implicit style from the resources in scope where it is in the tree, the first
+  time it is laid out; a .NET object, whose class name is an interface, is keyed by the type its DefaultStyleKey
+  names (Media Player's own ListViewItem class gets its row template).
+- A binding reads a property the app registered on its own class from such an element, and gives a Boolean to a
+  Visibility as Visible or Collapsed (the rows' error icon is hidden).
+diff --git a/dlls/windows.storage.applicationdata/storagefile.c b/dlls/windows.storage.applicationdata/storagefile.c
+--- a/dlls/windows.storage.applicationdata/storagefile.c
++++ b/dlls/windows.storage.applicationdata/storagefile.c
+@@ -990,6 +990,59 @@
+     IPropertyValueStatics_Release( statics );
+ }
+ 
++/* puts a DateTime or UInt32 in the map */
++static void map_put_value( IMap_HSTRING_IInspectable *map, const WCHAR *name, const FILETIME *time, UINT32 number )
++{
++    IPropertyValueStatics *statics;
++    IInspectable *boxed = NULL;
++    HSTRING_HEADER header;
++    HSTRING class_name, key;
++    boolean replaced;
++    HRESULT hr;
++
++    WindowsCreateStringReference( L"Windows.Foundation.PropertyValue", 32, &header, &class_name );
++    if (FAILED(RoGetActivationFactory( class_name, &IID_IPropertyValueStatics, (void **)&statics ))) return;
++    if (time)
++    {
++        DateTime date = { ((INT64)time->dwHighDateTime << 32) | time->dwLowDateTime };
++        hr = IPropertyValueStatics_CreateDateTime( statics, date, &boxed );
++    }
++    else hr = IPropertyValueStatics_CreateUInt32( statics, number, &boxed );
++    if (SUCCEEDED(hr) && SUCCEEDED(WindowsCreateString( name, wcslen( name ), &key )))
++    {
++        IMap_HSTRING_IInspectable_Insert( map, key, boxed, &replaced );
++        WindowsDeleteString( key );
++    }
++    if (boxed) IInspectable_Release( boxed );
++    IPropertyValueStatics_Release( statics );
++}
++
++/* the file system's properties of any item: its dates and attributes. GatherTime is when the indexer saw it, here
++ * its last change (written or put there), which is what Media Player compares with its last scan to see new music */
++static BOOL put_file_property( IMap_HSTRING_IInspectable *map, const WCHAR *path, const WCHAR *name )
++{
++    WIN32_FILE_ATTRIBUTE_DATA data;
++    const FILETIME *time;
++
++    if (wcsnicmp( name, L"System.Date", 11 ) && wcsicmp( name, L"System.Search.GatherTime" ) &&
++        wcsicmp( name, L"System.ItemDate" ) && wcsicmp( name, L"System.FileAttributes" ))
++        return FALSE;
++    if (!GetFileAttributesExW( path, GetFileExInfoStandard, &data )) return FALSE;
++    if (!wcsicmp( name, L"System.FileAttributes" ))
++    {
++        map_put_value( map, name, NULL, data.dwFileAttributes );
++        return TRUE;
++    }
++    if (!wcsicmp( name, L"System.DateModified" ) || !wcsicmp( name, L"System.ItemDate" )) time = &data.ftLastWriteTime;
++    else if (!wcsicmp( name, L"System.DateCreated" )) time = &data.ftCreationTime;
++    else if (!wcsicmp( name, L"System.DateAccessed" )) time = &data.ftLastAccessTime;
++    else if (!wcsicmp( name, L"System.Search.GatherTime" ))
++        time = CompareFileTime( &data.ftCreationTime, &data.ftLastWriteTime ) > 0 ? &data.ftCreationTime : &data.ftLastWriteTime;
++    else return FALSE;
++    map_put_value( map, name, time, 0 );
++    return TRUE;
++}
++
+ /* the properties asked for that are known here: the free space and capacity of the item's drive, a file's size, its
+  * media tags and stream properties (System.Title, System.Music.Artist, System.Media.Duration, ...); the others are null, as Windows does for properties an item doesn't have */
+ static HRESULT WINAPI extra_RetrievePropertiesAsync( IStorageItemExtraProperties *iface, IIterable_HSTRING *names,
+@@ -1025,6 +1078,7 @@
+         else if (!wcsicmp( str, L"System.Size" ) && !impl->folder &&
+                  GetFileAttributesExW( impl->path, GetFileExInfoStandard, &data ))
+             map_put_uint64( map, str, ((UINT64)data.nFileSizeHigh << 32) | data.nFileSizeLow );
++        else if (put_file_property( map, impl->path, str )) ;
+         else if (!impl->folder) media_properties_put( impl->path, str, map, &media );
+         /* Windows gives every property asked for, a null for those the item has none of (Media Player looks each up) */
+         if (SUCCEEDED(IMap_HSTRING_IInspectable_HasKey( map, name, &found )) && !found)
+diff --git a/dlls/windows.ui.xaml/binding.c b/dlls/windows.ui.xaml/binding.c
+--- a/dlls/windows.ui.xaml/binding.c
++++ b/dlls/windows.ui.xaml/binding.c
+@@ -996,6 +996,35 @@
+ }
+ 
+ /* object.name; referenced, or NULL */
++/* a property the app registered on its class, of an element the markup engine doesn't know as that class (a .NET
++ * object made in code names an interface as its class: Media Player's ListViewItem class with HasPlaybackError,
++ * which its row template binds); the class is the element's app class, else the type its DefaultStyleKey names */
++static IInspectable *read_app_property( struct xaml_element *element, const WCHAR *name, BOOL *found )
++{
++    IDependencyProperty *dp = NULL;
++    IDependencyObject *key;
++    IInspectable *value = NULL;
++    HSTRING type = NULL;
++    WCHAR owner[300], *comma;
++
++    owner[0] = 0;
++    if (element->app_class && element->app_class[0]) lstrcpynW( owner, element->app_class, ARRAY_SIZE(owner) );
++    else if (element->default_style_key && unbox_type_name( element->default_style_key, &type ))
++    {
++        lstrcpynW( owner, WindowsGetStringRawBuffer( type, NULL ), ARRAY_SIZE(owner) );
++        WindowsDeleteString( type );
++        if ((comma = wcschr( owner, ',' ))) *comma = 0;
++    }
++    if (!owner[0] || wcsncmp( owner, L"Windows.", 8 ) == 0) return NULL;
++    if (!(dp = dp_find_registered( owner, name ))) return NULL;
++    if (FAILED(IInspectable_QueryInterface( element->outer, &IID_IDependencyObject, (void **)&key ))) return NULL;
++    if (FAILED(IDependencyObject_GetValue( key, dp, &value ))) value = NULL;
++    IDependencyObject_Release( key );
++    TRACE( "%s.%s of %p: %p.\n", debugstr_w(owner), debugstr_w(name), element, value );
++    *found = TRUE;
++    return value;
++}
++
+ static IInspectable *read_member( IInspectable *object, const WCHAR *name, BOOL *found )
+ {
+     IInspectable *value = NULL;
+@@ -1032,6 +1061,9 @@
+         if ((value = bag_get_object( object, name ))) { IInspectable_AddRef( value ); return value; }
+         return bag_get_boxed( object, name );
+     }
++    if (element_from_object( object ) && !markup_has_value( object, name ) &&
++        (value = read_app_property( element_from_object( object ), name, found )))
++        return value;
+     if (element_from_object( object ) || bag_type_of( object )) return markup_get_value( object, name );
+     if ((prop = custom_property( object, name )))
+     {
+@@ -1120,6 +1152,18 @@
+     boolean b;
+     UINT32 n;
+ 
++    if (value && !wcscmp( property, L"Visibility" ) && SUCCEEDED(IInspectable_QueryInterface( value, &IID_IPropertyValue, (void **)&pv )))
++    {
++        /* a Boolean to Visibility, as Windows' binding engine converts it (true Visible, false Collapsed): Media
++         * Player's song rows bind their error icon's Visibility to HasPlaybackError */
++        IInspectable *visibility = NULL;
++
++        if (SUCCEEDED(IPropertyValue_get_Type( pv, &type )) && type == PropertyType_Boolean &&
++            SUCCEEDED(IPropertyValue_GetBoolean( pv, &b )))
++            box_enum( L"Windows.UI.Xaml.Visibility", b ? Visibility_Visible : Visibility_Collapsed, &visibility );
++        IPropertyValue_Release( pv );
++        if (visibility) return visibility;
++    }
+     for (n = 0; n < ARRAY_SIZE(text_properties); n++) if (!wcscmp( property, text_properties[n] )) break;
+     if (n == ARRAY_SIZE(text_properties) || !value) return NULL;
+     if (FAILED(IInspectable_QueryInterface( value, &IID_IPropertyValue, (void **)&pv ))) return NULL;
+diff --git a/dlls/windows.ui.xaml/border.c b/dlls/windows.ui.xaml/border.c
+--- a/dlls/windows.ui.xaml/border.c
++++ b/dlls/windows.ui.xaml/border.c
+@@ -223,7 +223,7 @@
+     if (value && !(child = element_from_iinspectable( (IInspectable *)value ))) return E_INVALIDARG;
+     /* a part a SplitView or TwoPaneView lays out itself until its template (WinUI's) presents it in a Border */
+     if (child && child->parent && child->parent != &impl->element && !split_view_presents( child->parent ) &&
+-        !two_pane_view_presents( child->parent ))
++        !two_pane_view_presents( child->parent ) && !semantic_zoom_presents( child->parent ))
+         return E_INVALIDARG;
+     if (value) IUIElement_AddRef( value );
+     if (old && old->parent == &impl->element) element_set_parent( old, NULL );
+diff --git a/dlls/windows.ui.xaml/classes.idl b/dlls/windows.ui.xaml/classes.idl
+--- a/dlls/windows.ui.xaml/classes.idl
++++ b/dlls/windows.ui.xaml/classes.idl
+@@ -907,6 +907,7 @@
+ }
+ 
+ namespace Windows.UI.Xaml.Data {
++    runtimeclass ItemIndexRange;
+     [activatable(Windows.Foundation.UniversalApiContract, 1.0), contract(Windows.Foundation.UniversalApiContract, 1.0)]
+     runtimeclass CollectionViewSource
+     {
+diff --git a/dlls/windows.ui.xaml/element.c b/dlls/windows.ui.xaml/element.c
+--- a/dlls/windows.ui.xaml/element.c
++++ b/dlls/windows.ui.xaml/element.c
+@@ -2764,6 +2764,8 @@
+         break;   /* what they queue waits for the next layout */
+     }
+     swapchain_raise_scale_changed();
++    items_ranges_flush();
++    list_update_callbacks_flush();
+     raise_layout_updated( changed );
+ }
+ 
+diff --git a/dlls/windows.ui.xaml/generic.c b/dlls/windows.ui.xaml/generic.c
+--- a/dlls/windows.ui.xaml/generic.c
++++ b/dlls/windows.ui.xaml/generic.c
+@@ -163,6 +163,7 @@
+         else if (!wcscmp( cls->name, L"Windows.UI.Xaml.Controls.AutoSuggestBox" )) auto_suggest_attach( element );
+         else if (!wcscmp( cls->name, L"Windows.UI.Xaml.Controls.Pivot" )) pivot_attach( element );
+         else if (!wcscmp( cls->name, L"Windows.UI.Xaml.Controls.TwoPaneView" )) two_pane_view_attach( element );
++        else if (!wcscmp( cls->name, L"Windows.UI.Xaml.Controls.SemanticZoom" )) semantic_zoom_attach( element );
+         else if (!wcscmp( cls->name, L"Windows.UI.Xaml.Controls.RichEditBox" )) rich_edit_attach( element );
+     }
+     return hr;
+@@ -371,7 +372,7 @@
+         L"Windows.UI.Xaml.Controls.MenuFlyoutItem", L"Windows.UI.Xaml.Controls.MenuFlyoutItemBase",
+         L"Windows.UI.Xaml.Controls.MenuFlyoutSeparator", L"Windows.UI.Xaml.Controls.MenuFlyoutSubItem",
+         L"Windows.UI.Xaml.Controls.ToggleMenuFlyoutItem", L"Windows.UI.Xaml.Input.KeyboardAccelerator",
+-        L"Windows.UI.Xaml.Controls.SplitView", L"Windows.UI.Xaml.Controls.TwoPaneView",
++        L"Windows.UI.Xaml.Controls.SplitView", L"Windows.UI.Xaml.Controls.TwoPaneView", L"Windows.UI.Xaml.Controls.SemanticZoom",
+         L"Windows.UI.Xaml.Controls.AutoSuggestBox",
+         L"Windows.UI.Xaml.Controls.InkCanvas", L"Windows.UI.Xaml.Controls.RichEditBox",
+         L"Windows.UI.Xaml.Controls.Pivot", L"Windows.UI.Xaml.Controls.PivotItem",
+diff --git a/dlls/windows.ui.xaml/itemrange.c b/dlls/windows.ui.xaml/itemrange.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.ui.xaml/itemrange.c
+@@ -0,0 +1,294 @@
++/*
++ * Windows.UI.Xaml.Data.ItemIndexRange, and the ranges lists report to an ItemsSource implementing IItemsRangeInfo
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++
++#include "private.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(xaml);
++
++/* the interfaces, by their layout (the headers don't declare the factory or IItemsRangeInfo) */
++static const GUID IID_IItemIndexRange_local = {0x83b834be,0x0583,0x4a26,{0x9b,0x64,0x8b,0xf4,0xa2,0xf6,0x57,0x04}};
++const GUID IID_IItemsRangeInfo_local = {0xf05f5665,0x71fd,0x45a2,{0xbe,0x13,0xa0,0x81,0xd2,0x94,0xa6,0x8d}};
++/* IVector, IVectorView, IIterable and IIterator of ItemIndexRange */
++static const GUID range_iid_vector = {0xdf5c71ac,0x057b,0x57e5,{0x9b,0x09,0x34,0xbc,0xc1,0xaa,0xd7,0x24}};
++static const GUID range_iid_view = {0xd0b26b06,0x16e8,0x5767,{0xa6,0x0b,0xee,0x3e,0x32,0xe4,0x3d,0xfb}};
++static const GUID range_iid_iterable = {0x273b8073,0x8c16,0x59c2,{0xa6,0x16,0x0a,0x53,0x44,0x83,0xc6,0x12}};
++static const GUID range_iid_iterator = {0x9c223a26,0x0c81,0x59f6,{0xa9,0x09,0xba,0x49,0x66,0xb4,0xcf,0x24}};
++
++#define VTBL( iface ) (*(void ***)(iface))
++
++/* ===== ItemIndexRange: FirstIndex, Length and LastIndex, composable (an app may derive from it) ===== */
++
++struct range
++{
++    IInspectable IInspectable_inner;
++    const void *const *range_vtbl;   /* IItemIndexRange */
++    IInspectable *outer;
++    LONG ref;
++    INT32 first;
++    UINT32 length;
++};
++
++static inline struct range *range_from_inner( IInspectable *iface )
++{
++    return CONTAINING_RECORD( iface, struct range, IInspectable_inner );
++}
++
++static inline struct range *range_from_iface( void *iface )
++{
++    return CONTAINING_RECORD( iface, struct range, range_vtbl );
++}
++
++static HRESULT WINAPI inner_QueryInterface( IInspectable *iface, REFIID iid, void **out )
++{
++    struct range *impl = range_from_inner( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ))
++        *out = &impl->IInspectable_inner;
++    else if (IsEqualGUID( iid, &IID_IItemIndexRange_local )) *out = &impl->range_vtbl;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI inner_AddRef( IInspectable *iface )
++{
++    return InterlockedIncrement( &range_from_inner( iface )->ref );
++}
++
++static ULONG WINAPI inner_Release( IInspectable *iface )
++{
++    struct range *impl = range_from_inner( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref) free( impl );
++    return ref;
++}
++
++static HRESULT WINAPI inner_GetIids( IInspectable *iface, ULONG *count, IID **iids )
++{
++    *count = 0;
++    *iids = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI inner_GetRuntimeClassName( IInspectable *iface, HSTRING *name )
++{
++    static const WCHAR class_name[] = L"Windows.UI.Xaml.Data.ItemIndexRange";
++    return WindowsCreateString( class_name, wcslen( class_name ), name );
++}
++
++static HRESULT WINAPI inner_GetTrustLevel( IInspectable *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static const IInspectableVtbl inner_vtbl =
++{
++    inner_QueryInterface, inner_AddRef, inner_Release, inner_GetIids, inner_GetRuntimeClassName, inner_GetTrustLevel,
++};
++
++static HRESULT WINAPI range_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    return IInspectable_QueryInterface( range_from_iface( iface )->outer, iid, out );
++}
++static ULONG WINAPI range_AddRef( void *iface ) { return IInspectable_AddRef( range_from_iface( iface )->outer ); }
++static ULONG WINAPI range_Release( void *iface ) { return IInspectable_Release( range_from_iface( iface )->outer ); }
++static HRESULT WINAPI range_GetIids( void *iface, ULONG *count, IID **iids )
++{
++    return IInspectable_GetIids( range_from_iface( iface )->outer, count, iids );
++}
++static HRESULT WINAPI range_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    return IInspectable_GetRuntimeClassName( range_from_iface( iface )->outer, name );
++}
++static HRESULT WINAPI range_GetTrustLevel( void *iface, TrustLevel *level )
++{
++    return IInspectable_GetTrustLevel( range_from_iface( iface )->outer, level );
++}
++
++static HRESULT WINAPI range_get_FirstIndex( void *iface, INT32 *value )
++{
++    if (!value) return E_POINTER;
++    *value = range_from_iface( iface )->first;
++    return S_OK;
++}
++
++static HRESULT WINAPI range_get_Length( void *iface, UINT32 *value )
++{
++    if (!value) return E_POINTER;
++    *value = range_from_iface( iface )->length;
++    return S_OK;
++}
++
++static HRESULT WINAPI range_get_LastIndex( void *iface, INT32 *value )
++{
++    struct range *impl = range_from_iface( iface );
++
++    if (!value) return E_POINTER;
++    *value = impl->first + (INT32)impl->length - 1;
++    return S_OK;
++}
++
++static const void *const range_vtbl[] =
++{
++    range_QueryInterface, range_AddRef, range_Release, range_GetIids, range_GetRuntimeClassName, range_GetTrustLevel,
++    range_get_FirstIndex, range_get_Length, range_get_LastIndex,
++};
++
++static HRESULT range_create( INT32 first, UINT32 length, IInspectable *outer, IInspectable **inner, IInspectable **value )
++{
++    struct range *impl;
++
++    *value = NULL;
++    if (inner) *inner = NULL;
++    if (outer && !inner) return E_INVALIDARG;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IInspectable_inner.lpVtbl = &inner_vtbl;
++    impl->range_vtbl = range_vtbl;
++    impl->ref = 1;
++    impl->outer = outer ? outer : &impl->IInspectable_inner;
++    impl->first = first;
++    impl->length = length;
++    *value = (IInspectable *)&impl->range_vtbl;
++    if (outer)
++    {
++        /* the outer object holds the inner one; the interface handed out holds the outer */
++        *inner = &impl->IInspectable_inner;
++        IInspectable_AddRef( outer );
++    }
++    return S_OK;
++}
++
++/* ===== the factory ===== */
++
++struct range_factory
++{
++    IActivationFactory IActivationFactory_iface;
++    const void *const *factory_vtbl;   /* IItemIndexRangeFactory */
++};
++
++static inline struct range_factory *factory_from_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct range_factory, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct range_factory *impl = factory_from_IActivationFactory( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++        *out = &impl->IActivationFactory_iface;
++    else if (IsEqualGUID( iid, &IID_IItemIndexRangeFactory )) *out = &impl->factory_vtbl;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    return S_OK;
++}
++
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface ) { return 2; }
++static ULONG WINAPI factory_Release( IActivationFactory *iface ) { return 1; }
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name )
++{
++    static const WCHAR class_name[] = L"Windows.UI.Xaml.Data.ItemIndexRange";
++    return WindowsCreateString( class_name, wcslen( class_name ), name );
++}
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    /* only made with its first index and length */
++    *instance = NULL;
++    return E_NOTIMPL;
++}
++
++static const IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface, factory_AddRef, factory_Release, factory_GetIids, factory_GetRuntimeClassName,
++    factory_GetTrustLevel, factory_ActivateInstance,
++};
++
++static inline struct range_factory *factory_from_iface( void *iface )
++{
++    return CONTAINING_RECORD( iface, struct range_factory, factory_vtbl );
++}
++
++static HRESULT WINAPI range_factory_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    return factory_QueryInterface( &factory_from_iface( iface )->IActivationFactory_iface, iid, out );
++}
++static ULONG WINAPI range_factory_AddRef( void *iface ) { return 2; }
++static ULONG WINAPI range_factory_Release( void *iface ) { return 1; }
++static HRESULT WINAPI range_factory_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI range_factory_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    return factory_GetRuntimeClassName( &factory_from_iface( iface )->IActivationFactory_iface, name );
++}
++static HRESULT WINAPI range_factory_GetTrustLevel( void *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI range_factory_CreateInstance( void *iface, INT32 first, UINT32 length, IInspectable *outer,
++                                                    IInspectable **inner, IInspectable **value )
++{
++    TRACE( "first %d, length %u, outer %p.\n", first, length, outer );
++    if (!value) return E_POINTER;
++    return range_create( first, length, outer, inner, value );
++}
++
++static const void *const range_factory_vtbl[] =
++{
++    range_factory_QueryInterface, range_factory_AddRef, range_factory_Release, range_factory_GetIids,
++    range_factory_GetRuntimeClassName, range_factory_GetTrustLevel, range_factory_CreateInstance,
++};
++
++static struct range_factory range_factory = { {&factory_vtbl}, range_factory_vtbl };
++IActivationFactory *item_index_range_factory = &range_factory.IActivationFactory_iface;
++
++/* ===== what a list tells its ItemsSource ===== */
++
++/* items.c: RangesChanged on an ItemsSource implementing IItemsRangeInfo (Media Player's song collection, which reads
++ * each song from its database when it comes into view): the visible items, and no tracked ones */
++void item_range_info_changed( IInspectable *range_info, INT32 first, UINT32 length )
++{
++    typedef HRESULT (WINAPI *ranges_changed_fn)( void *iface, IInspectable *visible, IInspectable *tracked );
++    static const struct vector_iids iids =
++    {
++        &range_iid_vector, &range_iid_view, &range_iid_iterable,
++        &range_iid_iterator, &IID_IItemIndexRange_local, NULL, NULL, NULL,
++    };
++    IInspectable *visible = NULL, *vector = NULL, *view = NULL;
++    HRESULT hr;
++
++    if (FAILED(range_create( first, length, NULL, NULL, &visible ))) return;
++    if (SUCCEEDED(vector_create( &iids, NULL, NULL, &vector )))
++        IInspectable_QueryInterface( vector, &range_iid_view, (void **)&view );
++    hr = ((ranges_changed_fn)VTBL( range_info )[6])( range_info, visible, view );
++    TRACE( "%p: items %d to %d, hr %#lx.\n", range_info, first, first + (INT32)length - 1, hr );
++    if (view) IInspectable_Release( view );
++    if (vector) IInspectable_Release( vector );
++    IInspectable_Release( visible );
++}
+diff --git a/dlls/windows.ui.xaml/items.c b/dlls/windows.ui.xaml/items.c
+--- a/dlls/windows.ui.xaml/items.c
++++ b/dlls/windows.ui.xaml/items.c
+@@ -81,6 +81,10 @@
+     struct source_handler *source_handler;      /* listens to an observable ItemsSource */
+     IInspectable *items;              /* our IVector<Object> */
+     IInspectable *items_source;
++    IInspectable *range_info;           /* ItemsSource's IItemsRangeInfo, told what is in view (itemrange.c) */
++    INT32 range_first;                  /* the range it was last told, -1 for none */
++    UINT32 range_length;
++    struct items_control *range_next;   /* in range_lists */
+     IObservableVector_IInspectable *observed;   /* items_source, while we listen to it */
+     EventRegistrationToken token;
+     IUnknown *notifying;                        /* items_source as an INotifyCollectionChanged or IBindableObservableVector */
+@@ -727,13 +731,28 @@
+ {
+     IInspectable *style = vector_get( impl->group_styles, 0 ), *header_template, *panel_template;
+     UINT32 g, count = collection_view_group_count( impl->items_source ), i;
++    boolean hides_if_empty = FALSE;
+ 
+     /* a GroupStyle from markup is a property bag */
+     if ((header_template = bag_get_object( style, L"HeaderTemplate" ))) IInspectable_AddRef( header_template );
+     else header_template = markup_get_value( style, L"HeaderTemplate" );
+     if ((panel_template = bag_get_object( style, L"Panel" ))) IInspectable_AddRef( panel_template );
+     else panel_template = markup_get_value( style, L"Panel" );
+-    TRACE( "%p: %u groups, header template %p, panel %p.\n", impl, count, header_template, panel_template );
++    /* GroupStyle.HidesIfEmpty: no header for a group with nothing in it (Media Player's A to Z song groups) */
++    {
++        IInspectable *boxed = bag_get_boxed( style, L"HidesIfEmpty" );
++        IPropertyValue *pv;
++
++        if (!boxed) boxed = markup_get_value( style, L"HidesIfEmpty" );
++        if (boxed && SUCCEEDED(IInspectable_QueryInterface( boxed, &IID_IPropertyValue, (void **)&pv )))
++        {
++            IPropertyValue_GetBoolean( pv, &hides_if_empty );
++            IPropertyValue_Release( pv );
++        }
++        if (boxed) IInspectable_Release( boxed );
++    }
++    TRACE( "%p: %u groups, header template %p, panel %p, hides if empty %d.\n", impl, count, header_template,
++           panel_template, hides_if_empty );
+     for (g = 0; g < count; g++)
+     {
+         IInspectable *group, *items, *stack = NULL, *header = NULL, *panel = NULL;
+@@ -743,12 +762,39 @@
+         IUIElement *ui;
+ 
+         if (!collection_view_group( impl->items_source, g, &group, &items )) continue;
++        if (hides_if_empty && !vector_size( items )) goto next;
+         if (!(stack = group_grid())) goto next;
+         IInspectable_QueryInterface( stack, &IID_IPanel, (void **)&ipanel );
+         IPanel_get_Children( ipanel, &group_children );
+         IPanel_Release( ipanel );
+ 
+-        if (header_template && (header = template_load_content( header_template )))
++        if ((header = list_choosing_group_header( &impl->element, g, group )))
++        {
++            /* ChoosingGroupHeaderContainer: the app's header container shows the group with the header template */
++            IContentControl *hcc;
++            if (SUCCEEDED(IInspectable_QueryInterface( header, &IID_IFrameworkElement, (void **)&fe )))
++            {
++                IFrameworkElement_put_DataContext( fe, group );
++                IFrameworkElement_Release( fe );
++            }
++            if (SUCCEEDED(IInspectable_QueryInterface( header, &IID_IContentControl, (void **)&hcc )))
++            {
++                IContentControl_put_Content( hcc, group );
++                IDataTemplate *dt;
++                if (header_template && SUCCEEDED(IInspectable_QueryInterface( header_template, &IID_IDataTemplate, (void **)&dt )))
++                {
++                    IContentControl_put_ContentTemplate( hcc, dt );
++                    IDataTemplate_Release( dt );
++                }
++                IContentControl_Release( hcc );
++            }
++            if (SUCCEEDED(IInspectable_QueryInterface( header, &IID_IUIElement, (void **)&ui )))
++            {
++                IVector_UIElement_Append( group_children, ui );
++                IUIElement_Release( ui );
++            }
++        }
++        else if (header_template && (header = template_load_content( header_template )))
+         {
+             if (SUCCEEDED(IInspectable_QueryInterface( header, &IID_IFrameworkElement, (void **)&fe )))
+             {
+@@ -797,6 +843,8 @@
+     if (panel_template) IInspectable_Release( panel_template );
+ }
+ 
++static void range_list_update( struct items_control *impl );
++
+ static void generate( struct items_control *impl )
+ {
+     IVector_UIElement *children;
+@@ -817,6 +865,7 @@
+     IPanel_Release( panel );
+     IVector_UIElement_Clear( children );
+ 
++    range_list_update( impl );
+     if (grouping( impl )) generate_groups( impl, children );
+     else if (!impl->items_source)
+         for (i = 0; i < vector_size( impl->items ); i++) add_item( impl, children, vector_get( impl->items, i ) );
+@@ -1121,11 +1170,90 @@
+ 
+ static void source_handler_detach( struct items_control *impl );
+ 
++/* the lists whose ItemsSource implements IItemsRangeInfo */
++static struct items_control *range_lists;
++
++static void range_list_remove( struct items_control *impl )
++{
++    struct items_control **p;
++
++    for (p = &range_lists; *p; p = &(*p)->range_next)
++        if (*p == impl) { *p = impl->range_next; break; }
++    impl->range_next = NULL;
++    if (impl->range_info) IInspectable_Release( impl->range_info );
++    impl->range_info = NULL;
++}
++
++/* after generating: whether ItemsSource wants to hear which of its items are in view */
++static void range_list_update( struct items_control *impl )
++{
++    IInspectable *info = NULL;
++
++    if (impl->items_source) IInspectable_QueryInterface( impl->items_source, &IID_IItemsRangeInfo_local, (void **)&info );
++    if (info == impl->range_info)
++    {
++        if (info) IInspectable_Release( info );
++        impl->range_first = -1;   /* told again with the next layout: its items were made again */
++        return;
++    }
++    range_list_remove( impl );
++    if (!info) return;
++    impl->range_info = info;
++    impl->range_first = -1;
++    impl->range_next = range_lists;
++    range_lists = impl;
++}
++
++/* the items at least partly in view: the first, and how many */
++static BOOL visible_range( struct items_control *impl, INT32 *first, UINT32 *length )
++{
++    const struct layout_rect *view = impl->scroll ? &impl->scroll->bounds : &impl->element.bounds;
++    INT32 i, last = -1;
++
++    *first = -1;
++    if (!impl->count || !impl->containers || view->height <= 0) return FALSE;
++    for (i = 0; i < impl->count; i++)
++    {
++        const struct layout_rect *c;
++        if (!impl->containers[i]) continue;
++        c = &impl->containers[i]->bounds;
++        if (c->height <= 0 && c->width <= 0) continue;
++        if (c->y + c->height <= view->y || c->y >= view->y + view->height) continue;
++        if (*first < 0) *first = i;
++        last = i;
++    }
++    if (*first < 0) return FALSE;
++    *length = last - *first + 1;
++    return TRUE;
++}
++
++/* element.c, after a layout pass: tell each ItemsSource what came into view, as Windows does when its list scrolls */
++void items_ranges_flush(void)
++{
++    struct items_control *impl, *next;
++    INT32 first;
++    UINT32 length;
++
++    for (impl = range_lists; impl; impl = next)
++    {
++        next = impl->range_next;
++        if (!visible_range( impl, &first, &length )) continue;
++        if (first == impl->range_first && length == impl->range_length) continue;
++        impl->range_first = first;
++        impl->range_length = length;
++        IInspectable_AddRef( impl->element.outer );
++        item_range_info_changed( impl->range_info, first, length );
++        IInspectable_Release( impl->element.outer );
++        break;   /* the app may have changed the lists: the others wait for the next layout */
++    }
++}
++
+ static void items_control_destroy( struct xaml_element *element )
+ {
+     struct items_control *impl = impl_from_element( element );
+ 
+     impl->destroying = TRUE;
++    range_list_remove( impl );
+     combo_hide_layer( impl );
+     stop_observing( impl );
+     source_handler_detach( impl );
+@@ -1935,6 +2063,7 @@
+     IDataTemplate *template = NULL;
+     IContentControl *cc;
+     IUIElement *ui = NULL, *content = NULL;
++    BOOL prepared = FALSE;
+     void *grow;
+ 
+     if (container && container->parent) container = NULL;   /* shown elsewhere */
+@@ -1944,7 +2073,10 @@
+         struct bag_entry *style = element_bag_find( &impl->element, 117 );
+         IFrameworkElement *fe;
+ 
+-        if (!(object = app_container( impl )) && FAILED(new_container( impl, &object ))) return;
++        /* ChoosingItemContainer: a container of the app's (a recycled one), perhaps made ready by it */
++        if (!(object = list_choosing_item_container( &impl->element, impl->count, item, &prepared )) &&
++            !(object = app_container( impl )) && FAILED(new_container( impl, &object ))) return;
++        if (prepared) goto have_container;
+         if (SUCCEEDED(IInspectable_QueryInterface( object, &IID_IFrameworkElement, (void **)&fe )))
+         {
+             /* a generated container's DataContext is its item, for the bindings of its ItemContainerStyle's
+@@ -1978,6 +2110,7 @@
+             }
+             IUIElement_Release( content );
+         }
++    have_container:
+         container = element_from_object( object );
+         IInspectable_QueryInterface( object, &IID_IUIElement, (void **)&ui );
+         IInspectable_Release( object );
+@@ -2009,6 +2142,7 @@
+     selector_item_set_current( container, FALSE );
+     IVector_UIElement_Append( children, ui );
+     app_container_call( impl, container, item, TRUE );
++    list_container_content_changing( &impl->element, container, impl->count - 1, item );
+ done:
+     if (ui) IUIElement_Release( ui );
+ }
+diff --git a/dlls/windows.ui.xaml/listevents.c b/dlls/windows.ui.xaml/listevents.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.ui.xaml/listevents.c
+@@ -0,0 +1,432 @@
++/*
++ * ListViewBase's container events: ChoosingItemContainer, ChoosingGroupHeaderContainer, ContainerContentChanging
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++
++#include "private.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(xaml);
++
++/* Apps that fill their lists' rows themselves (Media Player's song list) take part in making them, as on Windows:
++ * ChoosingItemContainer lets them hand over a container of their own for an item (a recycled one), and
++ * ChoosingGroupHeaderContainer one for a group's header; ContainerContentChanging tells them a container now shows
++ * its item, phase 0, and the callbacks they register for later phases (RegisterUpdateCallback) run after the
++ * layout pass, each phase in turn, as Windows runs them when the list is idle. */
++
++#define VTBL( iface ) (*(void ***)(iface))
++
++static IInspectable *list_sender( struct xaml_element *list )
++{
++    IInspectable *sender = NULL;
++
++    if (FAILED(IInspectable_QueryInterface( list->outer, &IID_IListViewBase, (void **)&sender )))
++        IInspectable_AddRef( (sender = list->outer) );
++    return sender;
++}
++
++/* the common IInspectable part of the three */
++struct args_base
++{
++    const void *const *vtbl;
++    LONG ref;
++    const GUID *iid;
++    const WCHAR *class_name;
++    void (*destroy)( struct args_base *base );
++};
++
++static HRESULT WINAPI args_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    struct args_base *base = iface;
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, base->iid ))
++    {
++        InterlockedIncrement( &base->ref );
++        *out = base;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI args_AddRef( void *iface )
++{
++    return InterlockedIncrement( &((struct args_base *)iface)->ref );
++}
++
++static ULONG WINAPI args_Release( void *iface )
++{
++    struct args_base *base = iface;
++    ULONG ref = InterlockedDecrement( &base->ref );
++
++    if (!ref) base->destroy( base );
++    return ref;
++}
++
++static HRESULT WINAPI args_GetIids( void *iface, ULONG *count, IID **iids )
++{
++    *count = 0;
++    *iids = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI args_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    const WCHAR *class_name = ((struct args_base *)iface)->class_name;
++    return WindowsCreateString( class_name, wcslen( class_name ), name );
++}
++
++static HRESULT WINAPI args_GetTrustLevel( void *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT get_object( IInspectable *object, IInspectable **value )
++{
++    if (!value) return E_POINTER;
++    if ((*value = object)) IInspectable_AddRef( object );
++    return S_OK;
++}
++
++static void set_object( IInspectable **slot, IInspectable *value )
++{
++    if (value) IInspectable_AddRef( value );
++    if (*slot) IInspectable_Release( *slot );
++    *slot = value;
++}
++
++/* ===== ContainerContentChangingEventArgs ===== */
++
++struct update_callback
++{
++    UINT32 phase;
++    IUnknown *handler;   /* TypedEventHandler<ListViewBase, ContainerContentChangingEventArgs> */
++};
++
++struct ccc_args
++{
++    struct args_base base;
++    IInspectable *container;   /* ISelectorItem */
++    IInspectable *item;
++    INT32 index;
++    UINT32 phase;
++    boolean handled;
++    struct update_callback *callbacks;
++    UINT32 callback_count;
++};
++
++static void ccc_destroy( struct args_base *base )
++{
++    struct ccc_args *args = CONTAINING_RECORD( base, struct ccc_args, base );
++    UINT32 i;
++
++    if (args->container) IInspectable_Release( args->container );
++    if (args->item) IInspectable_Release( args->item );
++    for (i = 0; i < args->callback_count; i++) IUnknown_Release( args->callbacks[i].handler );
++    free( args->callbacks );
++    free( args );
++}
++
++static struct ccc_args *ccc_from( void *iface ) { return CONTAINING_RECORD( iface, struct ccc_args, base ); }
++
++static HRESULT WINAPI ccc_get_ItemContainer( void *iface, IInspectable **value ) { return get_object( ccc_from( iface )->container, value ); }
++static HRESULT WINAPI ccc_get_InRecycleQueue( void *iface, boolean *value ) { *value = FALSE; return S_OK; }
++static HRESULT WINAPI ccc_get_ItemIndex( void *iface, INT32 *value ) { *value = ccc_from( iface )->index; return S_OK; }
++static HRESULT WINAPI ccc_get_Item( void *iface, IInspectable **value ) { return get_object( ccc_from( iface )->item, value ); }
++static HRESULT WINAPI ccc_get_Phase( void *iface, UINT32 *value ) { *value = ccc_from( iface )->phase; return S_OK; }
++static HRESULT WINAPI ccc_get_Handled( void *iface, boolean *value ) { *value = ccc_from( iface )->handled; return S_OK; }
++static HRESULT WINAPI ccc_put_Handled( void *iface, boolean value ) { ccc_from( iface )->handled = value; return S_OK; }
++
++static HRESULT register_callback( struct ccc_args *args, UINT32 phase, IUnknown *handler )
++{
++    struct update_callback *callbacks;
++
++    if (!handler) return E_INVALIDARG;
++    if (!(callbacks = realloc( args->callbacks, (args->callback_count + 1) * sizeof(*callbacks) ))) return E_OUTOFMEMORY;
++    args->callbacks = callbacks;
++    callbacks[args->callback_count].phase = phase;
++    callbacks[args->callback_count].handler = handler;
++    IUnknown_AddRef( handler );
++    args->callback_count++;
++    return S_OK;
++}
++
++static HRESULT WINAPI ccc_RegisterUpdateCallback( void *iface, IUnknown *handler )
++{
++    struct ccc_args *args = ccc_from( iface );
++    return register_callback( args, args->phase + 1, handler );
++}
++
++static HRESULT WINAPI ccc_RegisterUpdateCallbackWithPhase( void *iface, UINT32 phase, IUnknown *handler )
++{
++    return register_callback( ccc_from( iface ), phase, handler );
++}
++
++static const void *const ccc_vtbl[] =
++{
++    args_QueryInterface, args_AddRef, args_Release, args_GetIids, args_GetRuntimeClassName, args_GetTrustLevel,
++    ccc_get_ItemContainer, ccc_get_InRecycleQueue, ccc_get_ItemIndex, ccc_get_Item, ccc_get_Phase, ccc_get_Handled,
++    ccc_put_Handled, ccc_RegisterUpdateCallback, ccc_RegisterUpdateCallbackWithPhase,
++};
++
++/* the args with callbacks for a later phase, and the list each is for */
++struct pending_update
++{
++    struct ccc_args *args;
++    IInspectable *list;     /* the list's outer, referenced */
++    IInspectable *sender;
++};
++static struct pending_update *pending;
++static UINT32 pending_count, pending_size;
++
++static void queue_update( struct ccc_args *args, struct xaml_element *list )
++{
++    if (pending_count == pending_size)
++    {
++        UINT32 size = max( 16, pending_size * 2 );
++        struct pending_update *grown = realloc( pending, size * sizeof(*grown) );
++        if (!grown) return;
++        pending = grown;
++        pending_size = size;
++    }
++    args_AddRef( &args->base );
++    pending[pending_count].args = args;
++    IInspectable_AddRef( (pending[pending_count].list = list->outer) );
++    pending[pending_count].sender = list_sender( list );
++    pending_count++;
++}
++
++/* items.c: a container now shows its item */
++void list_container_content_changing( struct xaml_element *list, struct xaml_element *container, INT32 index,
++                                      IInspectable *item )
++{
++    struct ccc_args *args;
++
++    if (!element_event_listened( list, L"ContainerContentChanging", FALSE )) return;
++    if (!(args = calloc( 1, sizeof(*args) ))) return;
++    args->base.vtbl = ccc_vtbl;
++    args->base.ref = 1;
++    args->base.iid = &IID_IContainerContentChangingEventArgs;
++    args->base.class_name = L"Windows.UI.Xaml.Controls.ContainerContentChangingEventArgs";
++    args->base.destroy = ccc_destroy;
++    if (FAILED(IInspectable_QueryInterface( container->outer, &IID_ISelectorItem, (void **)&args->container )))
++        IInspectable_AddRef( (args->container = container->outer) );
++    if ((args->item = item)) IInspectable_AddRef( item );
++    args->index = index;
++    TRACE( "list %p, item %d, phase 0.\n", list, index );
++    {
++        IInspectable *sender = list_sender( list );
++        element_event_invoke_sender( list, L"ContainerContentChanging", sender, (IInspectable *)&args->base );
++        IInspectable_Release( sender );
++    }
++    if (args->callback_count) queue_update( args, list );
++    args_Release( &args->base );
++}
++
++/* element.c, after a layout pass: the registered callbacks, lowest phase first, each phase again until none are
++ * left (a callback may register one for the next phase); bounded, as a list could keep asking */
++void list_update_callbacks_flush(void)
++{
++    typedef HRESULT (WINAPI *invoke_fn)( IUnknown *iface, IInspectable *sender, IInspectable *args );
++    UINT32 round, i, j;
++
++    for (round = 0; pending_count && round < 16; round++)
++    {
++        struct pending_update *list = pending;
++        UINT32 count = pending_count;
++
++        pending = NULL;
++        pending_count = pending_size = 0;
++        for (i = 0; i < count; i++)
++        {
++            struct ccc_args *args = list[i].args;
++            struct update_callback *callbacks = args->callbacks;
++            UINT32 callback_count = args->callback_count, lowest = ~0u;
++
++            args->callbacks = NULL;
++            args->callback_count = 0;
++            for (j = 0; j < callback_count; j++) lowest = min( lowest, callbacks[j].phase );
++            for (j = 0; j < callback_count; j++)
++            {
++                if (callbacks[j].phase == lowest)
++                {
++                    args->phase = lowest;
++                    ((invoke_fn)VTBL( callbacks[j].handler )[3])( callbacks[j].handler, list[i].sender,
++                                                                  (IInspectable *)&args->base );
++                    IUnknown_Release( callbacks[j].handler );
++                }
++                else
++                {
++                    register_callback( args, callbacks[j].phase, callbacks[j].handler );
++                    IUnknown_Release( callbacks[j].handler );
++                }
++            }
++            free( callbacks );
++            if (args->callback_count)
++            {
++                /* later phases: queued again, for the next round */
++                struct xaml_element *element = element_from_object( list[i].list );
++                if (element) queue_update( args, element );
++            }
++            args_Release( &args->base );
++            IInspectable_Release( list[i].list );
++            IInspectable_Release( list[i].sender );
++        }
++        free( list );
++    }
++    if (pending_count) window_invalidate();
++}
++
++/* ===== ChoosingItemContainerEventArgs ===== */
++
++struct choosing_item_args
++{
++    struct args_base base;
++    IInspectable *item;
++    IInspectable *container;
++    INT32 index;
++    boolean prepared;
++};
++
++static void choosing_item_destroy( struct args_base *base )
++{
++    struct choosing_item_args *args = CONTAINING_RECORD( base, struct choosing_item_args, base );
++
++    if (args->item) IInspectable_Release( args->item );
++    if (args->container) IInspectable_Release( args->container );
++    free( args );
++}
++
++static struct choosing_item_args *choosing_item_from( void *iface )
++{
++    return CONTAINING_RECORD( iface, struct choosing_item_args, base );
++}
++
++static HRESULT WINAPI ci_get_ItemIndex( void *iface, INT32 *value ) { *value = choosing_item_from( iface )->index; return S_OK; }
++static HRESULT WINAPI ci_get_Item( void *iface, IInspectable **value ) { return get_object( choosing_item_from( iface )->item, value ); }
++static HRESULT WINAPI ci_get_ItemContainer( void *iface, IInspectable **value ) { return get_object( choosing_item_from( iface )->container, value ); }
++static HRESULT WINAPI ci_put_ItemContainer( void *iface, IInspectable *value )
++{
++    set_object( &choosing_item_from( iface )->container, value );
++    return S_OK;
++}
++static HRESULT WINAPI ci_get_IsContainerPrepared( void *iface, boolean *value ) { *value = choosing_item_from( iface )->prepared; return S_OK; }
++static HRESULT WINAPI ci_put_IsContainerPrepared( void *iface, boolean value ) { choosing_item_from( iface )->prepared = value; return S_OK; }
++
++static const void *const choosing_item_vtbl[] =
++{
++    args_QueryInterface, args_AddRef, args_Release, args_GetIids, args_GetRuntimeClassName, args_GetTrustLevel,
++    ci_get_ItemIndex, ci_get_Item, ci_get_ItemContainer, ci_put_ItemContainer, ci_get_IsContainerPrepared,
++    ci_put_IsContainerPrepared,
++};
++
++/* items.c: before making a container for an item, the one the app hands over, referenced, or NULL; prepared says
++ * whether the app made it ready itself */
++IInspectable *list_choosing_item_container( struct xaml_element *list, INT32 index, IInspectable *item, BOOL *prepared )
++{
++    struct choosing_item_args *args;
++    IInspectable *sender, *container = NULL;
++
++    *prepared = FALSE;
++    if (!element_event_listened( list, L"ChoosingItemContainer", FALSE )) return NULL;
++    if (!(args = calloc( 1, sizeof(*args) ))) return NULL;
++    args->base.vtbl = choosing_item_vtbl;
++    args->base.ref = 1;
++    args->base.iid = &IID_IChoosingItemContainerEventArgs;
++    args->base.class_name = L"Windows.UI.Xaml.Controls.ChoosingItemContainerEventArgs";
++    args->base.destroy = choosing_item_destroy;
++    if ((args->item = item)) IInspectable_AddRef( item );
++    args->index = index;
++    sender = list_sender( list );
++    element_event_invoke_sender( list, L"ChoosingItemContainer", sender, (IInspectable *)&args->base );
++    IInspectable_Release( sender );
++    if (args->container && element_from_object( args->container ) && !element_from_object( args->container )->parent)
++    {
++        IInspectable_AddRef( (container = args->container) );
++        *prepared = args->prepared;
++    }
++    TRACE( "list %p, item %d: container %p, prepared %d.\n", list, index, container, *prepared );
++    args_Release( &args->base );
++    return container;
++}
++
++/* ===== ChoosingGroupHeaderContainerEventArgs ===== */
++
++struct choosing_header_args
++{
++    struct args_base base;
++    IInspectable *group;
++    IInspectable *container;
++    INT32 index;
++};
++
++static void choosing_header_destroy( struct args_base *base )
++{
++    struct choosing_header_args *args = CONTAINING_RECORD( base, struct choosing_header_args, base );
++
++    if (args->group) IInspectable_Release( args->group );
++    if (args->container) IInspectable_Release( args->container );
++    free( args );
++}
++
++static struct choosing_header_args *choosing_header_from( void *iface )
++{
++    return CONTAINING_RECORD( iface, struct choosing_header_args, base );
++}
++
++static HRESULT WINAPI ch_get_GroupHeaderContainer( void *iface, IInspectable **value ) { return get_object( choosing_header_from( iface )->container, value ); }
++static HRESULT WINAPI ch_put_GroupHeaderContainer( void *iface, IInspectable *value )
++{
++    set_object( &choosing_header_from( iface )->container, value );
++    return S_OK;
++}
++static HRESULT WINAPI ch_get_GroupIndex( void *iface, INT32 *value ) { *value = choosing_header_from( iface )->index; return S_OK; }
++static HRESULT WINAPI ch_get_Group( void *iface, IInspectable **value ) { return get_object( choosing_header_from( iface )->group, value ); }
++
++static const void *const choosing_header_vtbl[] =
++{
++    args_QueryInterface, args_AddRef, args_Release, args_GetIids, args_GetRuntimeClassName, args_GetTrustLevel,
++    ch_get_GroupHeaderContainer, ch_put_GroupHeaderContainer, ch_get_GroupIndex, ch_get_Group,
++};
++
++/* items.c: before making a group's header, the container the app hands over for it, referenced, or NULL */
++IInspectable *list_choosing_group_header( struct xaml_element *list, INT32 index, IInspectable *group )
++{
++    struct choosing_header_args *args;
++    IInspectable *sender, *container = NULL;
++
++    if (!element_event_listened( list, L"ChoosingGroupHeaderContainer", FALSE )) return NULL;
++    if (!(args = calloc( 1, sizeof(*args) ))) return NULL;
++    args->base.vtbl = choosing_header_vtbl;
++    args->base.ref = 1;
++    args->base.iid = &IID_IChoosingGroupHeaderContainerEventArgs;
++    args->base.class_name = L"Windows.UI.Xaml.Controls.ChoosingGroupHeaderContainerEventArgs";
++    args->base.destroy = choosing_header_destroy;
++    if ((args->group = group)) IInspectable_AddRef( group );
++    args->index = index;
++    sender = list_sender( list );
++    element_event_invoke_sender( list, L"ChoosingGroupHeaderContainer", sender, (IInspectable *)&args->base );
++    IInspectable_Release( sender );
++    if (args->container && element_from_object( args->container ) && !element_from_object( args->container )->parent)
++        IInspectable_AddRef( (container = args->container) );
++    TRACE( "list %p, group %d: header container %p.\n", list, index, container );
++    args_Release( &args->base );
++    return container;
++}
+diff --git a/dlls/windows.ui.xaml/main.c b/dlls/windows.ui.xaml/main.c
+--- a/dlls/windows.ui.xaml/main.c
++++ b/dlls/windows.ui.xaml/main.c
+@@ -213,6 +213,8 @@
+         IActivationFactory_QueryInterface( visual_state_factory, &IID_IActivationFactory, (void **)factory );
+     if (!wcscmp( buffer, RuntimeClass_Windows_UI_Xaml_Media_VisualTreeHelper ))
+         IActivationFactory_QueryInterface( visual_tree_helper_factory, &IID_IActivationFactory, (void **)factory );
++    if (!wcscmp( buffer, L"Windows.UI.Xaml.Data.ItemIndexRange" ))
++        IActivationFactory_QueryInterface( item_index_range_factory, &IID_IActivationFactory, (void **)factory );
+     if (!wcscmp( buffer, L"Windows.UI.Xaml.Controls.ListViewPersistenceHelper" ))
+         IActivationFactory_QueryInterface( list_view_persistence_helper_factory, &IID_IActivationFactory, (void **)factory );
+     if (!wcscmp( buffer, RuntimeClass_Windows_UI_Xaml_DispatcherTimer ))
+diff --git a/dlls/windows.ui.xaml/Makefile.in b/dlls/windows.ui.xaml/Makefile.in
+--- a/dlls/windows.ui.xaml/Makefile.in
++++ b/dlls/windows.ui.xaml/Makefile.in
+@@ -56,6 +56,9 @@
+ 	ink_canvas.c \
+ 	richedit.c \
+ 	splitview.c \
++	itemrange.c \
++	listevents.c \
++	semanticzoom.c \
+ 	twopaneview.c \
+ 	items.c \
+ 	listview.c \
+diff --git a/dlls/windows.ui.xaml/private.h b/dlls/windows.ui.xaml/private.h
+--- a/dlls/windows.ui.xaml/private.h
++++ b/dlls/windows.ui.xaml/private.h
+@@ -1079,6 +1079,8 @@
+ const struct element_ops *pivot_base_ops( struct xaml_element *element );
+ void element_raise_selection_changed( struct xaml_element *element, IInspectable *removed, IInspectable *added );   /* items.c */
+ void two_pane_view_attach( struct xaml_element *element );   /* twopaneview.c */
++void semantic_zoom_attach( struct xaml_element *element );   /* semanticzoom.c */
++BOOL semantic_zoom_presents( struct xaml_element *parent );
+ BOOL split_view_presents( struct xaml_element *parent );
+ void auto_suggest_attach( struct xaml_element *element );   /* autosuggest.c */
+ const struct element_ops *auto_suggest_base_ops( struct xaml_element *element );
+@@ -1244,6 +1246,16 @@
+ BOOL items_set_padding( IInspectable *object, const Thickness *padding );   /* items.c */
+ BOOL items_get_padding( IInspectable *object, Thickness *padding );
+ BOOL items_first_visible( IInspectable *object, IInspectable **item, double *offset );   /* items.c */
++void items_ranges_flush(void);   /* items.c */
++/* listevents.c */
++void list_container_content_changing( struct xaml_element *list, struct xaml_element *container, INT32 index,
++                                      IInspectable *item );
++void list_update_callbacks_flush(void);
++IInspectable *list_choosing_item_container( struct xaml_element *list, INT32 index, IInspectable *item, BOOL *prepared );
++IInspectable *list_choosing_group_header( struct xaml_element *list, INT32 index, IInspectable *group );
++extern const GUID IID_IItemsRangeInfo_local;   /* itemrange.c */
++extern IActivationFactory *item_index_range_factory;
++void item_range_info_changed( IInspectable *range_info, INT32 first, UINT32 length );
+ INT32 items_count( IInspectable *object );
+ IInspectable *items_item_at( IInspectable *object, INT32 index );
+ BOOL items_scroll_to( IInspectable *object, IInspectable *item, double offset );
+diff --git a/dlls/windows.ui.xaml/semanticzoom.c b/dlls/windows.ui.xaml/semanticzoom.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.ui.xaml/semanticzoom.c
+@@ -0,0 +1,217 @@
++/*
++ * Windows.UI.Xaml.Controls.SemanticZoom: its two views without a template
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++
++#include "private.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(xaml);
++
++/* A SemanticZoom is the generic control with its properties (ZoomedInView, ZoomedOutView, IsZoomedInViewActive) in
++ * the markup values. Without a template of the app's it shows the active view over its whole area, as Windows' own
++ * template does: the zoomed-in view (Media Player's song list) unless IsZoomedInViewActive is false
++ * (ToggleActiveView). Both views are its children, so their names, bindings and DataContext work while hidden. */
++
++struct semantic_zoom
++{
++    struct element_ops ops;
++    const struct element_ops *base;
++    struct xaml_element *element;
++    struct xaml_element *zoomed_in, *zoomed_out;   /* parented to the control, kept by its markup values */
++};
++
++static struct semantic_zoom *zoom_from_element( struct xaml_element *element )
++{
++    return CONTAINING_RECORD( element->ops, struct semantic_zoom, ops );
++}
++
++static BOOL templated( struct semantic_zoom *zoom )
++{
++    return zoom->element->template_instance || zoom->element->template;
++}
++
++static struct xaml_element *zoom_part( struct semantic_zoom *zoom, const WCHAR *name, struct xaml_element **cache )
++{
++    IInspectable *outer = (IInspectable *)&zoom->element->IUIElement_iface, *object;
++    struct xaml_element *part = NULL;
++
++    if ((object = markup_get_generated( outer, L"SemanticZoom", name )) || (object = markup_get_value( outer, name )))
++    {
++        part = element_from_object( object );
++        IInspectable_Release( object );
++    }
++    if (part != *cache)
++    {
++        if (*cache && (*cache)->parent == zoom->element) element_set_parent( *cache, NULL );
++        *cache = part;
++    }
++    if (part && !part->parent) element_set_parent( part, zoom->element );
++    return part;
++}
++
++static BOOL zoomed_in_active( struct semantic_zoom *zoom )
++{
++    IInspectable *object = markup_get_generated( (IInspectable *)&zoom->element->IUIElement_iface, L"SemanticZoom",
++                                                 L"IsZoomedInViewActive" );
++    IPropertyValue *value;
++    boolean active = TRUE;
++
++    if (!object) return TRUE;
++    if (SUCCEEDED(IInspectable_QueryInterface( object, &IID_IPropertyValue, (void **)&value )))
++    {
++        if (FAILED(IPropertyValue_GetBoolean( value, &active ))) active = TRUE;
++        IPropertyValue_Release( value );
++    }
++    IInspectable_Release( object );
++    return active;
++}
++
++/* the view shown, and the other one */
++static struct xaml_element *zoom_views( struct semantic_zoom *zoom, struct xaml_element **hidden )
++{
++    zoom_part( zoom, L"ZoomedInView", &zoom->zoomed_in );
++    zoom_part( zoom, L"ZoomedOutView", &zoom->zoomed_out );
++    if (!zoom->zoomed_out || zoomed_in_active( zoom ))
++    {
++        *hidden = zoom->zoomed_out;
++        return zoom->zoomed_in;
++    }
++    *hidden = zoom->zoomed_in;
++    return zoom->zoomed_out;
++}
++
++static void zoom_measure( struct xaml_element *element, struct layout_context *ctx, float avail_width,
++                          float avail_height, float *width, float *height )
++{
++    struct semantic_zoom *zoom = zoom_from_element( element );
++    struct xaml_element *shown, *hidden;
++
++    *width = *height = 0;
++    if (templated( zoom ))
++    {
++        zoom->base->measure( element, ctx, avail_width, avail_height, width, height );
++        return;
++    }
++    if (!(shown = zoom_views( zoom, &hidden )) || shown->parent != element) return;
++    element_measure( shown, ctx, avail_width, avail_height );
++    *width = shown->desired_width;
++    *height = shown->desired_height;
++}
++
++static void zoom_arrange( struct xaml_element *element, struct layout_context *ctx )
++{
++    struct semantic_zoom *zoom = zoom_from_element( element );
++    const struct layout_rect *b = &element->bounds;
++    struct xaml_element *shown, *hidden;
++
++    if (templated( zoom ))
++    {
++        if (zoom->base->arrange) zoom->base->arrange( element, ctx );
++        return;
++    }
++    shown = zoom_views( zoom, &hidden );
++    if (shown && shown->parent == element) element_arrange( shown, ctx, b->x, b->y, b->width, b->height );
++    if (hidden && hidden->parent == element) element_arrange( hidden, ctx, b->x, b->y, 0, 0 );
++}
++
++static UINT32 zoom_child_count( struct xaml_element *element )
++{
++    struct semantic_zoom *zoom = zoom_from_element( element );
++    struct xaml_element *shown, *hidden;
++
++    if (templated( zoom )) return zoom->base->child_count( element );
++    shown = zoom_views( zoom, &hidden );
++    return (shown && shown->parent == element) + (hidden && hidden->parent == element);
++}
++
++static struct xaml_element *zoom_child_at( struct xaml_element *element, UINT32 index )
++{
++    struct semantic_zoom *zoom = zoom_from_element( element );
++    struct xaml_element *shown, *hidden;
++
++    if (templated( zoom )) return zoom->base->child_at( element, index );
++    /* the shown view first: hit testing and focus find it before the hidden one */
++    shown = zoom_views( zoom, &hidden );
++    if (shown && shown->parent != element) shown = NULL;
++    if (hidden && hidden->parent != element) hidden = NULL;
++    if (!index && shown) return shown;
++    return hidden;
++}
++
++static void zoom_render( struct xaml_element *element, struct layout_context *ctx )
++{
++    struct semantic_zoom *zoom = zoom_from_element( element );
++    struct xaml_element *shown, *hidden;
++
++    zoom->base->render( element, ctx );   /* its background, or its template */
++    if (templated( zoom )) return;
++    if ((shown = zoom_views( zoom, &hidden )) && shown->parent == element && shown->bounds.width > 0)
++        element_render( shown, ctx );
++}
++
++static BOOL zoom_key( struct xaml_element *element, BOOL down, WPARAM key )
++{
++    struct semantic_zoom *zoom = zoom_from_element( element );
++
++    /* Ctrl+minus zooms out to the other view, Ctrl+plus back in, as on Windows */
++    if (down && !templated( zoom ) && zoom->zoomed_out && (GetKeyState( VK_CONTROL ) & 0x8000) &&
++        (key == VK_OEM_MINUS || key == VK_SUBTRACT || key == VK_OEM_PLUS || key == VK_ADD))
++    {
++        BOOL in = key == VK_OEM_PLUS || key == VK_ADD;
++
++        if (in != zoomed_in_active( zoom )) semantic_zoom_toggle( zoom->element->outer );
++        return TRUE;
++    }
++    return zoom->base->key ? zoom->base->key( element, down, key ) : FALSE;
++}
++
++static void zoom_destroy( struct xaml_element *element )
++{
++    struct semantic_zoom *zoom = zoom_from_element( element );
++    const struct element_ops *base = zoom->base;
++
++    element->ops = base;
++    free( zoom );
++    if (base->destroy) base->destroy( element );
++}
++
++/* whether parent is a SemanticZoom laying out its own views, which a template takes over */
++BOOL semantic_zoom_presents( struct xaml_element *parent )
++{
++    return parent->ops->measure == zoom_measure;
++}
++
++/* generic.c: a new SemanticZoom */
++void semantic_zoom_attach( struct xaml_element *element )
++{
++    struct semantic_zoom *zoom;
++
++    if (!(zoom = calloc( 1, sizeof(*zoom) ))) return;
++    zoom->element = element;
++    zoom->base = element->ops;
++    zoom->ops = *element->ops;
++    zoom->ops.measure = zoom_measure;
++    zoom->ops.arrange = zoom_arrange;
++    zoom->ops.render = zoom_render;
++    zoom->ops.child_count = zoom_child_count;
++    zoom->ops.child_at = zoom_child_at;
++    zoom->ops.key = zoom_key;
++    zoom->ops.destroy = zoom_destroy;
++    element->ops = &zoom->ops;
++}
+diff --git a/dlls/windows.ui.xaml/xbf.c b/dlls/windows.ui.xaml/xbf.c
+--- a/dlls/windows.ui.xaml/xbf.c
++++ b/dlls/windows.ui.xaml/xbf.c
+@@ -6833,6 +6833,27 @@
+     IContentPresenter_Release( presenter );
+ }
+ 
++/* Windows.UI.Xaml.IDependencyObject: what a .NET object made in code names as its class */
++static BOOL is_interface_name( const WCHAR *name )
++{
++    const WCHAR *dot = wcsrchr( name, '.' );
++    return dot && dot[1] == 'I' && iswupper( dot[2] );
++}
++
++/* the type DefaultStyleKey names (a templated control's own: this.DefaultStyleKey = typeof(...)) */
++static BOOL default_key_name( struct xaml_element *element, WCHAR *key, SIZE_T len )
++{
++    HSTRING name = NULL;
++    WCHAR type[300], *comma;
++
++    if (!unbox_type_name( element->default_style_key, &name )) return FALSE;
++    lstrcpynW( type, WindowsGetStringRawBuffer( name, NULL ), ARRAY_SIZE(type) );
++    WindowsDeleteString( name );
++    if ((comma = wcschr( type, ',' ))) *comma = 0;
++    implicit_key( type, key, len );
++    return TRUE;
++}
++
+ /* the key of an element's implicit style: its own type's, an app's class (a templated control deriving from
+  * ContentControl, say) being its own type and not the class it derives from, as on Windows */
+ static void element_implicit_key( struct xaml_element *element, IInspectable *object, WCHAR *key, SIZE_T len )
+@@ -6845,8 +6866,11 @@
+         implicit_key( element->app_class, key, len );
+         return;
+     }
+-    if (object && SUCCEEDED(IInspectable_GetRuntimeClassName( object, &name )) && WindowsGetStringLen( name ))
++    if (object && SUCCEEDED(IInspectable_GetRuntimeClassName( object, &name )) && WindowsGetStringLen( name ) &&
++        !is_interface_name( WindowsGetStringRawBuffer( name, NULL ) ))
+         implicit_key( WindowsGetStringRawBuffer( name, NULL ), key, len );
++    else if (name && element->default_style_key && default_key_name( element, key, len ))
++        ;
+     else
+         implicit_key( element->class_name, key, len );
+     WindowsDeleteString( name );
+@@ -8617,6 +8641,7 @@
+     }
+     if (!style && (dictionary = style_file_dictionary( L"ms-appx:///Themes/Generic.xaml" )))
+         style = resource_dictionary_lookup( dictionary, key );
++    if (!style) TRACE( "%s: no default style %s (key %s).\n", debugstr_w(element->class_name), debugstr_w(type), debugstr_w(key) );
+     return style;
+ }
+ 
+@@ -8629,6 +8654,20 @@
+ 
+     if (element->default_style_done) return;
+     element->default_style_done = TRUE;
++    if (!element->style && !element->implicit_style_done)
++    {
++        /* made in code (an app's own ListViewItem class, handed over in ChoosingItemContainer): its implicit style
++         * is the one in scope where it is in the tree, as on Windows, its own type's */
++        element->implicit_style_done = TRUE;
++        element_implicit_key( element, element->outer, key, ARRAY_SIZE(key) );
++        if ((style = element_lookup_resource( element, key )))
++        {
++            TRACE( "implicit style %s for %s made in code.\n", debugstr_w(key + 1), debugstr_w(element->class_name) );
++            style_apply( style, element->outer );
++            element->implicit_style = style;
++        }
++        else TRACE( "no implicit style %s for %s made in code.\n", debugstr_w(key + 1), debugstr_w(element->class_name) );
++    }
+     implicit_key( element->class_name, key, ARRAY_SIZE(key) );
+     if (!(style = element_style_file_style( element )) && !(style = generic_resource_lookup( key ))) return;
+     TRACE( "default style for %s.\n", debugstr_w(element->class_name) );
+diff --git a/include/windows.ui.xaml.idl b/include/windows.ui.xaml.idl
+--- a/include/windows.ui.xaml.idl
++++ b/include/windows.ui.xaml.idl
+@@ -12200,6 +12200,7 @@
+ 
+ namespace Windows.UI.Xaml.Data {
+     interface IItemIndexRange;
++    interface IItemIndexRangeFactory;
+     runtimeclass ItemIndexRange;
+     typedef struct LoadMoreItemsResult LoadMoreItemsResult;
+ }
+@@ -13016,6 +13017,16 @@
+         [propget] HRESULT LastIndex([out, retval] INT32 *value);
+     }
+ 
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Xaml.Data.ItemIndexRange),
++        uuid(86e2c440-2e7a-4c7d-a664-e8abf07bfc7e)
++    ]
++    interface IItemIndexRangeFactory : IInspectable
++    {
++        HRESULT CreateInstance([in] INT32 firstIndex, [in] UINT32 length, [in] IInspectable *baseInterface, [out] IInspectable **innerInterface, [out, retval] Windows.UI.Xaml.Data.ItemIndexRange **value);
++    }
++
+ }
+ 
+ namespace Windows.UI.Xaml.Media.Animation {
+@@ -13278,6 +13289,7 @@
+ 
+ namespace Windows.UI.Xaml.Data {
+     [
++        composable(Windows.UI.Xaml.Data.IItemIndexRangeFactory, public, Windows.Foundation.UniversalApiContract, 1.0),
+         contract(Windows.Foundation.UniversalApiContract, 1.0)
+     ]
+     runtimeclass ItemIndexRange
