@@ -1,0 +1,2045 @@
+Subject: windows.media.playback.mediaplayer: MediaStreamSource playback
+
+Apps that decode or generate media themselves (a game's own video format,
+a synthesizer, a stream from their own server) hand the player a
+MediaStreamSource and answer its SampleRequested events with samples. It was a
+property bag whose events never fired, MediaSource.CreateFromMediaStreamSource
+failed and MediaElement.SetMediaStreamSource returned E_NOTIMPL.
+
+MediaStreamSource now lives in the media player DLL with all four interfaces,
+and is played through a Media Foundation source: media types come from the
+stream descriptors' encoding properties (PCM, float, AAC, MP3, FLAC, Opus,
+H.264, HEVC, NV12, ...), Starting is raised on start and seek, SampleRequested
+on a thread per stream (waiting for the app's deferral), a missing sample ends
+the stream, Paused and Closed are raised. MusicProperties and VideoProperties
+come from windows.storage.applicationdata, which exports their constructor.
+diff --git a/dlls/windows.media.playback.mediaplayer/Makefile.in b/dlls/windows.media.playback.mediaplayer/Makefile.in
+--- a/dlls/windows.media.playback.mediaplayer/Makefile.in
++++ b/dlls/windows.media.playback.mediaplayer/Makefile.in
+@@ -13,6 +13,7 @@
+ 	playback.c \
+ 	ranges.c \
+ 	source.c \
++	stream_source.c \
+ 	surface.c \
+ 	timed.c \
+ 	timedtext.c \
+diff --git a/dlls/windows.media.playback.mediaplayer/classes.idl b/dlls/windows.media.playback.mediaplayer/classes.idl
+--- a/dlls/windows.media.playback.mediaplayer/classes.idl
++++ b/dlls/windows.media.playback.mediaplayer/classes.idl
+@@ -40,4 +40,10 @@
+     {
+         [default] interface IInspectable;
+     }
++
++    [activatable(Windows.Foundation.UniversalApiContract, 1.0), contract(Windows.Foundation.UniversalApiContract, 1.0)]
++    runtimeclass MediaStreamSource
++    {
++        [default] interface IInspectable;
++    }
+ }
+diff --git a/dlls/windows.media.playback.mediaplayer/main.c b/dlls/windows.media.playback.mediaplayer/main.c
+--- a/dlls/windows.media.playback.mediaplayer/main.c
++++ b/dlls/windows.media.playback.mediaplayer/main.c
+@@ -1886,6 +1886,8 @@
+         IActivationFactory_QueryInterface( playback_marker_factory, &IID_IActivationFactory, (void **)factory );
+     else if (!wcscmp( buffer, L"Windows.Media.Core.MediaBinder" ))
+         IActivationFactory_QueryInterface( media_binder_factory, &IID_IActivationFactory, (void **)factory );
++    else if (!wcscmp( buffer, L"Windows.Media.Core.MediaStreamSource" ))
++        IActivationFactory_QueryInterface( stream_source_factory, &IID_IActivationFactory, (void **)factory );
+ 
+     if (*factory) return S_OK;
+     return CLASS_E_CLASSNOTAVAILABLE;
+diff --git a/dlls/windows.media.playback.mediaplayer/private.h b/dlls/windows.media.playback.mediaplayer/private.h
+--- a/dlls/windows.media.playback.mediaplayer/private.h
++++ b/dlls/windows.media.playback.mediaplayer/private.h
+@@ -139,6 +139,7 @@
+     INT32 state;                      /* MediaSourceState, under cs */
+     struct event_list state_changed;
+     IUriRuntimeClass *uri;            /* MediaSource.CreateFromUri's */
++    IInspectable *stream_source;      /* MediaSource.CreateFromMediaStreamSource's (stream_source.c) */
+ };
+ 
+ struct media_source *media_source_from_inspectable( IInspectable *object );   /* adds a reference, NULL if not ours */
+@@ -147,6 +148,10 @@
+ HRESULT media_source_create_reader( struct media_source *source, IMFSourceReader **reader );
+ void media_source_opened( struct media_source *source, INT64 duration, HRESULT hr );
+ void media_source_set_state( struct media_source *source, INT32 state );
++/* stream_source.c */
++HRESULT stream_source_create_mf( IInspectable *object, IMFMediaSource **out );
++BOOL stream_source_is_ours( IInspectable *object );
++extern IActivationFactory *stream_source_factory;
+ /* async.c */
+ HRESULT async_action_run( HRESULT (*work)( void *context ), void *context, void (*free_context)( void *context ),
+                           IAsyncAction **out );
+diff --git a/dlls/windows.media.playback.mediaplayer/source.c b/dlls/windows.media.playback.mediaplayer/source.c
+--- a/dlls/windows.media.playback.mediaplayer/source.c
++++ b/dlls/windows.media.playback.mediaplayer/source.c
+@@ -170,7 +170,7 @@
+     source_x_GetTrustLevel, source3_add_StateChanged, source3_remove_StateChanged, source3_get_State, source3_Reset,
+ };
+ 
+-/* made from a URL, a file or a stream: not from these */
++/* not made from these: AdaptiveMediaSource and MseStreamSource aren't supported */
+ static HRESULT WINAPI source4_get_null( void *iface, IInspectable **value )
+ {
+     if (!value) return E_POINTER;
+@@ -235,11 +235,21 @@
+     return async_action_run( open_source, impl, release_source, value );
+ }
+ 
++static HRESULT WINAPI source4_get_MediaStreamSource( void *iface, IInspectable **value )
++{
++    struct media_source *impl = source_from4( iface );
++
++    if (!value) return E_POINTER;
++    if ((*value = impl->stream_source)) IInspectable_AddRef( *value );
++    return S_OK;
++}
++
+ /* implements Windows.Media.Core.IMediaSource4 */
+ static const void *const source4_vtbl[] =
+ {
+     source4_QueryInterface, source4_AddRef, source4_Release, source_x_GetIids, source4_GetRuntimeClassName,
+-    source_x_GetTrustLevel, source4_get_null, source4_get_null, source4_get_null, source4_get_Uri, source4_OpenAsync,
++    source_x_GetTrustLevel, source4_get_null, source4_get_MediaStreamSource, source4_get_null, source4_get_Uri,
++    source4_OpenAsync,
+ };
+ 
+ /* not made from a BackgroundDownloader download */
+@@ -308,6 +318,7 @@
+         event_list_clear( &impl->open_completed );
+         event_list_clear( &impl->state_changed );
+         if (impl->uri) IUriRuntimeClass_Release( impl->uri );
++        if (impl->stream_source) IInspectable_Release( impl->stream_source );
+         if (impl->stream) IRandomAccessStream_Release( impl->stream );
+         if (impl->stream_reference) IRandomAccessStreamReference_Release( impl->stream_reference );
+         if (impl->live) IWineMediaPlayerVideo_Release( impl->live );
+@@ -850,6 +861,15 @@
+     media_source_set_state( source, 1 /* Opening */ );
+     if (source->binder && FAILED(hr = media_binder_bind( source ))) return hr;
+     if (FAILED(source->open_error)) return source->open_error;
++    if (source->stream_source)
++    {
++        IMFMediaSource *mf;
++
++        if (FAILED(hr = stream_source_create_mf( source->stream_source, &mf ))) return hr;
++        hr = MFCreateSourceReaderFromMediaSource( mf, NULL, reader );
++        IMFMediaSource_Release( mf );
++        return hr;
++    }
+     if (source->url)
+     {
+         TRACE( "opening %s.\n", debugstr_w( source->url ) );
+@@ -1108,9 +1128,21 @@
+ 
+ static HRESULT WINAPI statics_CreateFromMediaStreamSource( IMediaSourceStatics *iface, IInspectable *source, IMediaSource2 **value )
+ {
+-    FIXME( "iface %p, source %p, value %p: MediaStreamSource not supported.\n", iface, source, value );
+-    *value = NULL;
+-    return E_NOTIMPL;
++    struct media_source *impl;
++    HRESULT hr;
++
++    TRACE( "iface %p, source %p, value %p.\n", iface, source, value );
++    if (!source || !value) return E_POINTER;
++    if (!stream_source_is_ours( source ))
++    {
++        FIXME( "MediaStreamSource %p isn't ours.\n", source );
++        *value = NULL;
++        return E_INVALIDARG;
++    }
++    if (FAILED(hr = media_source_alloc( &impl ))) return hr;
++    IInspectable_AddRef( (impl->stream_source = source) );
++    *value = &impl->IMediaSource2_iface;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI statics_CreateFromMseStreamSource( IMediaSourceStatics *iface, IInspectable *source, IMediaSource2 **value )
+diff --git a/dlls/windows.media.playback.mediaplayer/stream_source.c b/dlls/windows.media.playback.mediaplayer/stream_source.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.media.playback.mediaplayer/stream_source.c
+@@ -0,0 +1,1620 @@
++/* Windows.Media.Core.MediaStreamSource, and the Media Foundation source that plays it
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* An app that decodes or makes its media itself (a game's video format, a stream from its own server, a synthesizer)
++ * gives a MediaStreamSource: the stream descriptors say what each stream holds (their encoding properties), and the
++ * app answers SampleRequested with a MediaStreamSample for the stream asked about, or none at its end. Starting says
++ * where playback starts (and seeks to).
++ *
++ * The player plays it through a Media Foundation source made here (IMFMediaSource and an IMFMediaStream per
++ * descriptor, their media types made from the encoding properties): the source reader asks it for samples, which
++ * raises SampleRequested on a thread of the stream's own, waits for the app's deferral if it took one, and gives
++ * the sample's bytes to the reader, which decodes them as it does a file's. */
++
++#define WIDL_using_Windows_Media_MediaProperties
++#include "private.h"
++#include "windows.media.mediaproperties.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(mediaplayer);
++
++static const GUID IID_IMediaStreamSource_ = {0x3712d543, 0x45eb, 0x4138, {0xaa, 0x62, 0xc0, 0x1e, 0x26, 0xf3, 0x84, 0x3f}};
++static const GUID IID_IMediaStreamSource2_ = {0xec55d0ad, 0x2e6a, 0x4f74, {0xad, 0xbb, 0xb5, 0x62, 0xd1, 0x53, 0x38, 0x49}};
++static const GUID IID_IMediaStreamSource3_ = {0x6a2a2746, 0x3ddd, 0x4ddf, {0xa1, 0x21, 0x94, 0x04, 0x5e, 0xcf, 0x94, 0x40}};
++static const GUID IID_IMediaStreamSource4_ = {0x1d0cfcab, 0x830d, 0x417c, {0xa3, 0xa9, 0x24, 0x54, 0xfd, 0x64, 0x15, 0xc7}};
++static const GUID IID_IMediaStreamSourceFactory_ = {0xef77e0d9, 0xd158, 0x4b7a, {0x86, 0x3f, 0x20, 0x33, 0x42, 0xfb, 0xfd, 0x41}};
++static const GUID IID_IMediaSource_marker = {0xe7bfb599, 0xa09d, 0x4c21, {0xbc, 0xdf, 0x20, 0xaf, 0x4f, 0x86, 0xb3, 0xd9}};
++static const GUID IID_IStartingEventArgs = {0xf41468f2, 0xc274, 0x4940, {0xa5, 0xbb, 0x28, 0xa5, 0x72, 0x45, 0x2f, 0xa7}};
++static const GUID IID_IStartingRequest = {0x2a9093e4, 0x35c4, 0x4b1b, {0xa7, 0x91, 0x0d, 0x99, 0xdb, 0x56, 0xdd, 0x1d}};
++static const GUID IID_IStartingRequestDeferral = {0x3f1356a5, 0x6340, 0x4dc4, {0x99, 0x10, 0x06, 0x8e, 0xd9, 0xf5, 0x98, 0xf8}};
++static const GUID IID_ISampleRequestedEventArgs = {0x10f9bb9e, 0x71c5, 0x492f, {0x84, 0x7f, 0x0d, 0xa1, 0xf3, 0x5e, 0x81, 0xf8}};
++static const GUID IID_ISampleRequest = {0x4db341a9, 0x3501, 0x4d9b, {0x83, 0xf9, 0x8f, 0x23, 0x5c, 0x82, 0x25, 0x32}};
++static const GUID IID_ISampleRequestDeferral = {0x7895cc02, 0xf982, 0x43c8, {0x9d, 0x16, 0xc6, 0x2d, 0x99, 0x93, 0x19, 0xbe}};
++static const GUID IID_IClosedEventArgs = {0xcd8c7eb2, 0x4816, 0x4e24, {0x88, 0xf0, 0x49, 0x1e, 0xf7, 0x38, 0x64, 0x06}};
++static const GUID IID_IClosedRequest = {0x907c00e9, 0x18a3, 0x4951, {0x88, 0x7a, 0x2c, 0x1e, 0xeb, 0xd5, 0xc6, 0x9e}};
++static const GUID IID_IAudioStreamDescriptor_ = {0x1e3692e4, 0x4027, 0x4847, {0xa7, 0x0b, 0xdf, 0x1d, 0x9a, 0x2a, 0x7b, 0x04}};
++static const GUID IID_IVideoStreamDescriptor_ = {0x12ee0d55, 0x9c2b, 0x4440, {0x80, 0x57, 0x2c, 0x7a, 0x90, 0xf0, 0xcb, 0xec}};
++static const GUID IID_IMediaStreamDescriptor_ = {0x80f16e6e, 0x92f7, 0x451e, {0x97, 0xd2, 0xaf, 0xd8, 0x07, 0x42, 0xda, 0x70}};
++static const GUID IID_IVideoEncodingProperties2_ = {0xf743a1ef, 0xd465, 0x4290, {0xa9, 0x4b, 0xef, 0x0f, 0x15, 0x28, 0xf8, 0xe3}};
++static const GUID IID_IMediaStreamSample_ = {0x5c8db627, 0x4b80, 0x4361, {0x98, 0x37, 0x6c, 0xb7, 0x48, 0x1a, 0xd9, 0xd6}};
++
++typedef HRESULT (WINAPI *method)( void *, ... );
++#define CALL( obj, index, ... ) ((method)(*(void ***)(obj))[index])( obj, ##__VA_ARGS__ )
++
++#define MAX_STREAMS 8
++
++enum mss_event { MSS_CLOSED, MSS_STARTING, MSS_PAUSED, MSS_SAMPLE_REQUESTED, MSS_SWITCH_STREAMS, MSS_SAMPLE_RENDERED, MSS_EVENT_COUNT };
++
++struct stream_source
++{
++    const void *const *vtbl;           /* IMediaStreamSource, identity */
++    const void *const *source2_vtbl;
++    const void *const *source3_vtbl;
++    const void *const *source4_vtbl;
++    const void *const *marker_vtbl;    /* Windows.Media.Core.IMediaSource */
++    LONG ref;
++    CRITICAL_SECTION cs;
++    struct event_list events[MSS_EVENT_COUNT];
++    IInspectable *descriptors[MAX_STREAMS];
++    UINT32 descriptor_count;
++    INT64 duration, buffer_time;
++    boolean can_seek, is_live;
++    IInspectable *protection, *thumbnail, *max_rate, *music, *video;
++    HRESULT error;                     /* NotifyError's */
++};
++
++static inline struct stream_source *mss_from( void *iface ) { return CONTAINING_RECORD( iface, struct stream_source, vtbl ); }
++static IInspectable *mss_inspectable( struct stream_source *impl ) { return (IInspectable *)&impl->vtbl; }
++
++/* ---- deferrals: Complete signals the request's event ---- */
++
++struct deferral
++{
++    const void *const *vtbl;
++    LONG ref;
++    const GUID *iid;
++    HANDLE done;
++};
++
++static struct deferral *deferral_from( void *iface ) { return CONTAINING_RECORD( iface, struct deferral, vtbl ); }
++
++static HRESULT WINAPI deferral_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    struct deferral *impl = deferral_from( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, impl->iid ))
++    {
++        InterlockedIncrement( &impl->ref );
++        *out = iface;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI deferral_AddRef( void *iface ) { return InterlockedIncrement( &deferral_from( iface )->ref ); }
++
++static ULONG WINAPI deferral_Release( void *iface )
++{
++    struct deferral *impl = deferral_from( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        CloseHandle( impl->done );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI common_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI common_GetTrustLevel( void *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++static HRESULT WINAPI deferral_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    const WCHAR *str = deferral_from( iface )->iid == &IID_IStartingRequestDeferral
++        ? L"Windows.Media.Core.MediaStreamSourceStartingRequestDeferral" : L"Windows.Media.Core.MediaStreamSourceSampleRequestDeferral";
++    return WindowsCreateString( str, wcslen( str ), name );
++}
++
++static HRESULT WINAPI deferral_Complete( void *iface )
++{
++    TRACE( "iface %p.\n", iface );
++    SetEvent( deferral_from( iface )->done );
++    return S_OK;
++}
++
++/* implements Windows.Media.Core.IMediaStreamSourceSampleRequestDeferral */
++static const void *const deferral_vtbl[] =
++{
++    deferral_QueryInterface, deferral_AddRef, deferral_Release, common_GetIids, deferral_GetRuntimeClassName,
++    common_GetTrustLevel, deferral_Complete,
++};
++
++static HRESULT deferral_create( const GUID *iid, HANDLE done, IInspectable **out )
++{
++    struct deferral *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->vtbl = deferral_vtbl;
++    impl->ref = 1;
++    impl->iid = iid;
++    DuplicateHandle( GetCurrentProcess(), done, GetCurrentProcess(), &impl->done, 0, FALSE, DUPLICATE_SAME_ACCESS );
++    *out = (IInspectable *)&impl->vtbl;
++    return S_OK;
++}
++
++/* ---- the requests: Starting's, SampleRequested's and Closed's, each with its event args ---- */
++
++struct request
++{
++    const void *const *args_vtbl;
++    const void *const *request_vtbl;
++    LONG ref;
++    const GUID *args_iid, *request_iid;
++    CRITICAL_SECTION cs;
++    HANDLE done;                       /* signalled by the deferral, if one was taken */
++    BOOL deferred;
++    IInspectable *descriptor;          /* SampleRequested: the stream asked about */
++    IInspectable *sample;              /* the app's answer */
++    BOOL has_position;                 /* Starting: where to start, and where the app says it did */
++    INT64 position, actual;
++    INT32 reason;                      /* Closed */
++};
++
++static struct request *request_from_args( void *iface ) { return CONTAINING_RECORD( iface, struct request, args_vtbl ); }
++static struct request *request_from_request( void *iface ) { return CONTAINING_RECORD( iface, struct request, request_vtbl ); }
++
++static HRESULT request_qi( struct request *impl, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, impl->args_iid ))
++        *out = &impl->args_vtbl;
++    else if (IsEqualGUID( iid, impl->request_iid ))
++        *out = &impl->request_vtbl;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    InterlockedIncrement( &impl->ref );
++    return S_OK;
++}
++
++static ULONG request_release( struct request *impl )
++{
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        if (impl->descriptor) IInspectable_Release( impl->descriptor );
++        if (impl->sample) IInspectable_Release( impl->sample );
++        CloseHandle( impl->done );
++        DeleteCriticalSection( &impl->cs );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI args_QueryInterface( void *iface, REFIID iid, void **out ) { return request_qi( request_from_args( iface ), iid, out ); }
++static ULONG WINAPI args_AddRef( void *iface ) { return InterlockedIncrement( &request_from_args( iface )->ref ); }
++static ULONG WINAPI args_Release( void *iface ) { return request_release( request_from_args( iface ) ); }
++static HRESULT WINAPI args_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    struct request *impl = request_from_args( iface );
++    const WCHAR *str = impl->args_iid == &IID_IStartingEventArgs ? L"Windows.Media.Core.MediaStreamSourceStartingEventArgs"
++                     : impl->args_iid == &IID_IClosedEventArgs ? L"Windows.Media.Core.MediaStreamSourceClosedEventArgs"
++                     : L"Windows.Media.Core.MediaStreamSourceSampleRequestedEventArgs";
++    return WindowsCreateString( str, wcslen( str ), name );
++}
++
++static HRESULT WINAPI args_get_Request( void *iface, IInspectable **value )
++{
++    struct request *impl = request_from_args( iface );
++
++    if (!value) return E_POINTER;
++    InterlockedIncrement( &impl->ref );
++    *value = (IInspectable *)&impl->request_vtbl;
++    return S_OK;
++}
++
++/* implements Windows.Media.Core.IMediaStreamSourceSampleRequestedEventArgs */
++static const void *const args_vtbl[] =
++{
++    args_QueryInterface, args_AddRef, args_Release, common_GetIids, args_GetRuntimeClassName, common_GetTrustLevel,
++    args_get_Request,
++};
++
++static HRESULT WINAPI req_QueryInterface( void *iface, REFIID iid, void **out ) { return request_qi( request_from_request( iface ), iid, out ); }
++static ULONG WINAPI req_AddRef( void *iface ) { return InterlockedIncrement( &request_from_request( iface )->ref ); }
++static ULONG WINAPI req_Release( void *iface ) { return request_release( request_from_request( iface ) ); }
++static HRESULT WINAPI req_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    struct request *impl = request_from_request( iface );
++    const WCHAR *str = impl->request_iid == &IID_IStartingRequest ? L"Windows.Media.Core.MediaStreamSourceStartingRequest"
++                     : impl->request_iid == &IID_IClosedRequest ? L"Windows.Media.Core.MediaStreamSourceClosedRequest"
++                     : L"Windows.Media.Core.MediaStreamSourceSampleRequest";
++    return WindowsCreateString( str, wcslen( str ), name );
++}
++
++static HRESULT get_deferral( struct request *impl, const GUID *iid, IInspectable **value )
++{
++    if (!value) return E_POINTER;
++    EnterCriticalSection( &impl->cs );
++    impl->deferred = TRUE;
++    LeaveCriticalSection( &impl->cs );
++    return deferral_create( iid, impl->done, value );
++}
++
++/* MediaStreamSourceSampleRequest */
++static HRESULT WINAPI sample_req_get_StreamDescriptor( void *iface, IInspectable **value )
++{
++    struct request *impl = request_from_request( iface );
++
++    if (!value) return E_POINTER;
++    if ((*value = impl->descriptor)) IInspectable_AddRef( *value );
++    return S_OK;
++}
++
++static HRESULT WINAPI sample_req_GetDeferral( void *iface, IInspectable **value )
++{
++    return get_deferral( request_from_request( iface ), &IID_ISampleRequestDeferral, value );
++}
++
++static HRESULT WINAPI sample_req_put_Sample( void *iface, IInspectable *value )
++{
++    struct request *impl = request_from_request( iface );
++    IInspectable *old;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (value) IInspectable_AddRef( value );
++    EnterCriticalSection( &impl->cs );
++    old = impl->sample;
++    impl->sample = value;
++    LeaveCriticalSection( &impl->cs );
++    if (old) IInspectable_Release( old );
++    return S_OK;
++}
++
++static HRESULT WINAPI sample_req_get_Sample( void *iface, IInspectable **value )
++{
++    struct request *impl = request_from_request( iface );
++
++    if (!value) return E_POINTER;
++    EnterCriticalSection( &impl->cs );
++    if ((*value = impl->sample)) IInspectable_AddRef( *value );
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++/* buffering progress, for a network source: the player shows none */
++static HRESULT WINAPI sample_req_ReportSampleProgress( void *iface, UINT32 progress )
++{
++    TRACE( "iface %p, progress %u.\n", iface, progress );
++    return S_OK;
++}
++
++/* implements Windows.Media.Core.IMediaStreamSourceSampleRequest */
++static const void *const sample_req_vtbl[] =
++{
++    req_QueryInterface, req_AddRef, req_Release, common_GetIids, req_GetRuntimeClassName, common_GetTrustLevel,
++    sample_req_get_StreamDescriptor, sample_req_GetDeferral, sample_req_put_Sample, sample_req_get_Sample,
++    sample_req_ReportSampleProgress,
++};
++
++/* MediaStreamSourceStartingRequest */
++static HRESULT WINAPI start_req_get_StartPosition( void *iface, IReference_TimeSpan **value )
++{
++    struct request *impl = request_from_request( iface );
++
++    if (!value) return E_POINTER;
++    *value = NULL;
++    if (!impl->has_position) return S_OK;
++    return create_reference_timespan( impl->position, value );
++}
++
++static HRESULT WINAPI start_req_GetDeferral( void *iface, IInspectable **value )
++{
++    return get_deferral( request_from_request( iface ), &IID_IStartingRequestDeferral, value );
++}
++
++static HRESULT WINAPI start_req_SetActualStartPosition( void *iface, TimeSpan position )
++{
++    struct request *impl = request_from_request( iface );
++
++    TRACE( "iface %p, position %I64d.\n", iface, position.Duration );
++    EnterCriticalSection( &impl->cs );
++    impl->actual = position.Duration;
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++/* implements Windows.Media.Core.IMediaStreamSourceStartingRequest */
++static const void *const start_req_vtbl[] =
++{
++    req_QueryInterface, req_AddRef, req_Release, common_GetIids, req_GetRuntimeClassName, common_GetTrustLevel,
++    start_req_get_StartPosition, start_req_GetDeferral, start_req_SetActualStartPosition,
++};
++
++/* MediaStreamSourceClosedRequest */
++static HRESULT WINAPI closed_req_get_Reason( void *iface, INT32 *value )
++{
++    if (!value) return E_POINTER;
++    *value = request_from_request( iface )->reason;
++    return S_OK;
++}
++
++/* implements Windows.Media.Core.IMediaStreamSourceClosedRequest */
++static const void *const closed_req_vtbl[] =
++{
++    req_QueryInterface, req_AddRef, req_Release, common_GetIids, req_GetRuntimeClassName, common_GetTrustLevel,
++    closed_req_get_Reason,
++};
++
++static struct request *request_create( const GUID *args_iid, const GUID *request_iid, const void *const *request_vtbl )
++{
++    struct request *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return NULL;
++    impl->args_vtbl = args_vtbl;
++    impl->request_vtbl = request_vtbl;
++    impl->ref = 1;
++    impl->args_iid = args_iid;
++    impl->request_iid = request_iid;
++    InitializeCriticalSection( &impl->cs );
++    impl->done = CreateEventW( NULL, TRUE, FALSE, NULL );
++    return impl;
++}
++
++/* raises the event and waits for the app's deferral, if it took one, or for abort */
++static void request_raise( struct request *impl, struct event_list *list, struct stream_source *source, HANDLE abort )
++{
++    HANDLE handles[2] = { impl->done, abort };
++    BOOL deferred;
++
++    event_list_invoke( list, mss_inspectable( source ), &impl->args_vtbl );
++    EnterCriticalSection( &impl->cs );
++    deferred = impl->deferred;
++    LeaveCriticalSection( &impl->cs );
++    if (deferred) WaitForMultipleObjects( abort ? 2 : 1, handles, FALSE, INFINITE );
++}
++
++/* ---- MediaStreamSource ---- */
++
++static HRESULT WINAPI mss_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    struct stream_source *impl = mss_from( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IMediaStreamSource_ ))
++        *out = &impl->vtbl;
++    else if (IsEqualGUID( iid, &IID_IMediaStreamSource2_ ))
++        *out = &impl->source2_vtbl;
++    else if (IsEqualGUID( iid, &IID_IMediaStreamSource3_ ))
++        *out = &impl->source3_vtbl;
++    else if (IsEqualGUID( iid, &IID_IMediaStreamSource4_ ))
++        *out = &impl->source4_vtbl;
++    else if (IsEqualGUID( iid, &IID_IMediaSource_marker ))
++        *out = &impl->marker_vtbl;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    InterlockedIncrement( &impl->ref );
++    return S_OK;
++}
++
++static ULONG WINAPI mss_AddRef( void *iface ) { return InterlockedIncrement( &mss_from( iface )->ref ); }
++
++static ULONG WINAPI mss_Release( void *iface )
++{
++    struct stream_source *impl = mss_from( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    UINT32 i;
++
++    if (!ref)
++    {
++        for (i = 0; i < MSS_EVENT_COUNT; i++) event_list_clear( &impl->events[i] );
++        for (i = 0; i < impl->descriptor_count; i++) IInspectable_Release( impl->descriptors[i] );
++        if (impl->protection) IInspectable_Release( impl->protection );
++        if (impl->thumbnail) IInspectable_Release( impl->thumbnail );
++        if (impl->max_rate) IInspectable_Release( impl->max_rate );
++        if (impl->music) IInspectable_Release( impl->music );
++        if (impl->video) IInspectable_Release( impl->video );
++        DeleteCriticalSection( &impl->cs );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI mss_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    return WindowsCreateString( L"Windows.Media.Core.MediaStreamSource", 36, name );
++}
++
++#define MSS_EVENT( name, event )                                                                                   \
++    static HRESULT WINAPI mss_add_##name( void *iface, IUnknown *handler, EventRegistrationToken *token )           \
++    {                                                                                                              \
++        TRACE( "iface %p, handler %p, token %p.\n", iface, handler, token );                                      \
++        return event_list_add( &mss_from( iface )->events[event], handler, token );                               \
++    }                                                                                                              \
++    static HRESULT WINAPI mss_remove_##name( void *iface, EventRegistrationToken token )                          \
++    {                                                                                                              \
++        return event_list_remove( &mss_from( iface )->events[event], token );                                    \
++    }
++
++MSS_EVENT( Closed, MSS_CLOSED )
++MSS_EVENT( Starting, MSS_STARTING )
++MSS_EVENT( Paused, MSS_PAUSED )
++MSS_EVENT( SampleRequested, MSS_SAMPLE_REQUESTED )
++MSS_EVENT( SwitchStreamsRequested, MSS_SWITCH_STREAMS )
++
++/* the player stops: the source's Closed event says why */
++static HRESULT WINAPI mss_NotifyError( void *iface, INT32 status )
++{
++    struct stream_source *impl = mss_from( iface );
++
++    WARN( "iface %p, status %d.\n", iface, status );
++    EnterCriticalSection( &impl->cs );
++    impl->error = E_FAIL;
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT add_descriptor( struct stream_source *impl, IInspectable *descriptor )
++{
++    IInspectable *check;
++    HRESULT hr = S_OK;
++
++    if (!descriptor) return E_POINTER;
++    if (FAILED(IInspectable_QueryInterface( descriptor, &IID_IMediaStreamDescriptor_, (void **)&check ))) return E_INVALIDARG;
++    IInspectable_Release( check );
++    EnterCriticalSection( &impl->cs );
++    if (impl->descriptor_count == MAX_STREAMS) hr = E_OUTOFMEMORY;
++    else
++    {
++        impl->descriptors[impl->descriptor_count++] = descriptor;
++        IInspectable_AddRef( descriptor );
++    }
++    LeaveCriticalSection( &impl->cs );
++    return hr;
++}
++
++static HRESULT WINAPI mss_AddStreamDescriptor( void *iface, IInspectable *descriptor )
++{
++    TRACE( "iface %p, descriptor %p.\n", iface, descriptor );
++    return add_descriptor( mss_from( iface ), descriptor );
++}
++
++static HRESULT put_object( struct stream_source *impl, IInspectable **field, IInspectable *value )
++{
++    IInspectable *old;
++
++    if (value) IInspectable_AddRef( value );
++    EnterCriticalSection( &impl->cs );
++    old = *field;
++    *field = value;
++    LeaveCriticalSection( &impl->cs );
++    if (old) IInspectable_Release( old );
++    return S_OK;
++}
++
++static HRESULT get_object( struct stream_source *impl, IInspectable **field, IInspectable **value )
++{
++    if (!value) return E_POINTER;
++    EnterCriticalSection( &impl->cs );
++    if ((*value = *field)) IInspectable_AddRef( *value );
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI mss_put_MediaProtectionManager( void *iface, IInspectable *value )
++{
++    return put_object( mss_from( iface ), &mss_from( iface )->protection, value );
++}
++
++static HRESULT WINAPI mss_get_MediaProtectionManager( void *iface, IInspectable **value )
++{
++    return get_object( mss_from( iface ), &mss_from( iface )->protection, value );
++}
++
++static HRESULT WINAPI mss_put_Duration( void *iface, TimeSpan value )
++{
++    TRACE( "iface %p, value %I64d.\n", iface, value.Duration );
++    mss_from( iface )->duration = value.Duration;
++    return S_OK;
++}
++
++static HRESULT WINAPI mss_get_Duration( void *iface, TimeSpan *value )
++{
++    value->Duration = mss_from( iface )->duration;
++    return S_OK;
++}
++
++static HRESULT WINAPI mss_put_CanSeek( void *iface, boolean value )
++{
++    mss_from( iface )->can_seek = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI mss_get_CanSeek( void *iface, boolean *value )
++{
++    *value = mss_from( iface )->can_seek;
++    return S_OK;
++}
++
++static HRESULT WINAPI mss_put_BufferTime( void *iface, TimeSpan value )
++{
++    mss_from( iface )->buffer_time = value.Duration;
++    return S_OK;
++}
++
++static HRESULT WINAPI mss_get_BufferTime( void *iface, TimeSpan *value )
++{
++    value->Duration = mss_from( iface )->buffer_time;
++    return S_OK;
++}
++
++static HRESULT WINAPI mss_SetBufferedRange( void *iface, TimeSpan start, TimeSpan end )
++{
++    TRACE( "iface %p, start %I64d, end %I64d.\n", iface, start.Duration, end.Duration );
++    return S_OK;
++}
++
++/* the app sets the title and artist on these: Windows.Storage's own objects, made empty */
++static HRESULT file_properties( struct stream_source *impl, IInspectable **field, const WCHAR *name, IInspectable **value )
++{
++    static HRESULT (WINAPI *create)( const WCHAR *, IInspectable ** );
++    IInspectable *made = NULL;
++    HMODULE module;
++
++    if (!value) return E_POINTER;
++    if (!create && (module = LoadLibraryW( L"windows.storage.applicationdata.dll" )))
++        create = (void *)GetProcAddress( module, "wine_uwp_file_properties_create" );
++    EnterCriticalSection( &impl->cs );
++    if (!*field && create && SUCCEEDED(create( name, &made ))) *field = made;
++    if ((*value = *field)) IInspectable_AddRef( *value );
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI mss_get_MusicProperties( void *iface, IInspectable **value )
++{
++    struct stream_source *impl = mss_from( iface );
++    return file_properties( impl, &impl->music, L"Windows.Storage.FileProperties.MusicProperties", value );
++}
++
++static HRESULT WINAPI mss_get_VideoProperties( void *iface, IInspectable **value )
++{
++    struct stream_source *impl = mss_from( iface );
++    return file_properties( impl, &impl->video, L"Windows.Storage.FileProperties.VideoProperties", value );
++}
++
++static HRESULT WINAPI mss_put_Thumbnail( void *iface, IInspectable *value )
++{
++    return put_object( mss_from( iface ), &mss_from( iface )->thumbnail, value );
++}
++
++static HRESULT WINAPI mss_get_Thumbnail( void *iface, IInspectable **value )
++{
++    return get_object( mss_from( iface ), &mss_from( iface )->thumbnail, value );
++}
++
++/* PlayReady keys: protected streams can't be decrypted here */
++static HRESULT WINAPI mss_AddProtectionKey( void *iface, IInspectable *descriptor, UINT32 key_size, BYTE *key,
++                                           UINT32 license_size, BYTE *license )
++{
++    FIXME( "iface %p, descriptor %p: protected streams aren't supported.\n", iface, descriptor );
++    return S_OK;
++}
++
++/* implements Windows.Media.Core.IMediaStreamSource */
++static const void *const mss_vtbl[] =
++{
++    mss_QueryInterface, mss_AddRef, mss_Release, common_GetIids, mss_GetRuntimeClassName, common_GetTrustLevel,
++    mss_add_Closed, mss_remove_Closed, mss_add_Starting, mss_remove_Starting, mss_add_Paused, mss_remove_Paused,
++    mss_add_SampleRequested, mss_remove_SampleRequested, mss_add_SwitchStreamsRequested, mss_remove_SwitchStreamsRequested,
++    mss_NotifyError, mss_AddStreamDescriptor, mss_put_MediaProtectionManager, mss_get_MediaProtectionManager,
++    mss_put_Duration, mss_get_Duration, mss_put_CanSeek, mss_get_CanSeek, mss_put_BufferTime, mss_get_BufferTime,
++    mss_SetBufferedRange, mss_get_MusicProperties, mss_get_VideoProperties, mss_put_Thumbnail, mss_get_Thumbnail,
++    mss_AddProtectionKey,
++};
++
++#define MSS_IUNKNOWN( pfx, member )                                                                                \
++    static struct stream_source *pfx##_from( void *iface ) { return CONTAINING_RECORD( iface, struct stream_source, member ); } \
++    static HRESULT WINAPI pfx##_QueryInterface( void *iface, REFIID iid, void **out )                             \
++    { return mss_QueryInterface( &pfx##_from( iface )->vtbl, iid, out ); }                                        \
++    static ULONG WINAPI pfx##_AddRef( void *iface ) { return mss_AddRef( &pfx##_from( iface )->vtbl ); }            \
++    static ULONG WINAPI pfx##_Release( void *iface ) { return mss_Release( &pfx##_from( iface )->vtbl ); }
++
++MSS_IUNKNOWN( mss2, source2_vtbl )
++MSS_IUNKNOWN( mss3, source3_vtbl )
++MSS_IUNKNOWN( mss4, source4_vtbl )
++MSS_IUNKNOWN( marker, marker_vtbl )
++
++static HRESULT WINAPI mss2_add_SampleRendered( void *iface, IUnknown *handler, EventRegistrationToken *token )
++{
++    return event_list_add( &mss2_from( iface )->events[MSS_SAMPLE_RENDERED], handler, token );
++}
++
++static HRESULT WINAPI mss2_remove_SampleRendered( void *iface, EventRegistrationToken token )
++{
++    return event_list_remove( &mss2_from( iface )->events[MSS_SAMPLE_RENDERED], token );
++}
++
++/* implements Windows.Media.Core.IMediaStreamSource2 */
++static const void *const mss2_vtbl[] =
++{
++    mss2_QueryInterface, mss2_AddRef, mss2_Release, common_GetIids, mss_GetRuntimeClassName, common_GetTrustLevel,
++    mss2_add_SampleRendered, mss2_remove_SampleRendered,
++};
++
++static HRESULT WINAPI mss3_put_MaxSupportedPlaybackRate( void *iface, IInspectable *value )
++{
++    return put_object( mss3_from( iface ), &mss3_from( iface )->max_rate, value );
++}
++
++static HRESULT WINAPI mss3_get_MaxSupportedPlaybackRate( void *iface, IInspectable **value )
++{
++    return get_object( mss3_from( iface ), &mss3_from( iface )->max_rate, value );
++}
++
++/* implements Windows.Media.Core.IMediaStreamSource3 */
++static const void *const mss3_vtbl[] =
++{
++    mss3_QueryInterface, mss3_AddRef, mss3_Release, common_GetIids, mss_GetRuntimeClassName, common_GetTrustLevel,
++    mss3_put_MaxSupportedPlaybackRate, mss3_get_MaxSupportedPlaybackRate,
++};
++
++static HRESULT WINAPI mss4_put_IsLive( void *iface, boolean value )
++{
++    mss4_from( iface )->is_live = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI mss4_get_IsLive( void *iface, boolean *value )
++{
++    *value = mss4_from( iface )->is_live;
++    return S_OK;
++}
++
++/* implements Windows.Media.Core.IMediaStreamSource4 */
++static const void *const mss4_vtbl[] =
++{
++    mss4_QueryInterface, mss4_AddRef, mss4_Release, common_GetIids, mss_GetRuntimeClassName, common_GetTrustLevel,
++    mss4_put_IsLive, mss4_get_IsLive,
++};
++
++/* implements Windows.Media.Core.IMediaSource */
++static const void *const marker_vtbl[] =
++{
++    marker_QueryInterface, marker_AddRef, marker_Release, common_GetIids, mss_GetRuntimeClassName, common_GetTrustLevel,
++};
++
++static HRESULT stream_source_create( IInspectable *first, IInspectable *second, IInspectable **out )
++{
++    struct stream_source *impl;
++    HRESULT hr = S_OK;
++    UINT32 i;
++
++    if (!out) return E_POINTER;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->vtbl = mss_vtbl;
++    impl->source2_vtbl = mss2_vtbl;
++    impl->source3_vtbl = mss3_vtbl;
++    impl->source4_vtbl = mss4_vtbl;
++    impl->marker_vtbl = marker_vtbl;
++    impl->ref = 1;
++    InitializeCriticalSection( &impl->cs );
++    for (i = 0; i < MSS_EVENT_COUNT; i++) event_list_init( &impl->events[i] );
++    impl->can_seek = FALSE;
++    impl->buffer_time = 30000000;   /* 3 seconds, as on Windows */
++    if (SUCCEEDED(hr) && first) hr = add_descriptor( impl, first );
++    if (SUCCEEDED(hr) && second) hr = add_descriptor( impl, second );
++    if (FAILED(hr))
++    {
++        mss_Release( &impl->vtbl );
++        return hr;
++    }
++    *out = mss_inspectable( impl );
++    return S_OK;
++}
++
++/* ---- its activation factory ---- */
++
++struct mss_factory
++{
++    IActivationFactory IActivationFactory_iface;
++    const void *const *factory_vtbl;
++};
++
++static HRESULT WINAPI mss_factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out );
++
++static ULONG WINAPI mss_factory_AddRef( IActivationFactory *iface ) { return 2; }
++static ULONG WINAPI mss_factory_Release( IActivationFactory *iface ) { return 1; }
++static HRESULT WINAPI mss_factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI mss_factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI mss_factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++static HRESULT WINAPI mss_factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance ) { return E_NOTIMPL; }
++
++static const IActivationFactoryVtbl mss_activation_vtbl =
++{
++    mss_factory_QueryInterface, mss_factory_AddRef, mss_factory_Release, mss_factory_GetIids,
++    mss_factory_GetRuntimeClassName, mss_factory_GetTrustLevel, mss_factory_ActivateInstance,
++};
++
++static struct mss_factory *mss_factory_from( void *iface ) { return CONTAINING_RECORD( iface, struct mss_factory, factory_vtbl ); }
++static HRESULT WINAPI msf_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    return mss_factory_QueryInterface( &mss_factory_from( iface )->IActivationFactory_iface, iid, out );
++}
++static ULONG WINAPI msf_AddRef( void *iface ) { return 2; }
++static ULONG WINAPI msf_Release( void *iface ) { return 1; }
++
++static HRESULT WINAPI msf_CreateFromDescriptor( void *iface, IInspectable *descriptor, IInspectable **value )
++{
++    TRACE( "iface %p, descriptor %p, value %p.\n", iface, descriptor, value );
++    if (!descriptor) return E_POINTER;
++    return stream_source_create( descriptor, NULL, value );
++}
++
++static HRESULT WINAPI msf_CreateFromDescriptors( void *iface, IInspectable *descriptor, IInspectable *descriptor2, IInspectable **value )
++{
++    TRACE( "iface %p, descriptors %p %p, value %p.\n", iface, descriptor, descriptor2, value );
++    if (!descriptor || !descriptor2) return E_POINTER;
++    return stream_source_create( descriptor, descriptor2, value );
++}
++
++/* implements Windows.Media.Core.IMediaStreamSourceFactory */
++static const void *const msf_vtbl[] =
++{
++    msf_QueryInterface, msf_AddRef, msf_Release, common_GetIids, common_GetIids, common_GetTrustLevel,
++    msf_CreateFromDescriptor, msf_CreateFromDescriptors,
++};
++
++static struct mss_factory mss_factory = { {&mss_activation_vtbl}, msf_vtbl };
++IActivationFactory *stream_source_factory = &mss_factory.IActivationFactory_iface;
++
++static HRESULT WINAPI mss_factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IActivationFactory ))
++        *out = &mss_factory.IActivationFactory_iface;
++    else if (IsEqualGUID( iid, &IID_IMediaStreamSourceFactory_ ))
++        *out = &mss_factory.factory_vtbl;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    return S_OK;
++}
++
++/* the MediaStreamSource an object is, with a reference; NULL if it isn't ours */
++static struct stream_source *stream_source_from( IInspectable *object )
++{
++    IInspectable *iface;
++
++    if (!object || FAILED(IInspectable_QueryInterface( object, &IID_IMediaStreamSource_, (void **)&iface ))) return NULL;
++    if (*(void **)iface != (void *)mss_vtbl)
++    {
++        IInspectable_Release( iface );
++        return NULL;
++    }
++    return mss_from( iface );
++}
++
++BOOL stream_source_is_ours( IInspectable *object )
++{
++    struct stream_source *impl = stream_source_from( object );
++
++    if (!impl) return FALSE;
++    mss_Release( &impl->vtbl );
++    return TRUE;
++}
++
++/* ---- media types from encoding properties ---- */
++
++static const struct { const WCHAR *name; const GUID *guid; } subtypes[] =
++{
++    { L"PCM", &MFAudioFormat_PCM }, { L"Float", &MFAudioFormat_Float }, { L"AAC", &MFAudioFormat_AAC },
++    { L"AACADTS", &MFAudioFormat_AAC }, { L"MP3", &MFAudioFormat_MP3 }, { L"MPEG", &MFAudioFormat_MPEG },
++    { L"WMA8", &MFAudioFormat_WMAudioV8 }, { L"WMA9", &MFAudioFormat_WMAudioV9 }, { L"FLAC", &MFAudioFormat_FLAC },
++    { L"ALAC", &MFAudioFormat_ALAC }, { L"OPUS", &MFAudioFormat_Opus }, { L"AC3", &MFAudioFormat_Dolby_AC3 },
++    { L"EAC3", &MFAudioFormat_Dolby_DDPlus },
++    { L"H264", &MFVideoFormat_H264 }, { L"H264ES", &MFVideoFormat_H264_ES }, { L"HEVC", &MFVideoFormat_HEVC },
++    { L"HEVCES", &MFVideoFormat_HEVC_ES }, { L"NV12", &MFVideoFormat_NV12 }, { L"YUY2", &MFVideoFormat_YUY2 },
++    { L"IYUV", &MFVideoFormat_IYUV }, { L"YV12", &MFVideoFormat_YV12 }, { L"RGB24", &MFVideoFormat_RGB24 },
++    { L"RGB32", &MFVideoFormat_RGB32 }, { L"ARGB32", &MFVideoFormat_ARGB32 }, { L"BGRA8", &MFVideoFormat_ARGB32 },
++    { L"MJPG", &MFVideoFormat_MJPG }, { L"MPEG1", &MFVideoFormat_MPG1 }, { L"MPEG2", &MFVideoFormat_MPEG2 },
++    { L"MPG1", &MFVideoFormat_MPG1 }, { L"WMV3", &MFVideoFormat_WMV3 }, { L"WVC1", &MFVideoFormat_WVC1 },
++    { L"VP80", &MFVideoFormat_VP80 }, { L"VP90", &MFVideoFormat_VP90 }, { L"AV1", &MFVideoFormat_AV1 },
++};
++
++static BOOL subtype_guid( HSTRING str, GUID *guid )
++{
++    const WCHAR *name = WindowsGetStringRawBuffer( str, NULL );
++    UINT32 i;
++
++    if (name[0] == '{' && SUCCEEDED(CLSIDFromString( name, guid ))) return TRUE;
++    for (i = 0; i < ARRAY_SIZE(subtypes); i++)
++        if (!wcsicmp( name, subtypes[i].name ))
++        {
++            *guid = *subtypes[i].guid;
++            return TRUE;
++        }
++    return FALSE;
++}
++
++/* an AudioSpecificConfig for AAC-LC, when the app gave none */
++static UINT32 aac_config( UINT32 rate, UINT32 channels, BYTE *out )
++{
++    static const UINT32 rates[] = {96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350};
++    UINT32 index = 4, i;
++
++    for (i = 0; i < ARRAY_SIZE(rates); i++) if (rates[i] == rate) index = i;
++    out[0] = (2 << 3) | (index >> 1);
++    out[1] = ((index & 1) << 7) | ((channels & 0xf) << 3);
++    return 2;
++}
++
++static HRESULT audio_media_type( IAudioEncodingProperties *props, IMFMediaType *type )
++{
++    IAudioEncodingPropertiesWithFormatUserData *user;
++    UINT32 rate = 0, channels = 0, bits = 0, bitrate = 0, size = 0;
++    IMediaEncodingProperties *base;
++    BYTE *data = NULL, info[12 + 64];
++    HSTRING subtype = NULL;
++    GUID guid;
++    HRESULT hr;
++
++    if (FAILED(hr = IAudioEncodingProperties_QueryInterface( props, &IID_IMediaEncodingProperties, (void **)&base ))) return hr;
++    IMediaEncodingProperties_get_Subtype( base, &subtype );
++    IMediaEncodingProperties_Release( base );
++    if (!subtype_guid( subtype, &guid ))
++    {
++        FIXME( "audio subtype %s not known.\n", debugstr_hstring( subtype ) );
++        WindowsDeleteString( subtype );
++        return MF_E_INVALIDMEDIATYPE;
++    }
++    IAudioEncodingProperties_get_SampleRate( props, &rate );
++    IAudioEncodingProperties_get_ChannelCount( props, &channels );
++    IAudioEncodingProperties_get_BitsPerSample( props, &bits );
++    IAudioEncodingProperties_get_Bitrate( props, &bitrate );
++    if (SUCCEEDED(IAudioEncodingProperties_QueryInterface( props, &IID_IAudioEncodingPropertiesWithFormatUserData, (void **)&user )))
++    {
++        IAudioEncodingPropertiesWithFormatUserData_GetFormatUserData( user, &size, &data );
++        IAudioEncodingPropertiesWithFormatUserData_Release( user );
++    }
++    TRACE( "audio %s, %u Hz, %u channels, %u bits, %u bit/s, %u bytes of format data.\n", debugstr_hstring( subtype ),
++           rate, channels, bits, bitrate, size );
++
++    IMFMediaType_SetGUID( type, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio );
++    IMFMediaType_SetGUID( type, &MF_MT_SUBTYPE, &guid );
++    if (rate) IMFMediaType_SetUINT32( type, &MF_MT_AUDIO_SAMPLES_PER_SECOND, rate );
++    if (channels) IMFMediaType_SetUINT32( type, &MF_MT_AUDIO_NUM_CHANNELS, channels );
++    if (bits) IMFMediaType_SetUINT32( type, &MF_MT_AUDIO_BITS_PER_SAMPLE, bits );
++    if (IsEqualGUID( &guid, &MFAudioFormat_PCM ) || IsEqualGUID( &guid, &MFAudioFormat_Float ))
++    {
++        IMFMediaType_SetUINT32( type, &MF_MT_AUDIO_BLOCK_ALIGNMENT, channels * bits / 8 );
++        IMFMediaType_SetUINT32( type, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, rate * channels * bits / 8 );
++        IMFMediaType_SetUINT32( type, &MF_MT_ALL_SAMPLES_INDEPENDENT, TRUE );
++    }
++    else if (bitrate) IMFMediaType_SetUINT32( type, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, bitrate / 8 );
++    if (IsEqualGUID( &guid, &MFAudioFormat_AAC ))
++    {
++        /* the user data MF's decoder takes: the HEAACWAVEINFO members after WAVEFORMATEX, then AudioSpecificConfig */
++        BOOL adts = !wcsicmp( WindowsGetStringRawBuffer( subtype, NULL ), L"AACADTS" );
++        UINT32 config;
++
++        memset( info, 0, 12 );
++        info[0] = adts ? 1 : 0;   /* wPayloadType */
++        info[2] = 0xfe;           /* wAudioProfileLevelIndication: not given */
++        if (size && size <= 64) { memcpy( info + 12, data, size ); config = size; }
++        else config = aac_config( rate, channels, info + 12 );
++        IMFMediaType_SetUINT32( type, &MF_MT_AAC_PAYLOAD_TYPE, adts ? 1 : 0 );
++        IMFMediaType_SetUINT32( type, &MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0xfe );
++        IMFMediaType_SetBlob( type, &MF_MT_USER_DATA, info, 12 + config );
++    }
++    else if (size) IMFMediaType_SetBlob( type, &MF_MT_USER_DATA, data, size );
++    CoTaskMemFree( data );
++    WindowsDeleteString( subtype );
++    return S_OK;
++}
++
++static HRESULT video_media_type( IVideoEncodingProperties *props, IMFMediaType *type )
++{
++    UINT32 width = 0, height = 0, bitrate = 0, num = 0, den = 0, size = 0;
++    IMediaEncodingProperties *base;
++    IInspectable *props2;
++    HSTRING subtype = NULL;
++    IMediaRatio *ratio;
++    BYTE *data = NULL;
++    GUID guid;
++    HRESULT hr;
++
++    if (FAILED(hr = IVideoEncodingProperties_QueryInterface( props, &IID_IMediaEncodingProperties, (void **)&base ))) return hr;
++    IMediaEncodingProperties_get_Subtype( base, &subtype );
++    IMediaEncodingProperties_Release( base );
++    if (!subtype_guid( subtype, &guid ))
++    {
++        FIXME( "video subtype %s not known.\n", debugstr_hstring( subtype ) );
++        WindowsDeleteString( subtype );
++        return MF_E_INVALIDMEDIATYPE;
++    }
++    IVideoEncodingProperties_get_Width( props, &width );
++    IVideoEncodingProperties_get_Height( props, &height );
++    IVideoEncodingProperties_get_Bitrate( props, &bitrate );
++    IMFMediaType_SetGUID( type, &MF_MT_MAJOR_TYPE, &MFMediaType_Video );
++    IMFMediaType_SetGUID( type, &MF_MT_SUBTYPE, &guid );
++    if (width && height) IMFMediaType_SetUINT64( type, &MF_MT_FRAME_SIZE, ((UINT64)width << 32) | height );
++    if (SUCCEEDED(IVideoEncodingProperties_get_FrameRate( props, &ratio )) && ratio)
++    {
++        IMediaRatio_get_Numerator( ratio, &num );
++        IMediaRatio_get_Denominator( ratio, &den );
++        IMediaRatio_Release( ratio );
++        if (num && den) IMFMediaType_SetUINT64( type, &MF_MT_FRAME_RATE, ((UINT64)num << 32) | den );
++    }
++    if (SUCCEEDED(IVideoEncodingProperties_get_PixelAspectRatio( props, &ratio )) && ratio)
++    {
++        UINT32 pn = 0, pd = 0;
++        IMediaRatio_get_Numerator( ratio, &pn );
++        IMediaRatio_get_Denominator( ratio, &pd );
++        IMediaRatio_Release( ratio );
++        if (pn && pd) IMFMediaType_SetUINT64( type, &MF_MT_PIXEL_ASPECT_RATIO, ((UINT64)pn << 32) | pd );
++    }
++    if (bitrate) IMFMediaType_SetUINT32( type, &MF_MT_AVG_BITRATE, bitrate );
++    IMFMediaType_SetUINT32( type, &MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive );
++    if (SUCCEEDED(IVideoEncodingProperties_QueryInterface( props, &IID_IVideoEncodingProperties2_, (void **)&props2 )))
++    {
++        CALL( props2, 7, &size, &data );   /* GetFormatUserData */
++        IInspectable_Release( props2 );
++    }
++    /* H.264's sequence and picture parameter sets, given as format data */
++    if (size) IMFMediaType_SetBlob( type, &MF_MT_MPEG_SEQUENCE_HEADER, data, size );
++    TRACE( "video %s, %ux%u, %u/%u fps, %u bytes of format data.\n", debugstr_hstring( subtype ), width, height, num, den, size );
++    CoTaskMemFree( data );
++    WindowsDeleteString( subtype );
++    return S_OK;
++}
++
++static HRESULT descriptor_media_type( IInspectable *descriptor, IMFMediaType **out )
++{
++    IInspectable *iface, *props = NULL;
++    IAudioEncodingProperties *audio;
++    IVideoEncodingProperties *video;
++    HRESULT hr = MF_E_INVALIDMEDIATYPE;
++
++    if (FAILED(hr = MFCreateMediaType( out ))) return hr;
++    hr = MF_E_INVALIDMEDIATYPE;
++    if (SUCCEEDED(IInspectable_QueryInterface( descriptor, &IID_IAudioStreamDescriptor_, (void **)&iface )))
++    {
++        if (SUCCEEDED(CALL( iface, 6, &props )) && props &&
++            SUCCEEDED(IInspectable_QueryInterface( props, &IID_IAudioEncodingProperties, (void **)&audio )))
++        {
++            hr = audio_media_type( audio, *out );
++            IAudioEncodingProperties_Release( audio );
++        }
++        IInspectable_Release( iface );
++    }
++    else if (SUCCEEDED(IInspectable_QueryInterface( descriptor, &IID_IVideoStreamDescriptor_, (void **)&iface )))
++    {
++        if (SUCCEEDED(CALL( iface, 6, &props )) && props &&
++            SUCCEEDED(IInspectable_QueryInterface( props, &IID_IVideoEncodingProperties, (void **)&video )))
++        {
++            hr = video_media_type( video, *out );
++            IVideoEncodingProperties_Release( video );
++        }
++        IInspectable_Release( iface );
++    }
++    else FIXME( "descriptor %p is neither audio nor video.\n", descriptor );
++    if (props) IInspectable_Release( props );
++    if (FAILED(hr))
++    {
++        IMFMediaType_Release( *out );
++        *out = NULL;
++    }
++    return hr;
++}
++
++/* ---- the Media Foundation source ---- */
++
++struct mf_stream
++{
++    IMFMediaStream IMFMediaStream_iface;
++    LONG ref;
++    struct mf_source *source;          /* not a reference: the source outlives its streams' use */
++    IMFMediaEventQueue *queue;
++    IMFStreamDescriptor *descriptor;
++    IInspectable *app_descriptor;
++    DWORD id;
++    BOOL active, ended;
++    /* the requests not yet answered, served in order by the stream's thread */
++    CRITICAL_SECTION cs;
++    CONDITION_VARIABLE wake;
++    IUnknown *tokens[64];
++    UINT32 pending;
++    BOOL quit;
++    HANDLE thread;
++};
++
++struct mf_source
++{
++    IMFMediaSource IMFMediaSource_iface;
++    LONG ref;
++    CRITICAL_SECTION cs;
++    IMFMediaEventQueue *queue;
++    IMFPresentationDescriptor *pd;
++    struct stream_source *app;         /* a reference */
++    struct mf_stream *streams[MAX_STREAMS];
++    UINT32 stream_count;
++    enum { SOURCE_STOPPED, SOURCE_STARTED, SOURCE_PAUSED, SOURCE_SHUTDOWN } state;
++    HANDLE abort;                      /* set on shutdown: stops the waits for the app */
++};
++
++static inline struct mf_stream *impl_from_IMFMediaStream( IMFMediaStream *iface )
++{
++    return CONTAINING_RECORD( iface, struct mf_stream, IMFMediaStream_iface );
++}
++
++static inline struct mf_source *impl_from_IMFMediaSource( IMFMediaSource *iface )
++{
++    return CONTAINING_RECORD( iface, struct mf_source, IMFMediaSource_iface );
++}
++
++/* a MediaStreamSample's data as an IMFSample */
++static HRESULT convert_sample( IInspectable *app_sample, IMFSample **out )
++{
++    IBufferByteAccess *access;
++    IMFMediaBuffer *buffer;
++    TimeSpan time = {0}, duration = {0};
++    boolean key = FALSE, discontinuous = FALSE;
++    IInspectable *sample;
++    IBuffer *data = NULL;
++    UINT32 length = 0;
++    BYTE *src, *dst;
++    HRESULT hr;
++
++    if (FAILED(hr = IInspectable_QueryInterface( app_sample, &IID_IMediaStreamSample_, (void **)&sample ))) return hr;
++    CALL( sample, 8, &data );            /* Buffer */
++    CALL( sample, 9, &time );            /* Timestamp */
++    CALL( sample, 15, &duration );       /* Duration */
++    CALL( sample, 17, &key );            /* KeyFrame */
++    CALL( sample, 19, &discontinuous );  /* Discontinuous */
++    IInspectable_Release( sample );
++    if (!data)
++    {
++        FIXME( "sample %p has no buffer: Direct3D surface samples aren't supported.\n", app_sample );
++        return E_NOTIMPL;
++    }
++    IBuffer_get_Length( data, &length );
++    if (SUCCEEDED(hr = IBuffer_QueryInterface( data, &IID_IBufferByteAccess, (void **)&access )))
++    {
++        if (SUCCEEDED(hr = IBufferByteAccess_Buffer( access, &src )) &&
++            SUCCEEDED(hr = MFCreateMemoryBuffer( max( length, 1 ), &buffer )))
++        {
++            if (SUCCEEDED(hr = IMFMediaBuffer_Lock( buffer, &dst, NULL, NULL )))
++            {
++                memcpy( dst, src, length );
++                IMFMediaBuffer_Unlock( buffer );
++                IMFMediaBuffer_SetCurrentLength( buffer, length );
++            }
++            if (SUCCEEDED(hr) && SUCCEEDED(hr = MFCreateSample( out )))
++            {
++                IMFSample_AddBuffer( *out, buffer );
++                IMFSample_SetSampleTime( *out, time.Duration );
++                if (duration.Duration) IMFSample_SetSampleDuration( *out, duration.Duration );
++                if (key) IMFSample_SetUINT32( *out, &MFSampleExtension_CleanPoint, TRUE );
++                if (discontinuous) IMFSample_SetUINT32( *out, &MFSampleExtension_Discontinuity, TRUE );
++            }
++            IMFMediaBuffer_Release( buffer );
++        }
++        IBufferByteAccess_Release( access );
++    }
++    IBuffer_Release( data );
++    return hr;
++}
++
++static void check_end_of_presentation( struct mf_source *source )
++{
++    BOOL ended = TRUE;
++    UINT32 i;
++
++    EnterCriticalSection( &source->cs );
++    for (i = 0; i < source->stream_count; i++)
++        if (source->streams[i]->active && !source->streams[i]->ended) ended = FALSE;
++    LeaveCriticalSection( &source->cs );
++    if (ended) IMFMediaEventQueue_QueueEventParamVar( source->queue, MEEndOfPresentation, &GUID_NULL, S_OK, NULL );
++}
++
++/* one request: SampleRequested raised, the sample (or the stream's end) given to the reader */
++static void serve_request( struct mf_stream *stream, IUnknown *token )
++{
++    struct mf_source *source = stream->source;
++    struct request *request;
++    IMFSample *sample = NULL;
++    IInspectable *app_sample;
++    HRESULT hr;
++
++    if (!(request = request_create( &IID_ISampleRequestedEventArgs, &IID_ISampleRequest, sample_req_vtbl ))) return;
++    IInspectable_AddRef( (request->descriptor = stream->app_descriptor) );
++    request_raise( request, &source->app->events[MSS_SAMPLE_REQUESTED], source->app, source->abort );
++    EnterCriticalSection( &request->cs );
++    if ((app_sample = request->sample)) IInspectable_AddRef( app_sample );
++    LeaveCriticalSection( &request->cs );
++    request_release( request );
++    if (WaitForSingleObject( source->abort, 0 ) == WAIT_OBJECT_0)
++    {
++        if (app_sample) IInspectable_Release( app_sample );
++        return;
++    }
++
++    if (!app_sample)
++    {
++        TRACE( "stream %lu ended.\n", stream->id );
++        stream->ended = TRUE;
++        IMFMediaEventQueue_QueueEventParamVar( stream->queue, MEEndOfStream, &GUID_NULL, S_OK, NULL );
++        check_end_of_presentation( source );
++        return;
++    }
++    hr = convert_sample( app_sample, &sample );
++    IInspectable_Release( app_sample );
++    if (FAILED(hr))
++    {
++        IMFMediaEventQueue_QueueEventParamVar( stream->queue, MEError, &GUID_NULL, hr, NULL );
++        return;
++    }
++    if (token) IMFSample_SetUnknown( sample, &MFSampleExtension_Token, token );
++    IMFMediaEventQueue_QueueEventParamUnk( stream->queue, MEMediaSample, &GUID_NULL, S_OK, (IUnknown *)sample );
++    IMFSample_Release( sample );
++}
++
++static DWORD CALLBACK stream_thread( void *arg )
++{
++    struct mf_stream *stream = arg;
++    IUnknown *token;
++    UINT32 i;
++
++    SetThreadDescription( GetCurrentThread(), L"wine_mss_stream" );
++    for (;;)
++    {
++        EnterCriticalSection( &stream->cs );
++        while (!stream->pending && !stream->quit) SleepConditionVariableCS( &stream->wake, &stream->cs, INFINITE );
++        if (stream->quit)
++        {
++            LeaveCriticalSection( &stream->cs );
++            break;
++        }
++        token = stream->tokens[0];
++        for (i = 1; i < stream->pending; i++) stream->tokens[i - 1] = stream->tokens[i];
++        stream->pending--;
++        LeaveCriticalSection( &stream->cs );
++        serve_request( stream, token );
++        if (token) IUnknown_Release( token );
++    }
++    return 0;
++}
++
++static HRESULT WINAPI stream_QueryInterface( IMFMediaStream *iface, REFIID iid, void **out )
++{
++    struct mf_stream *impl = impl_from_IMFMediaStream( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IMFMediaEventGenerator ) || IsEqualGUID( iid, &IID_IMFMediaStream ))
++    {
++        *out = &impl->IMFMediaStream_iface;
++        IMFMediaStream_AddRef( iface );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI stream_AddRef( IMFMediaStream *iface )
++{
++    return InterlockedIncrement( &impl_from_IMFMediaStream( iface )->ref );
++}
++
++static ULONG WINAPI stream_Release( IMFMediaStream *iface )
++{
++    struct mf_stream *impl = impl_from_IMFMediaStream( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    UINT32 i;
++
++    if (!ref)
++    {
++        for (i = 0; i < impl->pending; i++) if (impl->tokens[i]) IUnknown_Release( impl->tokens[i] );
++        IMFMediaEventQueue_Release( impl->queue );
++        IMFStreamDescriptor_Release( impl->descriptor );
++        IInspectable_Release( impl->app_descriptor );
++        DeleteCriticalSection( &impl->cs );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI stream_GetEvent( IMFMediaStream *iface, DWORD flags, IMFMediaEvent **event )
++{
++    return IMFMediaEventQueue_GetEvent( impl_from_IMFMediaStream( iface )->queue, flags, event );
++}
++
++static HRESULT WINAPI stream_BeginGetEvent( IMFMediaStream *iface, IMFAsyncCallback *callback, IUnknown *state )
++{
++    return IMFMediaEventQueue_BeginGetEvent( impl_from_IMFMediaStream( iface )->queue, callback, state );
++}
++
++static HRESULT WINAPI stream_EndGetEvent( IMFMediaStream *iface, IMFAsyncResult *result, IMFMediaEvent **event )
++{
++    return IMFMediaEventQueue_EndGetEvent( impl_from_IMFMediaStream( iface )->queue, result, event );
++}
++
++static HRESULT WINAPI stream_QueueEvent( IMFMediaStream *iface, MediaEventType type, REFGUID ext, HRESULT hr, const PROPVARIANT *value )
++{
++    return IMFMediaEventQueue_QueueEventParamVar( impl_from_IMFMediaStream( iface )->queue, type, ext, hr, value );
++}
++
++static HRESULT WINAPI stream_GetMediaSource( IMFMediaStream *iface, IMFMediaSource **source )
++{
++    struct mf_stream *impl = impl_from_IMFMediaStream( iface );
++
++    if (impl->source->state == SOURCE_SHUTDOWN) return MF_E_SHUTDOWN;
++    IMFMediaSource_AddRef( (*source = &impl->source->IMFMediaSource_iface) );
++    return S_OK;
++}
++
++static HRESULT WINAPI stream_GetStreamDescriptor( IMFMediaStream *iface, IMFStreamDescriptor **descriptor )
++{
++    struct mf_stream *impl = impl_from_IMFMediaStream( iface );
++
++    if (impl->source->state == SOURCE_SHUTDOWN) return MF_E_SHUTDOWN;
++    IMFStreamDescriptor_AddRef( (*descriptor = impl->descriptor) );
++    return S_OK;
++}
++
++static HRESULT WINAPI stream_RequestSample( IMFMediaStream *iface, IUnknown *token )
++{
++    struct mf_stream *impl = impl_from_IMFMediaStream( iface );
++    HRESULT hr = S_OK;
++
++    TRACE( "iface %p, token %p.\n", iface, token );
++    if (impl->source->state == SOURCE_SHUTDOWN) return MF_E_SHUTDOWN;
++    if (impl->source->state == SOURCE_STOPPED || !impl->active) return MF_E_INVALIDREQUEST;
++    if (impl->ended) return MF_E_END_OF_STREAM;
++    EnterCriticalSection( &impl->cs );
++    if (impl->pending == ARRAY_SIZE(impl->tokens)) hr = MF_E_SAMPLEALLOCATOR_EMPTY;
++    else
++    {
++        if (token) IUnknown_AddRef( token );
++        impl->tokens[impl->pending++] = token;
++        WakeConditionVariable( &impl->wake );
++    }
++    LeaveCriticalSection( &impl->cs );
++    return hr;
++}
++
++static const IMFMediaStreamVtbl stream_vtbl =
++{
++    stream_QueryInterface, stream_AddRef, stream_Release, stream_GetEvent, stream_BeginGetEvent, stream_EndGetEvent,
++    stream_QueueEvent, stream_GetMediaSource, stream_GetStreamDescriptor, stream_RequestSample,
++};
++
++static void stream_stop_thread( struct mf_stream *stream )
++{
++    if (!stream->thread) return;
++    EnterCriticalSection( &stream->cs );
++    stream->quit = TRUE;
++    WakeConditionVariable( &stream->wake );
++    LeaveCriticalSection( &stream->cs );
++    WaitForSingleObject( stream->thread, INFINITE );
++    CloseHandle( stream->thread );
++    stream->thread = NULL;
++}
++
++static HRESULT WINAPI source_QueryInterface( IMFMediaSource *iface, REFIID iid, void **out )
++{
++    struct mf_source *impl = impl_from_IMFMediaSource( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IMFMediaEventGenerator ) || IsEqualGUID( iid, &IID_IMFMediaSource ))
++    {
++        *out = &impl->IMFMediaSource_iface;
++        IMFMediaSource_AddRef( iface );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI source_AddRef( IMFMediaSource *iface )
++{
++    return InterlockedIncrement( &impl_from_IMFMediaSource( iface )->ref );
++}
++
++static ULONG WINAPI source_Release( IMFMediaSource *iface )
++{
++    struct mf_source *impl = impl_from_IMFMediaSource( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    UINT32 i;
++
++    if (!ref)
++    {
++        IMFMediaSource_Shutdown( iface );
++        for (i = 0; i < impl->stream_count; i++) IMFMediaStream_Release( &impl->streams[i]->IMFMediaStream_iface );
++        IMFMediaEventQueue_Release( impl->queue );
++        IMFPresentationDescriptor_Release( impl->pd );
++        mss_Release( &impl->app->vtbl );
++        CloseHandle( impl->abort );
++        DeleteCriticalSection( &impl->cs );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI source_GetEvent( IMFMediaSource *iface, DWORD flags, IMFMediaEvent **event )
++{
++    return IMFMediaEventQueue_GetEvent( impl_from_IMFMediaSource( iface )->queue, flags, event );
++}
++
++static HRESULT WINAPI source_BeginGetEvent( IMFMediaSource *iface, IMFAsyncCallback *callback, IUnknown *state )
++{
++    return IMFMediaEventQueue_BeginGetEvent( impl_from_IMFMediaSource( iface )->queue, callback, state );
++}
++
++static HRESULT WINAPI source_EndGetEvent( IMFMediaSource *iface, IMFAsyncResult *result, IMFMediaEvent **event )
++{
++    return IMFMediaEventQueue_EndGetEvent( impl_from_IMFMediaSource( iface )->queue, result, event );
++}
++
++static HRESULT WINAPI source_QueueEvent( IMFMediaSource *iface, MediaEventType type, REFGUID ext, HRESULT hr, const PROPVARIANT *value )
++{
++    return IMFMediaEventQueue_QueueEventParamVar( impl_from_IMFMediaSource( iface )->queue, type, ext, hr, value );
++}
++
++static HRESULT WINAPI source_GetCharacteristics( IMFMediaSource *iface, DWORD *characteristics )
++{
++    struct mf_source *impl = impl_from_IMFMediaSource( iface );
++
++    if (impl->state == SOURCE_SHUTDOWN) return MF_E_SHUTDOWN;
++    *characteristics = MFMEDIASOURCE_CAN_PAUSE;
++    if (impl->app->can_seek) *characteristics |= MFMEDIASOURCE_CAN_SEEK;
++    if (impl->app->is_live) *characteristics |= MFMEDIASOURCE_IS_LIVE;
++    return S_OK;
++}
++
++static HRESULT WINAPI source_CreatePresentationDescriptor( IMFMediaSource *iface, IMFPresentationDescriptor **pd )
++{
++    struct mf_source *impl = impl_from_IMFMediaSource( iface );
++
++    if (impl->state == SOURCE_SHUTDOWN) return MF_E_SHUTDOWN;
++    return IMFPresentationDescriptor_Clone( impl->pd, pd );
++}
++
++static HRESULT WINAPI source_Start( IMFMediaSource *iface, IMFPresentationDescriptor *pd, const GUID *time_format,
++                                    const PROPVARIANT *position )
++{
++    struct mf_source *impl = impl_from_IMFMediaSource( iface );
++    BOOL seek = position && position->vt == VT_I8, was_started;
++    struct request *request;
++    PROPVARIANT start;
++    DWORD count, i, j;
++    INT64 actual = 0;
++    HRESULT hr;
++
++    TRACE( "iface %p, pd %p, position vt %u.\n", iface, pd, position ? position->vt : 0 );
++    if (impl->state == SOURCE_SHUTDOWN) return MF_E_SHUTDOWN;
++    if (time_format && !IsEqualGUID( time_format, &GUID_NULL )) return MF_E_UNSUPPORTED_TIME_FORMAT;
++
++    /* Starting: the app learns where to start from, and may say where it did */
++    if ((request = request_create( &IID_IStartingEventArgs, &IID_IStartingRequest, start_req_vtbl )))
++    {
++        request->has_position = seek;
++        request->position = request->actual = seek ? position->hVal.QuadPart : 0;
++        request_raise( request, &impl->app->events[MSS_STARTING], impl->app, impl->abort );
++        actual = request->actual;
++        request_release( request );
++    }
++
++    EnterCriticalSection( &impl->cs );
++    was_started = impl->state != SOURCE_STOPPED;
++    if (pd && SUCCEEDED(IMFPresentationDescriptor_GetStreamDescriptorCount( pd, &count )))
++    {
++        for (i = 0; i < count; i++)
++        {
++            IMFStreamDescriptor *sd;
++            BOOL selected;
++            DWORD id;
++
++            if (FAILED(IMFPresentationDescriptor_GetStreamDescriptorByIndex( pd, i, &selected, &sd ))) continue;
++            IMFStreamDescriptor_GetStreamIdentifier( sd, &id );
++            IMFStreamDescriptor_Release( sd );
++            for (j = 0; j < impl->stream_count; j++)
++            {
++                struct mf_stream *stream = impl->streams[j];
++                BOOL was_active = stream->active;
++
++                if (stream->id != id) continue;
++                stream->active = selected;
++                if (!selected) continue;
++                if (seek) stream->ended = FALSE;
++                if (!stream->thread) stream->thread = CreateThread( NULL, 0, stream_thread, stream, 0, NULL );
++                IMFMediaEventQueue_QueueEventParamUnk( impl->queue, was_active ? MEUpdatedStream : MENewStream, &GUID_NULL,
++                                                       S_OK, (IUnknown *)&stream->IMFMediaStream_iface );
++            }
++        }
++    }
++    impl->state = SOURCE_STARTED;
++    LeaveCriticalSection( &impl->cs );
++
++    PropVariantInit( &start );
++    if (seek)
++    {
++        start.vt = VT_I8;
++        start.hVal.QuadPart = actual;
++    }
++    for (i = 0; i < impl->stream_count; i++)
++    {
++        if (!impl->streams[i]->active) continue;
++        IMFMediaEventQueue_QueueEventParamVar( impl->streams[i]->queue, was_started && seek ? MEStreamSeeked : MEStreamStarted,
++                                               &GUID_NULL, S_OK, &start );
++    }
++    hr = IMFMediaEventQueue_QueueEventParamVar( impl->queue, was_started && seek ? MESourceSeeked : MESourceStarted,
++                                                &GUID_NULL, S_OK, &start );
++    return hr;
++}
++
++static HRESULT WINAPI source_Stop( IMFMediaSource *iface )
++{
++    struct mf_source *impl = impl_from_IMFMediaSource( iface );
++    UINT32 i;
++
++    TRACE( "iface %p.\n", iface );
++    if (impl->state == SOURCE_SHUTDOWN) return MF_E_SHUTDOWN;
++    impl->state = SOURCE_STOPPED;
++    for (i = 0; i < impl->stream_count; i++)
++        if (impl->streams[i]->active)
++            IMFMediaEventQueue_QueueEventParamVar( impl->streams[i]->queue, MEStreamStopped, &GUID_NULL, S_OK, NULL );
++    return IMFMediaEventQueue_QueueEventParamVar( impl->queue, MESourceStopped, &GUID_NULL, S_OK, NULL );
++}
++
++static HRESULT WINAPI source_Pause( IMFMediaSource *iface )
++{
++    struct mf_source *impl = impl_from_IMFMediaSource( iface );
++    UINT32 i;
++
++    TRACE( "iface %p.\n", iface );
++    if (impl->state == SOURCE_SHUTDOWN) return MF_E_SHUTDOWN;
++    if (impl->state != SOURCE_STARTED) return MF_E_INVALID_STATE_TRANSITION;
++    impl->state = SOURCE_PAUSED;
++    event_list_invoke( &impl->app->events[MSS_PAUSED], mss_inspectable( impl->app ), NULL );
++    for (i = 0; i < impl->stream_count; i++)
++        if (impl->streams[i]->active)
++            IMFMediaEventQueue_QueueEventParamVar( impl->streams[i]->queue, MEStreamPaused, &GUID_NULL, S_OK, NULL );
++    return IMFMediaEventQueue_QueueEventParamVar( impl->queue, MESourcePaused, &GUID_NULL, S_OK, NULL );
++}
++
++static HRESULT WINAPI source_Shutdown( IMFMediaSource *iface )
++{
++    struct mf_source *impl = impl_from_IMFMediaSource( iface );
++    struct request *request;
++    UINT32 i;
++
++    TRACE( "iface %p.\n", iface );
++    EnterCriticalSection( &impl->cs );
++    if (impl->state == SOURCE_SHUTDOWN)
++    {
++        LeaveCriticalSection( &impl->cs );
++        return MF_E_SHUTDOWN;
++    }
++    impl->state = SOURCE_SHUTDOWN;
++    LeaveCriticalSection( &impl->cs );
++    SetEvent( impl->abort );
++    for (i = 0; i < impl->stream_count; i++)
++    {
++        stream_stop_thread( impl->streams[i] );
++        IMFMediaEventQueue_Shutdown( impl->streams[i]->queue );
++    }
++    IMFMediaEventQueue_Shutdown( impl->queue );
++
++    /* Closed: Done, or the error the app reported */
++    if ((request = request_create( &IID_IClosedEventArgs, &IID_IClosedRequest, closed_req_vtbl )))
++    {
++        request->reason = FAILED(impl->app->error) ? 2 /* AppReportedError */ : 0 /* Done */;
++        event_list_invoke( &impl->app->events[MSS_CLOSED], mss_inspectable( impl->app ), &request->args_vtbl );
++        request_release( request );
++    }
++    return S_OK;
++}
++
++static const IMFMediaSourceVtbl source_vtbl =
++{
++    source_QueryInterface, source_AddRef, source_Release, source_GetEvent, source_BeginGetEvent, source_EndGetEvent,
++    source_QueueEvent, source_GetCharacteristics, source_CreatePresentationDescriptor, source_Start, source_Stop,
++    source_Pause, source_Shutdown,
++};
++
++/* the Media Foundation source playing a MediaStreamSource */
++HRESULT stream_source_create_mf( IInspectable *object, IMFMediaSource **out )
++{
++    IMFStreamDescriptor *descriptors[MAX_STREAMS] = {0};
++    struct stream_source *app;
++    struct mf_source *impl;
++    IMFMediaTypeHandler *handler;
++    IMFMediaType *type;
++    HRESULT hr = S_OK;
++    UINT32 i, count;
++
++    if (!(app = stream_source_from( object ))) return E_INVALIDARG;
++    if (!(impl = calloc( 1, sizeof(*impl) )))
++    {
++        mss_Release( &app->vtbl );
++        return E_OUTOFMEMORY;
++    }
++    impl->IMFMediaSource_iface.lpVtbl = &source_vtbl;
++    impl->ref = 1;
++    impl->app = app;
++    InitializeCriticalSection( &impl->cs );
++    impl->abort = CreateEventW( NULL, TRUE, FALSE, NULL );
++    MFCreateEventQueue( &impl->queue );
++
++    EnterCriticalSection( &app->cs );
++    count = app->descriptor_count;
++    for (i = 0; i < count && SUCCEEDED(hr); i++)
++    {
++        struct mf_stream *stream;
++
++        if (FAILED(hr = descriptor_media_type( app->descriptors[i], &type ))) break;
++        hr = MFCreateStreamDescriptor( i + 1, 1, &type, &descriptors[i] );
++        if (SUCCEEDED(hr) && SUCCEEDED(hr = IMFStreamDescriptor_GetMediaTypeHandler( descriptors[i], &handler )))
++        {
++            IMFMediaTypeHandler_SetCurrentMediaType( handler, type );
++            IMFMediaTypeHandler_Release( handler );
++        }
++        IMFMediaType_Release( type );
++        if (FAILED(hr)) break;
++        if (!(stream = calloc( 1, sizeof(*stream) )))
++        {
++            hr = E_OUTOFMEMORY;
++            break;
++        }
++        stream->IMFMediaStream_iface.lpVtbl = &stream_vtbl;
++        stream->ref = 1;
++        stream->source = impl;
++        stream->id = i + 1;
++        IMFStreamDescriptor_AddRef( (stream->descriptor = descriptors[i]) );
++        IInspectable_AddRef( (stream->app_descriptor = app->descriptors[i]) );
++        InitializeCriticalSection( &stream->cs );
++        InitializeConditionVariable( &stream->wake );
++        MFCreateEventQueue( &stream->queue );
++        impl->streams[impl->stream_count++] = stream;
++    }
++    LeaveCriticalSection( &app->cs );
++
++    if (SUCCEEDED(hr) && !count) hr = MF_E_NO_MORE_TYPES;
++    if (SUCCEEDED(hr)) hr = MFCreatePresentationDescriptor( count, descriptors, &impl->pd );
++    for (i = 0; i < count; i++) if (descriptors[i]) IMFStreamDescriptor_Release( descriptors[i] );
++    if (FAILED(hr))
++    {
++        WARN( "MediaStreamSource %p can't be played, hr %#lx.\n", object, hr );
++        if (!impl->pd) MFCreatePresentationDescriptor( 0, NULL, &impl->pd );
++        IMFMediaSource_Release( &impl->IMFMediaSource_iface );
++        return hr;
++    }
++    for (i = 0; i < count; i++) IMFPresentationDescriptor_SelectStream( impl->pd, i );
++    if (app->duration > 0) IMFPresentationDescriptor_SetUINT64( impl->pd, &MF_PD_DURATION, app->duration );
++    *out = &impl->IMFMediaSource_iface;
++    return S_OK;
++}
+diff --git a/dlls/windows.media.playback.mediaplayer/tests/mediaplayer.c b/dlls/windows.media.playback.mediaplayer/tests/mediaplayer.c
+--- a/dlls/windows.media.playback.mediaplayer/tests/mediaplayer.c
++++ b/dlls/windows.media.playback.mediaplayer/tests/mediaplayer.c
+@@ -32,6 +32,9 @@
+ #define WIDL_using_Windows_Media_Playback
+ #include "windows.media.playback.h"
+ 
++#define WIDL_using_Windows_Storage_Streams
++#include "robuffer.h"
++
+ #include "wine/test.h"
+ 
+ #define check_interface( obj, iid, supported ) check_interface_( __LINE__, obj, iid, supported )
+@@ -510,6 +513,158 @@
+     DeleteFileW( path );
+ }
+ 
++static IInspectable *mss_sample_statics, *mss_buffer_factory;
++static LONG mss_requests, mss_starting;
++static HANDLE mss_ended;
++
++static HRESULT WINAPI mss_handler_QueryInterface( IUnknown *iface, REFIID iid, void **out ) { *out = iface; return S_OK; }
++static ULONG WINAPI mss_handler_AddRef( IUnknown *iface ) { return 2; }
++static ULONG WINAPI mss_handler_Release( IUnknown *iface ) { return 1; }
++
++static HRESULT WINAPI starting_Invoke( IUnknown *iface, IInspectable *sender, IInspectable *args )
++{
++    IInspectable *request, *position = (IInspectable *)0xdeadbeef;
++    HRESULT hr;
++
++    InterlockedIncrement( &mss_starting );
++    hr = CALL( args, 6, &request );   /* Request */
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = CALL( request, 6, &position );   /* StartPosition */
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    if (position) IInspectable_Release( position );
++    IInspectable_Release( request );
++    return S_OK;
++}
++
++/* 20 samples of 100 ms of 16-bit stereo 8000 Hz silence, then the end */
++static HRESULT WINAPI sample_Invoke( IUnknown *iface, IInspectable *sender, IInspectable *args )
++{
++    IInspectable *request, *buffer, *sample, *descriptor;
++    IBufferByteAccess *access;
++    LONG n = InterlockedIncrement( &mss_requests ) - 1;
++    TimeSpan time = { n * 1000000 };
++    BYTE *bytes;
++    HRESULT hr;
++
++    hr = CALL( args, 6, &request );   /* Request */
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = CALL( request, 6, &descriptor );   /* StreamDescriptor */
++    ok( hr == S_OK && descriptor, "got hr %#lx.\n", hr );
++    if (descriptor) IInspectable_Release( descriptor );
++    if (n < 20)
++    {
++        hr = CALL( mss_buffer_factory, 6, 3200, &buffer );   /* IBufferFactory.Create */
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        CALL( buffer, 8, 3200 );   /* put_Length */
++        IInspectable_QueryInterface( buffer, &IID_IBufferByteAccess, (void **)&access );
++        IBufferByteAccess_Buffer( access, &bytes );
++        memset( bytes, 0, 3200 );
++        IBufferByteAccess_Release( access );
++        hr = CALL( mss_sample_statics, 6, buffer, time, &sample );   /* CreateFromBuffer */
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        hr = CALL( request, 8, sample );   /* put_Sample */
++        ok( hr == S_OK, "got hr %#lx.\n", hr );
++        IInspectable_Release( sample );
++        IInspectable_Release( buffer );
++    }
++    IInspectable_Release( request );
++    return S_OK;
++}
++
++static HRESULT WINAPI ended_Invoke( IUnknown *iface, IInspectable *sender, IInspectable *args )
++{
++    SetEvent( mss_ended );
++    return S_OK;
++}
++
++static const void *starting_vtbl[] = { mss_handler_QueryInterface, mss_handler_AddRef, mss_handler_Release, starting_Invoke };
++static const void *sample_vtbl[] = { mss_handler_QueryInterface, mss_handler_AddRef, mss_handler_Release, sample_Invoke };
++static const void *ended_vtbl[] = { mss_handler_QueryInterface, mss_handler_AddRef, mss_handler_Release, ended_Invoke };
++static const void **starting_handler = starting_vtbl, **sample_handler = sample_vtbl, **ended_handler = ended_vtbl;
++
++static void test_media_stream_source(void)
++{
++    static const GUID IID_IAudioEncodingPropertiesStatics = {0x0cad332c, 0xebe9, 0x4527, {0xb3, 0x6d, 0xe4, 0x2a, 0x13, 0xcf, 0x38, 0xdb}};
++    static const GUID IID_IAudioStreamDescriptorFactory = {0x4a86ce9e, 0x4cb1, 0x4380, {0x8e, 0x0c, 0x83, 0x50, 0x4b, 0x7f, 0x5b, 0xf3}};
++    static const GUID IID_IMediaStreamSampleStatics = {0xdfdf218f, 0xa6cf, 0x4579, {0xbe, 0x41, 0x73, 0xdd, 0x94, 0x1a, 0xd9, 0x72}};
++    static const GUID IID_IBufferFactory = {0x71af914d, 0xc10f, 0x484b, {0xbc, 0x50, 0x14, 0xbc, 0x62, 0x3b, 0x3a, 0x27}};
++    static const GUID IID_IMediaStreamSourceFactory = {0xef77e0d9, 0xd158, 0x4b7a, {0x86, 0x3f, 0x20, 0x33, 0x42, 0xfb, 0xfd, 0x41}};
++    static const GUID IID_IMediaSourceStatics = {0xf77d6fa4, 0x4652, 0x410e, {0xb1, 0xd8, 0xe9, 0xa5, 0xe2, 0x45, 0xa4, 0x5c}};
++    IInspectable *encoding, *descriptor_factory, *mss_factory, *source_statics, *props, *descriptor, *mss, *source;
++    EventRegistrationToken token;
++    IMediaPlaybackSource *playback;
++    IMediaPlayerSource2 *player_source;
++    IMediaPlayer *player;
++    IInspectable *object;
++    TimeSpan duration = {20000000};
++    HSTRING str;
++    HRESULT hr;
++    DWORD ret;
++
++    encoding = activate( L"Windows.Media.MediaProperties.AudioEncodingProperties", &IID_IAudioEncodingPropertiesStatics );
++    descriptor_factory = activate( L"Windows.Media.Core.AudioStreamDescriptor", &IID_IAudioStreamDescriptorFactory );
++    mss_factory = activate( L"Windows.Media.Core.MediaStreamSource", &IID_IMediaStreamSourceFactory );
++    mss_sample_statics = activate( L"Windows.Media.Core.MediaStreamSample", &IID_IMediaStreamSampleStatics );
++    mss_buffer_factory = activate( L"Windows.Storage.Streams.Buffer", &IID_IBufferFactory );
++    source_statics = activate( L"Windows.Media.Core.MediaSource", &IID_IMediaSourceStatics );
++    if (!encoding || !descriptor_factory || !mss_factory || !mss_sample_statics || !mss_buffer_factory || !source_statics)
++    {
++        win_skip( "MediaStreamSource classes missing: %p %p %p %p %p %p.\n", encoding, descriptor_factory, mss_factory,
++                  mss_sample_statics, mss_buffer_factory, source_statics );
++        return;
++    }
++    hr = CALL( encoding, 9, 8000, 2, 16, &props );   /* CreatePcm */
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = CALL( descriptor_factory, 6, props, &descriptor );   /* Create */
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = CALL( mss_factory, 6, descriptor, &mss );   /* CreateFromDescriptor */
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = CALL( mss, 26, duration );   /* put_Duration */
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = CALL( mss, 8, &starting_handler, &token );   /* add_Starting */
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = CALL( mss, 12, &sample_handler, &token );   /* add_SampleRequested */
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = CALL( source_statics, 7, mss, &source );   /* CreateFromMediaStreamSource */
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    if (FAILED(hr)) return;
++
++    WindowsCreateString( L"Windows.Media.Playback.MediaPlayer", 34, &str );
++    RoActivateInstance( str, &object );
++    WindowsDeleteString( str );
++    IInspectable_QueryInterface( object, &IID_IMediaPlayer, (void **)&player );
++    IInspectable_QueryInterface( object, &IID_IMediaPlayerSource2, (void **)&player_source );
++    IInspectable_Release( object );
++    mss_ended = CreateEventW( NULL, FALSE, FALSE, NULL );
++    hr = IMediaPlayer_add_MediaEnded( player, (void *)&ended_handler, &token );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    IInspectable_QueryInterface( source, &IID_IMediaPlaybackSource, (void **)&playback );
++    hr = IMediaPlayerSource2_put_Source( player_source, playback );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    hr = IMediaPlayer_Play( player );
++    ok( hr == S_OK, "got hr %#lx.\n", hr );
++    ret = WaitForSingleObject( mss_ended, 10000 );
++    ok( !ret, "media didn't end; %ld samples requested.\n", mss_requests );
++    ok( mss_starting >= 1, "Starting raised %ld times.\n", mss_starting );
++    ok( mss_requests == 21, "got %ld requests.\n", mss_requests );
++
++    IMediaPlayer_Pause( player );
++    IMediaPlaybackSource_Release( playback );
++    IMediaPlayerSource2_Release( player_source );
++    IMediaPlayer_Release( player );
++    CloseHandle( mss_ended );
++    IInspectable_Release( source );
++    IInspectable_Release( mss );
++    IInspectable_Release( descriptor );
++    IInspectable_Release( props );
++    IInspectable_Release( source_statics );
++    IInspectable_Release( mss_buffer_factory );
++    IInspectable_Release( mss_sample_statics );
++    IInspectable_Release( mss_factory );
++    IInspectable_Release( descriptor_factory );
++    IInspectable_Release( encoding );
++}
++
+ START_TEST(mediaplayer)
+ {
+     HRESULT hr;
+@@ -522,6 +677,7 @@
+     test_system_controls();
+     test_player6_player7();
+     test_media_source_state();
++    test_media_stream_source();
+ 
+     RoUninitialize();
+ }
+diff --git a/dlls/twinapi.appcore/classes.idl b/dlls/twinapi.appcore/classes.idl
+--- a/dlls/twinapi.appcore/classes.idl
++++ b/dlls/twinapi.appcore/classes.idl
+@@ -2002,11 +2002,6 @@
+         [default] interface IInspectable;
+     }
+     [activatable(Windows.Foundation.UniversalApiContract, 1.0), contract(Windows.Foundation.UniversalApiContract, 1.0)]
+-    runtimeclass MediaStreamSource
+-    {
+-        [default] interface IInspectable;
+-    }
+-    [activatable(Windows.Foundation.UniversalApiContract, 1.0), contract(Windows.Foundation.UniversalApiContract, 1.0)]
+     runtimeclass MseStreamSource
+     {
+         [default] interface IInspectable;
+diff --git a/dlls/windows.storage.applicationdata/windows.storage.applicationdata.spec b/dlls/windows.storage.applicationdata/windows.storage.applicationdata.spec
+--- a/dlls/windows.storage.applicationdata/windows.storage.applicationdata.spec
++++ b/dlls/windows.storage.applicationdata/windows.storage.applicationdata.spec
+@@ -1,5 +1,6 @@
+ @ stub CleanupTemporaryState
+ @ stdcall wine_uwp_storage_file_create(wstr ptr)
++@ stdcall wine_uwp_file_properties_create(wstr ptr)
+ @ stdcall -private DllCanUnloadNow()
+ @ stdcall -private DllGetActivationFactory(ptr ptr)
+ @ stdcall -private DllGetClassObject(ptr ptr ptr)
+diff --git a/dlls/windows.storage.applicationdata/mediaprops.c b/dlls/windows.storage.applicationdata/mediaprops.c
+--- a/dlls/windows.storage.applicationdata/mediaprops.c
++++ b/dlls/windows.storage.applicationdata/mediaprops.c
+@@ -850,6 +850,13 @@
+     return props;
+ }
+ 
++/* for other DLLs (a MediaStreamSource's MusicProperties and VideoProperties): an empty object of the class */
++HRESULT WINAPI wine_uwp_file_properties_create( const WCHAR *name, IInspectable **out )
++{
++    if (!out) return E_POINTER;
++    return (*out = file_properties_create( name )) ? S_OK : CLASS_E_CLASSNOTAVAILABLE;
++}
++
+ /* the completed operation of GetMusicPropertiesAsync, GetVideoPropertiesAsync, ... for a file */
+ HRESULT media_properties_operation( const WCHAR *path, int kind, void **operation )
+ {
+diff --git a/dlls/windows.ui.xaml/mediaplayer.c b/dlls/windows.ui.xaml/mediaplayer.c
+--- a/dlls/windows.ui.xaml/mediaplayer.c
++++ b/dlls/windows.ui.xaml/mediaplayer.c
+@@ -1689,10 +1689,34 @@
+     return S_OK;
+ }
+ 
++/* a MediaStreamSource: played through a MediaSource made from it */
+ static HRESULT WINAPI me2_SetMediaStreamSource( IMediaElement2 *iface, IInspectable *source )
+ {
+-    FIXME( "iface %p, source %p: custom media sources not supported.\n", iface, source );
+-    return E_NOTIMPL;
++    static const WCHAR name[] = L"Windows.Media.Core.MediaSource";
++    struct media_view *impl = impl_from_IMediaElement2( iface );
++    IMediaSourceStatics *statics;
++    IInspectable *playback;
++    IMediaSource2 *media;
++    HSTRING str;
++    HRESULT hr;
++
++    TRACE( "iface %p, source %p.\n", iface, source );
++    if (!source) return set_playback_source( impl, NULL );
++    if (FAILED(hr = WindowsCreateString( name, wcslen( name ), &str ))) return hr;
++    hr = RoGetActivationFactory( str, &IID_IMediaSourceStatics, (void **)&statics );
++    WindowsDeleteString( str );
++    if (FAILED(hr)) return hr;
++    if (SUCCEEDED(hr = IMediaSourceStatics_CreateFromMediaStreamSource( statics, (void *)source, &media )))
++    {
++        if (SUCCEEDED(hr = IMediaSource2_QueryInterface( media, &IID_IMediaPlaybackSource, (void **)&playback )))
++        {
++            hr = set_playback_source( impl, playback );
++            IInspectable_Release( playback );
++        }
++        IMediaSource2_Release( media );
++    }
++    IMediaSourceStatics_Release( statics );
++    return hr;
+ }
+ 
+ static HRESULT WINAPI me2_get_PlayToPreferredSourceUri( IMediaElement2 *iface, IUriRuntimeClass **value )
