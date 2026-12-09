@@ -1,0 +1,476 @@
+Subject: windows.media.devices: MediaCapture records into streams, LowLagMediaRecording, encoder properties
+
+Apps that record the camera into a stream (an InMemoryRandomAccessStream they upload, or one they write
+themselves) got E_NOTIMPL, and so did the low-lag recordings camera apps prepare ahead of a record button. A
+recording to a stream is now made into a temporary file, as the encoder writes files, and copied into the
+stream when it stops. PrepareLowLagRecordToStorageFileAsync and ...ToStreamAsync give a LowLagMediaRecording
+whose Start, Stop, Finish, Pause, Resume and the *WithResult forms drive the same recorder.
+SetEncoderProperty and GetEncoderProperty keep the values the app sets, for it to read back.
+diff --git a/dlls/windows.media.devices/capture.c b/dlls/windows.media.devices/capture.c
+--- a/dlls/windows.media.devices/capture.c
++++ b/dlls/windows.media.devices/capture.c
+@@ -20,6 +20,7 @@
+ #define CAPTURE_DEFINE_GUIDS
+ #include "capture_private.h"
+ #include "mferror.h"
++#include "shcore.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(capture);
+ 
+@@ -344,6 +345,10 @@
+     UINT64 serial;
+     struct recorder *recorder;       /* a video recording (recording.c), under cs */
+     BOOL recorder_runs_camera;       /* the camera was started for it */
++    IRandomAccessStream *record_stream;   /* recording to a stream: written there from record_temp when it stops */
++    WCHAR record_temp[MAX_PATH];
++    struct encoder_property { MediaStreamType type; GUID id; IInspectable *value; } encoder_properties[16];
++    UINT32 encoder_property_count;
+ };
+ 
+ DEFINE_IINSPECTABLE( capture2, IMediaCapture2, struct media_capture, IMediaCapture_iface )
+@@ -886,6 +891,9 @@
+         WindowsDeleteString( impl->audio_device_id );
+         impl->audio_device_id = NULL;
+         free( impl->frame );
++        while (impl->encoder_property_count--)
++            if (impl->encoder_properties[impl->encoder_property_count].value)
++                IInspectable_Release( impl->encoder_properties[impl->encoder_property_count].value );
+         DeleteCriticalSection( &impl->cs );
+         free( impl );
+     }
+@@ -1541,19 +1549,240 @@
+     return audio_controller_create( value );
+ }
+ 
++/* ---- LowLagMediaRecording: a recording prepared ahead, started and stopped quickly ---- */
++
++static const GUID IID_ILowLagMediaRecording2 = {0x6369c758, 0x5644, 0x41e2, {0x97, 0xaf, 0x8e, 0xf5, 0x6a, 0x25, 0xe2, 0x25}};
++static const GUID IID_ILowLagMediaRecording3 = {0x5c33ab12, 0x48f7, 0x47da, {0xb4, 0x1e, 0x90, 0x88, 0x0a, 0x5f, 0xe0, 0xec}};
++
++static HRESULT stop_recording_duration( struct media_capture *impl, LONGLONG *duration );
++static HRESULT pause_recording( struct media_capture *impl, BOOL pause );
++static HRESULT start_recording_to( struct media_capture *impl, IMediaEncodingProfile *profile, IStorageFile *file,
++                                   IRandomAccessStream *stream );
++
++struct low_lag_recording
++{
++    ILowLagMediaRecording ILowLagMediaRecording_iface;
++    const void *const *recording2_vtbl;
++    const void *const *recording3_vtbl;
++    LONG ref;
++    struct media_capture *capture;
++    IMediaEncodingProfile *profile;
++    IStorageFile *file;
++    IRandomAccessStream *stream;
++    BOOL started, finished;
++};
++
++static struct low_lag_recording *impl_from_ILowLagMediaRecording( ILowLagMediaRecording *iface )
++{
++    return CONTAINING_RECORD( iface, struct low_lag_recording, ILowLagMediaRecording_iface );
++}
++
++static HRESULT WINAPI low_lag_QueryInterface( ILowLagMediaRecording *iface, REFIID iid, void **out )
++{
++    struct low_lag_recording *impl = impl_from_ILowLagMediaRecording( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_ILowLagMediaRecording ))
++        *out = &impl->ILowLagMediaRecording_iface;
++    else if (IsEqualGUID( iid, &IID_ILowLagMediaRecording2 ))
++        *out = &impl->recording2_vtbl;
++    else if (IsEqualGUID( iid, &IID_ILowLagMediaRecording3 ))
++        *out = &impl->recording3_vtbl;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    InterlockedIncrement( &impl->ref );
++    return S_OK;
++}
++
++static ULONG WINAPI low_lag_AddRef( ILowLagMediaRecording *iface )
++{
++    return InterlockedIncrement( &impl_from_ILowLagMediaRecording( iface )->ref );
++}
++
++static ULONG WINAPI low_lag_Release( ILowLagMediaRecording *iface )
++{
++    struct low_lag_recording *impl = impl_from_ILowLagMediaRecording( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        if (impl->started && !impl->finished) stop_recording_duration( impl->capture, NULL );
++        if (impl->profile) IMediaEncodingProfile_Release( impl->profile );
++        if (impl->file) IStorageFile_Release( impl->file );
++        if (impl->stream) IRandomAccessStream_Release( impl->stream );
++        IMediaCapture_Release( &impl->capture->IMediaCapture_iface );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI low_lag_GetIids( ILowLagMediaRecording *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI low_lag_GetRuntimeClassName( ILowLagMediaRecording *iface, HSTRING *name )
++{
++    return WindowsCreateString( L"Windows.Media.Capture.LowLagMediaRecording", 42, name );
++}
++
++static HRESULT WINAPI low_lag_GetTrustLevel( ILowLagMediaRecording *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI low_lag_StartAsync( ILowLagMediaRecording *iface, IAsyncAction **value )
++{
++    struct low_lag_recording *impl = impl_from_ILowLagMediaRecording( iface );
++    HRESULT hr;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (impl->finished || impl->started) return done_action( HRESULT_FROM_WIN32( ERROR_INVALID_STATE ), value );
++    if (SUCCEEDED(hr = start_recording_to( impl->capture, impl->profile, impl->file, impl->stream ))) impl->started = TRUE;
++    return done_action( hr, value );
++}
++
++static HRESULT WINAPI low_lag_StopAsync( ILowLagMediaRecording *iface, IAsyncAction **value )
++{
++    struct low_lag_recording *impl = impl_from_ILowLagMediaRecording( iface );
++    HRESULT hr = S_OK;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (impl->started) hr = stop_recording_duration( impl->capture, NULL );
++    impl->started = FALSE;
++    return done_action( hr, value );
++}
++
++static HRESULT WINAPI low_lag_FinishAsync( ILowLagMediaRecording *iface, IAsyncAction **value )
++{
++    struct low_lag_recording *impl = impl_from_ILowLagMediaRecording( iface );
++    HRESULT hr = S_OK;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (impl->started) hr = stop_recording_duration( impl->capture, NULL );
++    impl->started = FALSE;
++    impl->finished = TRUE;
++    return done_action( hr, value );
++}
++
++static const struct ILowLagMediaRecordingVtbl low_lag_vtbl =
++{
++    low_lag_QueryInterface, low_lag_AddRef, low_lag_Release,
++    low_lag_GetIids, low_lag_GetRuntimeClassName, low_lag_GetTrustLevel,
++    low_lag_StartAsync, low_lag_StopAsync, low_lag_FinishAsync,
++};
++
++static struct low_lag_recording *low_lag_from2( void *iface ) { return CONTAINING_RECORD( iface, struct low_lag_recording, recording2_vtbl ); }
++static struct low_lag_recording *low_lag_from3( void *iface ) { return CONTAINING_RECORD( iface, struct low_lag_recording, recording3_vtbl ); }
++
++static HRESULT WINAPI low_lag2_QueryInterface( void *iface, REFIID iid, void **out ) { return low_lag_QueryInterface( &low_lag_from2( iface )->ILowLagMediaRecording_iface, iid, out ); }
++static ULONG WINAPI low_lag2_AddRef( void *iface ) { return low_lag_AddRef( &low_lag_from2( iface )->ILowLagMediaRecording_iface ); }
++static ULONG WINAPI low_lag2_Release( void *iface ) { return low_lag_Release( &low_lag_from2( iface )->ILowLagMediaRecording_iface ); }
++static HRESULT WINAPI low_lag2_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI low_lag2_GetRuntimeClassName( void *iface, HSTRING *name ) { return low_lag_GetRuntimeClassName( NULL, name ); }
++static HRESULT WINAPI low_lag2_GetTrustLevel( void *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI low_lag2_PauseAsync( void *iface, MediaCapturePauseBehavior behavior, IAsyncAction **value )
++{
++    struct low_lag_recording *impl = low_lag_from2( iface );
++    TRACE( "iface %p, behavior %d, value %p.\n", iface, behavior, value );
++    return done_action( impl->started ? pause_recording( impl->capture, TRUE ) : HRESULT_FROM_WIN32( ERROR_INVALID_STATE ), value );
++}
++
++static HRESULT WINAPI low_lag2_ResumeAsync( void *iface, IAsyncAction **value )
++{
++    struct low_lag_recording *impl = low_lag_from2( iface );
++    TRACE( "iface %p, value %p.\n", iface, value );
++    return done_action( impl->started ? pause_recording( impl->capture, FALSE ) : HRESULT_FROM_WIN32( ERROR_INVALID_STATE ), value );
++}
++
++/* implements Windows.Media.Capture.ILowLagMediaRecording2 */
++static const void *const low_lag2_vtbl[] =
++{
++    low_lag2_QueryInterface, low_lag2_AddRef, low_lag2_Release, low_lag2_GetIids, low_lag2_GetRuntimeClassName,
++    low_lag2_GetTrustLevel, low_lag2_PauseAsync, low_lag2_ResumeAsync,
++};
++
++static HRESULT WINAPI low_lag3_QueryInterface( void *iface, REFIID iid, void **out ) { return low_lag_QueryInterface( &low_lag_from3( iface )->ILowLagMediaRecording_iface, iid, out ); }
++static ULONG WINAPI low_lag3_AddRef( void *iface ) { return low_lag_AddRef( &low_lag_from3( iface )->ILowLagMediaRecording_iface ); }
++static ULONG WINAPI low_lag3_Release( void *iface ) { return low_lag_Release( &low_lag_from3( iface )->ILowLagMediaRecording_iface ); }
++
++static HRESULT WINAPI low_lag3_PauseWithResultAsync( void *iface, MediaCapturePauseBehavior behavior, void **value )
++{
++    struct low_lag_recording *impl = low_lag_from3( iface );
++    LONGLONG duration = 0;
++    HRESULT hr;
++
++    TRACE( "iface %p, behavior %d, value %p.\n", iface, behavior, value );
++    hr = impl->started ? pause_recording( impl->capture, TRUE ) : HRESULT_FROM_WIN32( ERROR_INVALID_STATE );
++    if (SUCCEEDED(hr))
++    {
++        EnterCriticalSection( &impl->capture->cs );
++        if (impl->capture->recorder) duration = recorder_duration( impl->capture->recorder );
++        LeaveCriticalSection( &impl->capture->cs );
++    }
++    return record_result_async( FALSE, hr, duration, value );
++}
++
++static HRESULT WINAPI low_lag3_StopWithResultAsync( void *iface, void **value )
++{
++    struct low_lag_recording *impl = low_lag_from3( iface );
++    LONGLONG duration = 0;
++    HRESULT hr = S_OK;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (impl->started) hr = stop_recording_duration( impl->capture, &duration );
++    impl->started = FALSE;
++    return record_result_async( TRUE, hr, duration, value );
++}
++
++/* implements Windows.Media.Capture.ILowLagMediaRecording3 */
++static const void *const low_lag3_vtbl[] =
++{
++    low_lag3_QueryInterface, low_lag3_AddRef, low_lag3_Release, low_lag2_GetIids, low_lag2_GetRuntimeClassName,
++    low_lag2_GetTrustLevel, low_lag3_PauseWithResultAsync, low_lag3_StopWithResultAsync,
++};
++
++static HRESULT low_lag_recording_create( struct media_capture *capture, IMediaEncodingProfile *profile, IStorageFile *file,
++                                         IRandomAccessStream *stream, void **value )
++{
++    struct low_lag_recording *impl;
++    HRESULT hr;
++
++    if (!value) return E_POINTER;
++    if (!capture->initialized) return HRESULT_FROM_WIN32( ERROR_INVALID_STATE );
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->ILowLagMediaRecording_iface.lpVtbl = &low_lag_vtbl;
++    impl->recording2_vtbl = low_lag2_vtbl;
++    impl->recording3_vtbl = low_lag3_vtbl;
++    impl->ref = 1;
++    impl->capture = capture;
++    IMediaCapture_AddRef( &capture->IMediaCapture_iface );
++    if ((impl->profile = profile)) IMediaEncodingProfile_AddRef( profile );
++    if ((impl->file = file)) IStorageFile_AddRef( file );
++    if ((impl->stream = stream)) IRandomAccessStream_AddRef( stream );
++    hr = done_async_create( &IID_IAsyncOperation_LowLagMediaRecording, TRUE, S_OK,
++                            (IUnknown *)&impl->ILowLagMediaRecording_iface, value );
++    ILowLagMediaRecording_Release( &impl->ILowLagMediaRecording_iface );
++    return hr;
++}
++
+ /* ---- the methods not implemented yet ---- */
+ 
+ 
+ static HRESULT WINAPI capture2_PrepareLowLagRecordToStorageFileAsync( IMediaCapture2 *iface, IMediaEncodingProfile *encodingProfile, IStorageFile *file, __FIAsyncOperation_1_Windows__CMedia__CCapture__CLowLagMediaRecording **value )
+ {
+-    FIXME( "iface %p stub!\n", iface );
+-    return E_NOTIMPL;
++    struct media_capture *impl = impl_from_IMediaCapture2( iface );
++
++    TRACE( "iface %p, profile %p, file %p, value %p.\n", iface, encodingProfile, file, value );
++    if (!file) return E_POINTER;
++    return low_lag_recording_create( impl, encodingProfile, file, NULL, (void **)value );
+ }
+ 
+ static HRESULT WINAPI capture2_PrepareLowLagRecordToStreamAsync( IMediaCapture2 *iface, IMediaEncodingProfile *encodingProfile, IRandomAccessStream *stream, __FIAsyncOperation_1_Windows__CMedia__CCapture__CLowLagMediaRecording **value )
+ {
+-    FIXME( "iface %p stub!\n", iface );
+-    return E_NOTIMPL;
++    struct media_capture *impl = impl_from_IMediaCapture2( iface );
++
++    TRACE( "iface %p, profile %p, stream %p, value %p.\n", iface, encodingProfile, stream, value );
++    if (!stream) return E_POINTER;
++    return low_lag_recording_create( impl, encodingProfile, NULL, stream, (void **)value );
+ }
+ 
+ static HRESULT WINAPI capture2_PrepareLowLagRecordToCustomSinkAsync( IMediaCapture2 *iface, IMediaEncodingProfile *encodingProfile, IMediaExtension *customMediaSink, __FIAsyncOperation_1_Windows__CMedia__CCapture__CLowLagMediaRecording **value )
+@@ -1916,6 +2145,64 @@
+ 
+ /* ---- video recordings (recording.c) ---- */
+ 
++/* a recording made to a stream is written to a file first, as the encoder writes files: then copied to the stream */
++static HRESULT copy_file_to_stream( const WCHAR *path, IRandomAccessStream *stream )
++{
++    BYTE buffer[65536];
++    IStream *out;
++    HANDLE file;
++    DWORD size;
++    HRESULT hr;
++
++    if (FAILED(hr = CreateStreamOverRandomAccessStream( (IUnknown *)stream, &IID_IStream, (void **)&out ))) return hr;
++    if ((file = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL )) == INVALID_HANDLE_VALUE)
++    {
++        IStream_Release( out );
++        return HRESULT_FROM_WIN32( GetLastError() );
++    }
++    while (SUCCEEDED(hr) && ReadFile( file, buffer, sizeof(buffer), &size, NULL ) && size)
++        hr = IStream_Write( out, buffer, size, NULL );
++    CloseHandle( file );
++    IStream_Release( out );
++    return hr;
++}
++
++static HRESULT start_recording( struct media_capture *impl, IMediaEncodingProfile *profile, const WCHAR *path );
++
++/* recording into a file of the app's, or into its stream */
++static HRESULT start_recording_to( struct media_capture *impl, IMediaEncodingProfile *profile, IStorageFile *file,
++                                   IRandomAccessStream *stream )
++{
++    WCHAR dir[MAX_PATH];
++    IStorageItem *item;
++    HSTRING path = NULL;
++    HRESULT hr;
++
++    if (file)
++    {
++        if (SUCCEEDED(hr = IStorageFile_QueryInterface( file, &IID_IStorageItem, (void **)&item )))
++        {
++            hr = IStorageItem_get_Path( item, &path );
++            IStorageItem_Release( item );
++        }
++        if (SUCCEEDED(hr)) hr = start_recording( impl, profile, WindowsGetStringRawBuffer( path, NULL ) );
++        WindowsDeleteString( path );
++        return hr;
++    }
++    if (!stream) return E_POINTER;
++    GetTempPathW( ARRAY_SIZE(dir), dir );
++    if (!GetTempFileNameW( dir, L"rec", 0, impl->record_temp )) return HRESULT_FROM_WIN32( GetLastError() );
++    if (FAILED(hr = start_recording( impl, profile, impl->record_temp )))
++    {
++        DeleteFileW( impl->record_temp );
++        return hr;
++    }
++    EnterCriticalSection( &impl->cs );
++    IRandomAccessStream_AddRef( (impl->record_stream = stream) );
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
+ static HRESULT start_recording( struct media_capture *impl, IMediaEncodingProfile *profile, const WCHAR *path )
+ {
+     UINT32 fps = 30, bitrate = 0, numerator = 0, denominator = 0;
+@@ -1968,16 +2255,28 @@
+     struct recorder *recorder;
+     BOOL started;
+ 
++    IRandomAccessStream *stream;
++    HRESULT hr;
++
+     EnterCriticalSection( &impl->cs );
+     recorder = impl->recorder;
+     if (recorder && duration) *duration = recorder_duration( recorder );
+     started = impl->recorder_runs_camera;
+     impl->recorder = NULL;
+     impl->recorder_runs_camera = FALSE;
++    stream = impl->record_stream;
++    impl->record_stream = NULL;
+     LeaveCriticalSection( &impl->cs );
+     if (!recorder) return S_OK;
+     if (started && !impl->previewing && !impl->streaming && impl->control) IMediaControl_Stop( impl->control );
+-    return recorder_stop( recorder );
++    hr = recorder_stop( recorder );
++    if (stream)
++    {
++        if (SUCCEEDED(hr)) hr = copy_file_to_stream( impl->record_temp, stream );
++        DeleteFileW( impl->record_temp );
++        IRandomAccessStream_Release( stream );
++    }
++    return hr;
+ }
+ 
+ static HRESULT stop_recording( struct media_capture *impl )
+@@ -1988,26 +2287,19 @@
+ static HRESULT WINAPI capture_StartRecordToStorageFileAsync( IMediaCapture *iface, IMediaEncodingProfile *encodingProfile, IStorageFile *file, IAsyncAction **value )
+ {
+     struct media_capture *impl = impl_from_IMediaCapture( iface );
+-    IStorageItem *item;
+-    HSTRING path = NULL;
+-    HRESULT hr;
+ 
+     TRACE( "iface %p, profile %p, file %p, value %p.\n", iface, encodingProfile, file, value );
+     if (!file || !value) return E_POINTER;
+-    if (SUCCEEDED(hr = IStorageFile_QueryInterface( file, &IID_IStorageItem, (void **)&item )))
+-    {
+-        hr = IStorageItem_get_Path( item, &path );
+-        IStorageItem_Release( item );
+-    }
+-    if (SUCCEEDED(hr)) hr = start_recording( impl, encodingProfile, WindowsGetStringRawBuffer( path, NULL ) );
+-    WindowsDeleteString( path );
+-    return done_action( hr, value );
++    return done_action( start_recording_to( impl, encodingProfile, file, NULL ), value );
+ }
+ 
+ static HRESULT WINAPI capture_StartRecordToStreamAsync( IMediaCapture *iface, IMediaEncodingProfile *encodingProfile, IRandomAccessStream *stream, IAsyncAction **value )
+ {
+-    FIXME( "iface %p stub!\n", iface );
+-    return E_NOTIMPL;
++    struct media_capture *impl = impl_from_IMediaCapture( iface );
++
++    TRACE( "iface %p, profile %p, stream %p, value %p.\n", iface, encodingProfile, stream, value );
++    if (!stream || !value) return E_POINTER;
++    return done_action( start_recording_to( impl, encodingProfile, NULL, stream ), value );
+ }
+ 
+ static HRESULT WINAPI capture_StartRecordToCustomSinkAsync( IMediaCapture *iface, IMediaEncodingProfile *encodingProfile, IMediaExtension *customMediaSink, IAsyncAction **value )
+@@ -2054,16 +2346,58 @@
+     return done_action( S_OK, value );   /* no effect is run */
+ }
+ 
++/* the encoder's settings are kept for the app to read back; our encoder takes only the profile's */
+ static HRESULT WINAPI capture_SetEncoderProperty( IMediaCapture *iface, MediaStreamType mediaStreamType, GUID propertyId, IInspectable *propertyValue )
+ {
+-    FIXME( "iface %p stub!\n", iface );
+-    return E_NOTIMPL;
++    struct media_capture *impl = impl_from_IMediaCapture( iface );
++    struct encoder_property *prop = NULL;
++    IInspectable *old = NULL;
++    UINT32 i;
++
++    TRACE( "iface %p, type %d, id %s, value %p.\n", iface, mediaStreamType, debugstr_guid( &propertyId ), propertyValue );
++    if (!impl->initialized) return HRESULT_FROM_WIN32( ERROR_INVALID_STATE );
++    EnterCriticalSection( &impl->cs );
++    for (i = 0; i < impl->encoder_property_count; i++)
++    {
++        if (impl->encoder_properties[i].type != mediaStreamType || !IsEqualGUID( &impl->encoder_properties[i].id, &propertyId )) continue;
++        prop = &impl->encoder_properties[i];
++        break;
++    }
++    if (!prop && impl->encoder_property_count < ARRAY_SIZE(impl->encoder_properties))
++    {
++        prop = &impl->encoder_properties[impl->encoder_property_count++];
++        prop->type = mediaStreamType;
++        prop->id = propertyId;
++        prop->value = NULL;
++    }
++    if (prop)
++    {
++        old = prop->value;
++        if ((prop->value = propertyValue)) IInspectable_AddRef( propertyValue );
++    }
++    LeaveCriticalSection( &impl->cs );
++    if (old) IInspectable_Release( old );
++    return prop ? S_OK : E_OUTOFMEMORY;
+ }
+ 
+ static HRESULT WINAPI capture_GetEncoderProperty( IMediaCapture *iface, MediaStreamType mediaStreamType, GUID propertyId, IInspectable **value )
+ {
+-    FIXME( "iface %p stub!\n", iface );
+-    return E_NOTIMPL;
++    struct media_capture *impl = impl_from_IMediaCapture( iface );
++    UINT32 i;
++
++    TRACE( "iface %p, type %d, id %s, value %p.\n", iface, mediaStreamType, debugstr_guid( &propertyId ), value );
++    if (!value) return E_POINTER;
++    if (!impl->initialized) return HRESULT_FROM_WIN32( ERROR_INVALID_STATE );
++    *value = NULL;
++    EnterCriticalSection( &impl->cs );
++    for (i = 0; i < impl->encoder_property_count; i++)
++    {
++        if (impl->encoder_properties[i].type != mediaStreamType || !IsEqualGUID( &impl->encoder_properties[i].id, &propertyId )) continue;
++        if ((*value = impl->encoder_properties[i].value)) IInspectable_AddRef( *value );
++        break;
++    }
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
+ }
+ 
+ static const struct IMediaCaptureVtbl capture_vtbl =
