@@ -348,6 +348,35 @@ class WinRT:
                 return struct.unpack('<i' if (typ & 0xff) == 0x08 else '<I', value[:4])[0]
 
 
+class MultiWinRT:
+    """Several .winmd files read as one (an SDK contract file refers to types another one defines): type handles are
+    (file, index) pairs, references (file, ref); the first file defining a name wins."""
+    def __init__(self, paths):
+        self.ws = [WinRT(Metadata(p)) for p in paths]
+        self.types = {}
+        for k, w in enumerate(self.ws):
+            for n, i in w.types.items():
+                self.types.setdefault(n, (k, i))
+        self.ifaces = self._Ifaces(self)
+
+    class _Ifaces:
+        def __init__(self, m): self.m = m
+        def __getitem__(self, h):
+            k, i = h
+            return [((k, ifc), (k, ii)) for ifc, ii in self.m.ws[k].ifaces[i]]
+
+    def kind(self, h): return self.ws[h[0]].kind(h[1])
+    def guid(self, h): return self.ws[h[0]].guid(h[1])
+    def fields(self, h): return self.ws[h[0]].fields(h[1])
+    def methods(self, h): return self.ws[h[0]].methods(h[1])
+    def attr(self, ref, name): return self.ws[ref[0]].attr(ref[1], name)
+    def typespec(self, ref): return self.ws[ref[0]].typespec(ref[1])
+    def type_attr(self, h, name): return self.ws[h[0]].attr((0x02, h[1] + 1), name)
+    def base_name(self, h):
+        w = self.ws[h[0]]; r = w.md.tables[0x02][h[1]]
+        return w.typename_of(r[3]) if r[3][1] else None
+
+
 def attr_string(blob, p):
     if blob[p] == 0xff: return None, p + 1
     n, p = uncompress(blob, p)

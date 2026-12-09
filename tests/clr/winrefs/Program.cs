@@ -61,13 +61,17 @@ foreach (var winmd in args[1..sep])
 foreach (var path in args[(sep + 1)..])
 {
     var m = ModuleDefinition.ReadModule(path, new ReaderParameters { ReadWrite = false, InMemory = true });
-    var windows = m.AssemblyReferences.FirstOrDefault(r => r.Name == "Windows");
-    if (windows == null) { File.Copy(path, Path.Combine(outDir, Path.GetFileName(path)), true); continue; }
+    // "Windows" (the union metadata), or for Wine's own .winmd files (widl names a reference after the .idl file that
+    // declares the type) every WinRT reference to a name that is not one of the contracts
+    var contracts = new HashSet<string>(owner.Values);
+    bool Moves(IMetadataScope scope) => scope is AssemblyNameReference a &&
+        (a.Name == "Windows" || (a.IsWindowsRuntime && !contracts.Contains(a.Name)));
+    if (!m.GetTypeReferences().Any(tr => Moves(tr.Scope))) { File.Copy(path, Path.Combine(outDir, Path.GetFileName(path)), true); continue; }
     var refs = new Dictionary<string, AssemblyNameReference>();
     int moved = 0;
     foreach (var tr in m.GetTypeReferences().ToList())
     {
-        if (tr.Scope != windows || tr.DeclaringType != null) continue;
+        if (!Moves(tr.Scope) || tr.DeclaringType != null) continue;
         if (!owner.TryGetValue(tr.FullName, out var contract)) { Console.Error.WriteLine($"not found: {tr.FullName}"); continue; }
         if (!refs.TryGetValue(contract, out var ar))
         {

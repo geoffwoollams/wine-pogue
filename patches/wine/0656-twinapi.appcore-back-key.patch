@@ -1,0 +1,315 @@
+Subject: twinapi.appcore: the back key for phone apps, SystemNavigationManager.BackRequested
+
+A phone has a back key, and Phone apps go back a page with it, or close at their first page. The core window now
+raises Windows.Phone's HardwareButtons.BackPressed (windows.phone hooks in with __wine_core_phone_back) and then
+SystemNavigationManager.BackRequested, newest handler first until one handles it; when none does and the app is a
+Phone app, it closes, as on a phone. Back is Win+Backspace and the browser back key for every app, and for Phone apps
+also Esc, Backspace when XAML had no use for the key (windows.ui.xaml tells twinapi.appcore with __wine_core_key_used),
+the mouse's back button and a controller's B button (XInput, read every 33 ms while a phone handler is set).
+
+diff --git a/dlls/twinapi.appcore/core_input_gen.c b/dlls/twinapi.appcore/core_input_gen.c
+--- a/dlls/twinapi.appcore/core_input_gen.c
++++ b/dlls/twinapi.appcore/core_input_gen.c
+@@ -1,6 +1,7 @@
+ /* CoreWindow keyboard/pointer events. */
+ #include "private.h"
+ #include "windows.ui.core.h"
++#include "xinput.h"
+ #include "windows.system.h"
+ #include "windows.ui.input.h"
+ #include "wine/debug.h"
+@@ -1771,15 +1772,90 @@
+ 
+ IActivationFactory *pointer_point_factory = &pointer_point_statics.factory;
+ 
++/* the system's back button. Windows Phone has a back key (Windows.Phone.UI.Input.HardwareButtons, windows.phone.dll,
++ * which hands us its BackPressed raiser): Esc, Backspace (when no text box took it), the keyboard's Back key, the
++ * mouse's back button, Win+Backspace and the controller's B button press it, and unhandled it closes the app, as on a
++ * phone. Other apps get SystemNavigationManager.BackRequested from Win+Backspace and the keyboard's Back key, as on
++ * a PC. */
++static BOOL (CDECL *phone_back_pressed)(void);
++static BOOL key_used;          /* XAML used the key being handled (a text box took Backspace) */
++static BOOL phone_back_timer;
++#define PHONE_BACK_TIMER 0x7e8b
++static DWORD (WINAPI *pXInputGetState)(DWORD, XINPUT_STATE *);
++static WORD gamepad_buttons[XUSER_MAX_COUNT];
++
++void CDECL __wine_core_phone_back( BOOL (CDECL *pressed)(void) )
++{
++    TRACE( "pressed %p\n", pressed );
++    phone_back_pressed = pressed;
++}
++
++void CDECL __wine_core_key_used(void)
++{
++    key_used = TRUE;
++}
++
++static void raise_back( HWND hwnd )
++{
++    BOOL handled = FALSE;
++
++    TRACE( "back\n" );
++    if (phone_back_pressed) handled = phone_back_pressed();
++    if (!handled) handled = system_navigation_raise_back();
++    if (!handled && phone_back_pressed)
++    {
++        TRACE( "back not handled: the app closes, as on a phone\n" );
++        PostMessageW( hwnd, WM_CLOSE, 0, 0 );
++    }
++}
++
++static BOOL is_back_key( WPARAM vk )
++{
++    BOOL win = GetKeyState( VK_LWIN ) < 0 || GetKeyState( VK_RWIN ) < 0;
++
++    if (vk == VK_BROWSER_BACK || (vk == VK_BACK && win)) return TRUE;
++    return phone_back_pressed && (vk == VK_ESCAPE || vk == VK_BACK || vk == VK_GAMEPAD_B);
++}
++
++/* a Windows Phone app's back key on the controller: B on any controller (the PS5 one's circle) */
++static void phone_back_poll( HWND hwnd )
++{
++    static BOOL loaded;
++    XINPUT_STATE state;
++    DWORD i;
++
++    if (!loaded)
++    {
++        HMODULE module = LoadLibraryW( L"xinput1_4.dll" );
++        loaded = TRUE;
++        if (module) pXInputGetState = (void *)GetProcAddress( module, "XInputGetState" );
++    }
++    if (!pXInputGetState) return;
++    for (i = 0; i < XUSER_MAX_COUNT; i++)
++    {
++        WORD buttons = pXInputGetState( i, &state ) == ERROR_SUCCESS ? state.Gamepad.wButtons : 0;
++        BOOL pressed = (buttons & XINPUT_GAMEPAD_B) && !(gamepad_buttons[i] & XINPUT_GAMEPAD_B);
++        gamepad_buttons[i] = buttons;
++        if (pressed && GetForegroundWindow() == hwnd) raise_back( hwnd );
++    }
++}
++
+ BOOL core_input_message(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, ICoreWindow *sender)
+ {
+     IUnknown **list;
+     UINT32 i, count;
+ 
+     input_hwnd = hwnd;
++    if (phone_back_pressed && !phone_back_timer)
++        phone_back_timer = !!SetTimer( hwnd, PHONE_BACK_TIMER, 33, NULL );
+ 
+     switch (msg)
+     {
++    case WM_TIMER:
++        if (wparam != PHONE_BACK_TIMER) return FALSE;
++        phone_back_poll( hwnd );
++        return TRUE;
++
+     case WM_ACTIVATE:
+         core_input_raise_activated(sender, LOWORD(wparam) == WA_INACTIVE ? CoreWindowActivationState_Deactivated :
+                                    (LOWORD(wparam) == WA_CLICKACTIVE ? CoreWindowActivationState_PointerActivated : CoreWindowActivationState_CodeActivated));
+@@ -1798,6 +1874,9 @@
+                                            msg == WM_SYSKEYDOWN ? CoreAcceleratorKeyEventType_SystemKeyDown :
+                                            CoreAcceleratorKeyEventType_SystemKeyUp;
+ 
++        BOOL used = key_used, handled = FALSE;
++
++        key_used = FALSE;
+         if (raise_accelerator(sender, type, wparam, lparam)) return TRUE;
+         if (keyboard_interceptor_raise(ev == EV_KEYDOWN, wparam, lparam)) return TRUE;
+         /* Win+Z: the Windows 8 app bar gesture */
+@@ -1816,9 +1895,12 @@
+             TRACE("key event %d vkey %#Ix\n", ev, wparam);
+             ITypedEventHandler_CoreWindow_KeyEventArgs_Invoke(
+                     (ITypedEventHandler_CoreWindow_KeyEventArgs *)list[i], sender, &args->IKeyEventArgs_iface);
++            handled |= args->handled;
+             IKeyEventArgs_Release(&args->IKeyEventArgs_iface);
+         }
+         handler_list_free(list, count);
++        /* the system's back key, when nothing used the key (a first press, not a repeat) */
++        if (msg == WM_KEYDOWN && !used && !handled && !(lparam & (1 << 30)) && is_back_key(wparam)) raise_back(hwnd);
+         return TRUE;
+     }
+     case WM_SYSCHAR:
+@@ -1868,6 +1950,9 @@
+         int ev;
+         WPARAM keys = LOWORD(wparam);
+ 
++        /* the mouse's back button is a Windows Phone app's back key */
++        if (msg == WM_XBUTTONDOWN && phone_back_pressed && GET_XBUTTON_WPARAM(wparam) == XBUTTON1) raise_back(hwnd);
++
+         if (msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL) ScreenToClient(hwnd, &pt);
+         d.x = pt.x / core_view_scale(); d.y = pt.y / core_view_scale();
+         d.left = keys & MK_LBUTTON; d.right = keys & MK_RBUTTON; d.middle = keys & MK_MBUTTON;
+diff --git a/dlls/twinapi.appcore/private.h b/dlls/twinapi.appcore/private.h
+--- a/dlls/twinapi.appcore/private.h
++++ b/dlls/twinapi.appcore/private.h
+@@ -68,6 +68,7 @@
+ extern IActivationFactory *core_cursor_factory;
+ extern IActivationFactory *pointer_visualization_factory;
+ extern IActivationFactory *system_navigation_factory;
++extern BOOL system_navigation_raise_back(void);
+ extern IActivationFactory *system_navigation_preview_factory;
+ extern IActivationFactory *lamp_array_factory;
+ extern IActivationFactory *lamp_array_effect_playlist_factory;
+diff --git a/dlls/twinapi.appcore/system_navigation.c b/dlls/twinapi.appcore/system_navigation.c
+--- a/dlls/twinapi.appcore/system_navigation.c
++++ b/dlls/twinapi.appcore/system_navigation.c
+@@ -23,8 +23,9 @@
+ WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
+ 
+ /* SystemNavigationManager.GetForCurrentView(): the title bar's back button and the system's back request (the
+- * phone's back key, Win+Backspace). The window has no back button and nothing sends back requests, so the
+- * visibility is kept and BackRequested handlers are kept but never called. */
++ * phone's back key, Win+Backspace). The window has no back button, so the visibility is only kept; BackRequested is
++ * raised for the system's back keys (core_input_gen.c: Win+Backspace, the keyboard's Back key, and for Windows Phone
++ * apps Esc, Backspace, the mouse's back button and the controller's B button too). */
+ 
+ #define MAX_HANDLERS 16
+ 
+@@ -103,6 +104,115 @@
+     return S_OK;
+ }
+ 
++struct back_args
++{
++    IBackRequestedEventArgs IBackRequestedEventArgs_iface;
++    LONG ref;
++    boolean handled;
++};
++
++static inline struct back_args *impl_from_IBackRequestedEventArgs( IBackRequestedEventArgs *iface )
++{
++    return CONTAINING_RECORD( iface, struct back_args, IBackRequestedEventArgs_iface );
++}
++
++static HRESULT WINAPI back_args_QueryInterface( IBackRequestedEventArgs *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IBackRequestedEventArgs ))
++    {
++        IBackRequestedEventArgs_AddRef( (*out = iface) );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI back_args_AddRef( IBackRequestedEventArgs *iface )
++{
++    return InterlockedIncrement( &impl_from_IBackRequestedEventArgs( iface )->ref );
++}
++
++static ULONG WINAPI back_args_Release( IBackRequestedEventArgs *iface )
++{
++    struct back_args *impl = impl_from_IBackRequestedEventArgs( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref) free( impl );
++    return ref;
++}
++
++static HRESULT WINAPI back_args_GetIids( IBackRequestedEventArgs *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI back_args_GetRuntimeClassName( IBackRequestedEventArgs *iface, HSTRING *name )
++{
++    static const WCHAR class_name[] = L"Windows.UI.Core.BackRequestedEventArgs";
++    return WindowsCreateString( class_name, ARRAY_SIZE(class_name) - 1, name );
++}
++
++static HRESULT WINAPI back_args_GetTrustLevel( IBackRequestedEventArgs *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI back_args_get_Handled( IBackRequestedEventArgs *iface, boolean *value )
++{
++    *value = impl_from_IBackRequestedEventArgs( iface )->handled;
++    return S_OK;
++}
++
++static HRESULT WINAPI back_args_put_Handled( IBackRequestedEventArgs *iface, boolean value )
++{
++    impl_from_IBackRequestedEventArgs( iface )->handled = value;
++    return S_OK;
++}
++
++static const struct IBackRequestedEventArgsVtbl back_args_vtbl =
++{
++    back_args_QueryInterface,
++    back_args_AddRef,
++    back_args_Release,
++    back_args_GetIids,
++    back_args_GetRuntimeClassName,
++    back_args_GetTrustLevel,
++    back_args_get_Handled,
++    back_args_put_Handled,
++};
++
++static struct navigation navigation;
++
++/* the system's back request: BackRequested, newest handler first as Windows does, until one handles it */
++BOOL system_navigation_raise_back(void)
++{
++    IEventHandler_BackRequestedEventArgs *handlers[MAX_HANDLERS];
++    struct back_args *args;
++    UINT32 i, count = 0;
++    boolean handled;
++
++    for (i = 0; i < MAX_HANDLERS; i++)
++        if (navigation.handlers[i]) IEventHandler_BackRequestedEventArgs_AddRef( (handlers[count++] = navigation.handlers[i]) );
++    if (!count) return FALSE;
++    if (!(args = calloc( 1, sizeof(*args) )))
++    {
++        while (count) IEventHandler_BackRequestedEventArgs_Release( handlers[--count] );
++        return FALSE;
++    }
++    args->IBackRequestedEventArgs_iface.lpVtbl = &back_args_vtbl;
++    args->ref = 1;
++    TRACE( "raising BackRequested for %u handlers\n", count );
++    while (count)
++    {
++        IEventHandler_BackRequestedEventArgs *handler = handlers[--count];
++        if (!args->handled)
++            IEventHandler_BackRequestedEventArgs_Invoke( handler, (IInspectable *)&navigation.ISystemNavigationManager_iface,
++                                                         &args->IBackRequestedEventArgs_iface );
++        IEventHandler_BackRequestedEventArgs_Release( handler );
++    }
++    handled = args->handled;
++    IBackRequestedEventArgs_Release( &args->IBackRequestedEventArgs_iface );
++    return handled;
++}
++
+ static const struct ISystemNavigationManagerVtbl navigation_vtbl =
+ {
+     navigation_QueryInterface,
+diff --git a/dlls/twinapi.appcore/twinapi.appcore.spec b/dlls/twinapi.appcore/twinapi.appcore.spec
+--- a/dlls/twinapi.appcore/twinapi.appcore.spec
++++ b/dlls/twinapi.appcore/twinapi.appcore.spec
+@@ -129,3 +129,5 @@
+ @ cdecl __wine_pointer_args_offset(ptr float float)
+ @ cdecl __wine_core_title_bar_paint(ptr long long)
+ @ cdecl __wine_core_title_bar_set_drag(ptr long)
++@ cdecl __wine_core_phone_back(ptr)
++@ cdecl __wine_core_key_used()
+diff --git a/dlls/windows.ui.xaml/window.c b/dlls/windows.ui.xaml/window.c
+--- a/dlls/windows.ui.xaml/window.c
++++ b/dlls/windows.ui.xaml/window.c
+@@ -1251,7 +1251,15 @@
+         /* XAML's own key events and keyboard navigation (Alt and its combinations too: access keys); CoreWindow
+          * still raises its key events, and Alt+F4 still closes */
+         if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) tooltip_hide();
+-        focus_key( msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN, wparam, lparam );
++        if (focus_key( msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN, wparam, lparam ) && msg == WM_KEYDOWN)
++        {
++            /* a control used it: not the system's back key (Backspace in a text box, Esc closing a flyout) */
++            static void (CDECL *core_key_used)(void);
++            HMODULE module;
++            if (!core_key_used && (module = GetModuleHandleW( L"twinapi.appcore.dll" )))
++                core_key_used = (void *)GetProcAddress( module, "__wine_core_key_used" );
++            if (core_key_used) core_key_used();
++        }
+         break;
+     case WM_CAPTURECHANGED:
+         if (window->captured && (HWND)lparam != hwnd)

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate WinRT classes as property bags (include/wine/winrt_bag.h) from Windows metadata.
 
-Usage: winrt-bag-gen.py WINDOWS.WINMD PREFIX CLASS... > dlls/<dll>/<prefix>_gen.c
+Usage: winrt-bag-gen.py WINDOWS.WINMD[:MORE.WINMD...] PREFIX CLASS... > dlls/<dll>/<prefix>_gen.c
   CLASS   a full class name, or a namespace followed by ".*" for its classes
   -CLASS  leaves a class out (one the DLL implements by hand)
   --hand IInterface.Method=function   the DLL's function does that method: it takes the method's arguments after iface
@@ -20,7 +20,7 @@ classes to register (in a comment at its end).
 import os, re, sys, uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from winmd2idl import Metadata, WinRT, Type, attr_string  # noqa: E402
+from winmd2idl import Metadata, WinRT, MultiWinRT, Type, attr_string  # noqa: E402
 
 PINTERFACE_NS = uuid.UUID('11f47ad5-7b73-42c0-abae-878b1e16adee')
 PRIM = {'boolean': ('boolean', 1), 'WCHAR': ('WCHAR', 2), 'INT8': ('INT8', 1), 'BYTE': ('BYTE', 1),
@@ -39,7 +39,7 @@ def cid(name):
 
 class Gen:
     def __init__(self, path, prefix, specs):
-        self.w = WinRT(Metadata(path))
+        self.w = MultiWinRT(path.split(os.pathsep))
         self.prefix = prefix
         self.classes = []
         self.hand = {}
@@ -123,7 +123,7 @@ class Gen:
         if k == 'interface': return '{%s}' % self.w.guid(i)
         if k == 'delegate': return 'delegate({%s})' % self.w.guid(i)
         if k == 'enum':
-            return 'enum(%s;%s)' % (n, 'u4' if self.w.attr((0x02, i + 1), 'FlagsAttribute') else 'i4')
+            return 'enum(%s;%s)' % (n, 'u4' if self.w.type_attr(i, 'FlagsAttribute') else 'i4')
         if k == 'runtimeclass': return 'rc(%s;%s)' % (n, self.sig(self.default_iface(i)))
         if k == 'struct':
             return 'struct(%s;%s)' % (n, ';'.join(self.sig(f[2]) for f in self.w.fields(i) if not f[0] & 0x10))
@@ -150,16 +150,43 @@ class Gen:
             for ifc in first + [ifc for ifc, ii in ifs if ifc not in first]:
                 t = self.w.typespec(ifc)
                 if t.kind == 'named' and t.name in self.w.types and t.name not in [o.name for o in out]: out.append(t)
-            r = self.w.md.tables[0x02][i]
-            n = self.w.typename_of(r[3]) if r[3][1] else None
+            n = self.w.base_name(i)
         return out
 
     def methods_of(self, t):
         return self.w.methods(self.w.types[t.name])
 
     # ---- what a method gives back by default
+    COLLECTIONS = {'Windows.Foundation.Collections.IIterable`1': 'BAG_ITERABLE',
+                   'Windows.Foundation.Collections.IVectorView`1': 'BAG_VECTOR_VIEW',
+                   'Windows.Foundation.Collections.IVector`1': 'BAG_VECTOR',
+                   'Windows.Foundation.Collections.IMapView`2': 'BAG_MAP_VIEW',
+                   'Windows.Foundation.Collections.IMap`2': 'BAG_MAP'}
+
+    def iid_of_sig(self, sig):
+        g = str(uuid.uuid5(PINTERFACE_NS, sig))
+        name = 'IID_bag_p_' + g.replace('-', '_')
+        self.guids[name] = g
+        return name
+
+    def empty_collection(self, t):
+        """an empty collection for a generic collection type, as Windows returns when there is nothing to list (only
+        for elements and keys a 32-bit caller passes in one stack slot), or None"""
+        kind = self.COLLECTIONS.get(t.name) if t.kind == 'generic' else None
+        if not kind: return None
+        for a in t.args:
+            k = self.kind(a)
+            if not (k in ('object', 'string', 'enum') or (k == 'prim' and self.layout(a)[0] <= 4)): return None
+        args = ';'.join(self.sig(a) for a in t.args)
+        if kind in ('BAG_MAP_VIEW', 'BAG_MAP'):
+            args = 'pinterface({02b51929-c1c4-4a7e-8940-0312b5c18500};%s)' % args   # IKeyValuePair<K, V>
+        iterable = self.iid_of_sig('pinterface({faa585ea-6214-4217-afda-7f46de5869b3};%s)' % args)
+        return 'bag_empty_new( %s, &%s, &%s )' % (kind, self.iid_of(t), iterable)
+
     def default_object(self, t):
         """an expression for a new object of type t (an IInspectable *), or NULL"""
+        empty = self.empty_collection(t)
+        if empty: return empty
         if t.kind == 'named' and t.name in self.classes:
             return 'bag_new( &%s )' % self.cname(t.name)
         if t.kind == 'named' and t.name in self.w.types and self.w.kind(self.w.types[t.name]) == 'interface':
@@ -354,14 +381,14 @@ class Gen:
             ifaces = self.class_ifaces(n)
             slots = self.slots_of(ifaces)
             ctor, factories, statics = False, [], []
-            for v in w.attr((0x02, i + 1), 'ActivatableAttribute'):
+            for v in w.type_attr(i, 'ActivatableAttribute'):
                 try:
                     f = attr_string(v, 2)[0]
                     if f in w.types and w.kind(w.types[f]) == 'interface': factories.append(Type('named', f))
                     else: ctor = True
                 except Exception:
                     ctor = True
-            for v in w.attr((0x02, i + 1), 'StaticAttribute'):
+            for v in w.type_attr(i, 'StaticAttribute'):
                 if not self.no_statics: statics.append(Type('named', attr_string(v, 2)[0]))
             fkey = skey = None
             if factories:
@@ -410,6 +437,9 @@ class Gen:
                 '    if (!object || (*(void ***)object)[0] != (void *)bag_QueryInterface) return FALSE;\n'
                 '    for (i = 0; bag_classes[i]; i++) if (bag_from( object )->cls == bag_classes[i]) return TRUE;\n'
                 '    return FALSE;\n}\n\n'
+                '/* an asynchronous operation (IAsyncOperation<T> of IID iid) complete at once with object (taken) */\n'
+                'HRESULT %(p)s_async_object( const GUID *iid, IInspectable *object, void **out )\n{\n'
+                '    return bag_async_new( iid, BAG_RESULT_OBJECT, object, NULL, 0, out );\n}\n\n'
                 'BOOL %(p)s_set_value( IInspectable *object, const WCHAR *name, const void *value, size_t size )\n{\n'
                 '    int i = %(p)s_is_ours( object ) ? bag_slot( bag_from( object )->cls, name ) : -1;\n'
                 '    if (i < 0 || bag_from( object )->cls->kinds[i] != BAG_VALUE) return FALSE;\n'

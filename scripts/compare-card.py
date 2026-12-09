@@ -10,8 +10,8 @@ FONT = "'Segoe UI','Inter','Helvetica Neue',Helvetica,Arial,sans-serif"
 ROWS = [  # platform, sub, wine, pogue, notes
     ("UWP / Microsoft Store", "Windows 10 and 11 apps", "no", "yes",
      ["CoreWindow and XAML apps and games", "Xbox Live sign-in answered offline, controller gyro"]),
-    ("Windows 8.x apps", ".NET and native", "no", "yes",
-     [".NET apps on CoreCLR, fetched for you", "32-bit and 64-bit packages"]),
+    ("Windows 8.x apps", "Phone, .NET and native", "no", "yes",
+     [".NET apps on CoreCLR, fetched for you", "Windows Phone 8.1 APIs, 32-bit and 64-bit"]),
     ("Windows 3.x", "16-bit programs", "yes", "plus",
      ["256-colour palette, MIDI synth, full-screen scaling", "controller as keys and mouse, VB runtimes fetched"]),
     ("DOS", "real and protected mode", "partial", "plus",

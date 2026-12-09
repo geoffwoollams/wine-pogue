@@ -37,10 +37,17 @@ for f in "$LIB"/*.dll "$NATIVE/System.Private.CoreLib.dll" "$WINMD"/*.winmd; do
     refs+=("-r:$f")
 done
 # each app twice: Any CPU (runs as 64-bit) and Any CPU preferring 32-bit (the Windows 8.x default: runs as 32-bit)
-for t in winrtcore xamlapp; do
+# phoneapp also refers to Wine's own Windows Phone metadata (windows.phone.winmd, installed in each prefix's WinMetaData;
+# its references pointed at the contract files like the ones above)
+for t in winrtcore xamlapp phoneapp; do
+    extra=()
+    if [ $t = phoneapp ]; then
+        dotnet "$CLR/winrefs-tool/winrefs.dll" "$CLR/refasm" "$WINMD"/*.winmd -- "$WINE_ROOT/share/wine/winmd/windows.phone.winmd" >/dev/null
+        extra=("-r:$CLR/refasm/windows.phone.winmd")
+    fi
     for platform in anycpu:$t anycpu32bitpreferred:${t}32; do
         dotnet "$CSC" -nologo -noconfig -nostdlib -platform:"${platform%%:*}" -target:exe \
-            -out:"$BUILD/tests/clr/${platform#*:}.exe" "${refs[@]}" "$REPO/tests/clr/$t.cs"
+            -out:"$BUILD/tests/clr/${platform#*:}.exe" "${refs[@]}" "${extra[@]}" "$REPO/tests/clr/$t.cs"
         dotnet "$CLR/winrefs-tool/winrefs.dll" --windows "$BUILD/tests/clr/${platform#*:}.exe" >/dev/null
     done
 done

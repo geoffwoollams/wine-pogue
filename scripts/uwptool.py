@@ -728,6 +728,29 @@ def winmd_namespaces(data):
     return found
 
 
+def metadata_folder(metadata):
+    """make System32\\WinMetaData one folder: Wine's setup makes it as "winmetadata" for its own .winmd files and Windows
+    sees both names as one, but Linux doesn't, so a prefix could have two, each hiding the other's files from Wine"""
+    parent, name = os.path.split(metadata)
+    try:
+        others = [n for n in os.listdir(parent) if n.lower() == name.lower() and n != name]
+    except OSError:
+        return
+    for other in others:
+        src = os.path.join(parent, other)
+        if not os.path.exists(metadata):
+            os.rename(src, metadata)
+            continue
+        for entry in os.listdir(src):
+            dest = os.path.join(metadata, entry)
+            if os.path.isdir(dest) and not os.path.islink(dest):
+                shutil.rmtree(dest)
+            elif os.path.lexists(dest):
+                os.remove(dest)
+            os.rename(os.path.join(src, entry), dest)
+        os.rmdir(src)
+
+
 def install_clr(drive_c, store, archs):
     r"""install CoreCLR for each architecture into the prefix (Program Files\dotnet\shared\Microsoft.NETCore.App\<ver>,
     Program Files (x86) for x86) and the WinRT metadata into System32\WinMetaData, each SDK contract file in a folder
@@ -763,6 +786,7 @@ def install_clr(drive_c, store, archs):
     key = "WinMetadata/any"
     try:
         metadata = os.path.join(drive_c, "windows", "system32", "WinMetaData")
+        metadata_folder(metadata)
         marker = os.path.join(metadata, ".wine-pogue")
         version = clr_offers(key)[0][0]
         try:
