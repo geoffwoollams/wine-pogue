@@ -260,6 +260,7 @@ Each line is `<name> <version> <sha256> <min-pogue> <source> [<source> ...]` (th
 | `WINE_UWP_WEB_USER_AGENT=...` | The user agent web views send and report (default: Windows' WebView's) |
 | `WINE_UWP_WEBVIEW2=wine` | Give apps WebView2 (`Microsoft.Web.WebView2.Core` and WinUI 2's WebView2 control) on Wine Gecko instead of their own WebView2 library, which finds no Edge. Experimental: Mahjong's ad page loads and renders its ad, but banners may still show only their "Ad" label |
 | `WINE_UWP_ADS=local` | Answer the Unity ad SDK of Microsoft's casual games in the process, as before: a rewarded video counts as watched at once and banners stay empty, with no ad shown |
+| `WINE_UWP_NO_MICROPHONE=1` | The app sees a computer without a microphone (its audio capture fails, as on Windows without one). Set for Forza Horizon 3 in its `apps/` file: its voice chat ends the game when the sign-in to its servers fails |
 | `WINE_REPORT_HOSTNAMES=1` | Report the PC's real IP addresses to the app (off by default) |
 | `WINEBOOT_HIDE_DIALOG=1` | Make or update a prefix without the window Wine shows meanwhile (Pogue sets it when it makes its prefixes ahead of time) |
 | `WINEDEBUG=-all` | Turn off logging (a release logs errors only; a build from source also logs fixmes and the WinRT channel; `WINEDEBUG=err+all,fixme+all,+twinapi` gives a release the full log) |
