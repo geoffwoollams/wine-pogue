@@ -46,6 +46,7 @@ UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplica
 | ✅ | Despicable Me: Minion Rush (`GAMELOFTSA.DespicableMeMinionRush`) | Playable (32-bit). |
 | ✅ | Hydro Thunder Hurricane (`Microsoft.Studios.HydroThunderHurricane`) | Playable (32-bit). |
 | ✅ | Jetpack Joyride (`HalfbrickStudiosPtyLtd.JetpackJoyride`) | Playable (32-bit) |
+| ⚠️ | Grand Theft Auto: San Andreas (`RockstarGames.GrandTheftAutoSanAndreas`) | 32-bit .NET app. Goes past the Social Club page (Offline) to the main menu and into the game; walking with the keyboard works. Tested briefly, offline. The Social Club page's text overlaps. |
 | ✅ | Forza Horizon 3 (`Microsoft.OpusPG`) | Playable. Its own online services are gone, so after Continue it loads for about three minutes while it retries them. |
 | ✅ | Forza Motorsport 7 (`Microsoft.ApolloBaseGame`) | Playable. |
 | ✅ | Microsoft Solitaire Collection (`Microsoft.MicrosoftSolitaireCollection`) | Playable. |
@@ -349,7 +350,7 @@ Store apps written in C# or VB are usually compiled to native code: by .NET Nati
 - an app built for Any CPU preferring 32-bit (Visual Studio's default for Windows 8.x apps) runs as 32-bit, as on Windows, so the `64only` runner can't run it.
 - Windows Phone 8.1 apps find the `Windows.Phone.*` APIs (the hardware back key, as Esc, Backspace or the controller's B, which closes the app on its first page; the status bar, vibration as controller rumble, battery, memory limits, contacts, speech, tiles ...), which Windows 10 and 11 desktops lack, made from the Windows Phone 8.0 and 8.1 metadata.
 
-`WINE_POGUE_CLR=mono` sends such an app to Wine Mono instead, and `WINE_POGUE_CORECLR_DIR` names another CoreCLR folder. `tests/clr` holds test apps (WinRT collections, events, async, XAML with bindings, events and the back key, the Windows Phone APIs, in 64 and 32 bits, and a Windows 8.1 and a Windows Phone 8.1 package): `tests/clr/build.sh` builds them (with the .NET SDK) and `tests/clr/run.sh` runs them in a throwaway prefix. These apps are new in wine-pogue: no real game of this kind has been tested yet.
+`WINE_POGUE_CLR=mono` sends such an app to Wine Mono instead, and `WINE_POGUE_CORECLR_DIR` names another CoreCLR folder. `tests/clr` holds test apps (WinRT collections, events, async, XAML with bindings, events and the back key, the Windows Phone APIs, in 64 and 32 bits, and a Windows 8.1 and a Windows Phone 8.1 package): `tests/clr/build.sh` builds them (with the .NET SDK) and `tests/clr/run.sh` runs them in a throwaway prefix. These apps are new in wine-pogue: Grand Theft Auto: San Andreas is the first real game of this kind tested (see the table above).
 
 ## Licences
 

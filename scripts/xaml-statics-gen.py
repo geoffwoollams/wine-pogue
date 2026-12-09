@@ -281,6 +281,7 @@ class Gen:
                 else: self.registered.discard(ns + '.' + m.group(2))
         self.structs = collections.OrderedDict()   # full name -> C name
         self.guids = collections.OrderedDict()     # C name -> guid string
+        self.vector_tables = collections.OrderedDict()   # C name -> the struct vector_iids of a collection property
         self.markup_props = {}                     # (owner short, property) -> (kind, enum full name or None)
         self.short_used = collections.Counter()
 
@@ -525,8 +526,34 @@ class Gen:
             return (fn, True, code) if code else stub
         return stub
 
+    COLLECTION_TEMPLATES = {'vector': '913337e9-11a1-4345-a3a2-4e7f956e222d', 'view': 'bbe1fa4c-b0e3-4583-baef-1f1b2e483e56',
+                            'iterable': 'faa585ea-6214-4217-afda-7f46de5869b3', 'iterator': '6a79e863-4300-459a-9966-cbb660963ee1'}
+
+    def vector_iids(self, t):
+        """the C name of a static struct vector_iids for IVector<T> of an object type T, or None"""
+        import uuid
+        if t.kind != 'generic' or t.name != 'Windows.Foundation.Collections.IVector`1': return None
+        arg = t.args[0]
+        if self.ctype(arg) != 'IInspectable *' or arg.kind == 'generic': return None
+        try: arg_sig = self.signature(arg)
+        except KeyError: return None
+        names = {}
+        for k, g in self.COLLECTION_TEMPLATES.items():
+            piid = str(uuid.uuid5(uuid.UUID('11f47ad5-7b73-42c0-abae-878b1e16adee'), 'pinterface({%s};%s)' % (g, arg_sig)))
+            names[k] = 'gen_PIID_%s' % piid.replace('-', '_')
+            self.guids[names[k]] = piid
+        element = self.value_iid(arg) or 'IID_IInspectable'
+        if element is False: return None
+        c = 'gen_vector_iids_%s' % names['vector'][9:]
+        self.vector_tables[c] = '{ &%s, &%s, &%s, &%s, &%s }' % (names['vector'], names['view'], names['iterable'],
+                                                                 names['iterator'], element)
+        return c
+
     def get_code(self, pfx, fn, t, owner, prop):
         ct = self.ctype(t)
+        if ct == 'IInspectable *' and pfx == 'GEN_M':
+            iids = self.vector_iids(t)
+            if iids: return 'GEN_M_GET_VECTOR( %s, %s, %s, %s )\n' % (fn, owner, prop, iids)
         if ct == 'IInspectable *':
             iid = self.value_iid(t)
             if iid is False: return None
@@ -1265,6 +1292,24 @@ BOOL xaml_generated_is_tearoff( void *iface )
 #define GEN_M_GET_OBJ( fn, owner, name, iid ) \
     static HRESULT WINAPI fn( void *iface, void **result ) \
     { return gen_get_object( GEN_TARGET, L ## #owner, L ## #name, iid, result ); }
+/* a read-only collection (InputScope.Names, ListBox.SelectedItems): empty, of the object's own, until the app adds to
+ * it, as Windows makes it with the object */
+static HRESULT gen_get_vector( IInspectable *target, const WCHAR *owner, const WCHAR *name, const struct vector_iids *iids,
+                               void **result )
+{
+    IInspectable *vector;
+    HRESULT hr;
+
+    if (FAILED(hr = gen_get_object( target, owner, name, iids->vector, result )) || *result) return hr;
+    if (FAILED(hr = vector_create( iids, NULL, NULL, &vector ))) return hr;
+    hr = gen_set( target, owner, name, vector );
+    if (SUCCEEDED(hr)) hr = IInspectable_QueryInterface( vector, iids->vector, result );
+    IInspectable_Release( vector );
+    return hr;
+}
+#define GEN_M_GET_VECTOR( fn, owner, name, iids ) \
+    static HRESULT WINAPI fn( void *iface, void **result ) \
+    { return gen_get_vector( GEN_TARGET, L ## #owner, L ## #name, &iids, result ); }
 #define GEN_M_GET( fn, owner, name, type, kind ) \
     static HRESULT WINAPI fn( void *iface, type *result ) \
     GEN_GET_BODY( GEN_TARGET, owner, name, gen_unbox_##kind( value, result ) )
@@ -1619,6 +1664,8 @@ def main():
     for name, guid in g.guids.items():
         if name.startswith('IID_'): out.append('#undef %s' % name)   # the header's short name for its own IID
         out.append(guid_c(name, guid))
+    for name, init in g.vector_tables.items():
+        out.append('static const struct vector_iids %s = %s;' % (name, init))
     out.append(RUNTIME)
     used_kinds = set(re.findall(r'gen_(?:un)?box_(\w+)\(', ''.join(bodies + member_bodies)))
     used_kinds |= set(re.findall(r'GEN_[AM]_(?:GET|PUT)\( \w+, \w+, \w+, \w+, (\w+) \)', ''.join(bodies + member_bodies)))
