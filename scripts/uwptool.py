@@ -614,16 +614,17 @@ def pe_clr_info(path):
     """(is the file an IL-only .NET image, its COR20 flags, is it PE32+, its metadata bytes) or None"""
     try:
         with open(path, "rb") as f:
-            data = f.read()
-        pe = struct.unpack_from("<I", data, 0x3c)[0]
-        if data[pe:pe + 4] != b"PE\0\0":
-            return None
-        nsec, optsz = struct.unpack_from("<H", data, pe + 6)[0], struct.unpack_from("<H", data, pe + 20)[0]
-        magic = struct.unpack_from("<H", data, pe + 24)[0]
-        dirs = pe + 24 + (112 if magic == 0x20b else 96)
-        clr_rva, clr_size = struct.unpack_from("<II", data, dirs + 14 * 8)
-        if not clr_rva:
-            return None
+            data = f.read(4096)   # the headers: the rest only for a .NET image (games' programs can be large)
+            pe = struct.unpack_from("<I", data, 0x3c)[0]
+            if data[pe:pe + 4] != b"PE\0\0":
+                return None
+            nsec, optsz = struct.unpack_from("<H", data, pe + 6)[0], struct.unpack_from("<H", data, pe + 20)[0]
+            magic = struct.unpack_from("<H", data, pe + 24)[0]
+            dirs = pe + 24 + (112 if magic == 0x20b else 96)
+            clr_rva, clr_size = struct.unpack_from("<II", data, dirs + 14 * 8)
+            if not clr_rva:
+                return None
+            data += f.read()
         secs = [struct.unpack_from("<IIII", data, pe + 24 + optsz + 40 * i + 8) for i in range(nsec)]
 
         def offset(rva):
@@ -652,6 +653,30 @@ def clr_app_arch(package_dir):
     if not info or not info[0] or not any(f in info[3] for f in CLR_WINRT_FRAMEWORKS):
         return None
     return "x86" if not info[2] and info[1] & (0x2 | 0x20000) else "x64"   # 32BITREQUIRED, 32BITPREFERRED
+
+
+def app_kind(package_dir, manifest):
+    """what a package is, for a front end: the Windows it was made for and its code, such as "Windows 8.1, .NET (IL-only)" """
+    if "schemas.microsoft.com/appx/manifest/foundation/windows10" in manifest:
+        made_for = "Windows 10/11"
+    elif "PhoneIdentity" in manifest:
+        made_for = "Windows Phone 8.1"
+    else:   # Windows 8.x: OSMinVersion 6.2 is Windows 8, 6.3 Windows 8.1 (which the 2013 schema needs)
+        min_os = re.search(r"<OSMinVersion>\s*([\d.]+)", manifest)
+        newer = "schemas.microsoft.com/appx/2013/manifest" in manifest or (min_os and min_os.group(1).startswith("6.3"))
+        made_for = "Windows 8.1" if newer else "Windows 8"
+    exe = re.search(r"<Application\b[^>]*\bExecutable=\"([^\"]+)\"", manifest)
+    path = exe and find_case_insensitive(package_dir, exe.group(1).replace("\\", "/"))
+    info = path and pe_clr_info(path)
+    if info and info[0]:
+        code = ".NET (IL-only)" if any(f in info[3] for f in CLR_WINRT_FRAMEWORKS) else ".NET (IL-only, not for WinRT)"
+    elif "Microsoft.NET.Native" in manifest:
+        code = ".NET Native"
+    elif info:
+        code = "mixed .NET and native code"
+    else:
+        code = "native code"
+    return "%s, %s" % (made_for, code)
 
 
 def winmd_namespaces(data):
@@ -1919,6 +1944,7 @@ def app_details(package_dir):
         "description": (resource_string(package_dir, description) if description else None) or element("Description"),
         "background_color": attr(visual, "BackgroundColor"),
         "executable": exe.group(1) if exe else None,
+        "kind": app_kind(package_dir, manifest),
         "family": package_family(manifest),
         "icon": os.path.abspath(icon) if icon else guess_image(package_dir, "icon"),
         "square_image": image(tile, "Square310x310Logo") or image(visual, "Square150x150Logo") or image(visual, "Logo")
