@@ -1,0 +1,1334 @@
+Subject: windows.ui.xaml: AutoSuggestBox, template bindings in templates presented by other controls
+
+AutoSuggestBox was a bare items control with nothing to type in. It now
+has its text box, the suggestion list in a popup below it (capped by
+MaxSuggestionListHeight), the query button when QueryIcon is set, and
+its events: TextChanged with the reason, SuggestionChosen while Up and
+Down move through the list (UpdateTextOnSelect puts the chosen item's
+TextMemberPath text in the box), QuerySubmitted on Enter, the query
+button or a clicked suggestion; Escape puts back the typed text.
+IsSuggestionListOpen follows the list.
+
+A {TemplateBinding} or {RelativeSource TemplatedParent} binding in a
+part of a control's template that another control presents (the
+NavigationView pane content its SplitView's template shows) looked for
+the nearest template root and found the SplitView, so Media Player's
+search box never appeared. Elements now remember the control whose
+template made them.
+diff --git a/dlls/windows.ui.xaml/autosuggest.c b/dlls/windows.ui.xaml/autosuggest.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.ui.xaml/autosuggest.c
+@@ -0,0 +1,1098 @@
++/*
++ * Windows.UI.Xaml.Controls.AutoSuggestBox: a text box with suggestions
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/*
++ * An AutoSuggestBox is an ItemsControl (its Items and ItemsSource are the suggestions) shown as Windows' template
++ * shows it, without the template: a TextBox of its own with the query button (QueryIcon) at its right end, and below
++ * it, while there are suggestions for what the user typed, a ListView of them in a popup.
++ *
++ * As on Windows: typing raises TextChanged (Reason UserInput), in which the app sets the suggestions; the app
++ * setting Text raises it with ProgrammaticChange. Arrowing through the suggestions raises SuggestionChosen and, with
++ * UpdateTextOnSelect, puts the suggestion's text (TextMemberPath) in the box (Reason SuggestionChosen); Escape puts
++ * the typed text back. Enter or the query button raises QuerySubmitted with the text and the suggestion arrowed to;
++ * clicking a suggestion raises SuggestionChosen then QuerySubmitted with it. The list closes when the box loses the
++ * focus, and IsSuggestionListOpen follows it.
++ */
++
++#include <math.h>
++
++#include "private.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(xaml);
++
++static const GUID IID_IAutoSuggestBox_local = {0x103e9b13,0x3400,0x4a16,{0x90,0xb9,0x69,0x12,0xbf,0x06,0x97,0x4f}};
++static const GUID IID_IAutoSuggestBoxTextChangedEventArgs_local =
++    {0x3a6f7254,0x1ed5,0x4bc5,{0xa0,0x60,0x65,0x55,0x30,0xbc,0xa6,0xba}};
++static const GUID IID_IAutoSuggestBoxSuggestionChosenEventArgs_local =
++    {0x396f7254,0x1ed5,0x4bc5,{0xa0,0x60,0x65,0x55,0x30,0xbc,0xa6,0xba}};
++static const GUID IID_IAutoSuggestBoxQuerySubmittedEventArgs_local =
++    {0x78dcb116,0x818a,0x4cb5,{0xbc,0xa7,0x38,0x2c,0xe6,0xdd,0xc9,0x0d}};
++
++enum { REASON_USER_INPUT, REASON_PROGRAMMATIC, REASON_SUGGESTION_CHOSEN };
++
++#define QUERY_WIDTH 32.0f
++#define LIST_MAX_HEIGHT 338.0f   /* AutoSuggestListMaxHeight */
++
++struct auto_suggest;
++
++struct suggest_layer
++{
++    struct xaml_element element;
++    struct auto_suggest *owner;
++    struct layout_rect box;
++};
++
++struct handler
++{
++    IUnknown IUnknown_iface;   /* TextChangedEventHandler or ItemClickEventHandler */
++    LONG ref;
++    const GUID *iid;
++    struct auto_suggest *owner;   /* NULL once it is gone */
++};
++
++struct auto_suggest
++{
++    struct element_ops ops;
++    const struct element_ops *base;
++    struct xaml_element *element;
++    IInspectable *text_box;            /* its TextBox */
++    struct xaml_element *text;
++    IInspectable *list;                /* its ListView of the suggestions */
++    struct xaml_element *list_element;
++    struct suggest_layer *layer;       /* the open list's popup */
++    IInspectable *layer_object;
++    struct handler *text_handler, *click_handler;
++    EventRegistrationToken text_token, click_token;
++    IInspectable *source;              /* the ItemsSource the list was given, not referenced */
++    BOOL setting;                      /* putting text in the box or the Text property ourselves */
++    INT32 reason;                      /* of the next TextChanged */
++    UINT32 changes;                    /* TextChanged raised, for CheckCurrent */
++    HSTRING typed;                     /* the user's text, while arrowing through the suggestions */
++    INT32 highlight;                   /* the suggestion arrowed to, or -1 */
++    BOOL query_hover, query_pressed;
++    BOOL has_query;                    /* the box's padding leaves room for the query button */
++};
++
++static struct auto_suggest *suggest_from_element( struct xaml_element *element )
++{
++    return CONTAINING_RECORD( element->ops, struct auto_suggest, ops );
++}
++
++static IInspectable *suggest_value( struct auto_suggest *impl, const WCHAR *name )
++{
++    return markup_get_generated( impl->element->outer, L"AutoSuggestBox", name );
++}
++
++static BOOL suggest_bool( struct auto_suggest *impl, const WCHAR *name, BOOL def )
++{
++    IInspectable *object = suggest_value( impl, name );
++    IPropertyValue *pv;
++    boolean value = def;
++
++    if (!object) return def;
++    if (SUCCEEDED(IInspectable_QueryInterface( object, &IID_IPropertyValue, (void **)&pv )))
++    {
++        if (FAILED(IPropertyValue_GetBoolean( pv, &value ))) value = def;
++        IPropertyValue_Release( pv );
++    }
++    IInspectable_Release( object );
++    return value;
++}
++
++static double suggest_double( struct auto_suggest *impl, const WCHAR *name, double def )
++{
++    IInspectable *object = suggest_value( impl, name );
++    IPropertyValue *pv;
++    DOUBLE value = def;
++
++    if (!object) return def;
++    if (SUCCEEDED(IInspectable_QueryInterface( object, &IID_IPropertyValue, (void **)&pv )))
++    {
++        if (FAILED(IPropertyValue_GetDouble( pv, &value ))) value = def;
++        IPropertyValue_Release( pv );
++    }
++    IInspectable_Release( object );
++    return value;
++}
++
++/* a string property, or NULL */
++static HSTRING suggest_string( struct auto_suggest *impl, const WCHAR *name )
++{
++    IInspectable *object = suggest_value( impl, name );
++    HSTRING str = NULL;
++    IPropertyValue *pv;
++
++    if (!object) return NULL;
++    if (SUCCEEDED(IInspectable_QueryInterface( object, &IID_IPropertyValue, (void **)&pv )))
++    {
++        if (FAILED(IPropertyValue_GetString( pv, &str ))) str = NULL;
++        IPropertyValue_Release( pv );
++    }
++    IInspectable_Release( object );
++    return str;
++}
++
++static IPropertyValueStatics *property_value_statics(void)
++{
++    static const WCHAR name[] = L"Windows.Foundation.PropertyValue";
++    IPropertyValueStatics *statics;
++    HSTRING_HEADER header;
++    HSTRING class_name;
++
++    WindowsCreateStringReference( name, wcslen( name ), &header, &class_name );
++    if (FAILED(RoGetActivationFactory( class_name, &IID_IPropertyValueStatics, (void **)&statics ))) return NULL;
++    return statics;
++}
++
++static void suggest_set( struct auto_suggest *impl, const WCHAR *name, HSTRING str, int boolean_value )
++{
++    IPropertyValueStatics *statics = property_value_statics();
++    IInspectable *value = NULL;
++    BOOL setting = impl->setting;
++
++    if (!statics) return;
++    if (boolean_value >= 0) IPropertyValueStatics_CreateBoolean( statics, boolean_value, &value );
++    else IPropertyValueStatics_CreateString( statics, str, &value );
++    IPropertyValueStatics_Release( statics );
++    if (!value) return;
++    impl->setting = TRUE;
++    markup_set_value_owned( impl->element->outer, L"AutoSuggestBox", name, value );
++    impl->setting = setting;
++    IInspectable_Release( value );
++}
++
++/* ===== event args ===== */
++
++struct suggest_args
++{
++    IInspectable IInspectable_iface;
++    LONG ref;
++    const GUID *iid;
++    const WCHAR *class_name;
++    struct auto_suggest *owner;     /* TextChanged: CheckCurrent; its element referenced */
++    INT32 reason;
++    UINT32 change;
++    HSTRING text;
++    IInspectable *item;
++};
++
++static struct suggest_args *args_from_iface( IInspectable *iface )
++{
++    return CONTAINING_RECORD( iface, struct suggest_args, IInspectable_iface );
++}
++
++static HRESULT WINAPI args_QueryInterface( IInspectable *iface, REFIID iid, void **out )
++{
++    struct suggest_args *impl = args_from_iface( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, impl->iid ))
++    {
++        *out = iface;
++        IInspectable_AddRef( iface );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI args_AddRef( IInspectable *iface )
++{
++    return InterlockedIncrement( &args_from_iface( iface )->ref );
++}
++
++static ULONG WINAPI args_Release( IInspectable *iface )
++{
++    struct suggest_args *impl = args_from_iface( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        if (impl->owner) IInspectable_Release( impl->owner->element->outer );
++        WindowsDeleteString( impl->text );
++        if (impl->item) IInspectable_Release( impl->item );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI args_GetIids( IInspectable *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI args_GetRuntimeClassName( IInspectable *iface, HSTRING *name )
++{
++    const WCHAR *str = args_from_iface( iface )->class_name;
++    return WindowsCreateString( str, wcslen( str ), name );
++}
++
++static HRESULT WINAPI args_GetTrustLevel( IInspectable *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI text_args_get_Reason( IInspectable *iface, INT32 *value )
++{
++    *value = args_from_iface( iface )->reason;
++    return S_OK;
++}
++
++static HRESULT WINAPI text_args_put_Reason( IInspectable *iface, INT32 value )
++{
++    args_from_iface( iface )->reason = value;
++    return S_OK;
++}
++
++/* whether the text is still the one this TextChanged was for: an app's late suggestions are dropped otherwise */
++static HRESULT WINAPI text_args_CheckCurrent( IInspectable *iface, boolean *value )
++{
++    struct suggest_args *impl = args_from_iface( iface );
++    *value = impl->owner && impl->owner->changes == impl->change;
++    return S_OK;
++}
++
++/* implements Windows.UI.Xaml.Controls.IAutoSuggestBoxTextChangedEventArgs */
++static const void *const text_args_vtbl[] =
++{
++    args_QueryInterface, args_AddRef, args_Release, args_GetIids, args_GetRuntimeClassName, args_GetTrustLevel,
++    text_args_get_Reason, text_args_put_Reason, text_args_CheckCurrent,
++};
++
++static HRESULT WINAPI chosen_args_get_SelectedItem( IInspectable *iface, IInspectable **value )
++{
++    if ((*value = args_from_iface( iface )->item)) IInspectable_AddRef( *value );
++    return S_OK;
++}
++
++/* implements Windows.UI.Xaml.Controls.IAutoSuggestBoxSuggestionChosenEventArgs */
++static const void *const chosen_args_vtbl[] =
++{
++    args_QueryInterface, args_AddRef, args_Release, args_GetIids, args_GetRuntimeClassName, args_GetTrustLevel,
++    chosen_args_get_SelectedItem,
++};
++
++static HRESULT WINAPI query_args_get_QueryText( IInspectable *iface, HSTRING *value )
++{
++    return WindowsDuplicateString( args_from_iface( iface )->text, value );
++}
++
++static HRESULT WINAPI query_args_get_ChosenSuggestion( IInspectable *iface, IInspectable **value )
++{
++    if ((*value = args_from_iface( iface )->item)) IInspectable_AddRef( *value );
++    return S_OK;
++}
++
++/* implements Windows.UI.Xaml.Controls.IAutoSuggestBoxQuerySubmittedEventArgs */
++static const void *const query_args_vtbl[] =
++{
++    args_QueryInterface, args_AddRef, args_Release, args_GetIids, args_GetRuntimeClassName, args_GetTrustLevel,
++    query_args_get_QueryText, query_args_get_ChosenSuggestion,
++};
++
++static struct suggest_args *args_create( const void *const *vtbl, const GUID *iid, const WCHAR *class_name )
++{
++    struct suggest_args *args;
++
++    if (!(args = calloc( 1, sizeof(*args) ))) return NULL;
++    args->IInspectable_iface.lpVtbl = (const IInspectableVtbl *)vtbl;
++    args->ref = 1;
++    args->iid = iid;
++    args->class_name = class_name;
++    return args;
++}
++
++/* a TypedEventHandler<AutoSuggestBox, ...> event */
++static void raise_event( struct auto_suggest *impl, const WCHAR *name, struct suggest_args *args )
++{
++    IInspectable *sender;
++
++    if (!args) return;
++    if (element_event_listened( impl->element, name, FALSE ) &&
++        SUCCEEDED(IInspectable_QueryInterface( impl->element->outer, &IID_IAutoSuggestBox_local, (void **)&sender )))
++    {
++        TRACE( "%p: %s.\n", impl->element, debugstr_w(name) );
++        element_event_invoke_sender( impl->element, name, sender, &args->IInspectable_iface );
++        IInspectable_Release( sender );
++    }
++    IInspectable_Release( &args->IInspectable_iface );
++}
++
++static void raise_text_changed( struct auto_suggest *impl, INT32 reason )
++{
++    struct suggest_args *args = args_create( text_args_vtbl, &IID_IAutoSuggestBoxTextChangedEventArgs_local,
++                                             L"Windows.UI.Xaml.Controls.AutoSuggestBoxTextChangedEventArgs" );
++    if (!args) return;
++    args->reason = reason;
++    args->change = ++impl->changes;
++    args->owner = impl;
++    IInspectable_AddRef( impl->element->outer );
++    raise_event( impl, L"TextChanged", args );
++}
++
++static void raise_suggestion_chosen( struct auto_suggest *impl, IInspectable *item )
++{
++    struct suggest_args *args = args_create( chosen_args_vtbl, &IID_IAutoSuggestBoxSuggestionChosenEventArgs_local,
++                                             L"Windows.UI.Xaml.Controls.AutoSuggestBoxSuggestionChosenEventArgs" );
++    if (!args) return;
++    if ((args->item = item)) IInspectable_AddRef( item );
++    raise_event( impl, L"SuggestionChosen", args );
++}
++
++static HSTRING box_text( struct auto_suggest *impl );
++
++static void raise_query_submitted( struct auto_suggest *impl, IInspectable *item )
++{
++    struct suggest_args *args = args_create( query_args_vtbl, &IID_IAutoSuggestBoxQuerySubmittedEventArgs_local,
++                                             L"Windows.UI.Xaml.Controls.AutoSuggestBoxQuerySubmittedEventArgs" );
++    if (!args) return;
++    args->text = box_text( impl );
++    if ((args->item = item)) IInspectable_AddRef( item );
++    raise_event( impl, L"QuerySubmitted", args );
++}
++
++/* ===== the text box ===== */
++
++static HSTRING box_text( struct auto_suggest *impl )
++{
++    ITextBox *box;
++    HSTRING text = NULL;
++
++    if (impl->text_box && SUCCEEDED(IInspectable_QueryInterface( impl->text_box, &IID_ITextBox, (void **)&box )))
++    {
++        ITextBox_get_Text( box, &text );
++        ITextBox_Release( box );
++    }
++    return text;
++}
++
++/* text the app or a chosen suggestion puts in the box: the Text property follows, then TextChanged */
++static void set_text( struct auto_suggest *impl, HSTRING text, INT32 reason )
++{
++    ITextBox *box;
++    BOOL setting = impl->setting;
++
++    impl->setting = TRUE;
++    if (impl->text_box && SUCCEEDED(IInspectable_QueryInterface( impl->text_box, &IID_ITextBox, (void **)&box )))
++    {
++        ITextBox_put_Text( box, text );
++        ITextBox_put_SelectionStart( box, WindowsGetStringLen( text ) );
++        ITextBox_Release( box );
++    }
++    impl->setting = setting;
++    if (reason != REASON_PROGRAMMATIC) suggest_set( impl, L"Text", text, -1 );
++    raise_text_changed( impl, reason );
++}
++
++/* the suggestion's text: its TextMemberPath, or the item as text */
++static HSTRING item_text( struct auto_suggest *impl, IInspectable *item )
++{
++    HSTRING path = suggest_string( impl, L"TextMemberPath" ), text;
++    IInspectable *member;
++
++    if (path && WindowsGetStringLen( path ) && (member = binding_read_member( item, WindowsGetStringRawBuffer( path, NULL ) )))
++    {
++        text = object_to_text( member );
++        IInspectable_Release( member );
++    }
++    else text = object_to_text( item );
++    WindowsDeleteString( path );
++    return text;
++}
++
++/* ===== the suggestion list ===== */
++
++static void close_list( struct auto_suggest *impl );
++
++static void list_choose( struct auto_suggest *impl, IInspectable *item, BOOL submit )
++{
++    HSTRING text;
++
++    IInspectable_AddRef( impl->element->outer );
++    raise_suggestion_chosen( impl, item );
++    if (suggest_bool( impl, L"UpdateTextOnSelect", TRUE ) && (text = item_text( impl, item )))
++    {
++        set_text( impl, text, REASON_SUGGESTION_CHOSEN );
++        WindowsDeleteString( text );
++    }
++    if (submit)
++    {
++        close_list( impl );
++        raise_query_submitted( impl, item );
++        if (impl->text) focus_set( impl->text, FocusState_Programmatic );
++    }
++    IInspectable_Release( impl->element->outer );
++}
++
++static inline struct suggest_layer *layer_from_element( struct xaml_element *element )
++{
++    return CONTAINING_RECORD( element, struct suggest_layer, element );
++}
++
++static double list_max_height( struct auto_suggest *impl )
++{
++    double max = suggest_double( impl, L"MaxSuggestionListHeight", INFINITY );
++    return max > 0 ? min( max, LIST_MAX_HEIGHT ) : LIST_MAX_HEIGHT;
++}
++
++static void layer_measure( struct xaml_element *element, struct layout_context *ctx, float avail_width,
++                           float avail_height, float *width, float *height )
++{
++    struct suggest_layer *layer = layer_from_element( element );
++    struct auto_suggest *impl = layer->owner;
++
++    *width = isfinite( avail_width ) ? avail_width : 0;
++    *height = isfinite( avail_height ) ? avail_height : 0;
++    if (!impl || !impl->list_element) return;
++    element_measure( impl->list_element, ctx, max( 0.0f, impl->element->bounds.width - 2 ), list_max_height( impl ) );
++}
++
++static void layer_arrange( struct xaml_element *element, struct layout_context *ctx )
++{
++    struct suggest_layer *layer = layer_from_element( element );
++    const struct layout_rect *window = &element->bounds, *anchor;
++    struct auto_suggest *impl = layer->owner;
++    struct layout_rect *box = &layer->box;
++    float below, above;
++
++    memset( box, 0, sizeof(*box) );
++    if (!impl || !impl->list_element || !items_count( impl->list )) return;
++    anchor = &impl->element->bounds;
++    box->width = min( anchor->width, window->width );
++    box->height = min( impl->list_element->desired_height + 2, (float)list_max_height( impl ) );
++    below = window->y + window->height - (anchor->y + anchor->height);
++    above = anchor->y - window->y;
++    box->height = min( box->height, max( below, above ) );
++    box->x = max( window->x, min( anchor->x, window->x + window->width - box->width ) );
++    box->y = box->height <= below || below >= above ? anchor->y + anchor->height : anchor->y - box->height;
++    element_arrange( impl->list_element, ctx, box->x + 1, box->y + 1, max( 0.0f, box->width - 2 ),
++                     max( 0.0f, box->height - 2 ) );
++}
++
++static void layer_render( struct xaml_element *element, struct layout_context *ctx )
++{
++    struct suggest_layer *layer = layer_from_element( element );
++    static const Thickness one = { 1, 1, 1, 1 };
++    Color background = { 0xff, 0xf2, 0xf2, 0xf2 };   /* SystemControlTransientBackgroundBrush */
++
++    if (!layer->owner || !layer->owner->list_element || layer->box.height <= 0) return;
++    if (ctx->dark) background.R = background.G = background.B = 0x2b;
++    element_fill_argb( ctx, &layer->box, background );
++    element_frame_color( ctx, &layer->box, &one, ctx->dark ? RGB(0x76, 0x76, 0x76) : RGB(0xcc, 0xcc, 0xcc) );
++    element_render( layer->owner->list_element, ctx );
++}
++
++static UINT32 layer_child_count( struct xaml_element *element )
++{
++    struct suggest_layer *layer = layer_from_element( element );
++    return layer->owner && layer->owner->list_element ? 1 : 0;
++}
++
++static struct xaml_element *layer_child_at( struct xaml_element *element, UINT32 index )
++{
++    struct suggest_layer *layer = layer_from_element( element );
++    return !index && layer->owner ? layer->owner->list_element : NULL;
++}
++
++/* only the list takes the pointer: the box above stays usable */
++static BOOL layer_hit_self( struct xaml_element *element, float x, float y )
++{
++    const struct layout_rect *b = &layer_from_element( element )->box;
++    return x >= b->x && y >= b->y && x < b->x + b->width && y < b->y + b->height;
++}
++
++static void layer_destroy( struct xaml_element *element )
++{
++    free( layer_from_element( element ) );
++}
++
++static const struct element_ops layer_ops =
++{
++    .measure = layer_measure,
++    .arrange = layer_arrange,
++    .render = layer_render,
++    .child_count = layer_child_count,
++    .child_at = layer_child_at,
++    .hit_self = layer_hit_self,
++    .destroy = layer_destroy,
++};
++
++/* the ListView shows the box's suggestions: its ItemsSource, or its Items */
++static void list_update_source( struct auto_suggest *impl )
++{
++    IItemsControl *items, *list;
++    IInspectable *source = NULL;
++    IDataTemplate *template = NULL;
++    IInspectable *vector = NULL;
++
++    if (!impl->list) return;
++    if (FAILED(IInspectable_QueryInterface( impl->element->outer, &IID_IItemsControl, (void **)&items ))) return;
++    if (FAILED(IInspectable_QueryInterface( impl->list, &IID_IItemsControl, (void **)&list )))
++    {
++        IItemsControl_Release( items );
++        return;
++    }
++    IItemsControl_get_ItemsSource( items, &source );
++    if (!source && SUCCEEDED(IItemsControl_get_Items( items, (void *)&vector ))) source = vector;
++    if (source != impl->source)
++    {
++        TRACE( "%p: suggestions %p.\n", impl->element, source );
++        impl->source = source;
++        impl->highlight = -1;
++        IItemsControl_put_ItemsSource( list, source );
++    }
++    IItemsControl_get_ItemTemplate( items, &template );
++    IItemsControl_put_ItemTemplate( list, template );
++    if (template) IDataTemplate_Release( template );
++    if (source) IInspectable_Release( source );
++    IItemsControl_Release( list );
++    IItemsControl_Release( items );
++}
++
++static void open_list( struct auto_suggest *impl )
++{
++    struct suggest_layer *layer;
++
++    if (impl->layer || !impl->list_element) return;
++    if (!(layer = calloc( 1, sizeof(*layer) ))) return;
++    element_init( &layer->element, &layer_ops, L"Windows.UI.Xaml.Controls.Primitives.Popup", NULL );
++    if (FAILED(element_compose( &layer->element, NULL, NULL, &layer->element.IInspectable_inner,
++                                (void **)&impl->layer_object )))
++    {
++        free( layer );
++        return;
++    }
++    layer->owner = impl;
++    layer->element.context_owner = impl->element;
++    impl->layer = layer;
++    element_set_parent( impl->list_element, &layer->element );
++    if (!window_popup_show( &layer->element, FALSE ))
++    {
++        WARN( "no room for another popup.\n" );
++        close_list( impl );
++        return;
++    }
++    TRACE( "%p: list open.\n", impl->element );
++    suggest_set( impl, L"IsSuggestionListOpen", NULL, TRUE );
++}
++
++static void close_list( struct auto_suggest *impl )
++{
++    struct suggest_layer *layer = impl->layer;
++
++    if (!layer) return;
++    TRACE( "%p: list closed.\n", impl->element );
++    impl->layer = NULL;
++    impl->highlight = -1;
++    WindowsDeleteString( impl->typed );
++    impl->typed = NULL;
++    if (impl->list_element && impl->list_element->parent == &layer->element) element_set_parent( impl->list_element, NULL );
++    layer->owner = NULL;
++    window_popup_hide( &layer->element );
++    IInspectable_Release( impl->layer_object );
++    impl->layer_object = NULL;
++    suggest_set( impl, L"IsSuggestionListOpen", NULL, FALSE );
++}
++
++/* after TextChanged: the list shows the suggestions the app gave, if any */
++static void refresh_list( struct auto_suggest *impl )
++{
++    list_update_source( impl );
++    if (impl->list && items_count( impl->list ) > 0 && element_focus_state( impl->text ) != FocusState_Unfocused)
++        open_list( impl );
++    else close_list( impl );
++    window_invalidate();
++}
++
++static void highlight( struct auto_suggest *impl, INT32 index )
++{
++    INT32 count = items_count( impl->list );
++    IInspectable *item;
++    ISelector *selector;
++    IListViewBase *base;
++    HSTRING text;
++
++    if (!count) return;
++    if (index < -1) index = count - 1;
++    if (index >= count) index = -1;
++    if (impl->highlight < 0 && index >= 0 && !impl->typed) impl->typed = box_text( impl );
++    impl->highlight = index;
++    if (SUCCEEDED(IInspectable_QueryInterface( impl->list, &IID_ISelector, (void **)&selector )))
++    {
++        ISelector_put_SelectedIndex( selector, index );
++        ISelector_Release( selector );
++    }
++    if (index < 0)
++    {
++        /* back above the list: the typed text again */
++        if (impl->typed)
++        {
++            text = impl->typed;
++            impl->typed = NULL;
++            set_text( impl, text, REASON_PROGRAMMATIC );
++            WindowsDeleteString( text );
++        }
++        return;
++    }
++    if (!(item = items_item_at( impl->list, index ))) return;
++    if (SUCCEEDED(IInspectable_QueryInterface( impl->list, &IID_IListViewBase, (void **)&base )))
++    {
++        IListViewBase_ScrollIntoView( base, item );
++        IListViewBase_Release( base );
++    }
++    list_choose( impl, item, FALSE );
++    IInspectable_Release( item );
++}
++
++/* ===== handlers on the box and the list ===== */
++
++static struct handler *handler_from_IUnknown( IUnknown *iface )
++{
++    return CONTAINING_RECORD( iface, struct handler, IUnknown_iface );
++}
++
++static HRESULT WINAPI handler_QueryInterface( IUnknown *iface, REFIID iid, void **out )
++{
++    struct handler *impl = handler_from_IUnknown( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, impl->iid ))
++    {
++        *out = iface;
++        IUnknown_AddRef( iface );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI handler_AddRef( IUnknown *iface )
++{
++    return InterlockedIncrement( &handler_from_IUnknown( iface )->ref );
++}
++
++static ULONG WINAPI handler_Release( IUnknown *iface )
++{
++    struct handler *impl = handler_from_IUnknown( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref) free( impl );
++    return ref;
++}
++
++/* the user typed: the Text property follows, TextChanged (UserInput), then the list shows what the app suggests */
++static HRESULT WINAPI text_handler_Invoke( IUnknown *iface, IInspectable *sender, IInspectable *args )
++{
++    struct auto_suggest *impl = handler_from_IUnknown( iface )->owner;
++    HSTRING text;
++
++    if (!impl || impl->setting) return S_OK;
++    IInspectable_AddRef( impl->element->outer );
++    text = box_text( impl );
++    TRACE( "%p: typed %s.\n", impl->element, debugstr_hstring( text ) );
++    suggest_set( impl, L"Text", text, -1 );
++    WindowsDeleteString( text );
++    WindowsDeleteString( impl->typed );
++    impl->typed = NULL;
++    impl->highlight = -1;
++    raise_text_changed( impl, REASON_USER_INPUT );
++    refresh_list( impl );
++    IInspectable_Release( impl->element->outer );
++    return S_OK;
++}
++
++static HRESULT WINAPI click_handler_Invoke( IUnknown *iface, IInspectable *sender, IItemClickEventArgs *args )
++{
++    struct auto_suggest *impl = handler_from_IUnknown( iface )->owner;
++    IInspectable *item = NULL;
++
++    if (!impl || !args) return S_OK;
++    IItemClickEventArgs_get_ClickedItem( args, &item );
++    TRACE( "%p: clicked %p.\n", impl->element, item );
++    if (item)
++    {
++        list_choose( impl, item, TRUE );
++        IInspectable_Release( item );
++    }
++    return S_OK;
++}
++
++static const void *const text_handler_vtbl[] =
++{
++    handler_QueryInterface, handler_AddRef, handler_Release, text_handler_Invoke,
++};
++
++static const void *const click_handler_vtbl[] =
++{
++    handler_QueryInterface, handler_AddRef, handler_Release, click_handler_Invoke,
++};
++
++static struct handler *handler_create( const void *const *vtbl, const GUID *iid, struct auto_suggest *owner )
++{
++    struct handler *handler;
++
++    if (!(handler = calloc( 1, sizeof(*handler) ))) return NULL;
++    handler->IUnknown_iface.lpVtbl = (const IUnknownVtbl *)vtbl;
++    handler->ref = 1;
++    handler->iid = iid;
++    handler->owner = owner;
++    return handler;
++}
++
++/* ===== the box itself ===== */
++
++static BOOL has_query_icon( struct auto_suggest *impl )
++{
++    IInspectable *icon = suggest_value( impl, L"QueryIcon" );
++    if (icon) IInspectable_Release( icon );
++    return icon != NULL;
++}
++
++/* the text box's own values from the AutoSuggestBox's: PlaceholderText, Header, room for the query button */
++static void sync_box( struct auto_suggest *impl )
++{
++    IInspectable *header = suggest_value( impl, L"Header" );
++    HSTRING placeholder = suggest_string( impl, L"PlaceholderText" );
++    BOOL query = has_query_icon( impl );
++    ITextBox2 *box2;
++    IControl *control;
++
++    if (SUCCEEDED(IInspectable_QueryInterface( impl->text_box, &IID_ITextBox2, (void **)&box2 )))
++    {
++        ITextBox2_put_PlaceholderText( box2, placeholder );
++        if (header) ITextBox2_put_Header( box2, header );
++        ITextBox2_Release( box2 );
++    }
++    if (query != impl->has_query && SUCCEEDED(IInspectable_QueryInterface( impl->text_box, &IID_IControl, (void **)&control )))
++    {
++        Thickness padding = { 10, 5, query ? QUERY_WIDTH + 4 : 6, 6 };   /* TextControlThemePadding */
++        IControl_put_Padding( control, padding );
++        IControl_Release( control );
++        impl->has_query = query;
++    }
++    WindowsDeleteString( placeholder );
++    if (header) IInspectable_Release( header );
++}
++
++static void query_rect( struct auto_suggest *impl, struct layout_rect *rect )
++{
++    const struct layout_rect *b = impl->text ? &impl->text->bounds : &impl->element->bounds;
++    rect->width = QUERY_WIDTH;
++    rect->height = min( b->height, 32.0f );
++    rect->x = b->x + b->width - QUERY_WIDTH;
++    rect->y = b->y + b->height - rect->height;
++}
++
++static void suggest_measure( struct xaml_element *element, struct layout_context *ctx, float avail_width,
++                             float avail_height, float *width, float *height )
++{
++    struct auto_suggest *impl = suggest_from_element( element );
++
++    *width = *height = 0;
++    /* the box lost the focus (a click elsewhere, Tab): the list closes */
++    if (impl->layer)
++    {
++        struct xaml_element *focused = focus_get(), *e;
++        for (e = focused; e; e = e->parent) if (e == impl->element || e == &impl->layer->element) break;
++        if (!e) close_list( impl );
++        else list_update_source( impl );
++    }
++    if (!impl->text) return;
++    sync_box( impl );
++    element_measure( impl->text, ctx, avail_width, avail_height );
++    *width = impl->text->desired_width;
++    *height = impl->text->desired_height;
++}
++
++static void suggest_arrange( struct xaml_element *element, struct layout_context *ctx )
++{
++    struct auto_suggest *impl = suggest_from_element( element );
++    const struct layout_rect *b = &element->bounds;
++
++    if (impl->text) element_arrange( impl->text, ctx, b->x, b->y, b->width, b->height );
++}
++
++static void suggest_render( struct xaml_element *element, struct layout_context *ctx )
++{
++    struct auto_suggest *impl = suggest_from_element( element );
++    struct layout_rect rect, glyph;
++    COLORREF fg = ctx->foreground;
++    Color c;
++
++    if (!impl->text) return;
++    element_render( impl->text, ctx );
++    if (!impl->has_query) return;
++    query_rect( impl, &rect );
++    if (impl->query_hover || impl->query_pressed)
++    {
++        Color fill = { impl->query_pressed ? 0x66 : 0x33, 0, 0, 0 };
++        if (ctx->dark) fill.R = fill.G = fill.B = 0xff;
++        glyph = rect;
++        glyph.x += 2; glyph.y += 2; glyph.width -= 4; glyph.height -= 4;
++        element_fill_argb( ctx, &glyph, fill );
++    }
++    /* the Find symbol, as QueryIcon's SymbolIcon shows it */
++    glyph.width = glyph.height = 14;
++    glyph.x = rect.x + (rect.width - 14) / 2;
++    glyph.y = rect.y + (rect.height - 14) / 2;
++    c.A = 0xff; c.R = GetRValue( fg ); c.G = GetGValue( fg ); c.B = GetBValue( fg );
++    d2d_draw_glyphs( ctx, L"Segoe MDL2 Assets", 14, 400, L"\xe721", 1, &glyph, c );
++}
++
++static UINT32 suggest_child_count( struct xaml_element *element )
++{
++    return suggest_from_element( element )->text ? 1 : 0;
++}
++
++static struct xaml_element *suggest_child_at( struct xaml_element *element, UINT32 index )
++{
++    return index ? NULL : suggest_from_element( element )->text;
++}
++
++/* the query button takes the pointer, the text box the rest */
++static BOOL suggest_child_clip( struct xaml_element *element, struct layout_rect *rect )
++{
++    struct auto_suggest *impl = suggest_from_element( element );
++
++    *rect = element->bounds;
++    if (impl->has_query) rect->width = max( 0.0f, rect->width - QUERY_WIDTH );
++    return TRUE;
++}
++
++static BOOL suggest_hit_self( struct xaml_element *element, float x, float y )
++{
++    struct auto_suggest *impl = suggest_from_element( element );
++    struct layout_rect r;
++
++    if (!impl->has_query) return FALSE;
++    query_rect( impl, &r );
++    return x >= r.x && y >= r.y && x < r.x + r.width && y < r.y + r.height;
++}
++
++static void suggest_pointer( struct xaml_element *element, UINT msg, float x, float y )
++{
++    struct auto_suggest *impl = suggest_from_element( element );
++    BOOL inside = suggest_hit_self( element, x, y );
++    HSTRING text;
++
++    switch (msg)
++    {
++    case WM_MOUSEMOVE:
++        if (inside != impl->query_hover) window_invalidate_render();
++        impl->query_hover = inside;
++        break;
++    case WM_MOUSELEAVE:
++        impl->query_hover = impl->query_pressed = FALSE;
++        window_invalidate_render();
++        break;
++    case WM_LBUTTONDOWN:
++        impl->query_pressed = inside;
++        window_invalidate_render();
++        break;
++    case WM_LBUTTONUP:
++        if (impl->query_pressed && inside)
++        {
++            IInspectable_AddRef( element->outer );
++            close_list( impl );
++            text = box_text( impl );
++            TRACE( "%p: query button, %s.\n", element, debugstr_hstring( text ) );
++            WindowsDeleteString( text );
++            raise_query_submitted( impl, NULL );
++            IInspectable_Release( element->outer );
++        }
++        impl->query_pressed = FALSE;
++        window_invalidate_render();
++        break;
++    }
++}
++
++/* the keys the text box leaves: Up and Down through the suggestions, Enter submits, Escape closes the list */
++static BOOL suggest_key( struct xaml_element *element, BOOL down, WPARAM vk )
++{
++    struct auto_suggest *impl = suggest_from_element( element );
++    IInspectable *item = NULL;
++    HSTRING text;
++
++    if (!down) return vk == VK_RETURN || vk == VK_UP || vk == VK_DOWN || (vk == VK_ESCAPE && impl->layer);
++    switch (vk)
++    {
++    case VK_DOWN:
++    case VK_UP:
++        if (!impl->layer)
++        {
++            refresh_list( impl );
++            return impl->layer != NULL;
++        }
++        highlight( impl, vk == VK_DOWN ? impl->highlight + 1 : (impl->highlight < 0 ? -2 : impl->highlight - 1) );
++        return TRUE;
++    case VK_ESCAPE:
++        if (!impl->layer) return FALSE;
++        if ((text = impl->typed))
++        {
++            impl->typed = NULL;
++            set_text( impl, text, REASON_PROGRAMMATIC );
++            WindowsDeleteString( text );
++        }
++        close_list( impl );
++        return TRUE;
++    case VK_RETURN:
++        IInspectable_AddRef( element->outer );
++        if (impl->layer && impl->highlight >= 0) item = items_item_at( impl->list, impl->highlight );
++        close_list( impl );
++        raise_query_submitted( impl, item );
++        if (item) IInspectable_Release( item );
++        IInspectable_Release( element->outer );
++        return TRUE;
++    }
++    return FALSE;
++}
++
++static void suggest_destroy( struct xaml_element *element )
++{
++    struct auto_suggest *impl = suggest_from_element( element );
++    const struct element_ops *base = impl->base;
++    IListViewBase *list_base;
++    ITextBox *box;
++
++    close_list( impl );
++    if (impl->text_box)
++    {
++        if (SUCCEEDED(IInspectable_QueryInterface( impl->text_box, &IID_ITextBox, (void **)&box )))
++        {
++            ITextBox_remove_TextChanged( box, impl->text_token );
++            ITextBox_Release( box );
++        }
++        if (impl->text && impl->text->parent == element) element_set_parent( impl->text, NULL );
++        IInspectable_Release( impl->text_box );
++    }
++    if (impl->list)
++    {
++        if (SUCCEEDED(IInspectable_QueryInterface( impl->list, &IID_IListViewBase, (void **)&list_base )))
++        {
++            IListViewBase_remove_ItemClick( list_base, impl->click_token );
++            IListViewBase_Release( list_base );
++        }
++        IInspectable_Release( impl->list );
++    }
++    if (impl->text_handler)
++    {
++        impl->text_handler->owner = NULL;
++        IUnknown_Release( &impl->text_handler->IUnknown_iface );
++    }
++    if (impl->click_handler)
++    {
++        impl->click_handler->owner = NULL;
++        IUnknown_Release( &impl->click_handler->IUnknown_iface );
++    }
++    WindowsDeleteString( impl->typed );
++    element->ops = base;
++    free( impl );
++    if (base->destroy) base->destroy( element );
++}
++
++const struct element_ops *auto_suggest_base_ops( struct xaml_element *element )
++{
++    return element->ops->measure == suggest_measure ? suggest_from_element( element )->base : NULL;
++}
++
++/* dependency.c: one of its properties changed (the app set it, or we did) */
++void auto_suggest_changed( IInspectable *object, const WCHAR *name )
++{
++    struct xaml_element *element = element_from_object( object );
++    struct auto_suggest *impl;
++    HSTRING text, current;
++    INT32 order;
++
++    if (!element || !auto_suggest_base_ops( element )) return;
++    impl = suggest_from_element( element );
++    if (impl->setting) return;
++    if (!wcscmp( name, L"Text" ))
++    {
++        text = suggest_string( impl, L"Text" );
++        current = box_text( impl );
++        WindowsCompareStringOrdinal( text, current, &order );
++        TRACE( "%p: Text set to %s.\n", element, debugstr_hstring( text ) );
++        if (order) set_text( impl, text, REASON_PROGRAMMATIC );
++        WindowsDeleteString( current );
++        WindowsDeleteString( text );
++    }
++    else if (!wcscmp( name, L"IsSuggestionListOpen" ))
++    {
++        if (suggest_bool( impl, L"IsSuggestionListOpen", FALSE ))
++        {
++            list_update_source( impl );
++            if (items_count( impl->list )) open_list( impl );
++        }
++        else close_list( impl );
++    }
++    window_invalidate();
++}
++
++/* generic.c: a new AutoSuggestBox */
++void auto_suggest_attach( struct xaml_element *element )
++{
++    struct auto_suggest *impl;
++    IListViewBase *list_base;
++    ITextBox *box;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return;
++    impl->element = element;
++    impl->highlight = -1;
++    impl->base = element->ops;
++    impl->ops = *element->ops;
++    impl->ops.measure = suggest_measure;
++    impl->ops.arrange = suggest_arrange;
++    impl->ops.render = suggest_render;
++    impl->ops.child_count = suggest_child_count;
++    impl->ops.child_at = suggest_child_at;
++    impl->ops.child_clip = suggest_child_clip;
++    impl->ops.hit_self = suggest_hit_self;
++    impl->ops.pointer = suggest_pointer;
++    impl->ops.takes_pointer = NULL;
++    impl->ops.focusable = NULL;
++    impl->ops.focus_changed = NULL;
++    impl->ops.key = suggest_key;
++    impl->ops.wheel = NULL;
++    impl->ops.character = NULL;
++    impl->ops.destroy = suggest_destroy;
++    element->ops = &impl->ops;
++
++    if (SUCCEEDED(IActivationFactory_ActivateInstance( text_box_factory, &impl->text_box )) &&
++        (impl->text = element_from_object( impl->text_box )))
++    {
++        element_set_parent( impl->text, element );
++        if ((impl->text_handler = handler_create( text_handler_vtbl, &IID_ITextChangedEventHandler, impl )) &&
++            SUCCEEDED(IInspectable_QueryInterface( impl->text_box, &IID_ITextBox, (void **)&box )))
++        {
++            ITextBox_add_TextChanged( box, (ITextChangedEventHandler *)&impl->text_handler->IUnknown_iface,
++                                      &impl->text_token );
++            ITextBox_Release( box );
++        }
++    }
++    if (SUCCEEDED(IActivationFactory_ActivateInstance( list_view_factory, &impl->list )) &&
++        (impl->list_element = element_from_object( impl->list )))
++    {
++        impl->list_element->context_owner = element;
++        if ((impl->click_handler = handler_create( click_handler_vtbl, &IID_IItemClickEventHandler, impl )) &&
++            SUCCEEDED(IInspectable_QueryInterface( impl->list, &IID_IListViewBase, (void **)&list_base )))
++        {
++            IListViewBase_put_IsItemClickEnabled( list_base, TRUE );
++            IListViewBase_add_ItemClick( list_base, (IItemClickEventHandler *)&impl->click_handler->IUnknown_iface,
++                                         &impl->click_token );
++            IListViewBase_Release( list_base );
++        }
++    }
++}
+diff --git a/dlls/windows.ui.xaml/items.c b/dlls/windows.ui.xaml/items.c
+--- a/dlls/windows.ui.xaml/items.c
++++ b/dlls/windows.ui.xaml/items.c
+@@ -147,10 +147,11 @@
+ static const struct element_ops items_control_ops;
+ static const struct IItemsControlVtbl items_control_vtbl;
+ 
+-/* an ItemsControl, or one a Pivot (pivot.c) lays out itself */
++/* an ItemsControl, or one a Pivot (pivot.c) or AutoSuggestBox (autosuggest.c) lays out itself */
+ static BOOL is_items_element( struct xaml_element *element )
+ {
+-    return element->ops == &items_control_ops || pivot_base_ops( element ) == &items_control_ops;
++    return element->ops == &items_control_ops || pivot_base_ops( element ) == &items_control_ops ||
++           auto_suggest_base_ops( element ) == &items_control_ops;
+ }
+ 
+ static inline struct items_control *impl_from_element( struct xaml_element *element )
+@@ -2676,6 +2677,31 @@
+     IScrollViewer_Release( scroll );
+ }
+ 
++/* AutoSuggestBox (autosuggest.c): how many items its list has, and one of them, referenced */
++INT32 items_count( IInspectable *object )
++{
++    struct xaml_element *element = element_from_object( object );
++    struct items_control *impl;
++
++    if (!element || !is_items_element( element )) return 0;
++    impl = impl_from_element( element );
++    ensure_items( impl );
++    return impl->count;
++}
++
++IInspectable *items_item_at( IInspectable *object, INT32 index )
++{
++    struct xaml_element *element = element_from_object( object );
++    struct items_control *impl;
++
++    if (!element || !is_items_element( element )) return NULL;
++    impl = impl_from_element( element );
++    ensure_items( impl );
++    if (index < 0 || index >= impl->count || !impl->data[index]) return NULL;
++    IInspectable_AddRef( impl->data[index] );
++    return impl->data[index];
++}
++
+ /* ListViewPersistenceHelper (persistence.c): the first item at least partly in view, and how far the view's top is
+  * below the item's */
+ BOOL items_first_visible( IInspectable *object, IInspectable **item, double *offset )
+diff --git a/dlls/windows.ui.xaml/generic.c b/dlls/windows.ui.xaml/generic.c
+--- a/dlls/windows.ui.xaml/generic.c
++++ b/dlls/windows.ui.xaml/generic.c
+@@ -160,6 +160,7 @@
+         element->class_name = cls->name;
+         if (!wcscmp( cls->name, L"Windows.UI.Xaml.Controls.InkCanvas" )) ink_canvas_attach( element );
+         else if (!wcscmp( cls->name, L"Windows.UI.Xaml.Controls.SplitView" )) split_view_attach( element );
++        else if (!wcscmp( cls->name, L"Windows.UI.Xaml.Controls.AutoSuggestBox" )) auto_suggest_attach( element );
+         else if (!wcscmp( cls->name, L"Windows.UI.Xaml.Controls.Pivot" )) pivot_attach( element );
+         else if (!wcscmp( cls->name, L"Windows.UI.Xaml.Controls.TwoPaneView" )) two_pane_view_attach( element );
+         else if (!wcscmp( cls->name, L"Windows.UI.Xaml.Controls.RichEditBox" )) rich_edit_attach( element );
+@@ -371,6 +372,7 @@
+         L"Windows.UI.Xaml.Controls.MenuFlyoutSeparator", L"Windows.UI.Xaml.Controls.MenuFlyoutSubItem",
+         L"Windows.UI.Xaml.Controls.ToggleMenuFlyoutItem", L"Windows.UI.Xaml.Input.KeyboardAccelerator",
+         L"Windows.UI.Xaml.Controls.SplitView", L"Windows.UI.Xaml.Controls.TwoPaneView",
++        L"Windows.UI.Xaml.Controls.AutoSuggestBox",
+         L"Windows.UI.Xaml.Controls.InkCanvas", L"Windows.UI.Xaml.Controls.RichEditBox",
+         L"Windows.UI.Xaml.Controls.Pivot", L"Windows.UI.Xaml.Controls.PivotItem",
+         L"Windows.UI.Xaml.Controls.ListBox", L"Windows.UI.Xaml.Controls.ListBoxItem",
+diff --git a/dlls/windows.ui.xaml/dependency.c b/dlls/windows.ui.xaml/dependency.c
+--- a/dlls/windows.ui.xaml/dependency.c
++++ b/dlls/windows.ui.xaml/dependency.c
+@@ -1095,6 +1095,8 @@
+         dp_notify_builtin( key, impl->owner + 15, impl->name );
+     if (!wcscmp( impl->owner, L"wine.generated.SplitView" ) && !wcscmp( impl->name, L"IsPaneOpen" ))
+         split_view_pane_changed( (IInspectable *)key, new_value );
++    if (!wcscmp( impl->owner, L"wine.generated.AutoSuggestBox" ))
++        auto_suggest_changed( (IInspectable *)key, impl->name );
+ }
+ 
+ /* Control.IsEnabledChanged, once for each change whichever way it was made (the control's own setter, SetValue,
+diff --git a/dlls/windows.ui.xaml/private.h b/dlls/windows.ui.xaml/private.h
+--- a/dlls/windows.ui.xaml/private.h
++++ b/dlls/windows.ui.xaml/private.h
+@@ -895,6 +895,7 @@
+     double opacity;
+     boolean hit_test_visible;
+     HSTRING name;
++    IWeakReference *template_owner;            /* the control whose template made it ({RelativeSource TemplatedParent}) */
+     HSTRING scope_name;                        /* the x:Name its own markup (LoadComponent) gave it: an outer page's
+                                                 * x:Name replaces Name, but the control's own names still find it */
+     INT32 row, column, row_span, column_span;  /* Grid attached properties */
+@@ -1033,6 +1034,8 @@
+ void template_free( struct template_instance *instance );
+ IInspectable *template_find_name( struct template_instance *instance, const WCHAR *name );
+ HRESULT template_get_child( struct template_instance *instance, HSTRING name, IDependencyObject **value );
++void element_set_template_owner( struct xaml_element *element, IInspectable *owner );
++IInspectable *element_template_owner( struct xaml_element *element );   /* referenced, or NULL */
+ void element_keep_context( struct xaml_element *element, IInspectable *context );
+ void element_set_parent( struct xaml_element *child, struct xaml_element *parent );
+ void element_measure( struct xaml_element *element, struct layout_context *ctx, float avail_width, float avail_height );
+@@ -1077,6 +1080,9 @@
+ void element_raise_selection_changed( struct xaml_element *element, IInspectable *removed, IInspectable *added );   /* items.c */
+ void two_pane_view_attach( struct xaml_element *element );   /* twopaneview.c */
+ BOOL split_view_presents( struct xaml_element *parent );
++void auto_suggest_attach( struct xaml_element *element );   /* autosuggest.c */
++const struct element_ops *auto_suggest_base_ops( struct xaml_element *element );
++void auto_suggest_changed( IInspectable *object, const WCHAR *name );
+ void split_view_pane_changed( IInspectable *object, IInspectable *value );
+ BOOL two_pane_view_presents( struct xaml_element *parent );
+ void d2d_draw_lines( struct layout_context *ctx, float x, float y, const struct shape_point *points, UINT32 count,
+@@ -1238,6 +1244,8 @@
+ BOOL items_set_padding( IInspectable *object, const Thickness *padding );   /* items.c */
+ BOOL items_get_padding( IInspectable *object, Thickness *padding );
+ BOOL items_first_visible( IInspectable *object, IInspectable **item, double *offset );   /* items.c */
++INT32 items_count( IInspectable *object );
++IInspectable *items_item_at( IInspectable *object, INT32 index );
+ BOOL items_scroll_to( IInspectable *object, IInspectable *item, double offset );
+ void scroll_set_content_padding( IInspectable *object, const Thickness *padding );   /* scroll.c */
+ IInspectable *items_control_group_styles( IInspectable *object );     /* the GroupStyle vector, referenced */
+diff --git a/dlls/windows.ui.xaml/Makefile.in b/dlls/windows.ui.xaml/Makefile.in
+--- a/dlls/windows.ui.xaml/Makefile.in
++++ b/dlls/windows.ui.xaml/Makefile.in
+@@ -13,6 +13,7 @@
+ 	acrylic.c \
+ 	application.c \
+ 	automation.c \
++	autosuggest.c \
+ 	binding.c \
+ 	border.c \
+ 	box.c \
+diff --git a/dlls/windows.ui.xaml/binding.c b/dlls/windows.ui.xaml/binding.c
+--- a/dlls/windows.ui.xaml/binding.c
++++ b/dlls/windows.ui.xaml/binding.c
+@@ -1197,6 +1197,9 @@
+         return parent;
+     for (e = b->target; e && e->parent; e = e->parent)
+     {
++        /* made by a control's template: that control, even where another control presents it (a NavigationView's
++         * pane in its SplitView's template) */
++        if ((parent = element_template_owner( e ))) return parent;
+         if (e->parent->template_instance && template_root( e->parent->template_instance ) == e)
+         {
+             IInspectable_AddRef( e->parent->outer );
+@@ -1303,7 +1306,8 @@
+         set_fallback( b, L"FallbackValue" );
+         return;
+     }
+-    TRACE( "%s from %s%s: %p.\n", debugstr_w(b->property), debugstr_w(b->element_name), debugstr_w(b->path), value );
++    TRACE( "%s from %s%s of %p (%s): %p.\n", debugstr_w(b->property), debugstr_w(b->element_name), debugstr_w(b->path),
++           object, element_from_object( object ) ? debugstr_w(element_from_object( object )->class_name) : "-", value );
+     converted = convert( b, value, FALSE );
+     if (value) IInspectable_Release( value );
+     TRACE( "%p: %s.%s = %p.\n", b, debugstr_w(b->target->class_name), debugstr_w(b->property), converted );
+@@ -1365,8 +1369,8 @@
+         break;
+     }
+     if (!(b = binding_make( element, target_object, owner, property, binding, templated_parent ))) return;
+-    TRACE( "%s.%s bound to %s (ElementName %s, mode %d).\n", debugstr_w(element->class_name), debugstr_w(property),
+-           debugstr_w(b->path), debugstr_w(b->element_name), b->mode );
++    TRACE( "%s.%s bound to %s (ElementName %s, mode %d, templated parent %p).\n", debugstr_w(element->class_name),
++           debugstr_w(property), debugstr_w(b->path), debugstr_w(b->element_name), b->mode, templated_parent );
+     b->next = NULL;
+     *bindings_tail = b;
+     bindings_tail = &b->next;
+diff --git a/dlls/windows.ui.xaml/element.c b/dlls/windows.ui.xaml/element.c
+--- a/dlls/windows.ui.xaml/element.c
++++ b/dlls/windows.ui.xaml/element.c
+@@ -223,6 +223,7 @@
+         dp_store_free( &impl->IDependencyObject_iface );
+         WindowsDeleteString( impl->name );
+         WindowsDeleteString( impl->scope_name );
++        if (impl->template_owner) IWeakReference_Release( impl->template_owner );
+         if (impl->resources) IInspectable_Release( impl->resources );
+         if (impl->style) IInspectable_Release( impl->style );
+         if (impl->visual_state_groups) IInspectable_Release( impl->visual_state_groups );
+@@ -2335,6 +2336,26 @@
+     return value;
+ }
+ 
++/* xbf.c: a control's template made the element */
++void element_set_template_owner( struct xaml_element *element, IInspectable *owner )
++{
++    IWeakReferenceSource *source;
++
++    if (!element || element->template_owner || !owner) return;
++    if (FAILED(IInspectable_QueryInterface( owner, &IID_IWeakReferenceSource, (void **)&source ))) return;
++    IWeakReferenceSource_GetWeakReference( source, &element->template_owner );
++    IWeakReferenceSource_Release( source );
++}
++
++IInspectable *element_template_owner( struct xaml_element *element )
++{
++    IInspectable *owner = NULL;
++
++    if (!element->template_owner || FAILED(IWeakReference_Resolve( element->template_owner, &IID_IInspectable, &owner )))
++        return NULL;
++    return owner;
++}
++
+ /* an element taken out of the tree that keeps the DataContext it inherited there, as a closed flyout's content keeps
+  * the one of the element it belongs to on Windows (its bindings don't lose their values) */
+ void element_keep_context( struct xaml_element *element, IInspectable *context )
+diff --git a/dlls/windows.ui.xaml/xbf.c b/dlls/windows.ui.xaml/xbf.c
+--- a/dlls/windows.ui.xaml/xbf.c
++++ b/dlls/windows.ui.xaml/xbf.c
+@@ -7223,6 +7223,8 @@
+             TRACE( "create %s%s%s.\n", debugstr_w(type.ns), type.ns[0] ? "." : "", debugstr_w(type.name) );
+             w->made_null = FALSE;
+             push_object( w, create_type( w, &type ) );
++            if (w->templated_parent && top_object( w ))
++                element_set_template_owner( element_from_object( top_object( w ) ), w->templated_parent );
+             break;
+         case NODE_PUSH_SCOPE_CREATE_TYPE_WITH_CONSTANT:
+         case NODE_CREATE_TYPE_WITH_CONSTANT:
