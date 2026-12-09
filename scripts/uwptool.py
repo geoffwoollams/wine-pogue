@@ -816,7 +816,8 @@ def stored_version(store, name, arch):
 
 
 def fetch_frameworks(store):
-    """every framework Microsoft publishes that the store lacks, so apps set up later need no download; True if all are there"""
+    """every framework Microsoft publishes that the store lacks, and the .NET Core runtime and WinRT metadata
+    (CLR_DOWNLOADS), so apps set up later need no download; True if all are there"""
     ok = True
     for name in sorted(framework_names()):
         for arch in ("x64", "x86"):
@@ -833,6 +834,19 @@ def fetch_frameworks(store):
             except Exception as e:
                 print("FAILED\t%s\t%s\t%s" % (name, arch, e), flush=True)
                 ok = False
+    # the .NET Core runtime and the WinRT metadata, which .NET apps not compiled to native code need (install-clr puts
+    # them into a prefix from here)
+    for key in sorted(CLR_DOWNLOADS):
+        name, arch = key.split("/")
+        name = "clr/" + name
+        cached = [v for v, sha, _ in clr_offers(key)
+                  if os.path.exists(os.path.join(store, "clr", "%s-%s.nupkg" % (key.replace("/", "-"), v)))]
+        try:
+            version, _ = fetch_clr(key, store)
+            print("%s\t%s\t%s\t%s" % ("HAVE" if version in cached else "DOWNLOADED", name, arch, version), flush=True)
+        except Exception as e:
+            print("FAILED\t%s\t%s\t%s" % (name, arch, e), flush=True)
+            ok = False
     return ok
 
 
