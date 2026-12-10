@@ -610,6 +610,64 @@ def fetch_clr(key, store):
     raise OSError("; ".join(errors) or "no download of %s" % key)
 
 
+# Libraries winedmo loads when an app records video and the computer has no H.264 encoder of its own (no NVIDIA or
+# VA-API video encoding, no libopenh264.so.8 installed): Cisco's OpenH264 build, which Cisco licenses H.264's patents
+# for when it is downloaded from Cisco itself (so it is fetched from there, never copied elsewhere). bzip2-compressed;
+# unpacked into the store's codecs folder. downloads.txt's "codec/<name>" entries come first.
+CODEC_DOWNLOADS = {
+    "libopenh264.so.8": ("2.7.0", "https://ciscobinary.openh264.org/libopenh264-2.7.0-linux64.8.so.bz2",
+                         "44ad0dd2c5af2bac84d26f89f2eb4e268708b8739323d15d33837f7221ce4980"),
+}
+
+
+def codec_offers(name):
+    """(version, sha256, sources) to try for one of CODEC_DOWNLOADS: downloads.txt's first, then the built-in one"""
+    offers = [(e["version"], e["sha256"], e["sources"]) for e in load_downloads() if e["name"] == "codec/" + name][-1:]
+    if name in CODEC_DOWNLOADS:
+        version, url, sha256 = CODEC_DOWNLOADS[name]
+        offers.append((version, sha256, [(url, None)]))
+    return offers
+
+
+def fetch_codec(name, store):
+    """one of CODEC_DOWNLOADS, checked and unpacked into the store's codecs folder unless it is there already:
+    (version, path, downloaded); raises when no source gives it"""
+    import bz2
+    folder = os.path.join(store, "codecs")
+    os.makedirs(folder, exist_ok=True)
+    path, record = os.path.join(folder, name), os.path.join(folder, name + ".sha256")
+    errors = []
+    for version, sha256, sources in codec_offers(name):
+        try:
+            with open(record) as f:
+                if f.read().split() == [sha256, version] and os.path.exists(path):
+                    return version, path, False
+        except OSError:
+            pass
+        for url, member in sources:
+            try:
+                fetch_source(url, member, path + ".part")
+                with open(path + ".part", "rb") as f:
+                    data = f.read()
+                digest = hashlib.sha256(data).hexdigest()
+                if digest != sha256:
+                    errors.append("%s: checksum mismatch (%s)" % (url, digest))
+                    continue
+                with open(path + ".part", "wb") as f:
+                    f.write(bz2.decompress(data))
+                os.chmod(path + ".part", 0o755)
+                os.replace(path + ".part", path)
+                with open(record, "w") as f:
+                    f.write("%s %s\n" % (sha256, version))
+                return version, path, True
+            except Exception as e:
+                errors.append("%s: %s" % (url, e))
+            finally:
+                if os.path.exists(path + ".part"):
+                    os.remove(path + ".part")
+    raise OSError("; ".join(errors) or "no download of %s" % name)
+
+
 def pe_clr_info(path):
     """(is the file an IL-only .NET image, its COR20 flags, is it PE32+, its metadata bytes) or None"""
     try:
@@ -840,8 +898,8 @@ def stored_version(store, name, arch):
 
 
 def fetch_frameworks(store):
-    """every framework Microsoft publishes that the store lacks, and the .NET Core runtime and WinRT metadata
-    (CLR_DOWNLOADS), so apps set up later need no download; True if all are there"""
+    """every framework Microsoft publishes that the store lacks, the .NET Core runtime and WinRT metadata
+    (CLR_DOWNLOADS) and OpenH264 (CODEC_DOWNLOADS), so apps set up later need no download; True if all are there"""
     ok = True
     for name in sorted(framework_names()):
         for arch in ("x64", "x86"):
@@ -870,6 +928,14 @@ def fetch_frameworks(store):
             print("%s\t%s\t%s\t%s" % ("HAVE" if version in cached else "DOWNLOADED", name, arch, version), flush=True)
         except Exception as e:
             print("FAILED\t%s\t%s\t%s" % (name, arch, e), flush=True)
+            ok = False
+    # OpenH264, for recording video on computers without a GPU encoder (winedmo prefers the GPU's and the system's)
+    for name in sorted(CODEC_DOWNLOADS):
+        try:
+            version, _, downloaded = fetch_codec(name, store)
+            print("%s\tcodec/%s\tx64\t%s" % ("DOWNLOADED" if downloaded else "HAVE", name, version), flush=True)
+        except Exception as e:
+            print("FAILED\tcodec/%s\tx64\t%s" % (name, e), flush=True)
             ok = False
     return ok
 
