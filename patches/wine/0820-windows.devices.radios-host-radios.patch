@@ -1,0 +1,534 @@
+Subject: windows.devices.radios: The computer's own Wi-Fi, Bluetooth, mobile broadband and FM radios
+
+Radio.GetRadiosAsync gave an empty list, so apps that show or switch the radios (common on phones: Wi-Fi and
+Bluetooth toggles, flight-mode helpers) found none, and FromIdAsync, GetDeviceSelector and RequestAccessAsync were
+stubs. The radios are now the host's, from /sys/class/rfkill: their kind and name, and their state (On, Off when
+switched off by software, Disabled by a hardware switch) read each time. SetStateAsync flips the software switch
+where the host lets the user and says DeniedBySystem where it doesn't; StateChanged hears the changes made that way.
+The IDL's IRadio.State took a pointer to a pointer; Windows' takes a pointer to the value.
+diff --git a/dlls/windows.devices.radios/radio.c b/dlls/windows.devices.radios/radio.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.devices.radios/radio.c
+@@ -0,0 +1,428 @@
++/* WinRT Windows.Devices.Radios.Radio: the computer's own radios
++ *
++ * Copyright 2026 wine-pogue contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ *
++ * The radios are the host's: Linux lists its Wi-Fi, Bluetooth, mobile broadband and FM radios with their switches in
++ * /sys/class/rfkill (each rfkillN has type, soft and hard). A radio is On, Off (switched off by software) or Disabled
++ * (by a hardware switch), read each time an app asks. SetStateAsync flips the software switch where the host lets
++ * this user; where it doesn't the app hears DeniedBySystem, as on a PC whose policy forbids it.
++ */
++
++#include <stdio.h>
++#include "private.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(radios);
++
++#define MAX_STATE_HANDLERS 8
++
++struct radio
++{
++    IRadio IRadio_iface;
++    LONG ref;
++    RadioKind kind;
++    WCHAR rfkill[16];              /* rfkillN */
++    CRITICAL_SECTION cs;
++    IUnknown *handlers[MAX_STATE_HANDLERS];
++};
++
++static inline struct radio *impl_from_IRadio( IRadio *iface )
++{
++    return CONTAINING_RECORD( iface, struct radio, IRadio_iface );
++}
++
++/* a file of /sys/class/rfkill/<rfkill>, through Wine's \\?\unix\ paths */
++static BOOL rfkill_read( const WCHAR *rfkill, const WCHAR *file, char *buf, DWORD size )
++{
++    WCHAR path[MAX_PATH];
++    DWORD got = 0;
++    HANDLE h;
++
++    swprintf( path, ARRAY_SIZE(path), L"\\\\?\\unix\\sys\\class\\rfkill\\%s\\%s", rfkill, file );
++    h = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL );
++    if (h == INVALID_HANDLE_VALUE) return FALSE;
++    if (!ReadFile( h, buf, size - 1, &got, NULL )) got = 0;
++    CloseHandle( h );
++    buf[got] = 0;
++    while (got && (buf[got - 1] == '\n' || buf[got - 1] == ' ')) buf[--got] = 0;
++    return got != 0;
++}
++
++static BOOL rfkill_write( const WCHAR *rfkill, const WCHAR *file, const char *value )
++{
++    WCHAR path[MAX_PATH];
++    DWORD done = 0;
++    HANDLE h;
++    BOOL ret;
++
++    swprintf( path, ARRAY_SIZE(path), L"\\\\?\\unix\\sys\\class\\rfkill\\%s\\%s", rfkill, file );
++    h = CreateFileW( path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL );
++    if (h == INVALID_HANDLE_VALUE) return FALSE;
++    ret = WriteFile( h, value, strlen( value ), &done, NULL ) && done;
++    CloseHandle( h );
++    return ret;
++}
++
++static BOOL rfkill_kind( const WCHAR *rfkill, RadioKind *kind )
++{
++    char type[32];
++
++    if (!rfkill_read( rfkill, L"type", type, sizeof(type) )) return FALSE;
++    if (!strcmp( type, "wlan" )) *kind = RadioKind_WiFi;
++    else if (!strcmp( type, "bluetooth" )) *kind = RadioKind_Bluetooth;
++    else if (!strcmp( type, "wwan" )) *kind = RadioKind_MobileBroadband;
++    else if (!strcmp( type, "fm" )) *kind = RadioKind_FM;
++    else return FALSE;   /* GPS, NFC, UWB, ...: not radios Windows lists */
++    return TRUE;
++}
++
++static RadioState radio_state( struct radio *radio )
++{
++    char hard[8], soft[8];
++
++    if (!rfkill_read( radio->rfkill, L"hard", hard, sizeof(hard) ) ||
++        !rfkill_read( radio->rfkill, L"soft", soft, sizeof(soft) )) return RadioState_Unknown;
++    if (atoi( hard )) return RadioState_Disabled;
++    return atoi( soft ) ? RadioState_Off : RadioState_On;
++}
++
++/* ---- IAsyncOperation<RadioAccessStatus>, complete when returned ---- */
++
++struct access_op
++{
++    IAsyncOperation_RadioAccessStatus IAsyncOperation_RadioAccessStatus_iface;
++    IAsyncInfo IAsyncInfo_iface;
++    LONG ref;
++    RadioAccessStatus status;
++    IAsyncOperationCompletedHandler_RadioAccessStatus *handler;
++};
++
++static inline struct access_op *impl_from_op( IAsyncOperation_RadioAccessStatus *iface )
++{
++    return CONTAINING_RECORD( iface, struct access_op, IAsyncOperation_RadioAccessStatus_iface );
++}
++
++static HRESULT WINAPI op_QueryInterface( IAsyncOperation_RadioAccessStatus *iface, REFIID iid, void **out )
++{
++    struct access_op *impl = impl_from_op( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IAsyncOperation_RadioAccessStatus ))
++        *out = &impl->IAsyncOperation_RadioAccessStatus_iface;
++    else if (IsEqualGUID( iid, &IID_IAsyncInfo ))
++        *out = &impl->IAsyncInfo_iface;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI op_AddRef( IAsyncOperation_RadioAccessStatus *iface )
++{
++    return InterlockedIncrement( &impl_from_op( iface )->ref );
++}
++
++static ULONG WINAPI op_Release( IAsyncOperation_RadioAccessStatus *iface )
++{
++    struct access_op *impl = impl_from_op( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref)
++    {
++        if (impl->handler) IAsyncOperationCompletedHandler_RadioAccessStatus_Release( impl->handler );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI op_GetIids( IAsyncOperation_RadioAccessStatus *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI op_GetRuntimeClassName( IAsyncOperation_RadioAccessStatus *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI op_GetTrustLevel( IAsyncOperation_RadioAccessStatus *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI op_put_Completed( IAsyncOperation_RadioAccessStatus *iface,
++                                        IAsyncOperationCompletedHandler_RadioAccessStatus *handler )
++{
++    struct access_op *impl = impl_from_op( iface );
++
++    TRACE( "iface %p, handler %p.\n", iface, handler );
++    if (!handler) return E_POINTER;
++    if (impl->handler) return E_ILLEGAL_DELEGATE_ASSIGNMENT;
++    IAsyncOperationCompletedHandler_RadioAccessStatus_AddRef( (impl->handler = handler) );
++    return IAsyncOperationCompletedHandler_RadioAccessStatus_Invoke( handler, iface, Completed );
++}
++
++static HRESULT WINAPI op_get_Completed( IAsyncOperation_RadioAccessStatus *iface,
++                                        IAsyncOperationCompletedHandler_RadioAccessStatus **handler )
++{
++    struct access_op *impl = impl_from_op( iface );
++    if ((*handler = impl->handler)) IAsyncOperationCompletedHandler_RadioAccessStatus_AddRef( *handler );
++    return S_OK;
++}
++
++static HRESULT WINAPI op_GetResults( IAsyncOperation_RadioAccessStatus *iface, RadioAccessStatus *results )
++{
++    *results = impl_from_op( iface )->status;
++    return S_OK;
++}
++
++static const struct IAsyncOperation_RadioAccessStatusVtbl op_vtbl =
++{
++    op_QueryInterface, op_AddRef, op_Release, op_GetIids, op_GetRuntimeClassName, op_GetTrustLevel,
++    op_put_Completed, op_get_Completed, op_GetResults,
++};
++
++static inline struct access_op *impl_from_info( IAsyncInfo *iface ) { return CONTAINING_RECORD( iface, struct access_op, IAsyncInfo_iface ); }
++static HRESULT WINAPI info_QueryInterface( IAsyncInfo *iface, REFIID iid, void **out )
++{ return op_QueryInterface( &impl_from_info( iface )->IAsyncOperation_RadioAccessStatus_iface, iid, out ); }
++static ULONG WINAPI info_AddRef( IAsyncInfo *iface ) { return op_AddRef( &impl_from_info( iface )->IAsyncOperation_RadioAccessStatus_iface ); }
++static ULONG WINAPI info_Release( IAsyncInfo *iface ) { return op_Release( &impl_from_info( iface )->IAsyncOperation_RadioAccessStatus_iface ); }
++static HRESULT WINAPI info_GetIids( IAsyncInfo *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI info_GetRuntimeClassName( IAsyncInfo *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI info_GetTrustLevel( IAsyncInfo *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++static HRESULT WINAPI info_get_Id( IAsyncInfo *iface, UINT32 *id ) { *id = 1; return S_OK; }
++static HRESULT WINAPI info_get_Status( IAsyncInfo *iface, AsyncStatus *status ) { *status = Completed; return S_OK; }
++static HRESULT WINAPI info_get_ErrorCode( IAsyncInfo *iface, HRESULT *error ) { *error = S_OK; return S_OK; }
++static HRESULT WINAPI info_Cancel( IAsyncInfo *iface ) { return S_OK; }
++static HRESULT WINAPI info_Close( IAsyncInfo *iface ) { return S_OK; }
++
++static const struct IAsyncInfoVtbl info_vtbl =
++{
++    info_QueryInterface, info_AddRef, info_Release, info_GetIids, info_GetRuntimeClassName, info_GetTrustLevel,
++    info_get_Id, info_get_Status, info_get_ErrorCode, info_Cancel, info_Close,
++};
++
++HRESULT radio_access_operation( RadioAccessStatus status, IAsyncOperation_RadioAccessStatus **out )
++{
++    struct access_op *impl;
++
++    if (!out) return E_POINTER;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IAsyncOperation_RadioAccessStatus_iface.lpVtbl = &op_vtbl;
++    impl->IAsyncInfo_iface.lpVtbl = &info_vtbl;
++    impl->ref = 1;
++    impl->status = status;
++    *out = &impl->IAsyncOperation_RadioAccessStatus_iface;
++    return S_OK;
++}
++
++/* ---- Radio ---- */
++
++static HRESULT WINAPI radio_QueryInterface( IRadio *iface, REFIID iid, void **out )
++{
++    struct radio *impl = impl_from_IRadio( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IRadio ))
++    {
++        IInspectable_AddRef( (*out = &impl->IRadio_iface) );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI radio_AddRef( IRadio *iface )
++{
++    return InterlockedIncrement( &impl_from_IRadio( iface )->ref );
++}
++
++static ULONG WINAPI radio_Release( IRadio *iface )
++{
++    struct radio *impl = impl_from_IRadio( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref ), i;
++
++    if (!ref)
++    {
++        for (i = 0; i < MAX_STATE_HANDLERS; i++) if (impl->handlers[i]) IUnknown_Release( impl->handlers[i] );
++        impl->cs.DebugInfo->Spare[0] = 0;
++        DeleteCriticalSection( &impl->cs );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI radio_GetIids( IRadio *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI radio_GetRuntimeClassName( IRadio *iface, HSTRING *name )
++{
++    return WindowsCreateString( RuntimeClass_Windows_Devices_Radios_Radio, wcslen( RuntimeClass_Windows_Devices_Radios_Radio ), name );
++}
++static HRESULT WINAPI radio_GetTrustLevel( IRadio *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static void radio_state_changed( struct radio *impl )
++{
++    IUnknown *handlers[MAX_STATE_HANDLERS];
++    UINT32 i, count = 0;
++
++    EnterCriticalSection( &impl->cs );
++    for (i = 0; i < MAX_STATE_HANDLERS; i++)
++        if (impl->handlers[i])
++        {
++            handlers[count] = impl->handlers[i];
++            IUnknown_AddRef( handlers[count] );
++            count++;
++        }
++    LeaveCriticalSection( &impl->cs );
++    for (i = 0; i < count; i++)
++    {
++        ITypedEventHandler_Radio_IInspectable_Invoke( (ITypedEventHandler_Radio_IInspectable *)handlers[i],
++                                                       &impl->IRadio_iface, NULL );
++        IUnknown_Release( handlers[i] );
++    }
++}
++
++static HRESULT WINAPI radio_SetStateAsync( IRadio *iface, RadioState value, IAsyncOperation_RadioAccessStatus **retval )
++{
++    struct radio *impl = impl_from_IRadio( iface );
++    RadioState before = radio_state( impl );
++    RadioAccessStatus status = RadioAccessStatus_Allowed;
++
++    TRACE( "iface %p, value %d, retval %p.\n", iface, value, retval );
++    if (value != RadioState_On && value != RadioState_Off) return E_INVALIDARG;
++    if (before == RadioState_Disabled) status = RadioAccessStatus_DeniedBySystem;   /* the hardware switch rules */
++    else if (before != value && !rfkill_write( impl->rfkill, L"soft", value == RadioState_Off ? "1" : "0" ))
++    {
++        WARN( "can't switch %s: the host doesn't let this user\n", debugstr_w( impl->rfkill ) );
++        status = RadioAccessStatus_DeniedBySystem;
++    }
++    if (status == RadioAccessStatus_Allowed && radio_state( impl ) != before) radio_state_changed( impl );
++    return radio_access_operation( status, retval );
++}
++
++static HRESULT WINAPI radio_add_StateChanged( IRadio *iface, ITypedEventHandler_Radio_IInspectable *handler,
++                                              EventRegistrationToken *cookie )
++{
++    struct radio *impl = impl_from_IRadio( iface );
++    UINT32 i;
++
++    TRACE( "iface %p, handler %p, cookie %p.\n", iface, handler, cookie );
++    if (!handler || !cookie) return E_POINTER;
++    cookie->value = 0;
++    EnterCriticalSection( &impl->cs );
++    for (i = 0; i < MAX_STATE_HANDLERS; i++)
++    {
++        if (impl->handlers[i]) continue;
++        ITypedEventHandler_Radio_IInspectable_AddRef( handler );
++        impl->handlers[i] = (IUnknown *)handler;
++        cookie->value = i + 1;
++        break;
++    }
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI radio_remove_StateChanged( IRadio *iface, EventRegistrationToken cookie )
++{
++    struct radio *impl = impl_from_IRadio( iface );
++    IUnknown *handler = NULL;
++
++    TRACE( "iface %p, cookie %I64d.\n", iface, cookie.value );
++    if (cookie.value < 1 || cookie.value > MAX_STATE_HANDLERS) return S_OK;
++    EnterCriticalSection( &impl->cs );
++    handler = impl->handlers[cookie.value - 1];
++    impl->handlers[cookie.value - 1] = NULL;
++    LeaveCriticalSection( &impl->cs );
++    if (handler) IUnknown_Release( handler );
++    return S_OK;
++}
++
++static HRESULT WINAPI radio_get_State( IRadio *iface, RadioState *value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = radio_state( impl_from_IRadio( iface ) );
++    return S_OK;
++}
++
++static HRESULT WINAPI radio_get_Name( IRadio *iface, HSTRING *value )
++{
++    static const WCHAR *names[] = { L"Radio", L"Wi-Fi", L"Mobile broadband", L"Bluetooth", L"FM" };
++    struct radio *impl = impl_from_IRadio( iface );
++    const WCHAR *name = impl->kind < ARRAY_SIZE(names) ? names[impl->kind] : names[0];
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++    return WindowsCreateString( name, wcslen( name ), value );
++}
++
++static HRESULT WINAPI radio_get_Kind( IRadio *iface, RadioKind *value )
++{
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = impl_from_IRadio( iface )->kind;
++    return S_OK;
++}
++
++static const struct IRadioVtbl radio_vtbl =
++{
++    radio_QueryInterface, radio_AddRef, radio_Release, radio_GetIids, radio_GetRuntimeClassName, radio_GetTrustLevel,
++    radio_SetStateAsync, radio_add_StateChanged, radio_remove_StateChanged, radio_get_State, radio_get_Name,
++    radio_get_Kind,
++};
++
++static IRadio *radio_create( const WCHAR *rfkill, RadioKind kind )
++{
++    struct radio *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return NULL;
++    impl->IRadio_iface.lpVtbl = &radio_vtbl;
++    impl->ref = 1;
++    impl->kind = kind;
++    lstrcpynW( impl->rfkill, rfkill, ARRAY_SIZE(impl->rfkill) );
++    InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
++    impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": radio.cs");
++    return &impl->IRadio_iface;
++}
++
++/* the radio's device ID, as FromIdAsync takes it back */
++static void radio_id( const WCHAR *rfkill, WCHAR *id, size_t size )
++{
++    swprintf( id, size, L"\\\\?\\RADIO#%s#{a8804298-2d5f-42e3-9531-9c8c39eb29ce}", rfkill );
++}
++
++/* the host's radios, in rfkill order; with id, only that one */
++HRESULT radios_list( IVector_IInspectable *vector, HSTRING id, IRadio **found )
++{
++    WIN32_FIND_DATAW data;
++    HANDLE find;
++
++    if (found) *found = NULL;
++    find = FindFirstFileW( L"\\\\?\\unix\\sys\\class\\rfkill\\rfkill*", &data );
++    if (find == INVALID_HANDLE_VALUE) return S_OK;   /* no radios (or no sysfs) */
++    do
++    {
++        WCHAR this_id[64];
++        RadioKind kind;
++        IRadio *radio;
++
++        if (!rfkill_kind( data.cFileName, &kind )) continue;
++        radio_id( data.cFileName, this_id, ARRAY_SIZE(this_id) );
++        if (id && wcsicmp( this_id, WindowsGetStringRawBuffer( id, NULL ) )) continue;
++        if (!(radio = radio_create( data.cFileName, kind ))) break;
++        TRACE( "%s: kind %d, state %d\n", debugstr_w( data.cFileName ), kind, radio_state( impl_from_IRadio( radio ) ) );
++        if (vector) IVector_IInspectable_Append( vector, (IInspectable *)radio );
++        if (found && !*found) { *found = radio; IRadio_AddRef( radio ); }
++        IRadio_Release( radio );
++    } while (FindNextFileW( find, &data ));
++    FindClose( find );
++    return S_OK;
++}
+diff --git a/dlls/windows.devices.radios/main.c b/dlls/windows.devices.radios/main.c
+--- a/dlls/windows.devices.radios/main.c
++++ b/dlls/windows.devices.radios/main.c
+@@ -134,9 +134,8 @@
+     IVectorView_Radio *view;
+     HRESULT hr;
+ 
+-    FIXME( "stub!\n" );
+-
+     if (FAILED(hr = vector_create( &iids, (void **)&vector ))) return hr;
++    radios_list( vector, NULL, NULL );   /* radio.c: the host's radios */
+ 
+     hr = IVector_IInspectable_GetView( vector, (IVectorView_IInspectable **)&view );
+     IVector_IInspectable_Release( vector );
+@@ -157,20 +156,39 @@
+ 
+ static HRESULT WINAPI radio_statics_GetDeviceSelector( IRadioStatics *iface, HSTRING *selector )
+ {
+-    FIXME( "iface %p, selector %p stub!\n", iface, selector );
+-    return E_NOTIMPL;
++    /* the radios' device interface class */
++    static const WCHAR aqs[] = L"System.Devices.InterfaceClassGuid:=\"{A8804298-2D5F-42E3-9531-9C8C39EB29CE}\"";
++
++    TRACE( "iface %p, selector %p.\n", iface, selector );
++    if (!selector) return E_POINTER;
++    return WindowsCreateString( aqs, wcslen( aqs ), selector );
++}
++
++static HRESULT radio_from_id_async( IUnknown *invoker, IUnknown *param, PROPVARIANT *result, BOOL called_async )
++{
++    result->vt = VT_UNKNOWN;
++    if ((result->punkVal = param)) IUnknown_AddRef( param );
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI radio_statics_FromIdAsync( IRadioStatics *iface, HSTRING id, IAsyncOperation_Radio **value )
+ {
+-    FIXME( "iface %p, id %s, value %p stub!\n", iface, debugstr_hstring( id ), value );
+-    return E_NOTIMPL;
++    IRadio *radio;
++    HRESULT hr;
++
++    TRACE( "iface %p, id %s, value %p.\n", iface, debugstr_hstring( id ), value );
++    if (!value) return E_POINTER;
++    radios_list( NULL, id, &radio );   /* none: the operation gives null, as for an unknown device */
++    hr = async_operation_inspectable_create( &IID_IAsyncOperation_Radio, NULL, (IUnknown *)radio, radio_from_id_async,
++                                             (IAsyncOperation_IInspectable **)value );
++    if (radio) IRadio_Release( radio );
++    return hr;
+ }
+ 
+ static HRESULT WINAPI radio_statics_RequestAccessAsync( IRadioStatics *iface, IAsyncOperation_RadioAccessStatus **value )
+ {
+-    FIXME( "iface %p, value %p stub!\n", iface, value );
+-    return E_NOTIMPL;
++    TRACE( "iface %p, value %p.\n", iface, value );
++    return radio_access_operation( RadioAccessStatus_Allowed, value );
+ }
+ 
+ static const struct IRadioStaticsVtbl radio_statics_vtbl =
+diff --git a/dlls/windows.devices.radios/private.h b/dlls/windows.devices.radios/private.h
+--- a/dlls/windows.devices.radios/private.h
++++ b/dlls/windows.devices.radios/private.h
+@@ -45,6 +45,8 @@
+     const GUID *iterator;
+ };
+ extern HRESULT vector_create( const struct vector_iids *iids, void **out );
++extern HRESULT radios_list( IVector_IInspectable *vector, HSTRING id, IRadio **found );   /* radio.c */
++extern HRESULT radio_access_operation( RadioAccessStatus status, IAsyncOperation_RadioAccessStatus **out );
+ 
+ extern HRESULT async_operation_inspectable_create( const GUID *iid, IUnknown *invoker, IUnknown *param, async_operation_callback callback,
+                                                    IAsyncOperation_IInspectable **out );
+diff --git a/dlls/windows.devices.radios/Makefile.in b/dlls/windows.devices.radios/Makefile.in
+--- a/dlls/windows.devices.radios/Makefile.in
++++ b/dlls/windows.devices.radios/Makefile.in
+@@ -6,4 +6,5 @@
+ 	async_private.idl \
+ 	classes.idl \
+ 	main.c \
++	radio.c \
+ 	vector.c
+diff --git a/include/windows.devices.radios.idl b/include/windows.devices.radios.idl
+--- a/include/windows.devices.radios.idl
++++ b/include/windows.devices.radios.idl
+@@ -95,7 +95,7 @@
+         [eventadd] HRESULT StateChanged([in] Windows.Foundation.TypedEventHandler<Windows.Devices.Radios.Radio *, IInspectable *> *handler,
+                                         [out, retval] EventRegistrationToken *cookie);
+         [eventremove] HRESULT StateChanged([in] EventRegistrationToken cookie);
+-        [propget] HRESULT State([out, retval] Windows.Devices.Radios.RadioState **value);
++        [propget] HRESULT State([out, retval] Windows.Devices.Radios.RadioState *value);
+         [propget] HRESULT Name([out, retval] HSTRING *value);
+         [propget] HRESULT Kind([out, retval] Windows.Devices.Radios.RadioKind *value);
+     }
