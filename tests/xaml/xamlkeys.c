@@ -591,6 +591,68 @@ static void test_scroll_anchor(void)
     IScrollAnchorProvider_Release(provider);
 }
 
+/* the system's text size (Settings > Accessibility > Text size, TextScaleFactor in percent): text is laid out that
+ * much larger unless IsTextScaleFactorEnabled is False */
+static float text_width(IUIElement *text)
+{
+    Size size = {0};
+    IUIElement_InvalidateMeasure(text);
+    IUIElement_UpdateLayout(root);
+    pump(100);
+    IUIElement_get_DesiredSize(text, &size);
+    return size.Width;
+}
+
+static void set_text_scale(DWORD percent)
+{
+    HKEY key;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Accessibility", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &key, NULL))
+        return;
+    if (percent) RegSetValueExW(key, L"TextScaleFactor", 0, REG_DWORD, (BYTE *)&percent, sizeof(percent));
+    else RegDeleteValueW(key, L"TextScaleFactor");
+    RegCloseKey(key);
+    Sleep(2100);   /* read again at most every 2 s */
+}
+
+static void test_text_scale(void)
+{
+    ITextBlock *block = activate(L"Windows.UI.Xaml.Controls.TextBlock", &IID_ITextBlock);
+    ITextBlock3 *block3 = NULL;
+    IVector_UIElement *children;
+    IPanel *panel;
+    IUIElement *text;
+    float normal, scaled, fixed;
+    boolean found = FALSE;
+    HSTRING str;
+    UINT32 index;
+
+    if (!block) return;
+    WindowsCreateString(L"Scaled text", 11, &str);
+    ITextBlock_put_Text(block, str);
+    WindowsDeleteString(str);
+    ITextBlock_put_FontSize(block, 20);
+    ITextBlock_QueryInterface(block, &IID_IUIElement, (void **)&text);
+    IUIElement_QueryInterface(panel_ui, &IID_IPanel, (void **)&panel);
+    IPanel_get_Children(panel, &children);
+    IVector_UIElement_Append(children, text);
+    normal = text_width(text);
+    set_text_scale(150);
+    scaled = text_width(text);
+    check(scaled > normal * 1.35 && scaled < normal * 1.65, "at 150%% the text is half as wide again (%g, %g)", normal, scaled);
+    ITextBlock_QueryInterface(block, &IID_ITextBlock3, (void **)&block3);
+    if (block3) ITextBlock3_put_IsTextScaleFactorEnabled(block3, FALSE);
+    fixed = text_width(text);
+    check(fixed > normal * 0.95 && fixed < normal * 1.05, "but not with IsTextScaleFactorEnabled False (%g, %g)", normal, fixed);
+    set_text_scale(0);
+    if (block3) ITextBlock3_Release(block3);
+    if (SUCCEEDED(IVector_UIElement_IndexOf(children, text, &index, &found)) && found)
+        IVector_UIElement_RemoveAt(children, index);
+    IVector_UIElement_Release(children);
+    IPanel_Release(panel);
+    IUIElement_Release(text);
+    ITextBlock_Release(block);
+}
+
 /* AnchorRequested: the handler sees the registered candidates and may name the anchor */
 static int anchor_requests, anchor_candidates;
 static IUIElement *anchor_choice;
@@ -1098,6 +1160,7 @@ static void run_tests(void)
     test_scroll_anchor();
     test_effective_viewport();
     test_anchor_requested();
+    test_text_scale();
 }
 
 static void CALLBACK start_tests(HWND unused, UINT msg, UINT_PTR id, DWORD time)
