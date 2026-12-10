@@ -53,6 +53,7 @@ ANSWERS = {
     ('Windows.ApplicationModel.Store.Preview.StoreConfiguration', 'get_HardwareManufacturerInfo'): '    return machine_info( 0, result );\n',
     ('Windows.System.Profile.SystemManufacturers.SystemSupportInfo', 'get_OemSupportInfo'): '    return machine_info( 1, result );\n',
     ('Windows.System.Profile.SystemManufacturers.SystemSupportInfo', 'get_LocalDeviceInfo'): '    return machine_info( 2, result );\n',
+    ('Windows.Services.Store.StoreRequestHelper', 'SendRequestAsync'): '    return store_send_request( p_requestKind, p_parametersAsJson, result );\n',
     # the groups of property names (data_paths.c)
     ('Windows.Storage.SystemProperties', 'get_Audio'): '    return system_property_group( 0, result );\n',
     ('Windows.Storage.SystemProperties', 'get_GPS'): '    return system_property_group( 1, result );\n',
@@ -288,6 +289,7 @@ extern HRESULT battery_aggregate( IInspectable **out );   /* power_formats.c */
 extern HRESULT battery_from_id( HSTRING id, IInspectable **operation );
 extern HRESULT battery_device_selector( HSTRING *out );
 extern HRESULT machine_info( UINT index, IInspectable **out );   /* client_device_information.c */
+extern HRESULT store_send_request( UINT32 kind, HSTRING json, IInspectable **result );   /* store.c */
 
 #include "wine/debug.h"
 
