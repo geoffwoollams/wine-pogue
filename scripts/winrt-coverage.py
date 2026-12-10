@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Count how much of the Windows Runtime API a Wine source tree implements.
 
-Usage: winrt-coverage.py WINDOWS.WINMD WINE_SOURCE_DIR [--json] [--by-namespace] [--by-class [PREFIX]] [--svg FILE]
+Usage: winrt-coverage.py WINDOWS.WINMD WINE_SOURCE_DIR [--json] [--by-namespace] [--by-class [PREFIX]]
+       [--svg FILE [--winui2 DLL] [--phone WINMD...]]
 
 --by-class lists the runtime classes that are partly implemented (their interfaces, statics and factories), the
 most complete first, with the methods still missing; PREFIX limits it to classes whose name starts with it.
---svg FILE writes the count as the card README.md shows (.github/winrt-methods.svg): the total, and per DLL the share
-implemented of the methods of the runtime classes its IDL files name.
+--svg FILE writes the card README.md shows (.github/winrt-methods.svg): the total, the UI frameworks and the Windows
+Runtime by feature, each method in one row. --winui2 DLL is Microsoft's WinUI 2.8 Microsoft.UI.Xaml.dll (default: the
+one in Pogue's framework store), whose Windows APIs make the WinUI 2 row; --phone WINMD... are the Windows Phone SDKs'
+metadata for the Windows Phone row (default: build/phone-sdk/metadata).
 
 Known: every method of every non-generic WinRT interface under Windows.* in the metadata (Windows.winmd from
 github.com/microsoft/windows-rs, crates/libs/default/Windows.winmd). The six IUnknown and IInspectable methods every
@@ -157,157 +160,149 @@ def scan(tree, known):
     return implemented
 
 
-def class_interfaces(w, full):
-    """the interfaces of a runtime class: those it implements, and its statics and factories"""
-    from winmd2idl import attr_string
-    idx = w.types[full]
-    out = [w.typespec(i).name for i, _ in w.ifaces[idx]]
-    for attr in ('StaticAttribute', 'ActivatableAttribute', 'ComposableAttribute'):
-        for v in w.attr((0x02, idx + 1), attr):
-            try:
-                name = attr_string(v, 2)[0]
-                if name in w.types and w.kind(w.types[name]) == 'interface': out.append(name)
-            except Exception:
-                pass
-    return list(dict.fromkeys(out))
+# The card's rows. Each Windows Runtime interface is counted in the first feature whose namespace prefixes claim it,
+# so the rows add up to the total.
+FEATURES = [
+    ('UWP XAML', ['Windows.UI.Xaml'], ()),
+    ('App model, windows & storage',
+     ['Windows.ApplicationModel', 'Windows.UI.Core', 'Windows.UI.ViewManagement', 'Windows.Storage', 'Windows.System',
+      'Windows.Foundation', 'Windows.UI.Popups', 'Windows.UI.StartScreen', 'Windows.UI.Notifications',
+      'Windows.Globalization', 'Windows.UI.Shell', 'Windows.UI.WindowManagement', 'Windows.Management', 'Windows.Data',
+      'Windows.UI.Text', 'Windows.UI.UIAutomation', 'Windows.UI.Accessibility', 'Windows.Embedded', 'Windows.UI.WebUI'],
+     ('Windows.ApplicationModel.Store', 'Windows.ApplicationModel.Contacts', 'Windows.ApplicationModel.Email',
+      'Windows.ApplicationModel.Appointments', 'Windows.ApplicationModel.Calls', 'Windows.ApplicationModel.Chat',
+      'Windows.ApplicationModel.UserDataAccounts', 'Windows.ApplicationModel.UserDataTasks',
+      'Windows.ApplicationModel.Wallet', 'Windows.ApplicationModel.SocialInfo')),
+    ('Xbox Live & gaming', ['Windows.Gaming.XboxLive', 'Windows.Gaming.UI', 'Windows.Gaming.Preview', 'Windows.Xbox',
+                            'Windows.Services.Store', 'Windows.ApplicationModel.Store'], ()),
+    ('Input, controllers & sensors', ['Windows.Gaming.Input', 'Windows.Devices.Sensors', 'Windows.UI.Input',
+                                      'Windows.Devices.HumanInterfaceDevice', 'Windows.Devices.Haptics',
+                                      'Windows.Devices.Input', 'Windows.Devices.Lights'], ()),
+    ('Media', ['Windows.Media'], ()),
+    ('Networking & web', ['Windows.Networking', 'Windows.Web'], ()),
+    ('Security & accounts', ['Windows.Security'], ()),
+    ('Composition', ['Windows.UI.Composition'], ()),
+    ('Graphics, display & printing', ['Windows.Graphics', 'Windows.Perception', 'Windows.UI'], ()),
+    ('Devices', ['Windows.Devices'], ()),
+    ('Apps & services', ['Windows.Services', 'Windows.ApplicationModel'], ()),
+    ('AI & machine learning', ['Windows.AI'], ()),
+]
+# shown as ticks under the rows: what wine-pogue adds that is not counted in methods
+EXTRAS = ['DOS games (DOSBox-X)', 'Windows 3.x and VB runtimes', 'Direct3D 9–12', '.NET apps (CoreCLR)',
+          'Audio &amp; video (FFmpeg)', 'Video recording (H.264)', 'Controllers, gyro, touch']
 
 
-def idl_classes(path):
-    """the runtime classes an IDL file names, with their namespaces"""
-    text = COMMENT.sub('', open(path, encoding='utf-8', errors='replace').read())
-    out, stack = [], []
-    for m in re.finditer(r'namespace\s+([\w.]+)\s*\{|runtimeclass\s+(\w+)|\{|\}', text):
-        if m.group(1): stack.append(m.group(1))
-        elif m.group(2): out.append('.'.join([s for s in stack if s] + [m.group(2)]))
-        elif m.group(0) == '{': stack.append('')
-        elif stack: stack.pop()
-    return out
+def tally(ifs, known, implemented):
+    return (sum(min(known[i], len(implemented.get(i, ()))) for i in ifs), sum(known[i] for i in ifs))
 
 
-def dll_coverage(winmd, tree, known, implemented):
-    """per DLL of the tree: the methods of the runtime classes its IDL files name (what it registers), and how many of
-    them are implemented anywhere in the tree; the DLLs with the most implemented first"""
+def feature_rows(known, implemented):
+    claimed, rows = set(), []
+    for title, prefixes, skip in FEATURES:
+        ifs = [i for i in known if i not in claimed and any(i.startswith(p + '.') for p in prefixes)
+               and not any(i.startswith(s + '.') for s in skip)]
+        claimed.update(ifs)
+        rows.append((title,) + tally(ifs, known, implemented))
+    rest = [i for i in known if i not in claimed]
+    if rest: rows.append(('Other',) + tally(rest, known, implemented))
+    return rows
+
+
+def interfaces_used_by(binaries, winmd, known):
+    """the interfaces of known whose IID one of these binaries holds (the Windows APIs a framework calls)"""
+    import uuid
+    data = b''.join(open(p, 'rb').read() for p in binaries)
     w = WinRT(Metadata(winmd))
-    rows = []
-    dlls = os.path.join(tree, 'dlls')
-    for d in sorted(os.listdir(dlls)):
-        path = os.path.join(dlls, d)
-        if not os.path.isdir(path): continue
-        ifaces = set()
-        for f in os.listdir(path):
-            if not f.endswith('.idl'): continue
-            for c in idl_classes(os.path.join(path, f)):
-                if c in w.types and w.kind(w.types[c]) == 'runtimeclass':
-                    ifaces.update(i for i in class_interfaces(w, c) if i in known)
-        total = sum(known[i] for i in ifaces)
-        done = sum(min(known[i], len(implemented.get(i, ()))) for i in ifaces)
-        if total: rows.append((d, done, total))
-    return sorted(rows, key=lambda r: -r[1])
-
-
-def short_names(names, width=24):
-    """DLL names for the card: windows. dropped, and one still too long cut to the shortest leading part that is not
-    also the start of another name shown (security.authentication.onlineid -> security)"""
-    short = [n[len('windows.'):] if n.startswith('windows.') else n for n in names]
-    out = []
-    for s in short:
-        cand = s
-        if len(s) > width:
-            parts = s.split('.')
-            for i in range(1, len(parts) + 1):
-                cand = '.'.join(parts[:i])
-                if not any(o != s and (o == cand or o.startswith(cand + '.')) for o in short): break
-        out.append(cand)
+    out = set()
+    for i in known:
+        g = w.guid(w.types[i]) if i in w.types else None
+        try:
+            if g and uuid.UUID(g.strip('{}')).bytes_le in data: out.add(i)
+        except ValueError:
+            pass
     return out
 
 
-def write_svg(path, done, total, dlls):
-    """The README's card, in its own colours (it reads the same in light and dark): the count, a bar split by each
-    DLL's share of the implemented methods, and the 24 DLLs with the most, each with the share of its own classes'
-    methods implemented."""
-    W, x0, x1, n = 800, 48, 752, 24
-    top, rest = dlls[:n], dlls[n:]
-    rows = (len(top) + 2) // 3
-    H = 236 + 34 * rows + 24
-    pct = 100 * done / total
-    seg = ['#22d3ee', '#818cf8', '#e879f9', '#38bdf8', '#a78bfa']
-    labels = short_names([d for d, _, _ in top])
-    b = []
+def default_winui2():
+    """Microsoft's WinUI 2.8 DLL from Pogue's framework store, if it was fetched"""
+    store = os.path.join(os.environ.get('XDG_DATA_HOME') or os.path.expanduser('~/.local/share'), 'wine-pogue', 'frameworks')
+    try:
+        for d in sorted(os.listdir(store), reverse=True):
+            if d.startswith('Microsoft.UI.Xaml.2.8_') and d.endswith('_x64'):
+                p = os.path.join(store, d, 'Microsoft.UI.Xaml.dll')
+                if os.path.exists(p): return p
+    except OSError:
+        pass
+    return None
 
-    def bar(x, y, w, h, frac, delay):
-        fw = max(h, w * frac)
-        return (f'<rect x="{x:.1f}" y="{y}" width="{w:.1f}" height="{h}" rx="{h / 2:g}" fill="#ffffff" fill-opacity=".08"/>'
-                f'<rect x="{x:.1f}" y="{y}" width="{fw:.1f}" height="{h}" rx="{h / 2:g}" fill="url(#fill)">'
-                f'<animate attributeName="width" from="0" to="{fw:.1f}" dur="1.2s" begin="{delay:.2f}s" calcMode="spline" '
-                f'keySplines=".2 .8 .2 1" keyTimes="0;1" fill="freeze"/></rect>')
-    # the split bar: the share of all known methods, each DLL's part of it in proportion
-    shown = sum(d for _, d, _ in dlls) or 1
-    scale = (x1 - x0) * done / total / shown
-    x = float(x0)
-    for i, (d, dn, _) in enumerate(dlls):
-        w = dn * scale
-        b.append(f'<rect x="{x:.1f}" y="134" width="{max(w - 1.2, 0):.1f}" height="16" fill="{seg[i] if i < len(seg) else "#475569"}"/>')
-        x += w
-    split = '\n    '.join(b)
-    b = []
-    lx = x0
-    for i in range(min(len(seg), len(top))):
-        b.append(f'<rect x="{lx:.0f}" y="166" width="10" height="10" rx="2" fill="{seg[i]}"/>'
-                 f'<text x="{lx + 15:.0f}" y="175" font-size="12" fill="#94a3b8">{labels[i]}</text>')
-        lx += 15 + 7.2 * len(labels[i]) + 18
-    b.append(f'<rect x="{lx:.0f}" y="166" width="10" height="10" rx="2" fill="#475569"/>'
-             f'<text x="{lx + 15:.0f}" y="175" font-size="12" fill="#94a3b8">others</text>')
-    cw = (x1 - x0) / 3
-    for i, ((d, dn, tot), label) in enumerate(zip(top, labels)):
-        x, y = x0 + cw * (i % 3), 226 + 34 * (i // 3)
-        b.append(f'<text x="{x:.1f}" y="{y}" font-size="13" fill="#e2e8f0">{label}</text>'
-                 f'<text x="{x + cw - 24:.1f}" y="{y}" font-size="13" font-weight="700" text-anchor="end" fill="#f8fafc">'
-                 f'{100 * dn / tot:.0f}<tspan fill="#94a3b8" font-weight="400">%</tspan></text>')
-        b.append(bar(x, y + 7, cw - 24, 4, dn / tot, 0.03 * i))
-    grid = '\n    '.join(b)
-    svg = f'''<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" role="img"
-     aria-label="{done:,} of {total:,} Windows Runtime methods implemented ({pct:.1f}%), by Wine DLL">
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#0b1020"/><stop offset=".55" stop-color="#141634"/><stop offset="1" stop-color="#22123f"/>
-    </linearGradient>
-    <radialGradient id="glowA" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(120 20) scale(340 220)">
-      <stop offset="0" stop-color="#22d3ee" stop-opacity=".26"/><stop offset="1" stop-color="#22d3ee" stop-opacity="0"/>
-    </radialGradient>
-    <radialGradient id="glowB" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate({W - 80} {H}) scale(380 260)">
-      <stop offset="0" stop-color="#a855f7" stop-opacity=".30"/><stop offset="1" stop-color="#a855f7" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="ink" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="#67e8f9"/><stop offset=".5" stop-color="#a5b4fc"/><stop offset="1" stop-color="#f0abfc"/>
-    </linearGradient>
-    <linearGradient id="fill" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="#22d3ee"/><stop offset=".6" stop-color="#818cf8"/><stop offset="1" stop-color="#e879f9"/>
-    </linearGradient>
-    <clipPath id="card"><rect width="{W}" height="{H}" rx="22"/></clipPath>
-    <clipPath id="split"><rect x="{x0}" y="134" width="{x1 - x0}" height="16" rx="8"/></clipPath>
-  </defs>
-  <g clip-path="url(#card)">
-    <rect width="{W}" height="{H}" fill="url(#bg)"/>
-    <rect width="{W}" height="{H}" fill="url(#glowA)"/>
-    <rect width="{W}" height="{H}" fill="url(#glowB)"/>
-  </g>
-  <rect x=".5" y=".5" width="{W - 1}" height="{H - 1}" rx="21.5" fill="none" stroke="#ffffff" stroke-opacity=".10"/>
-  <g font-family="'Segoe UI','Inter','Helvetica Neue',Helvetica,Arial,sans-serif">
-    <text x="{x0}" y="50" font-size="14" font-weight="700" letter-spacing="3" fill="#93c5fd">WINDOWS RUNTIME METHODS IMPLEMENTED</text>
-    <text x="{x0 - 3}" y="116" font-size="64" font-weight="800" letter-spacing="-1.5" fill="url(#ink)">{done:,}<tspan dx="12" font-size="28" font-weight="600" letter-spacing="0" fill="#94a3b8">/ {total:,}</tspan></text>
-    <text x="{x1}" y="116" font-size="44" font-weight="800" text-anchor="end" fill="#f8fafc">{pct:.1f}<tspan font-size="26" fill="#c4b5fd">%</tspan></text>
-    <rect x="{x0}" y="134" width="{x1 - x0}" height="16" rx="8" fill="#ffffff" fill-opacity=".08"/>
-    <g clip-path="url(#split)">
-    {split}
-    </g>
-    {grid}
-    <rect x="{x0}" y="196" width="{x1 - x0}" height="1" fill="#ffffff" fill-opacity=".08"/>
-    <text x="{x0}" y="{H - 22}" font-size="14" fill="#94a3b8"><tspan fill="#e2e8f0" font-weight="700">+ {len(rest)} more DLLs</tspan> &#183; written in Wine&#8217;s C</text>
-  </g>
-</svg>
-'''
-    with open(path, 'w') as f:
-        f.write(svg)
+
+def write_svg(path, winmd, tree, known, implemented, winui2=None, phone=()):
+    """The README's card, in its own colours (it reads the same in light and dark): the total, then one bar per feature
+    (the UI frameworks, the Windows Runtime by feature), then what is built in without being methods.
+    WinUI 2 counts the Windows APIs Microsoft's WinUI 2.8 DLL calls; Windows Phone the Windows.Phone methods of the
+    Phone SDKs' metadata (PHONE files); WinUI 3 is shown in progress until its apps run."""
+    done, total = tally(known, known, implemented)
+    frameworks = [('UWP XAML',) + tally([i for i in known if i.startswith('Windows.UI.Xaml.')], known, implemented)]
+    if winui2:
+        frameworks.append(('WinUI 2',) + tally(interfaces_used_by([winui2], winmd, known), known, implemented))
+    frameworks.append(('WinUI 3', None, None))
+    if phone:
+        pk = {}
+        for p in phone:
+            for n, c in known_interfaces(p).items():
+                if n.startswith('Windows.Phone.'): pk[n] = max(pk.get(n, 0), c)
+        frameworks.append(('Windows Phone 8.x',) + tally(pk, pk, scan(tree, pk)))
+    features = [r for r in feature_rows(known, implemented) if r[0] != 'UWP XAML']
+    GREEN, TRACK = '#22c55e', '#1e293b'
+    W, x0, x1, bar_x, bar_w = 800, 40, 760, 300, 300
+    out = []
+
+    def text(x, y, s, size=13, fill='#e2e8f0', weight=400, anchor='start'):
+        out.append(f'<text x="{x}" y="{y}" font-size="{size}" font-weight="{weight}" fill="{fill}" '
+                   f'text-anchor="{anchor}">{s.replace(" & ", " &amp; ")}</text>')
+
+    def bar(x, y, w, h, d, t):
+        out.append(f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="{h / 2:g}" fill="{TRACK}"/>')
+        if d: out.append(f'<rect x="{x}" y="{y}" width="{max(h, w * d / t):.1f}" height="{h}" rx="{h / 2:g}" fill="{GREEN}"/>')
+
+    text(x0, 44, 'WINDOWS RUNTIME METHODS IMPLEMENTED', 12, '#94a3b8', 700)
+    text(x0, 92, f'{done:,}', 40, '#f8fafc', 800)
+    text(x0 + 24 * len(f'{done:,}') + 8, 92, f'/ {total:,}', 18, '#94a3b8')
+    text(x1, 92, f'{100 * done / total:.1f}%', 32, '#f8fafc', 800, 'end')
+    bar(x0, 108, x1 - x0, 14, done, total)
+    y = 162
+    for head, rows in (('UI FRAMEWORKS', frameworks), ('WINDOWS RUNTIME BY FEATURE', features)):
+        text(x0, y, head, 11, '#64748b', 700)
+        y += 26
+        for title, d, t in rows:
+            text(x0, y, title, 14, '#f1f5f9', 600)
+            if t:
+                bar(bar_x, y - 10, bar_w, 10, d, t)
+                text(x1 - 50, y, f'{d:,} / {t:,}', 12, '#94a3b8', anchor='end')
+                text(x1, y, f'{100 * d / t:.0f}%', 14, '#f8fafc', 700, 'end')
+            else:
+                text(bar_x, y, 'in progress', 13, '#94a3b8')
+            y += 27
+        y += 10
+    text(x0, y, 'ALSO BUILT IN', 11, '#64748b', 700)
+    y += 24
+    cx = x0
+    for e in EXTRAS:
+        wd = len(e.replace('&amp;', '&')) * 7.2 + 30
+        if cx + wd > x1: cx, y = x0, y + 30
+        out.append(f'<rect x="{cx}" y="{y - 15}" width="{wd:.0f}" height="22" rx="11" fill="#0f172a" stroke="#334155"/>')
+        out.append(f'<text x="{cx + 13}" y="{y}" font-size="12" fill="#e2e8f0"><tspan fill="{GREEN}">✓</tspan> {e}</text>')
+        cx += wd + 8
+    y += 34
+    text(x0, y, 'Each method counted once, against Windows 11’s metadata (Windows Phone: the Phone 8.0 and 8.1 SDKs). '
+         'Written in Wine’s C.', 11, '#64748b')
+    H = y + 22
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write(f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" role="img" '
+                f'font-family="Segoe UI,Helvetica,Arial,sans-serif" aria-label="{done:,} of {total:,} Windows Runtime '
+                f'methods implemented ({100 * done / total:.1f}%), by feature">\n'
+                f'<rect width="{W}" height="{H}" rx="16" fill="#0b1220"/>\n' + '\n'.join(out) + '\n</svg>\n')
+    return frameworks, features
 
 
 def class_report(path, implemented, prefix):
@@ -348,6 +343,16 @@ def main():
         if i + 1 >= len(argv): sys.exit(__doc__)
         svg = argv[i + 1]
         del argv[i:i + 2]
+    def option(name, many=False):
+        if name not in argv: return [] if many else None
+        i = argv.index(name)
+        j = i + 1
+        while j < len(argv) and not argv[j].startswith('--') and (many or j == i + 1): j += 1
+        vals = argv[i + 1:j]
+        del argv[i:j]
+        return vals if many else (vals[0] if vals else None)
+    winui2 = option('--winui2')
+    phone = option('--phone', many=True)
     by_class = None
     if '--by-class' in argv:
         i = argv.index('--by-class')
@@ -361,7 +366,13 @@ def main():
     total = sum(known.values())
     done = sum(len(s) for s in implemented.values())
     ifaces = sum(1 for s in implemented.values() if s)
-    if svg: write_svg(svg, done, total, dll_coverage(args[0], args[1], known, implemented))
+    if svg:
+        phone_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'build', 'phone-sdk', 'metadata')
+        phone = phone or ([os.path.join(phone_dir, f) for f in sorted(os.listdir(phone_dir)) if 'Phone' in f or f.startswith('wp')]
+                          if os.path.isdir(phone_dir) else [])
+        fw, feat = write_svg(svg, args[0], args[1], known, implemented, winui2 or default_winui2(), phone)
+        for t, d, n in fw + feat:
+            print(f'  {t:32} ' + (f'{d:6} / {n:6}  {100 * d / n:5.1f}%' if n else 'in progress'))
     if '--json' in sys.argv:
         print(json.dumps(dict(known_methods=total, implemented_methods=done, known_interfaces=len(known),
                               implemented_interfaces=ifaces)))
