@@ -562,6 +562,23 @@ static class Program
             return initial && !Windows.Media.PlayTo.PlayToManager.GetForCurrentView().DefaultSourceSelection;
         });
 
+        // HdcpSession: the display link reports the highest protection, and asking for it succeeds
+        Check("hdcp session", () =>
+        {
+            using (var session = new Windows.Media.Protection.HdcpSession())
+            {
+                var result = Wait(session.SetDesiredMinProtectionAsync(Windows.Media.Protection.HdcpProtection.On));
+                var effective = session.GetEffectiveProtection();
+                Windows.Foundation.TypedEventHandler<Windows.Media.Protection.HdcpSession, object> handler = (s, e) => { };
+                session.ProtectionChanged += handler;
+                session.ProtectionChanged -= handler;
+                Console.WriteLine($"     set {result}, effective {effective}, at least On {session.IsEffectiveProtectionAtLeast(Windows.Media.Protection.HdcpProtection.On)}");
+                return result == Windows.Media.Protection.HdcpSetProtectionResult.Success &&
+                       effective == Windows.Media.Protection.HdcpProtection.OnWithTypeEnforcement &&
+                       session.IsEffectiveProtectionAtLeast(Windows.Media.Protection.HdcpProtection.OnWithTypeEnforcement);
+            }
+        });
+
         // speech recognition: no engine, so a recognition hears nothing and ends after the initial silence timeout
         // (or StopRecognitionAsync) with no text, Rejected; the recognizer's state changes on the way
         Check("speech recognizer settings", () =>
