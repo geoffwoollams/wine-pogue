@@ -507,6 +507,171 @@ def g_neon_ldst():
 
 GENS += [(g_vfp_dp, 6), (g_vfp_misc, 6), (g_neon_ldst, 3)]
 
+
+# ---------------------------------------------------------------- NEON data processing (A32 fields in Thumb form)
+
+
+def neon(u, hi, lo):
+    """111U 1111 <A32 bits 23-16> | <A32 bits 15-0>"""
+    return t32(0xef00 | u << 12 | hi, lo)
+
+
+def nregs(q, n=3):
+    return [R.randrange(8) * 2 if q else R.randrange(16) for _ in range(n)]
+
+
+def three(u, size, opc, b4, q, d, n, m, top=0):
+    return neon(u, top << 7 | size << 4 | n, d << 12 | opc << 8 | q << 6 | b4 << 4 | m)
+
+
+NEON_INT3 = [  # (opc, b4, u choices, sizes)
+    (0, 0, (0, 1), (0, 1, 2)), (0, 1, (0, 1), (0, 1, 2, 3)), (1, 0, (0, 1), (0, 1, 2)), (1, 1, (0, 1), (0, 1, 2, 3)),
+    (2, 0, (0, 1), (0, 1, 2)), (2, 1, (0, 1), (0, 1, 2, 3)), (3, 0, (0, 1), (0, 1, 2)), (3, 1, (0, 1), (0, 1, 2)),
+    (4, 0, (0, 1), (0, 1, 2, 3)), (5, 0, (0, 1), (0, 1, 2, 3)), (6, 0, (0, 1), (0, 1, 2)), (6, 1, (0, 1), (0, 1, 2)),
+    (7, 0, (0, 1), (0, 1, 2)), (7, 1, (0, 1), (0, 1, 2)), (8, 0, (0, 1), (0, 1, 2, 3)), (8, 1, (0, 1), (0, 1, 2)),
+    (9, 0, (0, 1), (0, 1, 2)), (9, 1, (0,), (0, 1, 2)), (9, 1, (1,), (0,)),
+    (10, 0, (0, 1), (0, 1, 2)), (10, 1, (0, 1), (0, 1, 2)), (11, 1, (0,), (0, 1, 2)),
+]
+
+
+def g_neon_int3():
+    opc, b4, us, sizes = R.choice(NEON_INT3)
+    q = 0 if opc >= 10 else R.randrange(2)
+    d, n, m = nregs(q)
+    return three(R.choice(us), R.choice(sizes), opc, b4, q, d, n, m), {}, "neon int 3-same"
+
+
+NEON_F3 = [  # (opc, b4, u, ops, pairwise)
+    (12, 1, 0, (0, 1), 0), (13, 0, 0, (0, 1), 0), (13, 0, 1, (0,), 1), (13, 0, 1, (1,), 0), (13, 1, 0, (0, 1), 0),
+    (13, 1, 1, (0,), 0), (14, 0, 0, (0,), 0), (14, 0, 1, (0, 1), 0), (14, 1, 1, (0, 1), 0), (15, 0, 0, (0, 1), 0),
+    (15, 0, 1, (0, 1), 1), (15, 1, 0, (0, 1), 0),
+]
+
+
+def g_neon_float3():
+    opc, b4, u, ops, pair = R.choice(NEON_F3)
+    q = 0 if pair else R.randrange(2)
+    d, n, m = nregs(q)
+    return three(u, R.choice(ops) << 1, opc, b4, q, d, n, m), {}, "neon float 3-same"
+
+
+def g_neon_modimm():
+    cmode, op = R.randrange(16), R.randrange(2)
+    if cmode == 15:
+        op = 0
+    q = R.randrange(2)
+    d = nregs(q, 1)[0]
+    imm = R.getrandbits(8)
+    return neon(imm >> 7, 1 << 7 | (imm >> 4) & 7, d << 12 | cmode << 8 | q << 6 | op << 5 | 1 << 4 | imm & 15), {}, \
+        "neon modified immediate"
+
+
+def g_neon_shift():
+    kind = R.randrange(10)
+    if kind < 7:   # VSHR, VSRA, VRSHR, VRSRA, VSRI, VSHL, VSLI
+        opc = R.choice([0, 1, 2, 3, 4, 5])
+        u = 1 if opc == 4 else R.randrange(2)
+        L = R.randrange(2)
+        imm6 = R.randrange(64) if L else R.randrange(8, 64)
+        q = R.randrange(2)
+        d, m = nregs(q, 2)
+        return neon(u, 1 << 7 | imm6, d << 12 | opc << 8 | L << 7 | q << 6 | 1 << 4 | m), {}, "neon shift"
+    imm6 = R.randrange(8, 64)
+    if kind < 9:   # VSHRN, VRSHRN
+        d, m = R.randrange(16), R.randrange(8) * 2
+        return neon(0, 1 << 7 | imm6, d << 12 | 8 << 8 | R.randrange(2) << 6 | 1 << 4 | m), {}, "neon shift narrow"
+    d, m = R.randrange(8) * 2, R.randrange(16)   # VSHLL, VMOVL
+    return neon(R.randrange(2), 1 << 7 | imm6, d << 12 | 10 << 8 | 1 << 4 | m), {}, "neon shift long"
+
+
+def g_neon_3diff():
+    opc = R.choice([0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14])
+    size = 0 if opc == 14 else R.randrange(3)
+    u = 0 if opc == 14 else R.randrange(2)
+    if opc in (4, 6):
+        d, n, m = R.randrange(16), R.randrange(8) * 2, R.randrange(8) * 2
+    else:
+        d, m = R.randrange(8) * 2, R.randrange(16)
+        n = R.randrange(8) * 2 if opc in (1, 3) else R.randrange(16)
+    return three(u, size, opc, 0, 0, d, n, m, 1), {}, "neon 3-different"
+
+
+def g_neon_scalar():
+    opc = R.choice([0, 4, 8, 1, 5, 9, 2, 6, 10])
+    size = 2 if opc in (1, 5, 9) else R.randrange(1, 3)
+    long_ = opc in (2, 6, 10)
+    q = 0 if long_ else R.randrange(2)
+    u = R.randrange(2) if long_ else q
+    d = R.randrange(8) * 2 if long_ or q else R.randrange(16)
+    n = R.randrange(8) * 2 if q else R.randrange(16)
+    m = R.randrange(8) if size == 1 else R.randrange(16)
+    idx = R.randrange(4) if size == 1 else R.randrange(2)
+    mfield = (m | (idx & 1) << 3) if size == 1 else m
+    M = idx >> 1 if size == 1 else idx
+    return neon(u, 1 << 7 | size << 4 | n, d << 12 | opc << 8 | 1 << 6 | M << 5 | mfield), {}, "neon by scalar"
+
+
+NEON_MISC = [  # (opa, opb>>1 or full opb, sizes, q allowed)
+    (0, 0, (0, 1, 2), 1), (0, 1, (0, 1), 1), (0, 2, (0,), 1), (0, 4, (0, 1, 2), 1), (0, 5, (0, 1, 2), 1),
+    (0, 12, (0, 1, 2), 1), (0, 13, (0, 1, 2), 1), (0, 8, (0, 1, 2), 1), (0, 9, (0, 1, 2), 1), (0, 10, (0,), 1),
+    (0, 11, (0,), 1), (0, 14, (0, 1, 2), 1), (0, 15, (0, 1, 2), 1),
+    (1, 0, (0, 1, 2), 1), (1, 1, (0, 1, 2), 1), (1, 2, (0, 1, 2), 1), (1, 3, (0, 1, 2), 1), (1, 4, (0, 1, 2), 1),
+    (1, 6, (0, 1, 2), 1), (1, 7, (0, 1, 2), 1),
+    (1, 8, (2,), 1), (1, 9, (2,), 1), (1, 10, (2,), 1), (1, 11, (2,), 1), (1, 12, (2,), 1), (1, 14, (2,), 1),
+    (1, 15, (2,), 1),
+    (2, 0, (0,), 1), (2, 1, (0, 1, 2), 1), (2, 2, (0, 1, 2), 2), (2, 3, (0, 1, 2), 2),
+    (3, 12, (2,), 1), (3, 13, (2,), 1), (3, 14, (2,), 1), (3, 15, (2,), 1),
+]
+
+
+def g_neon_misc():
+    kind = R.randrange(12)
+    if kind == 0:   # VMOVN, VQMOVUN, VQMOVN
+        d, m = R.randrange(16), R.randrange(8) * 2
+        return neon(1, 1 << 7 | 3 << 4 | R.randrange(3) << 2 | 2, d << 12 | (8 | R.randrange(4)) << 6 | m), {}, \
+            "neon narrow"
+    if kind == 1:   # VSHLL by the element size
+        d, m = R.randrange(8) * 2, R.randrange(16)
+        return neon(1, 1 << 7 | 3 << 4 | R.randrange(3) << 2 | 2, d << 12 | 12 << 6 | m), {}, "neon vshll max"
+    opa, op, sizes, qa = R.choice(NEON_MISC)
+    size = R.choice(sizes)
+    q = R.randrange(2)
+    if qa == 2 and size == 2:
+        q = 1
+    d, m = nregs(q, 2)
+    while opa == 2 and op and d == m:   # VTRN, VUZP, VZIP of a register with itself are unpredictable
+        d, m = nregs(q, 2)
+    return neon(1, 1 << 7 | 3 << 4 | size << 2 | opa, d << 12 | op << 7 | q << 6 | m), {}, "neon two-register misc"
+
+
+def g_neon_perm():
+    kind = R.randrange(3)
+    if kind == 0:   # VEXT
+        q = R.randrange(2)
+        d, n, m = nregs(q)
+        imm = R.randrange(16 if q else 8)
+        return neon(0, 1 << 7 | 3 << 4 | n, d << 12 | imm << 8 | q << 6 | m), {}, "neon vext"
+    if kind == 1:   # VTBL, VTBX
+        ln = R.randrange(4)
+        n = R.randrange(16 - ln)
+        return neon(1, 1 << 7 | 3 << 4 | n, R.randrange(16) << 12 | 2 << 10 | ln << 8 | R.randrange(2) << 6 |
+                    R.randrange(16)), {}, "neon vtbl"
+    q = R.randrange(2)   # VDUP (scalar)
+    d = nregs(q, 1)[0]
+    es = R.randrange(3)
+    imm4 = (1 << es) | (R.randrange(8 >> es) << (es + 1))
+    return neon(1, 1 << 7 | 3 << 4 | imm4, d << 12 | 12 << 8 | q << 6 | R.randrange(16)), {}, "neon vdup"
+
+
+def g_neon_vdup_core():
+    q, be = R.randrange(2), R.randrange(3)
+    d = nregs(q, 1)[0]
+    return t32(0xee80 | (be >> 1) << 6 | q << 5 | d, R.randrange(13) << 12 | 0xb10 | (be & 1) << 5), {}, "neon vdup core"
+
+
+GENS += [(g_neon_vdup_core, 1), (g_neon_int3, 4), (g_neon_float3, 4), (g_neon_modimm, 1), (g_neon_shift, 3), (g_neon_3diff, 3),
+         (g_neon_scalar, 2), (g_neon_misc, 4), (g_neon_perm, 2)]
+
 # ---------------------------------------------------------------- program
 
 
@@ -560,6 +725,9 @@ def elf(code, data):
     return bytes(img)
 
 
+VERBOSE = False
+
+
 def compare(cases, ref, out):
     bad = 0
     if len(ref) != len(out):
@@ -583,6 +751,8 @@ def compare(cases, ref, out):
                 print("  in   apsr=%08x fpscr=%08x %s" % (inp[13], inp[14], " ".join("%08x" % x for x in inp[:13])))
                 print("  ref  apsr=%08x fpscr=%08x %s" % (a[33], a[32], " ".join("%08x" % x for x in a[34:])))
                 print("  ours apsr=%08x fpscr=%08x %s" % (b[33], b[32], " ".join("%08x" % x for x in b[34:])))
+                if VERBOSE:
+                    print("  fp in  " + " ".join("%08x" % x for x in fin))
                 for k in range(32):
                     if a[k] != b[k]:
                         print("  s%d: in %08x ref %08x ours %08x" % (k, fin[k], a[k], b[k]))
@@ -599,7 +769,13 @@ def main():
     ap.add_argument("--armrun", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "armrun"))
     ap.add_argument("--ref", default="qemu-arm")
     ap.add_argument("--keep", default=None)
+    ap.add_argument("--verbose", action="store_true", help="show every input register of a mismatch")
+    ap.add_argument("--only", default=None, help="only the generators whose name contains this (e.g. neon)")
     args = ap.parse_args()
+    global VERBOSE
+    VERBOSE = args.verbose
+    if args.only:
+        GENS[:] = [(g, w) for g, w in GENS if args.only in g.__name__]
     seed = args.seed if args.seed is not None else random.randrange(1 << 30)
     total_bad = 0
     with tempfile.TemporaryDirectory() as tmp:
