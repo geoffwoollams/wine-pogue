@@ -1040,6 +1040,35 @@ def link_package(package_dir, app_dir):
         print("decoded %d file names" % renamed)
 
 
+def link_mui_folders(src, app_dir):
+    """A framework's per-language folders (en-US\\Microsoft.ui.xaml.dll.mui, ...): Windows loads a DLL's strings from
+    the .mui file in the language folder next to it, so they go next to the linked DLLs. A language folder the app
+    has itself (a link to its package's folder) becomes a folder of links, so nothing is added to the package."""
+    existing = {n.lower(): n for n in os.listdir(app_dir)}
+    for lang in os.listdir(src):
+        lang_src = os.path.abspath(os.path.join(src, lang))
+        if not os.path.isdir(lang_src) or os.path.islink(lang_src):
+            continue
+        muis = [f for f in os.listdir(lang_src) if f.lower().endswith(".mui")]
+        if not muis:
+            continue
+        lang_dest = os.path.join(app_dir, existing.get(lang.lower(), lang))
+        if os.path.islink(lang_dest):
+            own = os.path.realpath(lang_dest)
+            os.unlink(lang_dest)
+            os.mkdir(lang_dest)
+            if os.path.isdir(own):
+                for f in os.listdir(own):
+                    os.symlink(os.path.join(own, f), os.path.join(lang_dest, f))
+        elif not os.path.exists(lang_dest):
+            os.mkdir(lang_dest)
+            existing[lang.lower()] = lang
+        have = {f.lower() for f in os.listdir(lang_dest)}
+        for f in muis:
+            if f.lower() not in have:
+                os.symlink(os.path.join(lang_src, f), os.path.join(lang_dest, f))
+
+
 def link_frameworks(package_dir, store, app_dir):
     linked = []
     for name, minimum, folder in matched_frameworks(package_dir, store):
@@ -1057,6 +1086,7 @@ def link_frameworks(package_dir, store, app_dir):
                     continue
                 os.unlink(target)
             os.symlink(os.path.join(src, entry), target)
+        link_mui_folders(src, app_dir)
         linked.append(folder)
         # its resources.pri, as <package name>.pri: XAML finds the files ms-appx://<package name>/... in it
         # (WinUI's theme resources)
