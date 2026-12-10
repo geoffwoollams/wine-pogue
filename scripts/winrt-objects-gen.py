@@ -176,6 +176,18 @@ DROP_IFACES = {
 
 # constructor arguments named differently from their property
 ARG_ALIASES = {'props': 'properties'}
+# a constructor argument named differently from the property it sets, in one class: 'Class.argument' -> property
+CLASS_ARG_ALIASES = {
+    'Windows.Devices.Printers.IppTextWithLanguage.text': 'value',
+    'Windows.ApplicationModel.Payments.PaymentShippingOption.selected': 'isselected',
+    'Windows.ApplicationModel.Background.PhoneTrigger.type': 'triggertype',
+    'Windows.Graphics.Printing.PrintPageRange.firstpage': 'firstpagenumber',
+    'Windows.Graphics.Printing.PrintPageRange.lastpage': 'lastpagenumber',
+    'Windows.Devices.Geolocation.Geocircle.position': 'center',
+    'Windows.Devices.Display.Core.DisplayPrimaryDescription.pixelformat': 'format',
+    'Windows.Management.Update.Cluster.UpdateOperationResult.status': 'statuscode',
+    'Windows.Management.Update.WindowsSoftwareUpdateProviderActionResult.actionresult': 'result',
+}
 
 class ObjGen(xgen.Gen):
     static_ifaces = set()
@@ -422,7 +434,8 @@ class ObjGen(xgen.Gen):
                         continue
                     sets = []
                     for an, at, af in m['args']:
-                        key = lower.get(an.lower()) or lower.get(ARG_ALIASES.get(an.lower(), ''))
+                        key = (lower.get(an.lower()) or lower.get(CLASS_ARG_ALIASES.get(full + '.' + an.lower(), '')) or
+                               lower.get(ARG_ALIASES.get(an.lower(), '')))
                         if not key and (marker or creator and full in CREATOR_LOOSE): continue
                         kind = self.prop_kind(at) if at.kind != 'array' else None
                         if not key or kind is None or props[key][1] != kind or (kind == 'VAL' and self.ctype(at) != props[key][2]):
