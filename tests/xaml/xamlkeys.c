@@ -45,6 +45,8 @@
 #include "windows.ui.core.h"
 #define WIDL_using_Windows_UI_Input
 #include "windows.ui.input.h"
+#define WIDL_using_Windows_UI_ViewManagement
+#include "windows.ui.viewmanagement.h"
 #define WIDL_using_Windows_UI_Input_Preview_Injection
 #include "windows.ui.input.preview.injection.h"
 #define WIDL_using_Windows_ApplicationModel_Activation
@@ -614,8 +616,24 @@ static void set_text_scale(DWORD percent)
     Sleep(2100);   /* read again at most every 2 s */
 }
 
+/* UISettings.TextScaleFactorChanged, raised on a background thread when the setting changes */
+static LONG scale_changed;
+static HRESULT WINAPI scale_cb_QueryInterface(void *iface, REFIID iid, void **out) { *out = iface; return S_OK; }
+static ULONG WINAPI scale_cb_AddRef(void *iface) { return 2; }
+static ULONG WINAPI scale_cb_Release(void *iface) { return 1; }
+static HRESULT WINAPI scale_cb_Invoke(void *iface, IUISettings *sender, IInspectable *args)
+{
+    InterlockedIncrement(&scale_changed);
+    return S_OK;
+}
+static const void *scale_cb_vtbl[] = { scale_cb_QueryInterface, scale_cb_AddRef, scale_cb_Release, scale_cb_Invoke };
+static struct { const void *vtbl; } scale_cb = { scale_cb_vtbl };
+
 static void test_text_scale(void)
 {
+    IUISettings2 *settings2 = activate(L"Windows.UI.ViewManagement.UISettings", &IID_IUISettings2);
+    EventRegistrationToken scale_token = {0};
+    DOUBLE factor = 0;
     ITextBlock *block = activate(L"Windows.UI.Xaml.Controls.TextBlock", &IID_ITextBlock);
     ITextBlock3 *block3 = NULL;
     IVector_UIElement *children;
@@ -636,14 +654,26 @@ static void test_text_scale(void)
     IPanel_get_Children(panel, &children);
     IVector_UIElement_Append(children, text);
     normal = text_width(text);
+    if (settings2) IUISettings2_add_TextScaleFactorChanged(settings2, (void *)&scale_cb, &scale_token);
     set_text_scale(150);
     scaled = text_width(text);
+    if (settings2)
+    {
+        IUISettings2_get_TextScaleFactor(settings2, &factor);
+        check(factor == 1.5, "UISettings.TextScaleFactor is 1.5 (%g)", factor);
+        check(scale_changed >= 1, "and TextScaleFactorChanged was raised (%ld)", scale_changed);
+    }
     check(scaled > normal * 1.35 && scaled < normal * 1.65, "at 150%% the text is half as wide again (%g, %g)", normal, scaled);
     ITextBlock_QueryInterface(block, &IID_ITextBlock3, (void **)&block3);
     if (block3) ITextBlock3_put_IsTextScaleFactorEnabled(block3, FALSE);
     fixed = text_width(text);
     check(fixed > normal * 0.95 && fixed < normal * 1.05, "but not with IsTextScaleFactorEnabled False (%g, %g)", normal, fixed);
     set_text_scale(0);
+    if (settings2)
+    {
+        IUISettings2_remove_TextScaleFactorChanged(settings2, scale_token);
+        IUISettings2_Release(settings2);
+    }
     if (block3) ITextBlock3_Release(block3);
     if (SUCCEEDED(IVector_UIElement_IndexOf(children, text, &index, &found)) && found)
         IVector_UIElement_RemoveAt(children, index);
