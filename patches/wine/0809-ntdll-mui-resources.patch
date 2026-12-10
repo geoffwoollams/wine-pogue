@@ -1,0 +1,218 @@
+Subject: ntdll: Load resources from a module's .mui file
+
+Windows DLLs keep most of their strings in a language file beside them,
+<dir>\<language>\<name>.mui, and carry a "MUI" resource that says so;
+Windows' loader looks there when a resource isn't in the DLL itself.
+The Windows App Runtime's Microsoft.UI.Xaml.dll is built that way, and
+without its strings XAML fails to set an app's root visual (error
+0x80070715), so WinUI 3 apps such as Notepad never draw. When a module
+with a MUI resource lacks a resource, look it up in the .mui file of the
+user's UI language, then en-US, mapped once as a data file per module.
+diff --git a/dlls/ntdll/resource.c b/dlls/ntdll/resource.c
+--- a/dlls/ntdll/resource.c
++++ b/dlls/ntdll/resource.c
+@@ -198,6 +198,182 @@
+ }
+ 
+ 
++/* Strings and other localizable resources of many Windows DLLs (the Windows App Runtime's, the system's) live in a
++ * .mui file in a language folder next to the DLL, en-US\Microsoft.ui.xaml.dll.mui; the DLL itself says so with a
++ * "MUI" resource. Windows looks there when a resource isn't in the module: the user's UI language, then en-US. The
++ * .mui file is mapped as a data file and kept for the life of the process. */
++struct mui_module
++{
++    HMODULE module;     /* the DLL */
++    DWORD   timestamp;  /* its TimeDateStamp: another DLL loaded at the same address later isn't this one */
++    HMODULE mui;        /* the .mui file mapped as a data file (low bit set), or NULL when there is none */
++};
++
++static struct mui_module mui_modules[64];
++static unsigned int mui_count;
++
++static RTL_CRITICAL_SECTION mui_section;
++static RTL_CRITICAL_SECTION_DEBUG mui_section_debug =
++{
++    0, 0, &mui_section,
++    { &mui_section_debug.ProcessLocksList, &mui_section_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": mui_section") }
++};
++static RTL_CRITICAL_SECTION mui_section = { &mui_section_debug, -1, 0, 0, 0, 0 };
++
++static HMODULE map_mui_file( const WCHAR *dir, const WCHAR *lang, const WCHAR *name )
++{
++    UNICODE_STRING nt_name;
++    OBJECT_ATTRIBUTES attr;
++    IO_STATUS_BLOCK io;
++    HANDLE file, section;
++    SIZE_T size = 0;
++    void *base = NULL;
++    WCHAR path[MAX_PATH];
++    NTSTATUS status;
++
++    if (wcslen( dir ) + wcslen( lang ) + wcslen( name ) + 6 >= ARRAY_SIZE(path)) return NULL;
++    wcscpy( path, dir );
++    wcscat( path, lang );
++    wcscat( path, L"\\" );
++    wcscat( path, name );
++    wcscat( path, L".mui" );
++
++    if (!RtlDosPathNameToNtPathName_U( path, &nt_name, NULL, NULL )) return NULL;
++    InitializeObjectAttributes( &attr, &nt_name, OBJ_CASE_INSENSITIVE, 0, NULL );
++    status = NtOpenFile( &file, GENERIC_READ | SYNCHRONIZE, &attr, &io, FILE_SHARE_READ | FILE_SHARE_DELETE,
++                         FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE );
++    RtlFreeUnicodeString( &nt_name );
++    if (status) return NULL;
++    status = NtCreateSection( &section, STANDARD_RIGHTS_REQUIRED | SECTION_QUERY | SECTION_MAP_READ, NULL, NULL,
++                              PAGE_READONLY, SEC_COMMIT, file );
++    NtClose( file );
++    if (status) return NULL;
++    status = NtMapViewOfSection( section, NtCurrentProcess(), &base, 0, 0, NULL, &size, ViewShare, 0, PAGE_READONLY );
++    NtClose( section );
++    if (status) return NULL;
++    if (!RtlImageNtHeader( base ))
++    {
++        NtUnmapViewOfSection( NtCurrentProcess(), base );
++        return NULL;
++    }
++    TRACE( "%s\n", debugstr_w(path) );
++    return (HMODULE)((ULONG_PTR)base | 1);
++}
++
++/* the cached .mui of hmod: TRUE when hmod was looked at already */
++static BOOL find_cached_mui( HMODULE hmod, DWORD timestamp, HMODULE *mui )
++{
++    unsigned int i;
++
++    for (i = 0; i < mui_count; i++)
++    {
++        if (mui_modules[i].module != hmod || mui_modules[i].timestamp != timestamp) continue;
++        *mui = mui_modules[i].mui;
++        return TRUE;
++    }
++    return FALSE;
++}
++
++static HMODULE load_mui( HMODULE hmod )
++{
++    static const LDR_RESOURCE_INFO mui_type = { (ULONG_PTR)L"MUI", 0, 0 };
++    const IMAGE_NT_HEADERS *nt;
++    LDR_DATA_TABLE_ENTRY *ldr;
++    WCHAR dir[MAX_PATH], name[MAX_PATH];
++    const void *res;
++    HMODULE mui = NULL, cached;
++    unsigned int i;
++    ULONG_PTR magic;
++    BOOL found;
++
++    if (is_data_file_module( hmod ) || !(nt = RtlImageNtHeader( hmod ))) return NULL;
++
++    RtlEnterCriticalSection( &mui_section );
++    found = find_cached_mui( hmod, nt->FileHeader.TimeDateStamp, &mui );
++    RtlLeaveCriticalSection( &mui_section );
++    if (found) return mui;
++
++    dir[0] = 0;
++    if (!find_entry( hmod, &mui_type, 1, &res, TRUE ))
++    {
++        /* the folder and name of the DLL, read under the loader lock (not ours: a DllMain can load strings) */
++        LdrLockLoaderLock( 0, NULL, &magic );
++        if (!LdrFindEntryForAddress( hmod, &ldr ) && ldr->FullDllName.Buffer &&
++            ldr->FullDllName.Length < sizeof(dir) && ldr->BaseDllName.Length < sizeof(name))
++        {
++            WCHAR *slash;
++
++            memcpy( dir, ldr->FullDllName.Buffer, ldr->FullDllName.Length );
++            dir[ldr->FullDllName.Length / sizeof(WCHAR)] = 0;
++            memcpy( name, ldr->BaseDllName.Buffer, ldr->BaseDllName.Length );
++            name[ldr->BaseDllName.Length / sizeof(WCHAR)] = 0;
++            if ((slash = wcsrchr( dir, '\\' ))) slash[1] = 0;
++            else dir[0] = 0;
++        }
++        LdrUnlockLoaderLock( 0, magic );
++    }
++    if (dir[0])
++    {
++        WCHAR lang[LOCALE_NAME_MAX_LENGTH];
++        UNICODE_STRING lang_str = { 0, sizeof(lang), lang };
++        LANGID ui_lang;
++
++        if (!NtQueryDefaultUILanguage( &ui_lang ) && !RtlLcidToLocaleName( ui_lang, &lang_str, 0, FALSE ))
++        {
++            lang[lang_str.Length / sizeof(WCHAR)] = 0;
++            mui = map_mui_file( dir, lang, name );
++        }
++        if (!mui) mui = map_mui_file( dir, L"en-US", name );
++    }
++
++    RtlEnterCriticalSection( &mui_section );
++    if (find_cached_mui( hmod, nt->FileHeader.TimeDateStamp, &cached ))
++    {
++        /* another thread got there first */
++        if (mui) NtUnmapViewOfSection( NtCurrentProcess(), (void *)((ULONG_PTR)mui & ~3) );
++        mui = cached;
++    }
++    else
++    {
++        /* a DLL that was unloaded leaves its entry: reuse it */
++        for (i = 0; i < mui_count; i++) if (mui_modules[i].module == hmod) break;
++        if (i == mui_count && mui_count < ARRAY_SIZE(mui_modules)) mui_count++;
++        if (i < mui_count)
++        {
++            mui_modules[i].module = hmod;
++            mui_modules[i].timestamp = nt->FileHeader.TimeDateStamp;
++            mui_modules[i].mui = mui;
++        }
++    }
++    RtlLeaveCriticalSection( &mui_section );
++    return mui;
++}
++
++/* the .mui file of hmod holding this resource entry, if it isn't in hmod's own resources */
++static HMODULE mui_for_entry( HMODULE hmod, const void *entry )
++{
++    const char *root;
++    ULONG size;
++    HMODULE mui;
++
++    if (is_data_file_module( hmod )) return NULL;
++    if ((root = RtlImageDirectoryEntryToData( hmod, TRUE, IMAGE_DIRECTORY_ENTRY_RESOURCE, &size )) &&
++        (const char *)entry >= root && (const char *)entry < root + size)
++        return NULL;
++    if (!(mui = load_mui( hmod ))) return NULL;
++    if (!(root = RtlImageDirectoryEntryToData( mui, TRUE, IMAGE_DIRECTORY_ENTRY_RESOURCE, &size ))) return NULL;
++    if ((const char *)entry < root || (const char *)entry >= root + size) return NULL;
++    return mui;
++}
++
++static BOOL is_not_found( NTSTATUS status )
++{
++    return status == STATUS_RESOURCE_DATA_NOT_FOUND || status == STATUS_RESOURCE_TYPE_NOT_FOUND ||
++           status == STATUS_RESOURCE_NAME_NOT_FOUND || status == STATUS_RESOURCE_LANG_NOT_FOUND;
++}
++
++
+ /**********************************************************************
+  *	LdrFindResourceDirectory_U  (NTDLL.@)
+  */
+@@ -243,6 +419,11 @@
+                      level > 2 ? info->Language : 0, level );
+ 
+         status = find_entry( hmod, info, level, &res, FALSE );
++        if (is_not_found( status ) && level > 1)
++        {
++            HMODULE mui = load_mui( hmod );
++            if (mui) status = find_entry( mui, info, level, &res, FALSE );
++        }
+         if (status == STATUS_SUCCESS) *entry = res;
+     }
+     __EXCEPT_PAGE_FAULT
+@@ -264,6 +445,9 @@
+ #endif
+ {
+     NTSTATUS status;
++    HMODULE mui;
++
++    if ((mui = mui_for_entry( hmod, entry ))) hmod = mui;
+ 
+     __TRY
+     {
