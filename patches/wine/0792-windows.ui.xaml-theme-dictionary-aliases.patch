@@ -1,0 +1,235 @@
+Subject: windows.ui.xaml: a theme dictionary's StaticResource aliases take their own theme
+
+An app's Dark theme dictionary that aliases a resource ({StaticResource ControlOnImageFillColorDefaultBrush}) got the
+app theme's brush, as its key (Dark) comes after its entries in compiled markup and the alias was looked up while it
+was loaded. Media Player plays video in a Dark player inside a Light app: its control bar took the light brush
+(79% white) behind white glyphs, which were hard to see. Such aliases are now looked up again in the dictionary's
+theme once it is added as Dark or Light (and in text markup, where the key comes first, they are loaded in it).
+diff --git a/dlls/windows.ui.xaml/xbf.c b/dlls/windows.ui.xaml/xbf.c
+--- a/dlls/windows.ui.xaml/xbf.c
++++ b/dlls/windows.ui.xaml/xbf.c
+@@ -1105,6 +1105,8 @@
+ struct writer
+ {
+     struct xbf *xbf;
++    WCHAR alias_key[100];            /* the last {StaticResource} node's key, and its value (not referenced) */
++    IInspectable *alias_value;
+     struct writer *enclosing;        /* a deferred element's: the writer whose stack holds what it is inside, borrowed */
+     IInspectable *root;              /* LoadComponent's component, used for the root object */
+     BOOL root_used;
+@@ -6012,6 +6014,11 @@
+     return value;
+ }
+ 
++static IInspectable *writer_alias_lookup( void *ctx, const WCHAR *key )
++{
++    return lookup_resource( ctx, key, FALSE, TRUE );
++}
++
+ IInspectable *create_builtin( const WCHAR *name )
+ {
+     static const struct { const WCHAR *name; IActivationFactory **factory; } classes[] =
+@@ -6463,11 +6470,23 @@
+     else lstrcpynW( key, entry->key, size );
+ }
+ 
++/* a theme dictionary's {StaticResource}s and {ThemeResource}s are its theme's, whatever the app's: the Dark one of
++ * Media Player's own resources aliases ControlOnImageFillColorDefaultBrush, which must be WinUI's dark one, as its
++ * player (RequestedTheme Dark) draws its control bar with it. 1 for Dark, 0 for Light, -1 for any other key. */
++static int theme_dictionary_key( const WCHAR *key )
++{
++    if (!key) return -1;
++    if (!wcscmp( key, L"Dark" )) return 1;
++    if (!wcscmp( key, L"Light" )) return 0;
++    return -1;
++}
++
+ static void load_dictionary_entry( struct pending_dictionary *p, UINT32 i )
+ {
+     struct writer *w = p->w, *sub;
+     struct xvalue value;
+     WCHAR key[100];
++    int theme, old_theme = -1;
+ 
+     if (p->state[i]) return;
+     p->state[i] = 1;
+@@ -6485,13 +6504,20 @@
+     /* resources may refer to other ones: the sub-writer sees this writer's stack, without owning it */
+     memcpy( sub->stack, w->stack, w->sp * sizeof(*w->stack) );
+     sub->sp = w->sp;
++    theme = theme_dictionary_key( key );
++    if (theme >= 0) old_theme = theme_override_set( theme );
+     run_stream( sub, p->stream, p->data->resources[i].offset, RUN_OBJECT );
++    if (theme >= 0) theme_override_set( old_theme );
+     if (sub->sp > w->sp)
+     {
+         pop( sub, &value );
+         if (value.kind != XV_OBJECT) box_value( &value );
+         if (value.kind == XV_OBJECT && value.object && p->target)
++        {
+             resource_dictionary_insert( p->target, key, value.object );
++            if (sub->alias_value == value.object && sub->alias_key[0])
++                resource_dictionary_set_alias( p->target, key, sub->alias_key );
++        }
+         xvalue_clear( &value );
+     }
+     while (sub->sp > w->sp) { pop( sub, &value ); xvalue_clear( &value ); }
+@@ -7260,7 +7286,17 @@
+             read_constant( &r, &key );
+             pop( w, &value );
+             if (key.kind == XV_STRING && value.kind == XV_OBJECT && value.object && top_object( w ))
++            {
++                int theme = theme_dictionary_key( key.s ), old_theme;
++
++                if (theme >= 0)
++                {
++                    old_theme = theme_override_set( theme );
++                    resource_dictionary_realias( value.object, writer_alias_lookup, w );
++                    theme_override_set( old_theme );
++                }
+                 resource_dictionary_insert( top_object( w ), key.s, value.object );
++            }
+             xvalue_clear( &key );
+             xvalue_clear( &value );
+             break;
+@@ -7417,6 +7453,11 @@
+             read_constant( &r, &key );
+             value.kind = XV_OBJECT;
+             value.object = key.kind == XV_STRING ? lookup_resource( w, key.s, node == NODE_PROVIDE_THEME_RESOURCE_VALUE, FALSE ) : NULL;
++            if (key.kind == XV_STRING && node == NODE_PROVIDE_STATIC_RESOURCE_VALUE)
++            {
++                lstrcpynW( w->alias_key, key.s, ARRAY_SIZE(w->alias_key) );
++                w->alias_value = value.object;
++            }
+             push( w, &value );
+             xvalue_clear( &key );
+             break;
+@@ -8215,7 +8256,16 @@
+     if (prop_is( prop, L"ThemeDictionaries" ))
+     {
+         if (!(collection = get_property( target, prop ))) return;
+-        for (i = 0; i < count; i++) if (wcscmp( children[i]->name, L"#text" )) text_add_resource( w, collection, children[i] );
++        for (i = 0; i < count; i++)
++        {
++            int theme, old_theme = -1;
++
++            if (!wcscmp( children[i]->name, L"#text" )) continue;
++            theme = theme_dictionary_key( xml_attr_value( children[i], NS_XAML, L"Key" ) );
++            if (theme >= 0) old_theme = theme_override_set( theme );
++            text_add_resource( w, collection, children[i] );
++            if (theme >= 0) theme_override_set( old_theme );
++        }
+         IInspectable_Release( collection );
+         return;
+     }
+diff --git a/dlls/windows.ui.xaml/resources.c b/dlls/windows.ui.xaml/resources.c
+--- a/dlls/windows.ui.xaml/resources.c
++++ b/dlls/windows.ui.xaml/resources.c
+@@ -29,6 +29,7 @@
+ {
+     HSTRING key;
+     IInspectable *value;
++    WCHAR *alias;   /* the key of the {StaticResource} the entry is, or NULL */
+ };
+ 
+ struct resource_dictionary
+@@ -100,6 +101,8 @@
+     {
+         if (entry->value) IInspectable_Release( entry->value );
+         entry->value = value;
++        free( entry->alias );
++        entry->alias = NULL;
+         return S_OK;
+     }
+     if (!(entries = realloc( impl->entries, (impl->count + 1) * sizeof(*entries) )))
+@@ -110,6 +113,7 @@
+     impl->entries = entries;
+     WindowsCreateString( key, wcslen( key ), &entries[impl->count].key );
+     entries[impl->count].value = value;
++    entries[impl->count].alias = NULL;
+     impl->count++;
+     return S_OK;
+ }
+@@ -162,6 +166,46 @@
+     else FIXME( "%p is not a resource dictionary.\n", object );
+ }
+ 
++/* the entry of that key is {StaticResource alias}: looked up again in a theme dictionary's own theme, once the
++ * dictionary is known to be one (its key comes after its entries) */
++void resource_dictionary_set_alias( IInspectable *object, const WCHAR *key, const WCHAR *alias )
++{
++    struct resource_dictionary *impl = dictionary_from_object( object );
++    struct resource_entry *entry;
++
++    if (!impl || !(entry = find_entry( impl, key ))) return;
++    free( entry->alias );
++    entry->alias = wcsdup( alias );
++}
++
++void resource_dictionary_realias( IInspectable *object, IInspectable *(*lookup)( void *ctx, const WCHAR *key ), void *ctx )
++{
++    struct resource_dictionary *impl = dictionary_from_object( object );
++    IInspectable *value;
++    UINT32 i;
++
++    if (!impl) return;
++    for (i = 0; i < impl->count; i++)
++    {
++        struct resource_entry *entry = &impl->entries[i];
++        const WCHAR *key = WindowsGetStringRawBuffer( entry->key, NULL );
++
++        if (!entry->alias) continue;
++        /* another entry of this dictionary first, then what it is in */
++        value = NULL;
++        if (wcscmp( entry->alias, key ))
++        {
++            struct resource_entry *own = find_entry( impl, entry->alias );
++            if (own && own->value) IInspectable_AddRef( (value = own->value) );
++        }
++        if (!value) value = lookup( ctx, entry->alias );
++        if (!value) continue;
++        if (value != entry->value) TRACE( "%s: %s again, %p -> %p.\n", debugstr_w(key), debugstr_w(entry->alias), entry->value, value );
++        if (entry->value) IInspectable_Release( entry->value );
++        entry->value = value;
++    }
++}
++
+ /* non-delegating IInspectable */
+ 
+ static HRESULT WINAPI inner_QueryInterface( IInspectable *iface, REFIID iid, void **out )
+@@ -213,6 +257,7 @@
+         {
+             WindowsDeleteString( impl->entries[i].key );
+             if (impl->entries[i].value) IInspectable_Release( impl->entries[i].value );
++            free( impl->entries[i].alias );
+         }
+         free( impl->entries );
+         if (impl->theme_dictionaries) IInspectable_Release( impl->theme_dictionaries );
+@@ -386,6 +431,7 @@
+     if (!entry) return E_BOUNDS;
+     WindowsDeleteString( entry->key );
+     if (entry->value) IInspectable_Release( entry->value );
++    free( entry->alias );
+     memmove( entry, entry + 1, (impl->entries + impl->count - entry - 1) * sizeof(*entry) );
+     impl->count--;
+     return S_OK;
+@@ -400,6 +446,7 @@
+         impl->count--;
+         WindowsDeleteString( impl->entries[impl->count].key );
+         if (impl->entries[impl->count].value) IInspectable_Release( impl->entries[impl->count].value );
++        free( impl->entries[impl->count].alias );
+     }
+     return S_OK;
+ }
+diff --git a/dlls/windows.ui.xaml/private.h b/dlls/windows.ui.xaml/private.h
+--- a/dlls/windows.ui.xaml/private.h
++++ b/dlls/windows.ui.xaml/private.h
+@@ -252,6 +252,8 @@
+ /* resources.c */
+ IInspectable *resource_dictionary_lookup( IInspectable *dictionary, const WCHAR *key );
+ void resource_dictionary_insert( IInspectable *dictionary, const WCHAR *key, IInspectable *value );
++void resource_dictionary_set_alias( IInspectable *dictionary, const WCHAR *key, const WCHAR *alias );
++void resource_dictionary_realias( IInspectable *dictionary, IInspectable *(*lookup)( void *ctx, const WCHAR *key ), void *ctx );
+ IInspectable *theme_resource_lookup( const WCHAR *key );
+ 
+ /* xbf.c */
