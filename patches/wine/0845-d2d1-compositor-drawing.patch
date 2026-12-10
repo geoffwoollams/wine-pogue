@@ -1,0 +1,337 @@
+Subject: d2d1: What the Windows App Runtime's compositor needs to draw surfaces
+
+The compositor (dwmcorei) draws each DirectComposition surface with
+Direct2D, and before this gave up on every one:
+
+- A surface from IDXGIResource1::CreateSubresourceSurface is an object of
+  its own: CreateBitmapFromDxgiSurface() now reaches its texture through
+  IDXGISurface2::GetResource, so the bitmap options of a render target
+  surface are known instead of failing with E_INVALIDARG.
+- The device context's private method 7 draws on another target until
+  method 8 restores the previous one; the compositor sets each surface
+  as the target this way between BeginDraw() and EndDraw().
+- GetWidenedBounds() gives the bounds grown by half the stroke width
+  (as the transform scales it) for every kind of geometry: the
+  compositor drops shapes whose widened bounds it cannot get.
+- Outline() gives the geometry's figures as polygons filling the same
+  area with the winding rule (overlapping figures are not merged).
+- Simplifying with a flattening tolerance of zero (or less) uses the
+  default tolerance: flattening a curve to no error at all never ended,
+  and overflowed the stack.
+
+diff --git a/dlls/d2d1/d2d1_private.h b/dlls/d2d1/d2d1_private.h
+--- a/dlls/d2d1/d2d1_private.h
++++ b/dlls/d2d1/d2d1_private.h
+@@ -178,6 +178,8 @@
+     IUnknown IUnknown_iface;
+     IUnknown private_iface;
+     BOOL private_clip;
++    ID2D1Image *private_targets[8];    /* the targets before private method 7 */
++    unsigned int private_target_depth;
+     LONG refcount;
+ 
+     IUnknown *outer_unknown;
+diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -271,15 +271,46 @@
+     return S_OK;
+ }
+ 
+-static HRESULT STDMETHODCALLTYPE d2d_device_context_private_method7(IUnknown *iface)
++/* Draws on another target until method 8 (DirectComposition's compositor draws each surface this way, between
++ * BeginDraw() and EndDraw() of the same context): the previous target is kept. */
++static HRESULT STDMETHODCALLTYPE d2d_device_context_private_method7(IUnknown *iface, ID2D1Image *image, void *unknown)
+ {
+-    FIXME("iface %p: private method 7.\n", iface);
++    struct d2d_device_context *context = impl_from_private(iface);
++
++    TRACE("iface %p, image %p, unknown %p.\n", iface, image, unknown);
++
++    if (context->private_target_depth < ARRAY_SIZE(context->private_targets))
++    {
++        if ((context->private_targets[context->private_target_depth] = context->target.object))
++            ID2D1Image_AddRef(context->private_targets[context->private_target_depth]);
++    }
++    else
++        FIXME("Too many targets.\n");
++    context->private_target_depth++;
++    ID2D1DeviceContext6_SetTarget(&context->ID2D1DeviceContext6_iface, image);
+     return S_OK;
+ }
+ 
+-static HRESULT STDMETHODCALLTYPE d2d_device_context_private_method8(IUnknown *iface)
++/* Back to the target before method 7. */
++static HRESULT STDMETHODCALLTYPE d2d_device_context_private_method8(IUnknown *iface, void *a, void *b)
+ {
+-    FIXME("iface %p: private method 8.\n", iface);
++    struct d2d_device_context *context = impl_from_private(iface);
++    ID2D1Image *previous = NULL;
++
++    TRACE("iface %p, %p, %p.\n", iface, a, b);
++
++    if (!context->private_target_depth)
++    {
++        WARN("No target to restore.\n");
++        return S_OK;
++    }
++    if (--context->private_target_depth < ARRAY_SIZE(context->private_targets))
++    {
++        previous = context->private_targets[context->private_target_depth];
++        context->private_targets[context->private_target_depth] = NULL;
++    }
++    ID2D1DeviceContext6_SetTarget(&context->ID2D1DeviceContext6_iface, previous);
++    if (previous) ID2D1Image_Release(previous);
+     return S_OK;
+ }
+ 
+@@ -543,6 +574,8 @@
+             ID3DDeviceContextState_Release(context->d3d_state);
+         if (context->target.object)
+             IUnknown_Release(context->target.object);
++        for (i = 0; i < ARRAY_SIZE(context->private_targets); ++i)
++            if (context->private_targets[i]) ID2D1Image_Release(context->private_targets[i]);
+         ID3D11Device1_Release(context->d3d_device);
+         ID2D1Factory_Release(context->factory);
+         ID2D1Device6_Release(&context->device->ID2D1Device6_iface);
+diff --git a/dlls/d2d1/bitmap.c b/dlls/d2d1/bitmap.c
+--- a/dlls/d2d1/bitmap.c
++++ b/dlls/d2d1/bitmap.c
+@@ -524,13 +524,32 @@
+     return *bitmap ? S_OK : E_OUTOFMEMORY;
+ }
+ 
++/* The Direct3D resource of a DXGI surface. A surface from IDXGIResource1::CreateSubresourceSurface is an object
++ * of its own, which gives its resource through IDXGISurface2::GetResource. */
++static HRESULT d2d_get_surface_resource(IDXGISurface *surface, REFIID iid, void **out)
++{
++    IDXGISurface2 *surface2;
++    UINT subresource;
++    HRESULT hr;
++
++    if (SUCCEEDED(hr = IDXGISurface_QueryInterface(surface, iid, out)))
++        return hr;
++    if (FAILED(IDXGISurface_QueryInterface(surface, &IID_IDXGISurface2, (void **)&surface2)))
++        return hr;
++    hr = IDXGISurface2_GetResource(surface2, iid, out, &subresource);
++    IDXGISurface2_Release(surface2);
++    if (SUCCEEDED(hr) && subresource)
++        FIXME("Ignoring subresource %u.\n", subresource);
++    return hr;
++}
++
+ unsigned int d2d_get_bitmap_options_for_surface(IDXGISurface *surface)
+ {
+     D3D11_TEXTURE2D_DESC desc;
+     unsigned int options = 0;
+     ID3D11Texture2D *texture;
+ 
+-    if (FAILED(IDXGISurface_QueryInterface(surface, &IID_ID3D11Texture2D, (void **)&texture)))
++    if (FAILED(d2d_get_surface_resource(surface, &IID_ID3D11Texture2D, (void **)&texture)))
+         return 0;
+ 
+     ID3D11Texture2D_GetDesc(texture, &desc);
+@@ -621,7 +640,7 @@
+         ID3D11Device *device;
+         HRESULT hr;
+ 
+-        if (FAILED(IDXGISurface_QueryInterface(surface, &IID_ID3D11Resource, (void **)&resource)))
++        if (FAILED(d2d_get_surface_resource(surface, &IID_ID3D11Resource, (void **)&resource)))
+         {
+             WARN("Failed to get d3d resource from dxgi surface.\n");
+             return E_FAIL;
+diff --git a/dlls/d2d1/geometry.c b/dlls/d2d1/geometry.c
+--- a/dlls/d2d1/geometry.c
++++ b/dlls/d2d1/geometry.c
+@@ -4045,13 +4045,38 @@
+     return S_OK;
+ }
+ 
++/* The bounds of a geometry stroked with a pen of the given width: its bounds, grown on each side by half the
++ * width as the transform scales it (a pen's joins and caps can reach a little further). */
++static HRESULT d2d_geometry_get_widened_bounds(ID2D1Geometry *geometry, float stroke_width,
++        const D2D1_MATRIX_3X2_F *transform, D2D1_RECT_F *bounds)
++{
++    float scale_x = 1.0f, scale_y = 1.0f, half;
++    HRESULT hr;
++
++    if (FAILED(hr = ID2D1Geometry_GetBounds(geometry, transform, bounds)))
++        return hr;
++    if (bounds->left > bounds->right || !(stroke_width > 0.0f))
++        return S_OK;
++    if (transform)
++    {
++        scale_x = sqrtf(transform->_11 * transform->_11 + transform->_21 * transform->_21);
++        scale_y = sqrtf(transform->_12 * transform->_12 + transform->_22 * transform->_22);
++    }
++    half = stroke_width * 0.5f;
++    bounds->left -= half * scale_x;
++    bounds->right += half * scale_x;
++    bounds->top -= half * scale_y;
++    bounds->bottom += half * scale_y;
++    return S_OK;
++}
++
+ static HRESULT STDMETHODCALLTYPE d2d_path_geometry_GetWidenedBounds(ID2D1PathGeometry1 *iface, float stroke_width,
+         ID2D1StrokeStyle *stroke_style, const D2D1_MATRIX_3X2_F *transform, float tolerance, D2D1_RECT_F *bounds)
+ {
+-    FIXME("iface %p, stroke_width %.8e, stroke_style %p, transform %p, tolerance %.8e, bounds %p stub!\n",
++    TRACE("iface %p, stroke_width %.8e, stroke_style %p, transform %p, tolerance %.8e, bounds %p.\n",
+             iface, stroke_width, stroke_style, transform, tolerance, bounds);
+ 
+-    return E_NOTIMPL;
++    return d2d_geometry_get_widened_bounds((ID2D1Geometry *)iface, stroke_width, transform, bounds);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d2d_path_geometry_StrokeContainsPoint(ID2D1PathGeometry1 *iface,
+@@ -4227,6 +4252,10 @@
+     D2D1_FIGURE_END end;
+     D2D1_POINT_2F p;
+ 
++    /* Flattening a curve to no error at all would never end. */
++    if (!(tolerance > 0.0f))
++        tolerance = D2D1_DEFAULT_FLATTENING_TOLERANCE;
++
+     for (i = 0; i < figure->vertex_count; ++i)
+     {
+         if (figure->vertex_types[i] == D2D_VERTEX_TYPE_NONE)
+@@ -4799,6 +4828,27 @@
+     return hr;
+ }
+ 
++/* A geometry's outline: its figures as polygons that fill the same area with the winding rule (outer ones
++ * in positive direction, holes opposite). Overlapping figures are not merged. */
++static HRESULT d2d_geometry_outline(ID2D1Geometry *geometry, const D2D1_MATRIX_3X2_F *transform, float tolerance,
++        ID2D1SimplifiedGeometrySink *sink)
++{
++    struct d2d_polygon_list list;
++    HRESULT hr;
++
++    if (!sink) return E_INVALIDARG;
++    d2d_polygon_list_init(&list);
++    if (SUCCEEDED(hr = ID2D1Geometry_Simplify(geometry, D2D1_GEOMETRY_SIMPLIFICATION_OPTION_LINES, transform,
++            tolerance, &list.ID2D1SimplifiedGeometrySink_iface)) && SUCCEEDED(hr = list.hr))
++    {
++        d2d_polygon_list_orient(&list);
++        ID2D1SimplifiedGeometrySink_SetFillMode(sink, D2D1_FILL_MODE_WINDING);
++        d2d_polygon_list_write(&list, FALSE, 1, sink);
++    }
++    d2d_polygon_list_cleanup(&list);
++    return hr;
++}
++
+ static HRESULT STDMETHODCALLTYPE d2d_path_geometry_CombineWithGeometry(ID2D1PathGeometry1 *iface,
+         ID2D1Geometry *geometry, D2D1_COMBINE_MODE combine_mode, const D2D1_MATRIX_3X2_F *transform,
+         float tolerance, ID2D1SimplifiedGeometrySink *sink)
+@@ -4809,9 +4859,9 @@
+ static HRESULT STDMETHODCALLTYPE d2d_path_geometry_Outline(ID2D1PathGeometry1 *iface,
+         const D2D1_MATRIX_3X2_F *transform, float tolerance, ID2D1SimplifiedGeometrySink *sink)
+ {
+-    FIXME("iface %p, transform %p, tolerance %.8e, sink %p stub!\n", iface, transform, tolerance, sink);
++    TRACE("iface %p, transform %p, tolerance %.8e, sink %p.\n", iface, transform, tolerance, sink);
+ 
+-    return E_NOTIMPL;
++    return d2d_geometry_outline((ID2D1Geometry *)iface, transform, tolerance, sink);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d2d_path_geometry_ComputeArea(ID2D1PathGeometry1 *iface,
+@@ -5193,10 +5243,10 @@
+         float stroke_width, ID2D1StrokeStyle *stroke_style, const D2D1_MATRIX_3X2_F *transform,
+         float tolerance, D2D1_RECT_F *bounds)
+ {
+-    FIXME("iface %p, stroke_width %.8e, stroke_style %p, transform %p, tolerance %.8e, bounds %p stub!\n",
++    TRACE("iface %p, stroke_width %.8e, stroke_style %p, transform %p, tolerance %.8e, bounds %p.\n",
+             iface, stroke_width, stroke_style, transform, tolerance, bounds);
+ 
+-    return E_NOTIMPL;
++    return d2d_geometry_get_widened_bounds((ID2D1Geometry *)iface, stroke_width, transform, bounds);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d2d_ellipse_geometry_StrokeContainsPoint(ID2D1EllipseGeometry *iface,
+@@ -5321,9 +5371,9 @@
+ static HRESULT STDMETHODCALLTYPE d2d_ellipse_geometry_Outline(ID2D1EllipseGeometry *iface,
+         const D2D1_MATRIX_3X2_F *transform, float tolerance, ID2D1SimplifiedGeometrySink *sink)
+ {
+-    FIXME("iface %p, transform %p, tolerance %.8e, sink %p stub!\n", iface, transform, tolerance, sink);
++    TRACE("iface %p, transform %p, tolerance %.8e, sink %p.\n", iface, transform, tolerance, sink);
+ 
+-    return E_NOTIMPL;
++    return d2d_geometry_outline((ID2D1Geometry *)iface, transform, tolerance, sink);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d2d_ellipse_geometry_ComputeArea(ID2D1EllipseGeometry *iface,
+@@ -5581,10 +5631,10 @@
+         float stroke_width, ID2D1StrokeStyle *stroke_style, const D2D1_MATRIX_3X2_F *transform,
+         float tolerance, D2D1_RECT_F *bounds)
+ {
+-    FIXME("iface %p, stroke_width %.8e, stroke_style %p, transform %p, tolerance %.8e, bounds %p stub!\n",
++    TRACE("iface %p, stroke_width %.8e, stroke_style %p, transform %p, tolerance %.8e, bounds %p.\n",
+             iface, stroke_width, stroke_style, transform, tolerance, bounds);
+ 
+-    return E_NOTIMPL;
++    return d2d_geometry_get_widened_bounds((ID2D1Geometry *)iface, stroke_width, transform, bounds);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d2d_rectangle_geometry_StrokeContainsPoint(ID2D1RectangleGeometry *iface,
+@@ -5754,9 +5804,9 @@
+ static HRESULT STDMETHODCALLTYPE d2d_rectangle_geometry_Outline(ID2D1RectangleGeometry *iface,
+         const D2D1_MATRIX_3X2_F *transform, float tolerance, ID2D1SimplifiedGeometrySink *sink)
+ {
+-    FIXME("iface %p, transform %p, tolerance %.8e, sink %p stub!\n", iface, transform, tolerance, sink);
++    TRACE("iface %p, transform %p, tolerance %.8e, sink %p.\n", iface, transform, tolerance, sink);
+ 
+-    return E_NOTIMPL;
++    return d2d_geometry_outline((ID2D1Geometry *)iface, transform, tolerance, sink);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d2d_rectangle_geometry_ComputeArea(ID2D1RectangleGeometry *iface,
+@@ -6029,10 +6079,10 @@
+         float stroke_width, ID2D1StrokeStyle *stroke_style, const D2D1_MATRIX_3X2_F *transform,
+         float tolerance, D2D1_RECT_F *bounds)
+ {
+-    FIXME("iface %p, stroke_width %.8e, stroke_style %p, transform %p, tolerance %.8e, bounds %p stub!\n",
++    TRACE("iface %p, stroke_width %.8e, stroke_style %p, transform %p, tolerance %.8e, bounds %p.\n",
+             iface, stroke_width, stroke_style, transform, tolerance, bounds);
+ 
+-    return E_NOTIMPL;
++    return d2d_geometry_get_widened_bounds((ID2D1Geometry *)iface, stroke_width, transform, bounds);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d2d_rounded_rectangle_geometry_StrokeContainsPoint(
+@@ -6162,9 +6212,9 @@
+ static HRESULT STDMETHODCALLTYPE d2d_rounded_rectangle_geometry_Outline(ID2D1RoundedRectangleGeometry *iface,
+         const D2D1_MATRIX_3X2_F *transform, float tolerance, ID2D1SimplifiedGeometrySink *sink)
+ {
+-    FIXME("iface %p, transform %p, tolerance %.8e, sink %p stub!\n", iface, transform, tolerance, sink);
++    TRACE("iface %p, transform %p, tolerance %.8e, sink %p.\n", iface, transform, tolerance, sink);
+ 
+-    return E_NOTIMPL;
++    return d2d_geometry_outline((ID2D1Geometry *)iface, transform, tolerance, sink);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d2d_rounded_rectangle_geometry_ComputeArea(ID2D1RoundedRectangleGeometry *iface,
+@@ -6452,10 +6502,10 @@
+         float stroke_width, ID2D1StrokeStyle *stroke_style, const D2D1_MATRIX_3X2_F *transform,
+         float tolerance, D2D1_RECT_F *bounds)
+ {
+-    FIXME("iface %p, stroke_width %.8e, stroke_style %p, transform %p, tolerance %.8e, bounds %p stub!\n",
++    TRACE("iface %p, stroke_width %.8e, stroke_style %p, transform %p, tolerance %.8e, bounds %p.\n",
+             iface, stroke_width, stroke_style, transform, tolerance, bounds);
+ 
+-    return E_NOTIMPL;
++    return d2d_geometry_get_widened_bounds((ID2D1Geometry *)iface, stroke_width, transform, bounds);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d2d_transformed_geometry_StrokeContainsPoint(ID2D1TransformedGeometry *iface,
+@@ -6547,9 +6597,9 @@
+ static HRESULT STDMETHODCALLTYPE d2d_transformed_geometry_Outline(ID2D1TransformedGeometry *iface,
+         const D2D1_MATRIX_3X2_F *transform, float tolerance, ID2D1SimplifiedGeometrySink *sink)
+ {
+-    FIXME("iface %p, transform %p, tolerance %.8e, sink %p stub!\n", iface, transform, tolerance, sink);
++    TRACE("iface %p, transform %p, tolerance %.8e, sink %p.\n", iface, transform, tolerance, sink);
+ 
+-    return E_NOTIMPL;
++    return d2d_geometry_outline((ID2D1Geometry *)iface, transform, tolerance, sink);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d2d_transformed_geometry_ComputeArea(ID2D1TransformedGeometry *iface,
