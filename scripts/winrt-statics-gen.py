@@ -54,6 +54,9 @@ ANSWERS = {
     ('Windows.System.Profile.SystemManufacturers.SystemSupportInfo', 'get_OemSupportInfo'): '    return machine_info( 1, result );\n',
     ('Windows.System.Profile.SystemManufacturers.SystemSupportInfo', 'get_LocalDeviceInfo'): '    return machine_info( 2, result );\n',
     ('Windows.Services.Store.StoreRequestHelper', 'SendRequestAsync'): '    return store_send_request( p_requestKind, p_parametersAsJson, result );\n',
+    ('Windows.Devices.Display.DisplayMonitor', 'GetDeviceSelector'): '    return display_monitor_selector( result );\n',
+    ('Windows.Devices.Display.DisplayMonitor', 'FromIdAsync'): '    return display_monitor_from_id( p_deviceId, result );\n',
+    ('Windows.Devices.Display.DisplayMonitor', 'FromInterfaceIdAsync'): '    return display_monitor_from_id( p_deviceInterfaceId, result );\n',
     ('Windows.Storage.Streams.FileRandomAccessStream', 'OpenAsync'): '    return file_random_access_open( p_filePath, p_accessMode, 0, 0, FALSE, result );\n',
     ('Windows.Storage.Streams.FileRandomAccessStream', 'OpenWithOptionsAsync'): '    return file_random_access_open( p_filePath, p_accessMode, p_sharingOptions, p_openDisposition, FALSE, result );\n',
     ('Windows.Storage.Streams.FileRandomAccessStream', 'OpenTransactedWriteAsync'): '    return file_random_access_open( p_filePath, 1, 0, 0, TRUE, result );\n',
@@ -297,6 +300,8 @@ extern HRESULT battery_aggregate( IInspectable **out );   /* power_formats.c */
 extern HRESULT battery_from_id( HSTRING id, IInspectable **operation );
 extern HRESULT battery_device_selector( HSTRING *out );
 extern HRESULT machine_info( UINT index, IInspectable **out );   /* client_device_information.c */
+extern HRESULT display_monitor_from_id( HSTRING id, IInspectable **result );   /* display_monitor.c */
+extern HRESULT display_monitor_selector( HSTRING *result );   /* display_monitor.c */
 extern HRESULT file_random_access_open( HSTRING path, INT32 mode, UINT32 sharing, INT32 disposition, BOOL transacted, IInspectable **result );   /* data_paths.c */
 extern HRESULT store_send_request( UINT32 kind, HSTRING json, IInspectable **result );   /* store.c */
 
