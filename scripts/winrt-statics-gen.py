@@ -54,6 +54,12 @@ ANSWERS = {
     ('Windows.System.Profile.SystemManufacturers.SystemSupportInfo', 'get_OemSupportInfo'): '    return machine_info( 1, result );\n',
     ('Windows.System.Profile.SystemManufacturers.SystemSupportInfo', 'get_LocalDeviceInfo'): '    return machine_info( 2, result );\n',
     ('Windows.Services.Store.StoreRequestHelper', 'SendRequestAsync'): '    return store_send_request( p_requestKind, p_parametersAsJson, result );\n',
+    ('Windows.System.AppDiagnosticInfo', 'RequestInfoAsync'): '    return app_diagnostic_info_request( 0, NULL, result );\n',
+    ('Windows.System.AppDiagnosticInfo', 'RequestAccessAsync'): '    return app_diagnostic_access( result );\n',
+    ('Windows.System.AppDiagnosticInfo', 'RequestInfoForPackageAsync'): '    return app_diagnostic_info_request( 2, p_packageFamilyName, result );\n',
+    ('Windows.System.AppDiagnosticInfo', 'RequestInfoForAppAsync'): '    return app_diagnostic_info_request( 1, NULL, result );\n',
+    ('Windows.System.AppDiagnosticInfo', 'RequestInfoForAppUserModelId'): '    return app_diagnostic_info_request( 3, p_appUserModelId, result );\n',
+    ('Windows.System.Diagnostics.SystemDiagnosticInfo', 'GetForCurrentSystem'): '    return system_diagnostic_info_current( result );\n',
     ('Windows.Devices.Display.DisplayMonitor', 'GetDeviceSelector'): '    return display_monitor_selector( result );\n',
     ('Windows.Devices.Display.DisplayMonitor', 'FromIdAsync'): '    return display_monitor_from_id( p_deviceId, result );\n',
     ('Windows.Devices.Display.DisplayMonitor', 'FromInterfaceIdAsync'): '    return display_monitor_from_id( p_deviceInterfaceId, result );\n',
@@ -300,6 +306,9 @@ extern HRESULT battery_aggregate( IInspectable **out );   /* power_formats.c */
 extern HRESULT battery_from_id( HSTRING id, IInspectable **operation );
 extern HRESULT battery_device_selector( HSTRING *out );
 extern HRESULT machine_info( UINT index, IInspectable **out );   /* client_device_information.c */
+extern HRESULT app_diagnostic_info_request( UINT32 kind, HSTRING id, IInspectable **result );   /* diagnostics.c */
+extern HRESULT app_diagnostic_access( IInspectable **result );   /* diagnostics.c */
+extern HRESULT system_diagnostic_info_current( IInspectable **result );   /* diagnostics.c */
 extern HRESULT display_monitor_from_id( HSTRING id, IInspectable **result );   /* display_monitor.c */
 extern HRESULT display_monitor_selector( HSTRING *result );   /* display_monitor.c */
 extern HRESULT file_random_access_open( HSTRING path, INT32 mode, UINT32 sharing, INT32 disposition, BOOL transacted, IInspectable **result );   /* data_paths.c */
