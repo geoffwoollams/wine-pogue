@@ -5,7 +5,7 @@
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 T="$(mktemp -d)"
-trap 'WINEPREFIX="$T/data/prefix" "$REPO/build/wine-root/usr/local/bin/wineserver" -k 2>/dev/null; rm -rf "$T" || true' EXIT
+trap 'WINEPREFIX="$T/data/prefix" "$REPO/build/wine-root/usr/local/bin/wineserver" -k 2>/dev/null || true; rm -rf "$T" || true' EXIT
 # found before HOME moves (a source build takes the component DLLs from GE-Proton)
 export GE_PROTON="${GE_PROTON:-$(bash -c 'source "$1/scripts/common.sh"; find_ge_proton' _ "$REPO" || true)}"
 export UWP_DATA_DIR="$T/data" XDG_DATA_HOME="$T/xdg" HOME="$T/home"
