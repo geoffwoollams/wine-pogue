@@ -118,7 +118,9 @@ done
 # mscoree (Wine's .NET loader) is off, so nothing offers to install Wine Mono, except for the .NET apps it starts on CoreCLR
 MSCOREE="mscoree=d;"
 [ -n "$CLR_ARCH" ] && MSCOREE=""
-export WINEDLLOVERRIDES="${UWP_DLLOVERRIDES:-${MSCOREE}dxgi=n;d3d11=n;d3d10core=n;d3d12=n;d3d12core=n;windows.storage=n}"
+# riched20 native first: an app that ships Microsoft's RichEdit (Notepad's, with its msptls.dll) needs its text
+# services; anything else still gets Wine's, the only riched20 in system32
+export WINEDLLOVERRIDES="${UWP_DLLOVERRIDES:-${MSCOREE}dxgi=n;d3d11=n;d3d10core=n;d3d12=n;d3d12core=n;windows.storage=n;riched20=n,b}"
 # A build from source logs for development (fixmes and the CoreWindow's traces, which grow by megabytes a minute); a
 # release logs only errors. WINEDEBUG set by the user wins either way.
 if [ -f "$BUILD/obj/wine/Makefile" ]; then export WINEDEBUG="${WINEDEBUG:-err+all,fixme+all,+twinapi}"
