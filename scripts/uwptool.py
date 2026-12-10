@@ -245,6 +245,15 @@ def import_frameworks(source, store):
 SYSTEM_DLLS = {"mrt100.dll": "Microsoft.NET.Native.Runtime."}
 
 
+def framework_lookup(name, minimum):
+    """(name, min version) to look for in the store: a Windows Phone 8.1 app's phone build of a framework
+    (Microsoft.VCLibs.120.00.Phone) is the same runtime as the PC's, whose version numbers are lower, so any version of
+    the PC's does"""
+    if name.endswith(".Phone"):
+        return name[:-len(".Phone")], "0"
+    return name, minimum
+
+
 def matched_frameworks(package_dir, store):
     """[(name, min version, store folder or None)] for the package's dependencies"""
     manifest = read_manifest(os.path.join(package_dir, "AppxManifest.xml"))
@@ -255,12 +264,13 @@ def matched_frameworks(package_dir, store):
     for dep in re.findall(r"<PackageDependency\b([^>]*)>", manifest):
         attrs = dict(re.findall(r'(\w+)="([^"]*)"', dep))
         name, minimum = attrs.get("Name"), attrs.get("MinVersion", "0")
+        look, look_min = framework_lookup(name, minimum)
         best = None
         for folder in have:
-            if folder.endswith(".tmp") or not folder.startswith(name + "_"):
+            if folder.endswith(".tmp") or not folder.startswith(look + "_"):
                 continue
-            rest = folder[len(name) + 1:].rsplit("_", 1)
-            if len(rest) != 2 or rest[0].count(".") != 3 or version_key(rest[0]) < version_key(minimum):
+            rest = folder[len(look) + 1:].rsplit("_", 1)
+            if len(rest) != 2 or rest[0].count(".") != 3 or version_key(rest[0]) < version_key(look_min):
                 continue
             if rest[1] not in (want, "neutral"):
                 continue
@@ -323,6 +333,24 @@ FRAMEWORK_DOWNLOADS = {
         "x86": ("8.2501.31001.0", NUGET + "microsoft.ui.xaml/2.8.7/microsoft.ui.xaml.2.8.7.nupkg",
                 "tools/AppX/x86/Release/Microsoft.UI.Xaml.2.8.appx",
                 "a8fbd7e1c5db042061fa7916127f603f773ff23d6d3a120a66ca1174c9d80540"),
+    },
+    # WinUI 3 / Windows App SDK apps (Notepad, Paint, the Clock's widgets): the Windows App Runtime framework package,
+    # from Microsoft's NuGet package of it (only the .msix is read out of the archive)
+    "Microsoft.WindowsAppRuntime.1.8": {
+        "x64": ("8000.994.2142.0", NUGET + "microsoft.windowsappsdk.runtime/1.8.260921001/microsoft.windowsappsdk.runtime.1.8.260921001.nupkg",
+                "tools/MSIX/win10-x64/Microsoft.WindowsAppRuntime.1.8.msix",
+                "07af369968cd15c56a7fc8865b7190643a7adef49b8191752ff17094e4efe504"),
+        "x86": ("8000.994.2142.0", NUGET + "microsoft.windowsappsdk.runtime/1.8.260921001/microsoft.windowsappsdk.runtime.1.8.260921001.nupkg",
+                "tools/MSIX/win10-x86/Microsoft.WindowsAppRuntime.1.8.msix",
+                "0af2a0e5fd6ed43d46240f930a5fdc6fcab46da5acf10fa12c4a7aee0fc9a74c"),
+    },
+    "Microsoft.WindowsAppRuntime.2": {
+        "x64": ("2.7.2.0", NUGET + "microsoft.windowsappsdk.runtime/2.7.2/microsoft.windowsappsdk.runtime.2.7.2.nupkg",
+                "tools/MSIX/win10-x64/Microsoft.WindowsAppRuntime.2.msix",
+                "4ff1580cb977007b4b55c636efbccf4ade7da5e94c0ec7e0f267d16d2ce0f092"),
+        "x86": ("2.7.2.0", NUGET + "microsoft.windowsappsdk.runtime/2.7.2/microsoft.windowsappsdk.runtime.2.7.2.nupkg",
+                "tools/MSIX/win10-x86/Microsoft.WindowsAppRuntime.2.msix",
+                "594578f2a6fc25fe03fc26b37010b5c31ee796935c54f22cbc59f3db5c9dac3a"),
     },
     "Microsoft.NET.Native.Framework.2.2": {
         "x64": ("2.2.29512.0",
@@ -541,6 +569,7 @@ def download_frameworks(package_dir, store):
     manifest = read_manifest(os.path.join(package_dir, "AppxManifest.xml"))
     arch = "x86" if (manifest_identity(manifest) or (0, 0, "x64"))[2] == "x86" else "x64"
     for name, minimum, folder in matched_frameworks(package_dir, store):
+        name, minimum = framework_lookup(name, minimum)
         offered = framework_offers(name, arch)
         if folder or not offered or version_key(offered[0][0]) < version_key(minimum):
             continue
@@ -715,7 +744,10 @@ def clr_app_arch(package_dir):
 
 def app_kind(package_dir, manifest):
     """what a package is, for a front end: the Windows it was made for and its code, such as "Windows 8.1, .NET (IL-only)" """
-    if "schemas.microsoft.com/appx/manifest/foundation/windows10" in manifest:
+    families = set(re.findall(r"<(?:\w+:)?TargetDeviceFamily\b[^>]*\bName=\"([^\"]+)\"", manifest))
+    if "schemas.microsoft.com/appx/manifest/foundation/windows10" in manifest and families == {"Windows.Mobile"}:
+        made_for = "Windows 10 Mobile"   # runs in phone mode: a portrait window with the phone's status bar
+    elif "schemas.microsoft.com/appx/manifest/foundation/windows10" in manifest:
         made_for = "Windows 10/11"
     elif "PhoneIdentity" in manifest:
         made_for = "Windows Phone 8.1"
@@ -2194,6 +2226,15 @@ def is_framework(path):
     return bool(re.search(r"<(?:\w+:)?Framework>\s*true\s*</(?:\w+:)?Framework>", text, re.I))
 
 
+def arm_only_message(source, archs, manifest):
+    """One line for a front end (Pogue shows the last line of the error): an app built only for ARM processors"""
+    phone = "Windows.Mobile" in manifest or "PhoneIdentity" in manifest
+    what = "ARM phones and tablets" if phone else "ARM processors"
+    return ("%s has only %s code: it was built for %s, and wine-pogue runs x64, x86 and neutral (processor-independent) "
+            "packages. A version of the app with x86 or x64 code (often in the .appxbundle offered for PCs) would run."
+            % (os.path.basename(source), " and ".join(sorted(a.upper() for a in archs)), what))
+
+
 def extract_package(source, root):
     """Unpack a package file into root/<package name>, replacing an older version there; returns the folder."""
     z = open_package_file(source)
@@ -2214,6 +2255,8 @@ def extract_package(source, root):
             elif arch not in rank:
                 others.add(arch)
         if not chosen:
+            if others and others <= {"arm", "arm64"}:
+                sys.exit(arm_only_message(source, others, bundle))
             sys.exit("%s has only %s application packages; only x64, x86 and neutral ones run here"
                      % (source, " and ".join(sorted(others)) or "no"))
         inner = urllib.parse.unquote(chosen)
@@ -2227,6 +2270,8 @@ def extract_package(source, root):
     if not ident or not ident[0]:
         sys.exit("%s: no package identity in AppxManifest.xml" % source)
     name, version, arch, _ = ident
+    if arch in ("arm", "arm64"):
+        sys.exit(arm_only_message(source, {arch}, z.read("AppxManifest.xml").decode("utf-8", "replace")))
     if arch not in ("x64", "x86", "neutral"):
         sys.exit("%s is a %s package; only x64, x86 and neutral ones run here" % (source, arch))
     dest = os.path.join(root, name)
