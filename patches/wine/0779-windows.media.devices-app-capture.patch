@@ -1,0 +1,600 @@
+Subject: windows.media.devices: AppCapture and AppCaptureMetadataWriter
+
+Games check AppCapture.GetForCurrentView to see whether the Game bar is recording them, and tag their clips with
+AppCaptureMetadataWriter; GetForCurrentView failed and the writer didn't exist. Nothing records the app here, so
+AppCapture says it isn't capturing audio or video, CapturingChanged is never raised and SetAllowedAsync succeeds.
+The writer checks what it's given as Windows does (a name, and Informational or Important), keeps count of the
+states started, reports 64 MB of storage left and is closable. AppCapture moves from twinapi.appcore.
+diff --git a/dlls/windows.media.devices/app_capture.c b/dlls/windows.media.devices/app_capture.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.media.devices/app_capture.c
+@@ -0,0 +1,450 @@
++/* Windows.Media.Capture.AppCapture and AppCaptureMetadataWriter
++ *
++ * Copyright 2026 wine-pogue
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "capture_private.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(capture);
++
++static const GUID IID_IAppCapture_local = {0x9749d453,0xa29a,0x45ed,{0x8f,0x29,0x22,0xd0,0x99,0x42,0xcf,0xf7}};
++static const GUID IID_IAppCaptureStatics_local = {0xf922dd6c,0x0a7e,0x4e74,{0x8b,0x20,0x9c,0x1f,0x90,0x2d,0x08,0xa1}};
++static const GUID IID_IAppCaptureStatics2_local = {0xb2d881d4,0x836c,0x4da4,{0xaf,0xd7,0xfa,0xcc,0x04,0x1e,0x1c,0xf3}};
++static const GUID IID_IAppCaptureMetadataWriter_local = {0xe0ce4877,0x9aaf,0x46b4,{0xad,0x31,0x6a,0x60,0xb4,0x41,0xc7,0x80}};
++
++/* Game bar recording: nothing records the app here, so AppCapture says it isn't capturing and CapturingChanged is
++ * never raised. Games tag their clips with AppCaptureMetadataWriter; with no recording the events and states have
++ * nowhere to go, so they are checked and kept count of, and the storage left never shrinks. */
++
++static HRESULT WINAPI common_GetIids( void *iface, ULONG *count, IID **iids )
++{
++    *count = 0;
++    *iids = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI common_GetTrustLevel( void *iface, TrustLevel *value )
++{
++    *value = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI common_GetRuntimeClassName( void *iface, HSTRING *value )
++{
++    return E_NOTIMPL;
++}
++
++struct handlers
++{
++    SRWLOCK lock;
++    struct { IUnknown *handler; INT64 token; } list[8];
++    INT64 next;
++};
++
++static HRESULT handlers_add( struct handlers *h, IUnknown *handler, EventRegistrationToken *token )
++{
++    UINT32 i;
++
++    if (!handler || !token) return E_POINTER;
++    AcquireSRWLockExclusive( &h->lock );
++    for (i = 0; i < ARRAY_SIZE(h->list) && h->list[i].handler; i++) ;
++    token->value = ++h->next;
++    if (i < ARRAY_SIZE(h->list))
++    {
++        h->list[i].handler = handler;
++        h->list[i].token = token->value;
++        IUnknown_AddRef( handler );
++    }
++    ReleaseSRWLockExclusive( &h->lock );
++    return S_OK;
++}
++
++static HRESULT handlers_remove( struct handlers *h, EventRegistrationToken token )
++{
++    IUnknown *handler = NULL;
++    UINT32 i;
++
++    AcquireSRWLockExclusive( &h->lock );
++    for (i = 0; i < ARRAY_SIZE(h->list); i++)
++        if (h->list[i].handler && h->list[i].token == token.value)
++        {
++            handler = h->list[i].handler;
++            h->list[i].handler = NULL;
++            break;
++        }
++    ReleaseSRWLockExclusive( &h->lock );
++    if (handler) IUnknown_Release( handler );
++    return S_OK;
++}
++
++static void handlers_clear( struct handlers *h )
++{
++    UINT32 i;
++    for (i = 0; i < ARRAY_SIZE(h->list); i++) if (h->list[i].handler) IUnknown_Release( h->list[i].handler );
++}
++
++/* ---- AppCapture, one per process ---- */
++
++struct app_capture
++{
++    const void *const *lpVtbl;
++    struct handlers changed;
++};
++
++static struct app_capture *capture_from( void *iface ) { return CONTAINING_RECORD( iface, struct app_capture, lpVtbl ); }
++
++static HRESULT WINAPI capture_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IAppCapture_local ))
++    {
++        *out = iface;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI static_AddRef( void *iface ) { return 2; }
++static ULONG WINAPI static_Release( void *iface ) { return 1; }
++
++static HRESULT WINAPI capture_GetRuntimeClassName( void *iface, HSTRING *value )
++{
++    static const WCHAR name[] = L"Windows.Media.Capture.AppCapture";
++    return WindowsCreateString( name, ARRAY_SIZE(name) - 1, value );
++}
++
++static HRESULT WINAPI capture_get_IsCapturingAudio( void *iface, boolean *value )
++{
++    *value = FALSE;
++    return S_OK;
++}
++
++static HRESULT WINAPI capture_get_IsCapturingVideo( void *iface, boolean *value )
++{
++    *value = FALSE;
++    return S_OK;
++}
++
++static HRESULT WINAPI capture_add_CapturingChanged( void *iface, IUnknown *handler, EventRegistrationToken *token )
++{
++    TRACE( "iface %p, handler %p.\n", iface, handler );
++    return handlers_add( &capture_from( iface )->changed, handler, token );
++}
++
++static HRESULT WINAPI capture_remove_CapturingChanged( void *iface, EventRegistrationToken token )
++{
++    TRACE( "iface %p, token %I64d.\n", iface, token.value );
++    return handlers_remove( &capture_from( iface )->changed, token );
++}
++
++/* implements Windows.Media.Capture.IAppCapture */
++static const void *const capture_vtbl[] =
++{
++    capture_QueryInterface, static_AddRef, static_Release, common_GetIids, capture_GetRuntimeClassName, common_GetTrustLevel,
++    capture_get_IsCapturingAudio, capture_get_IsCapturingVideo, capture_add_CapturingChanged, capture_remove_CapturingChanged,
++};
++
++static struct app_capture app_capture = { capture_vtbl, { SRWLOCK_INIT } };
++
++/* ---- AppCaptureMetadataWriter ---- */
++
++#define METADATA_STORAGE (64 * 1024 * 1024)
++
++struct writer
++{
++    const void *const *lpVtbl;
++    IClosable IClosable_iface;
++    LONG ref;
++    struct handlers purged;
++    LONG states;
++    BOOL closed;
++};
++
++static struct writer *writer_from( void *iface ) { return CONTAINING_RECORD( iface, struct writer, lpVtbl ); }
++
++static HRESULT writer_qi( struct writer *impl, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IAppCaptureMetadataWriter_local ))
++        *out = &impl->lpVtbl;
++    else if (IsEqualGUID( iid, &IID_IClosable ))
++        *out = &impl->IClosable_iface;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    InterlockedIncrement( &impl->ref );
++    return S_OK;
++}
++
++static ULONG writer_release( struct writer *impl )
++{
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref)
++    {
++        handlers_clear( &impl->purged );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI writer_QueryInterface( void *iface, REFIID iid, void **out ) { return writer_qi( writer_from( iface ), iid, out ); }
++static ULONG WINAPI writer_AddRef( void *iface ) { return InterlockedIncrement( &writer_from( iface )->ref ); }
++static ULONG WINAPI writer_Release( void *iface ) { return writer_release( writer_from( iface ) ); }
++
++static HRESULT WINAPI writer_GetRuntimeClassName( void *iface, HSTRING *value )
++{
++    static const WCHAR name[] = L"Windows.Media.Capture.AppCaptureMetadataWriter";
++    return WindowsCreateString( name, ARRAY_SIZE(name) - 1, value );
++}
++
++/* a name is required, and the priority is Informational (0) or Important (1) */
++static HRESULT check_item( struct writer *impl, HSTRING name, INT32 priority )
++{
++    if (impl->closed) return RO_E_CLOSED;
++    if (!WindowsGetStringLen( name )) return E_INVALIDARG;
++    if (priority != 0 && priority != 1) return E_INVALIDARG;
++    return S_OK;
++}
++
++static HRESULT WINAPI writer_AddStringEvent( void *iface, HSTRING name, HSTRING value, INT32 priority )
++{
++    TRACE( "iface %p, name %s, value %s, priority %d.\n", iface, debugstr_hstring( name ), debugstr_hstring( value ), priority );
++    return check_item( writer_from( iface ), name, priority );
++}
++
++static HRESULT WINAPI writer_AddInt32Event( void *iface, HSTRING name, INT32 value, INT32 priority )
++{
++    TRACE( "iface %p, name %s, value %d, priority %d.\n", iface, debugstr_hstring( name ), value, priority );
++    return check_item( writer_from( iface ), name, priority );
++}
++
++static HRESULT WINAPI writer_AddDoubleEvent( void *iface, HSTRING name, DOUBLE value, INT32 priority )
++{
++    TRACE( "iface %p, name %s, value %f, priority %d.\n", iface, debugstr_hstring( name ), value, priority );
++    return check_item( writer_from( iface ), name, priority );
++}
++
++static HRESULT start_state( struct writer *impl, HSTRING name, INT32 priority )
++{
++    HRESULT hr;
++    if (SUCCEEDED(hr = check_item( impl, name, priority ))) InterlockedIncrement( &impl->states );
++    return hr;
++}
++
++static HRESULT WINAPI writer_StartStringState( void *iface, HSTRING name, HSTRING value, INT32 priority )
++{
++    TRACE( "iface %p, name %s, value %s, priority %d.\n", iface, debugstr_hstring( name ), debugstr_hstring( value ), priority );
++    return start_state( writer_from( iface ), name, priority );
++}
++
++static HRESULT WINAPI writer_StartInt32State( void *iface, HSTRING name, INT32 value, INT32 priority )
++{
++    TRACE( "iface %p, name %s, value %d, priority %d.\n", iface, debugstr_hstring( name ), value, priority );
++    return start_state( writer_from( iface ), name, priority );
++}
++
++static HRESULT WINAPI writer_StartDoubleState( void *iface, HSTRING name, DOUBLE value, INT32 priority )
++{
++    TRACE( "iface %p, name %s, value %f, priority %d.\n", iface, debugstr_hstring( name ), value, priority );
++    return start_state( writer_from( iface ), name, priority );
++}
++
++static HRESULT WINAPI writer_StopState( void *iface, HSTRING name )
++{
++    struct writer *impl = writer_from( iface );
++
++    TRACE( "iface %p, name %s.\n", iface, debugstr_hstring( name ) );
++    if (impl->closed) return RO_E_CLOSED;
++    if (!WindowsGetStringLen( name )) return E_INVALIDARG;
++    if (impl->states > 0) InterlockedDecrement( &impl->states );
++    return S_OK;
++}
++
++static HRESULT WINAPI writer_StopAllStates( void *iface )
++{
++    struct writer *impl = writer_from( iface );
++
++    TRACE( "iface %p.\n", iface );
++    if (impl->closed) return RO_E_CLOSED;
++    impl->states = 0;
++    return S_OK;
++}
++
++static HRESULT WINAPI writer_get_RemainingStorageBytesAvailable( void *iface, UINT64 *value )
++{
++    *value = METADATA_STORAGE;
++    return S_OK;
++}
++
++static HRESULT WINAPI writer_add_MetadataPurged( void *iface, IUnknown *handler, EventRegistrationToken *token )
++{
++    TRACE( "iface %p, handler %p.\n", iface, handler );
++    return handlers_add( &writer_from( iface )->purged, handler, token );
++}
++
++static HRESULT WINAPI writer_remove_MetadataPurged( void *iface, EventRegistrationToken token )
++{
++    TRACE( "iface %p, token %I64d.\n", iface, token.value );
++    return handlers_remove( &writer_from( iface )->purged, token );
++}
++
++/* implements Windows.Media.Capture.IAppCaptureMetadataWriter */
++static const void *const writer_vtbl[] =
++{
++    writer_QueryInterface, writer_AddRef, writer_Release, common_GetIids, writer_GetRuntimeClassName, common_GetTrustLevel,
++    writer_AddStringEvent, writer_AddInt32Event, writer_AddDoubleEvent,
++    writer_StartStringState, writer_StartInt32State, writer_StartDoubleState, writer_StopState, writer_StopAllStates,
++    writer_get_RemainingStorageBytesAvailable, writer_add_MetadataPurged, writer_remove_MetadataPurged,
++};
++
++static struct writer *writer_from_IClosable( IClosable *iface ) { return CONTAINING_RECORD( iface, struct writer, IClosable_iface ); }
++
++static HRESULT WINAPI closable_QueryInterface( IClosable *iface, REFIID iid, void **out ) { return writer_qi( writer_from_IClosable( iface ), iid, out ); }
++static ULONG WINAPI closable_AddRef( IClosable *iface ) { return InterlockedIncrement( &writer_from_IClosable( iface )->ref ); }
++static ULONG WINAPI closable_Release( IClosable *iface ) { return writer_release( writer_from_IClosable( iface ) ); }
++static HRESULT WINAPI closable_GetIids( IClosable *iface, ULONG *count, IID **iids ) { return common_GetIids( iface, count, iids ); }
++static HRESULT WINAPI closable_GetRuntimeClassName( IClosable *iface, HSTRING *value ) { return writer_GetRuntimeClassName( iface, value ); }
++static HRESULT WINAPI closable_GetTrustLevel( IClosable *iface, TrustLevel *value ) { return common_GetTrustLevel( iface, value ); }
++
++static HRESULT WINAPI closable_Close( IClosable *iface )
++{
++    struct writer *impl = writer_from_IClosable( iface );
++
++    TRACE( "iface %p.\n", iface );
++    impl->closed = TRUE;
++    impl->states = 0;
++    return S_OK;
++}
++
++static const IClosableVtbl closable_vtbl =
++{
++    closable_QueryInterface, closable_AddRef, closable_Release,
++    closable_GetIids, closable_GetRuntimeClassName, closable_GetTrustLevel, closable_Close,
++};
++
++/* ---- factories ---- */
++
++struct statics
++{
++    IActivationFactory IActivationFactory_iface;
++    const void *const *statics_vtbl;
++    const void *const *statics2_vtbl;
++    BOOL writer;
++};
++
++static HRESULT statics_qi( struct statics *impl, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IActivationFactory ))
++        *out = &impl->IActivationFactory_iface;
++    else if (!impl->writer && IsEqualGUID( iid, &IID_IAppCaptureStatics_local ))
++        *out = &impl->statics_vtbl;
++    else if (!impl->writer && IsEqualGUID( iid, &IID_IAppCaptureStatics2_local ))
++        *out = &impl->statics2_vtbl;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    return S_OK;
++}
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    return statics_qi( CONTAINING_RECORD( iface, struct statics, IActivationFactory_iface ), iid, out );
++}
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface ) { return 2; }
++static ULONG WINAPI factory_Release( IActivationFactory *iface ) { return 1; }
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids ) { return common_GetIids( iface, count, iids ); }
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *value ) { return E_NOTIMPL; }
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *value ) { return common_GetTrustLevel( iface, value ); }
++
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    struct statics *factory = CONTAINING_RECORD( iface, struct statics, IActivationFactory_iface );
++    struct writer *impl;
++
++    TRACE( "iface %p.\n", iface );
++    *instance = NULL;
++    if (!factory->writer) return E_NOTIMPL;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->lpVtbl = writer_vtbl;
++    impl->IClosable_iface.lpVtbl = &closable_vtbl;
++    impl->ref = 1;
++    InitializeSRWLock( &impl->purged.lock );
++    *instance = (IInspectable *)&impl->lpVtbl;
++    return S_OK;
++}
++
++static const IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface, factory_AddRef, factory_Release, factory_GetIids, factory_GetRuntimeClassName,
++    factory_GetTrustLevel, factory_ActivateInstance,
++};
++
++static HRESULT WINAPI st_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    return statics_qi( CONTAINING_RECORD( iface, struct statics, statics_vtbl ), iid, out );
++}
++
++static HRESULT WINAPI st_GetForCurrentView( void *iface, void **value )
++{
++    TRACE( "iface %p.\n", iface );
++    if (!value) return E_POINTER;
++    *value = &app_capture.lpVtbl;
++    return S_OK;
++}
++
++/* implements Windows.Media.Capture.IAppCaptureStatics */
++static const void *const statics_vtbl[] =
++{
++    st_QueryInterface, static_AddRef, static_Release, common_GetIids, common_GetRuntimeClassName, common_GetTrustLevel,
++    st_GetForCurrentView,
++};
++
++static HRESULT WINAPI st2_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    return statics_qi( CONTAINING_RECORD( iface, struct statics, statics2_vtbl ), iid, out );
++}
++
++/* whether the game allows recording; nothing records here, so it only succeeds */
++static HRESULT WINAPI st2_SetAllowedAsync( void *iface, boolean allowed, IAsyncAction **value )
++{
++    TRACE( "iface %p, allowed %d.\n", iface, allowed );
++    return done_action( S_OK, value );
++}
++
++/* implements Windows.Media.Capture.IAppCaptureStatics2 */
++static const void *const statics2_vtbl[] =
++{
++    st2_QueryInterface, static_AddRef, static_Release, common_GetIids, common_GetRuntimeClassName, common_GetTrustLevel,
++    st2_SetAllowedAsync,
++};
++
++static struct statics capture_statics = { {&factory_vtbl}, statics_vtbl, statics2_vtbl, FALSE };
++static struct statics writer_statics = { {&factory_vtbl}, statics_vtbl, statics2_vtbl, TRUE };
++
++HRESULT app_capture_get_activation_factory( const WCHAR *name, IActivationFactory **factory )
++{
++    *factory = NULL;
++    if (!wcscmp( name, L"Windows.Media.Capture.AppCapture" )) *factory = &capture_statics.IActivationFactory_iface;
++    else if (!wcscmp( name, L"Windows.Media.Capture.AppCaptureMetadataWriter" )) *factory = &writer_statics.IActivationFactory_iface;
++    return *factory ? S_OK : CLASS_E_CLASSNOTAVAILABLE;
++}
+diff --git a/dlls/windows.media.devices/main.c b/dlls/windows.media.devices/main.c
+--- a/dlls/windows.media.devices/main.c
++++ b/dlls/windows.media.devices/main.c
+@@ -609,6 +609,7 @@
+ extern HRESULT image_get_activation_factory(const WCHAR *name, IActivationFactory **factory);
+ extern HRESULT encoding_get_activation_factory(const WCHAR *name, IActivationFactory **factory);
+ extern HRESULT face_analysis_get_activation_factory(const WCHAR *name, IActivationFactory **factory);
++extern HRESULT app_capture_get_activation_factory(const WCHAR *name, IActivationFactory **factory);
+ 
+ HRESULT WINAPI DllGetActivationFactory(HSTRING classid, IActivationFactory **factory)
+ {
+@@ -618,6 +619,7 @@
+     if (SUCCEEDED(image_get_activation_factory(WindowsGetStringRawBuffer(classid, NULL), factory))) return S_OK;
+     if (SUCCEEDED(encoding_get_activation_factory(WindowsGetStringRawBuffer(classid, NULL), factory))) return S_OK;
+     if (SUCCEEDED(face_analysis_get_activation_factory(WindowsGetStringRawBuffer(classid, NULL), factory))) return S_OK;
++    if (SUCCEEDED(app_capture_get_activation_factory(WindowsGetStringRawBuffer(classid, NULL), factory))) return S_OK;
+     /* only MediaDevice's statics are left: other names are classes this DLL doesn't make */
+     if (wcscmp(WindowsGetStringRawBuffer(classid, NULL), L"Windows.Media.Devices.MediaDevice"))
+     {
+diff --git a/dlls/windows.media.devices/classes.idl b/dlls/windows.media.devices/classes.idl
+--- a/dlls/windows.media.devices/classes.idl
++++ b/dlls/windows.media.devices/classes.idl
+@@ -76,3 +76,17 @@
+         [default] interface IInspectable;
+     }
+ }
++
++namespace Windows.Media.Capture {
++    [activatable(Windows.Foundation.UniversalApiContract, 1.0), contract(Windows.Foundation.UniversalApiContract, 1.0)]
++    runtimeclass AppCapture
++    {
++        [default] interface IInspectable;
++    }
++
++    [activatable(Windows.Foundation.UniversalApiContract, 1.0), contract(Windows.Foundation.UniversalApiContract, 1.0)]
++    runtimeclass AppCaptureMetadataWriter
++    {
++        [default] interface IInspectable;
++    }
++}
+diff --git a/dlls/windows.media.devices/Makefile.in b/dlls/windows.media.devices/Makefile.in
+--- a/dlls/windows.media.devices/Makefile.in
++++ b/dlls/windows.media.devices/Makefile.in
+@@ -2,6 +2,7 @@
+ IMPORTS = combase ole32 oleaut32 shcore mf mfplat mfreadwrite mfuuid strmiids uuid user32 gdi32
+ 
+ SOURCES = \
++	app_capture.c \
+ 	audio.c \
+ 	audio_state.c \
+ 	camera_ui.c \
+diff --git a/dlls/twinapi.appcore/statics_gen.c b/dlls/twinapi.appcore/statics_gen.c
+--- a/dlls/twinapi.appcore/statics_gen.c
++++ b/dlls/twinapi.appcore/statics_gen.c
+@@ -411,8 +411,6 @@
+ static const GUID IID_ISpatialAudioFormatConfigurationStatics = {0x2b5fef71,0x67c9,0x4e5f,{0xa3,0x5b,0x41,0x68,0x07,0x11,0xf8,0xc7}};
+ static const GUID IID_IAppBroadcastManagerStatics = {0x364e018b,0x1e4e,0x411f,{0xab,0x3e,0x92,0x95,0x98,0x44,0xc1,0x56}};
+ static const GUID IID_IAppBroadcastPlugInManagerStatics = {0xf2645c20,0x5c76,0x4cdc,{0x93,0x64,0x82,0xfe,0x9e,0xb6,0x53,0x4d}};
+-static const GUID IID_IAppCaptureStatics = {0xf922dd6c,0x0a7e,0x4e74,{0x8b,0x20,0x9c,0x1f,0x90,0x2d,0x08,0xa1}};
+-static const GUID IID_IAppCaptureStatics2 = {0xb2d881d4,0x836c,0x4da4,{0xaf,0xd7,0xfa,0xcc,0x04,0x1e,0x1c,0xf3}};
+ static const GUID IID_IAppCaptureManagerStatics = {0x7d9e3ea7,0x6282,0x4735,{0x8d,0x4e,0xaa,0x45,0xf9,0x0f,0x67,0x23}};
+ static const GUID IID_ICameraOptionsUIStatics = {0x3b0d5e34,0x3906,0x4b7d,{0x94,0x6c,0x7b,0xde,0x84,0x44,0x99,0xae}};
+ static const GUID IID_IMediaFrameSourceGroupStatics = {0x1c48bfc5,0x436f,0x4508,{0x94,0xcf,0xd5,0xd8,0xb7,0x32,0x64,0x45}};
+@@ -7385,18 +7383,6 @@
+     return E_NOTIMPL;
+ }
+ 
+-static HRESULT WINAPI sgen_Windows_Media_Capture_AppCapture_IAppCaptureStatics_GetForCurrentView( void *iface, IInspectable * *result )
+-{
+-    FIXME( "iface %p stub!\n", iface );
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI sgen_Windows_Media_Capture_AppCapture_IAppCaptureStatics2_SetAllowedAsync( void *iface, boolean p_allowed, IInspectable * *result )
+-{
+-    TRACE( "iface %p: none here.\n", iface );
+-    return completed_action( (void **)result );
+-}
+-
+ static HRESULT WINAPI sgen_Windows_Media_Capture_AppCaptureManager_IAppCaptureManagerStatics_GetCurrentSettings( void *iface, IInspectable * *result )
+ {
+     FIXME( "iface %p stub!\n", iface );
+@@ -14955,18 +14941,6 @@
+     (void *)sgen_Windows_Media_Capture_AppBroadcastPlugInManager_IAppBroadcastPlugInManagerStatics_GetForUser
+ };
+ 
+-static void *sgen_Windows_Media_Capture_AppCapture_IAppCaptureStatics_vtbl[] =
+-{
+-    SGEN_IINSPECTABLE,
+-    (void *)sgen_Windows_Media_Capture_AppCapture_IAppCaptureStatics_GetForCurrentView
+-};
+-
+-static void *sgen_Windows_Media_Capture_AppCapture_IAppCaptureStatics2_vtbl[] =
+-{
+-    SGEN_IINSPECTABLE,
+-    (void *)sgen_Windows_Media_Capture_AppCapture_IAppCaptureStatics2_SetAllowedAsync
+-};
+-
+ static void *sgen_Windows_Media_Capture_AppCaptureManager_IAppCaptureManagerStatics_vtbl[] =
+ {
+     SGEN_IINSPECTABLE,
+@@ -18000,13 +17974,6 @@
+ };
+ static const struct sgen_class sgen_Windows_Media_Capture_AppBroadcastPlugInManager_class = { L"Windows.Media.Capture.AppBroadcastPlugInManager", 1, sgen_Windows_Media_Capture_AppBroadcastPlugInManager_ifaces };
+ 
+-static const struct sgen_class_iface sgen_Windows_Media_Capture_AppCapture_ifaces[] =
+-{
+-    { &IID_IAppCaptureStatics, sgen_Windows_Media_Capture_AppCapture_IAppCaptureStatics_vtbl },
+-    { &IID_IAppCaptureStatics2, sgen_Windows_Media_Capture_AppCapture_IAppCaptureStatics2_vtbl },
+-};
+-static const struct sgen_class sgen_Windows_Media_Capture_AppCapture_class = { L"Windows.Media.Capture.AppCapture", 2, sgen_Windows_Media_Capture_AppCapture_ifaces };
+-
+ static const struct sgen_class_iface sgen_Windows_Media_Capture_AppCaptureManager_ifaces[] =
+ {
+     { &IID_IAppCaptureManagerStatics, sgen_Windows_Media_Capture_AppCaptureManager_IAppCaptureManagerStatics_vtbl },
+@@ -19138,7 +19105,6 @@
+     &sgen_Windows_Media_Audio_SpatialAudioFormatConfiguration_class,
+     &sgen_Windows_Media_Capture_AppBroadcastManager_class,
+     &sgen_Windows_Media_Capture_AppBroadcastPlugInManager_class,
+-    &sgen_Windows_Media_Capture_AppCapture_class,
+     &sgen_Windows_Media_Capture_AppCaptureManager_class,
+     &sgen_Windows_Media_Capture_CameraOptionsUI_class,
+     &sgen_Windows_Media_Capture_Frames_MediaFrameSourceGroup_class,
+diff --git a/dlls/twinapi.appcore/classes.idl b/dlls/twinapi.appcore/classes.idl
+--- a/dlls/twinapi.appcore/classes.idl
++++ b/dlls/twinapi.appcore/classes.idl
+@@ -4342,11 +4342,6 @@
+         [default] interface IInspectable;
+     }
+     [activatable(Windows.Foundation.UniversalApiContract, 1.0), contract(Windows.Foundation.UniversalApiContract, 1.0)]
+-    runtimeclass AppCapture
+-    {
+-        [default] interface IInspectable;
+-    }
+-    [activatable(Windows.Foundation.UniversalApiContract, 1.0), contract(Windows.Foundation.UniversalApiContract, 1.0)]
+     runtimeclass AppCaptureManager
+     {
+         [default] interface IInspectable;
