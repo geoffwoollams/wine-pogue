@@ -51,6 +51,8 @@
 #define WIDL_using_Windows_UI_Xaml
 #define WIDL_using_Windows_UI_Xaml_Controls
 #define WIDL_using_Windows_UI_Xaml_Controls_Primitives
+#define WIDL_using_Windows_UI_Xaml_Interop
+#define WIDL_using_Windows_UI_Xaml_Navigation
 #define WIDL_using_Windows_UI_Xaml_Input
 #define WIDL_using_Windows_UI_Xaml_Media
 #include "windows.ui.xaml.h"
@@ -359,6 +361,96 @@ static void focus(IUIElement *ui)
     pump(200);
 }
 
+static IInspectable *boxed_int(INT32 v)
+{
+    IPropertyValueStatics *values = get_factory(L"Windows.Foundation.PropertyValue", &IID_IPropertyValueStatics);
+    IInspectable *out = NULL;
+    IPropertyValueStatics_CreateInt32(values, v, &out);
+    IPropertyValueStatics_Release(values);
+    return out;
+}
+
+static IInspectable *boxed_string(const WCHAR *text)
+{
+    IPropertyValueStatics *values = get_factory(L"Windows.Foundation.PropertyValue", &IID_IPropertyValueStatics);
+    IInspectable *out = NULL;
+    HSTRING str = hs(text);
+    IPropertyValueStatics_CreateString(values, str, &out);
+    WindowsDeleteString(str);
+    IPropertyValueStatics_Release(values);
+    return out;
+}
+
+/* Frame.GetNavigationState / SetNavigationState (SuspensionManager), IsNavigationStackEnabled */
+static void test_frame_state(void)
+{
+    IFrame *frame = activate(L"Windows.UI.Xaml.Controls.Frame", &IID_IFrame), *frame2;
+    IFrame4 *frame4;
+    IFrame5 *frame5;
+    TypeName page = { NULL, TypeKind_Metadata };
+    IInspectable *p1 = boxed_int(5), *p2 = boxed_string(L"two, with a comma"), *p3 = boxed_int(7);
+    HSTRING state = NULL, state2 = NULL;
+    boolean ok = FALSE;
+    INT32 depth = -1;
+    HRESULT hr;
+
+    if (!frame) return;
+    page.Name = hs(L"Windows.UI.Xaml.Controls.Page");
+    IFrame_Navigate(frame, page, p1, &ok);
+    IFrame_Navigate(frame, page, p2, &ok);
+    IFrame_Navigate(frame, page, NULL, &ok);
+    IFrame_GoBack(frame);
+    hr = IFrame_GetNavigationState(frame, &state);
+    printf("navigation state: %ls\n", state ? WindowsGetStringRawBuffer(state, NULL) : L"(none)");
+    check(hr == S_OK && state, "GetNavigationState gives the history (%#lx)", hr);
+
+    frame2 = activate(L"Windows.UI.Xaml.Controls.Frame", &IID_IFrame);
+    hr = IFrame_SetNavigationState(frame2, state);
+    check(hr == S_OK, "SetNavigationState takes it back (%#lx)", hr);
+    IFrame_get_BackStackDepth(frame2, &depth);
+    check(depth == 1, "with its back stack (%d)", depth);
+    IFrame_get_CanGoForward(frame2, &ok);
+    check(ok, "and its forward stack");
+    hr = IFrame_GetNavigationState(frame2, &state2);
+    check(hr == S_OK && !wcscmp(WindowsGetStringRawBuffer(state, NULL), WindowsGetStringRawBuffer(state2, NULL)),
+          "and the same state again");
+    WindowsDeleteString(state2);
+    hr = IFrame_SetNavigationState(frame2, hs(L"nonsense"));
+    check(FAILED(hr), "SetNavigationState refuses a string that isn't a state (%#lx)", hr);
+    if (SUCCEEDED(IFrame_QueryInterface(frame2, &IID_IFrame4, (void **)&frame4)))
+    {
+        hr = IFrame4_SetNavigationStateWithNavigationControl(frame4, state, TRUE);
+        check(hr == S_OK, "IFrame4.SetNavigationState without navigating (%#lx)", hr);
+        IFrame4_Release(frame4);
+    }
+    else check(0, "IFrame4");
+    WindowsDeleteString(state);
+
+    /* a parameter that isn't a basic type can't be kept */
+    IFrame_Navigate(frame, page, (IInspectable *)frame2, &ok);
+    hr = IFrame_GetNavigationState(frame, &state);
+    check(FAILED(hr), "GetNavigationState fails on a parameter of another type (%#lx)", hr);
+
+    /* IsNavigationStackEnabled */
+    if (SUCCEEDED(IFrame_QueryInterface(frame2, &IID_IFrame5, (void **)&frame5)))
+    {
+        INT32 before = -1, after = -2;
+        IFrame_get_BackStackDepth(frame2, &before);
+        IFrame5_put_IsNavigationStackEnabled(frame5, FALSE);
+        IFrame_Navigate(frame2, page, p3, &ok);
+        IFrame_get_BackStackDepth(frame2, &after);
+        check(ok && after == before, "with IsNavigationStackEnabled false, Navigate leaves the history (%d, %d)", before, after);
+        IFrame5_put_IsNavigationStackEnabled(frame5, TRUE);
+        IFrame5_Release(frame5);
+    }
+    else check(0, "IFrame5");
+    IFrame_Release(frame2);
+    IFrame_Release(frame);
+    IInspectable_Release(p1);
+    IInspectable_Release(p2);
+    IInspectable_Release(p3);
+}
+
 static void run_tests(void)
 {
     IInspectable *element;
@@ -548,6 +640,42 @@ static void run_tests(void)
         IUIElement5_put_XYFocusKeyboardNavigation(ui5, XYFocusKeyboardNavigationMode_Auto);
         IUIElement5_Release(ui5);
     }
+
+    /* UIElement's overrides, which an app class's call as base.OnCreateAutomationPeer() and the like */
+    {
+        IUIElementOverrides *overrides = NULL;
+        IUIElementOverrides7 *overrides7 = NULL;
+        IUIElementOverrides8 *overrides8 = NULL;
+        IInspectable *peer = (void *)1;
+        IIterable_DependencyObject *order = (void *)1;
+        HRESULT hr;
+
+        hr = IUIElement_QueryInterface(b1, &IID_IUIElementOverrides, (void **)&overrides);
+        check(hr == S_OK, "a Button has UIElement's IUIElementOverrides (%#lx)", hr);
+        if (overrides)
+        {
+            hr = IUIElementOverrides_OnCreateAutomationPeer(overrides, (void *)&peer);
+            check(hr == S_OK && !peer, "whose OnCreateAutomationPeer succeeds with no peer of its own (%#lx, %p)", hr, peer);
+            IUIElementOverrides_Release(overrides);
+        }
+        hr = IUIElement_QueryInterface(b1, &IID_IUIElementOverrides7, (void **)&overrides7);
+        check(hr == S_OK, "and IUIElementOverrides7 (%#lx)", hr);
+        if (overrides7)
+        {
+            hr = IUIElementOverrides7_GetChildrenInTabFocusOrder(overrides7, &order);
+            check(hr == S_OK && !order, "whose GetChildrenInTabFocusOrder leaves the default order (%#lx, %p)", hr, order);
+            IUIElementOverrides7_Release(overrides7);
+        }
+        hr = IUIElement_QueryInterface(b1, &IID_IUIElementOverrides8, (void **)&overrides8);
+        check(hr == S_OK, "and IUIElementOverrides8 (%#lx)", hr);
+        if (overrides8)
+        {
+            hr = IUIElementOverrides8_OnBringIntoViewRequested(overrides8, NULL);
+            check(hr == S_OK, "whose OnBringIntoViewRequested succeeds (%#lx)", hr);
+            IUIElementOverrides8_Release(overrides8);
+        }
+    }
+    test_frame_state();
 }
 
 static void CALLBACK start_tests(HWND unused, UINT msg, UINT_PTR id, DWORD time)
