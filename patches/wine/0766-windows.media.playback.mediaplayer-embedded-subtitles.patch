@@ -1,0 +1,581 @@
+Subject: windows.media.playback.mediaplayer: Subtitles inside MP4 and Matroska files are the playback item's TimedMetadataTracks
+
+A video's own subtitle tracks never reached apps: the media backend gives no text streams, so Media Player
+offered only "Choose subtitle file". The file is now read for its text subtitle tracks when the source opens:
+MP4 timed text (tx3g) and Matroska SRT, ASS/SSA (styling overrides dropped, \N a line break) and WebVTT. Each
+becomes a Subtitle TimedMetadataTrack of the item (off until the app presents it), with its language as a
+BCP-47 tag and the file's track name, if any, as its Label, as on Windows. Matroska files are read through a
+cache, so a film-length file's subtitles are ready in a fraction of a second.
+A track's cue list kept each cue's interface as it was added, but its views give out IMediaCue: a TimedTextCue
+we made from a subtitle file was its ITimedTextCue, so reading a cue's StartTime from TimedMetadataTrack.Cues
+called the wrong method and crashed .NET apps. The list now keeps the cue's IMediaCue.
+diff --git a/dlls/windows.media.playback.mediaplayer/timedtext.c b/dlls/windows.media.playback.mediaplayer/timedtext.c
+--- a/dlls/windows.media.playback.mediaplayer/timedtext.c
++++ b/dlls/windows.media.playback.mediaplayer/timedtext.c
+@@ -643,17 +643,25 @@
+     return WindowsDuplicateString( track_impl( iface )->dispatch_type, value );
+ }
+ 
+-static void track_add_cue( struct timed_track *impl, IInspectable *cue )
++/* the list keeps each cue's IMediaCue, which its views give out: a TimedTextCue made here is its default
++ * ITimedTextCue until asked */
++static void track_add_cue( struct timed_track *impl, IInspectable *object )
+ {
+-    IInspectable **cues;
++    IInspectable **cues, *cue;
+     INT64 start, duration, other, other_duration;
+     UINT32 i;
+ 
+-    if (!cue_times( cue, &start, &duration )) return;
++    if (FAILED(IInspectable_QueryInterface( object, &IID_IMediaCue_local, (void **)&cue ))) return;
++    if (!cue_times( cue, &start, &duration ))
++    {
++        IInspectable_Release( cue );
++        return;
++    }
+     AcquireSRWLockExclusive( &impl->lock );
+     if (!(cues = realloc( impl->cues, (impl->cue_count + 1) * sizeof(*cues) )))
+     {
+         ReleaseSRWLockExclusive( &impl->lock );
++        IInspectable_Release( cue );
+         return;
+     }
+     impl->cues = cues;
+@@ -662,7 +670,7 @@
+         if (!cue_times( cues[i - 1], &other, &other_duration ) || other <= start) break;
+         cues[i] = cues[i - 1];
+     }
+-    IInspectable_AddRef( (cues[i] = cue) );
++    cues[i] = cue;   /* the reference from QueryInterface */
+     impl->cue_count++;
+     ReleaseSRWLockExclusive( &impl->lock );
+ }
+@@ -1923,3 +1931,490 @@
+     }
+     ReleaseSRWLockShared( &impl->lock );
+ }
++
++/* ---- subtitles inside the media file: MP4 timed text (tx3g) and Matroska text (SRT, ASS/SSA, WebVTT) ----
++ * They become the playback item's TimedMetadataTracks (Kind Subtitle, off until the app turns them on), as on
++ * Windows. The media backend doesn't give text streams, so the file is read here. */
++
++struct embedded
++{
++    struct timed_track *track;
++    UINT32 cues;
++    INT64 open_start;      /* a Matroska cue without a duration ends where the next starts */
++    WCHAR *open_text;
++};
++
++struct reader
++{
++    HANDLE file;
++    UINT64 size;
++    UINT64 cached_at;      /* the file offset of cache[0] */
++    UINT32 cached;
++    BYTE cache[65536];     /* the many small header reads come from here */
++};
++
++static BOOL read_at( struct reader *r, UINT64 offset, void *buffer, UINT32 size )
++{
++    LARGE_INTEGER pos;
++    DWORD done;
++
++    if (offset + size > r->size) return FALSE;
++    if (size > sizeof(r->cache) / 2)
++    {
++        pos.QuadPart = offset;
++        return SetFilePointerEx( r->file, pos, NULL, FILE_BEGIN ) && ReadFile( r->file, buffer, size, &done, NULL ) &&
++               done == size;
++    }
++    if (offset < r->cached_at || offset + size > r->cached_at + r->cached)
++    {
++        pos.QuadPart = offset;
++        r->cached = 0;
++        if (!SetFilePointerEx( r->file, pos, NULL, FILE_BEGIN ) ||
++            !ReadFile( r->file, r->cache, sizeof(r->cache), &done, NULL ) || done < size) return FALSE;
++        r->cached_at = offset;
++        r->cached = done;
++    }
++    memcpy( buffer, r->cache + (offset - r->cached_at), size );
++    return TRUE;
++}
++
++static UINT32 be32( const BYTE *p ) { return (p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3]; }
++static UINT64 be64( const BYTE *p ) { return ((UINT64)be32( p ) << 32) | be32( p + 4 ); }
++
++/* "eng" to "en", as Windows gives BCP-47 tags; others as they are */
++static HSTRING language_tag( const char *code )
++{
++    static const char *const map[][2] =
++    {
++        {"eng","en"}, {"fre","fr"}, {"fra","fr"}, {"ger","de"}, {"deu","de"}, {"spa","es"}, {"ita","it"}, {"por","pt"},
++        {"dut","nl"}, {"nld","nl"}, {"jpn","ja"}, {"chi","zh"}, {"zho","zh"}, {"kor","ko"}, {"rus","ru"}, {"pol","pl"},
++        {"swe","sv"}, {"nor","no"}, {"dan","da"}, {"fin","fi"}, {"tur","tr"}, {"ara","ar"}, {"heb","he"}, {"hin","hi"},
++        {"gre","el"}, {"ell","el"}, {"cze","cs"}, {"ces","cs"}, {"hun","hu"}, {"ukr","uk"},
++    };
++    WCHAR buffer[32];
++    HSTRING str = NULL;
++    UINT32 i;
++
++    if (!code || !*code || !strcmp( code, "und" )) return NULL;
++    for (i = 0; i < ARRAY_SIZE(map); i++) if (!strcmp( code, map[i][0] )) code = map[i][1];
++    MultiByteToWideChar( CP_UTF8, 0, code, -1, buffer, ARRAY_SIZE(buffer) );
++    buffer[ARRAY_SIZE(buffer) - 1] = 0;
++    WindowsCreateString( buffer, wcslen( buffer ), &str );
++    return str;
++}
++
++static struct timed_track *embedded_track( UINT32 index, const char *language, const char *name )
++{
++    struct timed_track *track;
++    HSTRING id = NULL, lang = language_tag( language );
++    WCHAR buffer[64];
++
++    swprintf( buffer, ARRAY_SIZE(buffer), L"%u", index );
++    WindowsCreateString( buffer, wcslen( buffer ), &id );
++    track = timed_track_create( id, lang, KIND_SUBTITLE );
++    if (track && name && *name)
++    {
++        MultiByteToWideChar( CP_UTF8, 0, name, -1, buffer, ARRAY_SIZE(buffer) );
++        buffer[ARRAY_SIZE(buffer) - 1] = 0;
++        WindowsCreateString( buffer, wcslen( buffer ), &track->label );
++    }
++    WindowsDeleteString( id );
++    WindowsDeleteString( lang );
++    return track;
++}
++
++/* a cue's UTF-8 (or UTF-16 with a mark) text; ASS's leading fields and {\overrides} go, \N is a line break */
++static void embedded_add( struct embedded *e, INT64 start, INT64 end, const BYTE *data, UINT32 size, BOOL ass )
++{
++    WCHAR *text, *src, *dst;
++    IInspectable *cue;
++    UINT32 len, i;
++
++    if (size >= 2 && data[0] == 0xfe && data[1] == 0xff)
++    {
++        if (!(text = malloc( size ))) return;
++        for (i = 0, len = 0; i + 3 < size; i += 2) text[len++] = (data[i + 2] << 8) | data[i + 3];
++        text[len] = 0;
++    }
++    else
++    {
++        len = MultiByteToWideChar( CP_UTF8, 0, (const char *)data, size, NULL, 0 );
++        if (!(text = malloc( (len + 1) * sizeof(WCHAR) ))) return;
++        MultiByteToWideChar( CP_UTF8, 0, (const char *)data, size, text, len );
++        text[len] = 0;
++    }
++    src = text;
++    if (ass)   /* ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text */
++        for (i = 0; i < 8 && src; i++) if ((src = wcschr( src, ',' ))) src++;
++    if (!src) src = text + len;
++    for (dst = text; *src; )
++    {
++        if (ass && *src == '{' && wcschr( src, '}' )) src = wcschr( src, '}' ) + 1;
++        else if (ass && src[0] == '\\' && (src[1] == 'N' || src[1] == 'n')) { *dst++ = '\n'; src += 2; }
++        else if (ass && src[0] == '\\' && src[1] == 'h') { *dst++ = ' '; src += 2; }
++        else if (*src == '\r') src++;
++        else *dst++ = *src++;
++    }
++    *dst = 0;
++    while (dst > text && (dst[-1] == '\n' || dst[-1] == ' ')) *--dst = 0;
++    strip_markup( text );
++    if (*text && end > start && (cue = make_cue( ++e->cues, start, end, text )))
++    {
++        track_add_cue( e->track, cue );
++        IInspectable_Release( cue );
++    }
++    free( text );
++}
++
++/* -- MP4 -- */
++
++struct mp4_track
++{
++    BOOL text;
++    UINT32 timescale;
++    char language[4];
++    UINT64 stts, stsc, stsz, stco;   /* box offsets (after the header) */
++    UINT32 stts_size, stsc_size, stsz_size, stco_size;
++    BOOL co64;
++};
++
++static void mp4_walk( struct reader *r, UINT64 start, UINT64 end, struct mp4_track *track,
++                      void (*found)( struct reader *, struct mp4_track *, void * ), void *context )
++{
++    BYTE header[16], data[32];
++    UINT64 pos = start, size, body;
++    UINT32 type;
++
++    while (pos + 8 <= end && read_at( r, pos, header, 8 ))
++    {
++        size = be32( header );
++        type = be32( header + 4 );
++        body = pos + 8;
++        if (size == 1)
++        {
++            if (!read_at( r, pos + 8, header + 8, 8 )) break;
++            size = be64( header + 8 );
++            body += 8;
++        }
++        else if (!size) size = end - pos;
++        if (size < body - pos || pos + size > end) break;
++
++        switch (type)
++        {
++        case 0x6d6f6f76: /* moov */
++        case 0x6d646961: /* mdia */
++        case 0x6d696e66: /* minf */
++        case 0x7374626c: /* stbl */
++            mp4_walk( r, body, pos + size, track, found, context );
++            break;
++        case 0x7472616b: /* trak */
++        {
++            struct mp4_track t = {0};
++            mp4_walk( r, body, pos + size, &t, found, context );
++            if (t.text && t.timescale && t.stts && t.stsc && t.stsz && t.stco) found( r, &t, context );
++            break;
++        }
++        case 0x6d646864: /* mdhd */
++            if (track && read_at( r, body, data, 32 ))
++            {
++                UINT32 lang = data[0] ? (data[28] << 8) | data[29] : (data[20] << 8) | data[21];
++                track->timescale = data[0] ? be32( data + 20 ) : be32( data + 12 );
++                track->language[0] = ((lang >> 10) & 0x1f) + 0x60;
++                track->language[1] = ((lang >> 5) & 0x1f) + 0x60;
++                track->language[2] = (lang & 0x1f) + 0x60;
++            }
++            break;
++        case 0x68646c72: /* hdlr */
++            if (track && read_at( r, body, data, 12 ))
++                track->text = !memcmp( data + 8, "sbtl", 4 ) || !memcmp( data + 8, "text", 4 ) || !memcmp( data + 8, "subt", 4 );
++            break;
++        case 0x73747364: /* stsd: only tx3g samples are read */
++            if (track && read_at( r, body, data, 16 ) && memcmp( data + 12, "tx3g", 4 )) track->text = FALSE;
++            break;
++        case 0x73747473: if (track) { track->stts = body; track->stts_size = size - (body - pos); } break;
++        case 0x73747363: if (track) { track->stsc = body; track->stsc_size = size - (body - pos); } break;
++        case 0x7374737a: if (track) { track->stsz = body; track->stsz_size = size - (body - pos); } break;
++        case 0x7374636f: if (track) { track->stco = body; track->stco_size = size - (body - pos); track->co64 = FALSE; } break;
++        case 0x636f3634: if (track) { track->stco = body; track->stco_size = size - (body - pos); track->co64 = TRUE; } break;
++        }
++        pos += size;
++    }
++}
++
++static BYTE *read_table( struct reader *r, UINT64 offset, UINT32 size )
++{
++    BYTE *data;
++
++    if (size > (64 << 20) || !(data = malloc( max( size, 16 ) ))) return NULL;
++    if (!read_at( r, offset, data, size )) { free( data ); return NULL; }
++    return data;
++}
++
++struct embedded_list { struct embedded *items; UINT32 count; };
++
++static void mp4_found( struct reader *r, struct mp4_track *t, void *context )
++{
++    struct embedded_list *list = context;
++    BYTE *stts = read_table( r, t->stts, t->stts_size ), *stsc = read_table( r, t->stsc, t->stsc_size );
++    BYTE *stsz = read_table( r, t->stsz, t->stsz_size ), *stco = read_table( r, t->stco, t->stco_size );
++    UINT32 samples, chunks, sc_entries, tt_entries, fixed, sample = 0, chunk, sc = 0, tt = 0, tt_left, i, n;
++    struct embedded e = {0}, *grown;
++    UINT64 time = 0, offset;
++    BYTE text[4096];
++
++    if (!stts || !stsc || !stsz || !stco || t->stsz_size < 12 || t->stco_size < 8 || t->stsc_size < 8 || t->stts_size < 8)
++        goto done;
++    fixed = be32( stsz + 4 );
++    samples = min( be32( stsz + 8 ), fixed ? ~0u : (t->stsz_size - 12) / 4 );
++    chunks = min( be32( stco + 4 ), (t->stco_size - 8) / (t->co64 ? 8 : 4) );
++    sc_entries = min( be32( stsc + 4 ), (t->stsc_size - 8) / 12 );
++    tt_entries = min( be32( stts + 4 ), (t->stts_size - 8) / 8 );
++    if (!(e.track = embedded_track( list->count + 1, t->language, NULL ))) goto done;
++    tt_left = tt_entries ? be32( stts + 8 ) : 0;
++
++    for (chunk = 0; chunk < chunks && sample < samples; chunk++)
++    {
++        while (sc + 1 < sc_entries && be32( stsc + 8 + (sc + 1) * 12 ) <= chunk + 1) sc++;
++        n = sc_entries ? be32( stsc + 8 + sc * 12 + 4 ) : 0;
++        offset = t->co64 ? be64( stco + 8 + chunk * 8 ) : be32( stco + 8 + chunk * 4 );
++        for (i = 0; i < n && sample < samples; i++, sample++)
++        {
++            UINT32 size = fixed ? fixed : be32( stsz + 12 + sample * 4 ), delta, len;
++
++            while (!tt_left && ++tt < tt_entries) tt_left = be32( stts + 8 + tt * 8 );
++            delta = tt < tt_entries ? be32( stts + 8 + tt * 8 + 4 ) : 0;
++            if (tt_left) tt_left--;
++            if (size >= 2 && read_at( r, offset, text, min( size, sizeof(text) ) ) &&
++                (len = (text[0] << 8) | text[1]) && len + 2 <= min( size, sizeof(text) ))
++                embedded_add( &e, time * 10000000 / t->timescale, (time + delta) * 10000000 / t->timescale,
++                              text + 2, len, FALSE );
++            time += delta;
++            offset += size;
++        }
++    }
++    TRACE( "MP4 timed text, language %s: %u cues.\n", t->language, e.cues );
++    if ((grown = realloc( list->items, (list->count + 1) * sizeof(*grown) )))
++    {
++        list->items = grown;
++        list->items[list->count++] = e;
++        e.track = NULL;
++    }
++done:
++    if (e.track) IInspectable_Release( (IInspectable *)&e.track->track_vtbl );
++    free( stts );
++    free( stsc );
++    free( stsz );
++    free( stco );
++}
++
++/* -- Matroska -- */
++
++struct mkv_track { UINT64 number; struct embedded e; BOOL ass; };
++
++struct mkv
++{
++    struct reader *r;
++    UINT64 timescale;              /* nanoseconds a tick */
++    struct mkv_track tracks[16];
++    UINT32 count;
++    UINT64 cluster_time;
++};
++
++/* an EBML number: an element ID keeps its marker bit, a size doesn't; an unknown size is ~0 */
++static BOOL ebml_vint( struct reader *r, UINT64 *pos, UINT64 *value, BOOL id )
++{
++    BYTE b[8];
++    UINT32 len = 1, i;
++
++    if (!read_at( r, *pos, b, 1 ) || !b[0]) return FALSE;
++    while (!(b[0] & (0x80 >> (len - 1)))) len++;
++    if (len > 1 && !read_at( r, *pos + 1, b + 1, len - 1 )) return FALSE;
++    *value = id ? b[0] : b[0] & (0xff >> len);
++    for (i = 1; i < len; i++) *value = (*value << 8) | b[i];
++    if (!id && *value == (1ull << (7 * len)) - 1) *value = ~0ull;
++    *pos += len;
++    return TRUE;
++}
++
++static UINT64 ebml_uint( struct reader *r, UINT64 pos, UINT64 size )
++{
++    BYTE b[8];
++    UINT64 value = 0;
++    UINT32 i;
++
++    if (size > 8 || !read_at( r, pos, b, size )) return 0;
++    for (i = 0; i < size; i++) value = (value << 8) | b[i];
++    return value;
++}
++
++static void ebml_string( struct reader *r, UINT64 pos, UINT64 size, char *buffer, UINT32 max )
++{
++    UINT32 n = min( size, max - 1 );
++    if (!read_at( r, pos, buffer, n )) n = 0;
++    buffer[n] = 0;
++}
++
++static void mkv_close_open( struct mkv_track *t, INT64 end )
++{
++    if (!t->e.open_text) return;
++    embedded_add( &t->e, t->e.open_start, end, (BYTE *)t->e.open_text, strlen( (char *)t->e.open_text ), t->ass );
++    free( t->e.open_text );
++    t->e.open_text = NULL;
++}
++
++static void mkv_block( struct mkv *m, UINT64 pos, UINT64 size, UINT64 duration )
++{
++    UINT64 start = pos, number, ns;
++    struct mkv_track *t = NULL;
++    BYTE head[3], *data;
++    INT64 time;
++    UINT32 i, len;
++
++    if (!ebml_vint( m->r, &pos, &number, FALSE )) return;
++    for (i = 0; i < m->count; i++) if (m->tracks[i].number == number) t = &m->tracks[i];
++    if (!t || !read_at( m->r, pos, head, 3 ) || (head[2] & 0x06)) return;   /* not a text track, or laced */
++    pos += 3;
++    len = size - (pos - start);
++    ns = (m->cluster_time + (INT16)((head[0] << 8) | head[1])) * m->timescale;
++    time = ns / 100;
++    if (len > (1 << 20) || !(data = malloc( len + 1 ))) return;
++    if (read_at( m->r, pos, data, len ))
++    {
++        data[len] = 0;
++        mkv_close_open( t, time );
++        if (duration) embedded_add( &t->e, time, time + duration * m->timescale / 100, data, len, t->ass );
++        else
++        {
++            t->e.open_start = time;
++            t->e.open_text = (WCHAR *)data;   /* UTF-8 kept until the next cue */
++            data = NULL;
++        }
++    }
++    free( data );
++}
++
++static void mkv_walk( struct mkv *m, UINT64 pos, UINT64 end, UINT32 depth, struct mkv_track *track )
++{
++    UINT64 id, size, body;
++
++    while (pos < end && ebml_vint( m->r, &pos, &id, TRUE ) && ebml_vint( m->r, &pos, &size, FALSE ))
++    {
++        body = pos;
++        if (size == ~0ull) size = end - body;   /* unknown: to the parent's end */
++        if (body + size > end) size = end - body;
++        switch (id)
++        {
++        case 0x18538067: /* Segment */
++        case 0x1654ae6b: /* Tracks */
++        case 0x1549a966: /* Info */
++            mkv_walk( m, body, body + size, depth + 1, NULL );
++            break;
++        case 0x2ad7b1: m->timescale = ebml_uint( m->r, body, size ); break;   /* TimestampScale */
++        case 0xae:   /* TrackEntry */
++        {
++            struct mkv_track t = {0};
++            char codec[32] = "", language[16] = "eng", name[64] = "";
++            UINT64 p = body, sid, ssize, type = 0;
++
++            while (p < body + size && ebml_vint( m->r, &p, &sid, TRUE ) && ebml_vint( m->r, &p, &ssize, FALSE ))
++            {
++                if (sid == 0xd7) t.number = ebml_uint( m->r, p, ssize );
++                else if (sid == 0x83) type = ebml_uint( m->r, p, ssize );
++                else if (sid == 0x86) ebml_string( m->r, p, ssize, codec, sizeof(codec) );
++                else if (sid == 0x22b59c) ebml_string( m->r, p, ssize, language, sizeof(language) );
++                else if (sid == 0x536e) ebml_string( m->r, p, ssize, name, sizeof(name) );
++                p += ssize;
++            }
++            if (type == 0x11 && m->count < ARRAY_SIZE(m->tracks) &&
++                (!strcmp( codec, "S_TEXT/UTF8" ) || !strcmp( codec, "S_TEXT/ASS" ) || !strcmp( codec, "S_TEXT/SSA" ) ||
++                 !strcmp( codec, "S_TEXT/WEBVTT" )))
++            {
++                t.ass = !strcmp( codec, "S_TEXT/ASS" ) || !strcmp( codec, "S_TEXT/SSA" );
++                if ((t.e.track = embedded_track( m->count + 1, language, name ))) m->tracks[m->count++] = t;
++            }
++            break;
++        }
++        case 0x1f43b675: /* Cluster */
++            if (!m->count) return;   /* no text tracks: nothing more to read */
++            mkv_walk( m, body, body + size, depth + 1, NULL );
++            break;
++        case 0xe7: m->cluster_time = ebml_uint( m->r, body, size ); break;   /* Timestamp */
++        case 0xa3: mkv_block( m, body, size, 0 ); break;                     /* SimpleBlock */
++        case 0xa0:   /* BlockGroup */
++        {
++            UINT64 p = body, sid, ssize, block = 0, block_size = 0, duration = 0;
++            while (p < body + size && ebml_vint( m->r, &p, &sid, TRUE ) && ebml_vint( m->r, &p, &ssize, FALSE ))
++            {
++                if (sid == 0xa1) { block = p; block_size = ssize; }
++                else if (sid == 0x9b) duration = ebml_uint( m->r, p, ssize );
++                p += ssize;
++            }
++            if (block) mkv_block( m, block, block_size, duration );
++            break;
++        }
++        }
++        pos = body + size;
++    }
++}
++
++/* the source's file's text subtitle tracks, added to its playback item */
++void embedded_subtitles_attach( struct media_source *media )
++{
++    struct embedded_list list = {0};
++    struct reader *r;
++    LARGE_INTEGER size;
++    BYTE magic[8];
++    UINT32 i;
++
++    if (!media->url || wcsstr( media->url, L"://" )) return;
++    if (!(r = calloc( 1, sizeof(*r) ))) return;
++    r->file = CreateFileW( media->url, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL );
++    if (r->file == INVALID_HANDLE_VALUE)
++    {
++        free( r );
++        return;
++    }
++    GetFileSizeEx( r->file, &size );
++    r->size = size.QuadPart;
++    if (read_at( r, 0, magic, 8 ))
++    {
++        if (!memcmp( magic + 4, "ftyp", 4 ) || !memcmp( magic + 4, "moov", 4 ))
++            mp4_walk( r, 0, r->size, NULL, mp4_found, &list );
++        else if (be32( magic ) == 0x1a45dfa3)
++        {
++            struct mkv *m = calloc( 1, sizeof(*m) );
++            UINT64 pos = 0, id, len;
++
++            if (m)
++            {
++                m->r = r;
++                m->timescale = 1000000;
++                if (ebml_vint( r, &pos, &id, TRUE ) && ebml_vint( r, &pos, &len, FALSE ))   /* the EBML header */
++                    mkv_walk( m, pos + len, r->size, 0, NULL );
++                for (i = 0; i < m->count; i++)
++                {
++                    struct embedded *grown;
++                    mkv_close_open( &m->tracks[i], m->tracks[i].e.open_start + 50000000 );
++                    TRACE( "Matroska text track %u: %u cues.\n", i, m->tracks[i].e.cues );
++                    if ((grown = realloc( list.items, (list.count + 1) * sizeof(*grown) )))
++                    {
++                        list.items = grown;
++                        list.items[list.count++] = m->tracks[i].e;
++                    }
++                    else IInspectable_Release( (IInspectable *)&m->tracks[i].e.track->track_vtbl );
++                }
++                free( m );
++            }
++        }
++    }
++    CloseHandle( r->file );
++    free( r );
++
++    for (i = 0; i < list.count; i++)
++    {
++        IInspectable *track = (IInspectable *)&list.items[i].track->track_vtbl;
++        add_track_to_item( media, track );
++        IInspectable_Release( track );
++    }
++    free( list.items );
++}
+diff --git a/dlls/windows.media.playback.mediaplayer/source.c b/dlls/windows.media.playback.mediaplayer/source.c
+--- a/dlls/windows.media.playback.mediaplayer/source.c
++++ b/dlls/windows.media.playback.mediaplayer/source.c
+@@ -559,10 +559,15 @@
+ /* raises OpenOperationCompleted once the player opened the source (or failed to) */
+ void media_source_opened( struct media_source *source, INT64 duration, HRESULT hr )
+ {
++    BOOL embedded;
++
+     EnterCriticalSection( &source->cs );
+     source->open = SUCCEEDED(hr);
+     if (SUCCEEDED(hr)) source->duration = duration;
++    embedded = SUCCEEDED(hr) && source->item && !source->embedded_read;
++    if (embedded) source->embedded_read = TRUE;
+     LeaveCriticalSection( &source->cs );
++    if (embedded) embedded_subtitles_attach( source );
+     media_source_set_state( source, SUCCEEDED(hr) ? 2 /* Opened */ : 3 /* Failed */ );
+ 
+     /* MediaSourceOpenOperationCompletedEventArgs.Error is the only member; it is NULL on success */
+diff --git a/dlls/windows.media.playback.mediaplayer/private.h b/dlls/windows.media.playback.mediaplayer/private.h
+--- a/dlls/windows.media.playback.mediaplayer/private.h
++++ b/dlls/windows.media.playback.mediaplayer/private.h
+@@ -140,6 +140,7 @@
+     struct event_list state_changed;
+     IUriRuntimeClass *uri;            /* MediaSource.CreateFromUri's */
+     IInspectable *stream_source;      /* MediaSource.CreateFromMediaStreamSource's (stream_source.c) */
++    BOOL embedded_read;               /* the file's own subtitle tracks were added (timedtext.c) */
+ };
+ 
+ struct media_source *media_source_from_inspectable( IInspectable *object );   /* adds a reference, NULL if not ours */
+@@ -235,6 +236,7 @@
+ extern IActivationFactory *timed_track_factory;
+ void timed_track_update( IInspectable *track, INT64 position, BOOL enabled );
+ void timed_track_set_item( IInspectable *track, IMediaPlaybackItem *item );
++void embedded_subtitles_attach( struct media_source *media );
+ HRESULT external_list_create( struct media_source *media, BOOL sources, void **out );
+ void external_list_release( void *list );
+ void external_list_attach_item( void *list );
