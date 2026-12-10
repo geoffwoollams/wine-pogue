@@ -1,0 +1,317 @@
+Subject: windows.ui.xaml: Move the focus by direction (XY focus navigation)
+
+A controller's d-pad and left stick moved the focus in Tab order, so Down on
+a row of tiles went to the next tile instead of the one below, and
+FocusManager.TryMoveFocus/FindNextElement with Up, Down, Left or Right did
+the same. As on Windows, they now go to the nearest focusable element that
+way: those overlapping the focused one across the direction first (lined up
+with its leading edge), then the nearest counting the distance across twice;
+going back the way the focus came returns to where it came from; nothing that
+way raises NoFocusCandidateFound and leaves the focus. The arrow keys do the
+same where XYFocusKeyboardNavigation is Enabled, after the focused control
+has had them.
+diff --git a/dlls/windows.ui.xaml/focus.c b/dlls/windows.ui.xaml/focus.c
+--- a/dlls/windows.ui.xaml/focus.c
++++ b/dlls/windows.ui.xaml/focus.c
+@@ -17,6 +17,8 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
++#include <math.h>
++
+ #include "private.h"
+ 
+ #ifndef VK_GAMEPAD_MENU
+@@ -291,11 +293,35 @@
+     IUIElement_Release( &old->IUIElement_iface );
+ }
+ 
++/* the last XY move (weak references: compared, never used once either has gone, see focus_element_removed) */
++static struct xaml_element *xy_history_from, *xy_history_to;
++static FocusNavigationDirection xy_history_direction;
++
++static FocusNavigationDirection opposite_direction( FocusNavigationDirection direction )
++{
++    switch (direction)
++    {
++    case FocusNavigationDirection_Up: return FocusNavigationDirection_Down;
++    case FocusNavigationDirection_Down: return FocusNavigationDirection_Up;
++    case FocusNavigationDirection_Left: return FocusNavigationDirection_Right;
++    case FocusNavigationDirection_Right: return FocusNavigationDirection_Left;
++    default: return FocusNavigationDirection_None;
++    }
++}
++
++static BOOL is_ancestor( struct xaml_element *ancestor, struct xaml_element *element )
++{
++    for (; element; element = element->parent) if (element == ancestor) return TRUE;
++    return FALSE;
++}
++
+ /* the element is going away or leaving the tree: nothing may stay focused inside it */
+ void focus_element_removed( struct xaml_element *element )
+ {
+     struct xaml_element *e;
+ 
++    if (is_ancestor( element, xy_history_from ) || is_ancestor( element, xy_history_to ))
++        xy_history_from = xy_history_to = NULL;
+     for (e = focused; e; e = e->parent) if (e == element) { focus_clear(); return; }
+ }
+ 
+@@ -366,25 +392,158 @@
+     return found;
+ }
+ 
++/* ---- XY navigation: the nearest focusable element in a direction ---- */
++
++struct xy_rect { float left, top, right, bottom; };
++
++static void element_window_rect( struct xaml_element *element, struct xy_rect *rect )
++{
++    float m[6], x[4], y[4], w = element->bounds.width, h = element->bounds.height;
++    static const float cx[4] = { 0, 1, 0, 1 }, cy[4] = { 0, 0, 1, 1 };
++    int i;
++
++    element_to_window( element, m );
++    for (i = 0; i < 4; i++)
++    {
++        x[i] = cx[i] * w * m[0] + cy[i] * h * m[2] + m[4];
++        y[i] = cx[i] * w * m[1] + cy[i] * h * m[3] + m[5];
++    }
++    rect->left = rect->right = x[0];
++    rect->top = rect->bottom = y[0];
++    for (i = 1; i < 4; i++)
++    {
++        rect->left = min( rect->left, x[i] ); rect->right = max( rect->right, x[i] );
++        rect->top = min( rect->top, y[i] ); rect->bottom = max( rect->bottom, y[i] );
++    }
++}
++
++/* the rectangle turned so that the direction is down: top/bottom along it, left/right across it */
++static void xy_orient( const struct xy_rect *in, FocusNavigationDirection direction, struct xy_rect *out )
++{
++    switch (direction)
++    {
++    case FocusNavigationDirection_Up:    out->top = -in->bottom; out->bottom = -in->top; out->left = in->left; out->right = in->right; break;
++    case FocusNavigationDirection_Left:  out->top = -in->right; out->bottom = -in->left; out->left = in->top; out->right = in->bottom; break;
++    case FocusNavigationDirection_Right: out->top = in->left; out->bottom = in->right; out->left = in->top; out->right = in->bottom; break;
++    default: *out = *in; break;
++    }
++}
++
++/* As Windows' Projection strategy: of the elements past the focused one's edge that way, those in its shadow (overlapping
++ * it across the direction) come first, the nearest of them; otherwise the nearest, counting the distance across twice. */
++static struct xaml_element *find_xy_target( FocusNavigationDirection direction )
++{
++    struct tab_list list = {0};
++    struct xaml_element *found = NULL, *root = window_input_root();
++    struct xy_rect cur, cand, r;
++    float best_score = INFINITY;
++    BOOL best_shadow = FALSE;
++    UINT32 i;
++
++    if (!root) return NULL;
++    collect_focusable( root, &list );
++    if (!focused || !list.count)
++    {
++        sort_tab_order( &list );
++        found = list.count ? list.items[0] : NULL;
++        free( list.items );
++        return found;
++    }
++    /* going back the way the focus came returns to where it came from, as on Windows */
++    if (xy_history_to == focused && xy_history_from && direction == opposite_direction( xy_history_direction ))
++    {
++        for (i = 0; i < list.count; i++) if (list.items[i] == xy_history_from) break;
++        if (i < list.count)
++        {
++            found = xy_history_from;
++            free( list.items );
++            return found;
++        }
++    }
++    element_window_rect( focused, &r );
++    xy_orient( &r, direction, &cur );
++    for (i = 0; i < list.count; i++)
++    {
++        struct xaml_element *item = list.items[i];
++        float distance, overlap, across, score;
++        BOOL shadow;
++
++        if (item == focused || is_ancestor( item, focused ) || is_ancestor( focused, item )) continue;
++        if (item->bounds.width <= 0 || item->bounds.height <= 0) continue;
++        element_window_rect( item, &r );
++        xy_orient( &r, direction, &cand );
++        /* past the focused element that way: it starts below its top and ends below its bottom */
++        if (cand.top <= cur.top + 0.5f || cand.bottom <= cur.bottom + 0.5f) continue;
++        distance = max( 0, cand.top - cur.bottom );
++        overlap = min( cur.right, cand.right ) - max( cur.left, cand.left );
++        shadow = overlap > 0;
++        if (shadow)   /* in line with the focused element's leading edge first */
++            score = distance + fabsf( cand.left - cur.left ) / 1000.0f;
++        else
++        {
++            across = -overlap;
++            score = distance + 2 * across;
++        }
++        if ((shadow && !best_shadow) || (shadow == best_shadow && score < best_score))
++        {
++            found = item;
++            best_score = score;
++            best_shadow = shadow;
++        }
++    }
++    free( list.items );
++    return found;
++}
++
++static void raise_no_candidate( FocusNavigationDirection direction, FocusState state )
++{
++    struct xaml_element *start = focused ? focused : window_input_root();
++    IInspectable *args;
++
++    /* NoFocusCandidateFound, from the focused element (or the content) up */
++    if (start && element_event_listened( start, L"NoFocusCandidateFound", TRUE ) &&
++        (args = args_new( L"Windows.UI.Xaml.Input.NoFocusCandidateFoundEventArgs", start )))
++    {
++        args_set_int( args, L"Direction", direction );
++        args_set_int( args, L"InputDevice", focus_device( state ) );
++        element_event_raise( start, L"NoFocusCandidateFound", args, TRUE );
++        IInspectable_Release( args );
++    }
++}
++
++BOOL focus_move_xy( INT32 direction, FocusState state )
++{
++    struct xaml_element *target = find_xy_target( direction ), *from;
++    BOOL ret;
++
++    if (!target)
++    {
++        raise_no_candidate( direction, state );
++        return FALSE;
++    }
++    TRACE( "direction %d: %s.\n", direction, debugstr_w(target->class_name) );
++    from = focused;
++    move_direction = direction;
++    ret = focus_set( target, state );
++    move_direction = FocusNavigationDirection_None;
++    if (ret && focused == target)
++    {
++        xy_history_from = from;
++        xy_history_to = target;
++        xy_history_direction = direction;
++    }
++    return ret;
++}
++
+ BOOL focus_move( BOOL backwards, FocusState state )
+ {
+-    struct xaml_element *target = find_tab_target( window_input_root(), backwards ), *start;
++    struct xaml_element *target = find_tab_target( window_input_root(), backwards );
+     FocusNavigationDirection direction = backwards ? FocusNavigationDirection_Previous : FocusNavigationDirection_Next;
+-    IInspectable *args;
+     BOOL ret;
+ 
+     if (!target)
+     {
+-        /* NoFocusCandidateFound, from the focused element (or the content) up */
+-        start = focused ? focused : window_input_root();
+-        if (start && element_event_listened( start, L"NoFocusCandidateFound", TRUE ) &&
+-            (args = args_new( L"Windows.UI.Xaml.Input.NoFocusCandidateFoundEventArgs", start )))
+-        {
+-            args_set_int( args, L"Direction", direction );
+-            args_set_int( args, L"InputDevice", focus_device( state ) );
+-            element_event_raise( start, L"NoFocusCandidateFound", args, TRUE );
+-            IInspectable_Release( args );
+-        }
++        raise_no_candidate( direction, state );
+         return FALSE;
+     }
+     move_direction = direction;
+@@ -829,6 +988,13 @@
+     if (!handled && vk >= 0xc3 && vk <= 0xda) handled = gamepad_default( focused, down, vk );   /* VirtualKey.Gamepad* */
+     for (element = start; !handled && element; element = element->parent)
+         if (element->ops->key) handled = element->ops->key( element, down, vk );
++    /* the arrows not used by the focused control move the focus where XYFocusKeyboardNavigation is Enabled */
++    if (!handled && down && vk >= VK_LEFT && vk <= VK_DOWN && element_xy_keyboard_navigation( start ) == 1)
++    {
++        static const FocusNavigationDirection dirs[] = { FocusNavigationDirection_Left, FocusNavigationDirection_Up,
++                                                         FocusNavigationDirection_Right, FocusNavigationDirection_Down };
++        handled = focus_move_xy( dirs[vk - VK_LEFT], FocusState_Keyboard );
++    }
+     IUIElement_Release( &start->IUIElement_iface );
+     return handled;
+ }
+@@ -920,13 +1086,13 @@
+     manager1_GetFocusedElement,
+ };
+ 
+-/* Next and Previous follow the Tab order; Up, Down, Left and Right (XY navigation) are approximated by it too */
++/* Next and Previous follow the Tab order; Up, Down, Left and Right find the nearest element that way */
+ static struct xaml_element *find_direction( FocusNavigationDirection direction )
+ {
+-    BOOL backwards = direction == FocusNavigationDirection_Previous || direction == FocusNavigationDirection_Up ||
+-                     direction == FocusNavigationDirection_Left;
+     if (direction == FocusNavigationDirection_None) return NULL;
+-    return find_tab_target( window_input_root(), backwards );
++    if (direction == FocusNavigationDirection_Next || direction == FocusNavigationDirection_Previous)
++        return find_tab_target( window_input_root(), direction == FocusNavigationDirection_Previous );
++    return find_xy_target( direction );
+ }
+ 
+ DEFINE_IINSPECTABLE( manager2, IFocusManagerStatics2, struct focus_manager, IActivationFactory_iface )
+diff --git a/dlls/windows.ui.xaml/private.h b/dlls/windows.ui.xaml/private.h
+--- a/dlls/windows.ui.xaml/private.h
++++ b/dlls/windows.ui.xaml/private.h
+@@ -751,6 +751,8 @@
+ HRESULT settings_flyout_show_independent( IInspectable *flyout );
+ HRESULT settings_flyout_hide( IInspectable *flyout );
+ BOOL focus_move( BOOL backwards, FocusState state );
++BOOL focus_move_xy( INT32 direction, FocusState state );   /* FocusNavigationDirection Up, Down, Left or Right */
++INT32 element_xy_keyboard_navigation( struct xaml_element *element );   /* element_ext.c */
+ void focus_clear(void);
+ void focus_raise_pending(void);   /* the GotFocus and LostFocus events queued (WM_XAML_FOCUS_EVENTS) */
+ #define WM_XAML_FOCUS_EVENTS (WM_APP + 0x5eb)
+diff --git a/dlls/windows.ui.xaml/gamepad.c b/dlls/windows.ui.xaml/gamepad.c
+--- a/dlls/windows.ui.xaml/gamepad.c
++++ b/dlls/windows.ui.xaml/gamepad.c
+@@ -81,10 +81,16 @@
+ {
+     switch (vk)
+     {
+-    case GP_DPAD_UP: case GP_DPAD_LEFT: case GP_LS_UP: case GP_LS_LEFT:
+-        return is_down && focus_move( TRUE, FocusState_Keyboard );
+-    case GP_DPAD_DOWN: case GP_DPAD_RIGHT: case GP_LS_DOWN: case GP_LS_RIGHT:
+-        return is_down && focus_move( FALSE, FocusState_Keyboard );
++    /* the d-pad and the left stick move the focus to the nearest element that way (XY focus navigation), as on
++     * Windows; the focus visual shows, as for the keyboard */
++    case GP_DPAD_UP: case GP_LS_UP:
++        return is_down && focus_move_xy( FocusNavigationDirection_Up, FocusState_Keyboard );
++    case GP_DPAD_DOWN: case GP_LS_DOWN:
++        return is_down && focus_move_xy( FocusNavigationDirection_Down, FocusState_Keyboard );
++    case GP_DPAD_LEFT: case GP_LS_LEFT:
++        return is_down && focus_move_xy( FocusNavigationDirection_Left, FocusState_Keyboard );
++    case GP_DPAD_RIGHT: case GP_LS_RIGHT:
++        return is_down && focus_move_xy( FocusNavigationDirection_Right, FocusState_Keyboard );
+     case GP_A:
+         return focused && focused->ops->key && focused->ops->key( focused, is_down, VK_SPACE );
+     case GP_B:
+diff --git a/dlls/windows.ui.xaml/element_ext.c b/dlls/windows.ui.xaml/element_ext.c
+--- a/dlls/windows.ui.xaml/element_ext.c
++++ b/dlls/windows.ui.xaml/element_ext.c
+@@ -186,6 +186,14 @@
+ EXT5_ENUM( HighContrastAdjustment, EXT5_HIGH_CONTRAST )
+ EXT5_ENUM( TabFocusNavigation, EXT5_TAB_NAVIGATION )
+ 
++/* XYFocusKeyboardNavigation that applies to the element: its own, or the nearest ancestor's that isn't Auto */
++INT32 element_xy_keyboard_navigation( struct xaml_element *element )
++{
++    for (; element; element = element->parent)
++        if (element->ext5_enum[EXT5_XY_KEYBOARD]) return element->ext5_enum[EXT5_XY_KEYBOARD];
++    return 0;   /* XYFocusKeyboardNavigationMode_Auto: the arrows don't move the focus */
++}
++
+ /* a value from markup or a style for one of the properties kept here, as its number (an enum's value, or a
+  * boolean's 0 or 1); FALSE for a property that isn't kept here */
+ BOOL element_ext_set_markup( struct xaml_element *element, const WCHAR *name, INT32 value )

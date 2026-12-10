@@ -55,6 +55,14 @@
 #define WIDL_using_Windows_UI_Xaml_Media
 #include "windows.ui.xaml.h"
 
+#ifndef VK_GAMEPAD_A
+#define VK_GAMEPAD_A 0xc3
+#define VK_GAMEPAD_DPAD_UP 0xcb
+#define VK_GAMEPAD_DPAD_DOWN 0xcc
+#define VK_GAMEPAD_DPAD_LEFT 0xcd
+#define VK_GAMEPAD_DPAD_RIGHT 0xce
+#endif
+
 static int failures, checks;
 
 #define check(cond, ...) do { checks++; if (!(cond)) { failures++; printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); } \
@@ -110,7 +118,7 @@ static IBrush *solid(BYTE r, BYTE g, BYTE b)
 /* ---- the event log: "PreviewKeyDown(41)@root KeyDown(41)@b1 ..." ---- */
 
 static char event_log[16384];
-static IUIElement *root, *panel_ui, *b1, *b2, *tb;
+static IUIElement *root, *panel_ui, *row_ui, *b1, *b2, *b3, *b4, *tb;
 static int clicks1, clicks2;
 static UINT32 handle_key_at_b1, handle_preview_at_panel, handle_tab_at_root;
 
@@ -148,7 +156,10 @@ static const char *who(IInspectable *sender)
 {
     if (same((IUnknown *)sender, (IUnknown *)b1)) return "b1";
     if (same((IUnknown *)sender, (IUnknown *)b2)) return "b2";
+    if (same((IUnknown *)sender, (IUnknown *)b3)) return "b3";
+    if (same((IUnknown *)sender, (IUnknown *)b4)) return "b4";
     if (same((IUnknown *)sender, (IUnknown *)tb)) return "tb";
+    if (same((IUnknown *)sender, (IUnknown *)row_ui)) return "row";
     if (same((IUnknown *)sender, (IUnknown *)panel_ui)) return "panel";
     if (same((IUnknown *)sender, (IUnknown *)root)) return "root";
     return "?";
@@ -329,6 +340,14 @@ static IInspectable *focused(void)
     return element;
 }
 
+static BOOL is_focused(IUIElement *ui)
+{
+    IInspectable *element = focused();
+    BOOL ret = same((IUnknown *)element, (IUnknown *)ui);
+    if (element) IInspectable_Release(element);
+    return ret;
+}
+
 static void focus(IUIElement *ui)
 {
     IControl *control;
@@ -459,6 +478,76 @@ static void run_tests(void)
     WindowsDeleteString(text);
     ITextBox_Release(text_box);
     check(at("Char(h)@tb") >= 0, "CharacterReceived on the TextBox");
+
+    /* a controller's d-pad moves the focus to the nearest element that way (XY navigation) */
+    focus(b1);
+    press(VK_GAMEPAD_DPAD_DOWN);
+    check(is_focused(b2), "d-pad Down: b1 to b2");
+    press(VK_GAMEPAD_DPAD_DOWN);
+    check(is_focused(tb), "d-pad Down: b2 to the TextBox");
+    press(VK_GAMEPAD_DPAD_DOWN);
+    check(is_focused(b3), "d-pad Down: the TextBox to b3, below it on the left");
+    press(VK_GAMEPAD_DPAD_RIGHT);
+    check(is_focused(b4), "d-pad Right: b3 to b4 beside it");
+    press(VK_GAMEPAD_DPAD_RIGHT);
+    check(is_focused(b4), "d-pad Right with nothing that way leaves it on b4");
+    press(VK_GAMEPAD_DPAD_LEFT);
+    check(is_focused(b3), "d-pad Left: back to b3");
+    press(VK_GAMEPAD_DPAD_UP);
+    check(is_focused(tb), "d-pad Up: b3 to the TextBox");
+    focus(b4);
+    press(VK_GAMEPAD_DPAD_UP);
+    check(is_focused(tb), "d-pad Up: b4 to the TextBox");
+    press(VK_GAMEPAD_DPAD_DOWN);
+    check(is_focused(b4), "and Down goes back to b4, where it came from");
+    clicks1 = 0;
+    focus(b1);
+    press(VK_GAMEPAD_A);
+    check(clicks1 == 1, "the A button clicks the focused button (%d)", clicks1);
+    {
+        IInspectable *el = focused();
+        IControl *control;
+        FocusState state = 0;
+        if (el && SUCCEEDED(IInspectable_QueryInterface(el, &IID_IControl, (void **)&control)))
+        {
+            press(VK_GAMEPAD_DPAD_DOWN);
+            IControl_Release(control);
+            IUIElement_QueryInterface(b2, &IID_IControl, (void **)&control);
+            IControl_get_FocusState(control, &state);
+            IControl_Release(control);
+        }
+        if (el) IInspectable_Release(el);
+        check(state == FocusState_Keyboard, "focus moved by the d-pad is in the Keyboard state (%d)", state);
+    }
+
+    /* FocusManager.TryMoveFocus in a direction */
+    {
+        IFocusManagerStatics2 *statics = get_factory(L"Windows.UI.Xaml.Input.FocusManager", &IID_IFocusManagerStatics2);
+        boolean moved = FALSE;
+        focus(b3);
+        IFocusManagerStatics2_TryMoveFocus(statics, FocusNavigationDirection_Right, &moved);
+        pump(100);
+        check(moved && is_focused(b4), "TryMoveFocus(Right) moves from b3 to b4 (%d)", moved);
+        IFocusManagerStatics2_TryMoveFocus(statics, FocusNavigationDirection_Up, &moved);
+        pump(100);
+        check(moved && is_focused(tb), "TryMoveFocus(Up) moves from b4 to the TextBox above (%d)", moved);
+        IFocusManagerStatics2_Release(statics);
+    }
+
+    /* the arrow keys move it too where XYFocusKeyboardNavigation is Enabled */
+    {
+        IUIElement5 *ui5;
+        IUIElement_QueryInterface(root, &IID_IUIElement5, (void **)&ui5);
+        IUIElement5_put_XYFocusKeyboardNavigation(ui5, XYFocusKeyboardNavigationMode_Enabled);
+        focus(b1);
+        press(VK_DOWN);
+        check(is_focused(b2), "with XYFocusKeyboardNavigation Enabled, Down moves b1 to b2");
+        IUIElement5_put_XYFocusKeyboardNavigation(ui5, XYFocusKeyboardNavigationMode_Disabled);
+        press(VK_DOWN);
+        check(is_focused(b2), "and Disabled, it doesn't");
+        IUIElement5_put_XYFocusKeyboardNavigation(ui5, XYFocusKeyboardNavigationMode_Auto);
+        IUIElement5_Release(ui5);
+    }
 }
 
 static void CALLBACK start_tests(HWND unused, UINT msg, UINT_PTR id, DWORD time)
@@ -526,6 +615,24 @@ static void build_tree(IWindow *window)
     IVector_UIElement_Append(children, b1);
     IVector_UIElement_Append(children, b2);
     IVector_UIElement_Append(children, tb);
+    {
+        IStackPanel *row = activate(L"Windows.UI.Xaml.Controls.StackPanel", &IID_IStackPanel);
+        IPanel *row_panel;
+        IVector_UIElement *row_children;
+
+        IStackPanel_put_Orientation(row, Orientation_Horizontal);
+        IStackPanel_QueryInterface(row, &IID_IUIElement, (void **)&row_ui);
+        IVector_UIElement_Append(children, row_ui);
+        b3 = button(L"Three");
+        b4 = button(L"Four");
+        IStackPanel_QueryInterface(row, &IID_IPanel, (void **)&row_panel);
+        IPanel_get_Children(row_panel, &row_children);
+        IVector_UIElement_Append(row_children, b3);
+        IVector_UIElement_Append(row_children, b4);
+        IVector_UIElement_Release(row_children);
+        IPanel_Release(row_panel);
+        IStackPanel_Release(row);
+    }
     IVector_UIElement_Release(children);
     IPanel_Release(panel);
     listen_to(root);
@@ -533,6 +640,8 @@ static void build_tree(IWindow *window)
     listen_to(b1);
     listen_to(b2);
     listen_to(tb);
+    listen_to(b3);
+    listen_to(b4);
     IWindow_put_Content(window, root);
     IStackPanel_Release(stack);
     IGrid_Release(grid);
