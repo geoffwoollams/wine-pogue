@@ -1,0 +1,204 @@
+Subject: d2d1: Run the compositor's Direct3D drawing (private method 15) and submit drawing on shared textures.
+
+The Windows App Runtime's compositor (dwmcorei) draws its sprites, text among them, by handing the device
+context an object through private method 15: Windows calls the object's method 3 with Direct2D's target,
+viewport and clip bound on the device's immediate context, and lets it go once the batch is done. Run it the
+same way, with the target bound, and release it at EndDraw/Flush.
+
+XAML draws its text and masks into a texture shared with the compositor's device, ending each piece with
+private method 9 rather than EndDraw: submit what was drawn on a shared target then and at EndDraw/Flush,
+so the other device sees it.
+
+diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -314,6 +314,20 @@
+     return S_OK;
+ }
+ 
++/* What was drawn on a texture shared with another device is submitted, as Windows does, so that
++ * device sees it (the Windows App Runtime draws its text into such a texture for its compositor). */
++static void d2d_device_context_flush_shared(struct d2d_device_context *context)
++{
++    ID3D11DeviceContext1 *d3d_context;
++
++    if (!context->flush_shared)
++        return;
++    context->flush_shared = FALSE;
++    ID3D11Device1_GetImmediateContext1(context->d3d_device, &d3d_context);
++    ID3D11DeviceContext1_Flush(d3d_context);
++    ID3D11DeviceContext1_Release(d3d_context);
++}
++
+ /* Sets the target, and limits drawing to an update rectangle of it (in pixels) until it is called again
+  * without one: DirectComposition draws each piece of an atlas this way, Clear() included. */
+ static HRESULT STDMETHODCALLTYPE d2d_device_context_private_method9(IUnknown *iface, ID2D1Image *image,
+@@ -329,6 +343,8 @@
+         d2d_clip_stack_pop(&context->clip_stack);
+         context->private_clip = FALSE;
+     }
++    if (!update_rect)
++        d2d_device_context_flush_shared(context);
+     ID2D1DeviceContext6_SetTarget(&context->ID2D1DeviceContext6_iface, image);
+     if (update_rect)
+     {
+@@ -398,9 +414,76 @@
+     return S_OK;
+ }
+ 
+-static HRESULT STDMETHODCALLTYPE d2d_device_context_private_method15(IUnknown *iface)
++/* Direct3D drawing at this point: Windows records the object in its batch and, as the batch runs, calls
++ * its method 3 with Direct2D's target, viewport and clip bound on the device's immediate context; the
++ * object draws what its owner queued (DirectComposition's compositor draws its sprites, text among them,
++ * this way) and is let go once the batch is done. We draw as we go: it is called now, and let go when
++ * the drawing is flushed. */
++static void d2d_device_context_release_callbacks(struct d2d_device_context *context)
+ {
+-    FIXME("iface %p: private method 15.\n", iface);
++    size_t i, count = context->callback_count;
++
++    context->callback_count = 0;
++    for (i = 0; i < count; ++i)
++        IUnknown_Release(context->callbacks[i]);
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_device_context_private_method15(IUnknown *iface, IUnknown *callback)
++{
++    struct d2d_device_context *context = impl_from_private(iface);
++    HRESULT (STDMETHODCALLTYPE *execute)(IUnknown *callback, void *unknown1, void *unknown2);
++    ID3D11DeviceContext1 *d3d_context;
++    D3D11_RECT scissor;
++    D3D11_VIEWPORT vp;
++    HRESULT hr;
++
++    TRACE("iface %p, callback %p.\n", iface, callback);
++
++    if (!callback) return S_OK;
++    if (!d2d_array_reserve((void **)&context->callbacks, &context->callbacks_size,
++            context->callback_count + 1, sizeof(*context->callbacks)))
++        return E_OUTOFMEMORY;
++    IUnknown_AddRef(callback);
++    context->callbacks[context->callback_count++] = callback;
++
++    if (context->target.type != D2D_TARGET_BITMAP || !context->target.bitmap->rtv)
++    {
++        FIXME("No bitmap target to draw on.\n");
++        return S_OK;
++    }
++
++    vp.TopLeftX = 0.0f;
++    vp.TopLeftY = 0.0f;
++    vp.Width = context->pixel_size.width;
++    vp.Height = context->pixel_size.height;
++    vp.MinDepth = 0.0f;
++    vp.MaxDepth = 1.0f;
++    scissor.left = 0;
++    scissor.top = 0;
++    scissor.right = context->pixel_size.width;
++    scissor.bottom = context->pixel_size.height;
++    if (context->clip_stack.count)
++    {
++        const D2D1_RECT_F *clip = &context->clip_stack.stack[context->clip_stack.count - 1];
++
++        scissor.left = max((LONG)ceilf(clip->left - 0.5f), 0);
++        scissor.top = max((LONG)ceilf(clip->top - 0.5f), 0);
++        scissor.right = min((LONG)ceilf(clip->right - 0.5f), (LONG)context->pixel_size.width);
++        scissor.bottom = min((LONG)ceilf(clip->bottom - 0.5f), (LONG)context->pixel_size.height);
++        scissor.right = max(scissor.right, scissor.left);
++        scissor.bottom = max(scissor.bottom, scissor.top);
++    }
++
++    if (context->cs) EnterCriticalSection(context->cs);
++    ID3D11Device1_GetImmediateContext1(context->d3d_device, &d3d_context);
++    ID3D11DeviceContext1_OMSetRenderTargets(d3d_context, 1, &context->target.bitmap->rtv, NULL);
++    ID3D11DeviceContext1_RSSetViewports(d3d_context, 1, &vp);
++    ID3D11DeviceContext1_RSSetScissorRects(d3d_context, 1, &scissor);
++    execute = ((void **)callback->lpVtbl)[3];
++    if (FAILED(hr = execute(callback, NULL, NULL)))
++        WARN("Callback %p failed, hr %#lx.\n", callback, hr);
++    ID3D11DeviceContext1_Release(d3d_context);
++    if (context->cs) LeaveCriticalSection(context->cs);
+     return S_OK;
+ }
+ 
+@@ -576,6 +659,8 @@
+             IUnknown_Release(context->target.object);
+         for (i = 0; i < ARRAY_SIZE(context->private_targets); ++i)
+             if (context->private_targets[i]) ID2D1Image_Release(context->private_targets[i]);
++        d2d_device_context_release_callbacks(context);
++        free(context->callbacks);
+         ID3D11Device1_Release(context->d3d_device);
+         ID2D1Factory_Release(context->factory);
+         ID2D1Device6_Release(&context->device->ID2D1Device6_iface);
+@@ -2159,6 +2244,9 @@
+ 
+     FIXME("iface %p, tag1 %p, tag2 %p stub!\n", iface, tag1, tag2);
+ 
++    d2d_device_context_release_callbacks(context);
++    d2d_device_context_flush_shared(context);
++
+     if (context->ops && context->ops->device_context_present)
+         context->ops->device_context_present(context->outer_unknown);
+ 
+@@ -2378,6 +2466,9 @@
+     if (tag2)
+         *tag2 = context->error.tag2;
+ 
++    d2d_device_context_release_callbacks(context);
++    d2d_device_context_flush_shared(context);
++
+     if (context->ops && context->ops->device_context_present)
+     {
+         if (FAILED(hr = context->ops->device_context_present(context->outer_unknown)))
+@@ -2890,6 +2981,8 @@
+         context->target.bitmap = bitmap_impl;
+         context->target.object = target;
+         context->target.type = D2D_TARGET_BITMAP;
++        if (d2d_bitmap_is_shared(bitmap_impl))
++            context->flush_shared = TRUE;
+ 
+         memset(&blend_desc, 0, sizeof(blend_desc));
+         blend_desc.IndependentBlendEnable = FALSE;
+diff --git a/dlls/d2d1/d2d1_private.h b/dlls/d2d1/d2d1_private.h
+--- a/dlls/d2d1/d2d1_private.h
++++ b/dlls/d2d1/d2d1_private.h
+@@ -179,6 +179,9 @@
+     IUnknown private_iface;
+     BOOL private_clip;
+     ID2D1Image *private_targets[8];    /* the targets before private method 7 */
++    IUnknown **callbacks;              /* private method 15's, released as the drawing is flushed */
++    size_t callbacks_size, callback_count;
++    BOOL flush_shared;                 /* a target shared with other devices was drawn on */
+     unsigned int private_target_depth;
+     LONG refcount;
+ 
+@@ -463,6 +466,7 @@
+ HRESULT d2d_bitmap_create_from_wic_bitmap(struct d2d_device_context *context, IWICBitmapSource *bitmap_source,
+         const D2D1_BITMAP_PROPERTIES1 *desc, struct d2d_bitmap **bitmap);
+ unsigned int d2d_get_bitmap_options_for_surface(IDXGISurface *surface);
++BOOL d2d_bitmap_is_shared(const struct d2d_bitmap *bitmap);
+ struct d2d_bitmap *unsafe_impl_from_ID2D1Bitmap(ID2D1Bitmap *iface);
+ 
+ struct d2d_sprite
+diff --git a/dlls/d2d1/bitmap.c b/dlls/d2d1/bitmap.c
+--- a/dlls/d2d1/bitmap.c
++++ b/dlls/d2d1/bitmap.c
+@@ -820,3 +820,18 @@
+     assert(iface->lpVtbl == (ID2D1BitmapVtbl *)&d2d_bitmap_vtbl);
+     return CONTAINING_RECORD(iface, struct d2d_bitmap, ID2D1Bitmap1_iface);
+ }
++
++/* Whether the bitmap's texture is shared with other devices. */
++BOOL d2d_bitmap_is_shared(const struct d2d_bitmap *bitmap)
++{
++    D3D11_TEXTURE2D_DESC desc;
++    ID3D11Texture2D *texture;
++
++    if (!bitmap->resource || FAILED(ID3D11Resource_QueryInterface(bitmap->resource,
++            &IID_ID3D11Texture2D, (void **)&texture)))
++        return FALSE;
++    ID3D11Texture2D_GetDesc(texture, &desc);
++    ID3D11Texture2D_Release(texture);
++    return !!(desc.MiscFlags & (D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE
++            | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX));
++}
