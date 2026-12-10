@@ -191,6 +191,26 @@ class App : Application
                 return line == Guid.Empty && found == 0 && completed == 1 &&
                        watcher.Status == Windows.ApplicationModel.Calls.PhoneLineWatcherStatus.EnumerationCompleted;
             });
+            Check("Radio: the computer's radios (Wi-Fi, Bluetooth, ...)", () =>
+            {
+                var access = Windows.Devices.Radios.Radio.RequestAccessAsync().AsTask().Result;
+                var radios = Windows.Devices.Radios.Radio.GetRadiosAsync().AsTask().Result;
+                bool ok = access == Windows.Devices.Radios.RadioAccessStatus.Allowed &&
+                          Windows.Devices.Radios.Radio.GetDeviceSelector().Length > 0;
+                foreach (var radio in radios)
+                {
+                    // asks for the state it already has: never switches the tester's radios
+                    var state = radio.State;
+                    var set = state == Windows.Devices.Radios.RadioState.Disabled ? access
+                              : radio.SetStateAsync(state).AsTask().Result;
+                    Info(radio.Name + " (" + radio.Kind + "): " + state + ", set to the same: " + set);
+                    ok &= radio.Kind != Windows.Devices.Radios.RadioKind.Other &&
+                          state != Windows.Devices.Radios.RadioState.Unknown &&
+                          set == Windows.Devices.Radios.RadioAccessStatus.Allowed;
+                }
+                Info(radios.Count + " radio(s)");
+                return ok;
+            });
             Check("PhoneCallHistoryStore: empty history", () =>
             {
                 var history = Windows.ApplicationModel.Calls.PhoneCallHistoryManager.RequestStoreAsync(
