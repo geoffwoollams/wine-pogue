@@ -2057,7 +2057,9 @@ static void check_scroll_focus(struct main_page *page)
     check(result, "Button.Focus(Programmatic) succeeds");
     IControl_get_FocusState(control, &state);
     check(state == FocusState_Programmatic, "and its FocusState is Programmatic (%d)", state);
-    check(got_focus == 1, "and GotFocus is raised (%d)", got_focus);
+    check(got_focus == 0, "GotFocus is not raised inside Focus(), as on Windows (%d)", got_focus);
+    pump(100);
+    check(got_focus == 1, "but a moment later (%d)", got_focus);
     focused = NULL;
     IFocusManagerStatics_GetFocusedElement(focus_manager, &focused);
     check(focused == first, "FocusManager.GetFocusedElement is that button (%p, %p)", focused, first);

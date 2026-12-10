@@ -364,9 +364,8 @@ static void run_tests(void)
         check(in_order(bubble, 3), "GotFocus bubbles from b1 to its panel and the root");
         check(in_order(bubble2, 3), "GettingFocus bubbles too");
     }
-    /* Windows raises GotFocus and LostFocus after Focus() returns; ours are raised inside it (not checked yet) */
-    printf("note: GotFocus %s Focus() returns\n", at("GotFocus@b1") > at("returned") ? "after" : "before");
-    check(at("GettingFocus@b1") < at("returned"), "GettingFocus is raised inside Focus()");
+    check(at("GettingFocus@b1") < at("returned") && at("returned") < at("LostFocus@b2") &&
+          at("returned") < at("GotFocus@b1"), "GettingFocus is raised inside Focus(), LostFocus and GotFocus after it returns");
     element = focused();
     check(same((IUnknown *)element, (IUnknown *)b1), "FocusManager.GetFocusedElement is b1");
     if (element) IInspectable_Release(element);
