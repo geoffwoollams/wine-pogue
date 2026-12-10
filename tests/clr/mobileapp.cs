@@ -93,6 +93,16 @@ class App : Application
                        props["OSVersionFull"].Split('.').Length == 4 && props["FlightRing"] == "Retail" &&
                        props["App"] == "WinePogue.ClrTestMobile10" && !props.ContainsKey("NoSuchThing");
             });
+            Check("SystemIdentification: a stable 32-byte ID for the publisher", () =>
+            {
+                var a = Windows.System.Profile.SystemIdentification.GetSystemIdForPublisher();
+                var b = Windows.System.Profile.SystemIdentification.GetSystemIdForPublisher();
+                string hex(Windows.Storage.Streams.IBuffer buf) =>
+                    BitConverter.ToString(System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeBufferExtensions.ToArray(buf));
+                Info("source " + a.Source + ", id " + hex(a.Id).Substring(0, 23) + "...");
+                return a.Id.Length == 32 && hex(a.Id) == hex(b.Id) && hex(a.Id) != new string('0', 2) &&
+                       a.Source == Windows.System.Profile.SystemIdentificationSource.Registry;
+            });
             // what apps look for to tell a phone from a PC (the Windows 10 Mobile Extension SDK)
             Check("Mobile Extension SDK contracts and types present", () =>
             {

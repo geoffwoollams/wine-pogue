@@ -1,0 +1,176 @@
+Subject: windows.system.profile.systemid: A real system ID per publisher, and GetSystemIdForUser
+
+GetSystemIdForPublisher gave every app an empty ID with source None, and GetSystemIdForUser was a stub. Apps use the
+ID as a stable device identifier (licences, remembered sign-ins, analytics). It is now 32 bytes: a SHA-256 of the
+registry's machine GUID (made once if missing) and the app's publisher ID, so every app of one publisher sees the same
+ID on this machine and other publishers a different one; GetSystemIdForUser mixes in the user's account. The source
+is Registry, as on a PC without a TPM or UEFI ID.
+diff --git a/dlls/windows.system.profile.systemid/main.c b/dlls/windows.system.profile.systemid/main.c
+--- a/dlls/windows.system.profile.systemid/main.c
++++ b/dlls/windows.system.profile.systemid/main.c
+@@ -231,40 +231,88 @@
+ 
+ DEFINE_IINSPECTABLE( system_id_statics, ISystemIdentificationStatics, struct system_id_statics, IActivationFactory_iface )
+ 
+-static HRESULT get_system_id( IBuffer **system_id, SystemIdentificationSource *system_id_source )
++/* the machine's own GUID (HKLM\Software\Microsoft\Cryptography\MachineGuid, made once if missing, as Windows'
++ * setup does) */
++static void machine_guid( WCHAR *guid, DWORD size )
++{
++    DWORD len = size * sizeof(WCHAR);
++    HKEY key;
++
++    guid[0] = 0;
++    if (RegCreateKeyExW( HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Cryptography", 0, NULL, 0,
++                         KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY, NULL, &key, NULL )) return;
++    if (RegQueryValueExW( key, L"MachineGuid", NULL, NULL, (BYTE *)guid, &len ) || !guid[0])
++    {
++        BYTE b[16];
++        BCryptGenRandom( NULL, b, sizeof(b), BCRYPT_USE_SYSTEM_PREFERRED_RNG );
++        b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
++        swprintf( guid, size, L"%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
++                  b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15] );
++        RegSetValueExW( key, L"MachineGuid", 0, REG_SZ, (BYTE *)guid, (wcslen( guid ) + 1) * sizeof(WCHAR) );
++    }
++    RegCloseKey( key );
++}
++
++/* The ID: 32 bytes, the same for every app of a publisher on this machine (and user, when one is given), different
++ * for other publishers; from the registry's machine GUID, as Windows' IDs are on a PC without a TPM or UEFI ID. */
++static HRESULT get_system_id( IInspectable *user, IBuffer **system_id, SystemIdentificationSource *system_id_source )
+ {
+     static const WCHAR *buffer_statics_name = L"Windows.Storage.Streams.Buffer";
+     IBufferFactory *buffer_factory = NULL;
+     IActivationFactory *factory = NULL;
++    IBufferByteAccess *access = NULL;
++    WCHAR seed[512], family[256], guid[64], *publisher;
++    UINT32 len = ARRAY_SIZE(family);
++    BYTE hash[32], *bytes;
+     HSTRING str = NULL;
+-    HRESULT hr = WindowsCreateString( buffer_statics_name, wcslen( buffer_statics_name ), &str );
++    HRESULT hr;
+ 
+-    FIXME( "returning empty ID.\n" );
++    *system_id = NULL;
++    machine_guid( guid, ARRAY_SIZE(guid) );
++    /* the publisher ID: the part of the package family name after '_' (none for an app without a package) */
++    if (GetCurrentPackageFamilyName( &len, family ) || !(publisher = wcschr( family, '_' ))) publisher = (WCHAR *)L"";
++    else publisher++;
++    swprintf( seed, ARRAY_SIZE(seed), L"wine-pogue system id|%s|%s|%s", guid, publisher, user ? L"user" : L"" );
++    if (user)   /* a user's own ID: the account it stands for */
++    {
++        WCHAR name[128];
++        DWORD size = ARRAY_SIZE(name);
++        if (GetUserNameW( name, &size )) wcscat( seed, name );
++    }
++    if (BCryptHash( BCRYPT_SHA256_ALG_HANDLE, NULL, 0, (BYTE *)seed, wcslen( seed ) * sizeof(WCHAR), hash, sizeof(hash) ))
++        return E_FAIL;
+ 
++    hr = WindowsCreateString( buffer_statics_name, wcslen( buffer_statics_name ), &str );
+     if (SUCCEEDED(hr)) hr = RoGetActivationFactory( str, &IID_IActivationFactory, (void **)&factory );
+     if (SUCCEEDED(hr)) hr = IActivationFactory_QueryInterface( factory, &IID_IBufferFactory, (void **)&buffer_factory );
+-    if (SUCCEEDED(hr)) hr = IBufferFactory_Create( buffer_factory, 0, system_id );
+-    if (SUCCEEDED(hr)) *system_id_source = SystemIdentificationSource_None;
++    if (SUCCEEDED(hr)) hr = IBufferFactory_Create( buffer_factory, sizeof(hash), system_id );
++    if (SUCCEEDED(hr) && SUCCEEDED(hr = IBuffer_QueryInterface( *system_id, &IID_IBufferByteAccess, (void **)&access )) &&
++        SUCCEEDED(hr = IBufferByteAccess_Buffer( access, &bytes )))
++    {
++        memcpy( bytes, hash, sizeof(hash) );
++        hr = IBuffer_put_Length( *system_id, sizeof(hash) );
++    }
++    if (SUCCEEDED(hr)) *system_id_source = SystemIdentificationSource_Registry;
++    else if (*system_id) { IBuffer_Release( *system_id ); *system_id = NULL; }
+ 
++    if (access) IBufferByteAccess_Release( access );
+     if (buffer_factory) IBufferFactory_Release( buffer_factory );
+     if (factory) IActivationFactory_Release( factory );
+     WindowsDeleteString( str );
+     return hr;
+ }
+ 
+-static HRESULT WINAPI system_id_statics_GetSystemIdForPublisher( ISystemIdentificationStatics *iface, ISystemIdentificationInfo **result )
++static HRESULT system_id_create( IInspectable *user, ISystemIdentificationInfo **result )
+ {
+     struct system_identification_info *impl;
+     HRESULT hr;
+ 
+-    FIXME( "iface %p, result %p semi-stub!\n", iface, result );
+-
+     if (!result) return E_INVALIDARG;
+     if (!(impl = calloc( 1, sizeof( *impl ) ))) return E_OUTOFMEMORY;
+ 
+     impl->ISystemIdentificationInfo_iface.lpVtbl = &system_identification_info_vtbl;
+     impl->ref = 1;
+-    if (FAILED(hr = get_system_id( &impl->system_id, &impl->system_id_source )))
++    if (FAILED(hr = get_system_id( user, &impl->system_id, &impl->system_id_source )))
+     {
+         free( impl );
+         return hr;
+@@ -275,10 +323,17 @@
+     return S_OK;
+ }
+ 
++static HRESULT WINAPI system_id_statics_GetSystemIdForPublisher( ISystemIdentificationStatics *iface, ISystemIdentificationInfo **result )
++{
++    TRACE( "iface %p, result %p.\n", iface, result );
++    return system_id_create( NULL, result );
++}
++
+ static HRESULT WINAPI system_id_statics_GetSystemIdForUser( ISystemIdentificationStatics *iface, __x_ABI_CWindows_CSystem_CIUser *user, ISystemIdentificationInfo **result )
+ {
+-    FIXME( "iface %p, user %p, result %p stub!\n", iface, user, result );
+-    return E_NOTIMPL;
++    TRACE( "iface %p, user %p, result %p.\n", iface, user, result );
++    if (!user) return system_id_create( NULL, result );   /* null: the publisher's ID, as on Windows */
++    return system_id_create( (IInspectable *)user, result );
+ }
+ 
+ static const struct ISystemIdentificationStaticsVtbl system_id_statics_vtbl =
+diff --git a/dlls/windows.system.profile.systemid/Makefile.in b/dlls/windows.system.profile.systemid/Makefile.in
+--- a/dlls/windows.system.profile.systemid/Makefile.in
++++ b/dlls/windows.system.profile.systemid/Makefile.in
+@@ -1,5 +1,5 @@
+ MODULE  = windows.system.profile.systemid.dll
+-IMPORTS = combase
++IMPORTS = combase advapi32 bcrypt kernelbase
+ 
+ SOURCES = \
+ 	classes.idl \
+diff --git a/dlls/windows.system.profile.systemid/private.h b/dlls/windows.system.profile.systemid/private.h
+--- a/dlls/windows.system.profile.systemid/private.h
++++ b/dlls/windows.system.profile.systemid/private.h
+@@ -29,11 +29,15 @@
+ #include "roapi.h"
+ 
+ #include "wine/debug.h"
++#include "winreg.h"
++#include "bcrypt.h"
++#include "appmodel.h"
+ 
+ #define WIDL_using_Windows_System_Profile
+ #define WIDL_using_Windows_Storage_Streams
+ #include "windows.system.profile.h"
+ #include "windows.storage.streams.h"
++#include "robuffer.h"
+ 
+ #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
+     static inline impl_type *impl_from( iface_type *iface )                                        \
+diff --git a/dlls/windows.system.profile.systemid/tests/systemid.c b/dlls/windows.system.profile.systemid/tests/systemid.c
+--- a/dlls/windows.system.profile.systemid/tests/systemid.c
++++ b/dlls/windows.system.profile.systemid/tests/systemid.c
+@@ -107,7 +107,6 @@
+ 
+     hr = IBuffer_get_Capacity( system_id_buffer, &capacity );
+     ok( hr == S_OK, "got hr %#lx.\n", hr );
+-    todo_wine
+     ok( capacity != 0, "got 0 capacity.\n" );
+     hr = IBuffer_QueryInterface( system_id_buffer, &IID_IBufferByteAccess, (void **)&byte_access );
+     ok( hr == S_OK, "got hr %#lx.\n", hr );
+@@ -126,7 +125,6 @@
+             }
+         }
+ 
+-        todo_wine
+         ok( !empty_id, "got empty system_id.\n" );
+     }
+     ref = IBufferByteAccess_Release( byte_access );
