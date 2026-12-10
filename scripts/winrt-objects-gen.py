@@ -35,8 +35,31 @@ _BU = 'gen_Windows_Networking_BackgroundTransfer_BackgroundUploader_'
 EXTRA_VALUES = {
     'Windows.Networking.BackgroundTransfer.BackgroundDownloader': ['STR'],   # the request headers
     'Windows.Networking.BackgroundTransfer.BackgroundUploader': ['STR'],
+    'Windows.ApplicationModel.Background.BackgroundTaskBuilder': ['OBJ'],   # the trigger
 }
+_BTB = 'gen_Windows_ApplicationModel_Background_BackgroundTaskBuilder_'
 BODIES = {
+    # the builder's TaskEntryPoint (0), Name (1), TaskGroup (4) and trigger (6, of EXTRA_VALUES) make the registration
+    _BTB + 'IBackgroundTaskBuilder_SetTrigger':
+        '    if (!p_trigger) return E_INVALIDARG;\n'
+        '    IInspectable_AddRef( p_trigger );\n'
+        '    if (GEN_OBJECT( iface )->values[6].object) IInspectable_Release( GEN_OBJECT( iface )->values[6].object );\n'
+        '    GEN_OBJECT( iface )->values[6].object = p_trigger;\n'
+        '    return S_OK;\n',
+    # conditions only matter when the task runs, and no task runs
+    _BTB + 'IBackgroundTaskBuilder_AddCondition':
+        '    return p_condition ? S_OK : E_INVALIDARG;\n',
+    _BTB + 'IBackgroundTaskBuilder_Register':
+        '    return background_task_register( GEN_OBJECT( iface )->values[1].string, GEN_OBJECT( iface )->values[0].string,\n'
+        '                                     GEN_OBJECT( iface )->values[6].object, GEN_OBJECT( iface )->values[4].object, result );\n',
+    _BTB + 'IBackgroundTaskBuilder6_Register':
+        '    return background_task_register( p_taskName, GEN_OBJECT( iface )->values[0].string,\n'
+        '                                     GEN_OBJECT( iface )->values[6].object, GEN_OBJECT( iface )->values[4].object, result );\n',
+    # a COM entry point instead of a class name: like the class name, only of use when the task runs
+    _BTB + 'IBackgroundTaskBuilder5_SetTaskEntryPointClsid':
+        '    return S_OK;\n',
+    'gen_Windows_ApplicationModel_Background_BackgroundTaskRegistrationGroup_IBackgroundTaskRegistrationGroup_get_AllTasks':
+        '    return background_group_tasks( GEN_OBJECT( iface )->values[0].string, result );\n',
     'gen_Windows_ApplicationModel_UserActivities_UserActivity_IUserActivity_SaveAsync':
         '    return user_activity_save( iface, result );\n',
     'gen_Windows_ApplicationModel_UserActivities_UserActivity_IUserActivity_CreateSession':
@@ -451,6 +474,10 @@ class ObjGen(xgen.Gen):
                                 continue
                             kind = None
                         else: kind = None
+                    if kind is None and BODIES.get(fn):   # a property of our own making
+                        class_bodies.append('%s\n{\n    TRACE( "iface %%p\\n", iface );\n%s}\n' % (sig, BODIES[fn]))
+                        real += 1
+                        continue
                     if kind is None:
                         class_bodies.append(stub)
                         stubs += 1
@@ -589,6 +616,8 @@ extern HRESULT background_upload_create( IInspectable *uri, IInspectable *file, 
                                          IInspectable **result );
 extern HRESULT background_header_set( HSTRING *list, HSTRING name, HSTRING value );
 extern HRESULT background_current_downloads( IInspectable **result );
+extern HRESULT background_task_register( HSTRING name, HSTRING entry_point, IInspectable *trigger, IInspectable *group, IInspectable **result );   /* background.c */
+extern HRESULT background_group_tasks( HSTRING group, IInspectable **result );
 extern HRESULT secondary_tiles_none( IInspectable **result );   /* launcher.c */
 extern HRESULT camera_capture_file( void *iface, INT32 mode, IInspectable **result );   /* camera_capture_ui.c */
 extern HRESULT user_activity_save( void *iface, IInspectable **result );   /* user_activity.c */
