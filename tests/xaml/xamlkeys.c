@@ -591,6 +591,68 @@ static void test_scroll_anchor(void)
     IScrollAnchorProvider_Release(provider);
 }
 
+/* EffectiveViewportChanged: after a layout, the visible part of the ScrollViewers around the element in its own
+ * coordinates, again whenever that changes */
+static int viewport_calls;
+static Rect viewport_last;
+static double viewport_distance_y;
+
+static HRESULT WINAPI viewport_QueryInterface(void *iface, REFIID iid, void **out) { *out = iface; return S_OK; }
+static ULONG WINAPI viewport_AddRef(void *iface) { return 2; }
+static ULONG WINAPI viewport_Release(void *iface) { return 1; }
+static HRESULT WINAPI viewport_Invoke(void *iface, IInspectable *sender, IEffectiveViewportChangedEventArgs *args)
+{
+    viewport_calls++;
+    IEffectiveViewportChangedEventArgs_get_EffectiveViewport(args, &viewport_last);
+    IEffectiveViewportChangedEventArgs_get_BringIntoViewDistanceY(args, &viewport_distance_y);
+    return S_OK;
+}
+static const void *viewport_vtbl[] = { viewport_QueryInterface, viewport_AddRef, viewport_Release, viewport_Invoke };
+static struct { const void *vtbl; } viewport_handler = { viewport_vtbl };
+
+static void test_effective_viewport(void)
+{
+    IFrameworkElement7 *fe7 = NULL;
+    EventRegistrationToken token;
+    int calls;
+
+    if (!anchor_sv) return;
+    IFrameworkElement_QueryInterface(anchor_items[5], &IID_IFrameworkElement7, (void **)&fe7);
+    check(fe7 != NULL, "a Border has IFrameworkElement7");
+    if (!fe7) return;
+    IScrollViewer_ScrollToVerticalOffset(anchor_sv, 0);
+    IUIElement_UpdateLayout(root);
+    pump(150);
+    IFrameworkElement7_add_EffectiveViewportChanged(fe7, (void *)&viewport_handler, &token);
+    IUIElement_UpdateLayout(root);
+    pump(150);
+    printf("viewport %d: %g,%g %gx%g, distance %g\n", viewport_calls, viewport_last.X, viewport_last.Y,
+           viewport_last.Width, viewport_last.Height, viewport_distance_y);
+    check(viewport_calls == 1, "EffectiveViewportChanged raised once after the handler is added (%d)", viewport_calls);
+    check(viewport_last.Y == -280 && viewport_last.Height == 120 && viewport_last.Width == 200,
+          "the ScrollViewer's view, 280 above the sixth item (%g,%g %gx%g)", viewport_last.X, viewport_last.Y,
+          viewport_last.Width, viewport_last.Height);
+    check(viewport_distance_y == 210, "which is 210 from being in view (%g)", viewport_distance_y);
+    calls = viewport_calls;
+    IUIElement_UpdateLayout(root);
+    pump(150);
+    check(viewport_calls == calls, "not raised again while nothing changes (%d)", viewport_calls);
+    IScrollViewer_ScrollToVerticalOffset(anchor_sv, 200);
+    pump(200);
+    IUIElement_UpdateLayout(root);
+    pump(150);
+    check(viewport_calls == calls + 1 && viewport_last.Y == -80, "scrolling 200 down raises it with the view 80 above (%d, %g)",
+          viewport_calls, viewport_last.Y);
+    check(viewport_distance_y == 10, "10 from being in view (%g)", viewport_distance_y);
+    IFrameworkElement7_remove_EffectiveViewportChanged(fe7, token);
+    IScrollViewer_ScrollToVerticalOffset(anchor_sv, 0);
+    pump(200);
+    IUIElement_UpdateLayout(root);
+    pump(150);
+    check(viewport_calls == calls + 1, "and not after the handler is removed (%d)", viewport_calls);
+    IFrameworkElement7_Release(fe7);
+}
+
 /* RegisterPropertyChangedCallback on a built-in property: called once when the control changes it itself (a click
  * toggling IsOn: Calculator's x:Bind follows it) and once for SetValue */
 static int property_callbacks;
@@ -980,6 +1042,7 @@ static void run_tests(void)
     test_property_callbacks();
     test_control_overrides6();
     test_scroll_anchor();
+    test_effective_viewport();
 }
 
 static void CALLBACK start_tests(HWND unused, UINT msg, UINT_PTR id, DWORD time)
