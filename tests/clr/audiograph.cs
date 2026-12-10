@@ -367,6 +367,36 @@ static class Program
             Windows.Media.MediaProperties.MediaEncodingProfile.CreateWmv(Windows.Media.MediaProperties.VideoEncodingQuality.Vga),
             TimeSpan.Zero, Windows.Media.Transcoding.TranscodeFailureReason.CodecNotFound));
 
+        // MediaEncodingProfile from a file and a stream: the file's own formats; the track lists
+        Check("encoding profile from a file", () =>
+        {
+            var file = Windows.Storage.StorageFile.GetFileFromPathAsync(System.IO.Path.GetFullPath("media/clip.mp4")).AsTask().Result;
+            var p = Windows.Media.MediaProperties.MediaEncodingProfile.CreateFromFileAsync(file).AsTask().Result;
+            Console.WriteLine($"     {p.Container?.Subtype}: video {p.Video?.Subtype} {p.Video?.Width}x{p.Video?.Height}, audio {p.Audio?.Subtype} {p.Audio?.SampleRate} Hz {p.Audio?.ChannelCount} ch");
+            return p.Container.Subtype == "MPEG4" && p.Video.Subtype == "H264" && p.Video.Width == 640 && p.Video.Height == 360 &&
+                   p.Audio.Subtype == "AAC" && p.Audio.SampleRate == 44100 && p.Audio.ChannelCount == 1;
+        });
+        Check("encoding profile from a stream", () =>
+        {
+            var file = Windows.Storage.StorageFile.GetFileFromPathAsync(System.IO.Path.GetFullPath("media/test.flac")).AsTask().Result;
+            var stream = file.OpenReadAsync().AsTask().Result;
+            var p = Windows.Media.MediaProperties.MediaEncodingProfile.CreateFromStreamAsync(stream).AsTask().Result;
+            Console.WriteLine($"     video {p.Video?.Subtype ?? "none"}, audio {p.Audio?.Subtype} {p.Audio?.SampleRate} Hz");
+            return p.Video == null && p.Audio != null && p.Audio.SampleRate > 0;
+        });
+        Check("encoding profile tracks", () =>
+        {
+            var p = Windows.Media.MediaProperties.MediaEncodingProfile.CreateMp4(Windows.Media.MediaProperties.VideoEncodingQuality.Vga);
+            var a = new Windows.Media.Core.AudioStreamDescriptor(Windows.Media.MediaProperties.AudioEncodingProperties.CreateAac(48000, 2, 128000));
+            a.Label = "commentary";
+            p.SetAudioTracks(new[] { a });
+            var got = p.GetAudioTracks();
+            got.Clear();   // a copy
+            var again = p.GetAudioTracks();
+            Console.WriteLine($"     {again.Count} audio track(s), label {(again.Count > 0 ? again[0].Label : "-")}, {p.GetVideoTracks().Count} video, {p.GetTimedMetadataTracks().Count} metadata");
+            return again.Count == 1 && again[0].Label == "commentary" && p.GetVideoTracks().Count == 0;
+        });
+
         Console.WriteLine(failed == 0 ? "all checks passed" : failed + " check(s) FAILED");
         return failed == 0 ? 0 : 1;
     }
