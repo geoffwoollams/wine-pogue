@@ -81,11 +81,12 @@ docker run --rm -u "$(id -u):$(id -g)" -v "$BUILD:/build" -w /build/obj/wine win
     # Configured again too when configure is newer (a new Wine version), or the tree was configured another way.
     # Audio and video are decoded by winedmo with FFmpeg (built by build-ffmpeg.sh), linked into winedmo.so as static
     # libraries with their symbols hidden: players need no FFmpeg or GStreamer of their own. --with-ffmpeg fails the
-    # configure instead of leaving the decoders out.
+    # configure instead of leaving the decoders out. libwinedmo_dl loads the H.264 encoders' libraries (libva,
+    # libopenh264) at run time, when one is used.
     if [ ! -f Makefile ] || ! grep -q -- '--enable-archs=i386,x86_64' config.status || [ /build/src/wine/configure -nt config.status ] ||
-       ! grep -q -- '--without-gstreamer --with-ffmpeg' config.status || ! grep -q -- '$FFMPEG_DIR' config.status; then
+       ! grep -q -- '--without-gstreamer --with-ffmpeg' config.status || ! grep -q -- '$FFMPEG_DIR/lib .*-lwinedmo_dl' config.status; then
         FFMPEG_CFLAGS='-I$FFMPEG_DIR/include' \
-        FFMPEG_LIBS='-L$FFMPEG_DIR/lib -Wl,--exclude-libs,ALL -lavformat -lavcodec -lswscale -lswresample -lavutil -ldav1d -lz -lm -lpthread -ldl' \
+        FFMPEG_LIBS='-L$FFMPEG_DIR/lib -Wl,--exclude-libs,ALL -lavformat -lavcodec -lswscale -lswresample -lavutil -ldav1d -lwinedmo_dl -lz -lm -lpthread -ldl' \
             /build/src/wine/configure --enable-archs=i386,x86_64 --without-oss --without-gstreamer --with-ffmpeg > configure.log
         # makedep expands uwpweb's UNIX_CFLAGS (\$(QUICKJS_CFLAGS)) when it writes the Makefile, and configure's run
         # doesn't have them: have make write it again, with the QuickJS variables below

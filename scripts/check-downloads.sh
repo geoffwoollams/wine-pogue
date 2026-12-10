@@ -2,7 +2,7 @@
 # Checks that everything wine-pogue downloads on players' machines can still be downloaded and still matches its
 # SHA-256: every source of every entry of downloads.txt (which players fetch from the main branch), the Windows 3.x
 # runtimes and DOSBox-X built into win16rt.exe (read from its patches), and the framework packages and CoreCLR
-# downloads built into uwptool.py (FRAMEWORK_DOWNLOADS, CLR_DOWNLOADS). Run before each release and after changing downloads.txt; exits non-zero on any
+# downloads built into uwptool.py (FRAMEWORK_DOWNLOADS, CLR_DOWNLOADS, CODEC_DOWNLOADS). Run before each release and after changing downloads.txt; exits non-zero on any
 # failure.
 # Usage: scripts/check-downloads.sh
 set -uo pipefail
@@ -100,6 +100,24 @@ for key in uwptool.CLR_DOWNLOADS:
         print("ok    clr/%s %s" % (key, version))
     except Exception as e:
         print("FAIL  clr/%s: %s" % (key, e))
+        bad = 1
+    shutil.rmtree(sys.argv[2], ignore_errors=True)
+sys.exit(bad)
+EOF
+
+# uwptool.py's codecs (CODEC_DOWNLOADS: OpenH264), downloaded, checked and unpacked by uwptool itself
+python3 -I - "$REPO/scripts" "$TMP/codecs" <<'EOF' || fail=1
+import shutil, sys
+sys.path.insert(0, sys.argv[1])
+import uwptool
+uwptool.load_downloads = lambda: []   # the built-in entries only: downloads.txt's were checked above
+bad = 0
+for name in uwptool.CODEC_DOWNLOADS:
+    try:
+        version, _, _ = uwptool.fetch_codec(name, sys.argv[2])
+        print("ok    codec/%s %s" % (name, version))
+    except Exception as e:
+        print("FAIL  codec/%s: %s" % (name, e))
         bad = 1
     shutil.rmtree(sys.argv[2], ignore_errors=True)
 sys.exit(bad)

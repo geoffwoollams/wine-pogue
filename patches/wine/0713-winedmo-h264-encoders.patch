@@ -1,0 +1,351 @@
+Subject: winedmo: H.264 and HEVC encoding with the GPU or OpenH264
+
+Apps record video again (the Camera app, MediaCapture, the sink writer): the video encoder MFT encodes with the
+first encoder that runs here, NVIDIA's (NVENC), then VA-API (AMD, Intel; every GPU's render node in turn, since a
+laptop's first may be one without it), then OpenH264 for H.264: the system's libopenh264.so.8, else the copy Pogue's
+first setup downloads from Cisco into wine-pogue's data folder (frameworks/codecs). All are loaded when first used
+(FFmpeg's encoders, with libva and libopenh264 behind libwinedmo_dl), so winedmo.so needs none of them and machines
+without any still decode everything. WINE_POGUE_H264_ENCODER=nvenc|vaapi|openh264 picks one. Output is Annex B with
+the parameter sets before each key frame, no B-frames, Main profile where the encoder offers it, at the type's bit
+rate or about what Windows' encoder picks; key frames are marked as clean points.
+diff --git a/dlls/winedmo/unix_transform.c b/dlls/winedmo/unix_transform.c
+--- a/dlls/winedmo/unix_transform.c
++++ b/dlls/winedmo/unix_transform.c
+@@ -30,9 +30,11 @@
+ #ifdef HAVE_FFMPEG
+ 
+ #include <stdbool.h>
++#include <unistd.h>
+ #include <inttypes.h>
+ #include <libavutil/cpu.h>
+ #include <libavutil/imgutils.h>
++#include <libavutil/hwcontext.h>
+ #include <libavutil/samplefmt.h>
+ #include <libswscale/swscale.h>
+ #include <libswresample/swresample.h>
+@@ -116,8 +118,237 @@
+     enum AVPixelFormat  last_pix_fmt;
+     int                 last_channels, last_sample_rate;
+     enum AVSampleFormat last_sample_fmt;
++
++    /* Encoder: raw frames in, H.264 (or HEVC) out */
++    bool                is_encoder;
++    bool                packet_pending;  /* packet holds output the caller's buffer was too small for */
++    const char         *encoder_name;
++    AVBufferRef        *hw_frames;       /* VA-API: the surfaces frames are uploaded to */
++    INT64               encoder_next_pts;
+ };
+ 
++static int raw_video_height_from_size( enum AVPixelFormat fmt, int width, int height, UINT32 size );
++
++/* libwinedmo_dl.a (scripts/ffmpeg-dlshim.py): the encoders' libraries, loaded when one is first used */
++extern int winedmo_dl_load_va(void);
++extern int winedmo_dl_load_openh264( const char *path );
++
++/* OpenH264: the system's own copy, else the one Pogue's first setup downloads from Cisco
++ * (<data>/frameworks/codecs/libopenh264.so.8, where <data> is wine-pogue's data folder) */
++static bool load_openh264(void)
++{
++    char path[4096];
++    const char *dir;
++
++    if (winedmo_dl_load_openh264( "libopenh264.so.8" )) return true;
++    if ((dir = getenv( "UWP_DATA_DIR" )) && *dir)
++        snprintf( path, sizeof(path), "%s/frameworks/codecs/libopenh264.so.8", dir );
++    else if ((dir = getenv( "XDG_DATA_HOME" )) && *dir)
++        snprintf( path, sizeof(path), "%s/wine-pogue/frameworks/codecs/libopenh264.so.8", dir );
++    else if ((dir = getenv( "HOME" )))
++        snprintf( path, sizeof(path), "%s/.local/share/wine-pogue/frameworks/codecs/libopenh264.so.8", dir );
++    else
++        return false;
++    if (winedmo_dl_load_openh264( path )) return true;
++    /* a separate data folder (an app's other version) still finds the shared one */
++    if ((dir = getenv( "HOME" )))
++    {
++        snprintf( path, sizeof(path), "%s/.local/share/wine-pogue/frameworks/codecs/libopenh264.so.8", dir );
++        if (winedmo_dl_load_openh264( path )) return true;
++    }
++    return false;
++}
++
++/* one encoder by FFmpeg name, opened for these frames; false (and nothing kept) when it can't run here */
++static bool open_encoder( struct unix_transform *t, const char *name, const char *device_path, const MFVIDEOFORMAT *in,
++                          const MFVIDEOFORMAT *out )
++{
++    int width = in->videoInfo.dwWidth, height = in->videoInfo.dwHeight, ret;
++    int fps_num = in->videoInfo.FramesPerSecond.Numerator, fps_den = in->videoInfo.FramesPerSecond.Denominator;
++    bool vaapi = strstr( name, "_vaapi" ) != NULL, openh264 = !strcmp( name, "libopenh264" );
++    AVBufferRef *device = NULL;
++    const AVCodec *codec;
++    AVCodecContext *ctx;
++    INT64 bitrate;
++
++    if (vaapi && !winedmo_dl_load_va()) { TRACE( "%s: no libva\n", name ); return false; }
++    if (openh264 && !load_openh264()) { TRACE( "%s: no libopenh264.so.8\n", name ); return false; }
++    if (!(codec = avcodec_find_encoder_by_name( name ))) return false;
++    if (!(ctx = avcodec_alloc_context3( codec ))) return false;
++
++    if (fps_num <= 0 || fps_den <= 0) { fps_num = 30; fps_den = 1; }
++    if (!out->compressedInfo.AvgBitrate || (bitrate = out->compressedInfo.AvgBitrate) <= 0)
++        bitrate = (INT64)width * height * fps_num / fps_den / 8;   /* about what Windows' encoder picks */
++    ctx->width = width;
++    ctx->height = height;
++    ctx->time_base = (AVRational){1, 10000000};
++    ctx->pkt_timebase = ctx->time_base;
++    ctx->framerate = (AVRational){fps_num, fps_den};
++    ctx->bit_rate = bitrate;
++    ctx->gop_size = av_clip( 2 * fps_num / fps_den, 1, 600 );
++    ctx->max_b_frames = 0;   /* output in decode order, as Windows' encoder gives it by default */
++    ctx->pix_fmt = openh264 ? AV_PIX_FMT_YUV420P : AV_PIX_FMT_NV12;
++    if (!openh264 && codec->id == AV_CODEC_ID_H264) ctx->profile = AV_PROFILE_H264_MAIN;
++
++    if (vaapi)
++    {
++        AVHWFramesContext *frames;
++
++        if ((ret = av_hwdevice_ctx_create( &device, AV_HWDEVICE_TYPE_VAAPI, device_path, NULL, 0 )) < 0
++                || !(t->hw_frames = av_hwframe_ctx_alloc( device )))
++            goto failed;
++        frames = (AVHWFramesContext *)t->hw_frames->data;
++        frames->format = AV_PIX_FMT_VAAPI;
++        frames->sw_format = AV_PIX_FMT_NV12;
++        frames->width = width;
++        frames->height = height;
++        frames->initial_pool_size = 16;
++        if ((ret = av_hwframe_ctx_init( t->hw_frames )) < 0) goto failed;
++        ctx->pix_fmt = AV_PIX_FMT_VAAPI;
++        ctx->hw_frames_ctx = av_buffer_ref( t->hw_frames );
++    }
++
++    if ((ret = avcodec_open2( ctx, codec, NULL )) < 0) goto failed;
++    av_buffer_unref( &device );
++    t->avctx = ctx;
++    t->encoder_name = name;
++    TRACE( "%s: %dx%d %d/%d fps, %"PRId64" bit/s\n", name, width, height, fps_num, fps_den, bitrate );
++    return true;
++
++failed:
++    TRACE( "%s can't encode here (%s)\n", name, device_path ? device_path : "" );
++    avcodec_free_context( &ctx );
++    av_buffer_unref( &t->hw_frames );
++    av_buffer_unref( &device );
++    return false;
++}
++
++/* the first encoder that runs here: the GPU's (NVIDIA, then VA-API: AMD, Intel), then OpenH264 (H.264 only).
++ * WINE_POGUE_H264_ENCODER=nvenc|vaapi|openh264 picks one. */
++static bool create_encoder( struct unix_transform *t, enum AVCodecID id, const MFVIDEOFORMAT *in, const MFVIDEOFORMAT *out )
++{
++    static const char *const h264[] = {"h264_nvenc", "h264_vaapi", "libopenh264"};
++    static const char *const hevc[] = {"hevc_nvenc", "hevc_vaapi"};
++    const char *const *names = id == AV_CODEC_ID_H264 ? h264 : hevc;
++    unsigned int i, count = id == AV_CODEC_ID_H264 ? ARRAY_SIZE(h264) : ARRAY_SIZE(hevc);
++    const char *only = getenv( "WINE_POGUE_H264_ENCODER" );
++
++    if (id != AV_CODEC_ID_H264 && id != AV_CODEC_ID_HEVC) return false;
++    for (i = 0; i < count; i++)
++    {
++        if (only && *only && !strstr( names[i], only )) continue;
++        if (strstr( names[i], "_vaapi" ))
++        {
++            /* each GPU in turn: the first may have no VA-API encoding (a laptop's NVIDIA card) */
++            char path[32];
++            int node;
++
++            for (node = 128; node < 136; node++)
++            {
++                snprintf( path, sizeof(path), "/dev/dri/renderD%d", node );
++                if (!access( path, R_OK | W_OK ) && open_encoder( t, names[i], path, in, out )) break;
++            }
++            if (node < 136) break;
++        }
++        else if (open_encoder( t, names[i], NULL, in, out )) break;
++    }
++    if (i == count)
++    {
++        ERR( "No %s encoder can run here (no NVIDIA or VA-API video encoding, no OpenH264).\n",
++             id == AV_CODEC_ID_H264 ? "H.264" : "HEVC" );
++        return false;
++    }
++    if (!(t->frame = av_frame_alloc()) || !(t->packet = av_packet_alloc())) return false;
++    t->is_encoder = true;
++    t->encoder_next_pts = 0;
++    MESSAGE( "winedmo: encoding %s with %s\n", id == AV_CODEC_ID_H264 ? "H.264" : "HEVC", t->encoder_name );
++    return true;
++}
++
++/* one raw frame to the encoder */
++static NTSTATUS encoder_push_input( struct unix_transform *t, const BYTE *in, UINT32 size, INT64 pts, INT64 duration )
++{
++    AVCodecContext *ctx = t->avctx;
++    enum AVPixelFormat sw_fmt = ctx->pix_fmt == AV_PIX_FMT_VAAPI ? AV_PIX_FMT_NV12 : ctx->pix_fmt;
++    AVFrame src = {0}, *frame = t->frame, *upload = NULL;
++    int height = raw_video_height_from_size( t->in_pix_fmt, ctx->width, ctx->height, size ), ret;
++
++    if (t->draining) return STATUS_DEVICE_BUSY;
++    if (height <= 0) height = ctx->height;
++    if (av_image_fill_arrays( src.data, src.linesize, in, t->in_pix_fmt, ctx->width, height, 1 ) < 0)
++        return STATUS_UNSUCCESSFUL;
++
++    av_frame_unref( frame );
++    frame->format = sw_fmt;
++    frame->width = ctx->width;
++    frame->height = ctx->height;
++    if (av_frame_get_buffer( frame, 0 ) < 0) return STATUS_NO_MEMORY;
++    if (t->in_pix_fmt == sw_fmt && height == ctx->height)
++        av_image_copy2( frame->data, frame->linesize, src.data, src.linesize, sw_fmt, ctx->width, ctx->height );
++    else
++    {
++        if (!(t->sws = sws_getCachedContext( t->sws, ctx->width, height, t->in_pix_fmt, ctx->width, ctx->height,
++                                             sw_fmt, SWS_BILINEAR, NULL, NULL, NULL )))
++            return STATUS_UNSUCCESSFUL;
++        sws_scale( t->sws, (const uint8_t *const *)src.data, src.linesize, 0, height, frame->data, frame->linesize );
++    }
++
++    if (pts == INT64_MIN) pts = t->encoder_next_pts;
++    if (duration == INT64_MIN || duration <= 0) duration = 10000000LL * ctx->framerate.den / ctx->framerate.num;
++    t->encoder_next_pts = pts + duration;
++    frame->pts = pts;
++    frame->duration = duration;
++
++    if (t->hw_frames)
++    {
++        if (!(upload = av_frame_alloc())) return STATUS_NO_MEMORY;
++        if ((ret = av_hwframe_get_buffer( t->hw_frames, upload, 0 )) < 0
++                || (ret = av_hwframe_transfer_data( upload, frame, 0 )) < 0)
++        {
++            av_frame_free( &upload );
++            WARN( "VA-API upload failed: %d\n", ret );
++            return STATUS_UNSUCCESSFUL;
++        }
++        av_frame_copy_props( upload, frame );
++    }
++
++    ret = avcodec_send_frame( ctx, upload ? upload : frame );
++    av_frame_free( &upload );
++    if (ret == AVERROR(EAGAIN)) return STATUS_DEVICE_BUSY;
++    if (ret < 0) { WARN( "%s: avcodec_send_frame %d\n", t->encoder_name, ret ); return STATUS_UNSUCCESSFUL; }
++    return STATUS_SUCCESS;
++}
++
++/* the next encoded frame, Annex B with the parameter sets before each key frame, as Windows' encoder gives it */
++static NTSTATUS encoder_get_output( struct unix_transform *t, struct transform_get_output_params *params, BYTE *dst,
++                                    UINT32 capacity )
++{
++    int ret;
++
++    if (!t->packet_pending)
++    {
++        av_packet_unref( t->packet );
++        ret = avcodec_receive_packet( t->avctx, t->packet );
++        if (ret == AVERROR(EAGAIN)) { params->size = 0; return STATUS_MORE_PROCESSING_REQUIRED; }
++        if (ret == AVERROR_EOF) { params->size = 0; return t->draining ? STATUS_END_OF_FILE : STATUS_MORE_PROCESSING_REQUIRED; }
++        if (ret < 0) { WARN( "%s: avcodec_receive_packet %d\n", t->encoder_name, ret ); return STATUS_UNSUCCESSFUL; }
++        t->packet_pending = true;
++    }
++    if (capacity < (UINT32)t->packet->size)
++    {
++        params->size = t->packet->size;
++        return STATUS_BUFFER_TOO_SMALL;
++    }
++    memcpy( dst, t->packet->data, t->packet->size );
++    params->size = t->packet->size;
++    params->pts = t->packet->pts != AV_NOPTS_VALUE ? t->packet->pts : INT64_MIN;
++    params->duration = t->packet->duration > 0 ? t->packet->duration : INT64_MIN;
++    if (t->packet->flags & AV_PKT_FLAG_KEY) params->flags |= WINEDMO_SAMPLE_FLAG_SYNC_POINT;
++    t->packet_pending = false;
++    av_packet_unref( t->packet );
++    return STATUS_SUCCESS;
++}
++
+ static inline BOOL is_wmv_video_codec( enum AVCodecID codec_id );
+ 
+ /* -------------------------------------------------------------------------
+@@ -898,10 +1129,19 @@
+     if (!t->is_audio && (codec_id == AV_CODEC_ID_NONE || codec_id == AV_CODEC_ID_RAWVIDEO)
+             && t->in_pix_fmt != AV_PIX_FMT_NONE && t->out_video_fourcc && t->out_pix_fmt == AV_PIX_FMT_NONE)
+     {
+-        /* raw frames in, a compressed format out: an encoder, which this build has none of */
+-        WARN( "No encoder for output %#lx\n", (unsigned long)t->out_video_fourcc );
+-        free( t );
+-        return STATUS_NOT_SUPPORTED;
++        /* raw frames in, a compressed format out: an encoder */
++        if (params->output_format_size < sizeof(MFVIDEOFORMAT)
++                || !create_encoder( t, codec_id_from_video_format( &out_fmt->video ), &in_fmt->video, &out_fmt->video ))
++        {
++            avcodec_free_context( &t->avctx );
++            av_frame_free( &t->frame );
++            av_packet_free( &t->packet );
++            av_buffer_unref( &t->hw_frames );
++            free( t );
++            return STATUS_NOT_SUPPORTED;
++        }
++        params->transform.handle = (UINT64)(UINT_PTR)t;
++        return STATUS_SUCCESS;
+     }
+ 
+     if (!t->is_audio && (codec_id == AV_CODEC_ID_NONE || codec_id == AV_CODEC_ID_RAWVIDEO)
+@@ -1056,6 +1296,7 @@
+     if (t->swr) swr_free( &t->swr );
+     if (t->sws) sws_freeContext( t->sws );
+     av_frame_free( &t->sws_frame );
++    av_buffer_unref( &t->hw_frames );
+     free( t->mpeg_es_buf );
+     free( t->audio_buf );
+     free( t->video_buf );
+@@ -1074,6 +1315,9 @@
+     TRACE( "transform %p size %u pts %"PRId64" flags %#lx\n",
+            t, params->size, (INT64)params->pts, (unsigned long)params->flags );
+ 
++    if (t->is_encoder)
++        return encoder_push_input( t, in, params->size, params->pts, params->duration );
++
+     if (t->is_raw_video)
+     {
+         void *buf;
+@@ -1338,6 +1582,8 @@
+     params->pts      = INT64_MIN;
+     params->duration = INT64_MIN;
+ 
++    if (t->is_encoder) return encoder_get_output( t, params, dst, capacity );
++
+     if (t->is_raw_video)
+     {
+         AVFrame frame = {0};
+@@ -1686,6 +1932,13 @@
+ 
+     TRACE( "transform %p\n", t );
+ 
++    if (t->is_encoder)
++    {
++        if (!t->draining) avcodec_send_frame( t->avctx, NULL );
++        t->draining = true;
++        return STATUS_SUCCESS;
++    }
++
+     if (t->is_raw_video)
+     {
+         t->draining = true;
+@@ -1720,7 +1973,9 @@
+ 
+     TRACE( "transform %p\n", t );
+ 
+-    if (t->avctx) avcodec_flush_buffers( t->avctx );
++    if (t->avctx && (!t->is_encoder || (t->avctx->codec->capabilities & AV_CODEC_CAP_ENCODER_FLUSH)))
++        avcodec_flush_buffers( t->avctx );
++    t->packet_pending = false;
+     if (t->parser)
+     {
+         av_parser_close( t->parser );
+diff --git a/dlls/winedmo/video_encoder.c b/dlls/winedmo/video_encoder.c
+--- a/dlls/winedmo/video_encoder.c
++++ b/dlls/winedmo/video_encoder.c
+@@ -618,6 +618,8 @@
+             }
+             if (out_flags & WINEDMO_SAMPLE_FLAG_INCOMPLETE)
+                 samples->dwStatus |= MFT_OUTPUT_DATA_BUFFER_INCOMPLETE;
++            IMFSample_SetUINT32(samples->pSample, &MFSampleExtension_CleanPoint,
++                    !!(out_flags & WINEDMO_SAMPLE_FLAG_SYNC_POINT));
+         }
+         IMFMediaBuffer_Unlock(buffer);
+         IMFMediaBuffer_Release(buffer);

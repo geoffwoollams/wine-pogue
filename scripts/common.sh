@@ -90,7 +90,21 @@ FFMPEG_SHA256="d77341a08192916d4e7a3c5ba2481097b42747be8d61a03d897a537e4973702a"
 DAV1D_COMMIT="b546257f770768b2c88258c533da38b91a06f737"
 DAV1D_URL="https://github.com/videolan/dav1d/archive/$DAV1D_COMMIT.tar.gz"
 DAV1D_SHA256="c5b7428c3f5b28db0aee0c62f6ffb2b42f4b08e7be5ce49d7ad046aaf0dc151d"
-FFMPEG_ROOT="$BUILD/obj/ffmpeg-${FFMPEG_COMMIT:0:12}-${DAV1D_COMMIT:0:12}"   # where build-ffmpeg.sh installs them
+# H.264 encoders, loaded only at run time (winedmo.so needs none of them): NVIDIA's codec headers (NVENC; FFmpeg loads
+# the driver's library itself) and OpenH264's API headers (its library: the player's own libopenh264.so.8, or Cisco's
+# build that first setup downloads, OPENH264_BINARY_* here and in downloads.txt). VA-API's headers come from the
+# build container; libva is loaded at run time too.
+NV_CODEC_HEADERS_TAG="n13.0.19.0"
+NV_CODEC_HEADERS_URL="https://github.com/FFmpeg/nv-codec-headers/archive/refs/tags/$NV_CODEC_HEADERS_TAG.tar.gz"
+NV_CODEC_HEADERS_SHA256="86d15d1a7c0ac73a0eafdfc57bebfeba7da8264595bf531cf4d8db1c22940116"
+OPENH264_COMMIT="1bca62311e447fd9c39fc93de2c4b96cd5ce971c"   # OpenH264 2.7.0
+OPENH264_HEADERS="codec_api.h:21f29b20c24f7c7946f2e243d0bc2532fb3542f6c28af338209477e70d9036c9
+codec_app_def.h:a40581a24263866dca19911928f7bc4eb354ff78d9dd56dbf0f55fc4fd923726
+codec_def.h:f974d269b5935e8dc7265b8bfc02f60e5185b4d6165d30541d2758a4506f1979
+codec_ver.h:7064ce53c15b1ed4295740a01293865c3306c23845562fe40bb11c1cea481f36"
+OPENH264_BINARY_URL="https://ciscobinary.openh264.org/libopenh264-2.7.0-linux64.8.so.bz2"
+OPENH264_BINARY_SHA256="44ad0dd2c5af2bac84d26f89f2eb4e268708b8739323d15d33837f7221ce4980"
+FFMPEG_ROOT="$BUILD/obj/ffmpeg-${FFMPEG_COMMIT:0:12}-${DAV1D_COMMIT:0:12}-enc2"   # where build-ffmpeg.sh installs them
 WEB_PACKAGES="@babel/standalone@7.29.17@60d01d1fd6ee5cbb4dde9b27b9a3cc6c528d6f729b30a9c2e2fd26ea61be4067
 core-js-bundle@3.51.0@58e1d3628b091c4cfac29f2d466838c65313c9d9e4498585fddafc41a65d9b58
 whatwg-fetch@3.6.20@a5c77df8df7e140794763c4558954d50f04b5ff7fa80b0a0eec6b95f15b021af
