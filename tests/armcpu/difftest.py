@@ -491,7 +491,21 @@ def g_vfp_misc():
     return t32(h1, vd << 12 | 0xa00 | sz << 8 | imm8), scratch_reg_overrides([rn]), "vldm/vstm"
 
 
-GENS += [(g_vfp_dp, 6), (g_vfp_misc, 6)]
+def g_neon_ldst():
+    # VLD1/VST1 of 1-4 whole d registers (multiple single elements), no alignment hint; writeback none (Rm=15),
+    # by the size (Rm=13) or by a register
+    regs = R.randrange(1, 5)
+    vd = R.randrange(0, 16 - regs + 1)
+    rn = lo() if R.randrange(2) else R.randrange(13)
+    kind = R.randrange(3)
+    rm = 15 if kind == 0 else 13 if kind == 1 else R.choice([r for r in range(13) if r != rn])
+    L, size = R.randrange(2), R.randrange(4)
+    typ = {1: 7, 2: 10, 3: 6, 4: 2}[regs]
+    ov = scratch_reg_overrides([rn], [rm] if rm < 13 else [])
+    return t32(0xf900 | L << 5 | rn, vd << 12 | typ << 8 | size << 6 | rm), ov, "vld1/vst1"
+
+
+GENS += [(g_vfp_dp, 6), (g_vfp_misc, 6), (g_neon_ldst, 3)]
 
 # ---------------------------------------------------------------- program
 

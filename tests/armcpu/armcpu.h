@@ -41,6 +41,8 @@ struct arm_cpu
     enum arm_stop stop;
     uint32_t stop_info;
     uint64_t steps;
+    uint32_t tpidrurw;   /* CP15 c13 user thread ID registers: Windows keeps the TEB in TPIDRURW */
+    uint32_t tpidruro;
 };
 
 uint32_t arm_get_apsr( const struct arm_cpu *cpu );
