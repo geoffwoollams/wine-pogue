@@ -3173,10 +3173,10 @@ static void test_xbl_gamerpic( const WCHAR *dir )
     ReadFile( f, file_bytes, sizeof(file_bytes), &got, NULL );
     CloseHandle( f );
 
-    /* no picture set: a 1x1 transparent PNG */
+    /* no picture set: the default gamer picture, a PNG */
     SetEnvironmentVariableW( L"WINE_UWP_GAMERPIC", NULL );
     CHECK( fake( L"GET", L"https://images-eds-ssl.xboxlive.com/image?url=gamerpic&format=png&w=64&h=64", NULL, 0, &status, &body, &len ) );
-    CHECK( status == 200 && len > 0 && len < 100 );   /* the 1x1 PNG */
+    CHECK( status == 200 && len > 8 && body && !memcmp( body, "\x89PNG", 4 ) );
     fake_free( body );
     /* the player's picture, for the gamer picture URLs only */
     SetEnvironmentVariableW( L"WINE_UWP_GAMERPIC", png );
@@ -4718,7 +4718,7 @@ static void test_background_download( const WCHAR *dir, int port )
     }
     OK( ((progress_fn)(*(void ***)download)[7])( download, &progress ) );
     CHECK( progress.status == 5 );   /* Completed */
-    CHECK( progress.received == 23 );
+    CHECK( progress.received == 25 );   /* "hello wine-pogue download" */
     handle = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL );
     ReadFile( handle, data, sizeof(data) - 1, &read, NULL );
     CloseHandle( handle );
