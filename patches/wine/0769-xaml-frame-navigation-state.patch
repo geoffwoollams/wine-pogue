@@ -1,0 +1,479 @@
+Subject: windows.ui.xaml: Keep and restore a Frame's navigation state
+
+Frame.GetNavigationState and SetNavigationState weren't implemented: apps
+built from Visual Studio's templates (SuspensionManager) save the state when
+suspended and restore it when started again, and failed on both. The state
+holds the back and forward history and the current page, their types and
+parameters of basic types; as on Windows, a parameter of another type makes
+GetNavigationState fail, and the restored page gets OnNavigatedTo with
+NavigationMode.Refresh. Also IFrame4 (restoring without navigating) and IFrame5
+(IsNavigationStackEnabled, NavigateToType with FrameNavigationOptions), and
+Frame.Navigate to a Windows class (typeof(Page)), which looked it up by its
+full name and failed.
+diff --git a/dlls/windows.ui.xaml/content.c b/dlls/windows.ui.xaml/content.c
+--- a/dlls/windows.ui.xaml/content.c
++++ b/dlls/windows.ui.xaml/content.c
+@@ -45,6 +45,8 @@
+     IFrame IFrame_iface;
+     IFrame2 IFrame2_iface;
+     IFrame3 IFrame3_iface;
++    IFrame4 IFrame4_iface;
++    IFrame5 IFrame5_iface;
+     IPageOverrides IPageOverrides_iface;
+     INavigate INavigate_iface;
+     IContentControl IContentControl_iface;
+@@ -63,6 +65,7 @@
+     IInspectable *back_stack, *forward_stack;   /* Frame: IVector<PageStackEntry>; the next one back is last,
+                                                  * the next one forward is first */
+     INT32 cache_size;
++    boolean stack_disabled;       /* Frame: IsNavigationStackEnabled is false */
+     IFrame *frame;                /* Page: the frame showing it (not referenced) */
+     IAppBar *bars[2];             /* Page: TopAppBar and BottomAppBar */
+     NavigationCacheMode cache_mode;   /* Page */
+@@ -87,6 +90,8 @@
+     else if (impl->kind == CONTENT_FRAME && IsEqualGUID( iid, &IID_IFrame )) *out = &impl->IFrame_iface;
+     else if (impl->kind == CONTENT_FRAME && IsEqualGUID( iid, &IID_IFrame2 )) *out = &impl->IFrame2_iface;
+     else if (impl->kind == CONTENT_FRAME && IsEqualGUID( iid, &IID_IFrame3 )) *out = &impl->IFrame3_iface;
++    else if (impl->kind == CONTENT_FRAME && IsEqualGUID( iid, &IID_IFrame4 )) *out = &impl->IFrame4_iface;
++    else if (impl->kind == CONTENT_FRAME && IsEqualGUID( iid, &IID_IFrame5 )) *out = &impl->IFrame5_iface;
+     else if (impl->kind == CONTENT_FRAME && IsEqualGUID( iid, &IID_INavigate )) *out = &impl->INavigate_iface;
+     else if (impl->kind == CONTENT_FRAME && IsEqualGUID( iid, &IID_IContentControl )) *out = &impl->IContentControl_iface;
+     else return E_NOINTERFACE;
+@@ -383,7 +388,13 @@
+         hr = app_create_instance_from_type( type, page );
+         if (FAILED(hr) || !*page) hr = RoActivateInstance( type.Name, page );
+     }
+-    else hr = (*page = create_builtin( WindowsGetStringRawBuffer( type.Name, NULL ) )) ? S_OK : E_FAIL;
++    else
++    {
++        /* a Windows class (typeof(Page)): ours by its short name, or activated */
++        const WCHAR *name = WindowsGetStringRawBuffer( type.Name, NULL ), *dot = wcsrchr( name, '.' );
++        if (!(*page = create_builtin( dot ? dot + 1 : name ))) hr = RoActivateInstance( type.Name, page );
++        else hr = S_OK;
++    }
+     if (SUCCEEDED(hr) && !*page) hr = E_FAIL;
+     return hr;
+ }
+@@ -457,6 +468,7 @@
+     switch (mode)
+     {
+     case NavigationMode_New:
++        if (impl->stack_disabled) break;   /* IsNavigationStackEnabled false: the history stays as it is */
+         IVector_PageStackEntry_Clear( forward_stack( impl ) );
+         if (old_entry) IVector_PageStackEntry_Append( back_stack( impl ), old_entry );
+         break;
+@@ -755,16 +767,316 @@
+     return S_OK;
+ }
+ 
+-static HRESULT WINAPI frame_GetNavigationState(IFrame *iface, HSTRING *value)
++/* ---- the navigation state: the history and the current page as a string, which apps save when suspended and give
++ * back when started again (SuspensionManager). As on Windows only the page types and parameters of basic types
++ * (strings, numbers, booleans, characters, GUIDs) are kept; GetNavigationState fails on any other parameter.
++ * "1,<back count>,<forward count>" then, for each back entry, the current page and each forward entry,
++ * ",<type kind>,<length>,<type name>,<property type>,<length>,<value>" (property type 0: no parameter). */
++
++struct state_writer
++{
++    WCHAR *buffer;
++    size_t len, size;
++    BOOL failed;
++};
++
++static void state_append( struct state_writer *w, const WCHAR *text, size_t len )
+ {
+-    FIXME("iface %p stub!\n", iface);
+-    return E_NOTIMPL;
++    if (w->failed) return;
++    if (w->len + len + 1 > w->size)
++    {
++        size_t size = max( 256, (w->len + len + 1) * 2 );
++        WCHAR *buffer = realloc( w->buffer, size * sizeof(WCHAR) );
++        if (!buffer) { w->failed = TRUE; return; }
++        w->buffer = buffer;
++        w->size = size;
++    }
++    memcpy( w->buffer + w->len, text, len * sizeof(WCHAR) );
++    w->len += len;
++    w->buffer[w->len] = 0;
++}
++
++static void state_field( struct state_writer *w, const WCHAR *text, size_t len )
++{
++    WCHAR number[16];
++    swprintf( number, ARRAY_SIZE(number), L",%Iu,", len );
++    state_append( w, number, wcslen( number ) );
++    state_append( w, text, len );
++}
++
++static BOOL state_entry( struct state_writer *w, const TypeName *type, IInspectable *parameter )
++{
++    WCHAR text[64], kind_text[16];
++    IPropertyValue *value;
++    PropertyType kind = 0;
++    HSTRING str = NULL;
++    const WCHAR *name = type->Name ? WindowsGetStringRawBuffer( type->Name, NULL ) : L"";
++
++    swprintf( text, ARRAY_SIZE(text), L",%d", type->Kind );
++    state_append( w, text, wcslen( text ) );
++    state_field( w, name, wcslen( name ) );
++    text[0] = 0;
++    if (parameter)
++    {
++        if (FAILED(IInspectable_QueryInterface( parameter, &IID_IPropertyValue, (void **)&value ))) return FALSE;
++        IPropertyValue_get_Type( value, &kind );
++        switch (kind)
++        {
++        case PropertyType_Empty: break;
++        case PropertyType_UInt8: { BYTE v; IPropertyValue_GetUInt8( value, &v ); swprintf( text, 64, L"%u", v ); break; }
++        case PropertyType_Int16: { INT16 v; IPropertyValue_GetInt16( value, &v ); swprintf( text, 64, L"%d", v ); break; }
++        case PropertyType_UInt16: { UINT16 v; IPropertyValue_GetUInt16( value, &v ); swprintf( text, 64, L"%u", v ); break; }
++        case PropertyType_Int32: { INT32 v; IPropertyValue_GetInt32( value, &v ); swprintf( text, 64, L"%d", v ); break; }
++        case PropertyType_UInt32: { UINT32 v; IPropertyValue_GetUInt32( value, &v ); swprintf( text, 64, L"%u", v ); break; }
++        case PropertyType_Int64: { INT64 v; IPropertyValue_GetInt64( value, &v ); swprintf( text, 64, L"%I64d", v ); break; }
++        case PropertyType_UInt64: { UINT64 v; IPropertyValue_GetUInt64( value, &v ); swprintf( text, 64, L"%I64u", v ); break; }
++        case PropertyType_Single: { FLOAT v; IPropertyValue_GetSingle( value, &v ); swprintf( text, 64, L"%.9g", v ); break; }
++        case PropertyType_Double: { DOUBLE v; IPropertyValue_GetDouble( value, &v ); swprintf( text, 64, L"%.17g", v ); break; }
++        case PropertyType_Char16: { WCHAR v; IPropertyValue_GetChar16( value, &v ); swprintf( text, 64, L"%u", v ); break; }
++        case PropertyType_Boolean: { boolean v; IPropertyValue_GetBoolean( value, &v ); swprintf( text, 64, L"%u", !!v ); break; }
++        case PropertyType_Guid:
++        {
++            GUID v;
++            IPropertyValue_GetGuid( value, &v );
++            StringFromGUID2( &v, text, 64 );
++            break;
++        }
++        case PropertyType_String: IPropertyValue_GetString( value, &str ); break;
++        default:
++            WARN( "parameter of type %d can't be kept in the navigation state.\n", kind );
++            IPropertyValue_Release( value );
++            return FALSE;
++        }
++        IPropertyValue_Release( value );
++    }
++    swprintf( kind_text, ARRAY_SIZE(kind_text), L",%d", parameter ? kind : 0 );
++    state_append( w, kind_text, wcslen( kind_text ) );
++    if (str)
++    {
++        const WCHAR *raw = WindowsGetStringRawBuffer( str, NULL );
++        state_field( w, raw, WindowsGetStringLen( str ) );
++        WindowsDeleteString( str );
++    }
++    else state_field( w, text, wcslen( text ) );
++    return TRUE;
+ }
+ 
+-static HRESULT WINAPI frame_SetNavigationState(IFrame *iface, HSTRING navigationState)
++static BOOL state_stack_entry( struct state_writer *w, IVector_PageStackEntry *stack, UINT32 i )
+ {
+-    FIXME("iface %p stub!\n", iface);
+-    return E_NOTIMPL;
++    IPageStackEntry *entry;
++    IInspectable *parameter = NULL;
++    TypeName type = {0};
++    BOOL ret;
++
++    if (FAILED(IVector_PageStackEntry_GetAt( stack, i, &entry ))) return FALSE;
++    IPageStackEntry_get_SourcePageType( entry, &type );
++    IPageStackEntry_get_Parameter( entry, &parameter );
++    ret = state_entry( w, &type, parameter );
++    WindowsDeleteString( type.Name );
++    if (parameter) IInspectable_Release( parameter );
++    IPageStackEntry_Release( entry );
++    return ret;
++}
++
++static HRESULT WINAPI frame_GetNavigationState( IFrame *iface, HSTRING *value )
++{
++    struct content_host *impl = impl_from_IFrame( iface );
++    struct state_writer w = {0};
++    UINT32 back, forward, i;
++    WCHAR text[48];
++    BOOL ok = TRUE;
++    HRESULT hr;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++    if (FAILED(hr = frame_stacks( impl ))) return hr;
++    back = stack_size( back_stack( impl ) );
++    forward = stack_size( forward_stack( impl ) );
++    swprintf( text, ARRAY_SIZE(text), L"1,%u,%u", back, forward );
++    state_append( &w, text, wcslen( text ) );
++    for (i = 0; ok && i < back; i++) ok = state_stack_entry( &w, back_stack( impl ), i );
++    if (ok) ok = state_entry( &w, &impl->page_type, impl->page_parameter );
++    for (i = 0; ok && i < forward; i++) ok = state_stack_entry( &w, forward_stack( impl ), i );
++    if (!ok || w.failed)
++    {
++        free( w.buffer );
++        return ok ? E_OUTOFMEMORY : E_FAIL;
++    }
++    hr = WindowsCreateString( w.buffer, w.len, value );
++    free( w.buffer );
++    TRACE( "state %s.\n", debugstr_hstring( *value ) );
++    return hr;
++}
++
++struct state_reader
++{
++    const WCHAR *p, *end;
++};
++
++static BOOL state_number( struct state_reader *r, INT64 *value )
++{
++    const WCHAR *start;
++    BOOL negative = FALSE;
++
++    if (r->p < r->end && *r->p == ',') r->p++;
++    if (r->p < r->end && *r->p == '-') { negative = TRUE; r->p++; }
++    start = r->p;
++    for (*value = 0; r->p < r->end && *r->p >= '0' && *r->p <= '9'; r->p++) *value = *value * 10 + (*r->p - '0');
++    if (negative) *value = -*value;
++    return r->p > start;
++}
++
++static BOOL state_text( struct state_reader *r, const WCHAR **text, size_t *len )
++{
++    INT64 n;
++
++    if (!state_number( r, &n ) || n < 0 || r->p >= r->end || *r->p != ',' || r->end - r->p - 1 < n) return FALSE;
++    *text = r->p + 1;
++    *len = n;
++    r->p += 1 + n;
++    return TRUE;
++}
++
++static IInspectable *state_parameter( PropertyType kind, const WCHAR *text, size_t len )
++{
++    static const WCHAR class_name[] = L"Windows.Foundation.PropertyValue";
++    IPropertyValueStatics *statics = NULL;
++    IInspectable *out = NULL;
++    HSTRING_HEADER header;
++    WCHAR buffer[64];
++    HSTRING str;
++
++    if (!kind) return NULL;
++    if (FAILED(WindowsCreateStringReference( class_name, ARRAY_SIZE(class_name) - 1, &header, &str )) ||
++        FAILED(RoGetActivationFactory( str, &IID_IPropertyValueStatics, (void **)&statics ))) return NULL;
++    if (kind != PropertyType_String)
++    {
++        lstrcpynW( buffer, text, min( len + 1, ARRAY_SIZE(buffer) ) );
++        text = buffer;
++    }
++    switch (kind)
++    {
++    case PropertyType_UInt8: IPropertyValueStatics_CreateUInt8( statics, wcstoul( text, NULL, 10 ), &out ); break;
++    case PropertyType_Int16: IPropertyValueStatics_CreateInt16( statics, wcstol( text, NULL, 10 ), &out ); break;
++    case PropertyType_UInt16: IPropertyValueStatics_CreateUInt16( statics, wcstoul( text, NULL, 10 ), &out ); break;
++    case PropertyType_Int32: IPropertyValueStatics_CreateInt32( statics, wcstol( text, NULL, 10 ), &out ); break;
++    case PropertyType_UInt32: IPropertyValueStatics_CreateUInt32( statics, wcstoul( text, NULL, 10 ), &out ); break;
++    case PropertyType_Int64: IPropertyValueStatics_CreateInt64( statics, _wcstoi64( text, NULL, 10 ), &out ); break;
++    case PropertyType_UInt64: IPropertyValueStatics_CreateUInt64( statics, _wcstoui64( text, NULL, 10 ), &out ); break;
++    case PropertyType_Single: IPropertyValueStatics_CreateSingle( statics, wcstod( text, NULL ), &out ); break;
++    case PropertyType_Double: IPropertyValueStatics_CreateDouble( statics, wcstod( text, NULL ), &out ); break;
++    case PropertyType_Char16: IPropertyValueStatics_CreateChar16( statics, wcstoul( text, NULL, 10 ), &out ); break;
++    case PropertyType_Boolean: IPropertyValueStatics_CreateBoolean( statics, wcstoul( text, NULL, 10 ) != 0, &out ); break;
++    case PropertyType_Guid:
++    {
++        GUID guid;
++        if (SUCCEEDED(CLSIDFromString( text, &guid ))) IPropertyValueStatics_CreateGuid( statics, guid, &out );
++        break;
++    }
++    case PropertyType_String:
++        if (SUCCEEDED(WindowsCreateString( text, len, &str )))
++        {
++            IPropertyValueStatics_CreateString( statics, str, &out );
++            WindowsDeleteString( str );
++        }
++        break;
++    default:
++        break;
++    }
++    IPropertyValueStatics_Release( statics );
++    return out;
++}
++
++/* one entry: its type (Name to be freed) and parameter (to be released) */
++static BOOL state_read_entry( struct state_reader *r, TypeName *type, IInspectable **parameter )
++{
++    const WCHAR *text;
++    size_t len;
++    INT64 kind, ptype;
++
++    *parameter = NULL;
++    type->Name = NULL;
++    if (!state_number( r, &kind ) || !state_text( r, &text, &len )) return FALSE;
++    type->Kind = kind;
++    if (FAILED(WindowsCreateString( text, len, &type->Name ))) return FALSE;
++    if (!state_number( r, &ptype ) || !state_text( r, &text, &len ))
++    {
++        WindowsDeleteString( type->Name );
++        return FALSE;
++    }
++    *parameter = state_parameter( ptype, text, len );
++    return TRUE;
++}
++
++static HRESULT frame_set_state( struct content_host *impl, HSTRING state, boolean suppress )
++{
++    struct state_reader r;
++    IPageStackEntry *entry;
++    IInspectable *parameter, *current_parameter = NULL;
++    TypeName type, current = {0};
++    INT64 version, back, forward, i;
++    UINT32 len;
++    boolean success;
++    HRESULT hr;
++
++    TRACE( "frame %p, state %s, suppress %d.\n", impl, debugstr_hstring(state), suppress );
++    if (FAILED(hr = frame_stacks( impl ))) return hr;
++    r.p = WindowsGetStringRawBuffer( state, &len );
++    r.end = r.p + len;
++    if (!state_number( &r, &version ) || version != 1 || !state_number( &r, &back ) || !state_number( &r, &forward ) ||
++        back < 0 || forward < 0)
++    {
++        WARN( "not a navigation state: %s.\n", debugstr_hstring(state) );
++        return E_INVALIDARG;
++    }
++    IVector_PageStackEntry_Clear( back_stack( impl ) );
++    IVector_PageStackEntry_Clear( forward_stack( impl ) );
++    for (i = 0; i < back + 1 + forward; i++)
++    {
++        if (!state_read_entry( &r, &type, &parameter ))
++        {
++            WARN( "bad navigation state: %s.\n", debugstr_hstring(state) );
++            hr = E_INVALIDARG;
++            break;
++        }
++        if (i == back)
++        {
++            current = type;
++            current_parameter = parameter;
++            continue;
++        }
++        if (SUCCEEDED(page_entry_create( &type, parameter, NULL, NULL, &entry )))
++        {
++            if (i < back) IVector_PageStackEntry_Append( back_stack( impl ), entry );
++            else IVector_PageStackEntry_Append( forward_stack( impl ), entry );
++            IPageStackEntry_Release( entry );
++        }
++        WindowsDeleteString( type.Name );
++        if (parameter) IInspectable_Release( parameter );
++    }
++    if (SUCCEEDED(hr) && current.Name && WindowsGetStringLen( current.Name ))
++    {
++        if (suppress)
++        {
++            /* the current page is remembered, not shown: the app navigates itself */
++            WindowsDeleteString( impl->page_type.Name );
++            impl->page_type.Kind = current.Kind;
++            WindowsDuplicateString( current.Name, &impl->page_type.Name );
++            if (current_parameter) IInspectable_AddRef( current_parameter );
++            if (impl->page_parameter) IInspectable_Release( impl->page_parameter );
++            impl->page_parameter = current_parameter;
++        }
++        /* on Windows the page restored gets OnNavigatedTo with NavigationMode.Refresh, not New: its saved page
++         * state is loaded, not cleared (NavigationHelper) */
++        else hr = frame_navigate_mode( impl, current, current_parameter, NULL, NavigationMode_Refresh, NULL, &success );
++    }
++    WindowsDeleteString( current.Name );
++    if (current_parameter) IInspectable_Release( current_parameter );
++    return hr;
++}
++
++static HRESULT WINAPI frame_SetNavigationState( IFrame *iface, HSTRING state )
++{
++    return frame_set_state( impl_from_IFrame( iface ), state, FALSE );
+ }
+ 
+ static const struct IFrameVtbl frame_vtbl =
+@@ -870,6 +1182,82 @@
+     frame3_GoBack,
+ };
+ 
++/* IFrame4 */
++
++DEFINE_IINSPECTABLE_( frame4, IFrame4, struct content_host, impl_from_IFrame4, IFrame4_iface, impl->element.outer )
++
++static HRESULT WINAPI frame4_SetNavigationStateWithNavigationControl( IFrame4 *iface, HSTRING state, boolean suppress )
++{
++    return frame_set_state( impl_from_IFrame4( iface ), state, suppress );
++}
++
++static const struct IFrame4Vtbl frame4_vtbl =
++{
++    frame4_QueryInterface,
++    frame4_AddRef,
++    frame4_Release,
++    /* IInspectable methods */
++    frame4_GetIids,
++    frame4_GetRuntimeClassName,
++    frame4_GetTrustLevel,
++    /* IFrame4 methods */
++    frame4_SetNavigationStateWithNavigationControl,
++};
++
++/* IFrame5 */
++
++DEFINE_IINSPECTABLE_( frame5, IFrame5, struct content_host, impl_from_IFrame5, IFrame5_iface, impl->element.outer )
++
++static HRESULT WINAPI frame5_get_IsNavigationStackEnabled( IFrame5 *iface, boolean *value )
++{
++    *value = !impl_from_IFrame5( iface )->stack_disabled;
++    return S_OK;
++}
++
++static HRESULT WINAPI frame5_put_IsNavigationStackEnabled( IFrame5 *iface, boolean value )
++{
++    TRACE( "iface %p, value %d.\n", iface, value );
++    impl_from_IFrame5( iface )->stack_disabled = !value;
++    return S_OK;
++}
++
++/* Navigate with options: the transition to use, and whether this navigation goes in the history */
++static HRESULT WINAPI frame5_NavigateToType( IFrame5 *iface, TypeName type, IInspectable *parameter,
++                                             IFrameNavigationOptions *options, boolean *value )
++{
++    struct content_host *impl = impl_from_IFrame5( iface );
++    INavigationTransitionInfo *transition = NULL;
++    boolean stack = TRUE, saved = impl->stack_disabled;
++    HRESULT hr;
++
++    TRACE( "iface %p, type %s, parameter %p, options %p.\n", iface, debugstr_hstring(type.Name), parameter, options );
++    if (options)
++    {
++        IFrameNavigationOptions_get_IsNavigationStackEnabled( options, &stack );
++        IFrameNavigationOptions_get_TransitionInfoOverride( options, &transition );
++    }
++    if (!stack) impl->stack_disabled = TRUE;
++    hr = frame_navigate_mode( impl, type, parameter, transition, NavigationMode_New, NULL, value );
++    impl->stack_disabled = saved;
++    if (transition) INavigationTransitionInfo_Release( transition );
++    return hr;
++}
++
++static const struct IFrame5Vtbl frame5_vtbl =
++{
++    frame5_QueryInterface,
++    frame5_AddRef,
++    frame5_Release,
++    /* IInspectable methods */
++    frame5_GetIids,
++    frame5_GetRuntimeClassName,
++    frame5_GetTrustLevel,
++    /* IFrame5 methods */
++    frame5_get_IsNavigationStackEnabled,
++    frame5_put_IsNavigationStackEnabled,
++    frame5_NavigateToType,
++};
++
+ /* IPageOverrides: the base class implementations, which do nothing */
+ 
+ DEFINE_IINSPECTABLE_( page_overrides, IPageOverrides, struct content_host, impl_from_IPageOverrides,
+@@ -1431,6 +1819,8 @@
+     impl->IFrame_iface.lpVtbl = &frame_vtbl;
+     impl->IFrame2_iface.lpVtbl = &frame2_vtbl;
+     impl->IFrame3_iface.lpVtbl = &frame3_vtbl;
++    impl->IFrame4_iface.lpVtbl = &frame4_vtbl;
++    impl->IFrame5_iface.lpVtbl = &frame5_vtbl;
+     impl->IPageOverrides_iface.lpVtbl = &page_overrides_vtbl;
+     impl->INavigate_iface.lpVtbl = &navigate_vtbl;
+     impl->IContentControl_iface.lpVtbl = &content_control_vtbl;
