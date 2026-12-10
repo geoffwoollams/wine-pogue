@@ -397,6 +397,69 @@ static class Program
             return again.Count == 1 && again[0].Label == "commentary" && p.GetVideoTracks().Count == 0;
         });
 
+        // AdaptiveMediaSource: an HLS presentation served on this machine (AG_HLS=http://127.0.0.1:port/, e.g. by
+        // tests/clr/range_server.py, which answers Range requests as real servers do), read for its
+        // bit rates and whether it is live, played through MediaSource.CreateFromAdaptiveMediaSource
+        string hls = Environment.GetEnvironmentVariable("AG_HLS");
+        Func<string, Windows.Media.Streaming.Adaptive.AdaptiveMediaSourceCreationResult> adaptive = name =>
+            Windows.Media.Streaming.Adaptive.AdaptiveMediaSource.CreateFromUriAsync(new Uri(hls + name)).AsTask().Result;
+        if (hls == null) Console.WriteLine("skip adaptive media source (AG_HLS not set)");
+        else
+        {
+            Check("adaptive media source", () =>
+            {
+                var r = adaptive("master.m3u8");
+                var s = r.MediaSource;
+                Console.WriteLine($"     {r.Status}: live {s?.IsLive}, bit rates {(s == null ? "-" : string.Join(" ", s.AvailableBitrates))}, current {s?.CurrentPlaybackBitrate}");
+                if (r.Status != Windows.Media.Streaming.Adaptive.AdaptiveMediaSourceCreationStatus.Success || s.IsLive ||
+                    s.AvailableBitrates.Count != 2) return false;
+                var player = new Windows.Media.Playback.MediaPlayer();
+                var opened = new ManualResetEventSlim();
+                player.MediaOpened += (p, e) => opened.Set();
+                player.MediaFailed += (p, e) => { Console.WriteLine($"     failed: {e.Error} {e.ErrorMessage}"); opened.Set(); };
+                player.Source = Windows.Media.Core.MediaSource.CreateFromAdaptiveMediaSource(s);
+                player.Play();
+                opened.Wait(20000);
+                Thread.Sleep(1500);
+                var session = player.PlaybackSession;
+                Console.WriteLine($"     duration {session.NaturalDuration.TotalSeconds:0.0} s, {session.NaturalVideoWidth}x{session.NaturalVideoHeight}, position {session.Position.TotalSeconds:0.0} s, {session.PlaybackState}");
+                bool ok = Math.Abs(session.NaturalDuration.TotalSeconds - 20) < 1 && session.Position.TotalSeconds > 0.3;
+                player.Dispose();
+                return ok;
+            });
+            Check("http progressive mp4", () =>
+            {
+                var player = new Windows.Media.Playback.MediaPlayer();
+                var opened = new ManualResetEventSlim();
+                player.MediaOpened += (p, e) => opened.Set();
+                player.MediaFailed += (p, e) => { Console.WriteLine($"     failed: {e.Error} {e.ErrorMessage}"); opened.Set(); };
+                player.Source = Windows.Media.Core.MediaSource.CreateFromUri(new Uri(hls + "clip.mp4"));
+                player.Play();
+                opened.Wait(20000);
+                Thread.Sleep(1500);
+                var session = player.PlaybackSession;
+                Console.WriteLine($"     mp4 duration {session.NaturalDuration.TotalSeconds:0.0} s, position {session.Position.TotalSeconds:0.0} s");
+                bool ok = Math.Abs(session.NaturalDuration.TotalSeconds - 20) < 1 && session.Position.TotalSeconds > 0.3;
+                player.Dispose();
+                return ok;
+            });
+            Check("adaptive media source, live", () =>
+            {
+                var r = adaptive("live.m3u8");
+                Console.WriteLine($"     {r.Status}: live {r.MediaSource?.IsLive}");
+                return r.Status == Windows.Media.Streaming.Adaptive.AdaptiveMediaSourceCreationStatus.Success && r.MediaSource.IsLive;
+            });
+            Check("adaptive media source, DASH and missing", () =>
+            {
+                var dash = adaptive("manifest.mpd");
+                var missing = adaptive("nothing.m3u8");
+                Console.WriteLine($"     DASH {dash.Status}, missing {missing.Status} {missing.ExtendedError:x8}");
+                return dash.Status == Windows.Media.Streaming.Adaptive.AdaptiveMediaSourceCreationStatus.UnsupportedManifestContentType &&
+                       missing.Status == Windows.Media.Streaming.Adaptive.AdaptiveMediaSourceCreationStatus.ManifestDownloadFailure &&
+                       Windows.Media.Streaming.Adaptive.AdaptiveMediaSource.IsContentTypeSupported("application/x-mpegURL");
+            });
+        }
+
         Console.WriteLine(failed == 0 ? "all checks passed" : failed + " check(s) FAILED");
         return failed == 0 ? 0 : 1;
     }

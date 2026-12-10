@@ -1,0 +1,1585 @@
+Subject: windows.media.playback.mediaplayer: AdaptiveMediaSource plays HLS; mfplat: the FFmpeg scheme handler opens http(s) URLs
+
+AdaptiveMediaSource was a placeholder whose CreateFromUriAsync gave no source. It now downloads the manifest
+(through wininet; an HTTP error gives ManifestDownloadFailure) and reads an HLS playlist: its variants' bit
+rates (AvailableBitrates), whether it is live (a variant's playlist without an end), with the bit rate
+properties, AdvancedSettings, Diagnostics and correlated times. MediaSource.CreateFromAdaptiveMediaSource and
+CreateFromIMediaSource play it: the FFmpeg backend reads HLS itself and chooses the variant. DASH and Smooth
+Streaming manifests give UnsupportedManifestContentType (the backend has no demuxer for them), so apps fall
+back to progressive downloads. The Download* events aren't raised. The class moves from twinapi.appcore.
+The source resolver took the first http: scheme handler that could be made, the urlmon-based one, which opens
+neither HLS playlists nor (here) progressive MP4 over HTTP; the FFmpeg backend's handler, when registered for
+the scheme, is now tried first.
+diff --git a/dlls/windows.media.playback.mediaplayer/adaptive.c b/dlls/windows.media.playback.mediaplayer/adaptive.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.media.playback.mediaplayer/adaptive.c
+@@ -0,0 +1,1337 @@
++/* Windows.Media.Streaming.Adaptive.AdaptiveMediaSource
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* An HLS presentation: its manifest is downloaded and read for its bit rates and whether it is live, and
++ * MediaSource.CreateFromAdaptiveMediaSource plays its address (the media backend reads HLS itself, choosing
++ * the variant). DASH and Smooth Streaming manifests give UnsupportedManifestContentType, so apps fall back to
++ * their progressive downloads. The Download* events aren't raised: the app isn't asked for the segments. */
++
++#include "private.h"
++#include "objidl.h"
++#include "shcore.h"
++#include "wininet.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(mediaplayer);
++
++typedef const void *const *vtbl_t;
++
++static const GUID IID_IAdaptiveMediaSource = {0x4c7332ef,0xd39f,0x4396,{0xb4,0xd9,0x04,0x39,0x57,0xa7,0xc9,0x64}};
++static const GUID IID_IAdaptiveMediaSource2 = {0x17890342,0x6760,0x4bb9,{0xa5,0x8a,0xf7,0xaa,0x98,0xb0,0x8c,0x0e}};
++static const GUID IID_IAdaptiveMediaSource3 = {0xba7023fd,0xc334,0x461b,{0xa3,0x6e,0xc9,0x9f,0x54,0xf7,0x17,0x4a}};
++static const GUID IID_IAdaptiveMediaSourceCreationResult = {0x4686b6b2,0x800f,0x4e31,{0x90,0x93,0x76,0xd4,0x78,0x20,0x13,0xe7}};
++static const GUID IID_IAdaptiveMediaSourceCreationResult2 = {0x1c3243bf,0x1c44,0x404b,{0xa2,0x01,0xdf,0x45,0xac,0x78,0x98,0xe8}};
++static const GUID IID_IAdaptiveMediaSourceAdvancedSettings = {0x55db1680,0x1aeb,0x47dc,{0xaa,0x08,0x9a,0x11,0x61,0x0b,0xa4,0x5a}};
++static const GUID IID_IAdaptiveMediaSourceDiagnostics = {0x9b24ee68,0x962e,0x448c,{0xae,0xbf,0xb2,0x9b,0x56,0x09,0x8e,0x23}};
++static const GUID IID_IAdaptiveMediaSourceCorrelatedTimes = {0x05108787,0xe032,0x48e1,{0xab,0x8d,0x00,0x2b,0x0b,0x30,0x51,0xdf}};
++static const GUID IID_IAdaptiveMediaSourceStatics = {0x50a6bd5d,0x66ef,0x4cd3,{0x95,0x79,0x9e,0x66,0x05,0x07,0xdc,0x3f}};
++static const GUID IID_IMediaSource_ = {0xe7bfb599,0xa09d,0x4c21,{0xbc,0xdf,0x20,0xaf,0x4f,0x86,0xb3,0xd9}};
++static const GUID IID_IAsyncOperation_CreationResult = {0xbe0bcc1d,0xd606,0x59d2,{0xb2,0xf9,0xff,0x20,0x45,0x43,0xda,0x12}};
++static const GUID IID_IVectorView_UINT32_ = {0xe5ce1a07,0x8d33,0x5007,{0xba,0x64,0x7d,0x25,0x08,0xcc,0xf8,0x5c}};
++static const GUID IID_IIterable_UINT32_ = {0x421d4b91,0xb13b,0x5f37,{0xae,0x54,0xb5,0x24,0x9b,0xd8,0x05,0x39}};
++static const GUID IID_IIterator_UINT32_ = {0xf06a2739,0x9443,0x5ef0,{0xb2,0x84,0xdc,0x5a,0xff,0x3e,0x7d,0x10}};
++
++enum creation_status { STATUS_SUCCESS, STATUS_MANIFEST_DOWNLOAD_FAILURE, STATUS_MANIFEST_PARSE_FAILURE,
++                       STATUS_UNSUPPORTED_CONTENT_TYPE };
++
++static HRESULT WINAPI any_GetIids( void *iface, ULONG *count, IID **iids )
++{
++    *count = 0;
++    *iids = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI any_GetTrustLevel( void *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT class_name( const WCHAR *name, HSTRING *out )
++{
++    return WindowsCreateString( name, wcslen( name ), out );
++}
++
++/* ---- IVectorView<UINT32>: AvailableBitrates ---- */
++
++struct bitrates
++{
++    vtbl_t vtbl;
++    vtbl_t iterable_vtbl;
++    LONG ref;
++    UINT32 count;
++    UINT32 values[];
++};
++
++struct bitrates_iterator { vtbl_t vtbl; LONG ref; struct bitrates *list; UINT32 index; };
++
++static struct bitrates *bitrates_from( void *iface ) { return CONTAINING_RECORD( iface, struct bitrates, vtbl ); }
++static struct bitrates *bitrates_from_iterable( void *iface ) { return CONTAINING_RECORD( iface, struct bitrates, iterable_vtbl ); }
++
++static HRESULT WINAPI bitrates_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    struct bitrates *impl = bitrates_from( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IVectorView_UINT32_ )) *out = &impl->vtbl;
++    else if (IsEqualGUID( iid, &IID_IIterable_UINT32_ )) *out = &impl->iterable_vtbl;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    InterlockedIncrement( &impl->ref );
++    return S_OK;
++}
++static ULONG WINAPI bitrates_AddRef( void *iface ) { return InterlockedIncrement( &bitrates_from( iface )->ref ); }
++static ULONG WINAPI bitrates_Release( void *iface )
++{
++    struct bitrates *impl = bitrates_from( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref) free( impl );
++    return ref;
++}
++static HRESULT WINAPI bitrates_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    return class_name( L"Windows.Foundation.Collections.IVectorView`1<UInt32>", name );
++}
++static HRESULT WINAPI bitrates_GetAt( void *iface, UINT32 index, UINT32 *value )
++{
++    struct bitrates *impl = bitrates_from( iface );
++    if (index >= impl->count) return E_BOUNDS;
++    *value = impl->values[index];
++    return S_OK;
++}
++static HRESULT WINAPI bitrates_get_Size( void *iface, UINT32 *value )
++{
++    *value = bitrates_from( iface )->count;
++    return S_OK;
++}
++static HRESULT WINAPI bitrates_IndexOf( void *iface, UINT32 value, UINT32 *index, boolean *found )
++{
++    struct bitrates *impl = bitrates_from( iface );
++    for (*index = 0; *index < impl->count; (*index)++) if (impl->values[*index] == value) return (*found = TRUE), S_OK;
++    *index = 0;
++    *found = FALSE;
++    return S_OK;
++}
++static HRESULT WINAPI bitrates_GetMany( void *iface, UINT32 start, UINT32 size, UINT32 *items, UINT32 *count )
++{
++    struct bitrates *impl = bitrates_from( iface );
++    UINT32 i;
++    for (i = 0; i < size && start + i < impl->count; i++) items[i] = impl->values[start + i];
++    *count = i;
++    return S_OK;
++}
++/* implements Windows.Foundation.Collections.IVectorView<UInt32> */
++static const void *const bitrates_vtbl[] =
++{
++    bitrates_QueryInterface, bitrates_AddRef, bitrates_Release, any_GetIids, bitrates_GetRuntimeClassName,
++    any_GetTrustLevel, bitrates_GetAt, bitrates_get_Size, bitrates_IndexOf, bitrates_GetMany,
++};
++
++static struct bitrates_iterator *iterator_from( void *iface ) { return CONTAINING_RECORD( iface, struct bitrates_iterator, vtbl ); }
++static HRESULT WINAPI iterator_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    struct bitrates_iterator *impl = iterator_from( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IIterator_UINT32_ ))
++    {
++        *out = &impl->vtbl;
++        InterlockedIncrement( &impl->ref );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++static ULONG WINAPI iterator_AddRef( void *iface ) { return InterlockedIncrement( &iterator_from( iface )->ref ); }
++static ULONG WINAPI iterator_Release( void *iface )
++{
++    struct bitrates_iterator *impl = iterator_from( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref)
++    {
++        bitrates_Release( &impl->list->vtbl );
++        free( impl );
++    }
++    return ref;
++}
++static HRESULT WINAPI iterator_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    return class_name( L"Windows.Foundation.Collections.IIterator`1<UInt32>", name );
++}
++static HRESULT WINAPI iterator_get_Current( void *iface, UINT32 *value )
++{
++    struct bitrates_iterator *impl = iterator_from( iface );
++    return bitrates_GetAt( &impl->list->vtbl, impl->index, value );
++}
++static HRESULT WINAPI iterator_get_HasCurrent( void *iface, boolean *value )
++{
++    struct bitrates_iterator *impl = iterator_from( iface );
++    *value = impl->index < impl->list->count;
++    return S_OK;
++}
++static HRESULT WINAPI iterator_MoveNext( void *iface, boolean *value )
++{
++    struct bitrates_iterator *impl = iterator_from( iface );
++    if (impl->index < impl->list->count) impl->index++;
++    return iterator_get_HasCurrent( iface, value );
++}
++static HRESULT WINAPI iterator_GetMany( void *iface, UINT32 size, UINT32 *items, UINT32 *count )
++{
++    struct bitrates_iterator *impl = iterator_from( iface );
++    HRESULT hr = bitrates_GetMany( &impl->list->vtbl, impl->index, size, items, count );
++    impl->index += *count;
++    return hr;
++}
++/* implements Windows.Foundation.Collections.IIterator<UInt32> */
++static const void *const iterator_vtbl[] =
++{
++    iterator_QueryInterface, iterator_AddRef, iterator_Release, any_GetIids, iterator_GetRuntimeClassName,
++    any_GetTrustLevel, iterator_get_Current, iterator_get_HasCurrent, iterator_MoveNext, iterator_GetMany,
++};
++
++static HRESULT WINAPI iterable_QueryInterface( void *iface, REFIID iid, void **out ) { return bitrates_QueryInterface( &bitrates_from_iterable( iface )->vtbl, iid, out ); }
++static ULONG WINAPI iterable_AddRef( void *iface ) { return bitrates_AddRef( &bitrates_from_iterable( iface )->vtbl ); }
++static ULONG WINAPI iterable_Release( void *iface ) { return bitrates_Release( &bitrates_from_iterable( iface )->vtbl ); }
++static HRESULT WINAPI iterable_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    return class_name( L"Windows.Foundation.Collections.IIterable`1<UInt32>", name );
++}
++static HRESULT WINAPI iterable_First( void *iface, void **value )
++{
++    struct bitrates_iterator *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->vtbl = iterator_vtbl;
++    impl->ref = 1;
++    impl->list = bitrates_from_iterable( iface );
++    bitrates_AddRef( &impl->list->vtbl );
++    *value = &impl->vtbl;
++    return S_OK;
++}
++/* implements Windows.Foundation.Collections.IIterable<UInt32> */
++static const void *const iterable_vtbl[] =
++{
++    iterable_QueryInterface, iterable_AddRef, iterable_Release, any_GetIids, iterable_GetRuntimeClassName,
++    any_GetTrustLevel, iterable_First,
++};
++
++static HRESULT bitrates_create( const UINT32 *values, UINT32 count, void **out )
++{
++    struct bitrates *impl;
++
++    if (!(impl = calloc( 1, offsetof( struct bitrates, values[count] ) ))) return E_OUTOFMEMORY;
++    impl->vtbl = bitrates_vtbl;
++    impl->iterable_vtbl = iterable_vtbl;
++    impl->ref = 1;
++    impl->count = count;
++    memcpy( impl->values, values, count * sizeof(*values) );
++    *out = &impl->vtbl;
++    return S_OK;
++}
++
++/* ---- AdaptiveMediaSource ---- */
++
++enum adaptive_event { EVENT_DOWNLOAD_BITRATE, EVENT_PLAYBACK_BITRATE, EVENT_DOWNLOAD_REQUESTED, EVENT_DOWNLOAD_COMPLETED,
++                      EVENT_DOWNLOAD_FAILED, EVENT_DIAGNOSTIC, EVENT_COUNT };
++
++struct adaptive
++{
++    vtbl_t vtbl;              /* IAdaptiveMediaSource */
++    vtbl_t vtbl2;
++    vtbl_t vtbl3;
++    vtbl_t media_source_vtbl; /* IMediaSource */
++    vtbl_t closable_vtbl;
++    vtbl_t settings_vtbl;     /* AdvancedSettings, a part of it */
++    vtbl_t diagnostics_vtbl;  /* Diagnostics, a part of it */
++    vtbl_t times_vtbl;        /* GetCorrelatedTimes' answer, a part of it */
++    LONG ref;
++    CRITICAL_SECTION cs;
++    WCHAR *url;               /* what plays: an HLS playlist's address or path */
++    BOOL live;
++    UINT32 *bitrates, bitrate_count;
++    UINT32 initial_bitrate;
++    TimeSpan desired_live_offset, inbound_window;
++    IInspectable *min_bitrate, *max_bitrate, *seekable_window;   /* IReference<UINT32>, <TimeSpan> */
++    boolean all_segments_independent;
++    IInspectable *headroom_ratio, *downgrade_ratio;               /* IReference<double> */
++    struct event_list events[EVENT_COUNT];
++};
++
++static struct adaptive *adaptive_from( void *iface ) { return CONTAINING_RECORD( iface, struct adaptive, vtbl ); }
++
++static HRESULT WINAPI adaptive_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    struct adaptive *impl = adaptive_from( iface );
++
++    TRACE( "iface %p, iid %s.\n", iface, debugstr_guid( iid ) );
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IAdaptiveMediaSource )) *out = &impl->vtbl;
++    else if (IsEqualGUID( iid, &IID_IAdaptiveMediaSource2 )) *out = &impl->vtbl2;
++    else if (IsEqualGUID( iid, &IID_IAdaptiveMediaSource3 )) *out = &impl->vtbl3;
++    else if (IsEqualGUID( iid, &IID_IMediaSource_ )) *out = &impl->media_source_vtbl;
++    else if (IsEqualGUID( iid, &IID_IClosable )) *out = &impl->closable_vtbl;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    InterlockedIncrement( &impl->ref );
++    return S_OK;
++}
++
++static ULONG WINAPI adaptive_AddRef( void *iface ) { return InterlockedIncrement( &adaptive_from( iface )->ref ); }
++
++static ULONG WINAPI adaptive_Release( void *iface )
++{
++    struct adaptive *impl = adaptive_from( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    UINT32 i;
++
++    if (!ref)
++    {
++        for (i = 0; i < EVENT_COUNT; i++) event_list_clear( &impl->events[i] );
++        if (impl->min_bitrate) IInspectable_Release( impl->min_bitrate );
++        if (impl->max_bitrate) IInspectable_Release( impl->max_bitrate );
++        if (impl->seekable_window) IInspectable_Release( impl->seekable_window );
++        if (impl->headroom_ratio) IInspectable_Release( impl->headroom_ratio );
++        if (impl->downgrade_ratio) IInspectable_Release( impl->downgrade_ratio );
++        impl->cs.DebugInfo->Spare[0] = 0;
++        DeleteCriticalSection( &impl->cs );
++        free( impl->bitrates );
++        free( impl->url );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI adaptive_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    return class_name( L"Windows.Media.Streaming.Adaptive.AdaptiveMediaSource", name );
++}
++
++static HRESULT WINAPI adaptive_get_IsLive( void *iface, boolean *value )
++{
++    *value = adaptive_from( iface )->live;
++    return S_OK;
++}
++
++#define ADAPTIVE_VALUE( name, type, field )                                                                         \
++    static HRESULT WINAPI adaptive_get_##name( void *iface, type *value )                                           \
++    {                                                                                                               \
++        struct adaptive *impl = adaptive_from( iface );                                                             \
++        EnterCriticalSection( &impl->cs );                                                                          \
++        *value = impl->field;                                                                                       \
++        LeaveCriticalSection( &impl->cs );                                                                          \
++        return S_OK;                                                                                                \
++    }                                                                                                               \
++    static HRESULT WINAPI adaptive_put_##name( void *iface, type value )                                            \
++    {                                                                                                               \
++        struct adaptive *impl = adaptive_from( iface );                                                             \
++        EnterCriticalSection( &impl->cs );                                                                          \
++        impl->field = value;                                                                                        \
++        LeaveCriticalSection( &impl->cs );                                                                          \
++        return S_OK;                                                                                                \
++    }
++
++#define ADAPTIVE_OBJECT( name, field, from )                                                                        \
++    static HRESULT WINAPI adaptive_get_##name( void *iface, IInspectable **value )                                  \
++    {                                                                                                               \
++        struct adaptive *impl = from( iface );                                                                      \
++        EnterCriticalSection( &impl->cs );                                                                          \
++        if ((*value = impl->field)) IInspectable_AddRef( *value );                                                  \
++        LeaveCriticalSection( &impl->cs );                                                                          \
++        return S_OK;                                                                                                \
++    }                                                                                                               \
++    static HRESULT WINAPI adaptive_put_##name( void *iface, IInspectable *value )                                   \
++    {                                                                                                               \
++        struct adaptive *impl = from( iface );                                                                      \
++        IInspectable *old;                                                                                          \
++        if (value) IInspectable_AddRef( value );                                                                    \
++        EnterCriticalSection( &impl->cs );                                                                          \
++        old = impl->field;                                                                                          \
++        impl->field = value;                                                                                        \
++        LeaveCriticalSection( &impl->cs );                                                                          \
++        if (old) IInspectable_Release( old );                                                                       \
++        return S_OK;                                                                                                \
++    }
++
++ADAPTIVE_VALUE( DesiredLiveOffset, TimeSpan, desired_live_offset )
++ADAPTIVE_VALUE( InitialBitrate, UINT32, initial_bitrate )
++ADAPTIVE_VALUE( InboundBitsPerSecondWindow, TimeSpan, inbound_window )
++ADAPTIVE_OBJECT( DesiredMinBitrate, min_bitrate, adaptive_from )
++ADAPTIVE_OBJECT( DesiredMaxBitrate, max_bitrate, adaptive_from )
++
++/* the variant played: the backend chooses it, normally the best; the initial one if the app asked for one */
++static UINT32 current_bitrate( struct adaptive *impl )
++{
++    UINT32 i, best = 0;
++
++    EnterCriticalSection( &impl->cs );
++    for (i = 0; i < impl->bitrate_count; i++)
++    {
++        if (impl->initial_bitrate && impl->bitrates[i] == impl->initial_bitrate)
++        {
++            best = impl->initial_bitrate;
++            break;
++        }
++        best = max( best, impl->bitrates[i] );
++    }
++    LeaveCriticalSection( &impl->cs );
++    return best;
++}
++
++static HRESULT WINAPI adaptive_get_CurrentDownloadBitrate( void *iface, UINT32 *value )
++{
++    *value = current_bitrate( adaptive_from( iface ) );
++    return S_OK;
++}
++
++static HRESULT WINAPI adaptive_get_AvailableBitrates( void *iface, void **value )
++{
++    struct adaptive *impl = adaptive_from( iface );
++    return bitrates_create( impl->bitrates, impl->bitrate_count, value );
++}
++
++static HRESULT WINAPI adaptive_get_AudioOnlyPlayback( void *iface, boolean *value )
++{
++    *value = FALSE;
++    return S_OK;
++}
++
++static HRESULT WINAPI adaptive_get_InboundBitsPerSecond( void *iface, UINT64 *value )
++{
++    *value = current_bitrate( adaptive_from( iface ) );
++    return S_OK;
++}
++
++#define ADAPTIVE_EVENT( name, index, from )                                                                         \
++    static HRESULT WINAPI adaptive_add_##name( void *iface, IUnknown *handler, EventRegistrationToken *token )       \
++    {                                                                                                               \
++        if (!handler) return E_INVALIDARG;                                                                          \
++        return event_list_add( &from( iface )->events[index], handler, token );                                     \
++    }                                                                                                               \
++    static HRESULT WINAPI adaptive_remove_##name( void *iface, EventRegistrationToken token )                       \
++    {                                                                                                               \
++        return event_list_remove( &from( iface )->events[index], token );                                           \
++    }
++
++ADAPTIVE_EVENT( DownloadBitrateChanged, EVENT_DOWNLOAD_BITRATE, adaptive_from )
++ADAPTIVE_EVENT( PlaybackBitrateChanged, EVENT_PLAYBACK_BITRATE, adaptive_from )
++ADAPTIVE_EVENT( DownloadRequested, EVENT_DOWNLOAD_REQUESTED, adaptive_from )
++ADAPTIVE_EVENT( DownloadCompleted, EVENT_DOWNLOAD_COMPLETED, adaptive_from )
++ADAPTIVE_EVENT( DownloadFailed, EVENT_DOWNLOAD_FAILED, adaptive_from )
++
++/* implements Windows.Media.Streaming.Adaptive.IAdaptiveMediaSource */
++static const void *const adaptive_vtbl[] =
++{
++    adaptive_QueryInterface, adaptive_AddRef, adaptive_Release, any_GetIids, adaptive_GetRuntimeClassName, any_GetTrustLevel,
++    adaptive_get_IsLive, adaptive_get_DesiredLiveOffset, adaptive_put_DesiredLiveOffset, adaptive_get_InitialBitrate,
++    adaptive_put_InitialBitrate, adaptive_get_CurrentDownloadBitrate, adaptive_get_CurrentDownloadBitrate /* CurrentPlaybackBitrate */,
++    adaptive_get_AvailableBitrates, adaptive_get_DesiredMinBitrate, adaptive_put_DesiredMinBitrate,
++    adaptive_get_DesiredMaxBitrate, adaptive_put_DesiredMaxBitrate, adaptive_get_AudioOnlyPlayback,
++    adaptive_get_InboundBitsPerSecond, adaptive_get_InboundBitsPerSecondWindow, adaptive_put_InboundBitsPerSecondWindow,
++    adaptive_add_DownloadBitrateChanged, adaptive_remove_DownloadBitrateChanged, adaptive_add_PlaybackBitrateChanged,
++    adaptive_remove_PlaybackBitrateChanged, adaptive_add_DownloadRequested, adaptive_remove_DownloadRequested,
++    adaptive_add_DownloadCompleted, adaptive_remove_DownloadCompleted, adaptive_add_DownloadFailed,
++    adaptive_remove_DownloadFailed,
++};
++
++/* the other interfaces of it */
++#define PART( name, member )                                                                                        \
++    static struct adaptive *name##_from( void *iface ) { return CONTAINING_RECORD( iface, struct adaptive, member ); } \
++    static HRESULT WINAPI name##_QueryInterface( void *iface, REFIID iid, void **out )                              \
++    {                                                                                                               \
++        return adaptive_QueryInterface( &name##_from( iface )->vtbl, iid, out );                                    \
++    }                                                                                                               \
++    static ULONG WINAPI name##_AddRef( void *iface ) { return adaptive_AddRef( &name##_from( iface )->vtbl ); }     \
++    static ULONG WINAPI name##_Release( void *iface ) { return adaptive_Release( &name##_from( iface )->vtbl ); }   \
++    static HRESULT WINAPI name##_GetRuntimeClassName( void *iface, HSTRING *name )                                 \
++    {                                                                                                               \
++        return adaptive_GetRuntimeClassName( iface, name );                                                         \
++    }
++
++/* the objects that are parts of it but aren't it: their own QueryInterface, its reference count */
++#define TEAR_OFF( name, member, iid, runtime_class )                                                                \
++    static struct adaptive *name##_from( void *iface ) { return CONTAINING_RECORD( iface, struct adaptive, member ); } \
++    static HRESULT WINAPI name##_QueryInterface( void *iface, REFIID riid, void **out )                             \
++    {                                                                                                               \
++        if (IsEqualGUID( riid, &IID_IUnknown ) || IsEqualGUID( riid, &IID_IInspectable ) ||                         \
++            IsEqualGUID( riid, &IID_IAgileObject ) || IsEqualGUID( riid, iid ))                                     \
++        {                                                                                                           \
++            *out = iface;                                                                                           \
++            InterlockedIncrement( &name##_from( iface )->ref );                                                     \
++            return S_OK;                                                                                            \
++        }                                                                                                           \
++        *out = NULL;                                                                                                \
++        return E_NOINTERFACE;                                                                                       \
++    }                                                                                                               \
++    static ULONG WINAPI name##_AddRef( void *iface ) { return adaptive_AddRef( &name##_from( iface )->vtbl ); }     \
++    static ULONG WINAPI name##_Release( void *iface ) { return adaptive_Release( &name##_from( iface )->vtbl ); }   \
++    static HRESULT WINAPI name##_GetRuntimeClassName( void *iface, HSTRING *name )                                 \
++    {                                                                                                               \
++        return class_name( runtime_class, name );                                                                   \
++    }
++
++PART( adaptive2, vtbl2 )
++
++static HRESULT WINAPI adaptive2_get_AdvancedSettings( void *iface, void **value )
++{
++    struct adaptive *impl = adaptive2_from( iface );
++    *value = &impl->settings_vtbl;
++    adaptive_AddRef( &impl->vtbl );
++    return S_OK;
++}
++
++/* implements Windows.Media.Streaming.Adaptive.IAdaptiveMediaSource2 */
++static const void *const adaptive2_vtbl[] =
++{
++    adaptive2_QueryInterface, adaptive2_AddRef, adaptive2_Release, any_GetIids, adaptive2_GetRuntimeClassName,
++    any_GetTrustLevel, adaptive2_get_AdvancedSettings,
++};
++
++PART( adaptive3, vtbl3 )
++
++static HRESULT WINAPI adaptive3_get_MinLiveOffset( void *iface, IInspectable **value )
++{
++    *value = NULL;   /* not known: the backend keeps the live edge */
++    return S_OK;
++}
++
++static HRESULT WINAPI adaptive3_get_MaxSeekableWindowSize( void *iface, IInspectable **value )
++{
++    *value = NULL;
++    return S_OK;
++}
++
++ADAPTIVE_OBJECT( DesiredSeekableWindowSize, seekable_window, adaptive3_from )
++
++static HRESULT WINAPI adaptive3_get_Diagnostics( void *iface, void **value )
++{
++    struct adaptive *impl = adaptive3_from( iface );
++    *value = &impl->diagnostics_vtbl;
++    adaptive_AddRef( &impl->vtbl );
++    return S_OK;
++}
++
++static HRESULT WINAPI adaptive3_GetCorrelatedTimes( void *iface, void **value )
++{
++    struct adaptive *impl = adaptive3_from( iface );
++    *value = &impl->times_vtbl;
++    adaptive_AddRef( &impl->vtbl );
++    return S_OK;
++}
++
++/* implements Windows.Media.Streaming.Adaptive.IAdaptiveMediaSource3 */
++static const void *const adaptive3_vtbl[] =
++{
++    adaptive3_QueryInterface, adaptive3_AddRef, adaptive3_Release, any_GetIids, adaptive3_GetRuntimeClassName,
++    any_GetTrustLevel, adaptive3_get_MinLiveOffset, adaptive3_get_MaxSeekableWindowSize,
++    adaptive_get_DesiredSeekableWindowSize, adaptive_put_DesiredSeekableWindowSize, adaptive3_get_Diagnostics,
++    adaptive3_GetCorrelatedTimes,
++};
++
++PART( media_source, media_source_vtbl )
++
++/* implements Windows.Media.Core.IMediaSource */
++static const void *const media_source_vtbl[] =
++{
++    media_source_QueryInterface, media_source_AddRef, media_source_Release, any_GetIids,
++    media_source_GetRuntimeClassName, any_GetTrustLevel,
++};
++
++PART( closable, closable_vtbl )
++
++static HRESULT WINAPI closable_Close( void *iface )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++
++/* implements Windows.Foundation.IClosable */
++static const void *const closable_vtbl[] =
++{
++    closable_QueryInterface, closable_AddRef, closable_Release, any_GetIids, closable_GetRuntimeClassName,
++    any_GetTrustLevel, closable_Close,
++};
++
++TEAR_OFF( settings, settings_vtbl, &IID_IAdaptiveMediaSourceAdvancedSettings,
++          L"Windows.Media.Streaming.Adaptive.AdaptiveMediaSourceAdvancedSettings" )
++
++static HRESULT WINAPI settings_get_AllSegmentsIndependent( void *iface, boolean *value )
++{
++    *value = settings_from( iface )->all_segments_independent;
++    return S_OK;
++}
++
++static HRESULT WINAPI settings_put_AllSegmentsIndependent( void *iface, boolean value )
++{
++    settings_from( iface )->all_segments_independent = value;
++    return S_OK;
++}
++
++ADAPTIVE_OBJECT( DesiredBitrateHeadroomRatio, headroom_ratio, settings_from )
++ADAPTIVE_OBJECT( BitrateDowngradeTriggerRatio, downgrade_ratio, settings_from )
++
++/* implements Windows.Media.Streaming.Adaptive.IAdaptiveMediaSourceAdvancedSettings */
++static const void *const settings_vtbl[] =
++{
++    settings_QueryInterface, settings_AddRef, settings_Release, any_GetIids, settings_GetRuntimeClassName,
++    any_GetTrustLevel, settings_get_AllSegmentsIndependent, settings_put_AllSegmentsIndependent,
++    adaptive_get_DesiredBitrateHeadroomRatio, adaptive_put_DesiredBitrateHeadroomRatio,
++    adaptive_get_BitrateDowngradeTriggerRatio, adaptive_put_BitrateDowngradeTriggerRatio,
++};
++
++TEAR_OFF( diagnostics, diagnostics_vtbl, &IID_IAdaptiveMediaSourceDiagnostics,
++          L"Windows.Media.Streaming.Adaptive.AdaptiveMediaSourceDiagnostics" )
++ADAPTIVE_EVENT( DiagnosticAvailable, EVENT_DIAGNOSTIC, diagnostics_from )
++
++/* implements Windows.Media.Streaming.Adaptive.IAdaptiveMediaSourceDiagnostics */
++static const void *const diagnostics_vtbl[] =
++{
++    diagnostics_QueryInterface, diagnostics_AddRef, diagnostics_Release, any_GetIids, diagnostics_GetRuntimeClassName,
++    any_GetTrustLevel, adaptive_add_DiagnosticAvailable, adaptive_remove_DiagnosticAvailable,
++};
++
++TEAR_OFF( times, times_vtbl, &IID_IAdaptiveMediaSourceCorrelatedTimes,
++          L"Windows.Media.Streaming.Adaptive.AdaptiveMediaSourceCorrelatedTimes" )
++
++static HRESULT WINAPI times_get_null( void *iface, IInspectable **value )
++{
++    *value = NULL;   /* the stream's own clock isn't known */
++    return S_OK;
++}
++
++/* implements Windows.Media.Streaming.Adaptive.IAdaptiveMediaSourceCorrelatedTimes */
++static const void *const times_vtbl[] =
++{
++    times_QueryInterface, times_AddRef, times_Release, any_GetIids, times_GetRuntimeClassName, any_GetTrustLevel,
++    times_get_null /* Position */, times_get_null /* PresentationTimeStamp */, times_get_null /* ProgramDateTime */,
++};
++
++static struct adaptive *adaptive_create( WCHAR *url, BOOL live, UINT32 *bitrates, UINT32 count )
++{
++    struct adaptive *impl;
++    UINT32 i;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return NULL;
++    impl->vtbl = adaptive_vtbl;
++    impl->vtbl2 = adaptive2_vtbl;
++    impl->vtbl3 = adaptive3_vtbl;
++    impl->media_source_vtbl = media_source_vtbl;
++    impl->closable_vtbl = closable_vtbl;
++    impl->settings_vtbl = settings_vtbl;
++    impl->diagnostics_vtbl = diagnostics_vtbl;
++    impl->times_vtbl = times_vtbl;
++    impl->ref = 1;
++    InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
++    impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": adaptive.cs");
++    for (i = 0; i < EVENT_COUNT; i++) event_list_init( &impl->events[i] );
++    impl->url = url;
++    impl->live = live;
++    impl->bitrates = bitrates;
++    impl->bitrate_count = count;
++    impl->inbound_window.Duration = 300000000;   /* Windows' 30 seconds */
++    return impl;
++}
++
++/* the playlist address of an AdaptiveMediaSource of ours, for MediaSource.CreateFromAdaptiveMediaSource */
++HRESULT adaptive_source_url( IInspectable *object, WCHAR **url )
++{
++    struct adaptive *impl;
++    void *iface;
++
++    *url = NULL;
++    if (!object || FAILED(IInspectable_QueryInterface( object, &IID_IAdaptiveMediaSource, &iface ))) return E_INVALIDARG;
++    if (*(vtbl_t *)iface != adaptive_vtbl)
++    {
++        IUnknown_Release( (IUnknown *)iface );
++        return E_INVALIDARG;
++    }
++    impl = adaptive_from( iface );
++    *url = wcsdup( impl->url );
++    adaptive_Release( iface );
++    return *url ? S_OK : E_OUTOFMEMORY;
++}
++
++/* ---- the manifest ---- */
++
++/* a URL's or a file's contents, nul terminated; an HTTP error status is a failure */
++static HRESULT read_resource( const WCHAR *url, IStream *given, char **data, UINT32 *size )
++{
++    static HINTERNET (WINAPI *open)( const WCHAR *, DWORD, const WCHAR *, const WCHAR *, DWORD );
++    static HINTERNET (WINAPI *open_url)( HINTERNET, const WCHAR *, const WCHAR *, DWORD, DWORD, DWORD_PTR );
++    static BOOL (WINAPI *query_info)( HINTERNET, DWORD, void *, DWORD *, DWORD * );
++    static BOOL (WINAPI *read_file)( HINTERNET, void *, DWORD, DWORD * );
++    static BOOL (WINAPI *close_handle)( HINTERNET );
++    HINTERNET session = NULL, request = NULL;
++    char *buffer = NULL;
++    UINT32 length = 0, capacity = 0;
++    BOOL http = !given && wcsstr( url, L"://" );
++    HANDLE file = INVALID_HANDLE_VALUE;
++    HRESULT hr = S_OK;
++
++    if (http)
++    {
++        DWORD status = 0, status_size = sizeof(status);
++        HMODULE wininet;
++
++        if (!close_handle && (wininet = LoadLibraryW( L"wininet.dll" )))
++        {
++            open = (void *)GetProcAddress( wininet, "InternetOpenW" );
++            open_url = (void *)GetProcAddress( wininet, "InternetOpenUrlW" );
++            query_info = (void *)GetProcAddress( wininet, "HttpQueryInfoW" );
++            read_file = (void *)GetProcAddress( wininet, "InternetReadFile" );
++            close_handle = (void *)GetProcAddress( wininet, "InternetCloseHandle" );
++        }
++        if (!close_handle || !open || !open_url || !query_info || !read_file) return E_NOTIMPL;
++        if (!(session = open( L"Windows-Media-Player/12.0", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0 )))
++            return HRESULT_FROM_WIN32( GetLastError() );
++        if (!(request = open_url( session, url, NULL, 0, INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE, 0 )))
++            hr = HRESULT_FROM_WIN32( GetLastError() );
++        else if (query_info( request, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &status, &status_size, NULL ) &&
++                 status >= 400)
++            hr = status == 404 ? HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ) : HTTP_E_STATUS_UNEXPECTED;
++        if (FAILED(hr))
++        {
++            WARN( "%s: status %lu, hr %#lx.\n", debugstr_w(url), status, hr );
++            if (request) close_handle( request );
++            close_handle( session );
++            return hr;
++        }
++    }
++    else if (!given)
++    {
++        file = CreateFileW( url, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
++        if (file == INVALID_HANDLE_VALUE) return HRESULT_FROM_WIN32( GetLastError() );
++    }
++
++    for (;;)
++    {
++        DWORD done = 0;
++
++        if (capacity - length < 4097)
++        {
++            char *grown;
++            if (capacity >= (16 << 20) || !(grown = realloc( buffer, (capacity = capacity ? capacity * 2 : 16384) )))
++            {
++                hr = E_OUTOFMEMORY;
++                break;
++            }
++            buffer = grown;
++        }
++        if (http)
++        {
++            if (!read_file( request, buffer + length, 4096, &done )) hr = HRESULT_FROM_WIN32( GetLastError() );
++        }
++        else if (given)
++        {
++            ULONG got = 0;
++            hr = IStream_Read( given, buffer + length, 4096, &got );
++            done = got;
++        }
++        else if (!ReadFile( file, buffer + length, 4096, &done, NULL )) hr = HRESULT_FROM_WIN32( GetLastError() );
++        if (FAILED(hr) || !done) break;
++        length += done;
++    }
++    if (http)
++    {
++        close_handle( request );
++        close_handle( session );
++    }
++    if (file != INVALID_HANDLE_VALUE) CloseHandle( file );
++    if (hr == S_FALSE) hr = S_OK;
++    if (FAILED(hr))
++    {
++        free( buffer );
++        return hr;
++    }
++    buffer[length] = 0;
++    *data = buffer;
++    *size = length;
++    return S_OK;
++}
++
++/* a playlist line's address, from the playlist's own */
++static WCHAR *resolve_url( const WCHAR *base, const char *line, UINT32 len )
++{
++    WCHAR *rel, *out;
++    const WCHAR *end;
++    UINT32 n, keep;
++
++    if (!(rel = malloc( (len + 1) * sizeof(WCHAR) ))) return NULL;
++    n = MultiByteToWideChar( CP_UTF8, 0, line, len, rel, len );
++    rel[n] = 0;
++    if (wcsstr( rel, L"://" )) return rel;
++    if (rel[0] == '/' && (end = wcsstr( base, L"://" )) && (end = wcschr( end + 3, '/' ))) keep = end - base;
++    else
++    {
++        const WCHAR *slash = wcsrchr( base, '/' ), *backslash = wcsrchr( base, '\\' );
++        if (backslash > slash) slash = backslash;
++        keep = slash ? slash - base + 1 : 0;
++    }
++    if ((out = malloc( (keep + n + 1) * sizeof(WCHAR) )))
++    {
++        memcpy( out, base, keep * sizeof(WCHAR) );
++        memcpy( out + keep, rel, (n + 1) * sizeof(WCHAR) );
++    }
++    free( rel );
++    return out;
++}
++
++static int __cdecl compare_bitrates( const void *a, const void *b )
++{
++    UINT32 x = *(const UINT32 *)a, y = *(const UINT32 *)b;
++    return x < y ? -1 : x > y;
++}
++
++struct manifest
++{
++    enum creation_status status;
++    HRESULT error;
++    BOOL live;
++    UINT32 *bitrates, count;
++};
++
++static void parse_hls( const WCHAR *url, const char *text, struct manifest *out, BOOL nested )
++{
++    const char *line = text, *next, *value;
++    WCHAR *variant = NULL;
++    BOOL master = FALSE, media = FALSE, ended = FALSE, want_uri = FALSE;
++    UINT32 len, capacity = 0;
++
++    for (; *line; line = next)
++    {
++        next = line + strcspn( line, "\r\n" );
++        len = next - line;
++        while (*next == '\r' || *next == '\n') next++;
++        if (!len) continue;
++        if (!strncmp( line, "#EXT-X-STREAM-INF:", 18 ))
++        {
++            master = want_uri = TRUE;
++            for (value = line; (value = strstr( value, "BANDWIDTH=" )) && value < line + len; value += 10)
++            {
++                if (value > line && value[-1] != ':' && value[-1] != ',') continue;   /* AVERAGE-BANDWIDTH */
++                if (out->count == capacity)
++                {
++                    UINT32 *grown = realloc( out->bitrates, (capacity = capacity ? capacity * 2 : 8) * sizeof(UINT32) );
++                    if (!grown) break;
++                    out->bitrates = grown;
++                }
++                out->bitrates[out->count++] = strtoul( value + 10, NULL, 10 );
++                break;
++            }
++        }
++        else if (!strncmp( line, "#EXTINF:", 8 )) media = TRUE;
++        else if (!strncmp( line, "#EXT-X-ENDLIST", 14 )) ended = TRUE;
++        else if (!strncmp( line, "#EXT-X-PLAYLIST-TYPE:VOD", 24 )) ended = TRUE;
++        else if (line[0] != '#' && want_uri && !variant)
++        {
++            variant = resolve_url( url, line, len );
++            want_uri = FALSE;
++        }
++    }
++
++    if (master && variant && !nested)
++    {
++        /* whether it is live is in the variants' playlists */
++        struct manifest inner = {0};
++        char *data;
++        UINT32 size;
++
++        TRACE( "first variant %s.\n", debugstr_w(variant) );
++        if (SUCCEEDED(read_resource( variant, NULL, &data, &size )))
++        {
++            parse_hls( variant, data, &inner, TRUE );
++            out->live = inner.live;
++            free( data );
++        }
++        free( inner.bitrates );
++    }
++    else if (media) out->live = !ended;
++    free( variant );
++    if (out->count) qsort( out->bitrates, out->count, sizeof(UINT32), compare_bitrates );
++}
++
++static void read_manifest( const WCHAR *url, IStream *stream, struct manifest *out )
++{
++    const char *start;
++    char *data;
++    UINT32 size;
++
++    memset( out, 0, sizeof(*out) );
++    if (FAILED(out->error = read_resource( url, stream, &data, &size )))
++    {
++        WARN( "%s can't be read: %#lx.\n", debugstr_w(url), out->error );
++        out->status = STATUS_MANIFEST_DOWNLOAD_FAILURE;
++        return;
++    }
++    start = data;
++    if (!strncmp( start, "\xef\xbb\xbf", 3 )) start += 3;
++    while (*start == ' ' || *start == '\t' || *start == '\r' || *start == '\n') start++;
++    if (!strncmp( start, "#EXTM3U", 7 )) parse_hls( url, start, out, FALSE );
++    else if (strstr( start, "<MPD" ) || strstr( start, "<SmoothStreamingMedia" ))
++    {
++        WARN( "%s: DASH and Smooth Streaming aren't supported.\n", debugstr_w(url) );
++        out->status = STATUS_UNSUPPORTED_CONTENT_TYPE;
++        out->error = MF_E_UNSUPPORTED_FORMAT;
++    }
++    else
++    {
++        out->status = STATUS_MANIFEST_PARSE_FAILURE;
++        out->error = MF_E_INVALID_FORMAT;
++    }
++    TRACE( "%s: status %u, live %d, %u bit rates.\n", debugstr_w(url), out->status, out->live, out->count );
++    free( data );
++}
++
++/* ---- AdaptiveMediaSourceCreationResult ---- */
++
++struct result
++{
++    vtbl_t vtbl;
++    vtbl_t vtbl2;
++    LONG ref;
++    enum creation_status status;
++    HRESULT error;
++    struct adaptive *source;
++};
++
++static struct result *result_from( void *iface ) { return CONTAINING_RECORD( iface, struct result, vtbl ); }
++static struct result *result_from2( void *iface ) { return CONTAINING_RECORD( iface, struct result, vtbl2 ); }
++
++static HRESULT WINAPI result_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    struct result *impl = result_from( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IAdaptiveMediaSourceCreationResult )) *out = &impl->vtbl;
++    else if (IsEqualGUID( iid, &IID_IAdaptiveMediaSourceCreationResult2 )) *out = &impl->vtbl2;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    InterlockedIncrement( &impl->ref );
++    return S_OK;
++}
++static ULONG WINAPI result_AddRef( void *iface ) { return InterlockedIncrement( &result_from( iface )->ref ); }
++static ULONG WINAPI result_Release( void *iface )
++{
++    struct result *impl = result_from( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        if (impl->source) adaptive_Release( &impl->source->vtbl );
++        free( impl );
++    }
++    return ref;
++}
++static HRESULT WINAPI result_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    return class_name( L"Windows.Media.Streaming.Adaptive.AdaptiveMediaSourceCreationResult", name );
++}
++static HRESULT WINAPI result_get_Status( void *iface, INT32 *value )
++{
++    *value = result_from( iface )->status;
++    return S_OK;
++}
++static HRESULT WINAPI result_get_MediaSource( void *iface, void **value )
++{
++    struct result *impl = result_from( iface );
++
++    if (!impl->source)
++    {
++        *value = NULL;
++        return S_OK;
++    }
++    *value = &impl->source->vtbl;
++    adaptive_AddRef( *value );
++    return S_OK;
++}
++static HRESULT WINAPI result_get_HttpResponseMessage( void *iface, IInspectable **value )
++{
++    *value = NULL;   /* the manifest wasn't fetched through Windows.Web.Http */
++    return S_OK;
++}
++/* implements Windows.Media.Streaming.Adaptive.IAdaptiveMediaSourceCreationResult */
++static const void *const result_vtbl[] =
++{
++    result_QueryInterface, result_AddRef, result_Release, any_GetIids, result_GetRuntimeClassName, any_GetTrustLevel,
++    result_get_Status, result_get_MediaSource, result_get_HttpResponseMessage,
++};
++
++static HRESULT WINAPI result2_QueryInterface( void *iface, REFIID iid, void **out ) { return result_QueryInterface( &result_from2( iface )->vtbl, iid, out ); }
++static ULONG WINAPI result2_AddRef( void *iface ) { return result_AddRef( &result_from2( iface )->vtbl ); }
++static ULONG WINAPI result2_Release( void *iface ) { return result_Release( &result_from2( iface )->vtbl ); }
++static HRESULT WINAPI result2_get_ExtendedError( void *iface, HRESULT *value )
++{
++    *value = result_from2( iface )->error;
++    return S_OK;
++}
++/* implements Windows.Media.Streaming.Adaptive.IAdaptiveMediaSourceCreationResult2 */
++static const void *const result2_vtbl[] =
++{
++    result2_QueryInterface, result2_AddRef, result2_Release, any_GetIids, result_GetRuntimeClassName, any_GetTrustLevel,
++    result2_get_ExtendedError,
++};
++
++/* ---- IAsyncOperation<AdaptiveMediaSourceCreationResult> ---- */
++
++typedef HRESULT (WINAPI *completed_invoke_fn)( IUnknown *handler, void *operation, AsyncStatus status );
++
++struct operation
++{
++    vtbl_t vtbl;
++    IAsyncInfo IAsyncInfo_iface;
++    LONG ref;
++    CRITICAL_SECTION cs;
++    AsyncStatus status;
++    struct result *result;
++    IUnknown *handler;
++    BOOL handler_set;
++    /* what to read */
++    WCHAR *url;
++    IStream *stream;
++};
++
++static struct operation *operation_from( void *iface ) { return CONTAINING_RECORD( iface, struct operation, vtbl ); }
++
++static HRESULT WINAPI operation_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    struct operation *impl = operation_from( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IAsyncOperation_CreationResult )) *out = &impl->vtbl;
++    else if (IsEqualGUID( iid, &IID_IAsyncInfo )) *out = &impl->IAsyncInfo_iface;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    InterlockedIncrement( &impl->ref );
++    return S_OK;
++}
++static ULONG WINAPI operation_AddRef( void *iface ) { return InterlockedIncrement( &operation_from( iface )->ref ); }
++static ULONG WINAPI operation_Release( void *iface )
++{
++    struct operation *impl = operation_from( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        if (impl->result) result_Release( &impl->result->vtbl );
++        if (impl->handler) IUnknown_Release( impl->handler );
++        if (impl->stream) IStream_Release( impl->stream );
++        free( impl->url );
++        impl->cs.DebugInfo->Spare[0] = 0;
++        DeleteCriticalSection( &impl->cs );
++        free( impl );
++    }
++    return ref;
++}
++static HRESULT WINAPI operation_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    return class_name( L"Windows.Foundation.IAsyncOperation`1<Windows.Media.Streaming.Adaptive.AdaptiveMediaSourceCreationResult>", name );
++}
++static HRESULT WINAPI operation_put_Completed( void *iface, IUnknown *handler )
++{
++    struct operation *impl = operation_from( iface );
++    AsyncStatus status;
++
++    EnterCriticalSection( &impl->cs );
++    if (impl->handler_set)
++    {
++        LeaveCriticalSection( &impl->cs );
++        return E_ILLEGAL_DELEGATE_ASSIGNMENT;
++    }
++    impl->handler_set = TRUE;
++    status = impl->status;
++    if (handler && status == Started)
++    {
++        impl->handler = handler;
++        IUnknown_AddRef( handler );
++        handler = NULL;
++    }
++    LeaveCriticalSection( &impl->cs );
++    if (handler) ((completed_invoke_fn)(*(void ***)handler)[3])( handler, iface, status );
++    return S_OK;
++}
++static HRESULT WINAPI operation_get_Completed( void *iface, IUnknown **handler )
++{
++    struct operation *impl = operation_from( iface );
++
++    EnterCriticalSection( &impl->cs );
++    if ((*handler = impl->handler)) IUnknown_AddRef( *handler );
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++static HRESULT WINAPI operation_GetResults( void *iface, void **value )
++{
++    struct operation *impl = operation_from( iface );
++    HRESULT hr = S_OK;
++
++    EnterCriticalSection( &impl->cs );
++    if (impl->status != Completed) hr = E_ILLEGAL_METHOD_CALL;
++    else
++    {
++        *value = &impl->result->vtbl;
++        result_AddRef( *value );
++    }
++    LeaveCriticalSection( &impl->cs );
++    return hr;
++}
++/* implements Windows.Foundation.IAsyncOperation<Windows.Media.Streaming.Adaptive.AdaptiveMediaSourceCreationResult> */
++static const void *const operation_vtbl[] =
++{
++    operation_QueryInterface, operation_AddRef, operation_Release, any_GetIids, operation_GetRuntimeClassName,
++    any_GetTrustLevel, operation_put_Completed, operation_get_Completed, operation_GetResults,
++};
++
++DEFINE_IINSPECTABLE_( operation_info, IAsyncInfo, struct operation, operation_from_IAsyncInfo, IAsyncInfo_iface, &impl->vtbl )
++
++static HRESULT WINAPI operation_info_get_Id( IAsyncInfo *iface, UINT32 *id )
++{
++    *id = 1;
++    return S_OK;
++}
++static HRESULT WINAPI operation_info_get_Status( IAsyncInfo *iface, AsyncStatus *status )
++{
++    struct operation *impl = operation_from_IAsyncInfo( iface );
++
++    EnterCriticalSection( &impl->cs );
++    *status = impl->status;
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++static HRESULT WINAPI operation_info_get_ErrorCode( IAsyncInfo *iface, HRESULT *error )
++{
++    *error = S_OK;   /* failures are in the result's Status */
++    return S_OK;
++}
++static HRESULT WINAPI operation_info_Cancel( IAsyncInfo *iface )
++{
++    return S_OK;
++}
++static HRESULT WINAPI operation_info_Close( IAsyncInfo *iface )
++{
++    return S_OK;
++}
++static const struct IAsyncInfoVtbl operation_info_vtbl =
++{
++    operation_info_QueryInterface, operation_info_AddRef, operation_info_Release, operation_info_GetIids,
++    operation_info_GetRuntimeClassName, operation_info_GetTrustLevel, operation_info_get_Id, operation_info_get_Status,
++    operation_info_get_ErrorCode, operation_info_Cancel, operation_info_Close,
++};
++
++static void CALLBACK operation_run( TP_CALLBACK_INSTANCE *instance, void *context )
++{
++    struct operation *impl = context;
++    struct manifest manifest;
++    struct result *result;
++    IUnknown *handler;
++
++    read_manifest( impl->url, impl->stream, &manifest );
++    if ((result = calloc( 1, sizeof(*result) )))
++    {
++        result->vtbl = result_vtbl;
++        result->vtbl2 = result2_vtbl;
++        result->ref = 1;
++        result->status = manifest.status;
++        result->error = manifest.status == STATUS_SUCCESS ? S_OK : manifest.error;
++        if (manifest.status == STATUS_SUCCESS)
++        {
++            WCHAR *url = wcsdup( impl->url );
++            if (url && (result->source = adaptive_create( url, manifest.live, manifest.bitrates, manifest.count )))
++                manifest.bitrates = NULL;
++            else
++            {
++                free( url );
++                result->status = STATUS_MANIFEST_PARSE_FAILURE;
++                result->error = E_OUTOFMEMORY;
++            }
++        }
++    }
++    free( manifest.bitrates );
++
++    EnterCriticalSection( &impl->cs );
++    impl->result = result;
++    impl->status = result ? Completed : Error;
++    handler = impl->handler;
++    impl->handler = NULL;
++    LeaveCriticalSection( &impl->cs );
++    if (handler)
++    {
++        ((completed_invoke_fn)(*(void ***)handler)[3])( handler, &impl->vtbl, result ? Completed : Error );
++        IUnknown_Release( handler );
++    }
++    operation_Release( &impl->vtbl );
++}
++
++static HRESULT operation_start( WCHAR *url, IStream *stream, void **out )
++{
++    struct operation *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) )))
++    {
++        free( url );
++        if (stream) IStream_Release( stream );
++        return E_OUTOFMEMORY;
++    }
++    impl->vtbl = operation_vtbl;
++    impl->IAsyncInfo_iface.lpVtbl = &operation_info_vtbl;
++    impl->ref = 2;   /* one for the work */
++    impl->status = Started;
++    impl->url = url;
++    impl->stream = stream;
++    InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
++    impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": operation.cs");
++    if (!TrySubmitThreadpoolCallback( operation_run, impl, NULL ))
++    {
++        HRESULT hr = HRESULT_FROM_WIN32( GetLastError() );
++        impl->ref = 1;
++        operation_Release( &impl->vtbl );
++        return hr;
++    }
++    *out = &impl->vtbl;
++    return S_OK;
++}
++
++/* ---- the factory and its statics ---- */
++
++struct adaptive_factory
++{
++    IActivationFactory IActivationFactory_iface;
++    vtbl_t statics_vtbl;
++};
++
++static struct adaptive_factory *factory_from( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct adaptive_factory, IActivationFactory_iface );
++}
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    struct adaptive_factory *impl = factory_from( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory )) *out = iface;
++    else if (IsEqualGUID( iid, &IID_IAdaptiveMediaSourceStatics )) *out = &impl->statics_vtbl;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    return S_OK;
++}
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface ) { return 2; }
++static ULONG WINAPI factory_Release( IActivationFactory *iface ) { return 1; }
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids ) { return any_GetIids( iface, count, iids ); }
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name )
++{
++    return adaptive_GetRuntimeClassName( iface, name );
++}
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level ) { return any_GetTrustLevel( iface, level ); }
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    *instance = NULL;
++    return E_NOTIMPL;   /* made only from a manifest */
++}
++static const struct IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface, factory_AddRef, factory_Release, factory_GetIids, factory_GetRuntimeClassName,
++    factory_GetTrustLevel, factory_ActivateInstance,
++};
++
++static struct adaptive_factory *statics_from( void *iface ) { return CONTAINING_RECORD( iface, struct adaptive_factory, statics_vtbl ); }
++static HRESULT WINAPI statics_QueryInterface( void *iface, REFIID iid, void **out ) { return factory_QueryInterface( &statics_from( iface )->IActivationFactory_iface, iid, out ); }
++static ULONG WINAPI statics_AddRef( void *iface ) { return 2; }
++static ULONG WINAPI statics_Release( void *iface ) { return 1; }
++
++static HRESULT WINAPI statics_IsContentTypeSupported( void *iface, HSTRING type, boolean *value )
++{
++    static const WCHAR *const types[] =
++    {
++        L"application/vnd.apple.mpegurl", L"application/x-mpegurl", L"audio/mpegurl", L"audio/x-mpegurl",
++    };
++    const WCHAR *str = WindowsGetStringRawBuffer( type, NULL );
++    UINT32 i;
++
++    TRACE( "type %s.\n", debugstr_w(str) );
++    *value = FALSE;
++    for (i = 0; i < ARRAY_SIZE(types); i++) if (!wcsicmp( str, types[i] )) *value = TRUE;
++    return S_OK;
++}
++
++static HRESULT WINAPI statics_CreateFromUriAsync( void *iface, IUriRuntimeClass *uri, void **value )
++{
++    WCHAR *url;
++    HRESULT hr, error;
++
++    TRACE( "uri %p, value %p.\n", uri, value );
++    if (!uri || !value) return E_POINTER;
++    if (FAILED(hr = url_from_uri( uri, &url, &error ))) return hr;
++    if (!url) return E_INVALIDARG;
++    return operation_start( url, NULL, value );
++}
++
++static HRESULT WINAPI statics_CreateFromUriWithDownloaderAsync( void *iface, IUriRuntimeClass *uri, IInspectable *client, void **value )
++{
++    TRACE( "uri %p, client %p: downloading without the app's HttpClient.\n", uri, client );
++    return statics_CreateFromUriAsync( iface, uri, value );
++}
++
++static HRESULT WINAPI statics_CreateFromStreamAsync( void *iface, IInspectable *stream, IUriRuntimeClass *uri, HSTRING type, void **value )
++{
++    IStream *istream = NULL;
++    WCHAR *url;
++    HRESULT hr, error;
++
++    TRACE( "stream %p, uri %p, type %s.\n", stream, uri, debugstr_hstring( type ) );
++    if (!stream || !uri || !value) return E_POINTER;
++    if (FAILED(hr = CreateStreamOverRandomAccessStream( (IUnknown *)stream, &IID_IStream, (void **)&istream )))
++        WARN( "stream %p can't be read: %#lx; reading the address instead.\n", stream, hr );
++    if (FAILED(hr = url_from_uri( uri, &url, &error )) || !url)
++    {
++        if (istream) IStream_Release( istream );
++        return FAILED(hr) ? hr : E_INVALIDARG;
++    }
++    return operation_start( url, istream, value );
++}
++
++static HRESULT WINAPI statics_CreateFromStreamWithDownloaderAsync( void *iface, IInspectable *stream, IUriRuntimeClass *uri,
++                                                                   HSTRING type, IInspectable *client, void **value )
++{
++    return statics_CreateFromStreamAsync( iface, stream, uri, type, value );
++}
++
++/* implements Windows.Media.Streaming.Adaptive.IAdaptiveMediaSourceStatics */
++static const void *const statics_vtbl[] =
++{
++    statics_QueryInterface, statics_AddRef, statics_Release, any_GetIids, adaptive_GetRuntimeClassName,
++    any_GetTrustLevel, statics_IsContentTypeSupported, statics_CreateFromUriAsync,
++    statics_CreateFromUriWithDownloaderAsync, statics_CreateFromStreamAsync, statics_CreateFromStreamWithDownloaderAsync,
++};
++
++static struct adaptive_factory adaptive_factory_impl = { {&factory_vtbl}, statics_vtbl };
++IActivationFactory *adaptive_factory = &adaptive_factory_impl.IActivationFactory_iface;
+diff --git a/dlls/windows.media.playback.mediaplayer/main.c b/dlls/windows.media.playback.mediaplayer/main.c
+--- a/dlls/windows.media.playback.mediaplayer/main.c
++++ b/dlls/windows.media.playback.mediaplayer/main.c
+@@ -1884,6 +1884,8 @@
+         IActivationFactory_QueryInterface( media_player_factory, &IID_IActivationFactory, (void **)factory );
+     else if (!wcscmp( buffer, RuntimeClass_Windows_Media_Core_MediaSource ))
+         IActivationFactory_QueryInterface( media_source_factory, &IID_IActivationFactory, (void **)factory );
++    else if (!wcscmp( buffer, L"Windows.Media.Streaming.Adaptive.AdaptiveMediaSource" ))
++        IActivationFactory_QueryInterface( adaptive_factory, &IID_IActivationFactory, (void **)factory );
+     else if (!wcscmp( buffer, RuntimeClass_Windows_Media_Playback_MediaPlaybackItem ))
+         IActivationFactory_QueryInterface( playback_item_factory, &IID_IActivationFactory, (void **)factory );
+     else if (!wcscmp( buffer, RuntimeClass_Windows_Media_Playback_MediaPlaybackList ))
+diff --git a/dlls/windows.media.playback.mediaplayer/source.c b/dlls/windows.media.playback.mediaplayer/source.c
+--- a/dlls/windows.media.playback.mediaplayer/source.c
++++ b/dlls/windows.media.playback.mediaplayer/source.c
+@@ -1143,11 +1143,23 @@
+ 
+ DEFINE_IINSPECTABLE( statics, IMediaSourceStatics, struct media_source_statics, IActivationFactory_iface )
+ 
++/* an HLS presentation: the media backend plays its playlist, choosing the variant */
+ static HRESULT WINAPI statics_CreateFromAdaptiveMediaSource( IMediaSourceStatics *iface, IInspectable *source, IMediaSource2 **value )
+ {
+-    FIXME( "iface %p, source %p, value %p: adaptive streaming not supported.\n", iface, source, value );
++    WCHAR *url;
++    HRESULT hr;
++
++    TRACE( "iface %p, source %p, value %p.\n", iface, source, value );
++    if (!source || !value) return E_POINTER;
+     *value = NULL;
+-    return E_NOTIMPL;
++    if (FAILED(hr = adaptive_source_url( source, &url )))
++    {
++        FIXME( "AdaptiveMediaSource %p isn't ours.\n", source );
++        return hr;
++    }
++    hr = media_source_create_url( url, S_OK, value );
++    free( url );
++    return hr;
+ }
+ 
+ /* a MediaSource playing a MediaStreamSource of ours */
+@@ -1183,10 +1195,24 @@
+     return E_NOTIMPL;
+ }
+ 
++/* an AdaptiveMediaSource or a MediaStreamSource as an IMediaSource */
+ static HRESULT WINAPI statics_CreateFromIMediaSource( IMediaSourceStatics *iface, IMediaSource *source, IMediaSource2 **value )
+ {
+-    FIXME( "iface %p, source %p, value %p: custom media sources not supported.\n", iface, source, value );
++    WCHAR *url;
++    HRESULT hr;
++
++    TRACE( "iface %p, source %p, value %p.\n", iface, source, value );
++    if (!source || !value) return E_POINTER;
+     *value = NULL;
++    if (SUCCEEDED(adaptive_source_url( (IInspectable *)source, &url )))
++    {
++        hr = media_source_create_url( url, S_OK, value );
++        free( url );
++        return hr;
++    }
++    if (stream_source_is_ours( (IInspectable *)source ))
++        return media_source_create_from_stream_source( (IInspectable *)source, value );
++    FIXME( "custom media source %p not supported.\n", source );
+     return E_NOTIMPL;
+ }
+ 
+diff --git a/dlls/windows.media.playback.mediaplayer/private.h b/dlls/windows.media.playback.mediaplayer/private.h
+--- a/dlls/windows.media.playback.mediaplayer/private.h
++++ b/dlls/windows.media.playback.mediaplayer/private.h
+@@ -147,6 +147,9 @@
+ HRESULT media_source_create_stream( IRandomAccessStream *stream, const WCHAR *content_type, IMediaSource2 **out );
+ HRESULT media_source_create_reader( struct media_source *source, IMFSourceReader **reader );
+ HRESULT media_source_create_from_stream_source( IInspectable *source, IMediaSource2 **out );
++/* adaptive.c */
++extern IActivationFactory *adaptive_factory;
++HRESULT adaptive_source_url( IInspectable *object, WCHAR **url );
+ void media_source_opened( struct media_source *source, INT64 duration, HRESULT hr );
+ void media_source_set_state( struct media_source *source, INT32 state );
+ /* stream_source.c */
+diff --git a/dlls/windows.media.playback.mediaplayer/Makefile.in b/dlls/windows.media.playback.mediaplayer/Makefile.in
+--- a/dlls/windows.media.playback.mediaplayer/Makefile.in
++++ b/dlls/windows.media.playback.mediaplayer/Makefile.in
+@@ -2,6 +2,7 @@
+ IMPORTS = combase user32 gdi32 ole32 shcore mfplat mfreadwrite mfuuid uuid
+ 
+ SOURCES = \
++	adaptive.c \
+ 	async.c \
+ 	classes.idl \
+ 	commands.c \
+diff --git a/dlls/windows.media.playback.mediaplayer/classes.idl b/dlls/windows.media.playback.mediaplayer/classes.idl
+--- a/dlls/windows.media.playback.mediaplayer/classes.idl
++++ b/dlls/windows.media.playback.mediaplayer/classes.idl
+@@ -47,3 +47,11 @@
+         [default] interface IInspectable;
+     }
+ }
++
++namespace Windows.Media.Streaming.Adaptive {
++    [activatable(Windows.Foundation.UniversalApiContract, 1.0), contract(Windows.Foundation.UniversalApiContract, 1.0)]
++    runtimeclass AdaptiveMediaSource
++    {
++        [default] interface IInspectable;
++    }
++}
+diff --git a/dlls/twinapi.appcore/classes.idl b/dlls/twinapi.appcore/classes.idl
+--- a/dlls/twinapi.appcore/classes.idl
++++ b/dlls/twinapi.appcore/classes.idl
+@@ -4516,13 +4516,6 @@
+     }
+ }
+ 
+-namespace Windows.Media.Streaming.Adaptive {
+-    [activatable(Windows.Foundation.UniversalApiContract, 1.0), contract(Windows.Foundation.UniversalApiContract, 1.0)]
+-    runtimeclass AdaptiveMediaSource
+-    {
+-        [default] interface IInspectable;
+-    }
+-}
+ 
+ namespace Windows.Networking.BackgroundTransfer {
+     [activatable(Windows.Foundation.UniversalApiContract, 1.0), contract(Windows.Foundation.UniversalApiContract, 1.0)]
+diff --git a/dlls/mfplat/main.c b/dlls/mfplat/main.c
+--- a/dlls/mfplat/main.c
++++ b/dlls/mfplat/main.c
+@@ -6590,7 +6590,16 @@
+ 
+         if (!RegOpenKeyW(hkey, scheme, &hkey_handler))
+         {
+-            hr = resolver_create_registered_handler(hkey_handler, &IID_IMFSchemeHandler, (void **)handler);
++            /* The FFmpeg backend's handler, when registered for the scheme, comes first: it streams HTTP(S) itself
++             * and plays HLS playlists, which the urlmon-based Http Scheme Handler, registered first, can't. */
++            static const WCHAR winedmo_handler[] = L"{587eeb6a-7336-4ebd-a4f2-91c948de622c}";
++            static const CLSID winedmo_clsid = {0x587eeb6a,0x7336,0x4ebd,{0xa4,0xf2,0x91,0xc9,0x48,0xde,0x62,0x2c}};
++
++            hr = E_FAIL;
++            if (!RegQueryValueExW(hkey_handler, winedmo_handler, NULL, NULL, NULL, NULL))
++                hr = CoCreateInstance(&winedmo_clsid, NULL, CLSCTX_INPROC_SERVER, &IID_IMFSchemeHandler, (void **)handler);
++            if (FAILED(hr))
++                hr = resolver_create_registered_handler(hkey_handler, &IID_IMFSchemeHandler, (void **)handler);
+             RegCloseKey(hkey_handler);
+         }
+ 
+diff --git a/dlls/twinapi.appcore/statics_gen.c b/dlls/twinapi.appcore/statics_gen.c
+--- a/dlls/twinapi.appcore/statics_gen.c
++++ b/dlls/twinapi.appcore/statics_gen.c
+@@ -437,7 +437,6 @@
+ static const GUID IID_IPlayReadyStatics3 = {0x3fa33f71,0x2dd3,0x4bed,{0xae,0x49,0xf7,0x14,0x8e,0x63,0xe7,0x10}};
+ static const GUID IID_IPlayReadyStatics4 = {0x50a91300,0xd824,0x4231,{0x9d,0x5e,0x78,0xef,0x88,0x44,0xc7,0xd7}};
+ static const GUID IID_IPlayReadyStatics5 = {0x230a7075,0xdfa0,0x4f8e,{0xa7,0x79,0xce,0xfe,0xa9,0xc6,0x82,0x4b}};
+-static const GUID IID_IAdaptiveMediaSourceStatics = {0x50a6bd5d,0x66ef,0x4cd3,{0x95,0x79,0x9e,0x66,0x05,0x07,0xdc,0x3f}};
+ static const GUID IID_IBackgroundTransferErrorStaticMethods = {0xaad33b04,0x1192,0x4bf4,{0x8b,0x68,0x39,0xc5,0xad,0xd2,0x44,0xe2}};
+ static const GUID IID_IContentPrefetcher = {0xa8d6f754,0x7dc1,0x4cd9,{0x88,0x10,0x2a,0x6a,0xa9,0x41,0x7e,0x11}};
+ static const GUID IID_IContentPrefetcherTime = {0xe361fd08,0x132a,0x4fde,{0xa7,0xcc,0xfc,0xb0,0xe6,0x65,0x23,0xaf}};
+@@ -8725,37 +8724,6 @@
+     return S_OK;
+ }
+ 
+-static HRESULT WINAPI sgen_Windows_Media_Streaming_Adaptive_AdaptiveMediaSource_IAdaptiveMediaSourceStatics_IsContentTypeSupported( void *iface, HSTRING p_contentType, boolean *result )
+-{
+-    TRACE( "iface %p: none here.\n", iface );
+-    memset( result, 0, sizeof(*result) );
+-    return S_OK;
+-}
+-
+-static HRESULT WINAPI sgen_Windows_Media_Streaming_Adaptive_AdaptiveMediaSource_IAdaptiveMediaSourceStatics_CreateFromUriAsync( void *iface, IInspectable * p_uri, IInspectable * *result )
+-{
+-    TRACE( "iface %p: none here.\n", iface );
+-    return completed_ptr_operation( NULL, (void **)result );
+-}
+-
+-static HRESULT WINAPI sgen_Windows_Media_Streaming_Adaptive_AdaptiveMediaSource_IAdaptiveMediaSourceStatics_CreateFromUriWithDownloaderAsync( void *iface, IInspectable * p_uri, IInspectable * p_httpClient, IInspectable * *result )
+-{
+-    TRACE( "iface %p: none here.\n", iface );
+-    return completed_ptr_operation( NULL, (void **)result );
+-}
+-
+-static HRESULT WINAPI sgen_Windows_Media_Streaming_Adaptive_AdaptiveMediaSource_IAdaptiveMediaSourceStatics_CreateFromStreamAsync( void *iface, IInspectable * p_stream, IInspectable * p_uri, HSTRING p_contentType, IInspectable * *result )
+-{
+-    TRACE( "iface %p: none here.\n", iface );
+-    return completed_ptr_operation( NULL, (void **)result );
+-}
+-
+-static HRESULT WINAPI sgen_Windows_Media_Streaming_Adaptive_AdaptiveMediaSource_IAdaptiveMediaSourceStatics_CreateFromStreamWithDownloaderAsync( void *iface, IInspectable * p_stream, IInspectable * p_uri, HSTRING p_contentType, IInspectable * p_httpClient, IInspectable * *result )
+-{
+-    TRACE( "iface %p: none here.\n", iface );
+-    return completed_ptr_operation( NULL, (void **)result );
+-}
+-
+ static HRESULT WINAPI sgen_Windows_Networking_BackgroundTransfer_BackgroundTransferError_IBackgroundTransferErrorStaticMethods_GetStatus( void *iface, INT32 p_hresult, INT32 *result )
+ {
+     TRACE( "iface %p: none here.\n", iface );
+@@ -15437,16 +15405,6 @@
+     (void *)sgen_Windows_Media_Protection_PlayReady_PlayReadyStatics_IPlayReadyStatics5_ResetHardwareDRMDisabled
+ };
+ 
+-static void *sgen_Windows_Media_Streaming_Adaptive_AdaptiveMediaSource_IAdaptiveMediaSourceStatics_vtbl[] =
+-{
+-    SGEN_IINSPECTABLE,
+-    (void *)sgen_Windows_Media_Streaming_Adaptive_AdaptiveMediaSource_IAdaptiveMediaSourceStatics_IsContentTypeSupported,
+-    (void *)sgen_Windows_Media_Streaming_Adaptive_AdaptiveMediaSource_IAdaptiveMediaSourceStatics_CreateFromUriAsync,
+-    (void *)sgen_Windows_Media_Streaming_Adaptive_AdaptiveMediaSource_IAdaptiveMediaSourceStatics_CreateFromUriWithDownloaderAsync,
+-    (void *)sgen_Windows_Media_Streaming_Adaptive_AdaptiveMediaSource_IAdaptiveMediaSourceStatics_CreateFromStreamAsync,
+-    (void *)sgen_Windows_Media_Streaming_Adaptive_AdaptiveMediaSource_IAdaptiveMediaSourceStatics_CreateFromStreamWithDownloaderAsync
+-};
+-
+ static void *sgen_Windows_Networking_BackgroundTransfer_BackgroundTransferError_IBackgroundTransferErrorStaticMethods_vtbl[] =
+ {
+     SGEN_IINSPECTABLE,
+@@ -18314,12 +18272,6 @@
+ };
+ static const struct sgen_class sgen_Windows_Media_Protection_PlayReady_PlayReadyStatics_class = { L"Windows.Media.Protection.PlayReady.PlayReadyStatics", 5, sgen_Windows_Media_Protection_PlayReady_PlayReadyStatics_ifaces };
+ 
+-static const struct sgen_class_iface sgen_Windows_Media_Streaming_Adaptive_AdaptiveMediaSource_ifaces[] =
+-{
+-    { &IID_IAdaptiveMediaSourceStatics, sgen_Windows_Media_Streaming_Adaptive_AdaptiveMediaSource_IAdaptiveMediaSourceStatics_vtbl },
+-};
+-static const struct sgen_class sgen_Windows_Media_Streaming_Adaptive_AdaptiveMediaSource_class = { L"Windows.Media.Streaming.Adaptive.AdaptiveMediaSource", 1, sgen_Windows_Media_Streaming_Adaptive_AdaptiveMediaSource_ifaces };
+-
+ static const struct sgen_class_iface sgen_Windows_Networking_BackgroundTransfer_BackgroundTransferError_ifaces[] =
+ {
+     { &IID_IBackgroundTransferErrorStaticMethods, sgen_Windows_Networking_BackgroundTransfer_BackgroundTransferError_IBackgroundTransferErrorStaticMethods_vtbl },
+@@ -19335,7 +19287,6 @@
+     &sgen_Windows_Media_PlayTo_PlayToManager_class,
+     &sgen_Windows_Media_Protection_PlayReady_PlayReadyLicenseManagement_class,
+     &sgen_Windows_Media_Protection_PlayReady_PlayReadyStatics_class,
+-    &sgen_Windows_Media_Streaming_Adaptive_AdaptiveMediaSource_class,
+     &sgen_Windows_Networking_BackgroundTransfer_BackgroundTransferError_class,
+     &sgen_Windows_Networking_BackgroundTransfer_ContentPrefetcher_class,
+     &sgen_Windows_Networking_Connectivity_ConnectivityManager_class,
