@@ -196,6 +196,8 @@ Wine has no `Windows.UI.Xaml`, the UI framework most non-game UWP apps are built
 
 **Not yet:** most WinUI 2 controls (the `Microsoft.UI.Xaml` library Calculator uses: its theme resources and default styles load, the controls are work in progress), list virtualization, grouping, list item reordering by drag, IME input and undo in text boxes, automation peers (Narrator), SVG images, and composition brushes beyond `XamlCompositionBrushBase` as a base class (WinUI's reveal brushes draw their fallback colour).
 
+**WinUI 3 (Windows App SDK), in progress.** Desktop apps built on the Windows App Runtime start: its framework packages are set up like the others, and its own compositor runs on wine-pogue's DirectComposition, Direct2D and Direct3D 11 (shader libraries linked at run time included). Windows 11's Notepad starts and takes typing in its editor, its title, tool and status bars drawn in the backdrop's plain colour with their icons; the text of its menus, tabs and status bar is not drawn yet, so those can't be read. Paint and the WinUI 3 Gallery are not tested yet.
+
 ## Windows 3.x and DOS games
 
 Old games are the project's equal priority, next to UWP apps.
