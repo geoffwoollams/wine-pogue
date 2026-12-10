@@ -1,0 +1,1138 @@
+Subject: winedmo: Add a DirectShow audio decoder for every codec FFmpeg decodes, and an AAC encoder MFT
+
+The splitter offers Vorbis, Opus, FLAC, ALAC and other audio streams that no registered DirectShow filter
+accepted, so graphs for webm, ogv, mkv and audio-only files failed to render (0x40242, 0x80040218). The new
+filter accepts any compressed audio type FFmpeg can open and outputs PCM or float.
+
+Windows also ships an AAC encoder transform that apps and the camera recorder find with MFTEnumEx. Encode
+with FFmpeg's AAC encoder from 16-bit PCM at 44.1 or 48 kHz, as raw AAC or ADTS, with the usual
+MF_MT_USER_DATA.
+diff --git a/dlls/winedmo/aac_encoder.c b/dlls/winedmo/aac_encoder.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/winedmo/aac_encoder.c
+@@ -0,0 +1,576 @@
++/* AAC encoder transform (Windows' AAC Audio Encoder MFT): 16-bit PCM in, AAC-LC out, raw or with ADTS headers
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "winedmo_private.h"
++
++#include "mfapi.h"
++#include "mferror.h"
++#include "mfobjects.h"
++#include "mftransform.h"
++#include "mmreg.h"
++
++#include "wine/debug.h"
++#include "wine/winedmo.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(mfplat);
++
++/* the bit rates Windows' encoder offers, in bytes per second (96, 128, 160, 192 kbit/s) */
++static const UINT32 aac_byte_rates[] = {12000, 16000, 20000, 24000};
++static const UINT32 aac_sample_rates[] = {44100, 48000};
++static const UINT32 aac_channels[] = {1, 2, 6};
++
++struct aac_encoder
++{
++    IMFTransform IMFTransform_iface;
++    LONG refcount;
++    IMFMediaType *input_type;
++    IMFMediaType *output_type;
++    IMFAttributes *attributes;
++    UINT32 channels, rate, payload_type;
++    struct winedmo_transform winedmo_transform;
++};
++
++static inline struct aac_encoder *impl_from_IMFTransform(IMFTransform *iface)
++{
++    return CONTAINING_RECORD(iface, struct aac_encoder, IMFTransform_iface);
++}
++
++static int sample_rate_index(UINT32 rate)
++{
++    static const UINT32 rates[] = {96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350};
++    int i;
++    for (i = 0; i < ARRAY_SIZE(rates); i++) if (rates[i] == rate) return i;
++    return 4;
++}
++
++/* MF_MT_USER_DATA of an AAC type: the HEAACWAVEINFO fields after WAVEFORMATEX, then the AudioSpecificConfig */
++static void aac_user_data(UINT32 rate, UINT32 channels, UINT32 payload_type, BYTE data[14])
++{
++    int index = sample_rate_index(rate);
++
++    memset(data, 0, 14);
++    data[0] = payload_type;   /* wPayloadType */
++    data[2] = 0x29;           /* wAudioProfileLevelIndication: AAC profile, level 2 */
++    data[12] = (2 << 3) | (index >> 1);                    /* AAC-LC */
++    data[13] = ((index & 1) << 7) | ((channels == 6 ? 6 : channels) << 3);
++}
++
++static HRESULT WINAPI transform_QueryInterface(IMFTransform *iface, REFIID iid, void **out)
++{
++    struct aac_encoder *encoder = impl_from_IMFTransform(iface);
++
++    TRACE("iface %p, iid %s, out %p.\n", iface, debugstr_guid(iid), out);
++
++    if (IsEqualGUID(iid, &IID_IMFTransform) || IsEqualGUID(iid, &IID_IUnknown))
++        *out = &encoder->IMFTransform_iface;
++    else
++    {
++        *out = NULL;
++        WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef((IUnknown *)*out);
++    return S_OK;
++}
++
++static ULONG WINAPI transform_AddRef(IMFTransform *iface)
++{
++    return InterlockedIncrement(&impl_from_IMFTransform(iface)->refcount);
++}
++
++static ULONG WINAPI transform_Release(IMFTransform *iface)
++{
++    struct aac_encoder *encoder = impl_from_IMFTransform(iface);
++    ULONG refcount = InterlockedDecrement(&encoder->refcount);
++
++    if (!refcount)
++    {
++        if (encoder->input_type) IMFMediaType_Release(encoder->input_type);
++        if (encoder->output_type) IMFMediaType_Release(encoder->output_type);
++        IMFAttributes_Release(encoder->attributes);
++        if (encoder->winedmo_transform.handle) winedmo_transform_destroy(encoder->winedmo_transform);
++        free(encoder);
++    }
++    return refcount;
++}
++
++static HRESULT WINAPI transform_GetStreamLimits(IMFTransform *iface, DWORD *input_minimum,
++        DWORD *input_maximum, DWORD *output_minimum, DWORD *output_maximum)
++{
++    *input_minimum = *input_maximum = *output_minimum = *output_maximum = 1;
++    return S_OK;
++}
++
++static HRESULT WINAPI transform_GetStreamCount(IMFTransform *iface, DWORD *inputs, DWORD *outputs)
++{
++    *inputs = *outputs = 1;
++    return S_OK;
++}
++
++static HRESULT WINAPI transform_GetStreamIDs(IMFTransform *iface, DWORD input_size, DWORD *inputs,
++        DWORD output_size, DWORD *outputs)
++{
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI transform_GetInputStreamInfo(IMFTransform *iface, DWORD id, MFT_INPUT_STREAM_INFO *info)
++{
++    struct aac_encoder *encoder = impl_from_IMFTransform(iface);
++
++    if (id) return MF_E_INVALIDSTREAMNUMBER;
++    if (!encoder->input_type) return MF_E_TRANSFORM_TYPE_NOT_SET;
++    memset(info, 0, sizeof(*info));
++    return S_OK;
++}
++
++static HRESULT WINAPI transform_GetOutputStreamInfo(IMFTransform *iface, DWORD id, MFT_OUTPUT_STREAM_INFO *info)
++{
++    struct aac_encoder *encoder = impl_from_IMFTransform(iface);
++
++    if (id) return MF_E_INVALIDSTREAMNUMBER;
++    if (!encoder->output_type) return MF_E_TRANSFORM_TYPE_NOT_SET;
++    memset(info, 0, sizeof(*info));
++    info->dwFlags = MFT_OUTPUT_STREAM_WHOLE_SAMPLES | MFT_OUTPUT_STREAM_SINGLE_SAMPLE_PER_BUFFER;
++    /* an AAC frame is at most 6144 bits a channel, and an ADTS header */
++    info->cbSize = 768 * encoder->channels + 7;
++    info->cbAlignment = 1;
++    return S_OK;
++}
++
++static HRESULT WINAPI transform_GetAttributes(IMFTransform *iface, IMFAttributes **attributes)
++{
++    struct aac_encoder *encoder = impl_from_IMFTransform(iface);
++
++    IMFAttributes_AddRef((*attributes = encoder->attributes));
++    return S_OK;
++}
++
++static HRESULT WINAPI transform_GetInputStreamAttributes(IMFTransform *iface, DWORD id, IMFAttributes **attributes)
++{
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI transform_GetOutputStreamAttributes(IMFTransform *iface, DWORD id, IMFAttributes **attributes)
++{
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI transform_DeleteInputStream(IMFTransform *iface, DWORD id)
++{
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI transform_AddInputStreams(IMFTransform *iface, DWORD streams, DWORD *ids)
++{
++    return E_NOTIMPL;
++}
++
++static HRESULT pcm_type(UINT32 rate, UINT32 channels, IMFMediaType **out)
++{
++    IMFMediaType *type;
++    HRESULT hr;
++
++    if (FAILED(hr = MFCreateMediaType(&type))) return hr;
++    IMFMediaType_SetGUID(type, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
++    IMFMediaType_SetGUID(type, &MF_MT_SUBTYPE, &MFAudioFormat_PCM);
++    IMFMediaType_SetUINT32(type, &MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
++    IMFMediaType_SetUINT32(type, &MF_MT_AUDIO_SAMPLES_PER_SECOND, rate);
++    IMFMediaType_SetUINT32(type, &MF_MT_AUDIO_NUM_CHANNELS, channels);
++    IMFMediaType_SetUINT32(type, &MF_MT_AUDIO_BLOCK_ALIGNMENT, channels * 2);
++    IMFMediaType_SetUINT32(type, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, channels * 2 * rate);
++    IMFMediaType_SetUINT32(type, &MF_MT_ALL_SAMPLES_INDEPENDENT, TRUE);
++    *out = type;
++    return S_OK;
++}
++
++static HRESULT aac_type(struct aac_encoder *encoder, UINT32 byte_rate, IMFMediaType **out)
++{
++    IMFMediaType *type;
++    BYTE user_data[14];
++    HRESULT hr;
++
++    if (FAILED(hr = MFCreateMediaType(&type))) return hr;
++    aac_user_data(encoder->rate, encoder->channels, 0, user_data);
++    IMFMediaType_SetGUID(type, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
++    IMFMediaType_SetGUID(type, &MF_MT_SUBTYPE, &MFAudioFormat_AAC);
++    IMFMediaType_SetUINT32(type, &MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
++    IMFMediaType_SetUINT32(type, &MF_MT_AUDIO_SAMPLES_PER_SECOND, encoder->rate);
++    IMFMediaType_SetUINT32(type, &MF_MT_AUDIO_NUM_CHANNELS, encoder->channels);
++    IMFMediaType_SetUINT32(type, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, byte_rate);
++    IMFMediaType_SetUINT32(type, &MF_MT_AUDIO_BLOCK_ALIGNMENT, 1);
++    IMFMediaType_SetUINT32(type, &MF_MT_AAC_PAYLOAD_TYPE, 0);
++    IMFMediaType_SetUINT32(type, &MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29);
++    IMFMediaType_SetBlob(type, &MF_MT_USER_DATA, user_data, sizeof(user_data));
++    *out = type;
++    return S_OK;
++}
++
++static HRESULT WINAPI transform_GetInputAvailableType(IMFTransform *iface, DWORD id, DWORD index,
++        IMFMediaType **type)
++{
++    TRACE("iface %p, id %#lx, index %#lx, type %p.\n", iface, id, index, type);
++
++    *type = NULL;
++    if (id) return MF_E_INVALIDSTREAMNUMBER;
++    if (index >= ARRAY_SIZE(aac_sample_rates) * ARRAY_SIZE(aac_channels)) return MF_E_NO_MORE_TYPES;
++    return pcm_type(aac_sample_rates[index / ARRAY_SIZE(aac_channels)], aac_channels[index % ARRAY_SIZE(aac_channels)],
++            type);
++}
++
++static HRESULT WINAPI transform_GetOutputAvailableType(IMFTransform *iface, DWORD id, DWORD index,
++        IMFMediaType **type)
++{
++    struct aac_encoder *encoder = impl_from_IMFTransform(iface);
++
++    TRACE("iface %p, id %#lx, index %#lx, type %p.\n", iface, id, index, type);
++
++    *type = NULL;
++    if (id) return MF_E_INVALIDSTREAMNUMBER;
++    if (!encoder->input_type) return MF_E_TRANSFORM_TYPE_NOT_SET;
++    if (index >= ARRAY_SIZE(aac_byte_rates)) return MF_E_NO_MORE_TYPES;
++    return aac_type(encoder, aac_byte_rates[index], type);
++}
++
++static HRESULT aac_encoder_create_winedmo_transform(struct aac_encoder *encoder)
++{
++    WAVEFORMATEX input = {0}, output = {0};
++    UINT32 byte_rate = 16000;
++
++    if (encoder->winedmo_transform.handle)
++    {
++        winedmo_transform_destroy(encoder->winedmo_transform);
++        encoder->winedmo_transform.handle = 0;
++    }
++    input.wFormatTag = WAVE_FORMAT_PCM;
++    input.nChannels = encoder->channels;
++    input.nSamplesPerSec = encoder->rate;
++    input.wBitsPerSample = 16;
++    input.nBlockAlign = encoder->channels * 2;
++    input.nAvgBytesPerSec = input.nBlockAlign * encoder->rate;
++
++    IMFMediaType_GetUINT32(encoder->output_type, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, &byte_rate);
++    output.wFormatTag = WAVE_FORMAT_MPEG_HEAAC;
++    output.nChannels = encoder->channels;
++    output.nSamplesPerSec = encoder->rate;
++    output.nAvgBytesPerSec = byte_rate;
++    output.nBlockAlign = 1;
++    output.wBitsPerSample = 16;
++
++    if (winedmo_transform_create(MFMediaType_Audio, (const union winedmo_format *)&input, sizeof(input),
++            (const union winedmo_format *)&output, sizeof(output), &encoder->winedmo_transform))
++    {
++        ERR("Can't create the AAC encoder (%u Hz, %u channels).\n", encoder->rate, encoder->channels);
++        return E_FAIL;
++    }
++    return S_OK;
++}
++
++static HRESULT WINAPI transform_SetInputType(IMFTransform *iface, DWORD id, IMFMediaType *type, DWORD flags)
++{
++    struct aac_encoder *encoder = impl_from_IMFTransform(iface);
++    UINT32 bits = 0, rate = 0, channels = 0;
++    GUID major, subtype;
++
++    TRACE("iface %p, id %#lx, type %p, flags %#lx.\n", iface, id, type, flags);
++
++    if (id) return MF_E_INVALIDSTREAMNUMBER;
++    if (!type)
++    {
++        if (flags & MFT_SET_TYPE_TEST_ONLY) return S_OK;
++        if (encoder->input_type) IMFMediaType_Release(encoder->input_type);
++        encoder->input_type = NULL;
++        return S_OK;
++    }
++    if (FAILED(IMFMediaType_GetGUID(type, &MF_MT_MAJOR_TYPE, &major)) || !IsEqualGUID(&major, &MFMediaType_Audio)
++            || FAILED(IMFMediaType_GetGUID(type, &MF_MT_SUBTYPE, &subtype)) || !IsEqualGUID(&subtype, &MFAudioFormat_PCM))
++        return MF_E_INVALIDMEDIATYPE;
++    IMFMediaType_GetUINT32(type, &MF_MT_AUDIO_BITS_PER_SAMPLE, &bits);
++    IMFMediaType_GetUINT32(type, &MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate);
++    IMFMediaType_GetUINT32(type, &MF_MT_AUDIO_NUM_CHANNELS, &channels);
++    if (bits != 16 || (rate != 44100 && rate != 48000) || (channels != 1 && channels != 2 && channels != 6))
++        return MF_E_INVALIDMEDIATYPE;
++    if (flags & MFT_SET_TYPE_TEST_ONLY) return S_OK;
++
++    if (encoder->input_type) IMFMediaType_Release(encoder->input_type);
++    IMFMediaType_AddRef((encoder->input_type = type));
++    encoder->rate = rate;
++    encoder->channels = channels;
++    /* a new input type resets the output type, as on Windows */
++    if (encoder->output_type)
++    {
++        IMFMediaType_Release(encoder->output_type);
++        encoder->output_type = NULL;
++    }
++    return S_OK;
++}
++
++static HRESULT WINAPI transform_SetOutputType(IMFTransform *iface, DWORD id, IMFMediaType *type, DWORD flags)
++{
++    struct aac_encoder *encoder = impl_from_IMFTransform(iface);
++    UINT32 rate = 0, channels = 0, byte_rate = 0, payload = 0, i;
++    IMFMediaType *output;
++    BYTE user_data[14];
++    GUID major, subtype;
++    HRESULT hr;
++
++    TRACE("iface %p, id %#lx, type %p, flags %#lx.\n", iface, id, type, flags);
++
++    if (id) return MF_E_INVALIDSTREAMNUMBER;
++    if (!type)
++    {
++        if (flags & MFT_SET_TYPE_TEST_ONLY) return S_OK;
++        if (encoder->output_type) IMFMediaType_Release(encoder->output_type);
++        encoder->output_type = NULL;
++        return S_OK;
++    }
++    if (!encoder->input_type) return MF_E_TRANSFORM_TYPE_NOT_SET;
++    if (FAILED(IMFMediaType_GetGUID(type, &MF_MT_MAJOR_TYPE, &major)) || !IsEqualGUID(&major, &MFMediaType_Audio)
++            || FAILED(IMFMediaType_GetGUID(type, &MF_MT_SUBTYPE, &subtype)) || !IsEqualGUID(&subtype, &MFAudioFormat_AAC))
++        return MF_E_INVALIDMEDIATYPE;
++    IMFMediaType_GetUINT32(type, &MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate);
++    IMFMediaType_GetUINT32(type, &MF_MT_AUDIO_NUM_CHANNELS, &channels);
++    IMFMediaType_GetUINT32(type, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, &byte_rate);
++    IMFMediaType_GetUINT32(type, &MF_MT_AAC_PAYLOAD_TYPE, &payload);
++    if (rate != encoder->rate || channels != encoder->channels || payload > 1) return MF_E_INVALIDMEDIATYPE;
++    for (i = 0; i < ARRAY_SIZE(aac_byte_rates); i++) if (aac_byte_rates[i] == byte_rate) break;
++    if (i == ARRAY_SIZE(aac_byte_rates)) return MF_E_INVALIDMEDIATYPE;
++    if (flags & MFT_SET_TYPE_TEST_ONLY) return S_OK;
++
++    /* what the encoder makes of it: its AudioSpecificConfig, as GetOutputCurrentType gives it */
++    if (FAILED(hr = MFCreateMediaType(&output))) return hr;
++    IMFMediaType_CopyAllItems(type, (IMFAttributes *)output);
++    aac_user_data(rate, channels, payload, user_data);
++    IMFMediaType_SetBlob(output, &MF_MT_USER_DATA, user_data, sizeof(user_data));
++    IMFMediaType_SetUINT32(output, &MF_MT_AUDIO_BLOCK_ALIGNMENT, 1);
++    IMFMediaType_SetUINT32(output, &MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
++    IMFMediaType_SetUINT32(output, &MF_MT_AAC_PAYLOAD_TYPE, payload);
++    if (FAILED(IMFMediaType_GetItem(output, &MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, NULL)))
++        IMFMediaType_SetUINT32(output, &MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29);
++
++    if (encoder->output_type) IMFMediaType_Release(encoder->output_type);
++    encoder->output_type = output;
++    encoder->payload_type = payload;
++    if (FAILED(hr = aac_encoder_create_winedmo_transform(encoder)))
++    {
++        IMFMediaType_Release(encoder->output_type);
++        encoder->output_type = NULL;
++    }
++    return hr;
++}
++
++static HRESULT WINAPI transform_GetInputCurrentType(IMFTransform *iface, DWORD id, IMFMediaType **type)
++{
++    struct aac_encoder *encoder = impl_from_IMFTransform(iface);
++    HRESULT hr;
++
++    if (id) return MF_E_INVALIDSTREAMNUMBER;
++    if (!encoder->input_type) return MF_E_TRANSFORM_TYPE_NOT_SET;
++    if (FAILED(hr = MFCreateMediaType(type))) return hr;
++    return IMFMediaType_CopyAllItems(encoder->input_type, (IMFAttributes *)*type);
++}
++
++static HRESULT WINAPI transform_GetOutputCurrentType(IMFTransform *iface, DWORD id, IMFMediaType **type)
++{
++    struct aac_encoder *encoder = impl_from_IMFTransform(iface);
++    HRESULT hr;
++
++    if (id) return MF_E_INVALIDSTREAMNUMBER;
++    if (!encoder->output_type) return MF_E_TRANSFORM_TYPE_NOT_SET;
++    if (FAILED(hr = MFCreateMediaType(type))) return hr;
++    return IMFMediaType_CopyAllItems(encoder->output_type, (IMFAttributes *)*type);
++}
++
++static HRESULT WINAPI transform_GetInputStatus(IMFTransform *iface, DWORD id, DWORD *flags)
++{
++    struct aac_encoder *encoder = impl_from_IMFTransform(iface);
++
++    if (id) return MF_E_INVALIDSTREAMNUMBER;
++    if (!encoder->winedmo_transform.handle) return MF_E_TRANSFORM_TYPE_NOT_SET;
++    *flags = MFT_INPUT_STATUS_ACCEPT_DATA;
++    return S_OK;
++}
++
++static HRESULT WINAPI transform_GetOutputStatus(IMFTransform *iface, DWORD *flags)
++{
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI transform_SetOutputBounds(IMFTransform *iface, LONGLONG lower, LONGLONG upper)
++{
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI transform_ProcessEvent(IMFTransform *iface, DWORD id, IMFMediaEvent *event)
++{
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI transform_ProcessMessage(IMFTransform *iface, MFT_MESSAGE_TYPE message, ULONG_PTR param)
++{
++    struct aac_encoder *encoder = impl_from_IMFTransform(iface);
++
++    TRACE("iface %p, message %#x, param %Ix.\n", iface, message, param);
++
++    switch (message)
++    {
++    case MFT_MESSAGE_COMMAND_DRAIN:
++        if (!encoder->winedmo_transform.handle) return MF_E_TRANSFORM_TYPE_NOT_SET;
++        return winedmo_transform_drain(encoder->winedmo_transform) ? E_FAIL : S_OK;
++    case MFT_MESSAGE_COMMAND_FLUSH:
++        /* FFmpeg's encoder can't be flushed: a new one starts from nothing */
++        if (!encoder->winedmo_transform.handle) return MF_E_TRANSFORM_TYPE_NOT_SET;
++        return aac_encoder_create_winedmo_transform(encoder);
++    default:
++        return S_OK;
++    }
++}
++
++static HRESULT WINAPI transform_ProcessInput(IMFTransform *iface, DWORD id, IMFSample *sample, DWORD flags)
++{
++    struct aac_encoder *encoder = impl_from_IMFTransform(iface);
++    IMFMediaBuffer *buffer;
++    NTSTATUS status;
++    LONGLONG time;
++    DWORD size;
++    BYTE *data;
++    HRESULT hr;
++
++    TRACE("iface %p, id %#lx, sample %p, flags %#lx.\n", iface, id, sample, flags);
++
++    if (id) return MF_E_INVALIDSTREAMNUMBER;
++    if (!encoder->winedmo_transform.handle) return MF_E_TRANSFORM_TYPE_NOT_SET;
++    if (FAILED(hr = IMFSample_ConvertToContiguousBuffer(sample, &buffer))) return hr;
++    if (FAILED(hr = IMFMediaBuffer_Lock(buffer, &data, NULL, &size)))
++    {
++        IMFMediaBuffer_Release(buffer);
++        return hr;
++    }
++    if (FAILED(IMFSample_GetSampleTime(sample, &time))) time = INT64_MIN;
++    status = winedmo_transform_push_input(encoder->winedmo_transform, data, size, time, INT64_MIN, INT64_MIN, 0);
++    IMFMediaBuffer_Unlock(buffer);
++    IMFMediaBuffer_Release(buffer);
++    if (status == STATUS_DEVICE_BUSY) return MF_E_NOTACCEPTING;
++    return status ? E_FAIL : S_OK;
++}
++
++static HRESULT WINAPI transform_ProcessOutput(IMFTransform *iface, DWORD flags, DWORD count,
++        MFT_OUTPUT_DATA_BUFFER *samples, DWORD *status)
++{
++    struct aac_encoder *encoder = impl_from_IMFTransform(iface);
++    UINT32 size, header = encoder->payload_type == 1 ? 7 : 0;
++    INT64 time, duration;
++    IMFMediaBuffer *buffer;
++    NTSTATUS nt_status;
++    DWORD max_size;
++    DWORD out_flags;
++    BYTE *data;
++    HRESULT hr;
++
++    TRACE("iface %p, flags %#lx, count %lu, samples %p, status %p.\n", iface, flags, count, samples, status);
++
++    if (count != 1) return E_INVALIDARG;
++    *status = samples->dwStatus = 0;
++    if (!encoder->winedmo_transform.handle) return MF_E_TRANSFORM_TYPE_NOT_SET;
++    if (!samples->pSample) return E_INVALIDARG;
++    if (FAILED(hr = IMFSample_ConvertToContiguousBuffer(samples->pSample, &buffer))) return hr;
++    if (FAILED(hr = IMFMediaBuffer_Lock(buffer, &data, &max_size, NULL)))
++    {
++        IMFMediaBuffer_Release(buffer);
++        return hr;
++    }
++    size = max_size > header ? max_size - header : 0;
++    nt_status = winedmo_transform_get_output(encoder->winedmo_transform, data + header, &size, &time, &duration,
++            &out_flags);
++    if (!nt_status)
++    {
++        if (header)
++        {
++            /* ADTS: MPEG-4, no CRC, AAC-LC */
++            UINT32 length = size + header, index = sample_rate_index(encoder->rate), channels = encoder->channels;
++            data[0] = 0xff;
++            data[1] = 0xf1;
++            data[2] = (1 << 6) | (index << 2) | (channels >> 2);
++            data[3] = ((channels & 3) << 6) | (length >> 11);
++            data[4] = (length >> 3) & 0xff;
++            data[5] = ((length & 7) << 5) | 0x1f;
++            data[6] = 0xfc;
++        }
++        IMFMediaBuffer_SetCurrentLength(buffer, size + header);
++        if (time != INT64_MIN) IMFSample_SetSampleTime(samples->pSample, time);
++        if (duration != INT64_MIN) IMFSample_SetSampleDuration(samples->pSample, duration);
++        IMFSample_SetUINT32(samples->pSample, &MFSampleExtension_CleanPoint, TRUE);
++    }
++    IMFMediaBuffer_Unlock(buffer);
++    IMFMediaBuffer_Release(buffer);
++    if (nt_status == STATUS_MORE_PROCESSING_REQUIRED || nt_status == STATUS_END_OF_FILE)
++        return MF_E_TRANSFORM_NEED_MORE_INPUT;
++    return nt_status ? E_FAIL : S_OK;
++}
++
++static const IMFTransformVtbl transform_vtbl =
++{
++    transform_QueryInterface,
++    transform_AddRef,
++    transform_Release,
++    transform_GetStreamLimits,
++    transform_GetStreamCount,
++    transform_GetStreamIDs,
++    transform_GetInputStreamInfo,
++    transform_GetOutputStreamInfo,
++    transform_GetAttributes,
++    transform_GetInputStreamAttributes,
++    transform_GetOutputStreamAttributes,
++    transform_DeleteInputStream,
++    transform_AddInputStreams,
++    transform_GetInputAvailableType,
++    transform_GetOutputAvailableType,
++    transform_SetInputType,
++    transform_SetOutputType,
++    transform_GetInputCurrentType,
++    transform_GetOutputCurrentType,
++    transform_GetInputStatus,
++    transform_GetOutputStatus,
++    transform_SetOutputBounds,
++    transform_ProcessEvent,
++    transform_ProcessMessage,
++    transform_ProcessInput,
++    transform_ProcessOutput,
++};
++
++HRESULT aac_encoder_create(REFIID riid, void **out)
++{
++    struct aac_encoder *encoder;
++    HRESULT hr;
++
++    TRACE("riid %s, out %p.\n", debugstr_guid(riid), out);
++
++    if (!(encoder = calloc(1, sizeof(*encoder)))) return E_OUTOFMEMORY;
++    encoder->IMFTransform_iface.lpVtbl = &transform_vtbl;
++    encoder->refcount = 1;
++    if (FAILED(hr = MFCreateAttributes(&encoder->attributes, 4)))
++    {
++        free(encoder);
++        return hr;
++    }
++    hr = IMFTransform_QueryInterface(&encoder->IMFTransform_iface, riid, out);
++    IMFTransform_Release(&encoder->IMFTransform_iface);
++    return hr;
++}
+diff --git a/dlls/winedmo/main.c b/dlls/winedmo/main.c
+--- a/dlls/winedmo/main.c
++++ b/dlls/winedmo/main.c
+@@ -857,6 +857,7 @@
+ static struct class_factory aac_audio_decoder_cf = {{&class_factory_vtbl}, aac_audio_decoder_create};
+ static struct class_factory ac3_audio_decoder_cf = {{&class_factory_vtbl}, ac3_audio_decoder_create};
+ static struct class_factory hevc_video_decoder_cf = {{&class_factory_vtbl}, hevc_video_decoder_create};
++static struct class_factory generic_audio_decoder_cf = {{&class_factory_vtbl}, generic_audio_decoder_create};
+ static struct class_factory mpeg_audio_codec_cf = {{&class_factory_vtbl}, mpeg_audio_codec_create};
+ static struct class_factory mpeg_video_codec_cf = {{&class_factory_vtbl}, mpeg_video_codec_create};
+ static struct class_factory mpeg_layer3_decoder_cf = {{&class_factory_vtbl}, mpeg_layer3_decoder_create};
+@@ -904,6 +905,8 @@
+         factory = &ac3_audio_decoder_cf;
+     else if (IsEqualGUID(clsid, &CLSID_winedmo_hevc_video_decoder))
+         factory = &hevc_video_decoder_cf;
++    else if (IsEqualGUID(clsid, &CLSID_winedmo_audio_decoder))
++        factory = &generic_audio_decoder_cf;
+     else if (IsEqualGUID(clsid, &CLSID_winedmo_mpeg_audio_decoder))
+         factory = &mpeg_audio_codec_cf;
+     else if (IsEqualGUID(clsid, &CLSID_winedmo_mpeg_video_decoder))
+@@ -1054,6 +1057,28 @@
+     .u.s2.rgPins2 = reg_hevc_decoder_pins,
+ };
+ 
++/* any audio: it takes what no decoder above does, so its merit is below theirs */
++static const REGFILTERPINS2 reg_audio_decoder_pins[2] =
++{
++    {
++        .nMediaTypes = 1,
++        .lpMediaType = &reg_audio_mt,
++    },
++    {
++        .dwFlags = REG_PINFLAG_B_OUTPUT,
++        .nMediaTypes = 1,
++        .lpMediaType = &reg_pcm_audio_mt,
++    },
++};
++
++static const REGFILTER2 reg_audio_decoder =
++{
++    .dwVersion = 2,
++    .dwMerit = MERIT_NORMAL - 2,
++    .u.s2.cPins2 = 2,
++    .u.s2.rgPins2 = reg_audio_decoder_pins,
++};
++
+ static const REGFILTERPINS2 reg_decodebin_parser_pins[3] =
+ {
+     {
+@@ -1104,9 +1129,21 @@
+             L"winedmo AC3 decoder", NULL, NULL, NULL, &reg_ac3_decoder);
+     IFilterMapper2_RegisterFilter(mapper, &CLSID_winedmo_hevc_video_decoder,
+             L"winedmo HEVC decoder", NULL, NULL, NULL, &reg_hevc_decoder);
++    IFilterMapper2_RegisterFilter(mapper, &CLSID_winedmo_audio_decoder,
++            L"winedmo audio decoder", NULL, NULL, NULL, &reg_audio_decoder);
+ 
+     IFilterMapper2_Release(mapper);
+ 
++    /* Windows' AAC encoder (mfAACEnc.dll), for MediaCapture recordings, the transcoder and sink writers */
++    {
++        MFT_REGISTER_TYPE_INFO input = {MFMediaType_Audio, MFAudioFormat_PCM};
++        MFT_REGISTER_TYPE_INFO output = {MFMediaType_Audio, MFAudioFormat_AAC};
++
++        if (FAILED(hr = MFTRegister(CLSID_AACMFTEncoder, MFT_CATEGORY_AUDIO_ENCODER,
++                (WCHAR *)L"Microsoft AAC Audio Encoder MFT", MFT_ENUM_FLAG_SYNCMFT, 1, &input, 1, &output, NULL)))
++            ERR("Failed to register the AAC encoder, hr %#lx.\n", hr);
++    }
++
+     return S_OK;
+ }
+ 
+@@ -1129,6 +1166,8 @@
+     IFilterMapper2_UnregisterFilter(mapper, NULL, NULL, &CLSID_winedmo_aac_audio_decoder);
+     IFilterMapper2_UnregisterFilter(mapper, NULL, NULL, &CLSID_winedmo_ac3_audio_decoder);
+     IFilterMapper2_UnregisterFilter(mapper, NULL, NULL, &CLSID_winedmo_hevc_video_decoder);
++    IFilterMapper2_UnregisterFilter(mapper, NULL, NULL, &CLSID_winedmo_audio_decoder);
++    MFTUnregister(CLSID_AACMFTEncoder);
+ 
+     IFilterMapper2_Release(mapper);
+ 
+diff --git a/dlls/winedmo/Makefile.in b/dlls/winedmo/Makefile.in
+--- a/dlls/winedmo/Makefile.in
++++ b/dlls/winedmo/Makefile.in
+@@ -11,6 +11,7 @@
+ VER_OLESELFREGISTER = 1
+ 
+ SOURCES = \
++	aac_encoder.c \
+ 	audio_decoder.c \
+ 	color_convert.c \
+ 	libavcodec/pcm_byte_order_reverse_bsf.c \
+diff --git a/dlls/winedmo/mfplat.c b/dlls/winedmo/mfplat.c
+--- a/dlls/winedmo/mfplat.c
++++ b/dlls/winedmo/mfplat.c
+@@ -139,6 +139,8 @@
+ static const GUID CLSID_winedmo_h264_decoder = {0x1f1e273d,0x12c0,0x4b3a,{0x8e,0x9b,0x19,0x33,0xc2,0x49,0x8a,0xea}};
+ static const GUID CLSID_winedmo_h264_encoder = {0x6c34de69,0x4670,0x46cd,{0x8c,0xb4,0x1f,0x2f,0xa1,0xdf,0xfb,0x65}};
+ 
++static const GUID CLSID_winedmo_aac_encoder = {0x93af0c51,0x2275,0x45d2,{0xa3,0x5b,0xf2,0xba,0x21,0xca,0xed,0x00}};
++
+ static const GUID CLSID_WineDMOSchemePlugin = {0x587eeb6a,0x7336,0x4ebd,{0xa4,0xf2,0x91,0xc9,0x48,0xde,0x62,0x2c}};
+ 
+ static const struct class_object
+@@ -156,6 +158,7 @@
+     { &CLSID_winedmo_aac_decoder, &aac_decoder_create },
+     { &CLSID_winedmo_h264_decoder, &h264_decoder_create, &h264_decoder_create_aggregated },
+     { &CLSID_winedmo_h264_encoder, &h264_encoder_create },
++    { &CLSID_winedmo_aac_encoder, &aac_encoder_create },
+ };
+ 
+ HRESULT mfplat_get_class_object(REFCLSID rclsid, REFIID riid, void **obj)
+diff --git a/dlls/winedmo/quartz_transform.c b/dlls/winedmo/quartz_transform.c
+--- a/dlls/winedmo/quartz_transform.c
++++ b/dlls/winedmo/quartz_transform.c
+@@ -1828,3 +1828,139 @@
+     *out = &object->filter.IUnknown_inner;
+     return hr;
+ }
++
++/* Any compressed audio FFmpeg decodes (Vorbis, Opus, FLAC, ALAC, AC-3 at any rate, DTS, ...) to PCM, for the
++ * streams no dedicated decoder takes: a graph for an Ogg, WebM, FLAC or Matroska file renders all its audio. */
++static BOOL is_pcm_audio_type(const AM_MEDIA_TYPE *mt)
++{
++    const WAVEFORMATEX *format = (const WAVEFORMATEX *)mt->pbFormat;
++
++    if (IsEqualGUID(&mt->subtype, &MEDIASUBTYPE_PCM) || IsEqualGUID(&mt->subtype, &MEDIASUBTYPE_IEEE_FLOAT))
++        return TRUE;
++    if (format->wFormatTag == WAVE_FORMAT_PCM || format->wFormatTag == WAVE_FORMAT_IEEE_FLOAT)
++        return TRUE;
++    if (format->wFormatTag == WAVE_FORMAT_EXTENSIBLE && format->cbSize >= sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX))
++    {
++        const WAVEFORMATEXTENSIBLE *ext = (const WAVEFORMATEXTENSIBLE *)format;
++        return IsEqualGUID(&ext->SubFormat, &MEDIASUBTYPE_PCM) || IsEqualGUID(&ext->SubFormat, &MEDIASUBTYPE_IEEE_FLOAT);
++    }
++    return FALSE;
++}
++
++static void audio_decoder_output_format(const WAVEFORMATEX *input, WAVEFORMATEX *output, BOOL is_float)
++{
++    memset(output, 0, sizeof(*output));
++    output->wFormatTag = is_float ? WAVE_FORMAT_IEEE_FLOAT : WAVE_FORMAT_PCM;
++    output->nSamplesPerSec = input->nSamplesPerSec ? input->nSamplesPerSec : 48000;
++    /* more channels are mixed down: a plain WAVEFORMATEX describes no speaker layout beyond stereo */
++    output->nChannels = input->nChannels == 1 ? 1 : 2;
++    output->wBitsPerSample = is_float ? 32 : 16;
++    output->nBlockAlign = output->nChannels * output->wBitsPerSample / 8;
++    output->nAvgBytesPerSec = output->nBlockAlign * output->nSamplesPerSec;
++}
++
++static HRESULT generic_audio_decoder_sink_query_accept(struct transform *filter, const AM_MEDIA_TYPE *mt)
++{
++    struct winedmo_transform transform;
++    WAVEFORMATEX output;
++
++    if (!IsEqualGUID(&mt->majortype, &MEDIATYPE_Audio)
++            || !IsEqualGUID(&mt->formattype, &FORMAT_WaveFormatEx)
++            || mt->cbFormat < sizeof(WAVEFORMATEX) || !mt->pbFormat
++            || is_pcm_audio_type(mt))
++        return S_FALSE;
++
++    /* only what FFmpeg has a decoder for */
++    audio_decoder_output_format((const WAVEFORMATEX *)mt->pbFormat, &output, FALSE);
++    if (winedmo_transform_create(MFMediaType_Audio, (const union winedmo_format *)mt->pbFormat, mt->cbFormat,
++            (const union winedmo_format *)&output, sizeof(output), &transform))
++        return S_FALSE;
++    winedmo_transform_destroy(transform);
++    return S_OK;
++}
++
++static HRESULT generic_audio_decoder_source_query_accept(struct transform *filter, const AM_MEDIA_TYPE *mt)
++{
++    const WAVEFORMATEX *input, *output;
++    WAVEFORMATEX expect;
++
++    if (!filter->sink.pin.peer)
++        return S_FALSE;
++    if (!IsEqualGUID(&mt->majortype, &MEDIATYPE_Audio)
++            || !IsEqualGUID(&mt->formattype, &FORMAT_WaveFormatEx)
++            || mt->cbFormat < sizeof(WAVEFORMATEX) || !mt->pbFormat)
++        return S_FALSE;
++
++    input = (const WAVEFORMATEX *)filter->sink.pin.mt.pbFormat;
++    output = (const WAVEFORMATEX *)mt->pbFormat;
++    audio_decoder_output_format(input, &expect, IsEqualGUID(&mt->subtype, &MEDIASUBTYPE_IEEE_FLOAT));
++    if ((!IsEqualGUID(&mt->subtype, &MEDIASUBTYPE_PCM) && !IsEqualGUID(&mt->subtype, &MEDIASUBTYPE_IEEE_FLOAT))
++            || output->wFormatTag != expect.wFormatTag
++            || output->nSamplesPerSec != expect.nSamplesPerSec
++            || output->nChannels != expect.nChannels
++            || output->wBitsPerSample != expect.wBitsPerSample
++            || output->nBlockAlign != expect.nBlockAlign)
++        return S_FALSE;
++    return S_OK;
++}
++
++static HRESULT generic_audio_decoder_source_get_media_type(struct transform *filter, unsigned int index, AM_MEDIA_TYPE *mt)
++{
++    WAVEFORMATEX *output;
++
++    if (!filter->sink.pin.peer || index > 1)
++        return VFW_S_NO_MORE_ITEMS;
++    if (!(output = CoTaskMemAlloc(sizeof(*output))))
++        return E_OUTOFMEMORY;
++    /* 16-bit PCM first, which every renderer takes, then float */
++    audio_decoder_output_format((const WAVEFORMATEX *)filter->sink.pin.mt.pbFormat, output, index == 1);
++
++    memset(mt, 0, sizeof(*mt));
++    mt->majortype = MEDIATYPE_Audio;
++    mt->subtype = index == 1 ? MEDIASUBTYPE_IEEE_FLOAT : MEDIASUBTYPE_PCM;
++    mt->bFixedSizeSamples = TRUE;
++    mt->lSampleSize = output->nBlockAlign;
++    mt->formattype = FORMAT_WaveFormatEx;
++    mt->cbFormat = sizeof(*output);
++    mt->pbFormat = (BYTE *)output;
++    return S_OK;
++}
++
++static HRESULT generic_audio_decoder_source_decide_buffer_size(struct transform *filter, IMemAllocator *allocator,
++        ALLOCATOR_PROPERTIES *props)
++{
++    const WAVEFORMATEX *output = (const WAVEFORMATEX *)filter->source.pin.mt.pbFormat;
++    ALLOCATOR_PROPERTIES ret_props;
++
++    /* a quarter of a second each, at least a FLAC or Vorbis frame */
++    props->cBuffers = max(props->cBuffers, 8);
++    props->cbBuffer = max(props->cbBuffer, max(65536, output->nAvgBytesPerSec / 4));
++    props->cbAlign = max(props->cbAlign, 1);
++    return IMemAllocator_SetProperties(allocator, props, &ret_props);
++}
++
++static const struct transform_ops generic_audio_decoder_transform_ops =
++{
++    generic_audio_decoder_sink_query_accept,
++    generic_audio_decoder_source_query_accept,
++    generic_audio_decoder_source_get_media_type,
++    generic_audio_decoder_source_decide_buffer_size,
++    passthrough_source_qc_notify,
++};
++
++HRESULT generic_audio_decoder_create(IUnknown *outer, IUnknown **out)
++{
++    struct transform *object;
++    HRESULT hr;
++
++    hr = transform_create(outer, &CLSID_winedmo_audio_decoder, &generic_audio_decoder_transform_ops, &object);
++    if (FAILED(hr))
++        return hr;
++
++    wcscpy(object->sink.pin.name, L"XForm In");
++    wcscpy(object->source.pin.name, L"XForm Out");
++
++    TRACE("Created audio decoder %p.\n", object);
++    *out = &object->filter.IUnknown_inner;
++    return hr;
++}
+diff --git a/dlls/winedmo/unix_transform.c b/dlls/winedmo/unix_transform.c
+--- a/dlls/winedmo/unix_transform.c
++++ b/dlls/winedmo/unix_transform.c
+@@ -36,6 +36,7 @@
+ #include <libavutil/imgutils.h>
+ #include <libavutil/hwcontext.h>
+ #include <libavutil/samplefmt.h>
++#include <libavutil/audio_fifo.h>
+ #include <libswscale/swscale.h>
+ #include <libswresample/swresample.h>
+ 
+@@ -125,6 +126,11 @@
+     const char         *encoder_name;
+     AVBufferRef        *hw_frames;       /* VA-API: the surfaces frames are uploaded to */
+     INT64               encoder_next_pts;
++    /* audio encoder (AAC): PCM in, converted to the encoder's planar samples, in frames of its frame size */
++    AVAudioFifo        *audio_fifo;
++    int                 in_block_align;
++    bool                audio_pts_set;   /* encoder_next_pts was taken from the first input's time */
++    bool                audio_eos_sent;
+ };
+ 
+ static int raw_video_height_from_size( enum AVPixelFormat fmt, int width, int height, UINT32 size );
+@@ -341,14 +347,139 @@
+     }
+     memcpy( dst, t->packet->data, t->packet->size );
+     params->size = t->packet->size;
+-    params->pts = t->packet->pts != AV_NOPTS_VALUE ? t->packet->pts : INT64_MIN;
+-    params->duration = t->packet->duration > 0 ? t->packet->duration : INT64_MIN;
++    /* in 100 ns units (the video encoders' time base already) */
++    params->pts = t->packet->pts != AV_NOPTS_VALUE
++            ? av_rescale_q( t->packet->pts, t->avctx->time_base, (AVRational){1, 10000000} ) : INT64_MIN;
++    params->duration = t->packet->duration > 0
++            ? av_rescale_q( t->packet->duration, t->avctx->time_base, (AVRational){1, 10000000} ) : INT64_MIN;
+     if (t->packet->flags & AV_PKT_FLAG_KEY) params->flags |= WINEDMO_SAMPLE_FLAG_SYNC_POINT;
+     t->packet_pending = false;
+     av_packet_unref( t->packet );
+     return STATUS_SUCCESS;
+ }
+ 
++/* AAC-LC from PCM or float samples (Windows' AAC encoder MFT): FFmpeg's own encoder, which needs planar float */
++static enum AVSampleFormat sample_fmt_from_wfx( const WAVEFORMATEX *wfx );
++
++static bool create_audio_encoder( struct unix_transform *t, const WAVEFORMATEX *in, const WAVEFORMATEX *out )
++{
++    int rate = out->nSamplesPerSec ? out->nSamplesPerSec : in->nSamplesPerSec;
++    int channels = out->nChannels ? out->nChannels : in->nChannels;
++    AVChannelLayout in_layout;
++    const AVCodec *codec;
++    AVCodecContext *ctx;
++
++    if (!(codec = avcodec_find_encoder( AV_CODEC_ID_AAC ))) return false;
++    if (!(ctx = avcodec_alloc_context3( codec ))) return false;
++    ctx->sample_fmt = AV_SAMPLE_FMT_FLTP;
++    ctx->sample_rate = rate;
++    av_channel_layout_default( &ctx->ch_layout, channels );
++    ctx->bit_rate = out->nAvgBytesPerSec ? (INT64)out->nAvgBytesPerSec * 8 : 64000 * channels;
++    ctx->time_base = (AVRational){1, rate};
++    ctx->profile = AV_PROFILE_AAC_LOW;
++    if (avcodec_open2( ctx, codec, NULL ) < 0)
++    {
++        WARN( "can't open the AAC encoder for %d Hz, %d channels\n", rate, channels );
++        avcodec_free_context( &ctx );
++        return false;
++    }
++    t->avctx = ctx;
++    av_channel_layout_default( &in_layout, in->nChannels );
++    if (swr_alloc_set_opts2( &t->swr, &ctx->ch_layout, AV_SAMPLE_FMT_FLTP, rate, &in_layout,
++                             sample_fmt_from_wfx( in ), in->nSamplesPerSec, 0, NULL ) < 0 || swr_init( t->swr ) < 0)
++        return false;
++    if (!(t->audio_fifo = av_audio_fifo_alloc( AV_SAMPLE_FMT_FLTP, channels, ctx->frame_size * 4 ))) return false;
++    if (!(t->frame = av_frame_alloc()) || !(t->packet = av_packet_alloc())) return false;
++    t->in_block_align = in->nBlockAlign ? in->nBlockAlign : in->nChannels * in->wBitsPerSample / 8;
++    t->is_encoder = true;
++    t->encoder_name = "aac";
++    TRACE( "AAC: %d Hz, %d channels, %"PRId64" bit/s, frames of %d\n", rate, channels, (INT64)ctx->bit_rate,
++           ctx->frame_size );
++    return true;
++}
++
++/* samples to the queue; frames go to the encoder when it asks for them (audio_encoder_get_output) */
++static NTSTATUS audio_encoder_push_input( struct unix_transform *t, const BYTE *in, UINT32 size, INT64 pts )
++{
++    int count = t->in_block_align ? size / t->in_block_align : 0, out_count, got;
++    uint8_t **planes = NULL;
++
++    if (t->draining) return STATUS_DEVICE_BUSY;
++    if (!t->audio_pts_set && pts != INT64_MIN)
++    {
++        t->encoder_next_pts = av_rescale( pts, t->avctx->sample_rate, 10000000 ) - av_audio_fifo_size( t->audio_fifo );
++        t->audio_pts_set = true;
++    }
++    if (!count) return STATUS_SUCCESS;
++    out_count = swr_get_out_samples( t->swr, count );
++    if (av_samples_alloc_array_and_samples( &planes, NULL, t->avctx->ch_layout.nb_channels, out_count,
++                                            AV_SAMPLE_FMT_FLTP, 0 ) < 0)
++        return STATUS_NO_MEMORY;
++    got = swr_convert( t->swr, planes, out_count, (const uint8_t **)&in, count );
++    if (got > 0 && av_audio_fifo_write( t->audio_fifo, (void **)planes, got ) < got)
++    {
++        av_freep( &planes[0] );
++        av_freep( &planes );
++        return STATUS_NO_MEMORY;
++    }
++    av_freep( &planes[0] );
++    av_freep( &planes );
++    return got < 0 ? STATUS_UNSUCCESSFUL : STATUS_SUCCESS;
++}
++
++static int audio_encoder_send( struct unix_transform *t, int count )
++{
++    AVFrame *frame = t->frame;
++    int ret;
++
++    av_frame_unref( frame );
++    frame->nb_samples = count;
++    frame->format = AV_SAMPLE_FMT_FLTP;
++    frame->sample_rate = t->avctx->sample_rate;
++    if ((ret = av_channel_layout_copy( &frame->ch_layout, &t->avctx->ch_layout )) < 0) return ret;
++    if ((ret = av_frame_get_buffer( frame, 0 )) < 0) return ret;
++    if (av_audio_fifo_read( t->audio_fifo, (void **)frame->data, count ) < count) return AVERROR(EIO);
++    frame->pts = t->encoder_next_pts;
++    t->encoder_next_pts += count;
++    return avcodec_send_frame( t->avctx, frame );
++}
++
++static NTSTATUS encoder_get_output( struct unix_transform *t, struct transform_get_output_params *params, BYTE *dst,
++                                    UINT32 capacity );
++
++/* the next AAC frame (raw, no ADTS header): frames of samples go in as the encoder takes them; once draining,
++ * the last short frame and the end */
++static NTSTATUS audio_encoder_get_output( struct unix_transform *t, struct transform_get_output_params *params,
++                                          BYTE *dst, UINT32 capacity )
++{
++    int ret, count;
++
++    while (!t->packet_pending)
++    {
++        av_packet_unref( t->packet );
++        ret = avcodec_receive_packet( t->avctx, t->packet );
++        if (!ret)
++        {
++            t->packet_pending = true;
++            break;
++        }
++        if (ret == AVERROR_EOF) { params->size = 0; return STATUS_END_OF_FILE; }
++        if (ret != AVERROR(EAGAIN)) { WARN( "aac: avcodec_receive_packet %d\n", ret ); return STATUS_UNSUCCESSFUL; }
++        count = av_audio_fifo_size( t->audio_fifo );
++        if (count >= t->avctx->frame_size) count = t->avctx->frame_size;
++        else if (!t->draining) { params->size = 0; return STATUS_MORE_PROCESSING_REQUIRED; }
++        if (count > 0) ret = audio_encoder_send( t, count );
++        else if (!t->audio_eos_sent)
++        {
++            ret = avcodec_send_frame( t->avctx, NULL );
++            t->audio_eos_sent = true;
++        }
++        else { params->size = 0; return STATUS_END_OF_FILE; }
++        if (ret < 0 && ret != AVERROR_EOF) { WARN( "aac: avcodec_send_frame %d\n", ret ); return STATUS_UNSUCCESSFUL; }
++    }
++    return encoder_get_output( t, params, dst, capacity );
++}
++
+ static inline BOOL is_wmv_video_codec( enum AVCodecID codec_id );
+ 
+ /* -------------------------------------------------------------------------
+@@ -1091,6 +1222,25 @@
+             t->out_channels    = 0; /* match decoder output */
+             t->out_sample_rate = 0;
+         }
++
++        /* PCM in, AAC out: an encoder */
++        if (out_fmt && params->output_format_size >= sizeof(WAVEFORMATEX)
++                && (format_tag_from_wfx( wfx ) == WAVE_FORMAT_PCM || format_tag_from_wfx( wfx ) == WAVE_FORMAT_IEEE_FLOAT)
++                && codec_id_from_audio_format( &out_fmt->audio ) == AV_CODEC_ID_AAC)
++        {
++            if (!create_audio_encoder( t, wfx, &out_fmt->audio ))
++            {
++                avcodec_free_context( &t->avctx );
++                if (t->swr) swr_free( &t->swr );
++                av_audio_fifo_free( t->audio_fifo );
++                av_frame_free( &t->frame );
++                av_packet_free( &t->packet );
++                free( t );
++                return STATUS_NOT_SUPPORTED;
++            }
++            params->transform.handle = (UINT64)(UINT_PTR)t;
++            return STATUS_SUCCESS;
++        }
+     }
+     else if (IsEqualGUID( &params->major_type, &MFMediaType_Video ))
+     {
+@@ -1297,6 +1447,7 @@
+     if (t->sws) sws_freeContext( t->sws );
+     av_frame_free( &t->sws_frame );
+     av_buffer_unref( &t->hw_frames );
++    if (t->audio_fifo) av_audio_fifo_free( t->audio_fifo );
+     free( t->mpeg_es_buf );
+     free( t->audio_buf );
+     free( t->video_buf );
+@@ -1315,6 +1466,8 @@
+     TRACE( "transform %p size %u pts %"PRId64" flags %#lx\n",
+            t, params->size, (INT64)params->pts, (unsigned long)params->flags );
+ 
++    if (t->is_encoder && t->is_audio)
++        return audio_encoder_push_input( t, in, params->size, params->pts );
+     if (t->is_encoder)
+         return encoder_push_input( t, in, params->size, params->pts, params->duration );
+ 
+@@ -1582,6 +1735,7 @@
+     params->pts      = INT64_MIN;
+     params->duration = INT64_MIN;
+ 
++    if (t->is_encoder && t->is_audio) return audio_encoder_get_output( t, params, dst, capacity );
+     if (t->is_encoder) return encoder_get_output( t, params, dst, capacity );
+ 
+     if (t->is_raw_video)
+@@ -1932,6 +2086,11 @@
+ 
+     TRACE( "transform %p\n", t );
+ 
++    if (t->is_encoder && t->is_audio)
++    {
++        t->draining = true;   /* the queued samples go first (audio_encoder_get_output) */
++        return STATUS_SUCCESS;
++    }
+     if (t->is_encoder)
+     {
+         if (!t->draining) avcodec_send_frame( t->avctx, NULL );
+@@ -1976,6 +2135,9 @@
+     if (t->avctx && (!t->is_encoder || (t->avctx->codec->capabilities & AV_CODEC_CAP_ENCODER_FLUSH)))
+         avcodec_flush_buffers( t->avctx );
+     t->packet_pending = false;
++    if (t->audio_fifo) av_audio_fifo_reset( t->audio_fifo );
++    t->audio_pts_set = false;
++    t->audio_eos_sent = false;
+     if (t->parser)
+     {
+         av_parser_close( t->parser );
+diff --git a/dlls/winedmo/winedmo_classes.idl b/dlls/winedmo/winedmo_classes.idl
+--- a/dlls/winedmo/winedmo_classes.idl
++++ b/dlls/winedmo/winedmo_classes.idl
+@@ -59,6 +59,12 @@
+ 
+ [
+     threading(both),
++    uuid(7c3e2a1b-5f64-4d8e-9a0c-2b6d4f8e1a35)
++]
++coclass winedmo_audio_decoder {}
++
++[
++    threading(both),
+     uuid(5ed2e5f6-bf3e-4180-83a4-4847cc5b4ea3)
+ ]
+ coclass wg_mpeg_video_decoder {}
+@@ -167,3 +173,10 @@
+     uuid(5d5407d9-c6ca-4770-a7cc-27c0cb8a7627)
+ ]
+ coclass wg_mpeg4_sink_factory {}
++
++[
++    helpstring("AAC Audio Encoder MFT"),
++    threading(both),
++    uuid(93af0c51-2275-45d2-a35b-f2ba21caed00)
++]
++coclass AACMFTEncoder {}
+diff --git a/dlls/winedmo/winedmo_guids.h b/dlls/winedmo/winedmo_guids.h
+--- a/dlls/winedmo/winedmo_guids.h
++++ b/dlls/winedmo/winedmo_guids.h
+@@ -24,5 +24,6 @@
+ DEFINE_GUID(CLSID_winedmo_aac_audio_decoder, 0xb3f22059, 0xf775, 0x4c5a, 0x9b, 0x66, 0x3c, 0xe6, 0x13, 0x75, 0x6d, 0x1d);
+ DEFINE_GUID(CLSID_winedmo_ac3_audio_decoder, 0x31d3ec21, 0x457d, 0x406f, 0x87, 0x84, 0x3d, 0x1a, 0x41, 0xe0, 0x7a, 0x6c);
+ DEFINE_GUID(CLSID_winedmo_hevc_video_decoder, 0x8355551f, 0xe4f6, 0x48de, 0x87, 0x57, 0xb2, 0x1f, 0x6c, 0xc5, 0xe4, 0x3c);
++DEFINE_GUID(CLSID_winedmo_audio_decoder, 0x7c3e2a1b, 0x5f64, 0x4d8e, 0x9a, 0x0c, 0x2b, 0x6d, 0x4f, 0x8e, 0x1a, 0x35);
+ DEFINE_GUID(CLSID_mpeg_layer3_decoder, 0x38be3000, 0xdbf4, 0x11d0, 0x86, 0x0e, 0x00, 0xa0, 0x24, 0xcf, 0xef, 0x6d);
+ DEFINE_GUID(WINESUBTYPE_Winedmo, 0xffffffff, 0x128f, 0x4dd1, 0xad, 0x22, 0xbe, 0xcf, 0xa6, 0x6c, 0xe7, 0xaa);
+diff --git a/dlls/winedmo/winedmo_private.h b/dlls/winedmo/winedmo_private.h
+--- a/dlls/winedmo/winedmo_private.h
++++ b/dlls/winedmo/winedmo_private.h
+@@ -89,6 +89,7 @@
+ HRESULT aac_audio_decoder_create(IUnknown *outer, IUnknown **out);
+ HRESULT ac3_audio_decoder_create(IUnknown *outer, IUnknown **out);
+ HRESULT hevc_video_decoder_create(IUnknown *outer, IUnknown **out);
++HRESULT generic_audio_decoder_create(IUnknown *outer, IUnknown **out);
+ HRESULT mpeg_audio_codec_create(IUnknown *outer, IUnknown **out);
+ HRESULT mpeg_video_codec_create(IUnknown *outer, IUnknown **out);
+ HRESULT mpeg_layer3_decoder_create(IUnknown *outer, IUnknown **out);
+@@ -126,6 +127,7 @@
+ HRESULT winedmo_scheme_handler_create(REFIID riid, void **ret);
+ 
+ HRESULT h264_encoder_create(REFIID riid, void **ret);
++HRESULT aac_encoder_create(REFIID riid, void **ret);
+ 
+ extern const GUID MFAudioFormat_RAW_AAC;
+ 
