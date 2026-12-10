@@ -1,0 +1,1810 @@
+Subject: windows.media.speech: SpeechRecognizer recognizes (hearing nothing), with its settings, states and topic and grammar file constraints
+
+Apps that listen for voice commands failed at the first call past CompileConstraintsAsync: RecognizeAsync,
+Timeouts, UIOptions, CurrentLanguage, StateChanged and StopRecognitionAsync were stubs. There is no speech
+engine, so a recognition now listens until its initial silence timeout (5 s by default, as on Windows) or
+StopRecognitionAsync/Close, and gives what Windows gives when nothing was understood: Success, no text,
+Rejected, an empty semantic interpretation and no alternates; a stopped one is UserCanceled. StateChanged
+reports Capturing, Processing and Idle; RecognizeWithUIAsync is the same without the listening dialog. The
+recognizer keeps the language it was made with (else the user's), the timeouts and the UI options. The
+statics give the user's language as the system speech language and the supported topic and grammar
+languages. List constraints are enabled when made, as on Windows, and keep their tag and probability;
+SpeechRecognitionTopicConstraint and SpeechRecognitionGrammarFileConstraint are new classes.
+diff --git a/dlls/windows.media.speech/recognition.c b/dlls/windows.media.speech/recognition.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.media.speech/recognition.c
+@@ -0,0 +1,933 @@
++/* WinRT Windows.Media.SpeechRecognition: what a recognition gives (results, timeouts, UI options, states)
++ *
++ * Copyright 2026 wine-pogue
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++#include "winnls.h"
++#include "roapi.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(speech);
++
++static const GUID IID_IIterable_KVP_HSTRING_VectorView = {0xa4cd6151,0x2cc1,0x56f1,{0x90,0x14,0xdf,0x6b,0xa3,0x41,0x0b,0xeb}};
++static const GUID IID_IIterator_KVP_HSTRING_VectorView = {0x643b6d83,0x457e,0x5a43,{0x80,0x0f,0xb0,0x44,0x9f,0x91,0xd9,0x6b}};
++static const GUID IID_IIterable_Language_local = {0x48409a10,0x61b6,0x5db1,{0xa6,0x9d,0x8a,0xbc,0x46,0xac,0x60,0x8a}};
++static const GUID IID_IIterator_Language_local = {0x30e99ae6,0xf414,0x5243,{0x8d,0xb2,0xaa,0xb3,0x8e,0xa3,0xf1,0xf1}};
++
++static HRESULT class_name( const WCHAR *name, HSTRING *value )
++{
++    return WindowsCreateString( name, wcslen( name ), value );
++}
++
++/* ---- languages ---- */
++
++/* the user's language as a Windows.Globalization.Language: the recognizer's and the system's speech language */
++HRESULT speech_language_create( const WCHAR *tag, ILanguage **out )
++{
++    static const WCHAR name[] = L"Windows.Globalization.Language";
++    WCHAR locale[LOCALE_NAME_MAX_LENGTH];
++    ILanguageFactory *factory;
++    HSTRING str, class;
++    HRESULT hr;
++
++    *out = NULL;
++    if (!tag)
++    {
++        if (!GetUserDefaultLocaleName( locale, ARRAY_SIZE(locale) )) wcscpy( locale, L"en-US" );
++        tag = locale;
++    }
++    if (FAILED(hr = WindowsCreateString( name, wcslen( name ), &class ))) return hr;
++    hr = RoGetActivationFactory( class, &IID_ILanguageFactory, (void **)&factory );
++    WindowsDeleteString( class );
++    if (FAILED(hr)) return hr;
++    if (SUCCEEDED(hr = WindowsCreateString( tag, wcslen( tag ), &str )))
++    {
++        hr = ILanguageFactory_CreateLanguage( factory, str, out );
++        WindowsDeleteString( str );
++    }
++    ILanguageFactory_Release( factory );
++    return hr;
++}
++
++/* the languages speech is recognized in: the user's, and English (United States) */
++HRESULT speech_languages_create( IVectorView_Language **out )
++{
++    static const struct vector_iids iids =
++    {
++        .vector = &IID_IVector_IInspectable,
++        .view = &IID_IVectorView_Language,
++        .iterable = &IID_IIterable_Language_local,
++        .iterator = &IID_IIterator_Language_local,
++    };
++    WCHAR locale[LOCALE_NAME_MAX_LENGTH];
++    IVector_IInspectable *vector;
++    ILanguage *language;
++    HRESULT hr;
++
++    *out = NULL;
++    if (FAILED(hr = vector_inspectable_create( &iids, &vector ))) return hr;
++    if (!GetUserDefaultLocaleName( locale, ARRAY_SIZE(locale) )) wcscpy( locale, L"en-US" );
++    if (SUCCEEDED(speech_language_create( locale, &language )))
++    {
++        IVector_IInspectable_Append( vector, (IInspectable *)language );
++        ILanguage_Release( language );
++    }
++    if (wcsicmp( locale, L"en-US" ) && SUCCEEDED(speech_language_create( L"en-US", &language )))
++    {
++        IVector_IInspectable_Append( vector, (IInspectable *)language );
++        ILanguage_Release( language );
++    }
++    hr = IVector_IInspectable_GetView( vector, (IVectorView_IInspectable **)out );
++    IVector_IInspectable_Release( vector );
++    return hr;
++}
++
++/* ---- SpeechRecognizerTimeouts ---- */
++
++struct timeouts
++{
++    ISpeechRecognizerTimeouts ISpeechRecognizerTimeouts_iface;
++    LONG ref;
++    TimeSpan initial_silence, end_silence, babble;
++};
++
++static struct timeouts *impl_from_ISpeechRecognizerTimeouts( ISpeechRecognizerTimeouts *iface )
++{
++    return CONTAINING_RECORD( iface, struct timeouts, ISpeechRecognizerTimeouts_iface );
++}
++
++static HRESULT WINAPI timeouts_QueryInterface( ISpeechRecognizerTimeouts *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_ISpeechRecognizerTimeouts ))
++    {
++        IInspectable_AddRef( (*out = iface) );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI timeouts_AddRef( ISpeechRecognizerTimeouts *iface )
++{
++    return InterlockedIncrement( &impl_from_ISpeechRecognizerTimeouts( iface )->ref );
++}
++
++static ULONG WINAPI timeouts_Release( ISpeechRecognizerTimeouts *iface )
++{
++    struct timeouts *impl = impl_from_ISpeechRecognizerTimeouts( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref) free( impl );
++    return ref;
++}
++
++static HRESULT WINAPI timeouts_GetIids( ISpeechRecognizerTimeouts *iface, ULONG *count, IID **iids )
++{
++    *count = 0;
++    *iids = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI timeouts_GetRuntimeClassName( ISpeechRecognizerTimeouts *iface, HSTRING *value )
++{
++    return class_name( L"Windows.Media.SpeechRecognition.SpeechRecognizerTimeouts", value );
++}
++
++static HRESULT WINAPI timeouts_GetTrustLevel( ISpeechRecognizerTimeouts *iface, TrustLevel *value )
++{
++    *value = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI timeouts_get_InitialSilenceTimeout( ISpeechRecognizerTimeouts *iface, TimeSpan *value )
++{
++    *value = impl_from_ISpeechRecognizerTimeouts( iface )->initial_silence;
++    return S_OK;
++}
++
++static HRESULT WINAPI timeouts_put_InitialSilenceTimeout( ISpeechRecognizerTimeouts *iface, TimeSpan value )
++{
++    TRACE( "iface %p, value %I64d.\n", iface, value.Duration );
++    impl_from_ISpeechRecognizerTimeouts( iface )->initial_silence = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI timeouts_get_EndSilenceTimeout( ISpeechRecognizerTimeouts *iface, TimeSpan *value )
++{
++    *value = impl_from_ISpeechRecognizerTimeouts( iface )->end_silence;
++    return S_OK;
++}
++
++static HRESULT WINAPI timeouts_put_EndSilenceTimeout( ISpeechRecognizerTimeouts *iface, TimeSpan value )
++{
++    impl_from_ISpeechRecognizerTimeouts( iface )->end_silence = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI timeouts_get_BabbleTimeout( ISpeechRecognizerTimeouts *iface, TimeSpan *value )
++{
++    *value = impl_from_ISpeechRecognizerTimeouts( iface )->babble;
++    return S_OK;
++}
++
++static HRESULT WINAPI timeouts_put_BabbleTimeout( ISpeechRecognizerTimeouts *iface, TimeSpan value )
++{
++    impl_from_ISpeechRecognizerTimeouts( iface )->babble = value;
++    return S_OK;
++}
++
++static const struct ISpeechRecognizerTimeoutsVtbl timeouts_vtbl =
++{
++    timeouts_QueryInterface, timeouts_AddRef, timeouts_Release,
++    timeouts_GetIids, timeouts_GetRuntimeClassName, timeouts_GetTrustLevel,
++    timeouts_get_InitialSilenceTimeout, timeouts_put_InitialSilenceTimeout,
++    timeouts_get_EndSilenceTimeout, timeouts_put_EndSilenceTimeout,
++    timeouts_get_BabbleTimeout, timeouts_put_BabbleTimeout,
++};
++
++/* Windows' defaults: 5 s of silence before speech, 150 ms after it, no limit on babble */
++HRESULT speech_timeouts_create( ISpeechRecognizerTimeouts **out )
++{
++    struct timeouts *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->ISpeechRecognizerTimeouts_iface.lpVtbl = &timeouts_vtbl;
++    impl->ref = 1;
++    impl->initial_silence.Duration = 50000000;
++    impl->end_silence.Duration = 1500000;
++    *out = &impl->ISpeechRecognizerTimeouts_iface;
++    return S_OK;
++}
++
++INT64 speech_timeouts_initial_silence( ISpeechRecognizerTimeouts *iface )
++{
++    return impl_from_ISpeechRecognizerTimeouts( iface )->initial_silence.Duration;
++}
++
++/* ---- SpeechRecognizerUIOptions ---- */
++
++struct ui_options
++{
++    ISpeechRecognizerUIOptions ISpeechRecognizerUIOptions_iface;
++    LONG ref;
++    HSTRING example, prompt;
++    boolean read_back, confirmation;
++};
++
++static struct ui_options *impl_from_ISpeechRecognizerUIOptions( ISpeechRecognizerUIOptions *iface )
++{
++    return CONTAINING_RECORD( iface, struct ui_options, ISpeechRecognizerUIOptions_iface );
++}
++
++static HRESULT WINAPI ui_options_QueryInterface( ISpeechRecognizerUIOptions *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_ISpeechRecognizerUIOptions ))
++    {
++        IInspectable_AddRef( (*out = iface) );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI ui_options_AddRef( ISpeechRecognizerUIOptions *iface )
++{
++    return InterlockedIncrement( &impl_from_ISpeechRecognizerUIOptions( iface )->ref );
++}
++
++static ULONG WINAPI ui_options_Release( ISpeechRecognizerUIOptions *iface )
++{
++    struct ui_options *impl = impl_from_ISpeechRecognizerUIOptions( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref)
++    {
++        WindowsDeleteString( impl->example );
++        WindowsDeleteString( impl->prompt );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI ui_options_GetIids( ISpeechRecognizerUIOptions *iface, ULONG *count, IID **iids )
++{
++    *count = 0;
++    *iids = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI ui_options_GetRuntimeClassName( ISpeechRecognizerUIOptions *iface, HSTRING *value )
++{
++    return class_name( L"Windows.Media.SpeechRecognition.SpeechRecognizerUIOptions", value );
++}
++
++static HRESULT WINAPI ui_options_GetTrustLevel( ISpeechRecognizerUIOptions *iface, TrustLevel *value )
++{
++    *value = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI ui_options_get_ExampleText( ISpeechRecognizerUIOptions *iface, HSTRING *value )
++{
++    return WindowsDuplicateString( impl_from_ISpeechRecognizerUIOptions( iface )->example, value );
++}
++
++static HRESULT WINAPI ui_options_put_ExampleText( ISpeechRecognizerUIOptions *iface, HSTRING value )
++{
++    struct ui_options *impl = impl_from_ISpeechRecognizerUIOptions( iface );
++    WindowsDeleteString( impl->example );
++    return WindowsDuplicateString( value, &impl->example );
++}
++
++static HRESULT WINAPI ui_options_get_AudiblePrompt( ISpeechRecognizerUIOptions *iface, HSTRING *value )
++{
++    return WindowsDuplicateString( impl_from_ISpeechRecognizerUIOptions( iface )->prompt, value );
++}
++
++static HRESULT WINAPI ui_options_put_AudiblePrompt( ISpeechRecognizerUIOptions *iface, HSTRING value )
++{
++    struct ui_options *impl = impl_from_ISpeechRecognizerUIOptions( iface );
++    WindowsDeleteString( impl->prompt );
++    return WindowsDuplicateString( value, &impl->prompt );
++}
++
++static HRESULT WINAPI ui_options_get_IsReadBackEnabled( ISpeechRecognizerUIOptions *iface, boolean *value )
++{
++    *value = impl_from_ISpeechRecognizerUIOptions( iface )->read_back;
++    return S_OK;
++}
++
++static HRESULT WINAPI ui_options_put_IsReadBackEnabled( ISpeechRecognizerUIOptions *iface, boolean value )
++{
++    impl_from_ISpeechRecognizerUIOptions( iface )->read_back = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI ui_options_get_ShowConfirmation( ISpeechRecognizerUIOptions *iface, boolean *value )
++{
++    *value = impl_from_ISpeechRecognizerUIOptions( iface )->confirmation;
++    return S_OK;
++}
++
++static HRESULT WINAPI ui_options_put_ShowConfirmation( ISpeechRecognizerUIOptions *iface, boolean value )
++{
++    impl_from_ISpeechRecognizerUIOptions( iface )->confirmation = value;
++    return S_OK;
++}
++
++static const struct ISpeechRecognizerUIOptionsVtbl ui_options_vtbl =
++{
++    ui_options_QueryInterface, ui_options_AddRef, ui_options_Release,
++    ui_options_GetIids, ui_options_GetRuntimeClassName, ui_options_GetTrustLevel,
++    ui_options_get_ExampleText, ui_options_put_ExampleText,
++    ui_options_get_AudiblePrompt, ui_options_put_AudiblePrompt,
++    ui_options_get_IsReadBackEnabled, ui_options_put_IsReadBackEnabled,
++    ui_options_get_ShowConfirmation, ui_options_put_ShowConfirmation,
++};
++
++HRESULT speech_ui_options_create( ISpeechRecognizerUIOptions **out )
++{
++    struct ui_options *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->ISpeechRecognizerUIOptions_iface.lpVtbl = &ui_options_vtbl;
++    impl->ref = 1;
++    impl->read_back = TRUE;
++    impl->confirmation = TRUE;
++    *out = &impl->ISpeechRecognizerUIOptions_iface;
++    return S_OK;
++}
++
++/* ---- SpeechRecognitionSemanticInterpretation: an empty IMapView<String, IVectorView<String>> ---- */
++
++struct semantic
++{
++    ISpeechRecognitionSemanticInterpretation ISpeechRecognitionSemanticInterpretation_iface;
++    IMapView_HSTRING_IVectorView_HSTRING IMapView_HSTRING_IVectorView_HSTRING_iface;
++    const void *const *iterable_vtbl;   /* IIterable<IKeyValuePair<String, IVectorView<String>>> */
++    const void *const *iterator_vtbl;   /* its (empty) iterator */
++    LONG ref;
++};
++
++static struct semantic *impl_from_ISpeechRecognitionSemanticInterpretation( ISpeechRecognitionSemanticInterpretation *iface )
++{
++    return CONTAINING_RECORD( iface, struct semantic, ISpeechRecognitionSemanticInterpretation_iface );
++}
++
++static HRESULT semantic_qi( struct semantic *impl, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_ISpeechRecognitionSemanticInterpretation ))
++        *out = &impl->ISpeechRecognitionSemanticInterpretation_iface;
++    else if (IsEqualGUID( iid, &IID_IMapView_HSTRING_IVectorView_HSTRING ))
++        *out = &impl->IMapView_HSTRING_IVectorView_HSTRING_iface;
++    else if (IsEqualGUID( iid, &IID_IIterable_KVP_HSTRING_VectorView ))
++        *out = &impl->iterable_vtbl;
++    else if (IsEqualGUID( iid, &IID_IIterator_KVP_HSTRING_VectorView ))
++        *out = &impl->iterator_vtbl;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    InterlockedIncrement( &impl->ref );
++    return S_OK;
++}
++
++static ULONG semantic_release( struct semantic *impl )
++{
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref) free( impl );
++    return ref;
++}
++
++static HRESULT WINAPI semantic_QueryInterface( ISpeechRecognitionSemanticInterpretation *iface, REFIID iid, void **out )
++{
++    return semantic_qi( impl_from_ISpeechRecognitionSemanticInterpretation( iface ), iid, out );
++}
++
++static ULONG WINAPI semantic_AddRef( ISpeechRecognitionSemanticInterpretation *iface )
++{
++    return InterlockedIncrement( &impl_from_ISpeechRecognitionSemanticInterpretation( iface )->ref );
++}
++
++static ULONG WINAPI semantic_Release( ISpeechRecognitionSemanticInterpretation *iface )
++{
++    return semantic_release( impl_from_ISpeechRecognitionSemanticInterpretation( iface ) );
++}
++
++static HRESULT WINAPI semantic_GetIids( ISpeechRecognitionSemanticInterpretation *iface, ULONG *count, IID **iids )
++{
++    *count = 0;
++    *iids = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI semantic_GetRuntimeClassName( ISpeechRecognitionSemanticInterpretation *iface, HSTRING *value )
++{
++    return class_name( L"Windows.Media.SpeechRecognition.SpeechRecognitionSemanticInterpretation", value );
++}
++
++static HRESULT WINAPI semantic_GetTrustLevel( ISpeechRecognitionSemanticInterpretation *iface, TrustLevel *value )
++{
++    *value = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI semantic_get_Properties( ISpeechRecognitionSemanticInterpretation *iface,
++                                               IMapView_HSTRING_IVectorView_HSTRING **value )
++{
++    struct semantic *impl = impl_from_ISpeechRecognitionSemanticInterpretation( iface );
++    InterlockedIncrement( &impl->ref );
++    *value = &impl->IMapView_HSTRING_IVectorView_HSTRING_iface;
++    return S_OK;
++}
++
++/* implements Windows.Media.SpeechRecognition.ISpeechRecognitionSemanticInterpretation */
++static const struct ISpeechRecognitionSemanticInterpretationVtbl semantic_vtbl =
++{
++    semantic_QueryInterface, semantic_AddRef, semantic_Release,
++    semantic_GetIids, semantic_GetRuntimeClassName, semantic_GetTrustLevel,
++    semantic_get_Properties,
++};
++
++static struct semantic *impl_from_map( IMapView_HSTRING_IVectorView_HSTRING *iface )
++{
++    return CONTAINING_RECORD( iface, struct semantic, IMapView_HSTRING_IVectorView_HSTRING_iface );
++}
++
++static HRESULT WINAPI map_QueryInterface( IMapView_HSTRING_IVectorView_HSTRING *iface, REFIID iid, void **out )
++{
++    return semantic_qi( impl_from_map( iface ), iid, out );
++}
++
++static ULONG WINAPI map_AddRef( IMapView_HSTRING_IVectorView_HSTRING *iface )
++{
++    return InterlockedIncrement( &impl_from_map( iface )->ref );
++}
++
++static ULONG WINAPI map_Release( IMapView_HSTRING_IVectorView_HSTRING *iface )
++{
++    return semantic_release( impl_from_map( iface ) );
++}
++
++static HRESULT WINAPI map_GetIids( IMapView_HSTRING_IVectorView_HSTRING *iface, ULONG *count, IID **iids )
++{
++    *count = 0;
++    *iids = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI map_GetRuntimeClassName( IMapView_HSTRING_IVectorView_HSTRING *iface, HSTRING *value )
++{
++    return class_name( L"Windows.Foundation.Collections.IMapView`2<String, Windows.Foundation.Collections.IVectorView`1<String>>", value );
++}
++
++static HRESULT WINAPI map_GetTrustLevel( IMapView_HSTRING_IVectorView_HSTRING *iface, TrustLevel *value )
++{
++    *value = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI map_Lookup( IMapView_HSTRING_IVectorView_HSTRING *iface, HSTRING key, IVectorView_HSTRING **value )
++{
++    *value = NULL;
++    return E_BOUNDS;
++}
++
++static HRESULT WINAPI map_get_Size( IMapView_HSTRING_IVectorView_HSTRING *iface, unsigned int *value )
++{
++    *value = 0;
++    return S_OK;
++}
++
++static HRESULT WINAPI map_HasKey( IMapView_HSTRING_IVectorView_HSTRING *iface, HSTRING key, boolean *value )
++{
++    *value = FALSE;
++    return S_OK;
++}
++
++static HRESULT WINAPI map_Split( IMapView_HSTRING_IVectorView_HSTRING *iface, IMapView_HSTRING_IVectorView_HSTRING **first,
++                                 IMapView_HSTRING_IVectorView_HSTRING **second )
++{
++    *first = *second = NULL;
++    return S_OK;
++}
++
++/* implements Windows.Foundation.Collections.IMapView<String, Windows.Foundation.Collections.IVectorView<String>> */
++static const struct IMapView_HSTRING_IVectorView_HSTRINGVtbl map_vtbl =
++{
++    map_QueryInterface, map_AddRef, map_Release, map_GetIids, map_GetRuntimeClassName, map_GetTrustLevel,
++    map_Lookup, map_get_Size, map_HasKey, map_Split,
++};
++
++static struct semantic *impl_from_iterable( void *iface )
++{
++    return CONTAINING_RECORD( iface, struct semantic, iterable_vtbl );
++}
++
++static HRESULT WINAPI iterable_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    return semantic_qi( impl_from_iterable( iface ), iid, out );
++}
++
++static ULONG WINAPI iterable_AddRef( void *iface )
++{
++    return InterlockedIncrement( &impl_from_iterable( iface )->ref );
++}
++
++static ULONG WINAPI iterable_Release( void *iface )
++{
++    return semantic_release( impl_from_iterable( iface ) );
++}
++
++static HRESULT WINAPI iterable_GetIids( void *iface, ULONG *count, IID **iids )
++{
++    *count = 0;
++    *iids = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI iterable_GetRuntimeClassName( void *iface, HSTRING *value )
++{
++    return map_GetRuntimeClassName( &impl_from_iterable( iface )->IMapView_HSTRING_IVectorView_HSTRING_iface, value );
++}
++
++static HRESULT WINAPI iterable_GetTrustLevel( void *iface, TrustLevel *value )
++{
++    *value = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI iterable_First( void *iface,
++                                      void **value )
++{
++    struct semantic *impl = impl_from_iterable( iface );
++    InterlockedIncrement( &impl->ref );
++    *value = (void *)&impl->iterator_vtbl;
++    return S_OK;
++}
++
++/* implements Windows.Foundation.Collections.IIterable<Windows.Foundation.Collections.IKeyValuePair<String, Windows.Foundation.Collections.IVectorView<String>>> */
++static const void *const iterable_vtbl[] =
++{
++    iterable_QueryInterface, iterable_AddRef, iterable_Release, iterable_GetIids, iterable_GetRuntimeClassName,
++    iterable_GetTrustLevel, iterable_First,
++};
++
++static struct semantic *impl_from_iterator( void *iface )
++{
++    return CONTAINING_RECORD( iface, struct semantic, iterator_vtbl );
++}
++
++static HRESULT WINAPI iterator_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    return semantic_qi( impl_from_iterator( iface ), iid, out );
++}
++
++static ULONG WINAPI iterator_AddRef( void *iface )
++{
++    return InterlockedIncrement( &impl_from_iterator( iface )->ref );
++}
++
++static ULONG WINAPI iterator_Release( void *iface )
++{
++    return semantic_release( impl_from_iterator( iface ) );
++}
++
++static HRESULT WINAPI iterator_GetIids( void *iface, ULONG *count, IID **iids )
++{
++    *count = 0;
++    *iids = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI iterator_GetRuntimeClassName( void *iface, HSTRING *value )
++{
++    return class_name( L"Windows.Foundation.Collections.IIterator`1<Windows.Foundation.Collections.IKeyValuePair`2<String, Windows.Foundation.Collections.IVectorView`1<String>>>", value );
++}
++
++static HRESULT WINAPI iterator_GetTrustLevel( void *iface, TrustLevel *value )
++{
++    *value = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI iterator_get_Current( void *iface,
++                                            void **value )
++{
++    *value = NULL;
++    return E_BOUNDS;
++}
++
++static HRESULT WINAPI iterator_get_HasCurrent( void *iface, boolean *value )
++{
++    *value = FALSE;
++    return S_OK;
++}
++
++static HRESULT WINAPI iterator_MoveNext( void *iface, boolean *value )
++{
++    *value = FALSE;
++    return S_OK;
++}
++
++static HRESULT WINAPI iterator_GetMany( void *iface, UINT32 size,
++                                        void **items, UINT32 *count )
++{
++    *count = 0;
++    return S_OK;
++}
++
++/* implements Windows.Foundation.Collections.IIterator<Windows.Foundation.Collections.IKeyValuePair<String, Windows.Foundation.Collections.IVectorView<String>>> */
++static const void *const iterator_vtbl[] =
++{
++    iterator_QueryInterface, iterator_AddRef, iterator_Release, iterator_GetIids, iterator_GetRuntimeClassName,
++    iterator_GetTrustLevel, iterator_get_Current, iterator_get_HasCurrent, iterator_MoveNext, iterator_GetMany,
++};
++
++static HRESULT semantic_create( ISpeechRecognitionSemanticInterpretation **out )
++{
++    struct semantic *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->ISpeechRecognitionSemanticInterpretation_iface.lpVtbl = &semantic_vtbl;
++    impl->IMapView_HSTRING_IVectorView_HSTRING_iface.lpVtbl = &map_vtbl;
++    impl->iterable_vtbl = iterable_vtbl;
++    impl->iterator_vtbl = iterator_vtbl;
++    impl->ref = 1;
++    *out = &impl->ISpeechRecognitionSemanticInterpretation_iface;
++    return S_OK;
++}
++
++/* ---- SpeechRecognitionResult ---- */
++
++struct result
++{
++    ISpeechRecognitionResult ISpeechRecognitionResult_iface;
++    ISpeechRecognitionResult2 ISpeechRecognitionResult2_iface;
++    LONG ref;
++    SpeechRecognitionResultStatus status;
++    SpeechRecognitionConfidence confidence;
++    HSTRING text;
++    ISpeechRecognitionConstraint *constraint;
++    DateTime start;
++    TimeSpan duration;
++};
++
++static struct result *impl_from_ISpeechRecognitionResult( ISpeechRecognitionResult *iface )
++{
++    return CONTAINING_RECORD( iface, struct result, ISpeechRecognitionResult_iface );
++}
++
++static HRESULT WINAPI result_QueryInterface( ISpeechRecognitionResult *iface, REFIID iid, void **out )
++{
++    struct result *impl = impl_from_ISpeechRecognitionResult( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_ISpeechRecognitionResult ))
++        *out = &impl->ISpeechRecognitionResult_iface;
++    else if (IsEqualGUID( iid, &IID_ISpeechRecognitionResult2 ))
++        *out = &impl->ISpeechRecognitionResult2_iface;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    InterlockedIncrement( &impl->ref );
++    return S_OK;
++}
++
++static ULONG WINAPI result_AddRef( ISpeechRecognitionResult *iface )
++{
++    return InterlockedIncrement( &impl_from_ISpeechRecognitionResult( iface )->ref );
++}
++
++static ULONG WINAPI result_Release( ISpeechRecognitionResult *iface )
++{
++    struct result *impl = impl_from_ISpeechRecognitionResult( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref)
++    {
++        WindowsDeleteString( impl->text );
++        if (impl->constraint) ISpeechRecognitionConstraint_Release( impl->constraint );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI result_GetIids( ISpeechRecognitionResult *iface, ULONG *count, IID **iids )
++{
++    *count = 0;
++    *iids = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI result_GetRuntimeClassName( ISpeechRecognitionResult *iface, HSTRING *value )
++{
++    return class_name( L"Windows.Media.SpeechRecognition.SpeechRecognitionResult", value );
++}
++
++static HRESULT WINAPI result_GetTrustLevel( ISpeechRecognitionResult *iface, TrustLevel *value )
++{
++    *value = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI result_get_Status( ISpeechRecognitionResult *iface, SpeechRecognitionResultStatus *value )
++{
++    *value = impl_from_ISpeechRecognitionResult( iface )->status;
++    return S_OK;
++}
++
++static HRESULT WINAPI result_get_Text( ISpeechRecognitionResult *iface, HSTRING *value )
++{
++    return WindowsDuplicateString( impl_from_ISpeechRecognitionResult( iface )->text, value );
++}
++
++static HRESULT WINAPI result_get_Confidence( ISpeechRecognitionResult *iface, SpeechRecognitionConfidence *value )
++{
++    *value = impl_from_ISpeechRecognitionResult( iface )->confidence;
++    return S_OK;
++}
++
++static HRESULT WINAPI result_get_SemanticInterpretation( ISpeechRecognitionResult *iface,
++                                                         ISpeechRecognitionSemanticInterpretation **value )
++{
++    return semantic_create( value );
++}
++
++static HRESULT WINAPI result_GetAlternates( ISpeechRecognitionResult *iface, UINT32 max,
++                                            IVectorView_SpeechRecognitionResult **value )
++{
++    static const struct vector_iids iids =
++    {
++        .vector = &IID_IVector_IInspectable,
++        .view = &IID_IVectorView_SpeechRecognitionResult,
++        .iterable = &IID_IIterable_SpeechRecognitionResult,
++        .iterator = &IID_IIterator_SpeechRecognitionResult,
++    };
++    struct result *impl = impl_from_ISpeechRecognitionResult( iface );
++    IVector_IInspectable *vector;
++    HRESULT hr;
++
++    TRACE( "iface %p, max %u.\n", iface, max );
++    if (FAILED(hr = vector_inspectable_create( &iids, &vector ))) return hr;
++    /* the result is its own first alternate, when something was recognized */
++    if (max && impl->status == SpeechRecognitionResultStatus_Success && WindowsGetStringLen( impl->text ))
++        IVector_IInspectable_Append( vector, (IInspectable *)iface );
++    hr = IVector_IInspectable_GetView( vector, (IVectorView_IInspectable **)value );
++    IVector_IInspectable_Release( vector );
++    return hr;
++}
++
++static HRESULT WINAPI result_get_Constraint( ISpeechRecognitionResult *iface, ISpeechRecognitionConstraint **value )
++{
++    struct result *impl = impl_from_ISpeechRecognitionResult( iface );
++    if ((*value = impl->constraint)) ISpeechRecognitionConstraint_AddRef( *value );
++    return S_OK;
++}
++
++static HRESULT WINAPI result_get_RulePath( ISpeechRecognitionResult *iface, IVectorView_HSTRING **value )
++{
++    IVector_HSTRING *vector;
++    HRESULT hr;
++
++    if (FAILED(hr = vector_hstring_create( &vector ))) return hr;
++    hr = IVector_HSTRING_GetView( vector, value );
++    IVector_HSTRING_Release( vector );
++    return hr;
++}
++
++static HRESULT WINAPI result_get_RawConfidence( ISpeechRecognitionResult *iface, DOUBLE *value )
++{
++    struct result *impl = impl_from_ISpeechRecognitionResult( iface );
++    static const DOUBLE raw[] = { 0.9, 0.7, 0.4, 0.0 };   /* High, Medium, Low, Rejected */
++    *value = raw[min( impl->confidence, 3 )];
++    return S_OK;
++}
++
++/* implements Windows.Media.SpeechRecognition.ISpeechRecognitionResult */
++static const struct ISpeechRecognitionResultVtbl result_vtbl =
++{
++    result_QueryInterface, result_AddRef, result_Release, result_GetIids, result_GetRuntimeClassName, result_GetTrustLevel,
++    result_get_Status, result_get_Text, result_get_Confidence, result_get_SemanticInterpretation, result_GetAlternates,
++    result_get_Constraint, result_get_RulePath, result_get_RawConfidence,
++};
++
++DEFINE_IINSPECTABLE( result2, ISpeechRecognitionResult2, struct result, ISpeechRecognitionResult_iface )
++
++static HRESULT WINAPI result2_get_PhraseStartTime( ISpeechRecognitionResult2 *iface, DateTime *value )
++{
++    *value = impl_from_ISpeechRecognitionResult2( iface )->start;
++    return S_OK;
++}
++
++static HRESULT WINAPI result2_get_PhraseDuration( ISpeechRecognitionResult2 *iface, TimeSpan *value )
++{
++    *value = impl_from_ISpeechRecognitionResult2( iface )->duration;
++    return S_OK;
++}
++
++/* implements Windows.Media.SpeechRecognition.ISpeechRecognitionResult2 */
++static const struct ISpeechRecognitionResult2Vtbl result2_vtbl =
++{
++    result2_QueryInterface, result2_AddRef, result2_Release, result2_GetIids, result2_GetRuntimeClassName,
++    result2_GetTrustLevel, result2_get_PhraseStartTime, result2_get_PhraseDuration,
++};
++
++HRESULT speech_result_create( SpeechRecognitionResultStatus status, const WCHAR *text, SpeechRecognitionConfidence confidence,
++                              INT64 start, INT64 duration, ISpeechRecognitionResult **out )
++{
++    struct result *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->ISpeechRecognitionResult_iface.lpVtbl = &result_vtbl;
++    impl->ISpeechRecognitionResult2_iface.lpVtbl = &result2_vtbl;
++    impl->ref = 1;
++    impl->status = status;
++    impl->confidence = confidence;
++    impl->start.UniversalTime = start;
++    impl->duration.Duration = duration;
++    if (text) WindowsCreateString( text, wcslen( text ), &impl->text );
++    *out = &impl->ISpeechRecognitionResult_iface;
++    return S_OK;
++}
++
++/* ---- SpeechRecognizerStateChangedEventArgs, SpeechRecognitionQualityDegradingEventArgs ---- */
++
++struct state_args
++{
++    ISpeechRecognizerStateChangedEventArgs ISpeechRecognizerStateChangedEventArgs_iface;
++    LONG ref;
++    SpeechRecognizerState state;
++};
++
++static struct state_args *impl_from_ISpeechRecognizerStateChangedEventArgs( ISpeechRecognizerStateChangedEventArgs *iface )
++{
++    return CONTAINING_RECORD( iface, struct state_args, ISpeechRecognizerStateChangedEventArgs_iface );
++}
++
++static HRESULT WINAPI state_args_QueryInterface( ISpeechRecognizerStateChangedEventArgs *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_ISpeechRecognizerStateChangedEventArgs ))
++    {
++        IInspectable_AddRef( (*out = iface) );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI state_args_AddRef( ISpeechRecognizerStateChangedEventArgs *iface )
++{
++    return InterlockedIncrement( &impl_from_ISpeechRecognizerStateChangedEventArgs( iface )->ref );
++}
++
++static ULONG WINAPI state_args_Release( ISpeechRecognizerStateChangedEventArgs *iface )
++{
++    struct state_args *impl = impl_from_ISpeechRecognizerStateChangedEventArgs( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref) free( impl );
++    return ref;
++}
++
++static HRESULT WINAPI state_args_GetIids( ISpeechRecognizerStateChangedEventArgs *iface, ULONG *count, IID **iids )
++{
++    *count = 0;
++    *iids = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI state_args_GetRuntimeClassName( ISpeechRecognizerStateChangedEventArgs *iface, HSTRING *value )
++{
++    return class_name( L"Windows.Media.SpeechRecognition.SpeechRecognizerStateChangedEventArgs", value );
++}
++
++static HRESULT WINAPI state_args_GetTrustLevel( ISpeechRecognizerStateChangedEventArgs *iface, TrustLevel *value )
++{
++    *value = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI state_args_get_State( ISpeechRecognizerStateChangedEventArgs *iface, SpeechRecognizerState *value )
++{
++    *value = impl_from_ISpeechRecognizerStateChangedEventArgs( iface )->state;
++    return S_OK;
++}
++
++/* implements Windows.Media.SpeechRecognition.ISpeechRecognizerStateChangedEventArgs */
++static const struct ISpeechRecognizerStateChangedEventArgsVtbl state_args_vtbl =
++{
++    state_args_QueryInterface, state_args_AddRef, state_args_Release, state_args_GetIids, state_args_GetRuntimeClassName,
++    state_args_GetTrustLevel, state_args_get_State,
++};
++
++HRESULT speech_state_args_create( SpeechRecognizerState state, IInspectable **out )
++{
++    struct state_args *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->ISpeechRecognizerStateChangedEventArgs_iface.lpVtbl = &state_args_vtbl;
++    impl->ref = 1;
++    impl->state = state;
++    *out = (IInspectable *)&impl->ISpeechRecognizerStateChangedEventArgs_iface;
++    return S_OK;
++}
+diff --git a/dlls/windows.media.speech/constraints.c b/dlls/windows.media.speech/constraints.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.media.speech/constraints.c
+@@ -0,0 +1,375 @@
++/* WinRT Windows.Media.SpeechRecognition topic and grammar file constraints
++ *
++ * Copyright 2026 wine-pogue
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(speech);
++
++static const GUID IID_ISpeechRecognitionTopicConstraint_local = {0xbf6fdf19,0x825d,0x4e69,{0xa6,0x81,0x36,0xe4,0x8c,0xf1,0xc9,0x3e}};
++static const GUID IID_ISpeechRecognitionTopicConstraintFactory_local = {0x6e6863df,0xec05,0x47d7,{0xa5,0xdf,0x56,0xa3,0x43,0x1e,0x58,0xd2}};
++static const GUID IID_ISpeechRecognitionGrammarFileConstraint_local = {0xb5031a8f,0x85ca,0x4fa4,{0xb1,0x1a,0x47,0x4f,0xc4,0x1b,0x38,0x35}};
++static const GUID IID_ISpeechRecognitionGrammarFileConstraintFactory_local = {0x3da770eb,0xc479,0x4c27,{0x9f,0x19,0x89,0x97,0x4e,0xf3,0x92,0xd1}};
++
++/* a topic constraint (a scenario and a hint, for free speech) or a grammar file constraint (an SRGS file) */
++struct constraint
++{
++    ISpeechRecognitionConstraint ISpeechRecognitionConstraint_iface;
++    const void *const *own_vtbl;      /* ISpeechRecognitionTopicConstraint or ISpeechRecognitionGrammarFileConstraint */
++    LONG ref;
++    SpeechRecognitionConstraintType type;
++    boolean enabled;
++    SpeechRecognitionConstraintProbability probability;
++    HSTRING tag, hint;
++    INT32 scenario;
++    IInspectable *file;
++};
++
++static struct constraint *impl_from_ISpeechRecognitionConstraint( ISpeechRecognitionConstraint *iface )
++{
++    return CONTAINING_RECORD( iface, struct constraint, ISpeechRecognitionConstraint_iface );
++}
++
++static struct constraint *impl_from_own( void *iface )
++{
++    return CONTAINING_RECORD( iface, struct constraint, own_vtbl );
++}
++
++static HRESULT constraint_qi( struct constraint *impl, REFIID iid, void **out )
++{
++    const GUID *own = impl->type == SpeechRecognitionConstraintType_Topic ? &IID_ISpeechRecognitionTopicConstraint_local
++                                                                        : &IID_ISpeechRecognitionGrammarFileConstraint_local;
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, own ))
++        *out = &impl->own_vtbl;
++    else if (IsEqualGUID( iid, &IID_ISpeechRecognitionConstraint ))
++        *out = &impl->ISpeechRecognitionConstraint_iface;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    InterlockedIncrement( &impl->ref );
++    return S_OK;
++}
++
++static ULONG constraint_release( struct constraint *impl )
++{
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref)
++    {
++        WindowsDeleteString( impl->tag );
++        WindowsDeleteString( impl->hint );
++        if (impl->file) IInspectable_Release( impl->file );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT get_class_name( struct constraint *impl, HSTRING *value )
++{
++    const WCHAR *name = impl->type == SpeechRecognitionConstraintType_Topic
++                        ? L"Windows.Media.SpeechRecognition.SpeechRecognitionTopicConstraint"
++                        : L"Windows.Media.SpeechRecognition.SpeechRecognitionGrammarFileConstraint";
++    return WindowsCreateString( name, wcslen( name ), value );
++}
++
++static HRESULT WINAPI common_GetIids( void *iface, ULONG *count, IID **iids )
++{
++    *count = 0;
++    *iids = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI common_GetTrustLevel( void *iface, TrustLevel *value )
++{
++    *value = BaseTrust;
++    return S_OK;
++}
++
++/* ISpeechRecognitionConstraint */
++
++static HRESULT WINAPI constraint_QueryInterface( ISpeechRecognitionConstraint *iface, REFIID iid, void **out )
++{
++    return constraint_qi( impl_from_ISpeechRecognitionConstraint( iface ), iid, out );
++}
++
++static ULONG WINAPI constraint_AddRef( ISpeechRecognitionConstraint *iface )
++{
++    return InterlockedIncrement( &impl_from_ISpeechRecognitionConstraint( iface )->ref );
++}
++
++static ULONG WINAPI constraint_Release( ISpeechRecognitionConstraint *iface )
++{
++    return constraint_release( impl_from_ISpeechRecognitionConstraint( iface ) );
++}
++
++static HRESULT WINAPI constraint_GetIids( ISpeechRecognitionConstraint *iface, ULONG *count, IID **iids )
++{
++    return common_GetIids( iface, count, iids );
++}
++
++static HRESULT WINAPI constraint_GetRuntimeClassName( ISpeechRecognitionConstraint *iface, HSTRING *value )
++{
++    return get_class_name( impl_from_ISpeechRecognitionConstraint( iface ), value );
++}
++
++static HRESULT WINAPI constraint_GetTrustLevel( ISpeechRecognitionConstraint *iface, TrustLevel *value )
++{
++    return common_GetTrustLevel( iface, value );
++}
++
++static HRESULT WINAPI constraint_get_IsEnabled( ISpeechRecognitionConstraint *iface, boolean *value )
++{
++    *value = impl_from_ISpeechRecognitionConstraint( iface )->enabled;
++    return S_OK;
++}
++
++static HRESULT WINAPI constraint_put_IsEnabled( ISpeechRecognitionConstraint *iface, boolean value )
++{
++    impl_from_ISpeechRecognitionConstraint( iface )->enabled = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI constraint_get_Tag( ISpeechRecognitionConstraint *iface, HSTRING *value )
++{
++    return WindowsDuplicateString( impl_from_ISpeechRecognitionConstraint( iface )->tag, value );
++}
++
++static HRESULT WINAPI constraint_put_Tag( ISpeechRecognitionConstraint *iface, HSTRING value )
++{
++    struct constraint *impl = impl_from_ISpeechRecognitionConstraint( iface );
++    WindowsDeleteString( impl->tag );
++    return WindowsDuplicateString( value, &impl->tag );
++}
++
++static HRESULT WINAPI constraint_get_Type( ISpeechRecognitionConstraint *iface, SpeechRecognitionConstraintType *value )
++{
++    *value = impl_from_ISpeechRecognitionConstraint( iface )->type;
++    return S_OK;
++}
++
++static HRESULT WINAPI constraint_get_Probability( ISpeechRecognitionConstraint *iface, SpeechRecognitionConstraintProbability *value )
++{
++    *value = impl_from_ISpeechRecognitionConstraint( iface )->probability;
++    return S_OK;
++}
++
++static HRESULT WINAPI constraint_put_Probability( ISpeechRecognitionConstraint *iface, SpeechRecognitionConstraintProbability value )
++{
++    impl_from_ISpeechRecognitionConstraint( iface )->probability = value;
++    return S_OK;
++}
++
++static const struct ISpeechRecognitionConstraintVtbl constraint_vtbl =
++{
++    constraint_QueryInterface, constraint_AddRef, constraint_Release,
++    constraint_GetIids, constraint_GetRuntimeClassName, constraint_GetTrustLevel,
++    constraint_get_IsEnabled, constraint_put_IsEnabled, constraint_get_Tag, constraint_put_Tag,
++    constraint_get_Type, constraint_get_Probability, constraint_put_Probability,
++};
++
++/* the class's own interface */
++
++static HRESULT WINAPI own_QueryInterface( void *iface, REFIID iid, void **out ) { return constraint_qi( impl_from_own( iface ), iid, out ); }
++static ULONG WINAPI own_AddRef( void *iface ) { return InterlockedIncrement( &impl_from_own( iface )->ref ); }
++static ULONG WINAPI own_Release( void *iface ) { return constraint_release( impl_from_own( iface ) ); }
++static HRESULT WINAPI own_GetRuntimeClassName( void *iface, HSTRING *value ) { return get_class_name( impl_from_own( iface ), value ); }
++
++static HRESULT WINAPI topic_get_Scenario( void *iface, INT32 *value )
++{
++    *value = impl_from_own( iface )->scenario;
++    return S_OK;
++}
++
++static HRESULT WINAPI topic_get_TopicHint( void *iface, HSTRING *value )
++{
++    return WindowsDuplicateString( impl_from_own( iface )->hint, value );
++}
++
++/* implements Windows.Media.SpeechRecognition.ISpeechRecognitionTopicConstraint */
++static const void *const topic_vtbl[] =
++{
++    own_QueryInterface, own_AddRef, own_Release, common_GetIids, own_GetRuntimeClassName, common_GetTrustLevel,
++    topic_get_Scenario, topic_get_TopicHint,
++};
++
++static HRESULT WINAPI grammar_get_GrammarFile( void *iface, IInspectable **value )
++{
++    struct constraint *impl = impl_from_own( iface );
++    if ((*value = impl->file)) IInspectable_AddRef( *value );
++    return S_OK;
++}
++
++/* implements Windows.Media.SpeechRecognition.ISpeechRecognitionGrammarFileConstraint */
++static const void *const grammar_vtbl[] =
++{
++    own_QueryInterface, own_AddRef, own_Release, common_GetIids, own_GetRuntimeClassName, common_GetTrustLevel,
++    grammar_get_GrammarFile,
++};
++
++static HRESULT constraint_create( SpeechRecognitionConstraintType type, INT32 scenario, HSTRING hint, IInspectable *file,
++                                  HSTRING tag, void **out )
++{
++    struct constraint *impl;
++
++    *out = NULL;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->ISpeechRecognitionConstraint_iface.lpVtbl = &constraint_vtbl;
++    impl->own_vtbl = type == SpeechRecognitionConstraintType_Topic ? topic_vtbl : grammar_vtbl;
++    impl->ref = 1;
++    impl->type = type;
++    impl->enabled = TRUE;
++    impl->probability = SpeechRecognitionConstraintProbability_Default;
++    impl->scenario = scenario;
++    WindowsDuplicateString( hint, &impl->hint );
++    WindowsDuplicateString( tag, &impl->tag );
++    if ((impl->file = file)) IInspectable_AddRef( file );
++    *out = &impl->own_vtbl;
++    return S_OK;
++}
++
++/* ---- factories ---- */
++
++struct constraint_factory
++{
++    IActivationFactory IActivationFactory_iface;
++    const void *const *factory_vtbl;
++    const GUID *factory_iid;
++};
++
++static struct constraint_factory *impl_from_IActivationFactory( IActivationFactory *iface )
++{
++    return CONTAINING_RECORD( iface, struct constraint_factory, IActivationFactory_iface );
++}
++
++static HRESULT factory_qi( struct constraint_factory *impl, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ) ||
++        IsEqualGUID( iid, &IID_IActivationFactory ))
++        *out = &impl->IActivationFactory_iface;
++    else if (IsEqualGUID( iid, impl->factory_iid ))
++        *out = &impl->factory_vtbl;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    return S_OK;   /* static objects */
++}
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    return factory_qi( impl_from_IActivationFactory( iface ), iid, out );
++}
++
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface ) { return 2; }
++static ULONG WINAPI factory_Release( IActivationFactory *iface ) { return 1; }
++
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids )
++{
++    return common_GetIids( iface, count, iids );
++}
++
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *value )
++{
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *value )
++{
++    return common_GetTrustLevel( iface, value );
++}
++
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    *instance = NULL;
++    return E_NOTIMPL;   /* created through the factory interface only */
++}
++
++static const struct IActivationFactoryVtbl activation_factory_vtbl =
++{
++    factory_QueryInterface, factory_AddRef, factory_Release,
++    factory_GetIids, factory_GetRuntimeClassName, factory_GetTrustLevel,
++    factory_ActivateInstance,
++};
++
++static struct constraint_factory *impl_from_factory( void *iface )
++{
++    return CONTAINING_RECORD( iface, struct constraint_factory, factory_vtbl );
++}
++
++static HRESULT WINAPI cf_QueryInterface( void *iface, REFIID iid, void **out ) { return factory_qi( impl_from_factory( iface ), iid, out ); }
++static ULONG WINAPI cf_AddRef( void *iface ) { return 2; }
++static ULONG WINAPI cf_Release( void *iface ) { return 1; }
++static HRESULT WINAPI cf_GetRuntimeClassName( void *iface, HSTRING *value ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI topic_factory_Create( void *iface, INT32 scenario, HSTRING hint, void **value )
++{
++    TRACE( "iface %p, scenario %d, hint %s.\n", iface, scenario, debugstr_w( WindowsGetStringRawBuffer( hint, NULL ) ) );
++    return constraint_create( SpeechRecognitionConstraintType_Topic, scenario, hint, NULL, NULL, value );
++}
++
++static HRESULT WINAPI topic_factory_CreateWithTag( void *iface, INT32 scenario, HSTRING hint, HSTRING tag, void **value )
++{
++    TRACE( "iface %p, scenario %d, hint %s.\n", iface, scenario, debugstr_w( WindowsGetStringRawBuffer( hint, NULL ) ) );
++    return constraint_create( SpeechRecognitionConstraintType_Topic, scenario, hint, NULL, tag, value );
++}
++
++/* implements Windows.Media.SpeechRecognition.ISpeechRecognitionTopicConstraintFactory */
++static const void *const topic_factory_vtbl[] =
++{
++    cf_QueryInterface, cf_AddRef, cf_Release, common_GetIids, cf_GetRuntimeClassName, common_GetTrustLevel,
++    topic_factory_Create, topic_factory_CreateWithTag,
++};
++
++static HRESULT WINAPI grammar_factory_Create( void *iface, IInspectable *file, void **value )
++{
++    TRACE( "iface %p, file %p.\n", iface, file );
++    if (!file) return E_INVALIDARG;
++    return constraint_create( SpeechRecognitionConstraintType_Grammar, 0, NULL, file, NULL, value );
++}
++
++static HRESULT WINAPI grammar_factory_CreateWithTag( void *iface, IInspectable *file, HSTRING tag, void **value )
++{
++    TRACE( "iface %p, file %p.\n", iface, file );
++    if (!file) return E_INVALIDARG;
++    return constraint_create( SpeechRecognitionConstraintType_Grammar, 0, NULL, file, tag, value );
++}
++
++/* implements Windows.Media.SpeechRecognition.ISpeechRecognitionGrammarFileConstraintFactory */
++static const void *const grammar_factory_vtbl[] =
++{
++    cf_QueryInterface, cf_AddRef, cf_Release, common_GetIids, cf_GetRuntimeClassName, common_GetTrustLevel,
++    grammar_factory_Create, grammar_factory_CreateWithTag,
++};
++
++static struct constraint_factory topic_factory =
++{
++    {&activation_factory_vtbl}, topic_factory_vtbl, &IID_ISpeechRecognitionTopicConstraintFactory_local
++};
++static struct constraint_factory grammar_factory =
++{
++    {&activation_factory_vtbl}, grammar_factory_vtbl, &IID_ISpeechRecognitionGrammarFileConstraintFactory_local
++};
++
++IActivationFactory *topic_constraint_factory = &topic_factory.IActivationFactory_iface;
++IActivationFactory *grammar_constraint_factory = &grammar_factory.IActivationFactory_iface;
+diff --git a/dlls/windows.media.speech/recognizer.c b/dlls/windows.media.speech/recognizer.c
+--- a/dlls/windows.media.speech/recognizer.c
++++ b/dlls/windows.media.speech/recognizer.c
+@@ -614,6 +614,13 @@
+     LONG ref;
+ 
+     ISpeechContinuousRecognitionSession *session;
++
++    ILanguage *language;
++    ISpeechRecognizerTimeouts *timeouts;
++    ISpeechRecognizerUIOptions *ui_options;
++    struct list state_handlers, quality_handlers, hypothesis_handlers;
++    HANDLE stop_event;                 /* set by StopRecognitionAsync and Close: a recognition ends */
++    LONG recognizing;
+ };
+ 
+ /*
+@@ -677,6 +684,13 @@
+     if (!ref)
+     {
+         ISpeechContinuousRecognitionSession_Release(impl->session);
++        if (impl->language) ILanguage_Release(impl->language);
++        ISpeechRecognizerTimeouts_Release(impl->timeouts);
++        ISpeechRecognizerUIOptions_Release(impl->ui_options);
++        typed_event_handlers_clear(&impl->state_handlers);
++        typed_event_handlers_clear(&impl->quality_handlers);
++        typed_event_handlers_clear(&impl->hypothesis_handlers);
++        CloseHandle(impl->stop_event);
+         free(impl);
+     }
+ 
+@@ -714,20 +728,80 @@
+ 
+ static HRESULT WINAPI recognizer_get_CurrentLanguage( ISpeechRecognizer *iface, ILanguage **language )
+ {
+-    FIXME("iface %p, operation %p stub!\n", iface, language);
+-    return E_NOTIMPL;
++    struct recognizer *impl = impl_from_ISpeechRecognizer(iface);
++
++    TRACE("iface %p, language %p.\n", iface, language);
++    if (!language) return E_POINTER;
++    if (impl->language)
++    {
++        ILanguage_AddRef((*language = impl->language));
++        return S_OK;
++    }
++    return speech_language_create(NULL, language);
+ }
+ 
+ static HRESULT WINAPI recognizer_get_Timeouts( ISpeechRecognizer *iface, ISpeechRecognizerTimeouts **timeouts )
+ {
+-    FIXME("iface %p, operation %p stub!\n", iface, timeouts);
+-    return E_NOTIMPL;
++    struct recognizer *impl = impl_from_ISpeechRecognizer(iface);
++    TRACE("iface %p, timeouts %p.\n", iface, timeouts);
++    ISpeechRecognizerTimeouts_AddRef((*timeouts = impl->timeouts));
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI recognizer_get_UIOptions( ISpeechRecognizer *iface, ISpeechRecognizerUIOptions **options )
+ {
+-    FIXME("iface %p, operation %p stub!\n", iface, options);
+-    return E_NOTIMPL;
++    struct recognizer *impl = impl_from_ISpeechRecognizer(iface);
++    TRACE("iface %p, options %p.\n", iface, options);
++    ISpeechRecognizerUIOptions_AddRef((*options = impl->ui_options));
++    return S_OK;
++}
++
++static void recognizer_set_state( struct recognizer *impl, SpeechRecognizerState state )
++{
++    struct session *session = impl_from_ISpeechContinuousRecognitionSession(impl->session);
++    IInspectable *args;
++
++    EnterCriticalSection(&session->cs);
++    session->recognizer_state = state;
++    LeaveCriticalSection(&session->cs);
++    if (SUCCEEDED(speech_state_args_create(state, &args)))
++    {
++        typed_event_handlers_notify(&impl->state_handlers, (IInspectable *)&impl->ISpeechRecognizer_iface, args);
++        IInspectable_Release(args);
++    }
++}
++
++/* One recognition: the recognizer listens until the initial silence timeout ends it, or StopRecognitionAsync.
++ * No speech engine is here, so what it hears is never words: a result with no text, its confidence Rejected,
++ * as Windows gives when nothing was understood. */
++static HRESULT recognizer_recognize_async( IUnknown *invoker, IUnknown *param, PROPVARIANT *result, BOOL called_async )
++{
++    struct recognizer *impl = impl_from_ISpeechRecognizer((ISpeechRecognizer *)invoker);
++    ISpeechRecognitionResult *recognition;
++    SpeechRecognitionResultStatus status = SpeechRecognitionResultStatus_Success;
++    INT64 timeout = speech_timeouts_initial_silence(impl->timeouts);
++    FILETIME start;
++    HRESULT hr;
++
++    if (!called_async) return STATUS_PENDING;
++
++    InterlockedIncrement(&impl->recognizing);
++    GetSystemTimeAsFileTime(&start);
++    recognizer_set_state(impl, SpeechRecognizerState_Capturing);
++    if (WaitForSingleObject(impl->stop_event, timeout > 0 ? max(timeout / 10000, 1) : 5000) == WAIT_OBJECT_0)
++        status = SpeechRecognitionResultStatus_UserCanceled;
++    recognizer_set_state(impl, SpeechRecognizerState_Processing);
++    recognizer_set_state(impl, SpeechRecognizerState_Idle);
++    InterlockedDecrement(&impl->recognizing);
++
++    TRACE("recognizer %p: status %u.\n", impl, status);
++    if (SUCCEEDED(hr = speech_result_create(status, L"", SpeechRecognitionConfidence_Rejected,
++                                            ((INT64)start.dwHighDateTime << 32) | start.dwLowDateTime, 0, &recognition)))
++    {
++        result->vt = VT_UNKNOWN;
++        result->punkVal = (IUnknown *)recognition;
++    }
++    return hr;
+ }
+ 
+ static HRESULT recognizer_compile_constraints_async( IUnknown *invoker, IUnknown *param, PROPVARIANT *result, BOOL called_async )
+@@ -756,43 +830,52 @@
+ static HRESULT WINAPI recognizer_RecognizeAsync( ISpeechRecognizer *iface,
+                                                  IAsyncOperation_SpeechRecognitionResult **operation )
+ {
+-    FIXME("iface %p, operation %p stub!\n", iface, operation);
+-    return E_NOTIMPL;
++    struct recognizer *impl = impl_from_ISpeechRecognizer(iface);
++
++    TRACE("iface %p, operation %p.\n", iface, operation);
++    ResetEvent(impl->stop_event);
++    return async_operation_inspectable_create(&IID_IAsyncOperation_SpeechRecognitionResult, (IUnknown *)iface, NULL,
++                                              recognizer_recognize_async, (IAsyncOperation_IInspectable **)operation);
+ }
+ 
++/* the same, without the listening dialog Windows shows */
+ static HRESULT WINAPI recognizer_RecognizeWithUIAsync( ISpeechRecognizer *iface,
+                                                        IAsyncOperation_SpeechRecognitionResult **operation )
+ {
+-    FIXME("iface %p, operation %p stub!\n", iface, operation);
+-    return E_NOTIMPL;
++    TRACE("iface %p, operation %p.\n", iface, operation);
++    return recognizer_RecognizeAsync(iface, operation);
+ }
+ 
+ static HRESULT WINAPI recognizer_add_RecognitionQualityDegrading( ISpeechRecognizer *iface,
+                                                                   ITypedEventHandler_SpeechRecognizer_SpeechRecognitionQualityDegradingEventArgs *handler,
+                                                                   EventRegistrationToken *token )
+ {
+-    FIXME("iface %p, operation %p, token %p, stub!\n", iface, handler, token);
+-    return E_NOTIMPL;
++    struct recognizer *impl = impl_from_ISpeechRecognizer(iface);
++    TRACE("iface %p, handler %p, token %p.\n", iface, handler, token);
++    return typed_event_handlers_append(&impl->quality_handlers, (ITypedEventHandler_IInspectable_IInspectable *)handler, token);
+ }
+ 
+ static HRESULT WINAPI recognizer_remove_RecognitionQualityDegrading( ISpeechRecognizer *iface, EventRegistrationToken token )
+ {
+-    FIXME("iface %p, token.value %#I64x, stub!\n", iface, token.value);
+-    return E_NOTIMPL;
++    struct recognizer *impl = impl_from_ISpeechRecognizer(iface);
++    TRACE("iface %p, token.value %#I64x.\n", iface, token.value);
++    return typed_event_handlers_remove(&impl->quality_handlers, &token);
+ }
+ 
+ static HRESULT WINAPI recognizer_add_StateChanged( ISpeechRecognizer *iface,
+                                                    ITypedEventHandler_SpeechRecognizer_SpeechRecognizerStateChangedEventArgs *handler,
+                                                    EventRegistrationToken *token )
+ {
+-    FIXME("iface %p, operation %p, token %p, stub!\n", iface, handler, token);
+-    return E_NOTIMPL;
++    struct recognizer *impl = impl_from_ISpeechRecognizer(iface);
++    TRACE("iface %p, handler %p, token %p.\n", iface, handler, token);
++    return typed_event_handlers_append(&impl->state_handlers, (ITypedEventHandler_IInspectable_IInspectable *)handler, token);
+ }
+ 
+ static HRESULT WINAPI recognizer_remove_StateChanged( ISpeechRecognizer *iface, EventRegistrationToken token )
+ {
+-    FIXME("iface %p, token.value %#I64x, stub!\n", iface, token.value);
+-    return E_NOTIMPL;
++    struct recognizer *impl = impl_from_ISpeechRecognizer(iface);
++    TRACE("iface %p, token.value %#I64x.\n", iface, token.value);
++    return typed_event_handlers_remove(&impl->state_handlers, &token);
+ }
+ 
+ static const struct ISpeechRecognizerVtbl speech_recognizer_vtbl =
+@@ -829,8 +912,10 @@
+ 
+ static HRESULT WINAPI closable_Close( IClosable *iface )
+ {
+-    FIXME("iface %p stub.\n", iface);
+-    return E_NOTIMPL;
++    struct recognizer *impl = impl_from_IClosable(iface);
++    TRACE("iface %p.\n", iface);
++    SetEvent(impl->stop_event);   /* a recognition under way ends */
++    return S_OK;
+ }
+ 
+ static const struct IClosableVtbl closable_vtbl =
+@@ -881,24 +966,33 @@
+     return S_OK;
+ }
+ 
++static HRESULT recognizer_stop_async( IUnknown *invoker, IUnknown *param, PROPVARIANT *result, BOOL called_async )
++{
++    return S_OK;
++}
++
+ static HRESULT WINAPI recognizer2_StopRecognitionAsync( ISpeechRecognizer2 *iface, IAsyncAction **action )
+ {
+-    FIXME("iface %p, action %p stub!\n", iface, action);
+-    return E_NOTIMPL;
++    struct recognizer *impl = impl_from_ISpeechRecognizer2(iface);
++    TRACE("iface %p, action %p.\n", iface, action);
++    if (impl->recognizing) SetEvent(impl->stop_event);
++    return async_action_create(NULL, recognizer_stop_async, action);
+ }
+ 
+ static HRESULT WINAPI recognizer2_add_HypothesisGenerated( ISpeechRecognizer2 *iface,
+                                                            ITypedEventHandler_SpeechRecognizer_SpeechRecognitionHypothesisGeneratedEventArgs *handler,
+                                                            EventRegistrationToken *token )
+ {
+-    FIXME("iface %p, operation %p, token %p, stub!\n", iface, handler, token);
+-    return E_NOTIMPL;
++    struct recognizer *impl = impl_from_ISpeechRecognizer2(iface);
++    TRACE("iface %p, handler %p, token %p.\n", iface, handler, token);
++    return typed_event_handlers_append(&impl->hypothesis_handlers, (ITypedEventHandler_IInspectable_IInspectable *)handler, token);
+ }
+ 
+ static HRESULT WINAPI recognizer2_remove_HypothesisGenerated( ISpeechRecognizer2 *iface, EventRegistrationToken token )
+ {
+-    FIXME("iface %p, token.value %#I64x, stub!\n", iface, token.value);
+-    return E_NOTIMPL;
++    struct recognizer *impl = impl_from_ISpeechRecognizer2(iface);
++    TRACE("iface %p, token.value %#I64x.\n", iface, token.value);
++    return typed_event_handlers_remove(&impl->hypothesis_handlers, &token);
+ }
+ 
+ static const struct ISpeechRecognizer2Vtbl speech_recognizer2_vtbl =
+@@ -1120,8 +1214,17 @@
+         return E_OUTOFMEMORY;
+     }
+ 
+-    if (language)
+-        FIXME("language parameter unused. Stub!\n");
++    if (language) ILanguage_AddRef((impl->language = language));
++    list_init(&impl->state_handlers);
++    list_init(&impl->quality_handlers);
++    list_init(&impl->hypothesis_handlers);
++    if (FAILED(hr = speech_timeouts_create(&impl->timeouts))) goto error;
++    if (FAILED(hr = speech_ui_options_create(&impl->ui_options))) goto error;
++    if (!(impl->stop_event = CreateEventW(NULL, TRUE, FALSE, NULL)))
++    {
++        hr = HRESULT_FROM_WIN32(GetLastError());
++        goto error;
++    }
+ 
+     /* Init ISpeechContinuousRecognitionSession */
+     session->ISpeechContinuousRecognitionSession_iface.lpVtbl = &session_vtbl;
+@@ -1162,6 +1265,10 @@
+     if (session->audio_buf_event) CloseHandle(session->audio_buf_event);
+     if (session->constraints) IVector_ISpeechRecognitionConstraint_Release(session->constraints);
+     if (session->worker_control_event) CloseHandle(session->worker_control_event);
++    if (impl->language) ILanguage_Release(impl->language);
++    if (impl->timeouts) ISpeechRecognizerTimeouts_Release(impl->timeouts);
++    if (impl->ui_options) ISpeechRecognizerUIOptions_Release(impl->ui_options);
++    if (impl->stop_event) CloseHandle(impl->stop_event);
+     free(session);
+     free(impl);
+ 
+@@ -1192,20 +1299,20 @@
+ 
+ static HRESULT WINAPI statics_get_SystemSpeechLanguage( ISpeechRecognizerStatics *iface, ILanguage **language )
+ {
+-    FIXME("iface %p, language %p stub!\n", iface, language);
+-    return E_NOTIMPL;
++    TRACE("iface %p, language %p.\n", iface, language);
++    return speech_language_create(NULL, language);
+ }
+ 
+ static HRESULT WINAPI statics_get_SupportedTopicLanguages( ISpeechRecognizerStatics *iface, IVectorView_Language **languages )
+ {
+-    FIXME("iface %p, languages %p stub!\n", iface, languages);
+-    return E_NOTIMPL;
++    TRACE("iface %p, languages %p.\n", iface, languages);
++    return speech_languages_create(languages);
+ }
+ 
+ static HRESULT WINAPI statics_get_SupportedGrammarLanguages( ISpeechRecognizerStatics *iface, IVectorView_Language **languages )
+ {
+-    FIXME("iface %p, languages %p stub!\n", iface, languages);
+-    return E_NOTIMPL;
++    TRACE("iface %p, languages %p.\n", iface, languages);
++    return speech_languages_create(languages);
+ }
+ 
+ static const struct ISpeechRecognizerStaticsVtbl speech_recognizer_statics_vtbl =
+@@ -1232,12 +1339,19 @@
+ 
+ DEFINE_IINSPECTABLE(statics2, ISpeechRecognizerStatics2, struct recognizer_statics, IActivationFactory_iface)
+ 
++static HRESULT statics2_set_language_async( IUnknown *invoker, IUnknown *param, PROPVARIANT *result, BOOL called_async )
++{
++    result->vt = VT_BOOL;
++    result->boolVal = TRUE;   /* the speech language follows the user's */
++    return S_OK;
++}
++
+ static HRESULT WINAPI statics2_TrySetSystemSpeechLanguageAsync( ISpeechRecognizerStatics2 *iface,
+                                                                 ILanguage *language,
+                                                                 IAsyncOperation_boolean **operation)
+ {
+-    FIXME("iface %p, operation %p stub!\n", iface, operation);
+-    return E_NOTIMPL;
++    TRACE("iface %p, language %p, operation %p.\n", iface, language, operation);
++    return async_operation_boolean_create(NULL, NULL, statics2_set_language_async, operation);
+ }
+ 
+ static const struct ISpeechRecognizerStatics2Vtbl speech_recognizer_statics2_vtbl =
+diff --git a/dlls/windows.media.speech/listconstraint.c b/dlls/windows.media.speech/listconstraint.c
+--- a/dlls/windows.media.speech/listconstraint.c
++++ b/dlls/windows.media.speech/listconstraint.c
+@@ -38,6 +38,8 @@
+ 
+     BOOLEAN enabled;
+     IVector_HSTRING *commands;
++    HSTRING tag;
++    SpeechRecognitionConstraintProbability probability;
+ };
+ 
+ /*
+@@ -95,6 +97,7 @@
+     if (!ref)
+     {
+         IVector_HSTRING_Release(impl->commands);
++        WindowsDeleteString(impl->tag);
+         free(impl);
+     }
+ 
+@@ -176,32 +179,40 @@
+ 
+ static HRESULT WINAPI constraint_get_Tag( ISpeechRecognitionConstraint *iface, HSTRING *value )
+ {
+-    FIXME("iface %p, value %p stub!\n", iface, value);
+-    return E_NOTIMPL;
++    struct list_constraint *impl = impl_from_ISpeechRecognitionConstraint(iface);
++    TRACE("iface %p, value %p.\n", iface, value);
++    return WindowsDuplicateString(impl->tag, value);
+ }
+ 
+ static HRESULT WINAPI constraint_put_Tag( ISpeechRecognitionConstraint *iface, HSTRING value )
+ {
+-    FIXME("iface %p, value %p stub!\n", iface, value);
+-    return E_NOTIMPL;
++    struct list_constraint *impl = impl_from_ISpeechRecognitionConstraint(iface);
++    TRACE("iface %p, value %p.\n", iface, value);
++    WindowsDeleteString(impl->tag);
++    return WindowsDuplicateString(value, &impl->tag);
+ }
+ 
+ static HRESULT WINAPI constraint_get_Type( ISpeechRecognitionConstraint *iface, SpeechRecognitionConstraintType *value )
+ {
+-    FIXME("iface %p, value %p stub!\n", iface, value);
+-    return E_NOTIMPL;
++    TRACE("iface %p, value %p.\n", iface, value);
++    *value = SpeechRecognitionConstraintType_List;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI constraint_get_Probability( ISpeechRecognitionConstraint *iface, SpeechRecognitionConstraintProbability *value )
+ {
+-    FIXME("iface %p, value %p stub!\n", iface, value);
+-    return E_NOTIMPL;
++    struct list_constraint *impl = impl_from_ISpeechRecognitionConstraint(iface);
++    TRACE("iface %p, value %p.\n", iface, value);
++    *value = impl->probability;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI constraint_put_Probability( ISpeechRecognitionConstraint *iface, SpeechRecognitionConstraintProbability value )
+ {
+-    FIXME("iface %p, value %u stub!\n", iface, value);
+-    return E_NOTIMPL;
++    struct list_constraint *impl = impl_from_ISpeechRecognitionConstraint(iface);
++    TRACE("iface %p, value %u.\n", iface, value);
++    impl->probability = value;
++    return S_OK;
+ }
+ 
+ static const struct ISpeechRecognitionConstraintVtbl speech_recognition_constraint_vtbl =
+@@ -365,6 +376,9 @@
+     impl->ISpeechRecognitionListConstraint_iface.lpVtbl = &speech_recognition_list_constraint_vtbl;
+     impl->ISpeechRecognitionConstraint_iface.lpVtbl = &speech_recognition_constraint_vtbl;
+     impl->ref = 1;
++    impl->enabled = TRUE;   /* as on Windows */
++    impl->probability = SpeechRecognitionConstraintProbability_Default;
++    if (tag) WindowsDuplicateString(tag, &impl->tag);
+ 
+     TRACE("created SpeechRecognitionListConstraint %p.\n", impl);
+ 
+diff --git a/dlls/windows.media.speech/private.h b/dlls/windows.media.speech/private.h
+--- a/dlls/windows.media.speech/private.h
++++ b/dlls/windows.media.speech/private.h
+@@ -54,6 +54,8 @@
+ 
+ extern IActivationFactory *listconstraint_factory;
+ extern IActivationFactory *recognizer_factory;
++extern IActivationFactory *topic_constraint_factory;
++extern IActivationFactory *grammar_constraint_factory;
+ 
+ /*
+  *
+@@ -86,6 +88,19 @@
+ HRESULT vector_hstring_create_copy( IIterable_HSTRING *iterable, IVector_HSTRING **out );
+ HRESULT vector_inspectable_create( const struct vector_iids *iids, IVector_IInspectable **out );
+ 
++HRESULT async_operation_boolean_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,
++                                        IAsyncOperation_boolean **out );
++
++/* recognition.c */
++HRESULT speech_language_create( const WCHAR *tag, ILanguage **out );
++HRESULT speech_languages_create( IVectorView_Language **out );
++HRESULT speech_timeouts_create( ISpeechRecognizerTimeouts **out );
++INT64 speech_timeouts_initial_silence( ISpeechRecognizerTimeouts *iface );
++HRESULT speech_ui_options_create( ISpeechRecognizerUIOptions **out );
++HRESULT speech_result_create( SpeechRecognitionResultStatus status, const WCHAR *text, SpeechRecognitionConfidence confidence,
++                              INT64 start, INT64 duration, ISpeechRecognitionResult **out );
++HRESULT speech_state_args_create( SpeechRecognizerState state, IInspectable **out );
++
+ #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
+     static inline impl_type *impl_from( iface_type *iface )                                        \
+     {                                                                                              \
+diff --git a/dlls/windows.media.speech/main.c b/dlls/windows.media.speech/main.c
+--- a/dlls/windows.media.speech/main.c
++++ b/dlls/windows.media.speech/main.c
+@@ -42,6 +42,10 @@
+         IActivationFactory_AddRef((*factory = recognizer_factory));
+     if (!wcscmp(buffer, L"Windows.Media.SpeechRecognition.SpeechRecognitionListConstraint"))
+         IActivationFactory_AddRef((*factory = listconstraint_factory));
++    if (!wcscmp(buffer, L"Windows.Media.SpeechRecognition.SpeechRecognitionTopicConstraint"))
++        IActivationFactory_AddRef((*factory = topic_constraint_factory));
++    if (!wcscmp(buffer, L"Windows.Media.SpeechRecognition.SpeechRecognitionGrammarFileConstraint"))
++        IActivationFactory_AddRef((*factory = grammar_constraint_factory));
+     if (!wcscmp(buffer, L"Windows.Media.SpeechSynthesis.SpeechSynthesizer"))
+         IActivationFactory_AddRef((*factory = synthesizer_factory));
+ 
+diff --git a/dlls/windows.media.speech/classes.idl b/dlls/windows.media.speech/classes.idl
+--- a/dlls/windows.media.speech/classes.idl
++++ b/dlls/windows.media.speech/classes.idl
+@@ -23,6 +23,18 @@
+ namespace Windows.Media.SpeechRecognition {
+     runtimeclass SpeechRecognizer;
+     runtimeclass SpeechRecognitionListConstraint;
++
++    [activatable(Windows.Foundation.UniversalApiContract, 1.0), contract(Windows.Foundation.UniversalApiContract, 1.0)]
++    runtimeclass SpeechRecognitionTopicConstraint
++    {
++        [default] interface IInspectable;
++    }
++
++    [activatable(Windows.Foundation.UniversalApiContract, 1.0), contract(Windows.Foundation.UniversalApiContract, 1.0)]
++    runtimeclass SpeechRecognitionGrammarFileConstraint
++    {
++        [default] interface IInspectable;
++    }
+ }
+ namespace Windows.Media.SpeechSynthesis {
+     runtimeclass SpeechSynthesizer;
+diff --git a/dlls/windows.media.speech/Makefile.in b/dlls/windows.media.speech/Makefile.in
+--- a/dlls/windows.media.speech/Makefile.in
++++ b/dlls/windows.media.speech/Makefile.in
+@@ -5,9 +5,11 @@
+ 	async.c \
+ 	async_private.idl \
+ 	classes.idl \
++	constraints.c \
+ 	event_handlers.c \
+ 	listconstraint.c \
+ 	main.c \
++	recognition.c \
+ 	recognizer.c \
+ 	synthesizer.c \
+ 	vector.c

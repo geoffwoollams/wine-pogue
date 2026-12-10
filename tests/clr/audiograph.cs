@@ -3,6 +3,7 @@
 // by a file output node, the device output node. Built by tests/clr/build.sh, run by tests/clr/run.sh. Prints one
 // line per check; exit status 0 means every check passed.
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
@@ -28,6 +29,8 @@ static class Program
     {
         bool ok;
         string detail = "";
+        var only = Environment.GetEnvironmentVariable("AG_ONLY");   // run only the checks whose name has this
+        if (!string.IsNullOrEmpty(only) && !name.Contains(only)) return;
         try { ok = test(); }
         catch (Exception e)
         {
@@ -397,6 +400,56 @@ static class Program
             return again.Count == 1 && again[0].Label == "commentary" && p.GetVideoTracks().Count == 0;
         });
 
+        // subtitles inside the file (MP4 timed text, Matroska SRT and ASS) are the item's TimedMetadataTracks
+        foreach (var name in new[] { "subs.mp4", "subs.mkv", "subs-ass.mkv" })
+            Check("embedded subtitles " + name, () =>
+            {
+                var path = Path.Combine(media, name);
+                if (!File.Exists(path)) { Console.WriteLine("     no " + path); return true; }
+                var player = new Windows.Media.Playback.MediaPlayer();
+                var item = new Windows.Media.Playback.MediaPlaybackItem(Windows.Media.Core.MediaSource.CreateFromUri(new Uri(path)));
+                var opened = new ManualResetEventSlim();
+                player.MediaOpened += (p, e) => opened.Set();
+                player.MediaFailed += (p, e) => opened.Set();
+                player.Source = item;
+                opened.Wait(20000);
+                for (int i = 0; i < 40 && item.TimedMetadataTracks.Count == 0; i++) Thread.Sleep(50);
+                if (item.TimedMetadataTracks.Count == 0) { player.Dispose(); return false; }
+                var track = item.TimedMetadataTracks[0];
+                var cues = track.Cues;
+                var first = cues.Count > 0 ? cues[0] as Windows.Media.Core.TimedTextCue : null;
+                var second = cues.Count > 1 ? cues[1] as Windows.Media.Core.TimedTextCue : null;
+                string text = first != null && first.Lines.Count > 0 ? first.Lines[0].Text : "-";
+                Console.WriteLine($"     {item.TimedMetadataTracks.Count} track(s), kind {track.TimedMetadataKind}, language {track.Language}, {cues.Count} cues, first {first?.StartTime.TotalSeconds:0.0}-{(first?.StartTime + first?.Duration)?.TotalSeconds:0.0} s \"{text}\"");
+                player.Dispose();
+                return track.TimedMetadataKind == Windows.Media.Core.TimedMetadataKind.Subtitle && track.Language == "en" &&
+                       cues.Count == 2 && text == "Hello subtitle one" && Math.Abs(first.StartTime.TotalSeconds - 1) < 0.05 &&
+                       Math.Abs(first.Duration.TotalSeconds - 14) < 0.05 && second != null &&
+                       (name == "subs-ass.mkv" ? second.Lines.Count == 2 && second.Lines[1].Text == "subtitle line"
+                                               : second.Lines.Count == 1 && second.Lines[0].Text == "Second subtitle line");
+            });
+
+        // a film-length Matroska file (long\long.mkv, if there: an hour, 600 subtitles) is read quickly
+        Check("embedded subtitles, an hour", () =>
+        {
+            var path = Path.Combine(Environment.CurrentDirectory, "long", "long.mkv");
+            if (!File.Exists(path)) { Console.WriteLine("     no " + path); return true; }
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            var player = new Windows.Media.Playback.MediaPlayer();
+            var item = new Windows.Media.Playback.MediaPlaybackItem(Windows.Media.Core.MediaSource.CreateFromUri(new Uri(path)));
+            var opened = new ManualResetEventSlim();
+            player.MediaOpened += (p, e) => opened.Set();
+            player.MediaFailed += (p, e) => opened.Set();
+            player.Source = item;
+            opened.Wait(20000);
+            var at = watch.ElapsedMilliseconds;
+            for (int i = 0; i < 100 && item.TimedMetadataTracks.Count == 0; i++) Thread.Sleep(50);
+            int cues = item.TimedMetadataTracks.Count > 0 ? item.TimedMetadataTracks[0].Cues.Count : 0;
+            Console.WriteLine($"     opened in {at} ms, {cues} cues after {watch.ElapsedMilliseconds} ms");
+            player.Dispose();
+            return cues == 600 && watch.ElapsedMilliseconds < 5000;
+        });
+
         // AdaptiveMediaSource: an HLS presentation served on this machine (AG_HLS=http://127.0.0.1:port/, e.g. by
         // tests/clr/range_server.py, which answers Range requests as real servers do), read for its
         // bit rates and whether it is live, played through MediaSource.CreateFromAdaptiveMediaSource
@@ -459,6 +512,73 @@ static class Program
                        Windows.Media.Streaming.Adaptive.AdaptiveMediaSource.IsContentTypeSupported("application/x-mpegURL");
             });
         }
+
+        // speech recognition: no engine, so a recognition hears nothing and ends after the initial silence timeout
+        // (or StopRecognitionAsync) with no text, Rejected; the recognizer's state changes on the way
+        Check("speech recognizer settings", () =>
+        {
+            using (var recognizer = new Windows.Media.SpeechRecognition.SpeechRecognizer())
+            {
+                var timeouts = recognizer.Timeouts;
+                var ui = recognizer.UIOptions;
+                Console.WriteLine($"     language {recognizer.CurrentLanguage.LanguageTag}, system {Windows.Media.SpeechRecognition.SpeechRecognizer.SystemSpeechLanguage.LanguageTag}, " +
+                                  $"{Windows.Media.SpeechRecognition.SpeechRecognizer.SupportedTopicLanguages.Count} topic language(s), initial silence {timeouts.InitialSilenceTimeout.TotalSeconds} s");
+                timeouts.InitialSilenceTimeout = TimeSpan.FromSeconds(1);
+                ui.ExampleText = "say hello";
+                return recognizer.Timeouts.InitialSilenceTimeout.TotalSeconds == 1 && timeouts.EndSilenceTimeout.TotalMilliseconds == 150 &&
+                       ui.IsReadBackEnabled && ui.ShowConfirmation && recognizer.UIOptions.ExampleText == "say hello" &&
+                       recognizer.CurrentLanguage.LanguageTag.Length > 0 &&
+                       Windows.Media.SpeechRecognition.SpeechRecognizer.SupportedGrammarLanguages.Count > 0 &&
+                       Wait(Windows.Media.SpeechRecognition.SpeechRecognizer.TrySetSystemSpeechLanguageAsync(recognizer.CurrentLanguage));
+            }
+        });
+        Check("speech constraints", () =>
+        {
+            var list = new Windows.Media.SpeechRecognition.SpeechRecognitionListConstraint(new[] { "jump", "run" }, "moves");
+            var topic = new Windows.Media.SpeechRecognition.SpeechRecognitionTopicConstraint(
+                Windows.Media.SpeechRecognition.SpeechRecognitionScenario.Dictation, "notes", "dictate");
+            var file = Wait(Windows.Storage.StorageFile.GetFileFromPathAsync(WriteWav("grammar.wav", 0.1)));
+            var grammar = new Windows.Media.SpeechRecognition.SpeechRecognitionGrammarFileConstraint(file);
+            list.Probability = Windows.Media.SpeechRecognition.SpeechRecognitionConstraintProbability.Max;
+            Console.WriteLine($"     {list.Type} {list.Tag} {list.IsEnabled} {list.Probability}, {topic.Type} {topic.Scenario} {topic.TopicHint} {topic.Tag}, {grammar.Type} {grammar.GrammarFile?.Name}");
+            using (var recognizer = new Windows.Media.SpeechRecognition.SpeechRecognizer())
+            {
+                recognizer.Constraints.Add(list);
+                recognizer.Constraints.Add(topic);
+                var compiled = Wait(recognizer.CompileConstraintsAsync());
+                return compiled.Status == Windows.Media.SpeechRecognition.SpeechRecognitionResultStatus.Success &&
+                       list.Type == Windows.Media.SpeechRecognition.SpeechRecognitionConstraintType.List && list.Tag == "moves" && list.IsEnabled &&
+                       topic.Type == Windows.Media.SpeechRecognition.SpeechRecognitionConstraintType.Topic && topic.TopicHint == "notes" && topic.Tag == "dictate" &&
+                       grammar.Type == Windows.Media.SpeechRecognition.SpeechRecognitionConstraintType.Grammar && grammar.GrammarFile.Name == "grammar.wav" &&
+                       recognizer.Constraints.Count == 2;
+            }
+        });
+        Check("speech recognition", () =>
+        {
+            using (var recognizer = new Windows.Media.SpeechRecognition.SpeechRecognizer())
+            {
+                var states = new List<Windows.Media.SpeechRecognition.SpeechRecognizerState>();
+                recognizer.StateChanged += (r, e) => { lock (states) states.Add(e.State); };
+                recognizer.Timeouts.InitialSilenceTimeout = TimeSpan.FromSeconds(1);
+                Wait(recognizer.CompileConstraintsAsync());
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                var result = Wait(recognizer.RecognizeAsync());
+                var took = watch.ElapsedMilliseconds;
+                Console.WriteLine($"     {result.Status} \"{result.Text}\" {result.Confidence} after {took} ms, states {string.Join(",", states)}, " +
+                                  $"{result.SemanticInterpretation.Properties.Count} properties, {result.GetAlternates(3).Count} alternates");
+                var op = recognizer.RecognizeAsync();
+                Thread.Sleep(200);
+                recognizer.StopRecognitionAsync().AsTask().Wait();
+                var stopped = op.AsTask().GetAwaiter().GetResult();
+                Console.WriteLine($"     stopped: {stopped.Status}, state {recognizer.State}");
+                return result.Status == Windows.Media.SpeechRecognition.SpeechRecognitionResultStatus.Success && result.Text == "" &&
+                       result.Confidence == Windows.Media.SpeechRecognition.SpeechRecognitionConfidence.Rejected && took >= 900 && took < 3000 &&
+                       states.Contains(Windows.Media.SpeechRecognition.SpeechRecognizerState.Capturing) &&
+                       states[states.Count - 1] == Windows.Media.SpeechRecognition.SpeechRecognizerState.Idle &&
+                       stopped.Status == Windows.Media.SpeechRecognition.SpeechRecognitionResultStatus.UserCanceled &&
+                       recognizer.State == Windows.Media.SpeechRecognition.SpeechRecognizerState.Idle;
+            }
+        });
 
         Console.WriteLine(failed == 0 ? "all checks passed" : failed + " check(s) FAILED");
         return failed == 0 ? 0 : 1;
