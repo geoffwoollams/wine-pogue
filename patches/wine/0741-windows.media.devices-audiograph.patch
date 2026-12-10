@@ -1,0 +1,3041 @@
+Subject: windows.media.devices: A real AudioGraph: a mixer with file, frame, device and submix nodes
+
+The AudioGraph was a stub that made silence: no node played anything, and file input nodes never completed.
+The graph now mixes in quanta (480 samples, 10 ms at 48 kHz, or the size asked for) on a thread of its own:
+file input nodes decode their file through a source reader (any format Media Foundation reads), resampled to
+the graph's rate, with PlaybackSpeedFactor, Seek, Position, StartTime, EndTime, LoopCount and FileCompleted;
+frame input nodes play the AudioFrames queued, raising QuantumStarted with the samples they need and
+AudioFrameCompleted; device input nodes take the microphone; submix nodes add up their inputs. Each node's
+OutgoingGain and each connection's gain apply. Frame output nodes hand out what reached them as AudioFrames,
+file output nodes write WAV or AAC in MP4 when finalized, and the device output node plays through the
+default render device (without one the graph keeps time with the clock). The graph raises QuantumStarted and
+QuantumProcessed and counts CompletedQuantumCount. EffectDefinitions is a real vector; effects are not applied.
+diff --git a/dlls/windows.media.devices/audio.c b/dlls/windows.media.devices/audio.c
+--- a/dlls/windows.media.devices/audio.c
++++ b/dlls/windows.media.devices/audio.c
+@@ -18,30 +18,35 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
+-#include <stdarg.h>
+-
+ #define COBJMACROS
+-#include "windef.h"
+-#include "winbase.h"
+-#include "winstring.h"
+-#include "wine/debug.h"
+-#include "objbase.h"
+-#include "activation.h"
+-
+-#define WIDL_using_Windows_Foundation
+-#define WIDL_using_Windows_Foundation_Collections
+-#include "windows.foundation.h"
+-#define WIDL_using_Windows_Media
+-#define WIDL_using_Windows_Media_Audio
+-#define WIDL_using_Windows_Media_MediaProperties
+-#define WIDL_using_Windows_Media_Render
+-#include "windows.media.audio.h"
++#include <math.h>
++#include "capture_private.h"
++#include "mfapi.h"
++#include "mfidl.h"
++#include "mfreadwrite.h"
++#include "mferror.h"
++#include "mmdeviceapi.h"
++#include "audioclient.h"
++#include "ks.h"
++#include "ksmedia.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(mmdevapi);
+ 
+-/* An AudioGraph that makes silence: games start one for their music and sound effects, and wait for its nodes. There is
+- * no mixing: the nodes accept what is connected to them and play nothing, and a file input node never reaches the end of
+- * its file (FileCompleted is never raised). */
++/* AudioGraph: a mixer that runs in quanta of SamplesPerQuantum samples (480, 10 ms at 48 kHz by default) on a thread of
++ * its own. Each quantum every output node (the device, a frame output node, a file output node) pulls the input nodes
++ * connected to it (files, queued AudioFrames, the microphone, submixes of those), each node scaled by its OutgoingGain
++ * and by the gain of the connection. The device output node plays through the default render device; without one the
++ * graph keeps time with the clock. QuantumStarted, QuantumProcessed, the frame input node's QuantumStarted and
++ * AudioFrameCompleted, and FileCompleted are raised from the graph's thread, as on Windows. Audio effects are kept
++ * in EffectDefinitions but not applied. */
++
++static const IID ag_IID_IAudioClient = {0x1cb9ad4c,0xdbfa,0x4c32,{0xb1,0x78,0xc2,0xf5,0x68,0xa7,0x03,0xb2}};
++static const IID ag_IID_IAudioRenderClient = {0xf294acfc,0x3146,0x4483,{0xa7,0xbf,0xad,0xdc,0xa7,0xc2,0x60,0xe2}};
++static const IID ag_IID_IAudioCaptureClient = {0xc8adbd64,0xe71e,0x48a0,{0xa4,0xde,0x18,0x5c,0x39,0x5c,0xd3,0x17}};
++static const IID ag_IID_IMemoryBufferByteAccess = {0x5b0d3235,0x4dba,0x4d44,{0x86,0x5e,0x8f,0x1d,0x0e,0x4f,0xd0,0x4d}};
++static const IID ag_IID_IAudioFrameFactory = {0x91a90ade,0x2422,0x40a6,{0xb9,0xad,0x30,0xd0,0x24,0x04,0x31,0x7d}};
++/* IAsyncOperation<TranscodeFailureReason>, IReference<TimeSpan> */
++static const IID ag_IID_IAsyncOperation_TranscodeFailureReason = {0x02132510,0x3899,0x5257,{0xbe,0xd9,0xa4,0x3e,0x51,0x49,0xd2,0x8c}};
+ 
+ typedef const void *const *vtbl_t;
+ struct iface { vtbl_t lpVtbl; };
+@@ -164,351 +169,2564 @@
+     return S_OK;
+ }
+ 
+-/* ---- a plain refcounted object with several interfaces: each a "struct iface" at a fixed index ---- */
++/* every graph and node shares one lock: the graph's thread holds it while it mixes a quantum, never while it raises
++ * events, so handlers may call back into the graph */
++static CRITICAL_SECTION audio_cs;
++static CRITICAL_SECTION_DEBUG audio_cs_debug =
++{
++    0, 0, &audio_cs,
++    { &audio_cs_debug.ProcessLocksList, &audio_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": audio_cs") }
++};
++static CRITICAL_SECTION audio_cs = { &audio_cs_debug, -1, 0, 0, 0, 0 };
++
++static HRESULT WINAPI any_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI any_GetRuntimeClassName( void *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI any_GetTrustLevel( void *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++/* ---- event handlers ---- */
++
++struct handlers { struct { INT64 token; IUnknown *handler; } *items; UINT32 count, size; };
++
++static HRESULT handlers_add( struct handlers *list, void *handler, EventRegistrationToken *token )
++{
++    void *items;
++    UINT32 size;
++
++    if (!handler || !token) return E_INVALIDARG;
++    EnterCriticalSection( &audio_cs );
++    if (list->count == list->size)
++    {
++        size = list->size ? list->size * 2 : 4;
++        if (!(items = realloc( list->items, size * sizeof(*list->items) )))
++        {
++            LeaveCriticalSection( &audio_cs );
++            return E_OUTOFMEMORY;
++        }
++        list->items = items;
++        list->size = size;
++    }
++    *token = new_token();
++    list->items[list->count].token = token->value;
++    list->items[list->count].handler = handler;
++    IUnknown_AddRef( (IUnknown *)handler );
++    list->count++;
++    LeaveCriticalSection( &audio_cs );
++    return S_OK;
++}
++
++static HRESULT handlers_remove( struct handlers *list, EventRegistrationToken token )
++{
++    IUnknown *handler = NULL;
++    UINT32 i;
++
++    EnterCriticalSection( &audio_cs );
++    for (i = 0; i < list->count; i++)
++    {
++        if (list->items[i].token != token.value) continue;
++        handler = list->items[i].handler;
++        memmove( &list->items[i], &list->items[i + 1], (list->count - i - 1) * sizeof(*list->items) );
++        list->count--;
++        break;
++    }
++    LeaveCriticalSection( &audio_cs );
++    if (handler) IUnknown_Release( handler );
++    return S_OK;
++}
++
++static BOOL handlers_any( struct handlers *list )
++{
++    return list->count != 0;
++}
++
++/* TypedEventHandler<S, A>::Invoke( sender, args ), called without the lock */
++static void handlers_invoke( struct handlers *list, void *sender, void *args )
++{
++    typedef HRESULT (WINAPI *invoke_fn)( void *, void *, void * );
++    IUnknown *stack[8], **copy = stack;
++    UINT32 i, count;
++
++    EnterCriticalSection( &audio_cs );
++    if ((count = list->count) > ARRAY_SIZE(stack) && !(copy = malloc( count * sizeof(*copy) ))) count = 0;
++    for (i = 0; i < count; i++)
++    {
++        copy[i] = list->items[i].handler;
++        IUnknown_AddRef( copy[i] );
++    }
++    LeaveCriticalSection( &audio_cs );
++    for (i = 0; i < count; i++)
++    {
++        ((invoke_fn)(*(void ***)copy[i])[3])( copy[i], sender, args );
++        IUnknown_Release( copy[i] );
++    }
++    if (copy != stack) free( copy );
++}
++
++static void handlers_clear( struct handlers *list )
++{
++    UINT32 i;
++    for (i = 0; i < list->count; i++) IUnknown_Release( list->items[i].handler );
++    free( list->items );
++    memset( list, 0, sizeof(*list) );
++}
++
++/* ---- small objects: settings, results, encoding properties, event args, connections ---- */
+ 
+-enum { N_PRIMARY, N_CLOSABLE, N_NODE, N_INPUT, N_FILE, N_OUTPUT, N_COUNT };
++struct node;
+ 
+-struct object
++struct simple
+ {
++    vtbl_t vtbl, vtbl2;
+     LONG ref;
+-    const IID *iids[N_COUNT];
+-    void (*destroy)( struct object * );
+-    /* what the kinds below keep */
+-    INT32 kind;
+-    double gain, speed;
+-    boolean consume;
+-    IUnknown *file;
+-    INT32 category, quantum_mode, samples, processing;
+-    IUnknown *graph;
+-    INT32 status;
+-    IUnknown *object;
++    const IID *iid, *iid2;
++    INT32 status, category, quantum_mode, samples, processing;
++    HRESULT error;
++    double max_speed;
++    UINT32 rate, channels, bits;
++    BOOL is_float;
++    IUnknown *object, *device;
++    struct node *src, *dest;
+ };
+ 
+-enum kind { K_SETTINGS, K_GRAPH, K_OUTPUT_NODE, K_FILE_NODE, K_RESULT_GRAPH, K_RESULT_OUTPUT, K_RESULT_FILE, K_ENCODING };
++static struct simple *simple_from( void *iface ) { return CONTAINING_RECORD( iface, struct simple, vtbl ); }
++static struct simple *simple_from2( void *iface ) { return CONTAINING_RECORD( iface, struct simple, vtbl2 ); }
+ 
+-/* each interface pointer points at a struct idx_iface, whose owner is the object */
+-struct idx_iface { vtbl_t lpVtbl; struct object *owner; };
++static void node_release( struct node *node );
+ 
+-static void *iface_at( struct object *o, int n );
++static HRESULT WINAPI simple_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    struct simple *impl = simple_from( iface );
+ 
+-static HRESULT WINAPI obj_QueryInterface( void *iface, REFIID iid, void **out )
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, impl->iid )) *out = &impl->vtbl;
++    else if (impl->iid2 && IsEqualGUID( iid, impl->iid2 )) *out = &impl->vtbl2;
++    else { *out = NULL; return E_NOINTERFACE; }
++    InterlockedIncrement( &impl->ref );
++    return S_OK;
++}
++static ULONG WINAPI simple_AddRef( void *iface ) { return InterlockedIncrement( &simple_from( iface )->ref ); }
++static ULONG WINAPI simple_Release( void *iface )
+ {
+-    struct idx_iface *i = iface;
+-    struct object *o = i->owner;
+-    int n;
++    struct simple *impl = simple_from( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
+ 
+-    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) || IsEqualGUID( iid, &IID_IAgileObject ))
++    if (!ref)
+     {
+-        *out = iface_at( o, N_PRIMARY );
+-        InterlockedIncrement( &o->ref );
+-        return S_OK;
++        if (impl->object) IUnknown_Release( impl->object );
++        if (impl->device) IUnknown_Release( impl->device );
++        if (impl->src) node_release( impl->src );
++        if (impl->dest) node_release( impl->dest );
++        free( impl );
+     }
+-    for (n = 0; n < N_COUNT; n++)
++    return ref;
++}
++#define SIMPLE_HEAD simple_QueryInterface, simple_AddRef, simple_Release, any_GetIids, any_GetRuntimeClassName, any_GetTrustLevel
++
++static HRESULT WINAPI simple2_QueryInterface( void *iface, REFIID iid, void **out ) { return simple_QueryInterface( &simple_from2( iface )->vtbl, iid, out ); }
++static ULONG WINAPI simple2_AddRef( void *iface ) { return simple_AddRef( &simple_from2( iface )->vtbl ); }
++static ULONG WINAPI simple2_Release( void *iface ) { return simple_Release( &simple_from2( iface )->vtbl ); }
++#define SIMPLE2_HEAD simple2_QueryInterface, simple2_AddRef, simple2_Release, any_GetIids, any_GetRuntimeClassName, any_GetTrustLevel
++
++static struct simple *simple_create( vtbl_t vtbl, const IID *iid, vtbl_t vtbl2, const IID *iid2 )
++{
++    struct simple *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return NULL;
++    impl->vtbl = vtbl;
++    impl->iid = iid;
++    impl->vtbl2 = vtbl2;
++    impl->iid2 = iid2;
++    impl->ref = 1;
++    return impl;
++}
++
++/* ICreateAudio*Result: Status, then the object; ICreateAudio*Result2: ExtendedError */
++static HRESULT WINAPI result_get_Status( void *iface, INT32 *value ) { *value = simple_from( iface )->status; return S_OK; }
++static HRESULT WINAPI result_get_Object( void *iface, IUnknown **value )
++{
++    if ((*value = simple_from( iface )->object)) IUnknown_AddRef( *value );
++    return S_OK;
++}
++static const void *const result_vtbl[] = { SIMPLE_HEAD, result_get_Status, result_get_Object };
++static HRESULT WINAPI result2_get_ExtendedError( void *iface, HRESULT *value ) { *value = simple_from2( iface )->error; return S_OK; }
++static const void *const result2_vtbl[] = { SIMPLE2_HEAD, result2_get_ExtendedError };
++
++/* takes no reference to object; status 0 is Success */
++static HRESULT result_operation( const IID *iid, const IID *iid2, const IID *op_iid, INT32 status, HRESULT error,
++                                 IUnknown *object, void **out )
++{
++    struct simple *result;
++    HRESULT hr;
++
++    if (!(result = simple_create( result_vtbl, iid, result2_vtbl, iid2 ))) return E_OUTOFMEMORY;
++    result->status = status;
++    result->error = error;
++    if ((result->object = object)) IUnknown_AddRef( object );
++    hr = done_operation( op_iid, (IUnknown *)&result->vtbl, out );
++    simple_Release( &result->vtbl );
++    return hr;
++}
++
++/* AudioEncodingProperties: what the graph and its nodes use. Windows always has one, and Minecraft 1.21 reads it
++ * without checking for NULL. */
++static HRESULT WINAPI encoding_put( void *iface, UINT32 value ) { return S_OK; }
++static HRESULT WINAPI encoding_get_Bitrate( void *iface, UINT32 *value )
++{
++    struct simple *impl = simple_from( iface );
++    *value = impl->rate * impl->channels * impl->bits;
++    return S_OK;
++}
++static HRESULT WINAPI encoding_put_ChannelCount( void *iface, UINT32 value ) { simple_from( iface )->channels = value; return S_OK; }
++static HRESULT WINAPI encoding_get_ChannelCount( void *iface, UINT32 *value ) { *value = simple_from( iface )->channels; return S_OK; }
++static HRESULT WINAPI encoding_put_SampleRate( void *iface, UINT32 value ) { simple_from( iface )->rate = value; return S_OK; }
++static HRESULT WINAPI encoding_get_SampleRate( void *iface, UINT32 *value ) { *value = simple_from( iface )->rate; return S_OK; }
++static HRESULT WINAPI encoding_put_BitsPerSample( void *iface, UINT32 value ) { simple_from( iface )->bits = value; return S_OK; }
++static HRESULT WINAPI encoding_get_BitsPerSample( void *iface, UINT32 *value ) { *value = simple_from( iface )->bits; return S_OK; }
++static const void *const encoding_vtbl[] =
++{
++    SIMPLE_HEAD, encoding_put, encoding_get_Bitrate, encoding_put_ChannelCount, encoding_get_ChannelCount,
++    encoding_put_SampleRate, encoding_get_SampleRate, encoding_put_BitsPerSample, encoding_get_BitsPerSample,
++};
++
++static HRESULT WINAPI media_get_Properties( void *iface, void **value )
++{
++    return media_property_set_create( &MFMediaType_Audio, (__FIMap_2_GUID_IInspectable **)value );
++}
++static HRESULT WINAPI media_get_Type( void *iface, HSTRING *value ) { return WindowsCreateString( L"Audio", 5, value ); }
++static HRESULT WINAPI media_put_Subtype( void *iface, HSTRING value )
++{
++    simple_from2( iface )->is_float = !wcsicmp( WindowsGetStringRawBuffer( value, NULL ), L"Float" );
++    return S_OK;
++}
++static HRESULT WINAPI media_get_Subtype( void *iface, HSTRING *value )
++{
++    const WCHAR *name = simple_from2( iface )->is_float ? L"Float" : L"PCM";
++    return WindowsCreateString( name, wcslen( name ), value );
++}
++static const void *const media_vtbl[] = { SIMPLE2_HEAD, media_get_Properties, media_get_Type, media_put_Subtype, media_get_Subtype };
++
++static HRESULT encoding_create( UINT32 rate, UINT32 channels, void **value )
++{
++    struct simple *impl;
++
++    *value = NULL;
++    if (!(impl = simple_create( encoding_vtbl, &IID_IAudioEncodingProperties, media_vtbl, &IID_IMediaEncodingProperties )))
++        return E_OUTOFMEMORY;
++    impl->rate = rate;
++    impl->channels = channels;
++    impl->bits = 32;
++    impl->is_float = TRUE;
++    *value = &impl->vtbl;
++    return S_OK;
++}
++
++/* reads a format an app gave: AudioEncodingProperties.CreatePcm(), the graph's own, ... */
++static void encoding_read( IAudioEncodingProperties *props, UINT32 *rate, UINT32 *channels, UINT32 *bits, BOOL *is_float )
++{
++    IMediaEncodingProperties *media;
++    HSTRING subtype = NULL;
++    UINT32 value;
++
++    if (!props) return;
++    if (SUCCEEDED(IAudioEncodingProperties_get_SampleRate( props, &value )) && value) *rate = value;
++    if (SUCCEEDED(IAudioEncodingProperties_get_ChannelCount( props, &value )) && value) *channels = value;
++    if (SUCCEEDED(IAudioEncodingProperties_get_BitsPerSample( props, &value )) && value) *bits = value;
++    if (SUCCEEDED(IAudioEncodingProperties_QueryInterface( props, &IID_IMediaEncodingProperties, (void **)&media )))
+     {
+-        if (o->iids[n] && IsEqualGUID( iid, o->iids[n] ))
++        if (SUCCEEDED(IMediaEncodingProperties_get_Subtype( media, &subtype )) && subtype)
++            *is_float = !wcsicmp( WindowsGetStringRawBuffer( subtype, NULL ), L"Float" );
++        WindowsDeleteString( subtype );
++        IMediaEncodingProperties_Release( media );
++    }
++    if (!*is_float && *bits != 16 && *bits != 24 && *bits != 32) *bits = 16;
++    if (*is_float) *bits = 32;
++}
++
++/* ---- boxed values ---- */
++
++static IPropertyValueStatics *property_statics(void)
++{
++    static IPropertyValueStatics *statics;
++    IPropertyValueStatics *ret;
++    HSTRING_HEADER header;
++    HSTRING name;
++
++    if (statics) return statics;
++    WindowsCreateStringReference( L"Windows.Foundation.PropertyValue", 32, &header, &name );
++    if (FAILED(RoGetActivationFactory( name, &IID_IPropertyValueStatics, (void **)&ret ))) return NULL;
++    if (InterlockedCompareExchangePointer( (void **)&statics, ret, NULL )) IPropertyValueStatics_Release( ret );
++    return statics;
++}
++
++static HRESULT box_timespan( INT64 value, IReference_TimeSpan **out )
++{
++    IPropertyValueStatics *statics = property_statics();
++    TimeSpan span = { value };
++    IInspectable *boxed;
++    HRESULT hr;
++
++    *out = NULL;
++    if (!statics) return E_FAIL;
++    if (FAILED(hr = IPropertyValueStatics_CreateTimeSpan( statics, span, &boxed ))) return hr;
++    hr = IInspectable_QueryInterface( boxed, &IID_IReference_TimeSpan, (void **)out );
++    IInspectable_Release( boxed );
++    return hr;
++}
++
++static HRESULT box_int32( INT32 value, IReference_INT32 **out )
++{
++    IPropertyValueStatics *statics = property_statics();
++    IInspectable *boxed;
++    HRESULT hr;
++
++    *out = NULL;
++    if (!statics) return E_FAIL;
++    if (FAILED(hr = IPropertyValueStatics_CreateInt32( statics, value, &boxed ))) return hr;
++    hr = IInspectable_QueryInterface( boxed, &IID_IReference_INT32, (void **)out );
++    IInspectable_Release( boxed );
++    return hr;
++}
++
++/* ---- AudioFrame data: through IAudioBuffer -> IMemoryBuffer -> IMemoryBufferByteAccess, as apps reach it ---- */
++
++struct frame_access { IAudioBuffer *buffer; IMemoryBufferReference *reference; BYTE *data; UINT32 capacity, length; };
++
++static HRESULT frame_lock( IAudioFrame *frame, AudioBufferAccessMode mode, struct frame_access *access )
++{
++    typedef HRESULT (WINAPI *get_buffer_fn)( void *, BYTE **, UINT32 * );
++    IMemoryBuffer *memory;
++    void *bytes;
++    HRESULT hr;
++
++    memset( access, 0, sizeof(*access) );
++    if (FAILED(hr = IAudioFrame_LockBuffer( frame, mode, &access->buffer ))) return hr;
++    if (SUCCEEDED(hr = IAudioBuffer_QueryInterface( access->buffer, &IID_IMemoryBuffer, (void **)&memory )))
++    {
++        hr = IMemoryBuffer_CreateReference( memory, &access->reference );
++        IMemoryBuffer_Release( memory );
++    }
++    if (SUCCEEDED(hr) && SUCCEEDED(hr = IMemoryBufferReference_QueryInterface( access->reference,
++                                                                              &ag_IID_IMemoryBufferByteAccess, &bytes )))
++    {
++        hr = ((get_buffer_fn)(*(void ***)bytes)[3])( bytes, &access->data, &access->capacity );
++        IUnknown_Release( (IUnknown *)bytes );
++    }
++    if (SUCCEEDED(hr)) hr = IAudioBuffer_get_Length( access->buffer, &access->length );
++    if (SUCCEEDED(hr) && access->length > access->capacity) access->length = access->capacity;
++    if (FAILED(hr))
++    {
++        if (access->reference) IMemoryBufferReference_Release( access->reference );
++        IAudioBuffer_Release( access->buffer );
++        memset( access, 0, sizeof(*access) );
++    }
++    return hr;
++}
++
++static void frame_unlock( struct frame_access *access )
++{
++    IClosable *closable;
++
++    if (access->reference)
++    {
++        if (SUCCEEDED(IMemoryBufferReference_QueryInterface( access->reference, &IID_IClosable, (void **)&closable )))
+         {
+-            *out = iface_at( o, n );
+-            InterlockedIncrement( &o->ref );
+-            return S_OK;
++            IClosable_Close( closable );
++            IClosable_Release( closable );
+         }
++        IMemoryBufferReference_Release( access->reference );
+     }
+-    *out = NULL;
+-    return E_NOINTERFACE;
++    if (access->buffer) IAudioBuffer_Release( access->buffer );
+ }
+ 
+-static ULONG WINAPI obj_AddRef( void *iface ) { return InterlockedIncrement( &((struct idx_iface *)iface)->owner->ref ); }
++/* a new AudioFrame holding frames of stereo float, as 1 or 2 channels of float */
++static HRESULT frame_make( const float *stereo, UINT32 frames, UINT32 channels, IAudioFrame **out )
++{
++    typedef HRESULT (WINAPI *create_fn)( void *, UINT32, IAudioFrame ** );
++    static void *factory;
++    struct frame_access access;
++    HSTRING_HEADER header;
++    float *dst;
++    HSTRING name;
++    void *ret;
++    UINT32 i;
++    HRESULT hr;
++
++    *out = NULL;
++    if (!factory)
++    {
++        WindowsCreateStringReference( L"Windows.Media.AudioFrame", 24, &header, &name );
++        if (FAILED(hr = RoGetActivationFactory( name, &ag_IID_IAudioFrameFactory, &ret ))) return hr;
++        if (InterlockedCompareExchangePointer( &factory, ret, NULL )) IUnknown_Release( (IUnknown *)ret );
++    }
++    if (FAILED(hr = ((create_fn)(*(void ***)factory)[6])( factory, max( frames * channels * sizeof(float), 1 ), out )))
++        return hr;
++    if (SUCCEEDED(hr = frame_lock( *out, AudioBufferAccessMode_Write, &access )))
++    {
++        dst = (float *)access.data;
++        if (channels == 2) memcpy( dst, stereo, frames * 2 * sizeof(float) );
++        else for (i = 0; i < frames; i++)
++        {
++            dst[i * channels] = (stereo[2 * i] + stereo[2 * i + 1]) / 2;
++            if (channels > 1) memset( &dst[i * channels + 1], 0, (channels - 1) * sizeof(float) );
++        }
++        IAudioBuffer_put_Length( access.buffer, frames * channels * sizeof(float) );
++        frame_unlock( &access );
++    }
++    if (FAILED(hr)) { IAudioFrame_Release( *out ); *out = NULL; }
++    return hr;
++}
+ 
+-static ULONG WINAPI obj_Release( void *iface )
++/* frames of samples in some format to stereo float */
++static void to_stereo( const BYTE *src, UINT32 frames, UINT32 channels, UINT32 bits, BOOL is_float, float *dst )
+ {
+-    struct object *o = ((struct idx_iface *)iface)->owner;
+-    ULONG ref = InterlockedDecrement( &o->ref );
+-    if (!ref)
++    UINT32 i, c, size = bits / 8;
++    float v[8];
++
++    for (i = 0; i < frames; i++)
+     {
+-        if (o->file) IUnknown_Release( o->file );
+-        if (o->graph) IUnknown_Release( o->graph );
+-        if (o->object) IUnknown_Release( o->object );
+-        free( o );
++        for (c = 0; c < min( channels, 8 ); c++)
++        {
++            const BYTE *p = src + (i * channels + c) * size;
++            if (is_float) v[c] = *(const float *)p;
++            else if (bits == 16) v[c] = *(const INT16 *)p / 32768.0f;
++            else if (bits == 24) v[c] = ((INT32)((p[0] << 8) | (p[1] << 16) | ((UINT32)p[2] << 24)) >> 8) / 8388608.0f;
++            else if (bits == 32) v[c] = *(const INT32 *)p / 2147483648.0f;
++            else v[c] = (p[0] - 128) / 128.0f;
++        }
++        if (channels == 1) dst[2 * i] = dst[2 * i + 1] = v[0];
++        else
++        {
++            dst[2 * i] = v[0];
++            dst[2 * i + 1] = v[1];
++            if (channels >= 3)   /* 5.1 and the like: the centre into both sides */
++            {
++                dst[2 * i] += v[2] * 0.7071f;
++                dst[2 * i + 1] += v[2] * 0.7071f;
++            }
++            if (channels >= 6)
++            {
++                dst[2 * i] += v[4] * 0.7071f;
++                dst[2 * i + 1] += v[5] * 0.7071f;
++            }
++        }
+     }
+-    return ref;
+ }
+ 
+-static HRESULT WINAPI obj_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
+-static HRESULT WINAPI obj_GetRuntimeClassName( void *iface, HSTRING *name ) { return E_NOTIMPL; }
+-static HRESULT WINAPI obj_GetTrustLevel( void *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
+-#define OBJ_HEAD obj_QueryInterface, obj_AddRef, obj_Release, obj_GetIids, obj_GetRuntimeClassName, obj_GetTrustLevel
++/* ---- nodes ---- */
++
++enum node_kind { NODE_DEVICE_OUT, NODE_FILE_IN, NODE_FRAME_IN, NODE_FRAME_OUT, NODE_SUBMIX, NODE_DEVICE_IN, NODE_FILE_OUT };
+ 
+-/* the owner is the first member of every interface, which here is struct idx_iface: lay the object out accordingly */
+-struct full
++struct graph;
++struct connection { struct node *dest; double gain; };
++struct fifo { float *data; UINT64 start; UINT32 count, size; };   /* stereo frames; start: the stream index of data[0] */
++struct queued_frame { IAudioFrame *frame; UINT64 end; };
++
++struct node
++{
++    vtbl_t primary;            /* the kind's own interface, the identity */
++    vtbl_t node_vtbl;          /* IAudioNode */
++    vtbl_t input_vtbl;         /* IAudioInputNode, for the nodes that feed others */
++    vtbl_t input2_vtbl;        /* IAudioInputNode2 */
++    vtbl_t closable_vtbl;
++    LONG ref;
++    enum node_kind kind;
++    const IID *iid;
++    struct graph *graph;       /* not a reference; NULL once the node or graph is closed */
++    BOOL started, consume;
++    double gain, speed;
++    UINT32 rate, channels, bits;   /* the node's format */
++    BOOL is_float;
++    struct connection *out;
++    UINT32 out_count;
++    IInspectable *effects;
++    UINT64 generation;
++    BOOL busy;
++    float *buf;                /* this quantum's output, stereo at the graph's rate */
++    double pos;                /* where the node reads its fifo, in frames at its own rate */
++    struct fifo fifo;
++    struct handlers completed; /* FileCompleted, AudioFrameCompleted */
++    struct handlers quantum;   /* the frame input node's QuantumStarted */
++    /* file input */
++    IStorageFile *file;
++    IMFSourceReader *reader;
++    UINT32 src_channels, src_bits;
++    BOOL src_float, eos, fresh, done, loop_forever, has_start, has_end;
++    INT64 duration, start_time, end_time;
++    INT32 loops;
++    /* frame input */
++    struct queued_frame *frames;
++    UINT32 frame_count, frame_size;
++    /* frame and file output: what reached the node, stereo */
++    struct fifo collected;
++    IInspectable *profile;
++    /* device input */
++    IAudioClient *client;
++    IAudioCaptureClient *capture;
++    BOOL capturing;
++};
++
++struct graph
+ {
+-    struct idx_iface ifaces[N_COUNT];
+-    struct object o;
++    vtbl_t vtbl;               /* IAudioGraph */
++    vtbl_t graph2_vtbl;
++    vtbl_t graph3_vtbl;
++    vtbl_t closable_vtbl;
++    LONG ref;
++    UINT32 rate, quantum;
++    INT32 category;
++    struct node **nodes;       /* references */
++    UINT32 node_count, node_size;
++    struct handlers started, processed, error;
++    BOOL running, thread_active;
++    UINT64 completed, generation;
++    IAudioClient *render;
++    IAudioRenderClient *render_client;
++    UINT32 render_size;
++    IUnknown *device;
+ };
+ 
+-static void *iface_at( struct object *o, int n )
++/* what a quantum raises once it is mixed */
++struct pending { struct { struct node *node; IAudioFrame *frame; } *items; UINT32 count, size; };
++
++static void pending_add( struct pending *pending, struct node *node, IAudioFrame *frame )
++{
++    void *items;
++    UINT32 size;
++
++    if (pending->count == pending->size)
++    {
++        size = pending->size ? pending->size * 2 : 8;
++        if (!(items = realloc( pending->items, size * sizeof(*pending->items) )))
++        {
++            if (frame) IAudioFrame_Release( frame );
++            return;
++        }
++        pending->items = items;
++        pending->size = size;
++    }
++    InterlockedIncrement( &node->ref );
++    pending->items[pending->count].node = node;
++    pending->items[pending->count].frame = frame;   /* takes the reference */
++    pending->count++;
++}
++
++static BOOL fifo_reserve( struct fifo *fifo, UINT32 count )
++{
++    float *data;
++    UINT32 size;
++
++    if (fifo->count + count <= fifo->size) return TRUE;
++    size = max( fifo->size * 2, fifo->count + count + 4096 );
++    if (!(data = realloc( fifo->data, size * 2 * sizeof(float) ))) return FALSE;
++    fifo->data = data;
++    fifo->size = size;
++    return TRUE;
++}
++
++static void fifo_append( struct fifo *fifo, const float *frames, UINT32 count )
++{
++    if (!count || !fifo_reserve( fifo, count )) return;
++    if (frames) memcpy( fifo->data + fifo->count * 2, frames, count * 2 * sizeof(float) );
++    else memset( fifo->data + fifo->count * 2, 0, count * 2 * sizeof(float) );
++    fifo->count += count;
++}
++
++static UINT64 fifo_end( struct fifo *fifo ) { return fifo->start + fifo->count; }
++
++/* drops what comes before index */
++static void fifo_drop( struct fifo *fifo, UINT64 index )
++{
++    UINT32 drop;
++
++    if (index <= fifo->start) return;
++    drop = min( index - fifo->start, fifo->count );
++    memmove( fifo->data, fifo->data + drop * 2, (fifo->count - drop) * 2 * sizeof(float) );
++    fifo->count -= drop;
++    fifo->start += drop;
++}
++
++static void fifo_reset( struct fifo *fifo, UINT64 start )
++{
++    fifo->count = 0;
++    fifo->start = start;
++}
++
++static struct node *node_from_vtbl( void *iface, size_t offset ) { return (struct node *)((char *)iface - offset); }
++#define NODE_FROM( iface, member ) node_from_vtbl( iface, offsetof(struct node, member) )
++
++static void node_detach( struct node *node );
++
++static void node_destroy( struct node *node )
++{
++    UINT32 i;
++
++    node_detach( node );
++    if (node->effects) IInspectable_Release( node->effects );
++    if (node->file) IStorageFile_Release( node->file );
++    if (node->reader) IMFSourceReader_Release( node->reader );
++    if (node->profile) IInspectable_Release( node->profile );
++    if (node->capture) IAudioCaptureClient_Release( node->capture );
++    if (node->client)
++    {
++        IAudioClient_Stop( node->client );
++        IAudioClient_Release( node->client );
++    }
++    for (i = 0; i < node->frame_count; i++) IAudioFrame_Release( node->frames[i].frame );
++    free( node->frames );
++    handlers_clear( &node->completed );
++    handlers_clear( &node->quantum );
++    free( node->fifo.data );
++    free( node->collected.data );
++    free( node->out );
++    free( node->buf );
++    free( node );
++}
++
++static void node_release( struct node *node )
++{
++    if (!InterlockedDecrement( &node->ref )) node_destroy( node );
++}
++
++/* the node's identity: a submix node's primary interface is IAudioInputNode */
++static void *node_iface( struct node *node )
++{
++    return node->kind == NODE_SUBMIX ? (void *)&node->input_vtbl : (void *)&node->primary;
++}
++
++static HRESULT node_query( struct node *node, REFIID iid, void **out )
++{
++    BOOL input = node->kind == NODE_FILE_IN || node->kind == NODE_FRAME_IN || node->kind == NODE_SUBMIX ||
++                 node->kind == NODE_DEVICE_IN;
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, node->iid )) *out = node_iface( node );
++    else if (IsEqualGUID( iid, &IID_IAudioNode )) *out = &node->node_vtbl;
++    else if (input && IsEqualGUID( iid, &IID_IAudioInputNode )) *out = &node->input_vtbl;
++    else if (input && IsEqualGUID( iid, &IID_IAudioInputNode2 )) *out = &node->input2_vtbl;
++    else if (IsEqualGUID( iid, &IID_IClosable )) *out = &node->closable_vtbl;
++    else { *out = NULL; return E_NOINTERFACE; }
++    InterlockedIncrement( &node->ref );
++    return S_OK;
++}
++
++#define NODE_IUNKNOWN( pfx, member )                                                                          \
++    static HRESULT WINAPI pfx##_QueryInterface( void *iface, REFIID iid, void **out ) { return node_query( NODE_FROM( iface, member ), iid, out ); } \
++    static ULONG WINAPI pfx##_AddRef( void *iface ) { return InterlockedIncrement( &NODE_FROM( iface, member )->ref ); } \
++    static ULONG WINAPI pfx##_Release( void *iface )                                                          \
++    {                                                                                                         \
++        struct node *node = NODE_FROM( iface, member );                                                       \
++        ULONG ref = InterlockedDecrement( &node->ref );                                                       \
++        if (!ref) node_destroy( node );                                                                       \
++        return ref;                                                                                           \
++    }
++NODE_IUNKNOWN( nprimary, primary )
++NODE_IUNKNOWN( nnode, node_vtbl )
++NODE_IUNKNOWN( ninput, input_vtbl )
++NODE_IUNKNOWN( ninput2, input2_vtbl )
++NODE_IUNKNOWN( nclosable, closable_vtbl )
++#define NODE_HEAD( pfx ) pfx##_QueryInterface, pfx##_AddRef, pfx##_Release, any_GetIids, any_GetRuntimeClassName, any_GetTrustLevel
++
++
++/* the node behind an IAudioNode an app passes in */
++static const void *const node_node_vtbl[];
++static struct node *node_from_unknown( IUnknown *unknown )
+ {
+-    struct full *f = CONTAINING_RECORD( o, struct full, o );
+-    return &f->ifaces[n];
++    struct node *node = NULL;
++    struct iface *audio_node;
++
++    if (!unknown || FAILED(IUnknown_QueryInterface( unknown, &IID_IAudioNode, (void **)&audio_node ))) return NULL;
++    if (audio_node->lpVtbl == node_node_vtbl) node = NODE_FROM( audio_node, node_vtbl );
++    IUnknown_Release( (IUnknown *)audio_node );
++    return node;
+ }
+ 
+-/* ---- Close, shared by every node and the graph ---- */
+-static HRESULT WINAPI closable_Close( void *iface ) { return S_OK; }
+-static const void *const closable_vtbl[] = { OBJ_HEAD, closable_Close };
++/* ---- IClosable: the node leaves its graph ---- */
++
++static HRESULT WINAPI nclosable_Close( void *iface )
++{
++    struct node *node = NODE_FROM( iface, closable_vtbl );
++
++    TRACE( "node %p.\n", node );
++    node_detach( node );
++    return S_OK;
++}
++static const void *const node_closable_vtbl[] = { NODE_HEAD( nclosable ), nclosable_Close };
+ 
+ /* ---- IAudioNode ---- */
+-static HRESULT WINAPI node_get_EffectDefinitions( void *iface, void **value ) { *value = NULL; return S_OK; }
+-static HRESULT WINAPI node_put_OutgoingGain( void *iface, double value ) { ((struct idx_iface *)iface)->owner->gain = value; return S_OK; }
+-static HRESULT WINAPI node_get_OutgoingGain( void *iface, double *value ) { *value = ((struct idx_iface *)iface)->owner->gain; return S_OK; }
+-static HRESULT encoding_create( void **value );
+-static HRESULT WINAPI node_get_EncodingProperties( void *iface, void **value ) { return encoding_create( value ); }
+-static HRESULT WINAPI node_get_ConsumeInput( void *iface, boolean *value ) { *value = ((struct idx_iface *)iface)->owner->consume; return S_OK; }
+-static HRESULT WINAPI node_put_ConsumeInput( void *iface, boolean value ) { ((struct idx_iface *)iface)->owner->consume = value; return S_OK; }
+-static HRESULT WINAPI node_Start( void *iface ) { return S_OK; }
+-static HRESULT WINAPI node_Stop( void *iface ) { return S_OK; }
+-static HRESULT WINAPI node_Reset( void *iface ) { return S_OK; }
+-static HRESULT WINAPI node_effect( void *iface, void *definition ) { return S_OK; }
+-static const void *const node_vtbl[] =
++
++static HRESULT effects_create( IInspectable **out );
++
++static HRESULT WINAPI nnode_get_EffectDefinitions( void *iface, IInspectable **value )
++{
++    struct node *node = NODE_FROM( iface, node_vtbl );
++    IInspectable *effects;
++    HRESULT hr;
++
++    if (!node->effects)
++    {
++        if (FAILED(hr = effects_create( &effects ))) return hr;
++        if (InterlockedCompareExchangePointer( (void **)&node->effects, effects, NULL )) IInspectable_Release( effects );
++    }
++    *value = node->effects;
++    IInspectable_AddRef( *value );
++    return S_OK;
++}
++static HRESULT WINAPI nnode_put_OutgoingGain( void *iface, double value ) { NODE_FROM( iface, node_vtbl )->gain = value; return S_OK; }
++static HRESULT WINAPI nnode_get_OutgoingGain( void *iface, double *value ) { *value = NODE_FROM( iface, node_vtbl )->gain; return S_OK; }
++static HRESULT WINAPI nnode_get_EncodingProperties( void *iface, void **value )
++{
++    struct node *node = NODE_FROM( iface, node_vtbl );
++    HRESULT hr = encoding_create( node->rate, node->channels, value );
++    if (SUCCEEDED(hr) && !node->is_float)
++    {
++        struct simple *impl = simple_from( *value );
++        impl->is_float = FALSE;
++        impl->bits = node->bits;
++    }
++    return hr;
++}
++static HRESULT WINAPI nnode_get_ConsumeInput( void *iface, boolean *value ) { *value = NODE_FROM( iface, node_vtbl )->consume; return S_OK; }
++static HRESULT WINAPI nnode_put_ConsumeInput( void *iface, boolean value ) { NODE_FROM( iface, node_vtbl )->consume = value; return S_OK; }
++
++static void node_start( struct node *node, BOOL start )
++{
++    EnterCriticalSection( &audio_cs );
++    node->started = start;
++    if (node->client && node->capturing != start)
++    {
++        if (start) IAudioClient_Start( node->client );
++        else IAudioClient_Stop( node->client );
++        node->capturing = start;
++    }
++    LeaveCriticalSection( &audio_cs );
++}
++static HRESULT WINAPI nnode_Start( void *iface ) { node_start( NODE_FROM( iface, node_vtbl ), TRUE ); return S_OK; }
++static HRESULT WINAPI nnode_Stop( void *iface ) { node_start( NODE_FROM( iface, node_vtbl ), FALSE ); return S_OK; }
++
++static void file_seek( struct node *node, INT64 time );
++static void frames_discard( struct node *node );
++
++static void node_reset( struct node *node )
+ {
+-    OBJ_HEAD, node_get_EffectDefinitions, node_put_OutgoingGain, node_get_OutgoingGain, node_get_EncodingProperties,
+-    node_get_ConsumeInput, node_put_ConsumeInput, node_Start, node_Stop, node_Reset, node_effect, node_effect,
++    EnterCriticalSection( &audio_cs );
++    switch (node->kind)
++    {
++    case NODE_FILE_IN: file_seek( node, node->has_start ? node->start_time : 0 ); break;
++    case NODE_FRAME_IN: frames_discard( node ); break;
++    case NODE_FRAME_OUT: case NODE_FILE_OUT: if (node->kind == NODE_FRAME_OUT) fifo_reset( &node->collected, 0 ); break;
++    case NODE_DEVICE_IN: fifo_reset( &node->fifo, 0 ); node->pos = 0; break;
++    default: break;
++    }
++    LeaveCriticalSection( &audio_cs );
++}
++static HRESULT WINAPI nnode_Reset( void *iface ) { node_reset( NODE_FROM( iface, node_vtbl ) ); return S_OK; }
++static HRESULT WINAPI nnode_effect( void *iface, void *definition ) { return S_OK; }
++static const void *const node_node_vtbl[] =
++{
++    NODE_HEAD( nnode ), nnode_get_EffectDefinitions, nnode_put_OutgoingGain, nnode_get_OutgoingGain,
++    nnode_get_EncodingProperties, nnode_get_ConsumeInput, nnode_put_ConsumeInput, nnode_Start, nnode_Stop, nnode_Reset,
++    nnode_effect /* DisableEffectsByDefinition */, nnode_effect /* EnableEffectsByDefinition */,
+ };
+ 
++/* ---- IAudioGraphConnection ---- */
++static HRESULT WINAPI connection_get_Destination( void *iface, void **value )
++{
++    return node_query( simple_from( iface )->dest, &IID_IAudioNode, value );
++}
++static HRESULT WINAPI connection_put_Gain( void *iface, double value )
++{
++    struct simple *impl = simple_from( iface );
++    UINT32 i;
++
++    EnterCriticalSection( &audio_cs );
++    for (i = 0; i < impl->src->out_count; i++)
++        if (impl->src->out[i].dest == impl->dest) impl->src->out[i].gain = value;
++    LeaveCriticalSection( &audio_cs );
++    return S_OK;
++}
++static HRESULT WINAPI connection_get_Gain( void *iface, double *value )
++{
++    struct simple *impl = simple_from( iface );
++    UINT32 i;
++
++    *value = 1.0;
++    EnterCriticalSection( &audio_cs );
++    for (i = 0; i < impl->src->out_count; i++)
++        if (impl->src->out[i].dest == impl->dest) *value = impl->src->out[i].gain;
++    LeaveCriticalSection( &audio_cs );
++    return S_OK;
++}
++static const void *const connection_vtbl[] = { SIMPLE_HEAD, connection_get_Destination, connection_put_Gain, connection_get_Gain };
++
+ /* ---- IAudioInputNode ---- */
+-static HRESULT WINAPI input_get_OutgoingConnections( void *iface, void **value ) { *value = NULL; return S_OK; }
+-static HRESULT WINAPI input_Add( void *iface, void *destination ) { return S_OK; }
+-static HRESULT WINAPI input_AddWithGain( void *iface, void *destination, double gain ) { return S_OK; }
+-static HRESULT WINAPI input_Remove( void *iface, void *destination ) { return S_OK; }
+-static const void *const input_vtbl[] = { OBJ_HEAD, input_get_OutgoingConnections, input_Add, input_AddWithGain, input_Remove };
+-
+-/* ---- IAudioFileInputNode ---- */
+-static HRESULT WINAPI file_put_PlaybackSpeedFactor( void *iface, double value ) { ((struct idx_iface *)iface)->owner->speed = value; return S_OK; }
+-static HRESULT WINAPI file_get_PlaybackSpeedFactor( void *iface, double *value ) { *value = ((struct idx_iface *)iface)->owner->speed; return S_OK; }
+-static HRESULT WINAPI file_get_Position( void *iface, INT64 *value ) { *value = 0; return S_OK; }
+-static HRESULT WINAPI file_Seek( void *iface, INT64 position ) { return S_OK; }
+-static HRESULT WINAPI file_get_reference( void *iface, void **value ) { *value = NULL; return S_OK; }
+-static HRESULT WINAPI file_put_reference( void *iface, void *value ) { return S_OK; }
+-static HRESULT WINAPI file_get_Duration( void *iface, INT64 *value ) { *value = 0; return S_OK; }
+-static HRESULT WINAPI file_get_SourceFile( void *iface, IUnknown **value )
+-{
+-    if ((*value = ((struct idx_iface *)iface)->owner->file)) IUnknown_AddRef( *value );
+-    return S_OK;
+-}
+-static HRESULT WINAPI file_add_FileCompleted( void *iface, void *handler, EventRegistrationToken *token ) { *token = new_token(); return S_OK; }
+-static HRESULT WINAPI file_remove_FileCompleted( void *iface, EventRegistrationToken token ) { return S_OK; }
+-static const void *const file_vtbl[] =
+-{
+-    OBJ_HEAD, file_put_PlaybackSpeedFactor, file_get_PlaybackSpeedFactor, file_get_Position, file_Seek,
+-    file_get_reference, file_put_reference, file_get_reference, file_put_reference, file_get_reference, file_put_reference,
+-    file_get_Duration, file_get_SourceFile, file_add_FileCompleted, file_remove_FileCompleted,
+-};
+-
+-/* ---- IAudioDeviceOutputNode ---- */
+-static HRESULT WINAPI output_get_Device( void *iface, void **value ) { *value = NULL; return S_OK; }
+-static const void *const output_vtbl[] = { OBJ_HEAD, output_get_Device };
++static HRESULT WINAPI ninput_get_OutgoingConnections( void *iface, void **value )
++{
++    struct node *node = NODE_FROM( iface, input_vtbl );
++    IInspectable **items = NULL;
++    struct simple *impl;
++    UINT32 i, count = 0;
++    HRESULT hr = S_OK;
++
++    EnterCriticalSection( &audio_cs );
++    if (node->out_count && !(items = calloc( node->out_count, sizeof(*items) ))) hr = E_OUTOFMEMORY;
++    for (i = 0; SUCCEEDED(hr) && i < node->out_count; i++)
++    {
++        if (!(impl = simple_create( connection_vtbl, &IID_IAudioGraphConnection, NULL, NULL ))) { hr = E_OUTOFMEMORY; break; }
++        InterlockedIncrement( &(impl->src = node)->ref );
++        InterlockedIncrement( &(impl->dest = node->out[i].dest)->ref );
++        items[count++] = (IInspectable *)&impl->vtbl;
++    }
++    LeaveCriticalSection( &audio_cs );
++    if (SUCCEEDED(hr))
++        hr = vector_view_create( &IID_IVectorView_AudioGraphConnection, &IID_IIterable_AudioGraphConnection, items, count, value );
++    for (i = 0; i < count; i++) IInspectable_Release( items[i] );
++    free( items );
++    return hr;
++}
+ 
+-/* ---- the results ---- */
+-static HRESULT WINAPI result_get_Status( void *iface, INT32 *value ) { *value = ((struct idx_iface *)iface)->owner->status; return S_OK; }
+-static HRESULT WINAPI result_get_Object( void *iface, IUnknown **value )
++static HRESULT connect( struct node *node, IUnknown *destination, double gain )
+ {
+-    if ((*value = ((struct idx_iface *)iface)->owner->object)) IUnknown_AddRef( *value );
++    struct node *dest = node_from_unknown( destination );
++    struct connection *out;
++    UINT32 i;
++
++    TRACE( "node %p -> %p, gain %f.\n", node, dest, gain );
++    if (!dest || dest == node) return E_INVALIDARG;
++    EnterCriticalSection( &audio_cs );
++    if (!node->graph || dest->graph != node->graph)
++    {
++        LeaveCriticalSection( &audio_cs );
++        return E_INVALIDARG;
++    }
++    for (i = 0; i < node->out_count; i++) if (node->out[i].dest == dest) break;
++    if (i == node->out_count)
++    {
++        if (!(out = realloc( node->out, (node->out_count + 1) * sizeof(*out) )))
++        {
++            LeaveCriticalSection( &audio_cs );
++            return E_OUTOFMEMORY;
++        }
++        node->out = out;
++        node->out_count++;
++    }
++    node->out[i].dest = dest;
++    node->out[i].gain = gain;
++    LeaveCriticalSection( &audio_cs );
+     return S_OK;
+ }
+-/* implements Windows.Media.Audio.ICreateAudioGraphResult */
+-static const void *const result_vtbl[] = { OBJ_HEAD, result_get_Status, result_get_Object };
+ 
+-/* ---- IAudioGraphSettings ---- */
+-#define SETTING( name, field, type )                                                                                \
+-    static HRESULT WINAPI settings_get_##name( void *iface, type *value ) { *value = ((struct idx_iface *)iface)->owner->field; return S_OK; } \
+-    static HRESULT WINAPI settings_put_##name( void *iface, type value ) { ((struct idx_iface *)iface)->owner->field = value; return S_OK; }
+-SETTING( QuantumSizeSelectionMode, quantum_mode, INT32 )
+-SETTING( DesiredSamplesPerQuantum, samples, INT32 )
+-SETTING( AudioRenderCategory, category, INT32 )
+-SETTING( DesiredRenderDeviceAudioProcessing, processing, INT32 )
+-static HRESULT WINAPI settings_get_object( void *iface, void **value ) { *value = NULL; return S_OK; }
+-static HRESULT WINAPI settings_put_object( void *iface, void *value ) { return S_OK; }
+-static const void *const settings_vtbl[] =
++static void disconnect( struct node *node, struct node *dest )
+ {
+-    OBJ_HEAD, settings_get_object, settings_put_object, settings_get_object, settings_put_object,
+-    settings_get_QuantumSizeSelectionMode, settings_put_QuantumSizeSelectionMode,
+-    settings_get_DesiredSamplesPerQuantum, settings_put_DesiredSamplesPerQuantum,
+-    settings_get_AudioRenderCategory, settings_put_AudioRenderCategory,
+-    settings_get_DesiredRenderDeviceAudioProcessing, settings_put_DesiredRenderDeviceAudioProcessing,
++    UINT32 i;
++
++    for (i = 0; i < node->out_count; i++)
++    {
++        if (node->out[i].dest != dest) continue;
++        memmove( &node->out[i], &node->out[i + 1], (node->out_count - i - 1) * sizeof(*node->out) );
++        node->out_count--;
++        break;
++    }
++}
++
++static HRESULT WINAPI ninput_AddOutgoingConnection( void *iface, IUnknown *destination ) { return connect( NODE_FROM( iface, input_vtbl ), destination, 1.0 ); }
++static HRESULT WINAPI ninput_AddOutgoingConnectionWithGain( void *iface, IUnknown *destination, double gain ) { return connect( NODE_FROM( iface, input_vtbl ), destination, gain ); }
++static HRESULT WINAPI ninput_RemoveOutgoingConnection( void *iface, IUnknown *destination )
++{
++    struct node *dest = node_from_unknown( destination );
++
++    if (!dest) return E_INVALIDARG;
++    EnterCriticalSection( &audio_cs );
++    disconnect( NODE_FROM( iface, input_vtbl ), dest );
++    LeaveCriticalSection( &audio_cs );
++    return S_OK;
++}
++static const void *const node_input_vtbl[] =
++{
++    NODE_HEAD( ninput ), ninput_get_OutgoingConnections, ninput_AddOutgoingConnection, ninput_AddOutgoingConnectionWithGain,
++    ninput_RemoveOutgoingConnection,
+ };
+ 
+-/* ---- construction ---- */
+-static struct object *object_create( enum kind kind )
++/* IAudioInputNode2: no spatial audio emitter */
++static HRESULT WINAPI ninput2_get_Emitter( void *iface, void **value ) { *value = NULL; return S_OK; }
++static const void *const node_input2_vtbl[] = { NODE_HEAD( ninput2 ), ninput2_get_Emitter };
++
++/* ---- AudioFileInputNode ---- */
++
++static INT64 frames_to_time( struct node *node, double frames ) { return (INT64)(frames * 10000000.0 / node->rate); }
++static UINT64 time_to_frames( struct node *node, INT64 time ) { return time <= 0 ? 0 : (UINT64)((double)time * node->rate / 10000000.0); }
++
++static void file_seek( struct node *node, INT64 time )
++{
++    static const GUID time_format;   /* GUID_NULL: 100 ns units */
++    PROPVARIANT position;
++    UINT64 frame = time_to_frames( node, time );
++
++    if (!node->reader) return;
++    position.vt = VT_I8;
++    position.hVal.QuadPart = frames_to_time( node, frame );
++    IMFSourceReader_SetCurrentPosition( node->reader, &time_format, &position );
++    fifo_reset( &node->fifo, frame );
++    node->pos = frame;
++    node->eos = node->done = FALSE;
++    node->fresh = TRUE;
++}
++
++/* decodes until the fifo reaches want, the end of the file or EndTime; returns where what the node may play ends */
++static UINT64 file_fill( struct node *node, UINT64 want )
++{
++    UINT64 end_frame = node->has_end ? time_to_frames( node, node->end_time ) : ~(UINT64)0;
++    IMFMediaBuffer *buffer;
++    IMFSample *sample;
++    DWORD flags, length;
++    UINT32 frames, skip, tries = 0;
++    LONGLONG time;
++    BYTE *data;
++    UINT64 first;
++
++    while (node->reader && !node->eos && fifo_end( &node->fifo ) < want && fifo_end( &node->fifo ) < end_frame && tries++ < 64)
++    {
++        sample = NULL;
++        if (FAILED(IMFSourceReader_ReadSample( node->reader, MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, NULL, &flags,
++                                               &time, &sample )) || (flags & (MF_SOURCE_READERF_ENDOFSTREAM | MF_SOURCE_READERF_ERROR)))
++        {
++            if (sample) IMFSample_Release( sample );
++            node->eos = TRUE;
++            break;
++        }
++        if (!sample) continue;
++        if (SUCCEEDED(IMFSample_ConvertToContiguousBuffer( sample, &buffer )))
++        {
++            if (SUCCEEDED(IMFMediaBuffer_Lock( buffer, &data, NULL, &length )))
++            {
++                frames = length / (node->src_channels * node->src_bits / 8);
++                skip = 0;
++                if (node->fresh)   /* the first after a seek: it may start before where the seek went, or after */
++                {
++                    first = time_to_frames( node, time );
++                    if (first < node->fifo.start) skip = min( node->fifo.start - first, frames );
++                    else if (first > node->fifo.start)
++                    {
++                        node->fifo.start = first;
++                        if (node->pos < first) node->pos = first;
++                    }
++                    if (skip < frames) node->fresh = FALSE;
++                }
++                if (frames > skip && fifo_reserve( &node->fifo, frames - skip ))
++                {
++                    to_stereo( data + skip * node->src_channels * (node->src_bits / 8), frames - skip, node->src_channels,
++                               node->src_bits, node->src_float, node->fifo.data + node->fifo.count * 2 );
++                    node->fifo.count += frames - skip;
++                }
++                IMFMediaBuffer_Unlock( buffer );
++            }
++            IMFMediaBuffer_Release( buffer );
++        }
++        IMFSample_Release( sample );
++    }
++    return min( fifo_end( &node->fifo ), end_frame );
++}
++
++/* the file node reached its end (or EndTime): loop, or raise FileCompleted once */
++static BOOL file_wrap( struct node *node, struct pending *pending )
+ {
+-    struct full *f;
+-    int n;
++    if (node->loop_forever || node->loops > 0)
++    {
++        if (!node->loop_forever) node->loops--;
++        file_seek( node, node->has_start ? node->start_time : 0 );
++        return TRUE;
++    }
++    if (!node->done)
++    {
++        node->done = TRUE;
++        TRACE( "node %p: the file has completed.\n", node );
++        pending_add( pending, node, NULL );
++    }
++    return FALSE;
++}
+ 
+-    if (!(f = calloc( 1, sizeof(*f) ))) return NULL;
+-    f->o.ref = 1;
+-    f->o.kind = kind;
+-    f->o.gain = f->o.speed = 1.0;
+-    f->o.consume = TRUE;
+-    for (n = 0; n < N_COUNT; n++) f->ifaces[n].owner = &f->o;
+-    return &f->o;
++/* Media Foundation for the source readers and sink writers, started once for the process */
++static void mf_start(void)
++{
++    static LONG started;
++    if (!InterlockedExchange( &started, 1 )) MFStartup( MF_VERSION, MFSTARTUP_FULL );
+ }
+ 
+-static void set_iface( struct object *o, int n, vtbl_t vtbl, const IID *iid )
++static HRESULT file_open( struct node *node, IStorageFile *file )
+ {
+-    struct full *f = CONTAINING_RECORD( o, struct full, o );
+-    f->ifaces[n].lpVtbl = vtbl;
+-    o->iids[n] = iid;
++    IMFMediaType *type = NULL;
++    IStorageItem *item;
++    HSTRING path = NULL;
++    PROPVARIANT var;
++    GUID subtype;
++    HRESULT hr;
++
++    if (FAILED(hr = IStorageFile_QueryInterface( file, &IID_IStorageItem, (void **)&item ))) return hr;
++    hr = IStorageItem_get_Path( item, &path );
++    IStorageItem_Release( item );
++    if (FAILED(hr)) return hr;
++    TRACE( "node %p, file %s.\n", node, debugstr_w( WindowsGetStringRawBuffer( path, NULL ) ) );
++    mf_start();
++    hr = MFCreateSourceReaderFromURL( WindowsGetStringRawBuffer( path, NULL ), NULL, &node->reader );
++    WindowsDeleteString( path );
++    if (FAILED(hr)) return hr;
++
++    IMFSourceReader_SetStreamSelection( node->reader, MF_SOURCE_READER_ALL_STREAMS, FALSE );
++    IMFSourceReader_SetStreamSelection( node->reader, MF_SOURCE_READER_FIRST_AUDIO_STREAM, TRUE );
++    /* PCM and float (WAV files) as they are; anything else decoded to float, or to 16-bit PCM */
++    if (SUCCEEDED(IMFSourceReader_GetNativeMediaType( node->reader, MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, &type )))
++    {
++        if (SUCCEEDED(IMFMediaType_GetGUID( type, &MF_MT_SUBTYPE, &subtype )) &&
++            (IsEqualGUID( &subtype, &MFAudioFormat_PCM ) || IsEqualGUID( &subtype, &MFAudioFormat_Float )))
++            hr = IMFSourceReader_SetCurrentMediaType( node->reader, MF_SOURCE_READER_FIRST_AUDIO_STREAM, NULL, type );
++        else hr = E_FAIL;
++        IMFMediaType_Release( type );
++        type = NULL;
++    }
++    else hr = E_FAIL;
++    if (FAILED(hr) && SUCCEEDED(hr = MFCreateMediaType( &type )))
++    {
++        IMFMediaType_SetGUID( type, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio );
++        IMFMediaType_SetGUID( type, &MF_MT_SUBTYPE, &MFAudioFormat_Float );
++        if (FAILED(IMFSourceReader_SetCurrentMediaType( node->reader, MF_SOURCE_READER_FIRST_AUDIO_STREAM, NULL, type )))
++        {
++            IMFMediaType_SetGUID( type, &MF_MT_SUBTYPE, &MFAudioFormat_PCM );
++            IMFMediaType_SetUINT32( type, &MF_MT_AUDIO_BITS_PER_SAMPLE, 16 );
++            hr = IMFSourceReader_SetCurrentMediaType( node->reader, MF_SOURCE_READER_FIRST_AUDIO_STREAM, NULL, type );
++        }
++        IMFMediaType_Release( type );
++    }
++    if (SUCCEEDED(hr)) hr = IMFSourceReader_GetCurrentMediaType( node->reader, MF_SOURCE_READER_FIRST_AUDIO_STREAM, &type );
++    if (FAILED(hr)) return hr;
++    IMFMediaType_GetGUID( type, &MF_MT_SUBTYPE, &subtype );
++    node->src_float = IsEqualGUID( &subtype, &MFAudioFormat_Float );
++    if (FAILED(IMFMediaType_GetUINT32( type, &MF_MT_AUDIO_NUM_CHANNELS, &node->src_channels )) || !node->src_channels)
++        node->src_channels = 2;
++    if (FAILED(IMFMediaType_GetUINT32( type, &MF_MT_AUDIO_SAMPLES_PER_SECOND, &node->rate )) || !node->rate)
++        node->rate = 48000;
++    if (FAILED(IMFMediaType_GetUINT32( type, &MF_MT_AUDIO_BITS_PER_SAMPLE, &node->src_bits )) || !node->src_bits)
++        node->src_bits = node->src_float ? 32 : 16;
++    IMFMediaType_Release( type );
++    node->channels = min( node->src_channels, 2 );
++
++    PropVariantInit( &var );
++    if (SUCCEEDED(IMFSourceReader_GetPresentationAttribute( node->reader, MF_SOURCE_READER_MEDIASOURCE, &MF_PD_DURATION, &var )))
++        node->duration = var.uhVal.QuadPart;
++    PropVariantClear( &var );
++    TRACE( "node %p: %u Hz, %u channels, %u bits%s, duration %s.\n", node, node->rate, node->src_channels,
++           node->src_bits, node->src_float ? " float" : "", wine_dbgstr_longlong( node->duration ) );
++    return S_OK;
++}
++
++static HRESULT WINAPI nfile_put_PlaybackSpeedFactor( void *iface, double value )
++{
++    if (value <= 0) return E_INVALIDARG;
++    NODE_FROM( iface, primary )->speed = value;
++    return S_OK;
++}
++static HRESULT WINAPI nfile_get_PlaybackSpeedFactor( void *iface, double *value ) { *value = NODE_FROM( iface, primary )->speed; return S_OK; }
++static HRESULT WINAPI nfile_get_Position( void *iface, TimeSpan *value )
++{
++    struct node *node = NODE_FROM( iface, primary );
++    EnterCriticalSection( &audio_cs );
++    value->Duration = frames_to_time( node, node->pos );
++    LeaveCriticalSection( &audio_cs );
++    return S_OK;
++}
++static HRESULT WINAPI nfile_Seek( void *iface, TimeSpan position )
++{
++    struct node *node = NODE_FROM( iface, primary );
++
++    TRACE( "node %p, position %s.\n", node, wine_dbgstr_longlong( position.Duration ) );
++    if (position.Duration < 0 || (node->duration && position.Duration > node->duration)) return E_INVALIDARG;
++    EnterCriticalSection( &audio_cs );
++    file_seek( node, position.Duration );
++    LeaveCriticalSection( &audio_cs );
++    return S_OK;
++}
++static HRESULT WINAPI nfile_get_StartTime( void *iface, IReference_TimeSpan **value )
++{
++    struct node *node = NODE_FROM( iface, primary );
++    *value = NULL;
++    return node->has_start ? box_timespan( node->start_time, value ) : S_OK;
++}
++static HRESULT WINAPI nfile_put_StartTime( void *iface, IReference_TimeSpan *value )
++{
++    struct node *node = NODE_FROM( iface, primary );
++    TimeSpan span = {0};
++
++    if (value && FAILED(IReference_TimeSpan_get_Value( value, &span ))) return E_INVALIDARG;
++    EnterCriticalSection( &audio_cs );
++    node->has_start = !!value;
++    node->start_time = span.Duration;
++    if (value && frames_to_time( node, node->pos ) < span.Duration) file_seek( node, span.Duration );
++    LeaveCriticalSection( &audio_cs );
++    return S_OK;
++}
++static HRESULT WINAPI nfile_get_EndTime( void *iface, IReference_TimeSpan **value )
++{
++    struct node *node = NODE_FROM( iface, primary );
++    *value = NULL;
++    return node->has_end ? box_timespan( node->end_time, value ) : S_OK;
++}
++static HRESULT WINAPI nfile_put_EndTime( void *iface, IReference_TimeSpan *value )
++{
++    struct node *node = NODE_FROM( iface, primary );
++    TimeSpan span = {0};
++
++    if (value && FAILED(IReference_TimeSpan_get_Value( value, &span ))) return E_INVALIDARG;
++    EnterCriticalSection( &audio_cs );
++    node->has_end = !!value;
++    node->end_time = span.Duration;
++    LeaveCriticalSection( &audio_cs );
++    return S_OK;
++}
++/* LoopCount: 0 plays the file once, null loops for ever */
++static HRESULT WINAPI nfile_get_LoopCount( void *iface, IReference_INT32 **value )
++{
++    struct node *node = NODE_FROM( iface, primary );
++    *value = NULL;
++    return node->loop_forever ? S_OK : box_int32( node->loops, value );
++}
++static HRESULT WINAPI nfile_put_LoopCount( void *iface, IReference_INT32 *value )
++{
++    struct node *node = NODE_FROM( iface, primary );
++    INT32 loops = 0;
++
++    if (value && FAILED(IReference_INT32_get_Value( value, &loops ))) return E_INVALIDARG;
++    EnterCriticalSection( &audio_cs );
++    node->loop_forever = !value;
++    node->loops = max( loops, 0 );
++    LeaveCriticalSection( &audio_cs );
++    return S_OK;
+ }
++static HRESULT WINAPI nfile_get_Duration( void *iface, TimeSpan *value ) { value->Duration = NODE_FROM( iface, primary )->duration; return S_OK; }
++static HRESULT WINAPI nfile_get_SourceFile( void *iface, IStorageFile **value )
++{
++    if ((*value = NODE_FROM( iface, primary )->file)) IStorageFile_AddRef( *value );
++    return S_OK;
++}
++static HRESULT WINAPI nfile_add_FileCompleted( void *iface, void *handler, EventRegistrationToken *token )
++{
++    return handlers_add( &NODE_FROM( iface, primary )->completed, handler, token );
++}
++static HRESULT WINAPI nfile_remove_FileCompleted( void *iface, EventRegistrationToken token )
++{
++    return handlers_remove( &NODE_FROM( iface, primary )->completed, token );
++}
++static const void *const node_file_vtbl[] =
++{
++    NODE_HEAD( nprimary ), nfile_put_PlaybackSpeedFactor, nfile_get_PlaybackSpeedFactor, nfile_get_Position, nfile_Seek,
++    nfile_get_StartTime, nfile_put_StartTime, nfile_get_EndTime, nfile_put_EndTime, nfile_get_LoopCount, nfile_put_LoopCount,
++    nfile_get_Duration, nfile_get_SourceFile, nfile_add_FileCompleted, nfile_remove_FileCompleted,
++};
+ 
+-static struct object *node_create( enum kind kind, IUnknown *file )
++/* ---- AudioFrameInputNode ---- */
++
++static void frames_discard( struct node *node )
+ {
+-    struct object *o = object_create( kind );
++    UINT32 i;
++
++    for (i = 0; i < node->frame_count; i++) IAudioFrame_Release( node->frames[i].frame );
++    node->frame_count = 0;
++    fifo_reset( &node->fifo, fifo_end( &node->fifo ) );
++    node->pos = node->fifo.start;
++}
+ 
+-    if (!o) return NULL;
+-    if (kind == K_FILE_NODE)
++/* raises AudioFrameCompleted for the frames played to their end */
++static void frames_played( struct node *node, struct pending *pending )
++{
++    UINT32 i, done = 0;
++
++    for (i = 0; i < node->frame_count && node->frames[i].end <= (UINT64)node->pos; i++)
+     {
+-        set_iface( o, N_PRIMARY, file_vtbl, &IID_IAudioFileInputNode );
+-        set_iface( o, N_INPUT, input_vtbl, &IID_IAudioInputNode );
+-        if ((o->file = file)) IUnknown_AddRef( file );
++        if (handlers_any( &node->completed )) pending_add( pending, node, node->frames[i].frame );
++        else IAudioFrame_Release( node->frames[i].frame );
++        done++;
+     }
+-    else set_iface( o, N_PRIMARY, output_vtbl, &IID_IAudioDeviceOutputNode );
+-    set_iface( o, N_NODE, node_vtbl, &IID_IAudioNode );
+-    set_iface( o, N_CLOSABLE, closable_vtbl, &IID_IClosable );
+-    return o;
++    if (!done) return;
++    memmove( node->frames, node->frames + done, (node->frame_count - done) * sizeof(*node->frames) );
++    node->frame_count -= done;
+ }
+ 
+-static HRESULT result_create( enum kind kind, INT32 status, struct object *obj, const IID *iid, void **out )
++static HRESULT WINAPI nframein_AddFrame( void *iface, IAudioFrame *frame )
+ {
+-    struct object *o = object_create( kind );
++    struct node *node = NODE_FROM( iface, primary );
++    UINT32 frames, size = node->channels * node->bits / 8;
++    struct frame_access access;
++    struct queued_frame *items;
++    HRESULT hr;
+ 
+-    if (!o) return E_OUTOFMEMORY;
+-    set_iface( o, N_PRIMARY, result_vtbl, iid );
+-    o->status = status;
+-    if (obj) { o->object = (IUnknown *)iface_at( obj, N_PRIMARY ); IUnknown_AddRef( o->object ); }
+-    *out = iface_at( o, N_PRIMARY );
++    if (!frame) return E_INVALIDARG;
++    if (FAILED(hr = frame_lock( frame, AudioBufferAccessMode_Read, &access ))) return hr;
++    frames = access.length / size;
++    EnterCriticalSection( &audio_cs );
++    if (node->frame_count == node->frame_size)
++    {
++        UINT32 count = node->frame_size ? node->frame_size * 2 : 16;
++        if (!(items = realloc( node->frames, count * sizeof(*items) ))) hr = E_OUTOFMEMORY;
++        else
++        {
++            node->frames = items;
++            node->frame_size = count;
++        }
++    }
++    if (SUCCEEDED(hr) && fifo_reserve( &node->fifo, frames ))
++    {
++        to_stereo( access.data, frames, node->channels, node->bits, node->is_float, node->fifo.data + node->fifo.count * 2 );
++        node->fifo.count += frames;
++        node->frames[node->frame_count].frame = frame;
++    IAudioFrame_AddRef( node->frames[node->frame_count].frame );
++        node->frames[node->frame_count].end = fifo_end( &node->fifo );
++        node->frame_count++;
++    }
++    LeaveCriticalSection( &audio_cs );
++    frame_unlock( &access );
++    return hr;
++}
++static HRESULT WINAPI nframein_DiscardQueuedFrames( void *iface )
++{
++    EnterCriticalSection( &audio_cs );
++    frames_discard( NODE_FROM( iface, primary ) );
++    LeaveCriticalSection( &audio_cs );
+     return S_OK;
+ }
++static HRESULT WINAPI nframein_get_QueuedSampleCount( void *iface, UINT64 *value )
++{
++    struct node *node = NODE_FROM( iface, primary );
++    EnterCriticalSection( &audio_cs );
++    *value = fifo_end( &node->fifo ) - min( (UINT64)node->pos, fifo_end( &node->fifo ) );
++    LeaveCriticalSection( &audio_cs );
++    return S_OK;
++}
++static HRESULT WINAPI nframein_add_AudioFrameCompleted( void *iface, void *handler, EventRegistrationToken *token )
++{
++    return handlers_add( &NODE_FROM( iface, primary )->completed, handler, token );
++}
++static HRESULT WINAPI nframein_remove_AudioFrameCompleted( void *iface, EventRegistrationToken token )
++{
++    return handlers_remove( &NODE_FROM( iface, primary )->completed, token );
++}
++static HRESULT WINAPI nframein_add_QuantumStarted( void *iface, void *handler, EventRegistrationToken *token )
++{
++    return handlers_add( &NODE_FROM( iface, primary )->quantum, handler, token );
++}
++static HRESULT WINAPI nframein_remove_QuantumStarted( void *iface, EventRegistrationToken token )
++{
++    return handlers_remove( &NODE_FROM( iface, primary )->quantum, token );
++}
++static const void *const node_frame_in_vtbl[] =
++{
++    NODE_HEAD( nprimary ), nfile_put_PlaybackSpeedFactor, nfile_get_PlaybackSpeedFactor, nframein_AddFrame,
++    nframein_DiscardQueuedFrames, nframein_get_QueuedSampleCount, nframein_add_AudioFrameCompleted,
++    nframein_remove_AudioFrameCompleted, nframein_add_QuantumStarted, nframein_remove_QuantumStarted,
++};
+ 
+-/* ---- AudioEncodingProperties: the format the graph and its nodes mix in, 48 kHz stereo float. Windows always has one,
+- * and Minecraft 1.21 reads it without checking for NULL. ---- */
+-static HRESULT WINAPI media_get_Properties( void *iface, void **value ) { FIXME( "iface %p stub!\n", iface ); *value = NULL; return E_NOTIMPL; }
+-static HRESULT WINAPI media_get_Type( void *iface, HSTRING *value ) { return WindowsCreateString( L"Audio", 5, value ); }
+-static HRESULT WINAPI media_put_Subtype( void *iface, HSTRING value ) { return S_OK; }
+-static HRESULT WINAPI media_get_Subtype( void *iface, HSTRING *value ) { return WindowsCreateString( L"Float", 5, value ); }
+-static const void *const media_vtbl[] = { OBJ_HEAD, media_get_Properties, media_get_Type, media_put_Subtype, media_get_Subtype };
++/* ---- AudioFrameOutputNode ---- */
++static HRESULT WINAPI nframeout_GetFrame( void *iface, IAudioFrame **value )
++{
++    struct node *node = NODE_FROM( iface, primary );
++    HRESULT hr;
+ 
+-static HRESULT WINAPI encoding_put( void *iface, UINT32 value ) { return S_OK; }
+-static HRESULT WINAPI encoding_get_Bitrate( void *iface, UINT32 *value ) { *value = 48000 * 2 * 32; return S_OK; }
+-static HRESULT WINAPI encoding_get_ChannelCount( void *iface, UINT32 *value ) { *value = 2; return S_OK; }
+-static HRESULT WINAPI encoding_get_SampleRate( void *iface, UINT32 *value ) { *value = 48000; return S_OK; }
+-static HRESULT WINAPI encoding_get_BitsPerSample( void *iface, UINT32 *value ) { *value = 32; return S_OK; }
+-static const void *const encoding_vtbl[] =
++    EnterCriticalSection( &audio_cs );
++    hr = frame_make( node->collected.data, node->collected.count, node->channels, value );
++    fifo_reset( &node->collected, 0 );
++    LeaveCriticalSection( &audio_cs );
++    return hr;
++}
++static const void *const node_frame_out_vtbl[] = { NODE_HEAD( nprimary ), nframeout_GetFrame };
++
++/* ---- AudioDeviceOutputNode, AudioDeviceInputNode ---- */
++static HRESULT WINAPI ndevice_get_Device( void *iface, void **value ) { *value = NULL; return S_OK; }
++static const void *const node_device_vtbl[] = { NODE_HEAD( nprimary ), ndevice_get_Device };
++
++/* ---- AudioSubmixNode: its primary interface is IAudioInputNode ---- */
++
++/* ---- AudioFileOutputNode ---- */
++
++static void write_le( BYTE *p, UINT32 value, UINT32 size ) { while (size--) { *p++ = value; value >>= 8; } }
++
++static INT16 to_int16( float v )
++{
++    if (v >= 1.0f) return 32767;
++    if (v <= -1.0f) return -32768;
++    return (INT16)lrintf( v * 32767.0f );
++}
++
++/* 16-bit PCM WAV, as Windows writes by default */
++static HRESULT write_wav( HANDLE file, const float *data, UINT32 frames, UINT32 rate, UINT32 channels )
++{
++    UINT32 i, bytes = frames * channels * 2;
++    DWORD written;
++    BYTE header[44];
++    INT16 *pcm;
++    BOOL ok;
++
++    memcpy( header, "RIFF", 4 );
++    write_le( header + 4, 36 + bytes, 4 );
++    memcpy( header + 8, "WAVEfmt ", 8 );
++    write_le( header + 16, 16, 4 );
++    write_le( header + 20, 1, 2 );
++    write_le( header + 22, channels, 2 );
++    write_le( header + 24, rate, 4 );
++    write_le( header + 28, rate * channels * 2, 4 );
++    write_le( header + 32, channels * 2, 2 );
++    write_le( header + 34, 16, 2 );
++    memcpy( header + 36, "data", 4 );
++    write_le( header + 40, bytes, 4 );
++    if (!(pcm = malloc( max( bytes, 1 ) ))) return E_OUTOFMEMORY;
++    for (i = 0; i < frames; i++)
++    {
++        if (channels == 1) pcm[i] = to_int16( (data[2 * i] + data[2 * i + 1]) / 2 );
++        else
++        {
++            pcm[2 * i] = to_int16( data[2 * i] );
++            pcm[2 * i + 1] = to_int16( data[2 * i + 1] );
++        }
++    }
++    ok = WriteFile( file, header, sizeof(header), &written, NULL ) && WriteFile( file, pcm, bytes, &written, NULL );
++    free( pcm );
++    return ok ? S_OK : HRESULT_FROM_WIN32( GetLastError() );
++}
++
++/* AAC in MP4 (.m4a, .mp4), MP3, WMA: through a sink writer and the encoders there are */
++static HRESULT write_encoded( const WCHAR *path, const GUID *format, const float *data, UINT32 frames, UINT32 rate )
++{
++    IMFMediaType *in = NULL, *out = NULL;
++    IMFSinkWriter *writer = NULL;
++    IMFMediaBuffer *buffer;
++    IMFSample *sample;
++    UINT32 i, done, count;
++    DWORD stream;
++    INT16 *pcm;
++    HRESULT hr;
++
++    mf_start();
++    if (FAILED(hr = MFCreateSinkWriterFromURL( path, NULL, NULL, &writer ))) return hr;
++    if (SUCCEEDED(hr = MFCreateMediaType( &out )))
++    {
++        IMFMediaType_SetGUID( out, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio );
++        IMFMediaType_SetGUID( out, &MF_MT_SUBTYPE, format );
++        IMFMediaType_SetUINT32( out, &MF_MT_AUDIO_SAMPLES_PER_SECOND, rate );
++        IMFMediaType_SetUINT32( out, &MF_MT_AUDIO_NUM_CHANNELS, 2 );
++        IMFMediaType_SetUINT32( out, &MF_MT_AUDIO_BITS_PER_SAMPLE, 16 );
++        IMFMediaType_SetUINT32( out, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24000 );
++        hr = IMFSinkWriter_AddStream( writer, out, &stream );
++    }
++    if (SUCCEEDED(hr) && SUCCEEDED(hr = MFCreateMediaType( &in )))
++    {
++        IMFMediaType_SetGUID( in, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio );
++        IMFMediaType_SetGUID( in, &MF_MT_SUBTYPE, &MFAudioFormat_PCM );
++        IMFMediaType_SetUINT32( in, &MF_MT_AUDIO_SAMPLES_PER_SECOND, rate );
++        IMFMediaType_SetUINT32( in, &MF_MT_AUDIO_NUM_CHANNELS, 2 );
++        IMFMediaType_SetUINT32( in, &MF_MT_AUDIO_BITS_PER_SAMPLE, 16 );
++        IMFMediaType_SetUINT32( in, &MF_MT_AUDIO_BLOCK_ALIGNMENT, 4 );
++        IMFMediaType_SetUINT32( in, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, rate * 4 );
++        hr = IMFSinkWriter_SetInputMediaType( writer, stream, in, NULL );
++    }
++    if (SUCCEEDED(hr)) hr = IMFSinkWriter_BeginWriting( writer );
++    for (done = 0; SUCCEEDED(hr) && done < frames; done += count)
++    {
++        count = min( frames - done, 4096 );
++        if (FAILED(hr = MFCreateMemoryBuffer( count * 4, &buffer ))) break;
++        if (SUCCEEDED(hr = IMFMediaBuffer_Lock( buffer, (BYTE **)&pcm, NULL, NULL )))
++        {
++            for (i = 0; i < count * 2; i++) pcm[i] = to_int16( data[done * 2 + i] );
++            IMFMediaBuffer_Unlock( buffer );
++            IMFMediaBuffer_SetCurrentLength( buffer, count * 4 );
++        }
++        if (SUCCEEDED(hr) && SUCCEEDED(hr = MFCreateSample( &sample )))
++        {
++            IMFSample_AddBuffer( sample, buffer );
++            IMFSample_SetSampleTime( sample, (LONGLONG)done * 10000000 / rate );
++            IMFSample_SetSampleDuration( sample, (LONGLONG)count * 10000000 / rate );
++            hr = IMFSinkWriter_WriteSample( writer, stream, sample );
++            IMFSample_Release( sample );
++        }
++        IMFMediaBuffer_Release( buffer );
++    }
++    if (SUCCEEDED(hr)) hr = IMFSinkWriter_Finalize( writer );
++    if (in) IMFMediaType_Release( in );
++    if (out) IMFMediaType_Release( out );
++    IMFSinkWriter_Release( writer );
++    return hr;
++}
++
++static HRESULT WINAPI nfileout_get_File( void *iface, IStorageFile **value )
++{
++    if ((*value = NODE_FROM( iface, primary )->file)) IStorageFile_AddRef( *value );
++    return S_OK;
++}
++static HRESULT WINAPI nfileout_get_FileEncodingProfile( void *iface, IInspectable **value )
++{
++    if ((*value = NODE_FROM( iface, primary )->profile)) IInspectable_AddRef( *value );
++    return S_OK;
++}
++static HRESULT WINAPI nfileout_FinalizeAsync( void *iface, void **value )
++{
++    struct node *node = NODE_FROM( iface, primary );
++    INT32 reason = 0;   /* TranscodeFailureReason_None */
++    const WCHAR *path, *ext;
++    const GUID *format = NULL;
++    IStorageItem *item;
++    HSTRING name = NULL;
++    HANDLE file;
++    HRESULT hr;
++
++    TRACE( "node %p.\n", node );
++    if (FAILED(hr = IStorageFile_QueryInterface( node->file, &IID_IStorageItem, (void **)&item ))) return hr;
++    hr = IStorageItem_get_Path( item, &name );
++    IStorageItem_Release( item );
++    if (FAILED(hr)) return hr;
++    path = WindowsGetStringRawBuffer( name, NULL );
++    ext = wcsrchr( path, '.' );
++    if (ext && (!wcsicmp( ext, L".m4a" ) || !wcsicmp( ext, L".mp4" ) || !wcsicmp( ext, L".aac" ))) format = &MFAudioFormat_AAC;
++    else if (ext && !wcsicmp( ext, L".mp3" )) format = &MFAudioFormat_MP3;
++    else if (ext && !wcsicmp( ext, L".wma" )) format = &MFAudioFormat_WMAudioV8;
++
++    EnterCriticalSection( &audio_cs );
++    node->started = FALSE;
++    if (format == &MFAudioFormat_AAC)
++    {
++        UINT32 i, rate = node->graph ? node->graph->rate : 48000;
++        INT16 *pcm = malloc( max( node->collected.count, 1 ) * 2 * sizeof(INT16) );
++
++        for (i = 0; pcm && i < node->collected.count * 2; i++) pcm[i] = to_int16( node->collected.data[i] );
++        if (!pcm || FAILED(hr = write_m4a( path, pcm, node->collected.count, rate, 2 )))
++        {
++            WARN( "node %p: AAC at %u Hz: %#lx.\n", node, rate, hr );
++            reason = 3;   /* TranscodeFailureReason_CodecNotFound */
++        }
++        free( pcm );
++    }
++    else if (format)
++    {
++        if (FAILED(hr = write_encoded( path, format, node->collected.data, node->collected.count, node->graph ? node->graph->rate : 48000 )))
++        {
++            WARN( "node %p: no encoder for %s, %#lx.\n", node, debugstr_w(ext), hr );
++            reason = 3;   /* TranscodeFailureReason_CodecNotFound */
++        }
++    }
++    else if ((file = CreateFileW( path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL )) != INVALID_HANDLE_VALUE)
++    {
++        if (FAILED(write_wav( file, node->collected.data, node->collected.count, node->graph ? node->graph->rate : 48000,
++                              node->channels ))) reason = 1;
++        CloseHandle( file );
++    }
++    else reason = 1;   /* TranscodeFailureReason_Unknown */
++    TRACE( "node %p: %u frames to %s, reason %d.\n", node, node->collected.count, debugstr_w(path), reason );
++    fifo_reset( &node->collected, 0 );
++    LeaveCriticalSection( &audio_cs );
++    WindowsDeleteString( name );
++    return done_value_create( &ag_IID_IAsyncOperation_TranscodeFailureReason, S_OK, reason, value );
++}
++static const void *const node_file_out_vtbl[] =
+ {
+-    OBJ_HEAD, encoding_put, encoding_get_Bitrate, encoding_put, encoding_get_ChannelCount,
+-    encoding_put, encoding_get_SampleRate, encoding_put, encoding_get_BitsPerSample,
++    NODE_HEAD( nprimary ), nfileout_get_File, nfileout_get_FileEncodingProfile, nfileout_FinalizeAsync,
+ };
+ 
+-static HRESULT encoding_create( void **value )
++/* ---- the graph's nodes ---- */
++
++static struct node *node_create( struct graph *graph, enum node_kind kind )
+ {
+-    struct object *o = object_create( K_ENCODING );
++    static const struct { vtbl_t vtbl; const IID *iid; } kinds[] =
++    {
++        [NODE_DEVICE_OUT] = { node_device_vtbl, &IID_IAudioDeviceOutputNode },
++        [NODE_FILE_IN] = { node_file_vtbl, &IID_IAudioFileInputNode },
++        [NODE_FRAME_IN] = { node_frame_in_vtbl, &IID_IAudioFrameInputNode },
++        [NODE_FRAME_OUT] = { node_frame_out_vtbl, &IID_IAudioFrameOutputNode },
++        [NODE_SUBMIX] = { NULL, &IID_IAudioInputNode },   /* node_iface() */
++        [NODE_DEVICE_IN] = { node_device_vtbl, &IID_IAudioDeviceInputNode },
++        [NODE_FILE_OUT] = { node_file_out_vtbl, &IID_IAudioFileOutputNode },
++    };
++    struct node *node;
+ 
+-    *value = NULL;
+-    if (!o) return E_OUTOFMEMORY;
+-    set_iface( o, N_PRIMARY, encoding_vtbl, &IID_IAudioEncodingProperties );
+-    set_iface( o, N_INPUT, media_vtbl, &IID_IMediaEncodingProperties );
+-    *value = iface_at( o, N_PRIMARY );
++    if (!(node = calloc( 1, sizeof(*node) ))) return NULL;
++    if (!(node->buf = calloc( graph->quantum * 2, sizeof(float) )))
++    {
++        free( node );
++        return NULL;
++    }
++    node->primary = kinds[kind].vtbl;
++    node->iid = kinds[kind].iid;
++    node->node_vtbl = node_node_vtbl;
++    node->input_vtbl = node_input_vtbl;
++    node->input2_vtbl = node_input2_vtbl;
++    node->closable_vtbl = node_closable_vtbl;
++    node->ref = 1;
++    node->kind = kind;
++    node->started = node->consume = TRUE;   /* nodes play as soon as the graph does */
++    node->gain = node->speed = 1.0;
++    node->rate = graph->rate;
++    node->channels = 2;
++    node->bits = 32;
++    node->is_float = TRUE;
++    return node;
++}
++
++/* the graph keeps a reference to each of its nodes */
++static HRESULT graph_add_node( struct graph *graph, struct node *node )
++{
++    struct node **nodes;
++    HRESULT hr = S_OK;
++
++    EnterCriticalSection( &audio_cs );
++    if (graph->node_count == graph->node_size)
++    {
++        UINT32 size = graph->node_size ? graph->node_size * 2 : 8;
++        if (!(nodes = realloc( graph->nodes, size * sizeof(*nodes) ))) hr = E_OUTOFMEMORY;
++        else
++        {
++            graph->nodes = nodes;
++            graph->node_size = size;
++        }
++    }
++    if (SUCCEEDED(hr))
++    {
++        InterlockedIncrement( &node->ref );
++        node->graph = graph;
++        graph->nodes[graph->node_count++] = node;
++    }
++    LeaveCriticalSection( &audio_cs );
++    TRACE( "graph %p: node %p, kind %u, %u Hz.\n", graph, node, node->kind, node->rate );
++    return hr;
++}
++
++/* the node leaves its graph: nothing connects to it any more */
++static void node_detach( struct node *node )
++{
++    struct graph *graph;
++    UINT32 i;
++
++    EnterCriticalSection( &audio_cs );
++    if (!(graph = node->graph))
++    {
++        LeaveCriticalSection( &audio_cs );
++        return;
++    }
++    node->graph = NULL;
++    node->out_count = 0;
++    for (i = 0; i < graph->node_count; i++) disconnect( graph->nodes[i], node );
++    for (i = 0; i < graph->node_count; i++)
++    {
++        if (graph->nodes[i] != node) continue;
++        memmove( &graph->nodes[i], &graph->nodes[i + 1], (graph->node_count - i - 1) * sizeof(*graph->nodes) );
++        graph->node_count--;
++        break;
++    }
++    LeaveCriticalSection( &audio_cs );
++    node_release( node );
++}
++
++/* ---- mixing a quantum ---- */
++
++static float *node_render( struct graph *graph, struct node *node, UINT64 generation, struct pending *pending );
++
++/* adds up what the input nodes connected to dest play */
++static void mix_inputs( struct graph *graph, struct node *dest, float *mix, UINT64 generation, struct pending *pending )
++{
++    UINT32 i, j, k, n = graph->quantum * 2;
++    struct node *src;
++    float *buf, gain;
++
++    memset( mix, 0, n * sizeof(float) );
++    for (i = 0; i < graph->node_count; i++)
++    {
++        src = graph->nodes[i];
++        for (j = 0; j < src->out_count; j++)
++        {
++            if (src->out[j].dest != dest) continue;
++            if (!(buf = node_render( graph, src, generation, pending ))) break;
++            gain = src->out[j].gain * src->gain;
++            for (k = 0; k < n; k++) mix[k] += buf[k] * gain;
++        }
++    }
++}
++
++/* the device input node: what the microphone captured, at the graph's rate */
++static void capture_poll( struct graph *graph, struct node *node )
++{
++    UINT32 frames, packet;
++    DWORD flags;
++    BYTE *data;
++
++    while (SUCCEEDED(IAudioCaptureClient_GetNextPacketSize( node->capture, &packet )) && packet)
++    {
++        if (FAILED(IAudioCaptureClient_GetBuffer( node->capture, &data, &frames, &flags, NULL, NULL ))) break;
++        fifo_append( &node->fifo, (flags & AUDCLNT_BUFFERFLAGS_SILENT) ? NULL : (float *)data, frames );
++        IAudioCaptureClient_ReleaseBuffer( node->capture, frames );
++    }
++    /* never fall behind by more than a fifth of a second */
++    if (fifo_end( &node->fifo ) > node->pos + graph->rate / 5)
++        node->pos = fifo_end( &node->fifo ) - graph->quantum * 2;
++}
++
++/* plays the node's fifo into out, resampled to the graph's rate at its speed */
++static void stream_render( struct graph *graph, struct node *node, float *out, struct pending *pending )
++{
++    double step = (double)node->rate / graph->rate * node->speed;
++    UINT32 i = 0, wraps = 0;
++    const float *a, *b;
++    UINT64 index, end;
++    float frac;
++
++    if (node->kind == NODE_DEVICE_IN && node->capture) capture_poll( graph, node );
++    while (i < graph->quantum)
++    {
++        index = (UINT64)node->pos;
++        if (node->kind == NODE_FILE_IN) end = file_fill( node, index + 2 + (UINT64)((graph->quantum - i) * step) );
++        else end = fifo_end( &node->fifo );
++        if (index < node->fifo.start) index = node->fifo.start, node->pos = index;
++        if (index >= end)
++        {
++            if (node->kind == NODE_FILE_IN && wraps++ < 4 && file_wrap( node, pending )) continue;
++            break;
++        }
++        a = node->fifo.data + (index - node->fifo.start) * 2;
++        b = index + 1 < end ? a + 2 : a;
++        frac = node->pos - index;
++        out[2 * i] = a[0] + (b[0] - a[0]) * frac;
++        out[2 * i + 1] = a[1] + (b[1] - a[1]) * frac;
++        node->pos += step;
++        i++;
++    }
++    memset( out + 2 * i, 0, (graph->quantum - i) * 2 * sizeof(float) );
++    if (node->kind == NODE_FRAME_IN) frames_played( node, pending );
++    fifo_drop( &node->fifo, (UINT64)node->pos );
++}
++
++static float *node_render( struct graph *graph, struct node *node, UINT64 generation, struct pending *pending )
++{
++    if (node->generation == generation) return node->buf;
++    if (node->busy) return NULL;   /* a loop of connections */
++    node->busy = TRUE;
++    if (!node->started) memset( node->buf, 0, graph->quantum * 2 * sizeof(float) );
++    else if (node->kind == NODE_SUBMIX) mix_inputs( graph, node, node->buf, generation, pending );
++    else stream_render( graph, node, node->buf, pending );
++    node->busy = FALSE;
++    node->generation = generation;
++    return node->buf;
++}
++
++static void graph_mix( struct graph *graph, float *out, struct pending *pending )
++{
++    UINT32 i, k, n = graph->quantum * 2;
++    struct node *node;
++    float *mix;
++
++    memset( out, 0, n * sizeof(float) );
++    if (!(mix = malloc( n * sizeof(float) ))) return;
++    EnterCriticalSection( &audio_cs );
++    graph->generation++;
++    for (i = 0; i < graph->node_count; i++)
++    {
++        node = graph->nodes[i];
++        if (!node->started || !node->consume) continue;
++        if (node->kind == NODE_DEVICE_OUT)
++        {
++            mix_inputs( graph, node, mix, graph->generation, pending );
++            for (k = 0; k < n; k++) out[k] += mix[k] * node->gain;
++        }
++        else if (node->kind == NODE_FRAME_OUT || node->kind == NODE_FILE_OUT)
++        {
++            mix_inputs( graph, node, mix, graph->generation, pending );
++            /* a frame output node nobody reads keeps the last ten seconds */
++            if (node->kind == NODE_FRAME_OUT && node->collected.count > graph->rate * 10)
++                fifo_drop( &node->collected, node->collected.start + graph->quantum );
++            for (k = 0; k < n; k++) mix[k] *= node->gain;
++            fifo_append( &node->collected, mix, graph->quantum );
++        }
++    }
++    LeaveCriticalSection( &audio_cs );
++    free( mix );
++}
++
++/* ---- event args ---- */
++static HRESULT WINAPI quantum_args_get_RequiredSamples( void *iface, INT32 *value ) { *value = simple_from( iface )->samples; return S_OK; }
++static const void *const quantum_args_vtbl[] = { SIMPLE_HEAD, quantum_args_get_RequiredSamples };
++static HRESULT WINAPI completed_args_get_Frame( void *iface, IUnknown **value )
++{
++    if ((*value = simple_from( iface )->object)) IUnknown_AddRef( *value );
+     return S_OK;
+ }
++static const void *const completed_args_vtbl[] = { SIMPLE_HEAD, completed_args_get_Frame };
++
++/* one quantum: QuantumStarted, the frame input nodes' QuantumStarted, the mix, what it completed, QuantumProcessed */
++static void graph_quantum( struct graph *graph, float *out )
++{
++    struct pending pending = {0};
++    struct node *stack[16], **asking = stack;
++    struct simple *args;
++    UINT32 i, count = 0;
++    INT64 required;
++
++    handlers_invoke( &graph->started, &graph->vtbl, NULL );
++
++    EnterCriticalSection( &audio_cs );
++    if (graph->node_count > ARRAY_SIZE(stack) && !(asking = malloc( graph->node_count * sizeof(*asking) ))) asking = stack;
++    for (i = 0; i < graph->node_count; i++)
++    {
++        struct node *node = graph->nodes[i];
++        if (node->kind != NODE_FRAME_IN || !node->started || !handlers_any( &node->quantum )) continue;
++        if (asking == stack && count == ARRAY_SIZE(stack)) break;
++        InterlockedIncrement( &node->ref );
++        asking[count++] = node;
++    }
++    LeaveCriticalSection( &audio_cs );
++    for (i = 0; i < count; i++)
++    {
++        struct node *node = asking[i];
++        EnterCriticalSection( &audio_cs );
++        required = (INT64)ceil( graph->quantum * (double)node->rate / graph->rate * node->speed ) -
++                   (INT64)(fifo_end( &node->fifo ) - min( (UINT64)node->pos, fifo_end( &node->fifo ) ));
++        LeaveCriticalSection( &audio_cs );
++        if ((args = simple_create( quantum_args_vtbl, &IID_IFrameInputNodeQuantumStartedEventArgs, NULL, NULL )))
++        {
++            args->samples = max( required, 0 );
++            handlers_invoke( &node->quantum, &node->primary, &args->vtbl );
++            simple_Release( &args->vtbl );
++        }
++        node_release( node );
++    }
++    if (asking != stack) free( asking );
++
++    graph_mix( graph, out, &pending );
++
++    for (i = 0; i < pending.count; i++)
++    {
++        struct node *node = pending.items[i].node;
++        if (!pending.items[i].frame) handlers_invoke( &node->completed, &node->primary, NULL );
++        else
++        {
++            if ((args = simple_create( completed_args_vtbl, &IID_IAudioFrameCompletedEventArgs, NULL, NULL )))
++            {
++                args->object = (IUnknown *)pending.items[i].frame;   /* takes the reference */
++                handlers_invoke( &node->completed, &node->primary, &args->vtbl );
++                simple_Release( &args->vtbl );
++            }
++            else IAudioFrame_Release( pending.items[i].frame );
++        }
++        node_release( node );
++    }
++    free( pending.items );
++
++    InterlockedIncrement64( (LONG64 *)&graph->completed );
++    handlers_invoke( &graph->processed, &graph->vtbl, NULL );
++}
++
++/* ---- the default render device ---- */
++
++static const GUID ag_KSDATAFORMAT_SUBTYPE_IEEE_FLOAT = {0x00000003,0x0000,0x0010,{0x80,0x00,0x00,0xaa,0x00,0x38,0x9b,0x71}};
++
++static void wave_format( WAVEFORMATEXTENSIBLE *format, UINT32 rate )
++{
++    memset( format, 0, sizeof(*format) );
++    format->Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
++    format->Format.nChannels = 2;
++    format->Format.nSamplesPerSec = rate;
++    format->Format.wBitsPerSample = 32;
++    format->Format.nBlockAlign = 8;
++    format->Format.nAvgBytesPerSec = rate * 8;
++    format->Format.cbSize = sizeof(*format) - sizeof(format->Format);
++    format->Samples.wValidBitsPerSample = 32;
++    format->dwChannelMask = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
++    format->SubFormat = ag_KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
++}
++
++static IAudioClient *open_device( EDataFlow flow, UINT32 rate )
++{
++    IMMDeviceEnumerator *enumerator;
++    WAVEFORMATEXTENSIBLE format;
++    IAudioClient *client = NULL;
++    IMMDevice *device = NULL;
++    HRESULT hr;
++
++    if (FAILED(CoCreateInstance( &CLSID_MMDeviceEnumerator, NULL, CLSCTX_INPROC_SERVER, &IID_IMMDeviceEnumerator,
++                                 (void **)&enumerator ))) return NULL;
++    IMMDeviceEnumerator_GetDefaultAudioEndpoint( enumerator, flow, eConsole, &device );
++    IMMDeviceEnumerator_Release( enumerator );
++    if (!device) return NULL;
++    hr = IMMDevice_Activate( device, &ag_IID_IAudioClient, CLSCTX_INPROC_SERVER, NULL, (void **)&client );
++    IMMDevice_Release( device );
++    if (FAILED(hr)) return NULL;
++    wave_format( &format, rate );
++    if (FAILED(hr = IAudioClient_Initialize( client, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
++                                             AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, 1000000, 0, &format.Format, NULL )) &&
++        FAILED(hr = IAudioClient_Initialize( client, AUDCLNT_SHAREMODE_SHARED, 0, 1000000, 0, &format.Format, NULL )))
++    {
++        WARN( "no %s device in 32-bit float at %u Hz: %#lx.\n", flow == eRender ? "render" : "capture", rate, hr );
++        IAudioClient_Release( client );
++        return NULL;
++    }
++    return client;
++}
++
++static void graph_open_render( struct graph *graph )
++{
++    IAudioClient *client;
++    IAudioRenderClient *render;
++
++    EnterCriticalSection( &audio_cs );
++    if (graph->render)
++    {
++        LeaveCriticalSection( &audio_cs );
++        return;
++    }
++    LeaveCriticalSection( &audio_cs );
++    if (!(client = open_device( eRender, graph->rate ))) return;
++    if (FAILED(IAudioClient_GetService( client, &ag_IID_IAudioRenderClient, (void **)&render )))
++    {
++        IAudioClient_Release( client );
++        return;
++    }
++    EnterCriticalSection( &audio_cs );
++    if (!graph->render)
++    {
++        IAudioClient_GetBufferSize( client, &graph->render_size );
++        graph->render_client = render;
++        graph->render = client;
++        client = NULL;
++    }
++    LeaveCriticalSection( &audio_cs );
++    if (client)
++    {
++        IAudioRenderClient_Release( render );
++        IAudioClient_Release( client );
++    }
++}
++
++/* ---- the graph's thread ---- */
++
++static void graph_release( struct graph *graph );
++
++static DWORD WINAPI graph_thread( void *arg )
++{
++    struct graph *graph = arg;
++    LARGE_INTEGER frequency, start, now;
++    UINT64 done = 0, due;
++    UINT32 padding, target;
++    BOOL playing = FALSE;
++    float *out;
++    BYTE *dst;
++
++    SetThreadDescription( GetCurrentThread(), L"wine_audiograph" );
++    CoInitializeEx( NULL, COINIT_MULTITHREADED );
++    out = malloc( graph->quantum * 2 * sizeof(float) );
++    QueryPerformanceFrequency( &frequency );
++    QueryPerformanceCounter( &start );
++    target = graph->quantum * 4;   /* 40 ms queued ahead of the device at the default quantum */
++
++    while (out && graph->running)
++    {
++        if (graph->render)
++        {
++            if (!playing) playing = SUCCEEDED(IAudioClient_Start( graph->render ));
++            if (FAILED(IAudioClient_GetCurrentPadding( graph->render, &padding ))) padding = 0;
++            if (padding + graph->quantum > min( target, graph->render_size ))
++            {
++                Sleep( 2 );
++                continue;
++            }
++            graph_quantum( graph, out );
++            if (SUCCEEDED(IAudioRenderClient_GetBuffer( graph->render_client, graph->quantum, &dst )))
++            {
++                memcpy( dst, out, graph->quantum * 2 * sizeof(float) );
++                IAudioRenderClient_ReleaseBuffer( graph->render_client, graph->quantum, 0 );
++            }
++            continue;
++        }
++        /* no device: keep time with the clock */
++        QueryPerformanceCounter( &now );
++        due = start.QuadPart + done * graph->quantum * frequency.QuadPart / graph->rate;
++        if ((UINT64)now.QuadPart < due)
++        {
++            Sleep( max( 1, (DWORD)((due - now.QuadPart) * 1000 / frequency.QuadPart) ) );
++            continue;
++        }
++        if ((UINT64)now.QuadPart - due > (UINT64)frequency.QuadPart / 2)   /* far behind: start again from now */
++        {
++            start = now;
++            done = 0;
++        }
++        graph_quantum( graph, out );
++        done++;
++    }
++    if (playing) IAudioClient_Stop( graph->render );
++    free( out );
++    EnterCriticalSection( &audio_cs );
++    graph->thread_active = FALSE;
++    LeaveCriticalSection( &audio_cs );
++    CoUninitialize();
++    graph_release( graph );
++    return 0;
++}
+ 
+ /* ---- IAudioGraph ---- */
+-static HRESULT WINAPI graph_unsupported_1( void *iface, void **value )
++
++static struct graph *graph_from( void *iface ) { return CONTAINING_RECORD( iface, struct graph, vtbl ); }
++static struct graph *graph_from2( void *iface ) { return CONTAINING_RECORD( iface, struct graph, graph2_vtbl ); }
++static struct graph *graph_from3( void *iface ) { return CONTAINING_RECORD( iface, struct graph, graph3_vtbl ); }
++static struct graph *graph_from_closable( void *iface ) { return CONTAINING_RECORD( iface, struct graph, closable_vtbl ); }
++
++static void graph_stop( struct graph *graph )
+ {
+-    FIXME( "iface %p: this kind of node isn't made.\n", iface );
+-    *value = NULL;
+-    return E_NOTIMPL;
++    EnterCriticalSection( &audio_cs );
++    graph->running = FALSE;
++    LeaveCriticalSection( &audio_cs );
+ }
+-static HRESULT WINAPI graph_unsupported_2( void *iface, void *a, void **value )
++
++/* the graph lets go of its nodes */
++static void graph_close( struct graph *graph )
+ {
+-    FIXME( "iface %p: this kind of node isn't made.\n", iface );
+-    *value = NULL;
+-    return E_NOTIMPL;
++    struct node *node;
++
++    graph_stop( graph );
++    for (;;)
++    {
++        EnterCriticalSection( &audio_cs );
++        node = graph->node_count ? graph->nodes[0] : NULL;
++        if (node) InterlockedIncrement( &node->ref );
++        LeaveCriticalSection( &audio_cs );
++        if (!node) break;
++        node_detach( node );
++        node_release( node );
++    }
+ }
+-static HRESULT WINAPI graph_unsupported_3( void *iface, void *a, void *b, void **value )
++
++static void graph_release( struct graph *graph )
+ {
+-    FIXME( "iface %p: this kind of node isn't made.\n", iface );
+-    *value = NULL;
+-    return E_NOTIMPL;
++    if (InterlockedDecrement( &graph->ref )) return;
++    TRACE( "graph %p destroyed.\n", graph );
++    graph_close( graph );
++    handlers_clear( &graph->started );
++    handlers_clear( &graph->processed );
++    handlers_clear( &graph->error );
++    if (graph->render_client) IAudioRenderClient_Release( graph->render_client );
++    if (graph->render) IAudioClient_Release( graph->render );
++    if (graph->device) IUnknown_Release( graph->device );
++    free( graph->nodes );
++    free( graph );
++}
++
++static HRESULT graph_query( struct graph *graph, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IAudioGraph )) *out = &graph->vtbl;
++    else if (IsEqualGUID( iid, &IID_IAudioGraph2 )) *out = &graph->graph2_vtbl;
++    else if (IsEqualGUID( iid, &IID_IAudioGraph3 )) *out = &graph->graph3_vtbl;
++    else if (IsEqualGUID( iid, &IID_IClosable )) *out = &graph->closable_vtbl;
++    else { *out = NULL; return E_NOINTERFACE; }
++    InterlockedIncrement( &graph->ref );
++    return S_OK;
+ }
+-static HRESULT WINAPI graph_unsupported_4( void *iface, void *a, void *b, void *c, void **value )
++
++#define GRAPH_IUNKNOWN( pfx, from )                                                                          \
++    static HRESULT WINAPI pfx##_QueryInterface( void *iface, REFIID iid, void **out ) { return graph_query( from( iface ), iid, out ); } \
++    static ULONG WINAPI pfx##_AddRef( void *iface ) { return InterlockedIncrement( &from( iface )->ref ); } \
++    static ULONG WINAPI pfx##_Release( void *iface )                                                         \
++    {                                                                                                        \
++        struct graph *graph = from( iface );                                                                 \
++        ULONG ref = InterlockedDecrement( &graph->ref );                                                     \
++        if (!ref) { InterlockedIncrement( &graph->ref ); graph_release( graph ); }                           \
++        return ref;                                                                                          \
++    }
++GRAPH_IUNKNOWN( graph, graph_from )
++GRAPH_IUNKNOWN( graph2, graph_from2 )
++GRAPH_IUNKNOWN( graph3, graph_from3 )
++GRAPH_IUNKNOWN( gclosable, graph_from_closable )
++#define GRAPH_HEAD( pfx ) pfx##_QueryInterface, pfx##_AddRef, pfx##_Release, any_GetIids, any_GetRuntimeClassName, any_GetTrustLevel
++
++static HRESULT WINAPI gclosable_Close( void *iface )
+ {
+-    FIXME( "iface %p: this kind of node isn't made.\n", iface );
+-    *value = NULL;
+-    return E_NOTIMPL;
++    TRACE( "graph %p.\n", graph_from_closable( iface ) );
++    graph_close( graph_from_closable( iface ) );
++    return S_OK;
++}
++static const void *const graph_closable_vtbl[] = { GRAPH_HEAD( gclosable ), gclosable_Close };
++
++/* returns the node's primary interface */
++static HRESULT graph_new_node( struct graph *graph, enum node_kind kind, IAudioEncodingProperties *format, struct node **out )
++{
++    struct node *node;
++    HRESULT hr;
++
++    *out = NULL;
++    if (!(node = node_create( graph, kind ))) return E_OUTOFMEMORY;
++    if (format)
++    {
++        encoding_read( format, &node->rate, &node->channels, &node->bits, &node->is_float );
++        if (!node->channels || node->channels > 8) node->channels = 2;
++    }
++    if (FAILED(hr = graph_add_node( graph, node )))
++    {
++        node_release( node );
++        return hr;
++    }
++    *out = node;
++    return S_OK;
+ }
+ 
++static HRESULT WINAPI graph_CreateFrameInputNodeWithFormat( void *iface, IAudioEncodingProperties *format, void **value )
++{
++    struct node *node;
++    HRESULT hr;
++
++    TRACE( "iface %p, format %p.\n", iface, format );
++    if (SUCCEEDED(hr = graph_new_node( graph_from( iface ), NODE_FRAME_IN, format, &node ))) *value = &node->primary;
++    return hr;
++}
++static HRESULT WINAPI graph_CreateFrameInputNode( void *iface, void **value ) { return graph_CreateFrameInputNodeWithFormat( iface, NULL, value ); }
++
++static HRESULT device_input_node( struct graph *graph, IAudioEncodingProperties *format, void **value )
++{
++    struct node *node = NULL;
++    INT32 status = 0;
++    HRESULT hr;
++
++    if (FAILED(hr = graph_new_node( graph, NODE_DEVICE_IN, format, &node ))) return hr;
++    node->rate = graph->rate;   /* the microphone is converted to the graph's rate */
++    if (microphone_hidden() || !(node->client = open_device( eCapture, graph->rate )) ||
++        FAILED(IAudioClient_GetService( node->client, &ag_IID_IAudioCaptureClient, (void **)&node->capture )))
++    {
++        WARN( "graph %p: no microphone.\n", graph );
++        status = microphone_hidden() ? 4 /* AccessDenied */ : 1 /* DeviceNotAvailable */;
++    }
++    else
++    {
++        IAudioClient_Start( node->client );
++        node->capturing = TRUE;
++    }
++    if (status) node_detach( node );
++    hr = result_operation( &IID_ICreateAudioDeviceInputNodeResult, &IID_ICreateAudioDeviceInputNodeResult2,
++                           &IID_IAsyncOperation_CreateAudioDeviceInputNodeResult, status, status ? E_FAIL : S_OK,
++                           status ? NULL : (IUnknown *)&node->primary, value );
++    node_release( node );
++    return hr;
++}
++static HRESULT WINAPI graph_CreateDeviceInputNodeAsync( void *iface, INT32 category, void **value )
++{
++    TRACE( "iface %p, category %d.\n", iface, category );
++    return device_input_node( graph_from( iface ), NULL, value );
++}
++static HRESULT WINAPI graph_CreateDeviceInputNodeWithFormatAsync( void *iface, INT32 category, IAudioEncodingProperties *format, void **value )
++{
++    TRACE( "iface %p, category %d, format %p.\n", iface, category, format );
++    return device_input_node( graph_from( iface ), format, value );
++}
++static HRESULT WINAPI graph_CreateDeviceInputNodeWithFormatOnDeviceAsync( void *iface, INT32 category, IAudioEncodingProperties *format,
++                                                                         void *device, void **value )
++{
++    TRACE( "iface %p, category %d, format %p, device %p.\n", iface, category, format, device );
++    return device_input_node( graph_from( iface ), format, value );
++}
++
++static HRESULT WINAPI graph_CreateFrameOutputNodeWithFormat( void *iface, IAudioEncodingProperties *format, void **value )
++{
++    struct node *node;
++    HRESULT hr;
++
++    TRACE( "iface %p, format %p.\n", iface, format );
++    if (SUCCEEDED(hr = graph_new_node( graph_from( iface ), NODE_FRAME_OUT, format, &node )))
++    {
++        node->rate = graph_from( iface )->rate;   /* frames come at the graph's rate, as float */
++        node->channels = min( node->channels, 2 );
++        node->bits = 32;
++        node->is_float = TRUE;
++        *value = &node->primary;
++    }
++    return hr;
++}
++static HRESULT WINAPI graph_CreateFrameOutputNode( void *iface, void **value ) { return graph_CreateFrameOutputNodeWithFormat( iface, NULL, value ); }
++
+ static HRESULT WINAPI graph_CreateDeviceOutputNodeAsync( void *iface, void **value )
+ {
+-    struct object *node = node_create( K_OUTPUT_NODE, NULL );
+-    void *result = NULL;
++    struct graph *graph = graph_from( iface );
++    struct node *node;
+     HRESULT hr;
+ 
+     TRACE( "iface %p.\n", iface );
+-    if (!node) return E_OUTOFMEMORY;
+-    if (SUCCEEDED(hr = result_create( K_RESULT_OUTPUT, 0, node, &IID_ICreateAudioDeviceOutputNodeResult, &result )))
+-        hr = done_operation( &IID_IAsyncOperation_CreateAudioDeviceOutputNodeResult, result, value );
+-    if (result) IUnknown_Release( (IUnknown *)result );
+-    IUnknown_Release( (IUnknown *)iface_at( node, N_PRIMARY ) );
++    graph_open_render( graph );   /* without a device the graph still runs, on the clock */
++    if (FAILED(hr = graph_new_node( graph, NODE_DEVICE_OUT, NULL, &node ))) return hr;
++    hr = result_operation( &IID_ICreateAudioDeviceOutputNodeResult, &IID_ICreateAudioDeviceOutputNodeResult2,
++                           &IID_IAsyncOperation_CreateAudioDeviceOutputNodeResult, 0, S_OK, (IUnknown *)&node->primary, value );
++    node_release( node );
++    return hr;
++}
++
++static HRESULT WINAPI graph_CreateFileInputNodeAsync( void *iface, IStorageFile *file, void **value )
++{
++    struct graph *graph = graph_from( iface );
++    struct node *node;
++    INT32 status = 0;
++    HRESULT hr, error;
++
++    TRACE( "iface %p, file %p.\n", iface, file );
++    if (!file) return E_INVALIDARG;
++    if (!(node = node_create( graph, NODE_FILE_IN ))) return E_OUTOFMEMORY;
++    node->file = file;
++    IStorageFile_AddRef( node->file );
++    if (FAILED(error = file_open( node, file )))
++    {
++        WARN( "graph %p: can't play the file: %#lx.\n", graph, error );
++        status = error == HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND ) ? 1 /* FileNotFound */ : 3 /* FormatNotSupported */;
++    }
++    else if (FAILED(hr = graph_add_node( graph, node )))
++    {
++        node_release( node );
++        return hr;
++    }
++    hr = result_operation( &IID_ICreateAudioFileInputNodeResult, &IID_ICreateAudioFileInputNodeResult2,
++                           &IID_IAsyncOperation_CreateAudioFileInputNodeResult, status, error,
++                           status ? NULL : (IUnknown *)&node->primary, value );
++    node_release( node );
+     return hr;
+ }
+ 
+-static HRESULT WINAPI graph_CreateFileInputNodeAsync( void *iface, IUnknown *file, void **value )
++static HRESULT file_output_node( struct graph *graph, IStorageFile *file, IInspectable *profile, void **value )
+ {
+-    struct object *node = node_create( K_FILE_NODE, file );
+-    void *result = NULL;
++    struct node *node;
+     HRESULT hr;
+ 
++    if (!file) return E_INVALIDARG;
++    if (FAILED(hr = graph_new_node( graph, NODE_FILE_OUT, NULL, &node ))) return hr;
++    node->file = file;
++    IStorageFile_AddRef( node->file );
++    if ((node->profile = profile)) IInspectable_AddRef( profile );
++    hr = result_operation( &IID_ICreateAudioFileOutputNodeResult, &IID_ICreateAudioFileOutputNodeResult2,
++                           &IID_IAsyncOperation_CreateAudioFileOutputNodeResult, 0, S_OK, (IUnknown *)&node->primary, value );
++    node_release( node );
++    return hr;
++}
++static HRESULT WINAPI graph_CreateFileOutputNodeAsync( void *iface, IStorageFile *file, void **value )
++{
+     TRACE( "iface %p, file %p.\n", iface, file );
+-    if (!node) return E_OUTOFMEMORY;
+-    if (SUCCEEDED(hr = result_create( K_RESULT_FILE, 0, node, &IID_ICreateAudioFileInputNodeResult, &result )))
+-        hr = done_operation( &IID_IAsyncOperation_CreateAudioFileInputNodeResult, result, value );
+-    if (result) IUnknown_Release( (IUnknown *)result );
+-    IUnknown_Release( (IUnknown *)iface_at( node, N_PRIMARY ) );
++    return file_output_node( graph_from( iface ), file, NULL, value );
++}
++static HRESULT WINAPI graph_CreateFileOutputNodeWithFileProfileAsync( void *iface, IStorageFile *file, IInspectable *profile, void **value )
++{
++    TRACE( "iface %p, file %p, profile %p.\n", iface, file, profile );
++    return file_output_node( graph_from( iface ), file, profile, value );
++}
++
++static HRESULT WINAPI graph_CreateSubmixNodeWithFormat( void *iface, IAudioEncodingProperties *format, void **value )
++{
++    struct node *node;
++    HRESULT hr;
++
++    TRACE( "iface %p, format %p.\n", iface, format );
++    if (SUCCEEDED(hr = graph_new_node( graph_from( iface ), NODE_SUBMIX, format, &node ))) *value = node_iface( node );
+     return hr;
+ }
++static HRESULT WINAPI graph_CreateSubmixNode( void *iface, void **value ) { return graph_CreateSubmixNodeWithFormat( iface, NULL, value ); }
++
++static HRESULT WINAPI graph_Start( void *iface )
++{
++    struct graph *graph = graph_from( iface );
++    HANDLE thread;
++
++    TRACE( "graph %p.\n", graph );
++    EnterCriticalSection( &audio_cs );
++    graph->running = TRUE;
++    if (!graph->thread_active)
++    {
++        graph->thread_active = TRUE;
++        InterlockedIncrement( &graph->ref );   /* the thread's */
++        if ((thread = CreateThread( NULL, 0, graph_thread, graph, 0, NULL ))) CloseHandle( thread );
++        else
++        {
++            graph->thread_active = FALSE;
++            InterlockedDecrement( &graph->ref );
++        }
++    }
++    LeaveCriticalSection( &audio_cs );
++    return S_OK;
++}
++static HRESULT WINAPI graph_Stop( void *iface )
++{
++    TRACE( "graph %p.\n", graph_from( iface ) );
++    graph_stop( graph_from( iface ) );
++    return S_OK;
++}
++static HRESULT WINAPI graph_ResetAllNodes( void *iface )
++{
++    struct graph *graph = graph_from( iface );
++    UINT32 i;
+ 
+-static HRESULT WINAPI graph_Start( void *iface ) { return S_OK; }
+-static HRESULT WINAPI graph_Stop( void *iface ) { return S_OK; }
+-static HRESULT WINAPI graph_ResetAllNodes( void *iface ) { return S_OK; }
+-static HRESULT WINAPI graph_add_event( void *iface, void *handler, EventRegistrationToken *token ) { *token = new_token(); return S_OK; }
+-static HRESULT WINAPI graph_remove_event( void *iface, EventRegistrationToken token ) { return S_OK; }
+-static HRESULT WINAPI graph_get_CompletedQuantumCount( void *iface, UINT64 *value ) { *value = 0; return S_OK; }
+-static HRESULT WINAPI graph_get_EncodingProperties( void *iface, void **value ) { return encoding_create( value ); }
+-static HRESULT WINAPI graph_get_object( void *iface, void **value ) { *value = NULL; return S_OK; }
+-static HRESULT WINAPI graph_get_samples( void *iface, INT32 *value ) { *value = 480; return S_OK; }   /* 10 ms at 48 kHz */
+-static HRESULT WINAPI graph_get_latency( void *iface, INT32 *value ) { *value = 0; return S_OK; }
+-static HRESULT WINAPI graph_get_processing( void *iface, INT32 *value ) { *value = 0; return S_OK; }
++    EnterCriticalSection( &audio_cs );
++    for (i = 0; i < graph->node_count; i++) node_reset( graph->nodes[i] );
++    LeaveCriticalSection( &audio_cs );
++    return S_OK;
++}
++static HRESULT WINAPI graph_add_QuantumStarted( void *iface, void *handler, EventRegistrationToken *token ) { return handlers_add( &graph_from( iface )->started, handler, token ); }
++static HRESULT WINAPI graph_remove_QuantumStarted( void *iface, EventRegistrationToken token ) { return handlers_remove( &graph_from( iface )->started, token ); }
++static HRESULT WINAPI graph_add_QuantumProcessed( void *iface, void *handler, EventRegistrationToken *token ) { return handlers_add( &graph_from( iface )->processed, handler, token ); }
++static HRESULT WINAPI graph_remove_QuantumProcessed( void *iface, EventRegistrationToken token ) { return handlers_remove( &graph_from( iface )->processed, token ); }
++static HRESULT WINAPI graph_add_UnrecoverableErrorOccurred( void *iface, void *handler, EventRegistrationToken *token ) { return handlers_add( &graph_from( iface )->error, handler, token ); }
++static HRESULT WINAPI graph_remove_UnrecoverableErrorOccurred( void *iface, EventRegistrationToken token ) { return handlers_remove( &graph_from( iface )->error, token ); }
++static HRESULT WINAPI graph_get_CompletedQuantumCount( void *iface, UINT64 *value ) { *value = graph_from( iface )->completed; return S_OK; }
++static HRESULT WINAPI graph_get_EncodingProperties( void *iface, void **value ) { return encoding_create( graph_from( iface )->rate, 2, value ); }
++static HRESULT WINAPI graph_get_LatencyInSamples( void *iface, INT32 *value )
++{
++    struct graph *graph = graph_from( iface );
++    *value = graph->render ? graph->quantum * 4 : 0;
++    return S_OK;
++}
++static HRESULT WINAPI graph_get_PrimaryRenderDevice( void *iface, IUnknown **value )
++{
++    if ((*value = graph_from( iface )->device)) IUnknown_AddRef( *value );
++    return S_OK;
++}
++static HRESULT WINAPI graph_get_RenderDeviceAudioProcessing( void *iface, INT32 *value ) { *value = 0; return S_OK; }
++static HRESULT WINAPI graph_get_SamplesPerQuantum( void *iface, INT32 *value ) { *value = graph_from( iface )->quantum; return S_OK; }
+ 
+-/* IAudioGraph's vtable, in the order of the IDL; a method taking N in-arguments before its out pointer uses unsupported_N */
+ static const void *const graph_vtbl[] =
+ {
+-    OBJ_HEAD,
+-    graph_unsupported_1,        /* CreateFrameInputNode */
+-    graph_unsupported_2,        /* CreateFrameInputNodeWithFormat */
+-    graph_unsupported_2,        /* CreateDeviceInputNodeAsync(category) */
+-    graph_unsupported_3,        /* CreateDeviceInputNodeWithFormatAsync */
+-    graph_unsupported_4,        /* CreateDeviceInputNodeWithFormatOnDeviceAsync */
+-    graph_unsupported_1,        /* CreateFrameOutputNode */
+-    graph_unsupported_2,        /* CreateFrameOutputNodeWithFormat */
++    GRAPH_HEAD( graph ),
++    graph_CreateFrameInputNode, graph_CreateFrameInputNodeWithFormat,
++    graph_CreateDeviceInputNodeAsync, graph_CreateDeviceInputNodeWithFormatAsync, graph_CreateDeviceInputNodeWithFormatOnDeviceAsync,
++    graph_CreateFrameOutputNode, graph_CreateFrameOutputNodeWithFormat,
+     graph_CreateDeviceOutputNodeAsync,
+     graph_CreateFileInputNodeAsync,
+-    graph_unsupported_2,        /* CreateFileOutputNodeAsync(file) */
+-    graph_unsupported_3,        /* CreateFileOutputNodeWithFileProfileAsync */
+-    graph_unsupported_1,        /* CreateSubmixNode */
+-    graph_unsupported_2,        /* CreateSubmixNodeWithFormat */
++    graph_CreateFileOutputNodeAsync, graph_CreateFileOutputNodeWithFileProfileAsync,
++    graph_CreateSubmixNode, graph_CreateSubmixNodeWithFormat,
+     graph_Start, graph_Stop, graph_ResetAllNodes,
+-    graph_add_event, graph_remove_event,      /* QuantumStarted */
+-    graph_add_event, graph_remove_event,      /* QuantumProcessed */
+-    graph_add_event, graph_remove_event,      /* UnrecoverableErrorOccurred */
+-    graph_get_CompletedQuantumCount, graph_get_EncodingProperties, graph_get_latency /* LatencyInSamples */,
+-    graph_get_object /* PrimaryRenderDevice */, graph_get_processing /* RenderDeviceAudioProcessing */, graph_get_samples,
++    graph_add_QuantumStarted, graph_remove_QuantumStarted,
++    graph_add_QuantumProcessed, graph_remove_QuantumProcessed,
++    graph_add_UnrecoverableErrorOccurred, graph_remove_UnrecoverableErrorOccurred,
++    graph_get_CompletedQuantumCount, graph_get_EncodingProperties, graph_get_LatencyInSamples,
++    graph_get_PrimaryRenderDevice, graph_get_RenderDeviceAudioProcessing, graph_get_SamplesPerQuantum,
++};
++
++/* ---- IAudioGraph2: the emitter (spatial audio) is ignored ---- */
++static HRESULT WINAPI graph2_CreateFrameInputNodeWithFormatAndEmitter( void *iface, IAudioEncodingProperties *format, void *emitter, void **value )
++{
++    return graph_CreateFrameInputNodeWithFormat( &graph_from2( iface )->vtbl, format, value );
++}
++static HRESULT WINAPI graph2_CreateDeviceInputNodeWithFormatAndEmitterOnDeviceAsync( void *iface, INT32 category, IAudioEncodingProperties *format,
++                                                                                    void *device, void *emitter, void **value )
++{
++    return device_input_node( graph_from2( iface ), format, value );
++}
++static HRESULT WINAPI graph2_CreateFileInputNodeWithEmitterAsync( void *iface, IStorageFile *file, void *emitter, void **value )
++{
++    return graph_CreateFileInputNodeAsync( &graph_from2( iface )->vtbl, file, value );
++}
++static HRESULT WINAPI graph2_CreateSubmixNodeWithFormatAndEmitter( void *iface, IAudioEncodingProperties *format, void *emitter, void **value )
++{
++    return graph_CreateSubmixNodeWithFormat( &graph_from2( iface )->vtbl, format, value );
++}
++/* AudioGraphBatchUpdater: changes take effect at once here, so closing it does nothing */
++static HRESULT WINAPI batch_Close( void *iface ) { return S_OK; }
++static const void *const batch_vtbl[] = { SIMPLE_HEAD, batch_Close };
++static HRESULT WINAPI graph2_CreateBatchUpdater( void *iface, void **value )
++{
++    struct simple *impl;
++
++    if (!(impl = simple_create( batch_vtbl, &IID_IClosable, NULL, NULL ))) return E_OUTOFMEMORY;
++    *value = &impl->vtbl;
++    return S_OK;
++}
++static const void *const graph2_vtbl[] =
++{
++    GRAPH_HEAD( graph2 ), graph2_CreateFrameInputNodeWithFormatAndEmitter,
++    graph2_CreateDeviceInputNodeWithFormatAndEmitterOnDeviceAsync, graph2_CreateFileInputNodeWithEmitterAsync,
++    graph2_CreateSubmixNodeWithFormatAndEmitter, graph2_CreateBatchUpdater,
++};
++
++/* ---- IAudioGraph3: MediaSource input nodes ---- */
++static HRESULT WINAPI graph3_CreateMediaSourceAudioInputNodeAsync( void *iface, void *source, void **value )
++{
++    FIXME( "iface %p, source %p: MediaSource input nodes aren't made.\n", iface, source );
++    *value = NULL;
++    return E_NOTIMPL;
++}
++static HRESULT WINAPI graph3_CreateMediaSourceAudioInputNodeWithEmitterAsync( void *iface, void *source, void *emitter, void **value )
++{
++    return graph3_CreateMediaSourceAudioInputNodeAsync( iface, source, value );
++}
++static const void *const graph3_vtbl[] =
++{
++    GRAPH_HEAD( graph3 ), graph3_CreateMediaSourceAudioInputNodeAsync, graph3_CreateMediaSourceAudioInputNodeWithEmitterAsync,
++};
++
++/* ---- EffectDefinitions: an IVector<IAudioEffectDefinition> the effects are kept in ---- */
++
++struct effects
++{
++    vtbl_t vtbl;               /* IVector */
++    vtbl_t iterable_vtbl;
++    LONG ref;
++    IInspectable **items;
++    UINT32 count, size;
++};
++
++struct effects_iterator { vtbl_t vtbl; LONG ref; struct effects *effects; UINT32 index; };
++
++static struct effects *effects_from( void *iface ) { return CONTAINING_RECORD( iface, struct effects, vtbl ); }
++static struct effects *effects_from_iterable( void *iface ) { return CONTAINING_RECORD( iface, struct effects, iterable_vtbl ); }
++
++static HRESULT WINAPI effects_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    struct effects *impl = effects_from( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IVector_IAudioEffectDefinition )) *out = &impl->vtbl;
++    else if (IsEqualGUID( iid, &IID_IIterable_IAudioEffectDefinition )) *out = &impl->iterable_vtbl;
++    else { *out = NULL; return E_NOINTERFACE; }
++    InterlockedIncrement( &impl->ref );
++    return S_OK;
++}
++static ULONG WINAPI effects_AddRef( void *iface ) { return InterlockedIncrement( &effects_from( iface )->ref ); }
++static ULONG WINAPI effects_Release( void *iface )
++{
++    struct effects *impl = effects_from( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    UINT32 i;
++
++    if (!ref)
++    {
++        for (i = 0; i < impl->count; i++) IInspectable_Release( impl->items[i] );
++        free( impl->items );
++        free( impl );
++    }
++    return ref;
++}
++static HRESULT WINAPI effects_GetAt( void *iface, UINT32 index, IInspectable **value )
++{
++    struct effects *impl = effects_from( iface );
++    *value = NULL;
++    if (index >= impl->count) return E_BOUNDS;
++    *value = impl->items[index];
++    IInspectable_AddRef( *value );
++    return S_OK;
++}
++static HRESULT WINAPI effects_get_Size( void *iface, UINT32 *value ) { *value = effects_from( iface )->count; return S_OK; }
++static HRESULT WINAPI effects_GetView( void *iface, void **value )
++{
++    struct effects *impl = effects_from( iface );
++    return vector_view_create( &IID_IVectorView_IAudioEffectDefinition, &IID_IIterable_IAudioEffectDefinition,
++                               impl->items, impl->count, value );
++}
++static HRESULT WINAPI effects_IndexOf( void *iface, IInspectable *item, UINT32 *index, boolean *found )
++{
++    struct effects *impl = effects_from( iface );
++    for (*index = 0; *index < impl->count; (*index)++) if (impl->items[*index] == item) return (*found = TRUE), S_OK;
++    *index = 0;
++    *found = FALSE;
++    return S_OK;
++}
++static HRESULT WINAPI effects_SetAt( void *iface, UINT32 index, IInspectable *item )
++{
++    struct effects *impl = effects_from( iface );
++    if (index >= impl->count) return E_BOUNDS;
++    IInspectable_AddRef( item );
++    IInspectable_Release( impl->items[index] );
++    impl->items[index] = item;
++    return S_OK;
++}
++static HRESULT WINAPI effects_InsertAt( void *iface, UINT32 index, IInspectable *item )
++{
++    struct effects *impl = effects_from( iface );
++    IInspectable **items;
++
++    if (index > impl->count) return E_BOUNDS;
++    if (impl->count == impl->size)
++    {
++        UINT32 size = impl->size ? impl->size * 2 : 4;
++        if (!(items = realloc( impl->items, size * sizeof(*items) ))) return E_OUTOFMEMORY;
++        impl->items = items;
++        impl->size = size;
++    }
++    memmove( impl->items + index + 1, impl->items + index, (impl->count - index) * sizeof(*impl->items) );
++    impl->items[index] = item;
++    IInspectable_AddRef( impl->items[index] );
++    impl->count++;
++    return S_OK;
++}
++static HRESULT WINAPI effects_RemoveAt( void *iface, UINT32 index )
++{
++    struct effects *impl = effects_from( iface );
++    if (index >= impl->count) return E_BOUNDS;
++    IInspectable_Release( impl->items[index] );
++    memmove( impl->items + index, impl->items + index + 1, (impl->count - index - 1) * sizeof(*impl->items) );
++    impl->count--;
++    return S_OK;
++}
++static HRESULT WINAPI effects_Append( void *iface, IInspectable *item ) { return effects_InsertAt( iface, effects_from( iface )->count, item ); }
++static HRESULT WINAPI effects_RemoveAtEnd( void *iface )
++{
++    struct effects *impl = effects_from( iface );
++    return impl->count ? effects_RemoveAt( iface, impl->count - 1 ) : E_BOUNDS;
++}
++static HRESULT WINAPI effects_Clear( void *iface )
++{
++    struct effects *impl = effects_from( iface );
++    while (impl->count) IInspectable_Release( impl->items[--impl->count] );
++    return S_OK;
++}
++static HRESULT WINAPI effects_GetMany( void *iface, UINT32 start, UINT32 size, IInspectable **items, UINT32 *count )
++{
++    struct effects *impl = effects_from( iface );
++    UINT32 i;
++
++    for (i = 0; start + i < impl->count && i < size; i++)
++    {
++        items[i] = impl->items[start + i];
++        IInspectable_AddRef( items[i] );
++    }
++    *count = i;
++    return S_OK;
++}
++static HRESULT WINAPI effects_ReplaceAll( void *iface, UINT32 count, IInspectable **items )
++{
++    HRESULT hr = S_OK;
++    UINT32 i;
++
++    effects_Clear( iface );
++    for (i = 0; SUCCEEDED(hr) && i < count; i++) hr = effects_Append( iface, items[i] );
++    return hr;
++}
++static const void *const effects_vtbl[] =
++{
++    effects_QueryInterface, effects_AddRef, effects_Release, any_GetIids, any_GetRuntimeClassName, any_GetTrustLevel,
++    effects_GetAt, effects_get_Size, effects_GetView, effects_IndexOf, effects_SetAt, effects_InsertAt, effects_RemoveAt,
++    effects_Append, effects_RemoveAtEnd, effects_Clear, effects_GetMany, effects_ReplaceAll,
+ };
+ 
++static struct effects_iterator *iterator_from( void *iface ) { return CONTAINING_RECORD( iface, struct effects_iterator, vtbl ); }
++static HRESULT WINAPI iterator_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    struct effects_iterator *impl = iterator_from( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IIterator_IAudioEffectDefinition )) *out = &impl->vtbl;
++    else { *out = NULL; return E_NOINTERFACE; }
++    InterlockedIncrement( &impl->ref );
++    return S_OK;
++}
++static ULONG WINAPI iterator_AddRef( void *iface ) { return InterlockedIncrement( &iterator_from( iface )->ref ); }
++static ULONG WINAPI iterator_Release( void *iface )
++{
++    struct effects_iterator *impl = iterator_from( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        effects_Release( &impl->effects->vtbl );
++        free( impl );
++    }
++    return ref;
++}
++static HRESULT WINAPI iterator_get_Current( void *iface, IInspectable **value )
++{
++    struct effects_iterator *impl = iterator_from( iface );
++    return effects_GetAt( &impl->effects->vtbl, impl->index, value );
++}
++static HRESULT WINAPI iterator_get_HasCurrent( void *iface, boolean *value )
++{
++    struct effects_iterator *impl = iterator_from( iface );
++    *value = impl->index < impl->effects->count;
++    return S_OK;
++}
++static HRESULT WINAPI iterator_MoveNext( void *iface, boolean *value )
++{
++    struct effects_iterator *impl = iterator_from( iface );
++    if (impl->index < impl->effects->count) impl->index++;
++    return iterator_get_HasCurrent( iface, value );
++}
++static HRESULT WINAPI iterator_GetMany( void *iface, UINT32 size, IInspectable **items, UINT32 *count )
++{
++    struct effects_iterator *impl = iterator_from( iface );
++    HRESULT hr = effects_GetMany( &impl->effects->vtbl, impl->index, size, items, count );
++    impl->index += *count;
++    return hr;
++}
++static const void *const iterator_vtbl[] =
++{
++    iterator_QueryInterface, iterator_AddRef, iterator_Release, any_GetIids, any_GetRuntimeClassName, any_GetTrustLevel,
++    iterator_get_Current, iterator_get_HasCurrent, iterator_MoveNext, iterator_GetMany,
++};
++
++static HRESULT WINAPI iterable_QueryInterface( void *iface, REFIID iid, void **out ) { return effects_QueryInterface( &effects_from_iterable( iface )->vtbl, iid, out ); }
++static ULONG WINAPI iterable_AddRef( void *iface ) { return effects_AddRef( &effects_from_iterable( iface )->vtbl ); }
++static ULONG WINAPI iterable_Release( void *iface ) { return effects_Release( &effects_from_iterable( iface )->vtbl ); }
++static HRESULT WINAPI iterable_First( void *iface, void **value )
++{
++    struct effects_iterator *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->vtbl = iterator_vtbl;
++    impl->ref = 1;
++    impl->effects = effects_from_iterable( iface );
++    effects_AddRef( &impl->effects->vtbl );
++    *value = &impl->vtbl;
++    return S_OK;
++}
++static const void *const iterable_vtbl[] =
++{
++    iterable_QueryInterface, iterable_AddRef, iterable_Release, any_GetIids, any_GetRuntimeClassName, any_GetTrustLevel,
++    iterable_First,
++};
++
++static HRESULT effects_create( IInspectable **out )
++{
++    struct effects *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->vtbl = effects_vtbl;
++    impl->iterable_vtbl = iterable_vtbl;
++    impl->ref = 1;
++    *out = (IInspectable *)&impl->vtbl;
++    return S_OK;
++}
++
++/* ---- AudioGraphSettings ---- */
++#define SETTING( name, field, type )                                                                                \
++    static HRESULT WINAPI settings_get_##name( void *iface, type *value ) { *value = simple_from( iface )->field; return S_OK; } \
++    static HRESULT WINAPI settings_put_##name( void *iface, type value ) { simple_from( iface )->field = value; return S_OK; }
++SETTING( QuantumSizeSelectionMode, quantum_mode, INT32 )
++SETTING( DesiredSamplesPerQuantum, samples, INT32 )
++SETTING( AudioRenderCategory, category, INT32 )
++SETTING( DesiredRenderDeviceAudioProcessing, processing, INT32 )
++static HRESULT WINAPI settings_get_EncodingProperties( void *iface, void **value )
++{
++    struct simple *impl = simple_from( iface );
++    return encoding_create( impl->rate, impl->channels, value );
++}
++static HRESULT WINAPI settings_put_EncodingProperties( void *iface, IAudioEncodingProperties *value )
++{
++    struct simple *impl = simple_from( iface );
++    UINT32 bits = 32;
++    BOOL is_float = TRUE;
++
++    encoding_read( value, &impl->rate, &impl->channels, &bits, &is_float );
++    return S_OK;
++}
++static HRESULT WINAPI settings_get_PrimaryRenderDevice( void *iface, IUnknown **value )
++{
++    if ((*value = simple_from( iface )->device)) IUnknown_AddRef( *value );
++    return S_OK;
++}
++static HRESULT WINAPI settings_put_PrimaryRenderDevice( void *iface, IUnknown *value )
++{
++    struct simple *impl = simple_from( iface );
++    if (value) IUnknown_AddRef( value );
++    if (impl->device) IUnknown_Release( impl->device );
++    impl->device = value;
++    return S_OK;
++}
++static const void *const settings_vtbl[] =
++{
++    SIMPLE_HEAD, settings_get_EncodingProperties, settings_put_EncodingProperties,
++    settings_get_PrimaryRenderDevice, settings_put_PrimaryRenderDevice,
++    settings_get_QuantumSizeSelectionMode, settings_put_QuantumSizeSelectionMode,
++    settings_get_DesiredSamplesPerQuantum, settings_put_DesiredSamplesPerQuantum,
++    settings_get_AudioRenderCategory, settings_put_AudioRenderCategory,
++    settings_get_DesiredRenderDeviceAudioProcessing, settings_put_DesiredRenderDeviceAudioProcessing,
++};
++static HRESULT WINAPI settings2_put_MaxPlaybackSpeedFactor( void *iface, double value ) { simple_from2( iface )->max_speed = value; return S_OK; }
++static HRESULT WINAPI settings2_get_MaxPlaybackSpeedFactor( void *iface, double *value ) { *value = simple_from2( iface )->max_speed; return S_OK; }
++static const void *const settings2_vtbl[] = { SIMPLE2_HEAD, settings2_put_MaxPlaybackSpeedFactor, settings2_get_MaxPlaybackSpeedFactor };
++
+ /* ---- activation ---- */
+ static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out );
+ 
+@@ -516,13 +2734,16 @@
+ 
+ static HRESULT WINAPI sfactory_Create( void *iface, INT32 category, void **value )
+ {
+-    struct object *o = object_create( K_SETTINGS );
++    struct simple *impl;
+ 
+-    if (!o) return E_OUTOFMEMORY;
+-    set_iface( o, N_PRIMARY, settings_vtbl, &IID_IAudioGraphSettings );
+-    o->category = category;
+-    o->samples = 0;
+-    *value = iface_at( o, N_PRIMARY );
++    TRACE( "iface %p, category %d.\n", iface, category );
++    if (!(impl = simple_create( settings_vtbl, &IID_IAudioGraphSettings, settings2_vtbl, &IID_IAudioGraphSettings2 )))
++        return E_OUTOFMEMORY;
++    impl->category = category;
++    impl->rate = 48000;
++    impl->channels = 2;
++    impl->max_speed = 1.0;
++    *value = &impl->vtbl;
+     return S_OK;
+ }
+ static const void *const sfactory_vtbl[];
+@@ -530,37 +2751,47 @@
+ static ULONG WINAPI statics_AddRef( void *iface ) { return 2; }
+ static ULONG WINAPI statics_Release( void *iface ) { return 1; }
+ 
+-static HRESULT WINAPI gstatics_CreateAsync( void *iface, void *settings, void **value )
++static HRESULT WINAPI gstatics_CreateAsync( void *iface, IAudioGraphSettings *settings, void **value )
+ {
+-    struct object *o = object_create( K_GRAPH );
+-    void *result = NULL;
++    struct simple *config = settings ? simple_from( settings ) : NULL;
++    struct graph *graph;
+     HRESULT hr;
+ 
+     TRACE( "iface %p, settings %p.\n", iface, settings );
+-    if (!o) return E_OUTOFMEMORY;
+-    set_iface( o, N_PRIMARY, graph_vtbl, &IID_IAudioGraph );
+-    set_iface( o, N_CLOSABLE, closable_vtbl, &IID_IClosable );
+-    if (SUCCEEDED(hr = result_create( K_RESULT_GRAPH, 0, o, &IID_ICreateAudioGraphResult, &result )))
+-        hr = done_operation( &IID_IAsyncOperation_CreateAudioGraphResult, result, value );
+-    if (result) IUnknown_Release( (IUnknown *)result );
+-    IUnknown_Release( (IUnknown *)iface_at( o, N_PRIMARY ) );
++    if (!(graph = calloc( 1, sizeof(*graph) ))) return E_OUTOFMEMORY;
++    graph->vtbl = graph_vtbl;
++    graph->graph2_vtbl = graph2_vtbl;
++    graph->graph3_vtbl = graph3_vtbl;
++    graph->closable_vtbl = graph_closable_vtbl;
++    graph->ref = 1;
++    graph->rate = 48000;
++    if (config && config->vtbl == settings_vtbl)
++    {
++        if (config->rate >= 8000 && config->rate <= 192000) graph->rate = config->rate;
++        graph->category = config->category;
++        if ((graph->device = config->device)) IUnknown_AddRef( graph->device );
++    }
++    graph->quantum = graph->rate / 100;   /* 10 ms, as Windows' engine period */
++    if (config && config->vtbl == settings_vtbl && config->quantum_mode == 2 /* ClosestToDesired */ && config->samples > 0)
++        graph->quantum = min( max( config->samples, graph->rate / 1000 ), graph->rate / 10 );
++    TRACE( "graph %p: %u Hz, %u samples a quantum.\n", graph, graph->rate, graph->quantum );
++    hr = result_operation( &IID_ICreateAudioGraphResult, &IID_ICreateAudioGraphResult2, &IID_IAsyncOperation_CreateAudioGraphResult,
++                           0, S_OK, (IUnknown *)&graph->vtbl, value );
++    graph_release( graph );
+     return hr;
+ }
+ 
+-static HRESULT WINAPI statics_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
+-static HRESULT WINAPI statics_GetRuntimeClassName( void *iface, HSTRING *name ) { return E_NOTIMPL; }
+-static HRESULT WINAPI statics_GetTrustLevel( void *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
+ /* implements Windows.Media.Audio.IAudioGraphSettingsFactory */
+ static const void *const sfactory_vtbl[] =
+ {
+-    statics_QueryInterface, statics_AddRef, statics_Release, statics_GetIids, statics_GetRuntimeClassName,
+-    statics_GetTrustLevel, sfactory_Create,
++    statics_QueryInterface, statics_AddRef, statics_Release, any_GetIids, any_GetRuntimeClassName,
++    any_GetTrustLevel, sfactory_Create,
+ };
+ /* implements Windows.Media.Audio.IAudioGraphStatics */
+ static const void *const gstatics_vtbl[] =
+ {
+-    statics_QueryInterface, statics_AddRef, statics_Release, statics_GetIids, statics_GetRuntimeClassName,
+-    statics_GetTrustLevel, gstatics_CreateAsync,
++    statics_QueryInterface, statics_AddRef, statics_Release, any_GetIids, any_GetRuntimeClassName,
++    any_GetTrustLevel, gstatics_CreateAsync,
+ };
+ 
+ static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
+diff --git a/dlls/windows.media.devices/Makefile.in b/dlls/windows.media.devices/Makefile.in
+--- a/dlls/windows.media.devices/Makefile.in
++++ b/dlls/windows.media.devices/Makefile.in
+@@ -1,5 +1,5 @@
+ MODULE = windows.media.devices.dll
+-IMPORTS = combase ole32 oleaut32 shcore mf mfplat mfuuid strmiids uuid user32 gdi32
++IMPORTS = combase ole32 oleaut32 shcore mf mfplat mfreadwrite mfuuid strmiids uuid user32 gdi32
+ 
+ SOURCES = \
+ 	audio.c \
+diff --git a/dlls/windows.media.devices/recording.c b/dlls/windows.media.devices/recording.c
+--- a/dlls/windows.media.devices/recording.c
++++ b/dlls/windows.media.devices/recording.c
+@@ -772,6 +772,53 @@
+     return hr;
+ }
+ 
++/* 16-bit PCM written as AAC in an MP4 (M4A) file, as an AudioGraph's file output node does; rate is 44.1 or 48 kHz */
++HRESULT write_m4a( const WCHAR *path, const INT16 *pcm, UINT32 frames, UINT32 rate, UINT32 channels )
++{
++    IMFMediaType *audio_type = NULL;
++    struct recorder *impl;
++    UINT32 done, count;
++    HRESULT hr;
++
++    if (FAILED(hr = MFStartup( MF_VERSION, MFSTARTUP_FULL ))) return hr;
++    if (!(impl = calloc( 1, sizeof(*impl) )))
++    {
++        MFShutdown();
++        return E_OUTOFMEMORY;
++    }
++    impl->IMFAsyncCallback_iface.lpVtbl = &finalize_callback_vtbl;
++    impl->audio_rate = rate;
++    impl->audio_channels = channels;
++    impl->audio_bitrate = 128000;
++    InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
++    impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": recorder.cs");
++    impl->wake = CreateEventW( NULL, FALSE, FALSE, NULL );
++    impl->finalized = CreateEventW( NULL, TRUE, FALSE, NULL );
++    if (SUCCEEDED(hr = create_audio_encoder( impl, &audio_type )) &&
++        SUCCEEDED(hr = MFCreateFile( MF_ACCESSMODE_WRITE, MF_OPENMODE_DELETE_IF_EXIST, MF_FILEFLAGS_NONE, path,
++                                     &impl->bytestream )))
++        hr = create_sink( impl, NULL, audio_type );
++    if (audio_type) IMFMediaType_Release( audio_type );
++    if (FAILED(hr))
++    {
++        WARN( "could not write %s: %#lx.\n", debugstr_w(path), hr );
++        if (impl->audio_stream)
++        {
++            IMFStreamSink_Release( impl->audio_stream );
++            impl->audio_stream = NULL;
++        }
++        recorder_free( impl );
++        return hr;
++    }
++    for (done = 0; SUCCEEDED(hr) && done < frames; done += count)
++    {
++        count = min( frames - done, 1024 );
++        hr = encode_audio( impl, pcm + done * channels, count );
++    }
++    if (FAILED(hr)) WARN( "encoding failed: %#lx.\n", hr );
++    return recorder_stop( impl );
++}
++
+ /* the time recorded so far, pauses left out */
+ LONGLONG recorder_duration( struct recorder *impl )
+ {
+diff --git a/dlls/windows.media.devices/capture_private.h b/dlls/windows.media.devices/capture_private.h
+--- a/dlls/windows.media.devices/capture_private.h
++++ b/dlls/windows.media.devices/capture_private.h
+@@ -126,6 +126,7 @@
+ extern void recorder_frame( struct recorder *recorder, const BYTE *bgra, UINT32 frame_width );
+ extern void recorder_pause( struct recorder *recorder, BOOL pause );
+ extern LONGLONG recorder_duration( struct recorder *recorder );
++extern HRESULT write_m4a( const WCHAR *path, const INT16 *pcm, UINT32 frames, UINT32 rate, UINT32 channels );
+ extern HRESULT record_result_async( BOOL stop, HRESULT error, LONGLONG duration, void **operation );
+ extern HRESULT recorder_stop( struct recorder *recorder );
+ extern HRESULT low_lag_photo_create( IMediaCapture *capture, IImageEncodingProperties *type,
