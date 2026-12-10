@@ -1,0 +1,195 @@
+Subject: windows.ui: Raise UISettings.ColorValuesChanged and TextScaleFactorChanged
+
+The events' handlers were kept but never called, so apps that restyle themselves when the light or dark theme, the
+accent colour or the text size changes (custom title bars, apps that pick their own brushes) kept the old look until
+restarted. Once a handler is added, a background thread watches the settings' registry keys and raises the events
+there, as Windows does, when what they report changes.
+diff --git a/dlls/windows.ui/uisettings.c b/dlls/windows.ui/uisettings.c
+--- a/dlls/windows.ui/uisettings.c
++++ b/dlls/windows.ui/uisettings.c
+@@ -26,7 +26,9 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(ui);
+ 
+-/* the settings' change events: handlers are kept (the values don't change while an app runs, so none is raised) */
++/* the settings' change events: ColorValuesChanged (the light or dark app theme, the accent colour) and
++ * TextScaleFactorChanged (Accessibility's text size) are raised on a background thread, as on Windows, when those
++ * settings change; the other values don't change while an app runs */
+ enum settings_event { EVENT_TEXT_SCALE, EVENT_COLORS, EVENT_EFFECTS, EVENT_SCROLLBARS, EVENT_ANIMATIONS,
+                       EVENT_MESSAGE_DURATION, EVENT_COUNT };
+ 
+@@ -42,8 +44,11 @@
+     CRITICAL_SECTION cs;
+     IUnknown **handlers[EVENT_COUNT];  /* token = event << 24 | index + 1 */
+     UINT32 handler_count[EVENT_COUNT];
++    BOOL watched;                      /* in the watcher's list */
+ };
+ 
++static void watch_settings( struct uisettings *impl );
++
+ static HRESULT handler_add( struct uisettings *impl, enum settings_event event, void *handler, EventRegistrationToken *token )
+ {
+     IUnknown **list;
+@@ -60,6 +65,7 @@
+     list[impl->handler_count[event]++] = handler;
+     token->value = ((INT64)event << 24) | impl->handler_count[event];
+     LeaveCriticalSection( &impl->cs );
++    if (event == EVENT_COLORS || event == EVENT_TEXT_SCALE) watch_settings( impl );
+     return S_OK;
+ }
+ 
+@@ -97,6 +103,154 @@
+     return CONTAINING_RECORD( iface, struct uisettings, IUISettings_iface );
+ }
+ 
++/* ---- the watcher: one thread waiting for the settings' registry keys to change ---- */
++
++static CRITICAL_SECTION watch_cs;
++static CRITICAL_SECTION_DEBUG watch_cs_debug =
++{
++    0, 0, &watch_cs,
++    { &watch_cs_debug.ProcessLocksList, &watch_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": watch_cs") }
++};
++static CRITICAL_SECTION watch_cs = { &watch_cs_debug, -1, 0, 0, 0, 0 };
++static IWeakReference **watched;   /* the UISettings objects with handlers, weakly */
++static UINT32 watched_count;
++static BOOL watcher_started;
++static DWORD watched_colours[3], watched_scale;   /* the values when the watching started, then the last seen */
++
++static const WCHAR personalize_key[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
++static const WCHAR accent_key[] = L"Software\\Microsoft\\Windows\\DWM";
++static const WCHAR accessibility_key[] = L"Software\\Microsoft\\Accessibility";
++
++static void raise_settings_event( enum settings_event event )
++{
++    IWeakReference **refs;
++    UINT32 i, j, count;
++
++    EnterCriticalSection( &watch_cs );
++    count = watched_count;
++    if ((refs = malloc( max( 1, count ) * sizeof(*refs) )))
++        for (i = 0; i < count; i++) IWeakReference_AddRef( (refs[i] = watched[i]) );
++    LeaveCriticalSection( &watch_cs );
++    if (!refs) return;
++
++    TRACE( "event %u, %u objects.\n", event, count );
++    for (i = 0; i < count; i++)
++    {
++        IUISettings *settings = NULL;
++        struct uisettings *impl;
++        IUnknown **handlers = NULL;
++        UINT32 handler_count = 0;
++
++        if (SUCCEEDED(IWeakReference_Resolve( refs[i], &IID_IUISettings, (IInspectable **)&settings )) && settings)
++        {
++            impl = impl_from_IUISettings( settings );
++            EnterCriticalSection( &impl->cs );
++            if ((handlers = malloc( max( 1, impl->handler_count[event] ) * sizeof(*handlers) )))
++            {
++                handler_count = impl->handler_count[event];
++                for (j = 0; j < handler_count; j++)
++                    if ((handlers[j] = impl->handlers[event][j])) IUnknown_AddRef( handlers[j] );
++            }
++            LeaveCriticalSection( &impl->cs );
++            for (j = 0; handlers && j < handler_count; j++)
++            {
++                if (!handlers[j]) continue;
++                ITypedEventHandler_UISettings_IInspectable_Invoke( (ITypedEventHandler_UISettings_IInspectable *)handlers[j],
++                                                                   settings, NULL );
++                IUnknown_Release( handlers[j] );
++            }
++            free( handlers );
++            IUISettings_Release( settings );
++        }
++        IWeakReference_Release( refs[i] );
++    }
++    free( refs );
++}
++
++/* what the events are about, to raise them only when it changed (a key's other values change too) */
++static void colour_state( DWORD state[3] )
++{
++    state[0] = settings_dword( personalize_key, L"AppsUseLightTheme", 1 );
++    state[1] = settings_dword( personalize_key, L"SystemUsesLightTheme", 1 );
++    state[2] = settings_dword( accent_key, L"AccentColor", 0 );
++}
++
++static DWORD WINAPI watcher_thread( void *arg )
++{
++    static const WCHAR *const keys[3] = { personalize_key, accent_key, accessibility_key };
++    DWORD new_colours[3], new_scale, ret;
++    HANDLE events[3] = {0};
++    HKEY hkeys[3] = {0};
++    UINT32 i;
++
++    SetThreadDescription( GetCurrentThread(), L"wine_uisettings_watcher" );
++    CoInitializeEx( NULL, COINIT_MULTITHREADED );
++    for (i = 0; i < 3; i++)
++    {
++        if (RegCreateKeyExW( HKEY_CURRENT_USER, keys[i], 0, NULL, 0, KEY_NOTIFY | KEY_QUERY_VALUE, NULL, &hkeys[i], NULL ))
++            hkeys[i] = NULL;
++        events[i] = CreateEventW( NULL, FALSE, FALSE, NULL );
++    }
++    for (;;)
++    {
++        /* compared once the keys are watched, so a change made meanwhile isn't missed */
++        for (i = 0; i < 3; i++)
++            if (hkeys[i]) RegNotifyChangeKeyValue( hkeys[i], FALSE, REG_NOTIFY_CHANGE_LAST_SET, events[i], TRUE );
++        colour_state( new_colours );
++        if (memcmp( watched_colours, new_colours, sizeof(new_colours) ))
++        {
++            memcpy( watched_colours, new_colours, sizeof(new_colours) );
++            raise_settings_event( EVENT_COLORS );
++        }
++        if ((new_scale = settings_dword( accessibility_key, L"TextScaleFactor", 100 )) != watched_scale)
++        {
++            watched_scale = new_scale;
++            raise_settings_event( EVENT_TEXT_SCALE );
++        }
++        ret = WaitForMultipleObjects( 3, events, FALSE, INFINITE );
++        if (ret >= WAIT_OBJECT_0 + 3) break;
++        Sleep( 50 );   /* a settings change writes several values */
++    }
++    for (i = 0; i < 3; i++)
++    {
++        if (hkeys[i]) RegCloseKey( hkeys[i] );
++        if (events[i]) CloseHandle( events[i] );
++    }
++    CoUninitialize();
++    return 0;
++}
++
++static void watch_settings( struct uisettings *impl )
++{
++    IWeakReference *ref = NULL, **grow;
++    HANDLE thread;
++
++    EnterCriticalSection( &watch_cs );
++    if (!impl->watched && SUCCEEDED(IWeakReferenceSource_GetWeakReference(
++            &impl->weak_reference_source.IWeakReferenceSource_iface, &ref )) &&
++        (grow = realloc( watched, (watched_count + 1) * sizeof(*grow) )))
++    {
++        watched = grow;
++        watched[watched_count++] = ref;
++        ref = NULL;
++        impl->watched = TRUE;
++    }
++    if (ref) IWeakReference_Release( ref );
++    if (!watcher_started)
++    {
++        /* what the app has seen: changes from now on raise the events */
++        colour_state( watched_colours );
++        watched_scale = settings_dword( accessibility_key, L"TextScaleFactor", 100 );
++        if ((thread = CreateThread( NULL, 0, watcher_thread, NULL, 0, NULL )))
++        {
++            watcher_started = TRUE;
++            CloseHandle( thread );
++        }
++    }
++    LeaveCriticalSection( &watch_cs );
++}
++
+ static HRESULT WINAPI uisettings_QueryInterface( IUISettings *iface, REFIID iid, void **out )
+ {
+     struct uisettings *impl = impl_from_IUISettings( iface );
