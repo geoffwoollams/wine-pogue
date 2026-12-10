@@ -3438,6 +3438,66 @@ static void check_api_surface(void)
         }
     }
 
+    /* Star columns with limits: one held at its MinWidth or MaxWidth leaves the rest to the others (Calculator's
+     * graphing page: 2* and a * of at least 300 in 320 are 20 and 300) */
+    if (the_page)
+    {
+        static const struct { const WCHAR *columns; float width, first, second; } tests[] =
+        {
+            { L"<ColumnDefinition Width=\"2*\"/><ColumnDefinition Width=\"*\" MinWidth=\"300\" MaxWidth=\"420\"/>", 320, 20, 300 },
+            { L"<ColumnDefinition Width=\"2*\"/><ColumnDefinition Width=\"*\" MaxWidth=\"200\"/>", 900, 700, 200 },
+            { L"<ColumnDefinition Width=\"*\" MaxWidth=\"100\"/><ColumnDefinition Width=\"*\"/>", 400, 100, 300 },
+            { L"<ColumnDefinition Width=\"*\"/><ColumnDefinition Width=\"*\"/>", 400, 200, 200 },
+        };
+        IVector_UIElement *page_children, *children;
+        IPanel *panel;
+        unsigned int i;
+
+        IFrameworkElement2 *page_grid = page_root(the_page);
+
+        if (!page_grid) goto star_done;
+        IFrameworkElement2_QueryInterface(page_grid, &IID_IPanel, (void **)&panel);
+        IPanel_get_Children(panel, &page_children);
+        IPanel_Release(panel);
+        for (i = 0; i < ARRAYSIZE(tests); i++)
+        {
+            WCHAR markup[1024];
+            IInspectable *object;
+            IUIElement *ui, *child[2];
+            UINT32 index;
+
+            swprintf(markup, ARRAYSIZE(markup), L"<Grid xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" "
+                     L"Width=\"%g\" Height=\"10\" HorizontalAlignment=\"Left\" VerticalAlignment=\"Top\">"
+                     L"<Grid.ColumnDefinitions>%s</Grid.ColumnDefinitions><Border/><Border Grid.Column=\"1\"/></Grid>",
+                     tests[i].width, tests[i].columns);
+            if (!(object = xaml_load(markup, &hr))) { check(0, "XamlReader.Load of star limits test %u, hr %#lx", i, hr); continue; }
+            IInspectable_QueryInterface(object, &IID_IUIElement, (void **)&ui);
+            IVector_UIElement_Append(page_children, ui);
+            pump(50);
+            IInspectable_QueryInterface(object, &IID_IPanel, (void **)&panel);
+            IPanel_get_Children(panel, &children);
+            IPanel_Release(panel);
+            IVector_UIElement_GetAt(children, 0, &child[0]);
+            IVector_UIElement_GetAt(children, 1, &child[1]);
+            IVector_UIElement_Release(children);
+            check(fabs(actual(child[0], FALSE) - tests[i].first) < 0.5 && fabs(actual(child[1], FALSE) - tests[i].second) < 0.5,
+                  "star limits test %u: columns %.0f and %.0f in %.0f (%.1f, %.1f)", i, tests[i].first, tests[i].second,
+                  tests[i].width, actual(child[0], FALSE), actual(child[1], FALSE));
+            IUIElement_Release(child[0]);
+            IUIElement_Release(child[1]);
+            {
+                boolean found = FALSE;
+                if (SUCCEEDED(IVector_UIElement_IndexOf(page_children, ui, &index, &found)) && found)
+                    IVector_UIElement_RemoveAt(page_children, index);
+            }
+            IUIElement_Release(ui);
+            IInspectable_Release(object);
+        }
+        IVector_UIElement_Release(page_children);
+        IFrameworkElement2_Release(page_grid);
+    star_done:;
+    }
+
     /* a PathGeometry of figures and segments, from markup (with and without the collection elements) and from code */
     {
         static const WCHAR *const markups[] =
