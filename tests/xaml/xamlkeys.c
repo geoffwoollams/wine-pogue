@@ -1073,6 +1073,38 @@ static void test_try_focus_async(void)
     IFocusManagerStatics5_Release(statics);
 }
 
+/* FrameworkElement's base GoToElementStateCore goes to the template's state; InvalidateViewport is there for elements
+ * that scroll their content themselves */
+static void test_element_state_core(void)
+{
+    IFrameworkElementOverrides2 *overrides = NULL;
+    IFrameworkElementProtected7 *protected7 = NULL;
+    boolean done = FALSE;
+    HSTRING str;
+
+    IUIElement_QueryInterface(b1, &IID_IFrameworkElementOverrides2, (void **)&overrides);
+    check(overrides != NULL, "a Button has FrameworkElement's GoToElementStateCore");
+    if (overrides)
+    {
+        WindowsCreateString(L"Pressed", 7, &str);
+        IFrameworkElementOverrides2_GoToElementStateCore(overrides, str, FALSE, &done);
+        WindowsDeleteString(str);
+        check(done, "which goes to its template's Pressed state");
+        WindowsCreateString(L"NoSuchState", 11, &str);
+        done = TRUE;
+        IFrameworkElementOverrides2_GoToElementStateCore(overrides, str, FALSE, &done);
+        WindowsDeleteString(str);
+        check(!done, "and not to a state it doesn't have");
+        WindowsCreateString(L"Normal", 6, &str);
+        IFrameworkElementOverrides2_GoToElementStateCore(overrides, str, FALSE, &done);
+        WindowsDeleteString(str);
+        IFrameworkElementOverrides2_Release(overrides);
+    }
+    IUIElement_QueryInterface(b1, &IID_IFrameworkElementProtected7, (void **)&protected7);
+    check(protected7 && IFrameworkElementProtected7_InvalidateViewport(protected7) == S_OK, "InvalidateViewport is there");
+    if (protected7) IFrameworkElementProtected7_Release(protected7);
+}
+
 /* AnchorRequested: the handler sees the registered candidates and may name the anchor */
 static int anchor_requests, anchor_candidates;
 static IUIElement *anchor_choice;
@@ -1585,6 +1617,7 @@ static void run_tests(void)
     test_access_keys();
     test_ui_command();
     test_try_focus_async();
+    test_element_state_core();
 }
 
 static void CALLBACK start_tests(HWND unused, UINT msg, UINT_PTR id, DWORD time)
