@@ -528,6 +528,40 @@ static class Program
             return render.SoundLevel == SoundLevel.Full && capture.SoundLevel == SoundLevel.Full && plain.SoundLevel == SoundLevel.Full;
         });
 
+        // FaceDetector/FaceTracker: no detection model, so no faces, but the formats, sizes and checks of Windows
+        Check("face detector", () =>
+        {
+            var formats = Windows.Media.FaceAnalysis.FaceDetector.GetSupportedBitmapPixelFormats();
+            var detector = Wait(Windows.Media.FaceAnalysis.FaceDetector.CreateAsync());
+            var tracker = Wait(Windows.Media.FaceAnalysis.FaceTracker.CreateAsync());
+            var gray = new Windows.Graphics.Imaging.SoftwareBitmap(Windows.Graphics.Imaging.BitmapPixelFormat.Gray8, 64, 64);
+            var faces = Wait(detector.DetectFacesAsync(gray));
+            bool rejected = false;
+            try { Wait(detector.DetectFacesAsync(new Windows.Graphics.Imaging.SoftwareBitmap(Windows.Graphics.Imaging.BitmapPixelFormat.Bgra8, 64, 64))); }
+            catch (ArgumentException) { rejected = true; }
+            var frame = Windows.Media.VideoFrame.CreateWithSoftwareBitmap(gray);
+            var tracked = Wait(tracker.ProcessNextFrameAsync(frame));
+            detector.MinDetectableFaceSize = new Windows.Graphics.Imaging.BitmapSize { Width = 60, Height = 60 };
+            Console.WriteLine($"     supported {Windows.Media.FaceAnalysis.FaceDetector.IsSupported}, formats {string.Join(",", formats)}, " +
+                              $"{faces.Count} faces, {tracked.Count} tracked, Bgra8 rejected {rejected}, min {detector.MinDetectableFaceSize.Width}");
+            return Windows.Media.FaceAnalysis.FaceDetector.IsSupported && Windows.Media.FaceAnalysis.FaceTracker.IsSupported &&
+                   formats.Count == 2 && Windows.Media.FaceAnalysis.FaceDetector.IsBitmapPixelFormatSupported(Windows.Graphics.Imaging.BitmapPixelFormat.Nv12) &&
+                   !Windows.Media.FaceAnalysis.FaceTracker.IsBitmapPixelFormatSupported(Windows.Graphics.Imaging.BitmapPixelFormat.Bgra8) &&
+                   faces.Count == 0 && tracked.Count == 0 && rejected && detector.MinDetectableFaceSize.Width == 60;
+        });
+        Check("play to manager", () =>
+        {
+            var manager = Windows.Media.PlayTo.PlayToManager.GetForCurrentView();
+            Windows.Foundation.TypedEventHandler<Windows.Media.PlayTo.PlayToManager, Windows.Media.PlayTo.PlayToSourceRequestedEventArgs> handler = (m, e) => { };
+            manager.SourceRequested += handler;
+            manager.SourceRequested -= handler;
+            bool initial = manager.DefaultSourceSelection;
+            manager.DefaultSourceSelection = false;
+            Windows.Media.PlayTo.PlayToManager.ShowPlayToUI();
+            Console.WriteLine($"     default source selection {initial} -> {manager.DefaultSourceSelection}");
+            return initial && !Windows.Media.PlayTo.PlayToManager.GetForCurrentView().DefaultSourceSelection;
+        });
+
         // speech recognition: no engine, so a recognition hears nothing and ends after the initial silence timeout
         // (or StopRecognitionAsync) with no text, Rejected; the recognizer's state changes on the way
         Check("speech recognizer settings", () =>
