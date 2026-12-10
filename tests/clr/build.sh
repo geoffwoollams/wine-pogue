@@ -39,9 +39,9 @@ done
 # each app twice: Any CPU (runs as 64-bit) and Any CPU preferring 32-bit (the Windows 8.x default: runs as 32-bit)
 # phoneapp also refers to Wine's own Windows Phone metadata (windows.phone.winmd, installed in each prefix's WinMetaData;
 # its references pointed at the contract files like the ones above)
-for t in winrtcore xamlapp phoneapp audiograph; do
+for t in winrtcore xamlapp phoneapp mobileapp audiograph; do
     extra=()
-    if [ $t = phoneapp ]; then
+    if [ $t = phoneapp ] || [ $t = mobileapp ]; then
         dotnet "$CLR/winrefs-tool/winrefs.dll" "$CLR/refasm" "$WINMD"/*.winmd -- "$WINE_ROOT/share/wine/winmd/windows.phone.winmd" >/dev/null
         extra=("-r:$CLR/refasm/windows.phone.winmd")
     fi
