@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 #define COBJMACROS
 #include "windef.h"
@@ -480,6 +481,116 @@ static void test_control_overrides6(void)
           "Handled in OnPreviewKeyDown stops the key's KeyDown");
 }
 
+/* ScrollViewer's scroll anchoring (IScrollAnchorProvider): content growing above the view doesn't move it */
+static IScrollViewer *anchor_sv;
+static IFrameworkElement *anchor_items[10];
+
+static void build_anchor_test(IVector_UIElement *children)
+{
+    IStackPanel *stack = activate(L"Windows.UI.Xaml.Controls.StackPanel", &IID_IStackPanel);
+    IContentControl *cc;
+    IScrollAnchorProvider *provider;
+    IVector_UIElement *items;
+    IPanel *panel;
+    IUIElement *ui;
+    int i;
+
+    anchor_sv = activate(L"Windows.UI.Xaml.Controls.ScrollViewer", &IID_IScrollViewer);
+    if (!anchor_sv) return;
+    IScrollViewer_QueryInterface(anchor_sv, &IID_IFrameworkElement, (void **)&ui);
+    IFrameworkElement_put_Height((IFrameworkElement *)ui, 120);
+    IFrameworkElement_put_Width((IFrameworkElement *)ui, 200);
+    IFrameworkElement_put_HorizontalAlignment((IFrameworkElement *)ui, HorizontalAlignment_Left);
+    IFrameworkElement_Release((IFrameworkElement *)ui);
+    IStackPanel_QueryInterface(stack, &IID_IPanel, (void **)&panel);
+    IPanel_get_Children(panel, &items);
+    IScrollViewer_QueryInterface(anchor_sv, &IID_IScrollAnchorProvider, (void **)&provider);
+    check(provider != NULL, "ScrollViewer has IScrollAnchorProvider");
+    for (i = 0; i < 10; i++)
+    {
+        IBorder *border = activate(L"Windows.UI.Xaml.Controls.Border", &IID_IBorder);
+        IBrush *brush = solid(i * 20, 100, 200);
+        IBorder_put_Background(border, brush);
+        IBrush_Release(brush);
+        IBorder_QueryInterface(border, &IID_IFrameworkElement, (void **)&anchor_items[i]);
+        IFrameworkElement_put_Height(anchor_items[i], 50);
+        IBorder_QueryInterface(border, &IID_IUIElement, (void **)&ui);
+        IVector_UIElement_Append(items, ui);
+        if (provider) IScrollAnchorProvider_RegisterAnchorCandidate(provider, ui);
+        IUIElement_Release(ui);
+        IBorder_Release(border);
+    }
+    if (provider) IScrollAnchorProvider_Release(provider);
+    IVector_UIElement_Release(items);
+    IPanel_Release(panel);
+    IScrollViewer_QueryInterface(anchor_sv, &IID_IContentControl, (void **)&cc);
+    IContentControl_put_Content(cc, (IInspectable *)stack);
+    IContentControl_Release(cc);
+    IStackPanel_Release(stack);
+    IScrollViewer_QueryInterface(anchor_sv, &IID_IUIElement, (void **)&ui);
+    IVector_UIElement_Append(children, ui);
+    IUIElement_Release(ui);
+}
+
+static void test_scroll_anchor(void)
+{
+    IScrollAnchorProvider *provider;
+    IScrollViewer4 *sv4;
+    IUIElement *anchor = NULL;
+    double offset = -1;
+
+    if (!anchor_sv) return;
+    {
+        double eh = -1, vh = -1;
+        IUIElement_UpdateLayout(root);
+        pump(150);
+        IScrollViewer_get_ExtentHeight(anchor_sv, &eh);
+        IScrollViewer_get_ViewportHeight(anchor_sv, &vh);
+        printf("anchor sv extent %g viewport %g\n", eh, vh);
+    }
+    IScrollViewer_ScrollToVerticalOffset(anchor_sv, 200);
+    pump(200);
+    IUIElement_UpdateLayout(root);
+    pump(150);
+    IScrollViewer_get_VerticalOffset(anchor_sv, &offset);
+    check(offset == 200, "the anchoring ScrollViewer scrolled to 200 (%g)", offset);
+    IScrollViewer_QueryInterface(anchor_sv, &IID_IScrollAnchorProvider, (void **)&provider);
+    IScrollAnchorProvider_get_CurrentAnchor(provider, &anchor);
+    {
+        IUIElement *fifth;
+        IFrameworkElement_QueryInterface(anchor_items[4], &IID_IUIElement, (void **)&fifth);
+        check(anchor && same((IUnknown *)anchor, (IUnknown *)fifth), "its CurrentAnchor is the item at the top of the view");
+        IUIElement_Release(fifth);
+    }
+    if (anchor) IUIElement_Release(anchor);
+    IFrameworkElement_put_Height(anchor_items[0], 100);   /* 50 px more above the view */
+    IUIElement_UpdateLayout(root);
+    pump(150);
+    IScrollViewer_get_VerticalOffset(anchor_sv, &offset);
+    check(offset == 250, "an item above the view growing by 50 moves the offset with it (%g)", offset);
+
+    IScrollViewer_QueryInterface(anchor_sv, &IID_IScrollViewer4, (void **)&sv4);
+    IScrollViewer4_put_VerticalAnchorRatio(sv4, NAN);
+    IFrameworkElement_put_Height(anchor_items[0], 50);
+    IUIElement_UpdateLayout(root);
+    pump(150);
+    IScrollViewer_get_VerticalOffset(anchor_sv, &offset);
+    check(offset == 250, "with VerticalAnchorRatio NaN it doesn't (%g)", offset);
+    IScrollViewer4_put_VerticalAnchorRatio(sv4, 0);
+    IScrollViewer4_Release(sv4);
+
+    IScrollViewer_ScrollToVerticalOffset(anchor_sv, 0);
+    pump(100);
+    IUIElement_UpdateLayout(root);
+    pump(150);
+    IFrameworkElement_put_Height(anchor_items[0], 80);
+    IUIElement_UpdateLayout(root);
+    pump(150);
+    IScrollViewer_get_VerticalOffset(anchor_sv, &offset);
+    check(offset == 0, "and a view at the top stays at the top (%g)", offset);
+    IScrollAnchorProvider_Release(provider);
+}
+
 static void test_frame_state(void)
 {
     IFrame *frame = activate(L"Windows.UI.Xaml.Controls.Frame", &IID_IFrame), *frame2;
@@ -775,6 +886,7 @@ static void run_tests(void)
     }
     test_frame_state();
     test_control_overrides6();
+    test_scroll_anchor();
 }
 
 static void CALLBACK start_tests(HWND unused, UINT msg, UINT_PTR id, DWORD time)
@@ -872,6 +984,7 @@ static void build_tree(IWindow *window)
         }
         if (factory) IButtonFactory_Release(factory);
     }
+    build_anchor_test(children);
     IVector_UIElement_Release(children);
     IPanel_Release(panel);
     listen_to(root);
