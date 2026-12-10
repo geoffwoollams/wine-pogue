@@ -132,9 +132,11 @@ def scan(tree, known):
                 for line in re.finditer(r'[^\n]*&IID_\w+[^\n]*', text):
                     for word in set(re.findall(r'\w+', line.group(0))): iid_lines[word].append(line)
             for m in arrays:
-                # or by a comment on the line before it: /* implements Windows.Services.Store.IStoreProduct */
-                note = re.search(r'/\*\s*implements\s+([\w.]+)\s*\*/\s*$', text[max(0, m.start() - 200):m.start()])
-                if note: tables.append((note.group(1), m.group(2)))
+                # or by comments on the lines before it: /* implements Windows.Services.Store.IStoreProduct */, one
+                # per interface when a table serves several of the same layout
+                notes = re.search(r'(?:/\*\s*implements\s+[\w.]+\s*\*/\s*)+$', text[max(0, m.start() - 400):m.start()])
+                if notes:
+                    for name in re.findall(r'implements\s+([\w.]+)', notes.group(0)): tables.append((name, m.group(2)))
                 for use in iid_lines.get(m.group(1), ()):
                     iid = re.search(r'&IID_(\w+)', use.group(0))
                     if iid and use.start() != m.start():
