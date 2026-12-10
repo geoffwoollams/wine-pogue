@@ -76,7 +76,9 @@ WINE_CLASSES = {
     # ours (setup-prefix.sh): GE-Proton's windows.storage has CreateFromFile and CreateFromUri as stubs (Paint 3D), and
     # its memory stream FlushAsync and GetInputStreamAt (Camera's photos)
     "uwp-storage.dll": ["Windows.Storage.Streams.RandomAccessStreamReference",
-                        "Windows.Storage.Streams.InMemoryRandomAccessStream"],
+                        "Windows.Storage.Streams.InMemoryRandomAccessStream",
+                        # its RandomAccessStream has no factory (CopyAsync, CopyAndCloseAsync)
+                        "Windows.Storage.Streams.RandomAccessStream"],
     # URL query decoding for link activation (Uri.QueryParsed); older prefixes lack the registration
     "iertutil.dll": ["Windows.Foundation.WwwFormUrlDecoder"],
     # Windows Information Protection, which apps (Paint 3D) look for: absent, as on a personal device
