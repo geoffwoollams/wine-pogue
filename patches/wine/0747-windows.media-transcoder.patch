@@ -1,0 +1,1607 @@
+Subject: windows.media: MediaTranscoder transcodes files and streams
+
+MediaTranscoder's prepare and transcode methods were stubs. Apps that convert or trim videos and sound (video
+editors, voice recorders, sharing a clip at a smaller size) now get a PrepareTranscodeResult and a
+TranscodeAsync action that reports progress, can be cancelled, and writes:
+- MP4 with H.264 video and AAC sound (CreateMp4 profiles at any size and frame rate);
+- M4A (AAC sound);
+- WAV (16-bit PCM).
+TrimStartTime and TrimStopTime cut the start and end. Other profiles (WMV, WMA, MP3, HEVC, VP9, AV1, FLAC, ALAC)
+give CanTranscode false with CodecNotFound, as Windows does without the encoder. Streams go through temporary
+files. Effects are activated and configured but not applied. The work is done by windows.media.devices'
+H.264/AAC encoders and MP4 writer (from the camera recorder), exported as __wine_transcode_file.
+diff --git a/dlls/windows.media/transcoder.c b/dlls/windows.media/transcoder.c
+--- a/dlls/windows.media/transcoder.c
++++ b/dlls/windows.media/transcoder.c
+@@ -17,16 +17,812 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
++
++#define WIDL_using_Windows_Media_Core
+ #include "private.h"
++#include "roapi.h"
++#include "shcore.h"
+ #include "wine/debug.h"
+ #include "wine/iid_once.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(media);
+ 
++/* windows.media.devices' encoders (H.264, AAC) and MP4 writer do the work */
++typedef HRESULT (CDECL *transcode_file_fn)( const WCHAR *src, const WCHAR *dst, const UINT32 *video, const UINT32 *audio,
++                                            BOOL wav, INT64 trim_start, INT64 trim_end,
++                                            void (CDECL *progress)( void *context, double percent ), void *context,
++                                            const LONG *cancel );
++
++static transcode_file_fn get_transcode_file(void)
++{
++    static transcode_file_fn fn;
++    HMODULE module;
++
++    if (!fn && (module = LoadLibraryW( L"windows.media.devices.dll" )))
++        fn = (transcode_file_fn)GetProcAddress( module, "__wine_transcode_file" );
++    return fn;
++}
++
++/* what to make: an MP4 file (H.264 and/or AAC) or a WAV file */
++struct transcode_job
++{
++    LONG ref;
++    WCHAR src[MAX_PATH], dst[MAX_PATH];
++    IStream *src_stream, *dst_stream;   /* streams copied to and from those (temporary) files */
++    BOOL has_video, has_audio, wav;
++    UINT32 video[4];                    /* width, height, frames a second, bit rate */
++    UINT32 audio[3];                    /* rate, channels, bit rate */
++    INT64 trim_start, trim_end;
++};
++
++static void job_release( struct transcode_job *job )
++{
++    if (InterlockedDecrement( &job->ref )) return;
++    if (job->src_stream)
++    {
++        IStream_Release( job->src_stream );
++        DeleteFileW( job->src );
++    }
++    if (job->dst_stream)
++    {
++        IStream_Release( job->dst_stream );
++        DeleteFileW( job->dst );
++    }
++    free( job );
++}
++
++/* ---- IAsyncActionWithProgress<double>: TranscodeAsync ---- */
++
++struct transcode_action
++{
++    IAsyncActionWithProgress_DOUBLE IAsyncActionWithProgress_DOUBLE_iface;
++    IAsyncInfo IAsyncInfo_iface;
++    LONG ref;
++    CRITICAL_SECTION cs;
++    AsyncStatus status;
++    HRESULT error;
++    LONG cancel;
++    IAsyncActionProgressHandler_DOUBLE *progress;
++    IAsyncActionWithProgressCompletedHandler_DOUBLE *completed;
++    BOOL completed_set;
++    struct transcode_job *job;
++};
++
++static inline struct transcode_action *impl_from_IAsyncActionWithProgress_DOUBLE( IAsyncActionWithProgress_DOUBLE *iface )
++{
++    return CONTAINING_RECORD( iface, struct transcode_action, IAsyncActionWithProgress_DOUBLE_iface );
++}
++
++static HRESULT WINAPI action_QueryInterface( IAsyncActionWithProgress_DOUBLE *iface, REFIID iid, void **out )
++{
++    struct transcode_action *impl = impl_from_IAsyncActionWithProgress_DOUBLE( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IAsyncActionWithProgress_DOUBLE ))
++        *out = &impl->IAsyncActionWithProgress_DOUBLE_iface;
++    else if (IsEqualGUID( iid, &IID_IAsyncInfo )) *out = &impl->IAsyncInfo_iface;
++    else
++    {
++        if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI action_AddRef( IAsyncActionWithProgress_DOUBLE *iface )
++{
++    struct transcode_action *impl = impl_from_IAsyncActionWithProgress_DOUBLE( iface );
++    return InterlockedIncrement( &impl->ref );
++}
++
++static ULONG WINAPI action_Release( IAsyncActionWithProgress_DOUBLE *iface )
++{
++    struct transcode_action *impl = impl_from_IAsyncActionWithProgress_DOUBLE( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        if (impl->progress) IAsyncActionProgressHandler_DOUBLE_Release( impl->progress );
++        if (impl->completed) IAsyncActionWithProgressCompletedHandler_DOUBLE_Release( impl->completed );
++        if (impl->job) job_release( impl->job );
++        impl->cs.DebugInfo->Spare[0] = 0;
++        DeleteCriticalSection( &impl->cs );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI action_GetIids( IAsyncActionWithProgress_DOUBLE *iface, ULONG *count, IID **iids )
++{
++    if (!(*iids = CoTaskMemAlloc( 2 * sizeof(IID) ))) return E_OUTOFMEMORY;
++    (*iids)[0] = IID_IAsyncActionWithProgress_DOUBLE;
++    (*iids)[1] = IID_IAsyncInfo;
++    *count = 2;
++    return S_OK;
++}
++
++static HRESULT WINAPI action_GetRuntimeClassName( IAsyncActionWithProgress_DOUBLE *iface, HSTRING *name )
++{
++    static const WCHAR class_name[] = L"Windows.Foundation.IAsyncActionWithProgress`1<Double>";
++    return WindowsCreateString( class_name, ARRAY_SIZE(class_name) - 1, name );
++}
++
++static HRESULT WINAPI action_GetTrustLevel( IAsyncActionWithProgress_DOUBLE *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI action_put_Progress( IAsyncActionWithProgress_DOUBLE *iface, IAsyncActionProgressHandler_DOUBLE *handler )
++{
++    struct transcode_action *impl = impl_from_IAsyncActionWithProgress_DOUBLE( iface );
++    IAsyncActionProgressHandler_DOUBLE *old;
++
++    TRACE( "iface %p, handler %p.\n", iface, handler );
++    if (handler) IAsyncActionProgressHandler_DOUBLE_AddRef( handler );
++    EnterCriticalSection( &impl->cs );
++    old = impl->progress;
++    impl->progress = handler;
++    LeaveCriticalSection( &impl->cs );
++    if (old) IAsyncActionProgressHandler_DOUBLE_Release( old );
++    return S_OK;
++}
++
++static HRESULT WINAPI action_get_Progress( IAsyncActionWithProgress_DOUBLE *iface, IAsyncActionProgressHandler_DOUBLE **handler )
++{
++    struct transcode_action *impl = impl_from_IAsyncActionWithProgress_DOUBLE( iface );
++
++    EnterCriticalSection( &impl->cs );
++    if ((*handler = impl->progress)) IAsyncActionProgressHandler_DOUBLE_AddRef( *handler );
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI action_put_Completed( IAsyncActionWithProgress_DOUBLE *iface,
++                                            IAsyncActionWithProgressCompletedHandler_DOUBLE *handler )
++{
++    struct transcode_action *impl = impl_from_IAsyncActionWithProgress_DOUBLE( iface );
++    AsyncStatus status;
++
++    TRACE( "iface %p, handler %p.\n", iface, handler );
++    EnterCriticalSection( &impl->cs );
++    if (impl->completed_set)
++    {
++        LeaveCriticalSection( &impl->cs );
++        return E_ILLEGAL_DELEGATE_ASSIGNMENT;
++    }
++    impl->completed_set = TRUE;
++    status = impl->status;
++    if (handler && status == Started)
++    {
++        IAsyncActionWithProgressCompletedHandler_DOUBLE_AddRef( handler );
++        impl->completed = handler;
++        handler = NULL;
++    }
++    LeaveCriticalSection( &impl->cs );
++    /* already done: called at once */
++    if (handler) IAsyncActionWithProgressCompletedHandler_DOUBLE_Invoke( handler, iface, status );
++    return S_OK;
++}
++
++static HRESULT WINAPI action_get_Completed( IAsyncActionWithProgress_DOUBLE *iface,
++                                            IAsyncActionWithProgressCompletedHandler_DOUBLE **handler )
++{
++    struct transcode_action *impl = impl_from_IAsyncActionWithProgress_DOUBLE( iface );
++
++    EnterCriticalSection( &impl->cs );
++    if ((*handler = impl->completed)) IAsyncActionWithProgressCompletedHandler_DOUBLE_AddRef( *handler );
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI action_GetResults( IAsyncActionWithProgress_DOUBLE *iface )
++{
++    struct transcode_action *impl = impl_from_IAsyncActionWithProgress_DOUBLE( iface );
++    HRESULT hr;
++
++    EnterCriticalSection( &impl->cs );
++    if (impl->status == Completed) hr = S_OK;
++    else if (impl->status == Error) hr = impl->error;
++    else hr = E_ILLEGAL_METHOD_CALL;
++    LeaveCriticalSection( &impl->cs );
++    return hr;
++}
++
++static const struct IAsyncActionWithProgress_DOUBLEVtbl action_vtbl =
++{
++    action_QueryInterface,
++    action_AddRef,
++    action_Release,
++    action_GetIids,
++    action_GetRuntimeClassName,
++    action_GetTrustLevel,
++    action_put_Progress,
++    action_get_Progress,
++    action_put_Completed,
++    action_get_Completed,
++    action_GetResults,
++};
++
++DEFINE_IINSPECTABLE_( action_info, IAsyncInfo, struct transcode_action, action_from_IAsyncInfo, IAsyncInfo_iface,
++                      &impl->IAsyncActionWithProgress_DOUBLE_iface )
++
++static HRESULT WINAPI action_info_get_Id( IAsyncInfo *iface, UINT32 *id )
++{
++    *id = 1;
++    return S_OK;
++}
++
++static HRESULT WINAPI action_info_get_Status( IAsyncInfo *iface, AsyncStatus *status )
++{
++    struct transcode_action *impl = action_from_IAsyncInfo( iface );
++
++    EnterCriticalSection( &impl->cs );
++    *status = impl->status;
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI action_info_get_ErrorCode( IAsyncInfo *iface, HRESULT *error )
++{
++    struct transcode_action *impl = action_from_IAsyncInfo( iface );
++
++    EnterCriticalSection( &impl->cs );
++    *error = impl->status == Error ? impl->error : S_OK;
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI action_info_Cancel( IAsyncInfo *iface )
++{
++    struct transcode_action *impl = action_from_IAsyncInfo( iface );
++
++    TRACE( "iface %p.\n", iface );
++    InterlockedExchange( &impl->cancel, 1 );
++    return S_OK;
++}
++
++static HRESULT WINAPI action_info_Close( IAsyncInfo *iface )
++{
++    return S_OK;
++}
++
++static const struct IAsyncInfoVtbl action_info_vtbl =
++{
++    action_info_QueryInterface,
++    action_info_AddRef,
++    action_info_Release,
++    action_info_GetIids,
++    action_info_GetRuntimeClassName,
++    action_info_GetTrustLevel,
++    action_info_get_Id,
++    action_info_get_Status,
++    action_info_get_ErrorCode,
++    action_info_Cancel,
++    action_info_Close,
++};
++
++static void CDECL action_progress( void *context, double percent )
++{
++    struct transcode_action *impl = context;
++    IAsyncActionProgressHandler_DOUBLE *handler;
++
++    EnterCriticalSection( &impl->cs );
++    if ((handler = impl->progress)) IAsyncActionProgressHandler_DOUBLE_AddRef( handler );
++    LeaveCriticalSection( &impl->cs );
++    if (!handler) return;
++    IAsyncActionProgressHandler_DOUBLE_Invoke( handler, &impl->IAsyncActionWithProgress_DOUBLE_iface, percent );
++    IAsyncActionProgressHandler_DOUBLE_Release( handler );
++}
++
++/* an IStream's contents to a file, or back */
++static HRESULT copy_stream( IStream *stream, const WCHAR *path, BOOL to_file )
++{
++    LARGE_INTEGER zero = {{0}};
++    BYTE buffer[65536];
++    HANDLE file;
++    ULONG done;
++    DWORD count;
++    HRESULT hr;
++
++    file = CreateFileW( path, to_file ? GENERIC_WRITE : GENERIC_READ, 0, NULL, to_file ? CREATE_ALWAYS : OPEN_EXISTING, 0, NULL );
++    if (file == INVALID_HANDLE_VALUE) return HRESULT_FROM_WIN32( GetLastError() );
++    if (SUCCEEDED(hr = IStream_Seek( stream, zero, STREAM_SEEK_SET, NULL )))
++    {
++        if (!to_file)
++        {
++            ULARGE_INTEGER size = {{0}};
++            IStream_SetSize( stream, size );
++        }
++        for (;;)
++        {
++            if (to_file)
++            {
++                if (FAILED(hr = IStream_Read( stream, buffer, sizeof(buffer), &done )) || !done) break;
++                if (!WriteFile( file, buffer, done, &count, NULL ))
++                {
++                    hr = HRESULT_FROM_WIN32( GetLastError() );
++                    break;
++                }
++            }
++            else
++            {
++                if (!ReadFile( file, buffer, sizeof(buffer), &count, NULL ))
++                {
++                    hr = HRESULT_FROM_WIN32( GetLastError() );
++                    break;
++                }
++                if (!count) break;
++                if (FAILED(hr = IStream_Write( stream, buffer, count, &done ))) break;
++            }
++        }
++        if (hr == S_FALSE) hr = S_OK;
++        if (!to_file) IStream_Commit( stream, STGC_DEFAULT );
++    }
++    CloseHandle( file );
++    return hr;
++}
++
++static void CALLBACK action_run( TP_CALLBACK_INSTANCE *instance, void *context )
++{
++    struct transcode_action *impl = context;
++    struct transcode_job *job = impl->job;
++    IAsyncActionWithProgressCompletedHandler_DOUBLE *handler;
++    transcode_file_fn transcode;
++    AsyncStatus status;
++    HRESULT hr = S_OK;
++
++    if (job->src_stream) hr = copy_stream( job->src_stream, job->src, TRUE );
++    if (SUCCEEDED(hr))
++    {
++        if (!(transcode = get_transcode_file())) hr = 0xc00d5212; /* MF_E_TOPO_CODEC_NOT_FOUND */
++        else hr = transcode( job->src, job->dst, job->has_video ? job->video : NULL, job->has_audio ? job->audio : NULL,
++                             job->wav, job->trim_start, job->trim_end, action_progress, impl, &impl->cancel );
++    }
++    if (SUCCEEDED(hr) && job->dst_stream) hr = copy_stream( job->dst_stream, job->dst, FALSE );
++    TRACE( "%s -> %s: hr %#lx.\n", debugstr_w(job->src), debugstr_w(job->dst), hr );
++
++    EnterCriticalSection( &impl->cs );
++    if (hr == E_ABORT) status = Canceled;
++    else if (FAILED(hr)) status = Error;
++    else status = Completed;
++    impl->status = status;
++    impl->error = hr == E_ABORT ? HRESULT_FROM_WIN32( ERROR_CANCELLED ) : hr;
++    handler = impl->completed;
++    impl->completed = NULL;
++    LeaveCriticalSection( &impl->cs );
++    if (handler)
++    {
++        IAsyncActionWithProgressCompletedHandler_DOUBLE_Invoke( handler, &impl->IAsyncActionWithProgress_DOUBLE_iface, status );
++        IAsyncActionWithProgressCompletedHandler_DOUBLE_Release( handler );
++    }
++    IAsyncActionWithProgress_DOUBLE_Release( &impl->IAsyncActionWithProgress_DOUBLE_iface );
++}
++
++static HRESULT transcode_action_start( struct transcode_job *job, IAsyncActionWithProgress_DOUBLE **out )
++{
++    struct transcode_action *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IAsyncActionWithProgress_DOUBLE_iface.lpVtbl = &action_vtbl;
++    impl->IAsyncInfo_iface.lpVtbl = &action_info_vtbl;
++    impl->ref = 2;   /* one for the thread */
++    impl->status = Started;
++    InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
++    impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": transcode_action.cs");
++    InterlockedIncrement( &job->ref );
++    impl->job = job;
++    if (!TrySubmitThreadpoolCallback( action_run, impl, NULL ))
++    {
++        HRESULT hr = HRESULT_FROM_WIN32( GetLastError() );
++        impl->ref = 1;
++        IAsyncActionWithProgress_DOUBLE_Release( &impl->IAsyncActionWithProgress_DOUBLE_iface );
++        return hr;
++    }
++    *out = &impl->IAsyncActionWithProgress_DOUBLE_iface;
++    return S_OK;
++}
++
++/* ---- PrepareTranscodeResult ---- */
++
++struct prepare_result
++{
++    IPrepareTranscodeResult IPrepareTranscodeResult_iface;
++    LONG ref;
++    TranscodeFailureReason reason;
++    struct transcode_job *job;
++};
++
++static inline struct prepare_result *impl_from_IPrepareTranscodeResult( IPrepareTranscodeResult *iface )
++{
++    return CONTAINING_RECORD( iface, struct prepare_result, IPrepareTranscodeResult_iface );
++}
++
++static HRESULT WINAPI result_QueryInterface( IPrepareTranscodeResult *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IPrepareTranscodeResult ))
++    {
++        *out = iface;
++        IPrepareTranscodeResult_AddRef( iface );
++        return S_OK;
++    }
++    if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI result_AddRef( IPrepareTranscodeResult *iface )
++{
++    return InterlockedIncrement( &impl_from_IPrepareTranscodeResult( iface )->ref );
++}
++
++static ULONG WINAPI result_Release( IPrepareTranscodeResult *iface )
++{
++    struct prepare_result *impl = impl_from_IPrepareTranscodeResult( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        if (impl->job) job_release( impl->job );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI result_GetIids( IPrepareTranscodeResult *iface, ULONG *count, IID **iids )
++{
++    if (!(*iids = CoTaskMemAlloc( sizeof(IID) ))) return E_OUTOFMEMORY;
++    (*iids)[0] = IID_IPrepareTranscodeResult;
++    *count = 1;
++    return S_OK;
++}
++
++static HRESULT WINAPI result_GetRuntimeClassName( IPrepareTranscodeResult *iface, HSTRING *name )
++{
++    static const WCHAR class_name[] = L"Windows.Media.Transcoding.PrepareTranscodeResult";
++    return WindowsCreateString( class_name, ARRAY_SIZE(class_name) - 1, name );
++}
++
++static HRESULT WINAPI result_GetTrustLevel( IPrepareTranscodeResult *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI result_get_CanTranscode( IPrepareTranscodeResult *iface, boolean *value )
++{
++    struct prepare_result *impl = impl_from_IPrepareTranscodeResult( iface );
++    *value = impl->reason == TranscodeFailureReason_None;
++    return S_OK;
++}
++
++static HRESULT WINAPI result_get_FailureReason( IPrepareTranscodeResult *iface, TranscodeFailureReason *value )
++{
++    *value = impl_from_IPrepareTranscodeResult( iface )->reason;
++    return S_OK;
++}
++
++static HRESULT WINAPI result_TranscodeAsync( IPrepareTranscodeResult *iface, IAsyncActionWithProgress_DOUBLE **operation )
++{
++    struct prepare_result *impl = impl_from_IPrepareTranscodeResult( iface );
++
++    TRACE( "iface %p, operation %p.\n", iface, operation );
++    if (!operation) return E_POINTER;
++    *operation = NULL;
++    if (impl->reason != TranscodeFailureReason_None || !impl->job) return E_ILLEGAL_METHOD_CALL;
++    return transcode_action_start( impl->job, operation );
++}
++
++static const struct IPrepareTranscodeResultVtbl result_vtbl =
++{
++    result_QueryInterface,
++    result_AddRef,
++    result_Release,
++    result_GetIids,
++    result_GetRuntimeClassName,
++    result_GetTrustLevel,
++    result_get_CanTranscode,
++    result_get_FailureReason,
++    result_TranscodeAsync,
++};
++
++/* ---- IAsyncOperation<PrepareTranscodeResult>, done when made ---- */
++
++struct prepare_operation
++{
++    IAsyncOperation_PrepareTranscodeResult IAsyncOperation_PrepareTranscodeResult_iface;
++    IAsyncInfo IAsyncInfo_iface;
++    LONG ref;
++    LONG completed_set;
++    IPrepareTranscodeResult *result;
++};
++
++static inline struct prepare_operation *impl_from_IAsyncOperation_PrepareTranscodeResult( IAsyncOperation_PrepareTranscodeResult *iface )
++{
++    return CONTAINING_RECORD( iface, struct prepare_operation, IAsyncOperation_PrepareTranscodeResult_iface );
++}
++
++static HRESULT WINAPI operation_QueryInterface( IAsyncOperation_PrepareTranscodeResult *iface, REFIID iid, void **out )
++{
++    struct prepare_operation *impl = impl_from_IAsyncOperation_PrepareTranscodeResult( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IAsyncOperation_PrepareTranscodeResult ))
++        *out = &impl->IAsyncOperation_PrepareTranscodeResult_iface;
++    else if (IsEqualGUID( iid, &IID_IAsyncInfo )) *out = &impl->IAsyncInfo_iface;
++    else
++    {
++        if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    IUnknown_AddRef( (IUnknown *)*out );
++    return S_OK;
++}
++
++static ULONG WINAPI operation_AddRef( IAsyncOperation_PrepareTranscodeResult *iface )
++{
++    return InterlockedIncrement( &impl_from_IAsyncOperation_PrepareTranscodeResult( iface )->ref );
++}
++
++static ULONG WINAPI operation_Release( IAsyncOperation_PrepareTranscodeResult *iface )
++{
++    struct prepare_operation *impl = impl_from_IAsyncOperation_PrepareTranscodeResult( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        IPrepareTranscodeResult_Release( impl->result );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI operation_GetIids( IAsyncOperation_PrepareTranscodeResult *iface, ULONG *count, IID **iids )
++{
++    if (!(*iids = CoTaskMemAlloc( 2 * sizeof(IID) ))) return E_OUTOFMEMORY;
++    (*iids)[0] = IID_IAsyncOperation_PrepareTranscodeResult;
++    (*iids)[1] = IID_IAsyncInfo;
++    *count = 2;
++    return S_OK;
++}
++
++static HRESULT WINAPI operation_GetRuntimeClassName( IAsyncOperation_PrepareTranscodeResult *iface, HSTRING *name )
++{
++    static const WCHAR class_name[] = L"Windows.Foundation.IAsyncOperation`1<Windows.Media.Transcoding.PrepareTranscodeResult>";
++    return WindowsCreateString( class_name, ARRAY_SIZE(class_name) - 1, name );
++}
++
++static HRESULT WINAPI operation_GetTrustLevel( IAsyncOperation_PrepareTranscodeResult *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI operation_put_Completed( IAsyncOperation_PrepareTranscodeResult *iface,
++                                               IAsyncOperationCompletedHandler_PrepareTranscodeResult *handler )
++{
++    struct prepare_operation *impl = impl_from_IAsyncOperation_PrepareTranscodeResult( iface );
++
++    TRACE( "iface %p, handler %p.\n", iface, handler );
++    if (InterlockedExchange( &impl->completed_set, 1 )) return E_ILLEGAL_DELEGATE_ASSIGNMENT;
++    if (handler) IAsyncOperationCompletedHandler_PrepareTranscodeResult_Invoke( handler, iface, Completed );
++    return S_OK;
++}
++
++static HRESULT WINAPI operation_get_Completed( IAsyncOperation_PrepareTranscodeResult *iface,
++                                               IAsyncOperationCompletedHandler_PrepareTranscodeResult **handler )
++{
++    *handler = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI operation_GetResults( IAsyncOperation_PrepareTranscodeResult *iface, IPrepareTranscodeResult **results )
++{
++    struct prepare_operation *impl = impl_from_IAsyncOperation_PrepareTranscodeResult( iface );
++
++    IPrepareTranscodeResult_AddRef( (*results = impl->result) );
++    return S_OK;
++}
++
++static const struct IAsyncOperation_PrepareTranscodeResultVtbl operation_vtbl =
++{
++    operation_QueryInterface,
++    operation_AddRef,
++    operation_Release,
++    operation_GetIids,
++    operation_GetRuntimeClassName,
++    operation_GetTrustLevel,
++    operation_put_Completed,
++    operation_get_Completed,
++    operation_GetResults,
++};
++
++DEFINE_IINSPECTABLE_( operation_info, IAsyncInfo, struct prepare_operation, operation_from_IAsyncInfo, IAsyncInfo_iface,
++                      &impl->IAsyncOperation_PrepareTranscodeResult_iface )
++
++static HRESULT WINAPI operation_info_get_Id( IAsyncInfo *iface, UINT32 *id )
++{
++    *id = 1;
++    return S_OK;
++}
++
++static HRESULT WINAPI operation_info_get_Status( IAsyncInfo *iface, AsyncStatus *status )
++{
++    *status = Completed;
++    return S_OK;
++}
++
++static HRESULT WINAPI operation_info_get_ErrorCode( IAsyncInfo *iface, HRESULT *error )
++{
++    *error = S_OK;
++    return S_OK;
++}
++
++static HRESULT WINAPI operation_info_Cancel( IAsyncInfo *iface )
++{
++    return S_OK;
++}
++
++static HRESULT WINAPI operation_info_Close( IAsyncInfo *iface )
++{
++    return S_OK;
++}
++
++static const struct IAsyncInfoVtbl operation_info_vtbl =
++{
++    operation_info_QueryInterface,
++    operation_info_AddRef,
++    operation_info_Release,
++    operation_info_GetIids,
++    operation_info_GetRuntimeClassName,
++    operation_info_GetTrustLevel,
++    operation_info_get_Id,
++    operation_info_get_Status,
++    operation_info_get_ErrorCode,
++    operation_info_Cancel,
++    operation_info_Close,
++};
++
++static HRESULT prepare_done( TranscodeFailureReason reason, struct transcode_job *job,
++                             IAsyncOperation_PrepareTranscodeResult **out )
++{
++    struct prepare_operation *operation;
++    struct prepare_result *result;
++
++    if (!(result = calloc( 1, sizeof(*result) ))) return E_OUTOFMEMORY;
++    if (!(operation = calloc( 1, sizeof(*operation) )))
++    {
++        free( result );
++        return E_OUTOFMEMORY;
++    }
++    result->IPrepareTranscodeResult_iface.lpVtbl = &result_vtbl;
++    result->ref = 1;
++    result->reason = reason;
++    if ((result->job = job)) InterlockedIncrement( &job->ref );
++    operation->IAsyncOperation_PrepareTranscodeResult_iface.lpVtbl = &operation_vtbl;
++    operation->IAsyncInfo_iface.lpVtbl = &operation_info_vtbl;
++    operation->ref = 1;
++    operation->result = &result->IPrepareTranscodeResult_iface;
++    *out = &operation->IAsyncOperation_PrepareTranscodeResult_iface;
++    return S_OK;
++}
++
++/* ---- the profile ---- */
++
++static BOOL subtype_is( IUnknown *properties, const WCHAR *name )
++{
++    IMediaEncodingProperties *props;
++    HSTRING subtype = NULL;
++    BOOL ret = FALSE;
++
++    if (!properties) return FALSE;
++    if (SUCCEEDED(IUnknown_QueryInterface( properties, &IID_IMediaEncodingProperties, (void **)&props )))
++    {
++        if (SUCCEEDED(IMediaEncodingProperties_get_Subtype( props, &subtype )))
++            ret = !wcsicmp( WindowsGetStringRawBuffer( subtype, NULL ), name );
++        WindowsDeleteString( subtype );
++        IMediaEncodingProperties_Release( props );
++    }
++    return ret;
++}
++
++/* what the profile asks for, if we can make it */
++static TranscodeFailureReason read_profile( IMediaEncodingProfile *profile, struct transcode_job *job )
++{
++    IAudioEncodingProperties *audio = NULL;
++    IVideoEncodingProperties *video = NULL;
++    IContainerEncodingProperties *container = NULL;
++    TranscodeFailureReason reason = TranscodeFailureReason_None;
++
++    if (!profile) return TranscodeFailureReason_InvalidProfile;
++    IMediaEncodingProfile_get_Audio( profile, &audio );
++    IMediaEncodingProfile_get_Video( profile, &video );
++    IMediaEncodingProfile_get_Container( profile, &container );
++
++    if (!audio && !video) reason = TranscodeFailureReason_InvalidProfile;
++    else if (!video && audio && subtype_is( (IUnknown *)audio, L"PCM" ) &&
++             (!container || subtype_is( (IUnknown *)container, L"WAVE" )))
++        job->wav = TRUE;
++    else if (container && !subtype_is( (IUnknown *)container, L"MPEG4" )) reason = TranscodeFailureReason_CodecNotFound;
++    else if (video && !subtype_is( (IUnknown *)video, L"H264" )) reason = TranscodeFailureReason_CodecNotFound;
++    else if (audio && !subtype_is( (IUnknown *)audio, L"AAC" ) && !subtype_is( (IUnknown *)audio, L"AACADTS" ))
++        reason = TranscodeFailureReason_CodecNotFound;
++
++    if (reason == TranscodeFailureReason_None && audio)
++    {
++        job->has_audio = TRUE;
++        IAudioEncodingProperties_get_SampleRate( audio, &job->audio[0] );
++        IAudioEncodingProperties_get_ChannelCount( audio, &job->audio[1] );
++        IAudioEncodingProperties_get_Bitrate( audio, &job->audio[2] );
++    }
++    if (reason == TranscodeFailureReason_None && video)
++    {
++        IMediaRatio *rate = NULL;
++        UINT32 num = 0, den = 0;
++
++        job->has_video = TRUE;
++        IVideoEncodingProperties_get_Width( video, &job->video[0] );
++        IVideoEncodingProperties_get_Height( video, &job->video[1] );
++        if (SUCCEEDED(IVideoEncodingProperties_get_FrameRate( video, &rate )) && rate)
++        {
++            IMediaRatio_get_Numerator( rate, &num );
++            IMediaRatio_get_Denominator( rate, &den );
++            IMediaRatio_Release( rate );
++        }
++        job->video[2] = den ? (num + den / 2) / den : 0;
++        IVideoEncodingProperties_get_Bitrate( video, &job->video[3] );
++    }
++    TRACE( "reason %d, wav %d, audio %d (%u Hz, %u ch, %u b/s), video %d (%ux%u, %u fps, %u b/s).\n", reason,
++           job->wav, job->has_audio, job->audio[0], job->audio[1], job->audio[2], job->has_video, job->video[0],
++           job->video[1], job->video[2], job->video[3] );
++    if (audio) IAudioEncodingProperties_Release( audio );
++    if (video) IVideoEncodingProperties_Release( video );
++    if (container) IContainerEncodingProperties_Release( container );
++    return reason;
++}
++
++static HRESULT file_path( IStorageFile *file, WCHAR *path )
++{
++    IStorageItem *item;
++    HSTRING str = NULL;
++    HRESULT hr;
++
++    if (FAILED(hr = IStorageFile_QueryInterface( file, &IID_IStorageItem, (void **)&item ))) return hr;
++    if (SUCCEEDED(hr = IStorageItem_get_Path( item, &str )))
++    {
++        lstrcpynW( path, WindowsGetStringRawBuffer( str, NULL ), MAX_PATH );
++        WindowsDeleteString( str );
++    }
++    IStorageItem_Release( item );
++    return hr;
++}
++
++static HRESULT temp_file( WCHAR *path, const WCHAR *prefix )
++{
++    WCHAR dir[MAX_PATH];
++
++    if (!GetTempPathW( ARRAY_SIZE(dir), dir ) || !GetTempFileNameW( dir, prefix, 0, path ))
++        return HRESULT_FROM_WIN32( GetLastError() );
++    return S_OK;
++}
++
++/* ---- MediaTranscoder ---- */
++
+ struct media_transcoder
+ {
+     IMediaTranscoder IMediaTranscoder_iface;
++    IMediaTranscoder2 IMediaTranscoder2_iface;
+     LONG ref;
++    TimeSpan trim_start, trim_stop;
++    boolean always_reencode, hardware_acceleration;
++    MediaVideoProcessingAlgorithm algorithm;
++    IInspectable *effects[16];   /* activated, not applied */
++    UINT32 effect_count;
+ };
+ 
+ static inline struct media_transcoder *impl_from_IMediaTranscoder( IMediaTranscoder *iface )
+@@ -44,15 +840,17 @@
+         IsEqualGUID( iid, &IID_IInspectable ) ||
+         IsEqualGUID( iid, &IID_IAgileObject ) ||
+         IsEqualGUID( iid, &IID_IMediaTranscoder ))
+-    {
+         *out = &impl->IMediaTranscoder_iface;
+-        IInspectable_AddRef( *out );
+-        return S_OK;
++    else if (IsEqualGUID( iid, &IID_IMediaTranscoder2 ))
++        *out = &impl->IMediaTranscoder2_iface;
++    else
++    {
++        if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        *out = NULL;
++        return E_NOINTERFACE;
+     }
+-
+-    if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+-    *out = NULL;
+-    return E_NOINTERFACE;
++    IInspectable_AddRef( (IInspectable *)*out );
++    return S_OK;
+ }
+ 
+ static ULONG WINAPI media_transcoder_AddRef( IMediaTranscoder *iface )
+@@ -63,129 +861,214 @@
+     return ref;
+ }
+ 
++static void clear_effects( struct media_transcoder *impl )
++{
++    while (impl->effect_count) IInspectable_Release( impl->effects[--impl->effect_count] );
++}
++
+ static ULONG WINAPI media_transcoder_Release( IMediaTranscoder *iface )
+ {
+     struct media_transcoder *impl = impl_from_IMediaTranscoder( iface );
+     ULONG ref = InterlockedDecrement( &impl->ref );
+ 
+     TRACE( "iface %p decreasing refcount to %lu.\n", iface, ref );
+-
+-    if (!ref) free( impl );
++    if (!ref)
++    {
++        clear_effects( impl );
++        free( impl );
++    }
+     return ref;
+ }
+ 
+ static HRESULT WINAPI media_transcoder_GetIids( IMediaTranscoder *iface, ULONG *iid_count, IID **iids )
+ {
+-    FIXME( "iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids );
+-    return E_NOTIMPL;
++    if (!(*iids = CoTaskMemAlloc( 2 * sizeof(IID) ))) return E_OUTOFMEMORY;
++    (*iids)[0] = IID_IMediaTranscoder;
++    (*iids)[1] = IID_IMediaTranscoder2;
++    *iid_count = 2;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI media_transcoder_GetRuntimeClassName( IMediaTranscoder *iface, HSTRING *class_name )
+ {
+-    FIXME( "iface %p, class_name %p stub!\n", iface, class_name );
+-    return E_NOTIMPL;
++    static const WCHAR name[] = L"Windows.Media.Transcoding.MediaTranscoder";
++    return WindowsCreateString( name, ARRAY_SIZE(name) - 1, class_name );
+ }
+ 
+ static HRESULT WINAPI media_transcoder_GetTrustLevel( IMediaTranscoder *iface, TrustLevel *trust_level )
+ {
+-    FIXME( "iface %p, trust_level %p stub!\n", iface, trust_level );
+-    return E_NOTIMPL;
++    *trust_level = BaseTrust;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI media_transcoder_put_TrimStartTime( IMediaTranscoder *iface, TimeSpan value )
+ {
+-    FIXME( "iface %p, value %I64d stub!\n", iface, value.Duration );
+-    return E_NOTIMPL;
++    TRACE( "iface %p, value %I64d.\n", iface, value.Duration );
++    impl_from_IMediaTranscoder( iface )->trim_start = value;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI media_transcoder_get_TrimStartTime( IMediaTranscoder *iface, TimeSpan *value )
+ {
+-    FIXME( "iface %p, value %p stub!\n", iface, value );
+-    return E_NOTIMPL;
++    *value = impl_from_IMediaTranscoder( iface )->trim_start;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI media_transcoder_put_TrimStopTime( IMediaTranscoder *iface, TimeSpan value )
+ {
+-    FIXME( "iface %p, value %I64d stub!\n", iface, value.Duration );
+-    return E_NOTIMPL;
++    TRACE( "iface %p, value %I64d.\n", iface, value.Duration );
++    impl_from_IMediaTranscoder( iface )->trim_stop = value;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI media_transcoder_get_TrimStopTime( IMediaTranscoder *iface, TimeSpan *value )
+ {
+-    FIXME( "iface %p, value %p stub!\n", iface, value );
+-    return E_NOTIMPL;
++    *value = impl_from_IMediaTranscoder( iface )->trim_stop;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI media_transcoder_put_AlwaysReencode( IMediaTranscoder *iface, boolean value )
+ {
+-    FIXME( "iface %p, value %u stub!\n", iface, value );
+-    return E_NOTIMPL;
++    impl_from_IMediaTranscoder( iface )->always_reencode = value;   /* we always do */
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI media_transcoder_get_AlwaysReencode( IMediaTranscoder *iface, boolean *value )
+ {
+-    FIXME( "iface %p, value %p stub!\n", iface, value );
+-    return E_NOTIMPL;
++    *value = impl_from_IMediaTranscoder( iface )->always_reencode;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI media_transcoder_put_HardwareAccelerationEnabled( IMediaTranscoder *iface, boolean value )
+ {
+-    FIXME( "iface %p, value %u stub!\n", iface, value );
+-    return E_NOTIMPL;
++    impl_from_IMediaTranscoder( iface )->hardware_acceleration = value;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI media_transcoder_get_HardwareAccelerationEnabled( IMediaTranscoder *iface, boolean *value )
+ {
+-    FIXME( "iface %p, value %p stub!\n", iface, value );
+-    return E_NOTIMPL;
++    *value = impl_from_IMediaTranscoder( iface )->hardware_acceleration;
++    return S_OK;
++}
++
++/* an effect is activated and configured, as on Windows; what it does isn't applied */
++static HRESULT add_effect( struct media_transcoder *impl, HSTRING id, boolean required, IPropertySet *configuration )
++{
++    static const GUID IID_IMediaExtension_ = {0x07915118,0x45df,0x442b,{0x8a,0x3f,0xf7,0x82,0x6a,0x63,0x70,0xab}};
++    typedef HRESULT (WINAPI *set_properties_fn)( void *, IPropertySet * );
++    IInspectable *effect;
++    void *extension;
++    HRESULT hr;
++
++    if (FAILED(hr = RoActivateInstance( id, &effect )))
++    {
++        WARN( "effect %s can't be made: %#lx.\n", debugstr_hstring( id ), hr );
++        return required ? hr : S_OK;
++    }
++    if (configuration && SUCCEEDED(IInspectable_QueryInterface( effect, &IID_IMediaExtension_, &extension )))
++    {
++        ((set_properties_fn)(*(void ***)extension)[6])( extension, configuration );
++        IUnknown_Release( (IUnknown *)extension );
++    }
++    WARN( "effect %s is kept but not applied.\n", debugstr_hstring( id ) );
++    if (impl->effect_count < ARRAY_SIZE(impl->effects)) impl->effects[impl->effect_count++] = effect;
++    else IInspectable_Release( effect );
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI media_transcoder_AddAudioEffect( IMediaTranscoder *iface, HSTRING activatable_class_id )
+ {
+-    FIXME( "iface %p, activatable_class_id %s stub!\n", iface, debugstr_hstring( activatable_class_id ) );
+-    return E_NOTIMPL;
++    TRACE( "iface %p, activatable_class_id %s.\n", iface, debugstr_hstring( activatable_class_id ) );
++    return add_effect( impl_from_IMediaTranscoder( iface ), activatable_class_id, TRUE, NULL );
+ }
+ 
+ static HRESULT WINAPI media_transcoder_AddAudioEffectWithSettings( IMediaTranscoder *iface, HSTRING activatable_class_id,
+                                                                    boolean effect_required, IPropertySet *configuration )
+ {
+-    FIXME( "iface %p, activatable_class_id %s, effect_required %u, configuration %p stub!\n",
++    TRACE( "iface %p, activatable_class_id %s, effect_required %u, configuration %p.\n",
+            iface, debugstr_hstring( activatable_class_id ), effect_required, configuration );
+-    return E_NOTIMPL;
++    return add_effect( impl_from_IMediaTranscoder( iface ), activatable_class_id, effect_required, configuration );
+ }
+ 
+ static HRESULT WINAPI media_transcoder_AddVideoEffect( IMediaTranscoder *iface, HSTRING activatable_class_id )
+ {
+-    FIXME( "iface %p, activatable_class_id %s stub!\n", iface, debugstr_hstring( activatable_class_id ) );
+-    return E_NOTIMPL;
++    TRACE( "iface %p, activatable_class_id %s.\n", iface, debugstr_hstring( activatable_class_id ) );
++    return add_effect( impl_from_IMediaTranscoder( iface ), activatable_class_id, TRUE, NULL );
+ }
+ 
+ static HRESULT WINAPI media_transcoder_AddVideoEffectWithSettings( IMediaTranscoder *iface, HSTRING activatable_class_id,
+                                                                    boolean effect_required, IPropertySet *configuration )
+ {
+-    FIXME( "iface %p, activatable_class_id %s, effect_required %u, configuration %p stub!\n",
++    TRACE( "iface %p, activatable_class_id %s, effect_required %u, configuration %p.\n",
+            iface, debugstr_hstring( activatable_class_id ), effect_required, configuration );
+-    return E_NOTIMPL;
++    return add_effect( impl_from_IMediaTranscoder( iface ), activatable_class_id, effect_required, configuration );
+ }
+ 
+ static HRESULT WINAPI media_transcoder_ClearEffects( IMediaTranscoder *iface )
+ {
+-    FIXME( "iface %p stub!\n", iface );
+-    return E_NOTIMPL;
++    TRACE( "iface %p.\n", iface );
++    clear_effects( impl_from_IMediaTranscoder( iface ) );
++    return S_OK;
++}
++
++static struct transcode_job *job_create( struct media_transcoder *impl )
++{
++    struct transcode_job *job;
++
++    if (!(job = calloc( 1, sizeof(*job) ))) return NULL;
++    job->ref = 1;
++    job->trim_start = impl->trim_start.Duration;
++    job->trim_end = impl->trim_stop.Duration;
++    return job;
+ }
+ 
+ static HRESULT WINAPI media_transcoder_PrepareFileTranscodeAsync( IMediaTranscoder *iface, IStorageFile *source, IStorageFile *destination,
+                                                                   IMediaEncodingProfile *profile, IAsyncOperation_PrepareTranscodeResult **operation )
+ {
+-    FIXME( "iface %p, source %p, destination %p, profile %p, operation %p stub!\n", iface, source, destination, profile, operation );
+-    return E_NOTIMPL;
++    struct media_transcoder *impl = impl_from_IMediaTranscoder( iface );
++    TranscodeFailureReason reason;
++    struct transcode_job *job;
++    HRESULT hr;
++
++    TRACE( "iface %p, source %p, destination %p, profile %p, operation %p.\n", iface, source, destination, profile, operation );
++    if (!source || !destination || !profile || !operation) return E_POINTER;
++    if (!(job = job_create( impl ))) return E_OUTOFMEMORY;
++    if (FAILED(hr = file_path( source, job->src )) || FAILED(hr = file_path( destination, job->dst )))
++    {
++        job_release( job );
++        return hr;
++    }
++    if (GetFileAttributesW( job->src ) == INVALID_FILE_ATTRIBUTES) reason = TranscodeFailureReason_Unknown;
++    else reason = read_profile( profile, job );
++    hr = prepare_done( reason, reason == TranscodeFailureReason_None ? job : NULL, operation );
++    job_release( job );
++    return hr;
+ }
+ 
+ static HRESULT WINAPI media_transcoder_PrepareStreamTranscodeAsync( IMediaTranscoder *iface, IRandomAccessStream *source, IRandomAccessStream *destination,
+                                                                     IMediaEncodingProfile *profile, IAsyncOperation_PrepareTranscodeResult **operation )
+ {
+-    FIXME( "iface %p, source %p, destination %p, profile %p, operation %p stub!\n", iface, source, destination, profile, operation );
+-    return E_NOTIMPL;
++    struct media_transcoder *impl = impl_from_IMediaTranscoder( iface );
++    TranscodeFailureReason reason;
++    struct transcode_job *job;
++    HRESULT hr;
++
++    TRACE( "iface %p, source %p, destination %p, profile %p, operation %p.\n", iface, source, destination, profile, operation );
++    if (!source || !destination || !profile || !operation) return E_POINTER;
++    if (!(job = job_create( impl ))) return E_OUTOFMEMORY;
++    /* the streams go through temporary files */
++    if (FAILED(hr = CreateStreamOverRandomAccessStream( (IUnknown *)source, &IID_IStream, (void **)&job->src_stream )) ||
++        FAILED(hr = temp_file( job->src, L"mts" )) ||
++        FAILED(hr = CreateStreamOverRandomAccessStream( (IUnknown *)destination, &IID_IStream, (void **)&job->dst_stream )) ||
++        FAILED(hr = temp_file( job->dst, L"mtd" )))
++    {
++        job_release( job );
++        return hr;
++    }
++    reason = read_profile( profile, job );
++    hr = prepare_done( reason, reason == TranscodeFailureReason_None ? job : NULL, operation );
++    job_release( job );
++    return hr;
+ }
+ 
+ static const struct IMediaTranscoderVtbl media_transcoder_vtbl =
+@@ -216,6 +1099,43 @@
+     media_transcoder_PrepareStreamTranscodeAsync,
+ };
+ 
++DEFINE_IINSPECTABLE( media_transcoder2, IMediaTranscoder2, struct media_transcoder, IMediaTranscoder_iface )
++
++/* a MediaSource (one of windows.media.playback.mediaplayer's, or an app's MediaStreamSource) as the input: not supported */
++static HRESULT WINAPI media_transcoder2_PrepareMediaStreamSourceTranscodeAsync( IMediaTranscoder2 *iface, IMediaSource *source,
++                                                                                IRandomAccessStream *destination, IMediaEncodingProfile *profile,
++                                                                                IAsyncOperation_PrepareTranscodeResult **operation )
++{
++    FIXME( "iface %p, source %p, destination %p, profile %p: media sources can't be transcoded.\n", iface, source, destination, profile );
++    if (!source || !destination || !profile || !operation) return E_POINTER;
++    return prepare_done( TranscodeFailureReason_Unknown, NULL, operation );
++}
++
++static HRESULT WINAPI media_transcoder2_put_VideoProcessingAlgorithm( IMediaTranscoder2 *iface, MediaVideoProcessingAlgorithm value )
++{
++    impl_from_IMediaTranscoder2( iface )->algorithm = value;
++    return S_OK;
++}
++
++static HRESULT WINAPI media_transcoder2_get_VideoProcessingAlgorithm( IMediaTranscoder2 *iface, MediaVideoProcessingAlgorithm *value )
++{
++    *value = impl_from_IMediaTranscoder2( iface )->algorithm;
++    return S_OK;
++}
++
++static const struct IMediaTranscoder2Vtbl media_transcoder2_vtbl =
++{
++    media_transcoder2_QueryInterface,
++    media_transcoder2_AddRef,
++    media_transcoder2_Release,
++    media_transcoder2_GetIids,
++    media_transcoder2_GetRuntimeClassName,
++    media_transcoder2_GetTrustLevel,
++    media_transcoder2_PrepareMediaStreamSourceTranscodeAsync,
++    media_transcoder2_put_VideoProcessingAlgorithm,
++    media_transcoder2_get_VideoProcessingAlgorithm,
++};
++
+ struct media_transcoder_statics
+ {
+     IActivationFactory IActivationFactory_iface;
+@@ -294,6 +1214,7 @@
+     }
+ 
+     impl->IMediaTranscoder_iface.lpVtbl = &media_transcoder_vtbl;
++    impl->IMediaTranscoder2_iface.lpVtbl = &media_transcoder2_vtbl;
+     impl->ref = 1;
+ 
+     *instance = (IInspectable *)&impl->IMediaTranscoder_iface;
+diff --git a/dlls/windows.media/Makefile.in b/dlls/windows.media/Makefile.in
+--- a/dlls/windows.media/Makefile.in
++++ b/dlls/windows.media/Makefile.in
+@@ -1,5 +1,5 @@
+ MODULE  = windows.media.dll
+-IMPORTS = combase
++IMPORTS = combase shcore
+ 
+ SOURCES = \
+ 	captions.c \
+diff --git a/dlls/windows.media.devices/recording.c b/dlls/windows.media.devices/recording.c
+--- a/dlls/windows.media.devices/recording.c
++++ b/dlls/windows.media.devices/recording.c
+@@ -17,10 +17,13 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
++#include <math.h>
++
+ #include "capture_private.h"
+ #include "mfapi.h"
+ #include "mfidl.h"
+ #include "mferror.h"
++#include "mfreadwrite.h"
+ #include "mftransform.h"
+ #include "mmdeviceapi.h"
+ #include "audioclient.h"
+@@ -962,3 +965,413 @@
+     if (impl) IMediaCapturePauseResult_Release( &impl->IMediaCapturePauseResult_iface );
+     return hr;
+ }
++
++/* ---- transcoding a file (Windows.Media.Transcoding.MediaTranscoder, in windows.media.dll) ---- */
++
++static const GUID time_format_100ns;   /* GUID_NULL, without pulling in libuuid's copies of the IIDs */
++
++struct resampler { double step, t; INT16 prev[2]; };
++
++/* 16-bit stereo or mono at one rate to another, linear; carries over between chunks */
++static UINT32 resample( struct resampler *rs, const INT16 *in, UINT32 frames, UINT32 channels, INT16 *out )
++{
++    UINT32 n = 0, c;
++    INT64 index;
++    double frac;
++
++    if (!frames) return 0;
++    while (rs->t < (double)frames - 1)
++    {
++        index = (INT64)floor( rs->t );
++        frac = rs->t - index;
++        for (c = 0; c < channels; c++)
++        {
++            int a = index < 0 ? rs->prev[c] : in[index * channels + c], b = in[(index + 1) * channels + c];
++            out[n * channels + c] = a + (b - a) * frac;
++        }
++        n++;
++        rs->t += rs->step;
++    }
++    rs->t -= frames;
++    for (c = 0; c < channels; c++) rs->prev[c] = in[(frames - 1) * channels + c];
++    return n;
++}
++
++/* NV12 from the decoder (pitch bytes a row) to the encoder's size, nearest */
++static void scale_nv12( const BYTE *src, UINT32 pitch, UINT32 width, UINT32 height, BYTE *dst, UINT32 out_width,
++                        UINT32 out_height )
++{
++    const BYTE *src_uv = src + pitch * height;
++    BYTE *dst_uv = dst + out_width * out_height;
++    UINT32 x, y, sx, sy;
++
++    for (y = 0; y < out_height; y++)
++    {
++        sy = y * height / out_height;
++        for (x = 0; x < out_width; x++) dst[y * out_width + x] = src[sy * pitch + x * width / out_width];
++    }
++    for (y = 0; y < out_height / 2; y++)
++    {
++        sy = y * (height / 2) / (out_height / 2);
++        for (x = 0; x < out_width / 2; x++)
++        {
++            sx = x * (width / 2) / (out_width / 2);
++            dst_uv[y * out_width + 2 * x] = src_uv[sy * pitch + 2 * sx];
++            dst_uv[y * out_width + 2 * x + 1] = src_uv[sy * pitch + 2 * sx + 1];
++        }
++    }
++}
++
++struct transcode
++{
++    struct recorder *rec;
++    IMFSourceReader *reader;
++    HANDLE wav;                 /* a WAV file instead of an MP4 one */
++    UINT32 wav_bytes;
++    /* video: the decoder's frames */
++    BOOL video, video_done;
++    DWORD video_index;          /* the reader's index of the video stream */
++    UINT32 src_width, src_height, src_pitch;
++    BYTE *nv12;
++    /* sound: the decoder's, to the encoder's rate and channels */
++    BOOL audio, audio_done;
++    WAVEFORMATEX *src_format;
++    BOOL src_float;
++    UINT32 rate, channels;
++    struct resampler rs;
++    INT16 *pcm, *resampled;
++    UINT32 pcm_size;
++};
++
++static HRESULT transcode_video_frame( struct transcode *tc, IMFSample *sample, LONGLONG time )
++{
++    struct recorder *rec = tc->rec;
++    IMFMediaBuffer *buffer;
++    IMF2DBuffer *buffer2d;
++    BYTE *data;
++    LONG pitch = tc->src_pitch;
++    DWORD length;
++    HRESULT hr;
++
++    if (FAILED(hr = IMFSample_ConvertToContiguousBuffer( sample, &buffer ))) return hr;
++    if (SUCCEEDED(IMFMediaBuffer_QueryInterface( buffer, &IID_IMF2DBuffer, (void **)&buffer2d )))
++    {
++        if (SUCCEEDED(hr = IMF2DBuffer_Lock2D( buffer2d, &data, &pitch )))
++        {
++            scale_nv12( data, abs( pitch ), tc->src_width, tc->src_height, tc->nv12, rec->width, rec->height );
++            IMF2DBuffer_Unlock2D( buffer2d );
++        }
++        IMF2DBuffer_Release( buffer2d );
++    }
++    else if (SUCCEEDED(hr = IMFMediaBuffer_Lock( buffer, &data, NULL, &length )))
++    {
++        if (length >= pitch * tc->src_height * 3 / 2)
++            scale_nv12( data, pitch, tc->src_width, tc->src_height, tc->nv12, rec->width, rec->height );
++        IMFMediaBuffer_Unlock( buffer );
++    }
++    IMFMediaBuffer_Release( buffer );
++    if (FAILED(hr)) return hr;
++    /* a constant frame rate: the frame fills each slot until its time */
++    while (SUCCEEDED(hr) && (LONGLONG)(rec->slot * 10000000 / rec->fps) <= time) hr = encode_frame( rec, tc->nv12 );
++    return hr;
++}
++
++static HRESULT transcode_audio( struct transcode *tc, IMFSample *sample, LONGLONG time, LONGLONG trim_start )
++{
++    IMFMediaBuffer *buffer;
++    UINT32 frames, skip = 0, made, done, count;
++    DWORD length;
++    BYTE *data;
++    HRESULT hr;
++
++    if (FAILED(hr = IMFSample_ConvertToContiguousBuffer( sample, &buffer ))) return hr;
++    if (SUCCEEDED(hr = IMFMediaBuffer_Lock( buffer, &data, NULL, &length )))
++    {
++        frames = length / tc->src_format->nBlockAlign;
++        if (time < trim_start) skip = min( frames, (trim_start - time) * tc->src_format->nSamplesPerSec / 10000000 );
++        frames -= skip;
++        if (frames && frames > tc->pcm_size)
++        {
++            free( tc->pcm );
++            free( tc->resampled );
++            tc->pcm_size = frames;
++            tc->pcm = malloc( frames * tc->channels * sizeof(INT16) );
++            tc->resampled = malloc( ((UINT64)frames * tc->rate / tc->src_format->nSamplesPerSec + 4) * tc->channels * sizeof(INT16) );
++        }
++        if (frames && tc->pcm && tc->resampled)
++        {
++            to_pcm16( data + skip * tc->src_format->nBlockAlign, tc->src_format, tc->src_float, frames, tc->pcm, tc->channels );
++            made = resample( &tc->rs, tc->pcm, frames, tc->channels, tc->resampled );
++            if (tc->wav)
++            {
++                DWORD written;
++                WriteFile( tc->wav, tc->resampled, made * tc->channels * 2, &written, NULL );
++                tc->wav_bytes += written;
++            }
++            else for (done = 0; SUCCEEDED(hr) && done < made; done += count)
++            {
++                count = min( made - done, 1024 );
++                hr = encode_audio( tc->rec, tc->resampled + done * tc->channels, count );
++            }
++        }
++        IMFMediaBuffer_Unlock( buffer );
++    }
++    IMFMediaBuffer_Release( buffer );
++    return hr;
++}
++
++/* the reader's first video stream as NV12 */
++static HRESULT transcode_open_video( struct transcode *tc )
++{
++    IMFMediaType *type;
++    UINT64 size;
++    UINT32 stride;
++    HRESULT hr;
++
++    if (FAILED(hr = MFCreateMediaType( &type ))) return hr;
++    IMFMediaType_SetGUID( type, &MF_MT_MAJOR_TYPE, &MFMediaType_Video );
++    IMFMediaType_SetGUID( type, &MF_MT_SUBTYPE, &MFVideoFormat_NV12 );
++    hr = IMFSourceReader_SetCurrentMediaType( tc->reader, MF_SOURCE_READER_FIRST_VIDEO_STREAM, NULL, type );
++    IMFMediaType_Release( type );
++    if (FAILED(hr)) return hr;
++    if (FAILED(hr = IMFSourceReader_GetCurrentMediaType( tc->reader, MF_SOURCE_READER_FIRST_VIDEO_STREAM, &type ))) return hr;
++    if (SUCCEEDED(hr = IMFMediaType_GetUINT64( type, &MF_MT_FRAME_SIZE, &size )))
++    {
++        tc->src_width = size >> 32;
++        tc->src_height = (UINT32)size;
++        if (FAILED(IMFMediaType_GetUINT32( type, &MF_MT_DEFAULT_STRIDE, &stride )) || (INT32)stride < (INT32)tc->src_width)
++            stride = tc->src_width;
++        tc->src_pitch = stride;
++    }
++    IMFMediaType_Release( type );
++    return hr;
++}
++
++/* the reader's first audio stream as PCM (or float) */
++static HRESULT transcode_open_audio( struct transcode *tc )
++{
++    IMFMediaType *type;
++    UINT32 size;
++    GUID subtype;
++    HRESULT hr;
++
++    if (FAILED(hr = MFCreateMediaType( &type ))) return hr;
++    IMFMediaType_SetGUID( type, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio );
++    IMFMediaType_SetGUID( type, &MF_MT_SUBTYPE, &MFAudioFormat_PCM );
++    IMFMediaType_SetUINT32( type, &MF_MT_AUDIO_BITS_PER_SAMPLE, 16 );
++    if (FAILED(IMFSourceReader_SetCurrentMediaType( tc->reader, MF_SOURCE_READER_FIRST_AUDIO_STREAM, NULL, type )))
++    {
++        IMFMediaType_Release( type );
++        /* a WAV file's own PCM or float */
++        if (FAILED(hr = IMFSourceReader_GetNativeMediaType( tc->reader, MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, &type ))) return hr;
++        if (FAILED(hr = IMFSourceReader_SetCurrentMediaType( tc->reader, MF_SOURCE_READER_FIRST_AUDIO_STREAM, NULL, type )))
++        {
++            IMFMediaType_Release( type );
++            return hr;
++        }
++    }
++    IMFMediaType_Release( type );
++    if (FAILED(hr = IMFSourceReader_GetCurrentMediaType( tc->reader, MF_SOURCE_READER_FIRST_AUDIO_STREAM, &type ))) return hr;
++    IMFMediaType_GetGUID( type, &MF_MT_SUBTYPE, &subtype );
++    tc->src_float = IsEqualGUID( &subtype, &MFAudioFormat_Float );
++    hr = MFCreateWaveFormatExFromMFMediaType( type, &tc->src_format, &size, 0 );
++    IMFMediaType_Release( type );
++    if (SUCCEEDED(hr) && (!tc->src_format->nBlockAlign || !tc->src_format->nSamplesPerSec)) hr = MF_E_INVALIDMEDIATYPE;
++    return hr;
++}
++
++static void wav_header( HANDLE file, UINT32 rate, UINT32 channels, UINT32 bytes )
++{
++    struct { char riff[4]; DWORD size; char wave[8]; DWORD fmt_size; WORD tag, channels; DWORD rate, bytes_per_sec;
++             WORD align, bits; char data[4]; DWORD data_size; } header =
++    {
++        {'R','I','F','F'}, 36 + bytes, {'W','A','V','E','f','m','t',' '}, 16, WAVE_FORMAT_PCM, channels, rate,
++        rate * channels * 2, channels * 2, 16, {'d','a','t','a'}, bytes,
++    };
++    DWORD written;
++
++    SetFilePointer( file, 0, NULL, FILE_BEGIN );
++    WriteFile( file, &header, sizeof(header), &written, NULL );
++}
++
++/* The file at src (anything Media Foundation reads) to dst: an MP4 file of H.264 video (video: width, height, frames
++ * a second, bit rate; NULL for none) and AAC sound (audio: rate, channels, bit rate; NULL for none), or a WAV file of
++ * 16-bit PCM (wav), with trim_start cut from the start and trim_end from the end. Calls progress (0 to 100) as it goes, stops
++ * with E_ABORT once *cancel is set. */
++HRESULT CDECL __wine_transcode_file( const WCHAR *src, const WCHAR *dst, const UINT32 *video, const UINT32 *audio,
++                                     BOOL wav, INT64 trim_start, INT64 trim_end,
++                                     void (CDECL *progress)( void *context, double percent ), void *context,
++                                     const LONG *cancel )
++{
++    IMFMediaType *video_type = NULL, *audio_type = NULL;
++    struct transcode tc = {0};
++    IMFAttributes *attributes;
++    LONGLONG time, duration = 0, end, trim_stop;
++    PROPVARIANT var;
++    IMFSample *sample;
++    DWORD index, flags;
++    double last = -1, percent;
++    BOOL started = FALSE;
++    HRESULT hr;
++
++    TRACE( "%s -> %s, video %p, audio %p, wav %d, trim %s - %s.\n", debugstr_w(src), debugstr_w(dst), video, audio, wav,
++           wine_dbgstr_longlong( trim_start ), wine_dbgstr_longlong( trim_end ) );
++    if (FAILED(hr = MFStartup( MF_VERSION, MFSTARTUP_FULL ))) return hr;
++    if (SUCCEEDED(hr = MFCreateAttributes( &attributes, 1 )))
++    {
++        IMFAttributes_SetUINT32( attributes, &MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE );
++        hr = MFCreateSourceReaderFromURL( src, attributes, &tc.reader );
++        IMFAttributes_Release( attributes );
++    }
++    if (FAILED(hr))
++    {
++        MFShutdown();
++        return hr;
++    }
++    IMFSourceReader_SetStreamSelection( tc.reader, MF_SOURCE_READER_ALL_STREAMS, FALSE );
++    if (video && !wav && SUCCEEDED(transcode_open_video( &tc )))
++    {
++        IMFMediaType *type;
++        GUID major;
++
++        tc.video = TRUE;
++        for (index = 0; SUCCEEDED(IMFSourceReader_GetCurrentMediaType( tc.reader, index, &type )); index++)
++        {
++            hr = IMFMediaType_GetMajorType( type, &major );
++            IMFMediaType_Release( type );
++            if (SUCCEEDED(hr) && IsEqualGUID( &major, &MFMediaType_Video )) break;
++        }
++        tc.video_index = index;
++        IMFSourceReader_SetStreamSelection( tc.reader, MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE );
++    }
++    if ((audio || wav) && SUCCEEDED(transcode_open_audio( &tc )))
++    {
++        tc.audio = TRUE;
++        IMFSourceReader_SetStreamSelection( tc.reader, MF_SOURCE_READER_FIRST_AUDIO_STREAM, TRUE );
++    }
++    PropVariantInit( &var );
++    if (SUCCEEDED(IMFSourceReader_GetPresentationAttribute( tc.reader, MF_SOURCE_READER_MEDIASOURCE, &MF_PD_DURATION, &var )))
++        duration = var.uhVal.QuadPart;
++    PropVariantClear( &var );
++    trim_stop = trim_end > 0 && duration > trim_end ? duration - trim_end : 0;
++    end = trim_stop ? trim_stop : duration;
++
++    hr = tc.video || tc.audio ? S_OK : MF_E_INVALIDMEDIATYPE;
++    if (SUCCEEDED(hr) && !(tc.rec = calloc( 1, sizeof(*tc.rec) ))) hr = E_OUTOFMEMORY;
++    if (SUCCEEDED(hr))
++    {
++        struct recorder *rec = tc.rec;
++
++        rec->IMFAsyncCallback_iface.lpVtbl = &finalize_callback_vtbl;
++        InitializeCriticalSectionEx( &rec->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
++        rec->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": recorder.cs");
++        rec->wake = CreateEventW( NULL, FALSE, FALSE, NULL );
++        rec->finalized = CreateEventW( NULL, TRUE, FALSE, NULL );
++        if (tc.audio)
++        {
++            UINT32 rate = audio && audio[0] ? audio[0] : tc.src_format->nSamplesPerSec;
++            /* the AAC encoder takes 44.1 or 48 kHz, mono or stereo */
++            tc.rate = wav ? rate : rate == 44100 ? 44100 : 48000;
++            tc.channels = min( max( audio && audio[1] ? audio[1] : tc.src_format->nChannels, 1 ), 2 );
++            tc.rs.step = (double)tc.src_format->nSamplesPerSec / tc.rate;
++            rec->audio_rate = tc.rate;
++            rec->audio_channels = tc.channels;
++            rec->audio_bitrate = !audio || !audio[2] || audio[2] >= 112000 ? (audio && audio[2] >= 176000 ? 192000 :
++                                 audio && audio[2] >= 144000 ? 160000 : 128000) : 96000;
++            if (!wav && FAILED(hr = create_audio_encoder( rec, &audio_type ))) WARN( "no AAC encoder: %#lx.\n", hr );
++        }
++        if (SUCCEEDED(hr) && tc.video)
++        {
++            rec->video = TRUE;
++            rec->width = (video[0] ? video[0] : tc.src_width) & ~1;
++            rec->height = (video[1] ? video[1] : tc.src_height) & ~1;
++            rec->fps = video[2] ? video[2] : 30;
++            if (!(tc.nv12 = malloc( rec->width * rec->height * 3 / 2 ))) hr = E_OUTOFMEMORY;
++            else hr = create_encoder( rec, video[3] ? video[3] : max( 1000000, rec->width * rec->height * rec->fps / 5 ),
++                                      &video_type );
++        }
++        if (SUCCEEDED(hr) && wav)
++        {
++            if ((tc.wav = CreateFileW( dst, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL )) == INVALID_HANDLE_VALUE)
++            {
++                tc.wav = NULL;
++                hr = HRESULT_FROM_WIN32( GetLastError() );
++            }
++            else wav_header( tc.wav, tc.rate, tc.channels, 0 );
++        }
++        else if (SUCCEEDED(hr) &&
++                 SUCCEEDED(hr = MFCreateFile( MF_ACCESSMODE_WRITE, MF_OPENMODE_DELETE_IF_EXIST, MF_FILEFLAGS_NONE, dst,
++                                              &rec->bytestream )))
++            hr = create_sink( rec, video_type, audio_type );
++    }
++    if (video_type) IMFMediaType_Release( video_type );
++    if (audio_type) IMFMediaType_Release( audio_type );
++
++    if (SUCCEEDED(hr) && trim_start > 0)
++    {
++        PropVariantInit( &var );
++        var.vt = VT_I8;
++        var.hVal.QuadPart = trim_start;
++        IMFSourceReader_SetCurrentPosition( tc.reader, &time_format_100ns, &var );
++    }
++    started = SUCCEEDED(hr) && !wav;
++    tc.video_done = !tc.video;
++    tc.audio_done = !tc.audio;
++    while (SUCCEEDED(hr) && !(tc.video_done && tc.audio_done))
++    {
++        if (cancel && *cancel)
++        {
++            hr = E_ABORT;
++            break;
++        }
++        sample = NULL;
++        if (FAILED(hr = IMFSourceReader_ReadSample( tc.reader, MF_SOURCE_READER_ANY_STREAM, 0, &index, &flags, &time, &sample )))
++            break;
++        if (flags & MF_SOURCE_READERF_ERROR) hr = E_FAIL;
++        else if (sample && (!trim_stop || time < trim_stop))
++        {
++            if (tc.video && index == tc.video_index)
++            {
++                if (time >= trim_start) hr = transcode_video_frame( &tc, sample, time - trim_start );
++            }
++            else if (tc.audio) hr = transcode_audio( &tc, sample, time, trim_start );
++        }
++        if (sample) IMFSample_Release( sample );
++        if ((flags & MF_SOURCE_READERF_ENDOFSTREAM) || (trim_stop && time >= trim_stop && sample))
++        {
++            if (tc.video && index == tc.video_index) tc.video_done = TRUE;
++            else tc.audio_done = TRUE;
++        }
++        if (progress && end > trim_start && (percent = min( 100.0, (time - trim_start) * 100.0 / (end - trim_start) )) >= last + 1)
++        {
++            progress( context, percent );
++            last = percent;
++        }
++    }
++
++    if (tc.wav)
++    {
++        wav_header( tc.wav, tc.rate, tc.channels, tc.wav_bytes );
++        CloseHandle( tc.wav );
++        if (FAILED(hr)) DeleteFileW( dst );
++    }
++    if (tc.rec)
++    {
++        if (started)
++        {
++            HRESULT stop = recorder_stop( tc.rec );   /* drains the encoders, finishes the file, frees the recorder */
++            if (SUCCEEDED(hr)) hr = stop;
++            if (FAILED(hr)) DeleteFileW( dst );
++        }
++        else recorder_free( tc.rec );
++    }
++    if (SUCCEEDED(hr) && progress && last < 100) progress( context, 100 );
++    TRACE( "%s: hr %#lx.\n", debugstr_w(dst), hr );
++    IMFSourceReader_Release( tc.reader );
++    CoTaskMemFree( tc.src_format );
++    free( tc.nv12 );
++    free( tc.pcm );
++    free( tc.resampled );
++    MFShutdown();
++    return hr;
++}
+diff --git a/dlls/windows.media.devices/windows.media.devices.spec b/dlls/windows.media.devices/windows.media.devices.spec
+--- a/dlls/windows.media.devices/windows.media.devices.spec
++++ b/dlls/windows.media.devices/windows.media.devices.spec
+@@ -2,3 +2,4 @@
+ 2 stdcall -private DllGetActivationFactory(ptr ptr)
+ 3 stdcall -private DllGetClassObject(ptr ptr ptr)
+ @ stdcall -private wine_camera_capture_ui(ptr ptr wstr)
++@ cdecl __wine_transcode_file(wstr wstr ptr ptr long int64 int64 ptr ptr ptr)

@@ -334,6 +334,39 @@ static class Program
             return ok && requests > 0;
         });
 
+        // MediaTranscoder: a video to MP4 (H.264 + AAC) at VGA, sound to M4A and WAV, trimmed, with progress
+        var folder = Windows.Storage.StorageFolder.GetFolderFromPathAsync(Environment.CurrentDirectory).AsTask().Result;
+        Func<string, Windows.Media.MediaProperties.MediaEncodingProfile, TimeSpan, Windows.Media.Transcoding.TranscodeFailureReason, bool> transcode =
+            (output, profile, trim, expect) =>
+        {
+            var src = Windows.Storage.StorageFile.GetFileFromPathAsync(System.IO.Path.GetFullPath("media/clip.mp4")).AsTask().Result;
+            var dst = folder.CreateFileAsync(output, Windows.Storage.CreationCollisionOption.ReplaceExisting).AsTask().Result;
+            var transcoder = new Windows.Media.Transcoding.MediaTranscoder { TrimStartTime = trim };
+            var prepared = transcoder.PrepareFileTranscodeAsync(src, dst, profile).AsTask().Result;
+            Console.WriteLine($"     {output}: can transcode {prepared.CanTranscode}, reason {prepared.FailureReason}");
+            if (!prepared.CanTranscode) return prepared.FailureReason == expect;
+            double last = -1;
+            int reports = 0;
+            var op = prepared.TranscodeAsync();
+            op.Progress = (a, p) => { last = p; reports++; };
+            op.AsTask().Wait(120000);
+            long size = new System.IO.FileInfo(output).Length;
+            Console.WriteLine($"     {output}: {op.Status}, {reports} progress reports, last {last:0}, {size} bytes");
+            return op.Status == Windows.Foundation.AsyncStatus.Completed && size > 1000 && last == 100;
+        };
+        Check("transcode to mp4", () => transcode("t.mp4",
+            Windows.Media.MediaProperties.MediaEncodingProfile.CreateMp4(Windows.Media.MediaProperties.VideoEncodingQuality.Vga),
+            TimeSpan.Zero, 0));
+        Check("transcode to m4a, trimmed", () => transcode("t.m4a",
+            Windows.Media.MediaProperties.MediaEncodingProfile.CreateM4a(Windows.Media.MediaProperties.AudioEncodingQuality.Medium),
+            TimeSpan.FromSeconds(1), 0));
+        Check("transcode to wav", () => transcode("t.wav",
+            Windows.Media.MediaProperties.MediaEncodingProfile.CreateWav(Windows.Media.MediaProperties.AudioEncodingQuality.Low),
+            TimeSpan.Zero, 0));
+        Check("transcode to wmv: codec not found", () => transcode("t.wmv",
+            Windows.Media.MediaProperties.MediaEncodingProfile.CreateWmv(Windows.Media.MediaProperties.VideoEncodingQuality.Vga),
+            TimeSpan.Zero, Windows.Media.Transcoding.TranscodeFailureReason.CodecNotFound));
+
         Console.WriteLine(failed == 0 ? "all checks passed" : failed + " check(s) FAILED");
         return failed == 0 ? 0 : 1;
     }
