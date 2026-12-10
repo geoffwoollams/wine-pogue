@@ -15,6 +15,9 @@ static class Program
 {
     static int failed;
 
+    [System.Runtime.InteropServices.DllImport("ntdll.dll")]
+    static extern void RtlGetDeviceFamilyInfoEnum(out ulong version, out uint family, out uint form);
+
     static void Check(string name, Func<bool> test)
     {
         bool ok;
@@ -85,6 +88,14 @@ static class Program
             string want = Environment.GetEnvironmentVariable("WINE_UWP_PHONE") == "1" ? "Windows.Mobile" : "Windows.Desktop";
             Console.WriteLine("     device family " + family);
             return family == want;
+        });
+        // native code asks ntdll: DEVICEFAMILYINFOENUM_MOBILE (4) with the phone form (1), or the desktop (3), on Windows 10
+        Check("RtlGetDeviceFamilyInfoEnum", () =>
+        {
+            RtlGetDeviceFamilyInfoEnum(out ulong version, out uint family, out uint form);
+            bool phone = Environment.GetEnvironmentVariable("WINE_UWP_PHONE") == "1";
+            Console.WriteLine("     family " + family + ", form " + form + ", version " + (version >> 48) + "." + ((version >> 32) & 0xffff));
+            return family == (phone ? 4u : 3u) && (!phone || form == 1) && (version >> 48) == 10;
         });
         // and only phones have the phone's APIs: apps look for them to tell a phone from a PC
         Check("ApiInformation (phone contract)", () =>
