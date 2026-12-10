@@ -1,0 +1,309 @@
+Subject: windowscodecs: IWICImagingFactory2::CreateImageEncoder gives a working IWICImageEncoder
+
+What Win2D's CanvasBitmap.SaveAsync and CanvasImage.SaveAsync use to save a Direct2D image: WriteFrame,
+WriteFrameThumbnail and WriteThumbnail draw the image on the encoder's Direct2D device into a bitmap of the
+parameters' place, size, DPI and alpha mode (by default its bounds at 96 DPI, premultiplied BGRA), read it back and
+write it to the frame or encoder, which converts it to its pixel format. Media Player makes a playlist's cover from
+its songs' art this way; it threw instead.
+diff --git a/dlls/windowscodecs/imageencoder.c b/dlls/windowscodecs/imageencoder.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windowscodecs/imageencoder.c
+@@ -0,0 +1,261 @@
++/*
++ * IWICImageEncoder: Direct2D images into WIC encoders
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <math.h>
++
++#define COBJMACROS
++#include "windef.h"
++#include "winbase.h"
++#include "objbase.h"
++#include "d2d1_1.h"
++
++#include "wincodecs_private.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(wincodecs);
++
++/* What Win2D's CanvasBitmap.SaveAsync, CanvasImage.SaveAsync and others use: the image is drawn on the encoder's
++ * Direct2D device into a bitmap of the parameters' size and format, read back, and written to the frame, which
++ * converts it to the encoder's pixel format. */
++struct image_encoder
++{
++    IWICImageEncoder IWICImageEncoder_iface;
++    LONG ref;
++    ID2D1Device *device;
++};
++
++static inline struct image_encoder *impl_from_IWICImageEncoder( IWICImageEncoder *iface )
++{
++    return CONTAINING_RECORD( iface, struct image_encoder, IWICImageEncoder_iface );
++}
++
++static HRESULT WINAPI image_encoder_QueryInterface( IWICImageEncoder *iface, REFIID iid, void **out )
++{
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualIID( iid, &IID_IUnknown ) || IsEqualIID( iid, &IID_IWICImageEncoder ))
++    {
++        IWICImageEncoder_AddRef( (*out = iface) );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI image_encoder_AddRef( IWICImageEncoder *iface )
++{
++    struct image_encoder *impl = impl_from_IWICImageEncoder( iface );
++    ULONG ref = InterlockedIncrement( &impl->ref );
++    TRACE( "%p increasing refcount to %lu.\n", iface, ref );
++    return ref;
++}
++
++static ULONG WINAPI image_encoder_Release( IWICImageEncoder *iface )
++{
++    struct image_encoder *impl = impl_from_IWICImageEncoder( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    TRACE( "%p decreasing refcount to %lu.\n", iface, ref );
++    if (!ref)
++    {
++        ID2D1Device_Release( impl->device );
++        free( impl );
++    }
++    return ref;
++}
++
++/* the image as a WIC bitmap: drawn at the parameters' place, size, DPI and alpha mode (defaults: its bounds, 96 DPI,
++ * premultiplied BGRA) */
++static HRESULT image_to_bitmap( struct image_encoder *impl, ID2D1Image *image, const WICImageParameters *params,
++                                double *dpi_x, double *dpi_y, IWICBitmap **out )
++{
++    static const D2D1_COLOR_F transparent = { 0 };
++    D2D1_BITMAP_PROPERTIES1 props = { { DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED }, 96.0f, 96.0f };
++    ID2D1Bitmap1 *target = NULL, *readable = NULL;
++    D2D1_RECT_F bounds = { 0 };
++    ID2D1DeviceContext *context;
++    D2D1_MAPPED_RECT mapped;
++    WICRect rect = { 0 };
++    IWICBitmapLock *lock;
++    D2D1_POINT_2F offset;
++    D2D1_SIZE_U size;
++    UINT stride, length, y;
++    BYTE *bits;
++    HRESULT hr;
++
++    *out = NULL;
++    if (!image) return E_INVALIDARG;
++    if (FAILED(hr = ID2D1Device_CreateDeviceContext( impl->device, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &context ))) return hr;
++
++    if (params)
++    {
++        if (params->PixelFormat.alphaMode == D2D1_ALPHA_MODE_IGNORE) props.pixelFormat.alphaMode = D2D1_ALPHA_MODE_IGNORE;
++        if (params->DpiX > 0) props.dpiX = params->DpiX;
++        if (params->DpiY > 0) props.dpiY = params->DpiY;
++        bounds.left = params->Left;
++        bounds.top = params->Top;
++        size.width = params->PixelWidth;
++        size.height = params->PixelHeight;
++    }
++    else
++    {
++        ID2D1DeviceContext_SetDpi( context, props.dpiX, props.dpiY );
++        ID2D1DeviceContext_GetImageLocalBounds( context, image, &bounds );
++        size.width = max( 0, (INT)ceilf( bounds.right - bounds.left ) );
++        size.height = max( 0, (INT)ceilf( bounds.bottom - bounds.top ) );
++    }
++    TRACE( "%p: image %p, %ux%u at %.1f,%.1f, %.0fx%.0f DPI, alpha mode %u.\n", impl, image, size.width, size.height,
++           bounds.left, bounds.top, props.dpiX, props.dpiY, props.pixelFormat.alphaMode );
++    if (!size.width || !size.height)
++    {
++        ID2D1DeviceContext_Release( context );
++        return E_INVALIDARG;
++    }
++
++    props.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET;
++    if (SUCCEEDED(hr = ID2D1DeviceContext_CreateBitmap( context, size, NULL, 0, &props, &target )))
++    {
++        ID2D1DeviceContext_SetTarget( context, (ID2D1Image *)target );
++        ID2D1DeviceContext_SetDpi( context, props.dpiX, props.dpiY );
++        ID2D1DeviceContext_BeginDraw( context );
++        ID2D1DeviceContext_Clear( context, &transparent );
++        offset.x = -bounds.left;
++        offset.y = -bounds.top;
++        ID2D1DeviceContext_DrawImage( context, image, &offset, NULL, D2D1_INTERPOLATION_MODE_LINEAR,
++                                      D2D1_COMPOSITE_MODE_SOURCE_OVER );
++        hr = ID2D1DeviceContext_EndDraw( context, NULL, NULL );
++        ID2D1DeviceContext_SetTarget( context, NULL );
++    }
++    props.bitmapOptions = D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
++    if (SUCCEEDED(hr)) hr = ID2D1DeviceContext_CreateBitmap( context, size, NULL, 0, &props, &readable );
++    if (SUCCEEDED(hr)) hr = ID2D1Bitmap1_CopyFromBitmap( readable, NULL, (ID2D1Bitmap *)target, NULL );
++    if (SUCCEEDED(hr)) hr = ID2D1Bitmap1_Map( readable, D2D1_MAP_OPTIONS_READ, &mapped );
++    if (SUCCEEDED(hr))
++    {
++        hr = BitmapImpl_Create( size.width, size.height, 0, 0, NULL, 0,
++                                props.pixelFormat.alphaMode == D2D1_ALPHA_MODE_IGNORE ? &GUID_WICPixelFormat32bppBGR
++                                                                                    : &GUID_WICPixelFormat32bppPBGRA,
++                                WICBitmapCacheOnLoad, out );
++        rect.Width = size.width;
++        rect.Height = size.height;
++        if (SUCCEEDED(hr) && SUCCEEDED(hr = IWICBitmap_Lock( *out, &rect, WICBitmapLockWrite, &lock )))
++        {
++            IWICBitmapLock_GetStride( lock, &stride );
++            if (SUCCEEDED(hr = IWICBitmapLock_GetDataPointer( lock, &length, &bits )))
++                for (y = 0; y < size.height; y++)
++                    memcpy( bits + y * stride, mapped.bits + y * mapped.pitch, size.width * 4 );
++            IWICBitmapLock_Release( lock );
++        }
++        ID2D1Bitmap1_Unmap( readable );
++    }
++    if (FAILED(hr))
++    {
++        WARN( "%p: failed to read the image back, hr %#lx.\n", impl, hr );
++        if (*out) IWICBitmap_Release( *out );
++        *out = NULL;
++    }
++    *dpi_x = props.dpiX;
++    *dpi_y = props.dpiY;
++    if (readable) ID2D1Bitmap1_Release( readable );
++    if (target) ID2D1Bitmap1_Release( target );
++    ID2D1DeviceContext_Release( context );
++    return hr;
++}
++
++static HRESULT WINAPI image_encoder_WriteFrame( IWICImageEncoder *iface, ID2D1Image *image,
++                                                IWICBitmapFrameEncode *frame, const WICImageParameters *params )
++{
++    struct image_encoder *impl = impl_from_IWICImageEncoder( iface );
++    double dpi_x, dpi_y;
++    IWICBitmap *bitmap;
++    UINT width, height;
++    HRESULT hr;
++
++    TRACE( "iface %p, image %p, frame %p, params %p.\n", iface, image, frame, params );
++
++    if (!frame) return E_INVALIDARG;
++    if (FAILED(hr = image_to_bitmap( impl, image, params, &dpi_x, &dpi_y, &bitmap ))) return hr;
++    IWICBitmap_GetSize( bitmap, &width, &height );
++    IWICBitmapFrameEncode_SetSize( frame, width, height );
++    IWICBitmapFrameEncode_SetResolution( frame, dpi_x, dpi_y );
++    hr = IWICBitmapFrameEncode_WriteSource( frame, (IWICBitmapSource *)bitmap, NULL );
++    IWICBitmap_Release( bitmap );
++    if (FAILED(hr)) WARN( "%p: WriteSource failed, hr %#lx.\n", impl, hr );
++    return hr;
++}
++
++static HRESULT WINAPI image_encoder_WriteFrameThumbnail( IWICImageEncoder *iface, ID2D1Image *image,
++                                                         IWICBitmapFrameEncode *frame, const WICImageParameters *params )
++{
++    struct image_encoder *impl = impl_from_IWICImageEncoder( iface );
++    double dpi_x, dpi_y;
++    IWICBitmap *bitmap;
++    HRESULT hr;
++
++    TRACE( "iface %p, image %p, frame %p, params %p.\n", iface, image, frame, params );
++
++    if (!frame) return E_INVALIDARG;
++    if (FAILED(hr = image_to_bitmap( impl, image, params, &dpi_x, &dpi_y, &bitmap ))) return hr;
++    hr = IWICBitmapFrameEncode_SetThumbnail( frame, (IWICBitmapSource *)bitmap );
++    IWICBitmap_Release( bitmap );
++    return hr;
++}
++
++static HRESULT WINAPI image_encoder_WriteThumbnail( IWICImageEncoder *iface, ID2D1Image *image,
++                                                    IWICBitmapEncoder *encoder, const WICImageParameters *params )
++{
++    struct image_encoder *impl = impl_from_IWICImageEncoder( iface );
++    double dpi_x, dpi_y;
++    IWICBitmap *bitmap;
++    HRESULT hr;
++
++    TRACE( "iface %p, image %p, encoder %p, params %p.\n", iface, image, encoder, params );
++
++    if (!encoder) return E_INVALIDARG;
++    if (FAILED(hr = image_to_bitmap( impl, image, params, &dpi_x, &dpi_y, &bitmap ))) return hr;
++    hr = IWICBitmapEncoder_SetThumbnail( encoder, (IWICBitmapSource *)bitmap );
++    IWICBitmap_Release( bitmap );
++    return hr;
++}
++
++static const IWICImageEncoderVtbl image_encoder_vtbl =
++{
++    image_encoder_QueryInterface,
++    image_encoder_AddRef,
++    image_encoder_Release,
++    image_encoder_WriteFrame,
++    image_encoder_WriteFrameThumbnail,
++    image_encoder_WriteThumbnail,
++};
++
++HRESULT ImageEncoder_Create( ID2D1Device *device, IWICImageEncoder **out )
++{
++    struct image_encoder *impl;
++
++    if (!out) return E_INVALIDARG;
++    *out = NULL;
++    if (!device) return E_INVALIDARG;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->IWICImageEncoder_iface.lpVtbl = &image_encoder_vtbl;
++    impl->ref = 1;
++    ID2D1Device_AddRef( (impl->device = device) );
++    *out = &impl->IWICImageEncoder_iface;
++    return S_OK;
++}
+diff --git a/dlls/windowscodecs/imgfactory.c b/dlls/windowscodecs/imgfactory.c
+--- a/dlls/windowscodecs/imgfactory.c
++++ b/dlls/windowscodecs/imgfactory.c
+@@ -1028,8 +1028,8 @@
+ 
+ static HRESULT WINAPI ImagingFactory_CreateImageEncoder(IWICImagingFactory2 *iface, ID2D1Device *device, IWICImageEncoder **encoder)
+ {
+-    FIXME("%p,%p,%p stub.\n", iface, device, encoder);
+-    return E_NOTIMPL;
++    TRACE("%p,%p,%p.\n", iface, device, encoder);
++    return ImageEncoder_Create(device, encoder);
+ }
+ 
+ static const IWICImagingFactory2Vtbl ImagingFactory_Vtbl = {
+diff --git a/dlls/windowscodecs/wincodecs_private.h b/dlls/windowscodecs/wincodecs_private.h
+--- a/dlls/windowscodecs/wincodecs_private.h
++++ b/dlls/windowscodecs/wincodecs_private.h
+@@ -151,6 +151,7 @@
+     REFWICPixelFormatGUID pixelFormat, WICBitmapCreateCacheOption option,
+     IWICBitmap **ppIBitmap);
+ extern HRESULT BitmapScaler_Create(IWICBitmapScaler **scaler);
++extern HRESULT ImageEncoder_Create(ID2D1Device *device, IWICImageEncoder **encoder);
+ extern HRESULT FlipRotator_Create(IWICBitmapFlipRotator **fliprotator);
+ extern HRESULT PaletteImpl_Create(IWICPalette **palette);
+ extern HRESULT StreamImpl_Create(IWICStream **stream);
+diff --git a/dlls/windowscodecs/Makefile.in b/dlls/windowscodecs/Makefile.in
+--- a/dlls/windowscodecs/Makefile.in
++++ b/dlls/windowscodecs/Makefile.in
+@@ -21,6 +21,7 @@
+ 	fliprotate.c \
+ 	gifformat.c \
+ 	icoformat.c \
++	imageencoder.c \
+ 	imgfactory.c \
+ 	info.c \
+ 	libjpeg.c \
