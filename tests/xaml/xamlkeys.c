@@ -120,7 +120,7 @@ static IBrush *solid(BYTE r, BYTE g, BYTE b)
 /* ---- the event log: "PreviewKeyDown(41)@root KeyDown(41)@b1 ..." ---- */
 
 static char event_log[16384];
-static IUIElement *root, *panel_ui, *row_ui, *b1, *b2, *b3, *b4, *tb;
+static IUIElement *root, *panel_ui, *row_ui, *b1, *b2, *b3, *b4, *tb, *mine_ui;
 static int clicks1, clicks2;
 static UINT32 handle_key_at_b1, handle_preview_at_panel, handle_tab_at_root;
 
@@ -159,6 +159,7 @@ static const char *who(IInspectable *sender)
     if (same((IUnknown *)sender, (IUnknown *)b1)) return "b1";
     if (same((IUnknown *)sender, (IUnknown *)b2)) return "b2";
     if (same((IUnknown *)sender, (IUnknown *)b3)) return "b3";
+    if (mine_ui && same((IUnknown *)sender, (IUnknown *)mine_ui)) return "mine";
     if (same((IUnknown *)sender, (IUnknown *)b4)) return "b4";
     if (same((IUnknown *)sender, (IUnknown *)tb)) return "tb";
     if (same((IUnknown *)sender, (IUnknown *)row_ui)) return "row";
@@ -382,6 +383,103 @@ static IInspectable *boxed_string(const WCHAR *text)
 }
 
 /* Frame.GetNavigationState / SetNavigationState (SuspensionManager), IsNavigationStackEnabled */
+/* ---- an app's own Button class (composing ours) that overrides OnPreviewKeyDown, OnPreviewKeyUp, OnCharacterReceived ---- */
+
+struct my_button
+{
+    IControlOverrides6 IControlOverrides6_iface;
+    IInspectable *inner;
+    LONG ref;
+};
+
+static struct my_button *my_button_impl(IControlOverrides6 *iface)
+{
+    return CONTAINING_RECORD(iface, struct my_button, IControlOverrides6_iface);
+}
+
+static HRESULT WINAPI my_QueryInterface(IControlOverrides6 *iface, REFIID iid, void **out)
+{
+    struct my_button *impl = my_button_impl(iface);
+    if (IsEqualGUID(iid, &IID_IControlOverrides6))
+    {
+        *out = iface;
+        InterlockedIncrement(&impl->ref);
+        return S_OK;
+    }
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IInspectable))
+    {
+        *out = iface;
+        InterlockedIncrement(&impl->ref);
+        return S_OK;
+    }
+    return IInspectable_QueryInterface(impl->inner, iid, out);
+}
+static ULONG WINAPI my_AddRef(IControlOverrides6 *iface) { return InterlockedIncrement(&my_button_impl(iface)->ref); }
+static ULONG WINAPI my_Release(IControlOverrides6 *iface) { return InterlockedDecrement(&my_button_impl(iface)->ref); }
+static HRESULT WINAPI my_GetIids(IControlOverrides6 *iface, ULONG *count, IID **iids) { return E_NOTIMPL; }
+static HRESULT WINAPI my_GetRuntimeClassName(IControlOverrides6 *iface, HSTRING *name) { *name = hs(L"XamlKeys.MyButton"); return S_OK; }
+static HRESULT WINAPI my_GetTrustLevel(IControlOverrides6 *iface, TrustLevel *level) { *level = BaseTrust; return S_OK; }
+
+static HRESULT WINAPI my_OnPreviewKeyDown(IControlOverrides6 *iface, IKeyRoutedEventArgs *args)
+{
+    __x_ABI_CWindows_CSystem_CVirtualKey vk = 0;
+    IKeyRoutedEventArgs_get_Key(args, &vk);
+    log_event("OnPreviewKeyDown(%x)@mine", vk);
+    if (vk == 'Z') IKeyRoutedEventArgs_put_Handled(args, TRUE);
+    return S_OK;
+}
+static HRESULT WINAPI my_OnPreviewKeyUp(IControlOverrides6 *iface, IKeyRoutedEventArgs *args)
+{
+    __x_ABI_CWindows_CSystem_CVirtualKey vk = 0;
+    IKeyRoutedEventArgs_get_Key(args, &vk);
+    log_event("OnPreviewKeyUp(%x)@mine", vk);
+    return S_OK;
+}
+static HRESULT WINAPI my_OnCharacterReceived(IControlOverrides6 *iface, ICharacterReceivedRoutedEventArgs *args)
+{
+    WCHAR ch = 0;
+    ICharacterReceivedRoutedEventArgs_get_Character(args, &ch);
+    log_event("OnCharacterReceived(%c)@mine", (char)ch);
+    return S_OK;
+}
+
+static IControlOverrides6Vtbl my_button_vtbl =
+{
+    my_QueryInterface, my_AddRef, my_Release, my_GetIids, my_GetRuntimeClassName, my_GetTrustLevel,
+    my_OnPreviewKeyDown, my_OnPreviewKeyUp, my_OnCharacterReceived,
+};
+
+static struct my_button mine = { { &my_button_vtbl }, NULL, 1 };
+
+static void test_control_overrides6(void)
+{
+    IControlOverrides6 *base = NULL;
+    HRESULT hr;
+
+    if (!mine_ui) { check(0, "no composed button"); return; }
+    hr = IInspectable_QueryInterface(mine.inner, &IID_IControlOverrides6, (void **)&base);
+    check(hr == S_OK, "the Button the class composes has Control's IControlOverrides6, its base (%#lx)", hr);
+    if (base)
+    {
+        hr = IControlOverrides6_OnPreviewKeyDown(base, NULL);
+        check(hr == S_OK, "whose OnPreviewKeyDown does nothing more (%#lx)", hr);
+        IControlOverrides6_Release(base);
+    }
+    focus(mine_ui);
+    reset_log();
+    press('Q');
+    printf("Q on mine: %s\n", event_log);
+    check(at("OnPreviewKeyDown(51)@mine") >= 0 && at("PreviewKeyDown(51)@panel") < at("OnPreviewKeyDown(51)@mine"),
+          "the class's OnPreviewKeyDown is called as the key tunnels to it");
+    check(at("OnCharacterReceived(q)@mine") >= 0, "and its OnCharacterReceived for the character");
+    check(at("OnPreviewKeyUp(51)@mine") >= 0, "and OnPreviewKeyUp");
+    reset_log();
+    press('Z');
+    printf("Z on mine: %s\n", event_log);
+    check(at("OnPreviewKeyDown(5a)@mine") >= 0 && at("KeyDown(5a)@panel") < 0,
+          "Handled in OnPreviewKeyDown stops the key's KeyDown");
+}
+
 static void test_frame_state(void)
 {
     IFrame *frame = activate(L"Windows.UI.Xaml.Controls.Frame", &IID_IFrame), *frame2;
@@ -676,6 +774,7 @@ static void run_tests(void)
         }
     }
     test_frame_state();
+    test_control_overrides6();
 }
 
 static void CALLBACK start_tests(HWND unused, UINT msg, UINT_PTR id, DWORD time)
@@ -760,6 +859,18 @@ static void build_tree(IWindow *window)
         IVector_UIElement_Release(row_children);
         IPanel_Release(row_panel);
         IStackPanel_Release(row);
+    }
+    {
+        IButtonFactory *factory = get_factory(L"Windows.UI.Xaml.Controls.Button", &IID_IButtonFactory);
+        IButton *instance = NULL;
+        if (factory && SUCCEEDED(IButtonFactory_CreateInstance(factory, (IInspectable *)&mine.IControlOverrides6_iface,
+                                                               &mine.inner, &instance)))
+        {
+            IButton_QueryInterface(instance, &IID_IUIElement, (void **)&mine_ui);
+            IButton_Release(instance);
+            IVector_UIElement_Append(children, mine_ui);
+        }
+        if (factory) IButtonFactory_Release(factory);
     }
     IVector_UIElement_Release(children);
     IPanel_Release(panel);
