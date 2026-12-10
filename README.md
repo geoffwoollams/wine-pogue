@@ -33,7 +33,11 @@ UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplica
 
 <p align="center"><img src=".github/winrt-methods.svg" width="800" alt="21,502 of 33,757 Windows Runtime methods implemented (63.7%), each counted once. UI frameworks: UWP XAML 91%, WinUI 2 91% (of the Windows APIs it calls), WinUI 3 partially implemented, Windows Phone 8.x 98%. By feature: app model, windows and storage 66%, Xbox Live and gaming 72%, input, controllers and sensors 56%, media 60%, networking and web 53%, security and accounts 70%, composition 63%, graphics, display and printing 38%, devices 36%, apps and services 44%, AI and machine learning 4%. Also built in: DOS games (DOSBox-X), Windows 3.x and VB runtimes, Direct3D 9 to 12, .NET apps (CoreCLR), audio and video (FFmpeg), video recording (H.264), controllers, gyro and touch."></p>
 
-**Tested apps:**
+## Tested apps
+
+<!-- Each tested app goes in the section for its package type (from its manifest): UWP for Windows 10 and 11 (TargetDeviceFamily Windows.Universal or Windows.Desktop), Windows 8 and 8.1 (OSMinVersion 6.2 or 6.3), WinUI 3 (Windows App SDK), Windows Phone 8.1 and Windows 10 Mobile (Windows.Mobile), Windows Phone 7 and 8.0 (.xap), Windows 3.x and DOS. -->
+
+### UWP apps (Windows 10 and 11)
 
 | | App | Status |
 |---|---|---|
@@ -41,25 +45,49 @@ UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplica
 | ✅ | Halo Wars 2 (`Microsoft.HoganThreshold`) | Playable. See [the example](#example-halo-wars-2). |
 | ✅ | Gears of War 4 (`Microsoft.SpartaUWP`) | Playable. See [the example](#example-gears-of-war-4). |
 | ✅ | Crackdown 3 (`Microsoft.48248D2C77101`) | Playable. |
+| ✅ | Forza Horizon 3 (`Microsoft.OpusPG`) | Playable. Its own online services are gone, so after Continue it loads for about three minutes while it retries them. |
+| ✅ | Forza Motorsport 7 (`Microsoft.ApolloBaseGame`) | Playable. |
+| ✅ | Microsoft Solitaire Collection (`Microsoft.MicrosoftSolitaireCollection`) | Playable. |
 | ✅ | Microsoft Minesweeper (`Microsoft.MicrosoftMinesweeper`) | Playable. |
 | ✅ | Microsoft Sudoku (`Microsoft.MicrosoftSudoku`) | Playable. |
 | ✅ | Microsoft Mahjong (`Microsoft.MicrosoftMahjong`) | Playable. |
 | ✅ | Microsoft Ultimate Word Games / Wordament (`Microsoft.Studios.Wordament`) | Playable. |
-| ✅ | Asphalt 7: Heat (`GAMELOFTSA.Asphalt7HeatByGameloft`) | Playable. |
-| ✅ | Despicable Me: Minion Rush (`GAMELOFTSA.DespicableMeMinionRush`) | Playable (32-bit). |
-| ✅ | Hydro Thunder Hurricane (`Microsoft.Studios.HydroThunderHurricane`) | Playable (32-bit). |
-| ✅ | Jetpack Joyride (`HalfbrickStudiosPtyLtd.JetpackJoyride`) | Playable (32-bit) |
-| ⚠️ | Grand Theft Auto: San Andreas (`RockstarGames.GrandTheftAutoSanAndreas`) | 32-bit .NET app. Goes past the Social Club page (Offline) to the main menu and into the game; walking with the keyboard works. Tested briefly, offline. The Social Club page's text overlaps. |
-| ✅ | Forza Horizon 3 (`Microsoft.OpusPG`) | Playable. Its own online services are gone, so after Continue it loads for about three minutes while it retries them. |
-| ✅ | Forza Motorsport 7 (`Microsoft.ApolloBaseGame`) | Playable. |
-| ✅ | Microsoft Solitaire Collection (`Microsoft.MicrosoftSolitaireCollection`) | Playable. |
-| ✅ | Project Spark (`Microsoft.Dakota`) | Playable. |
 | ⚠️ | Windows Calculator (`Microsoft.WindowsCalculator`) | Works, with Standard, Scientific, date calculation, currency converter, memory and history. Not yet stable. |
 | ⚠️ | Paint 3D (`Microsoft.MSPaint`) | Draws with its brushes, places 2D and 3D shapes and stickers, lists its textures and effect filters, and opens and saves images. The text tool places its box in the wrong spot. Not yet stable. |
 | ❌ | Microsoft Jigsaw (`Microsoft.MicrosoftJigsaw`) | Starts to its main page; Classic Jigsaw lists its puzzle packs, opens a pack, shows a puzzle's difficulty choice and makes custom puzzles from the camera or a photo. The game page opens to its loading screen, which doesn't finish yet. Not yet playable. |
 | ⚠️ | Windows Camera (`Microsoft.WindowsCamera`) | Shows the live preview, switches between photo and video, takes photos and records video. Not yet stable. |
 | ⚠️ | Media Player (`Microsoft.ZuneMusic`) | Plays a video or audio file it is opened with, with its transport controls; the seek bar and time don't follow the playback yet. Its library pages show, but aren't tested much. |
 | ⚠️ | Weather (`Microsoft.BingWeather`) | Shows its navigation pane, command bar and MSN forecast page. Not yet stable. |
+
+### Windows 8 and 8.1 apps
+
+| | App | Status |
+|---|---|---|
+| ✅ | Asphalt 7: Heat (`GAMELOFTSA.Asphalt7HeatByGameloft`) | Playable. |
+| ✅ | Despicable Me: Minion Rush (`GAMELOFTSA.DespicableMeMinionRush`) | Playable (32-bit). |
+| ✅ | Hydro Thunder Hurricane (`Microsoft.Studios.HydroThunderHurricane`) | Playable (32-bit). |
+| ✅ | Jetpack Joyride (`HalfbrickStudiosPtyLtd.JetpackJoyride`) | Playable (32-bit) |
+| ⚠️ | Grand Theft Auto: San Andreas (`RockstarGames.GrandTheftAutoSanAndreas`) | 32-bit .NET app. Goes past the Social Club page (Offline) to the main menu and into the game; walking with the keyboard works. Tested briefly, offline. The Social Club page's text overlaps. |
+| ✅ | Project Spark (`Microsoft.Dakota`) | Playable. |
+
+### WinUI 3 apps (Windows App SDK)
+
+| | App | Status |
+|---|---|---|
+| ⚠️ | Notepad (`Microsoft.WindowsNotepad`) | Starts, draws its window and document and takes typing; the mouse doesn't reach its menus and buttons yet. See [XAML apps](#xaml-apps). |
+| ❌ | Paint (`Microsoft.Paint`) | Starts and draws its toolbar, but not its icons or canvas, and can't be clicked yet. See [XAML apps](#xaml-apps). |
+
+### Windows Phone 8.1 and Windows 10 Mobile apps
+
+No Store app tested yet; see [Windows 10 Mobile apps](#windows-10-mobile-apps).
+
+### Windows Phone 7 and 8.0 apps (`.xap`)
+
+Not supported yet.
+
+### Windows 3.x and DOS games
+
+See [Windows 3.x and DOS games](#windows-3x-and-dos-games).
 
 Other native C++ UWP apps may work; many will need WinRT classes this project doesn't have yet. XAML apps (built with `Windows.UI.Xaml` pages and markup) have partial support: simple ones start and work, real Store apps will often still stop or look wrong; see [XAML apps](#xaml-apps). Reports and patches are welcome.
 
