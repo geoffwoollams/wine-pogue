@@ -1,0 +1,921 @@
+Subject: windows.ui.xaml: Touch and pen input like Windows
+
+XAML apps saw every touch and pen contact as the mouse: PointerDeviceType was
+always Mouse, a second finger was lost, a mouse press-and-hold raised Holding
+and a touch hold raised Tapped. Touch and pen now reach the pointer routed
+events with their own device type and pointer id (one per finger, each with
+its own capture), touch raises Entered before Pressed and Exited after the
+lift with no hover, Holding comes only from touch and pen and a touch hold
+ends with RightTapped instead of Tapped. The server marks the mouse messages
+made from the primary touch contact as Windows does, win32u keeps a pointer's
+type when its id is reused by another device, InputInjector injects touch as
+real pointer messages and pen with the pen signature, and PointerDevice
+reports the mouse, touch and pen devices apart.
+diff --git a/server/queue.c b/server/queue.c
+--- a/server/queue.c
++++ b/server/queue.c
+@@ -2544,7 +2544,9 @@
+         queue_hardware_message( desktop, msg, 1 );
+     }
+ 
+-    if (!repeated && pointer->primary && (msg = alloc_hardware_message( 0xff515700, source, time, 0 )))
++    /* the primary contact also moves and presses the mouse, as on Windows: its messages carry the pen and touch
++     * signature with the touch flag (0x80), which GetMessageExtraInfo gives the program */
++    if (!repeated && pointer->primary && (msg = alloc_hardware_message( 0xff515780, source, time, 0 )))
+     {
+         unsigned int message = WM_MOUSEMOVE;
+         if (input->hw.msg == WM_POINTERDOWN) message = WM_LBUTTONDOWN;
+diff --git a/dlls/win32u/input.c b/dlls/win32u/input.c
+--- a/dlls/win32u/input.c
++++ b/dlls/win32u/input.c
+@@ -3073,6 +3073,8 @@
+     TRACE( "updating pointer id %d.\n", info.pointerId );
+ 
+     if (!(pointer = find_pointer( info.pointerId )) && !(pointer = pointer_create( info.pointerId, type ))) return;
++    /* an id seen before may now be another device's (a touch screen numbering its contacts from 1, as the mouse is) */
++    if (type != PT_POINTER) pointer->type = type;
+ 
+     buttons = compare_button( &pointer->info, &info );
+     pointer->info = info;
+diff --git a/dlls/twinapi.appcore/input_injector.c b/dlls/twinapi.appcore/input_injector.c
+--- a/dlls/twinapi.appcore/input_injector.c
++++ b/dlls/twinapi.appcore/input_injector.c
+@@ -19,6 +19,7 @@
+ 
+ #include "private.h"
+ #include "winuser.h"
++#include "ntuser.h"
+ #define WIDL_using_Windows_Foundation
+ #define WIDL_using_Windows_Foundation_Collections
+ #define WIDL_using_Windows_UI_Input_Preview_Injection
+@@ -30,7 +31,8 @@
+ WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
+ 
+ /* InputInjector: keyboard and mouse input go through SendInput, as on Windows (the flags are SendInput's own); touch
+- * and pen contacts move and press the mouse's left button, the primary pointer only; Back, Start and Search are
++ * contacts are a touch screen's (pointer messages for each contact, the primary one also as the mouse), and a pen moves
++ * and presses the mouse's left button with the pen signature; Back, Start and Search are
+  * the keys that do the same (Alt+Left, the Windows key, Windows+S). Gamepad input is accepted and dropped. */
+ 
+ struct injector
+@@ -162,7 +164,9 @@
+     return S_OK;
+ }
+ 
+-/* a pointer (touch or pen) as the mouse: its position, and the left button for its contact */
++/* a pen contact as the mouse: its position, and the left button for its contact; the messages carry the pen
++ * signature (GetMessageExtraInfo 0xff515700, without the touch flag), so XAML and Windows' own controls know it was a
++ * pen */
+ static void inject_pointer( const InjectedInputPointerInfo *pointer )
+ {
+     int left = GetSystemMetrics( SM_XVIRTUALSCREEN ), top = GetSystemMetrics( SM_YVIRTUALSCREEN );
+@@ -173,12 +177,42 @@
+     event.mi.dx = MulDiv( pointer->PixelLocation.PositionX - left, 65535, width );
+     event.mi.dy = MulDiv( pointer->PixelLocation.PositionY - top, 65535, height );
+     event.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
++    event.mi.dwExtraInfo = 0xff515700;
+     if (pointer->PointerOptions & InjectedInputPointerOptions_PointerDown) event.mi.dwFlags |= MOUSEEVENTF_LEFTDOWN;
+     if (pointer->PointerOptions & (InjectedInputPointerOptions_PointerUp | InjectedInputPointerOptions_Canceled))
+         event.mi.dwFlags |= MOUSEEVENTF_LEFTUP;
+     send( &event, 1 );
+ }
+ 
++/* a touch contact as a touch screen gives it: WM_POINTERDOWN, WM_POINTERUPDATE and WM_POINTERUP for its pointer id
++ * (several contacts at once), to the window under it, with the primary contact also moving and pressing the mouse */
++static void inject_touch( const InjectedInputPointerInfo *pointer )
++{
++    int left = GetSystemMetrics( SM_XVIRTUALSCREEN ), top = GetSystemMetrics( SM_YVIRTUALSCREEN );
++    int width = max( 1, GetSystemMetrics( SM_CXVIRTUALSCREEN ) ), height = max( 1, GetSystemMetrics( SM_CYVIRTUALSCREEN ) );
++    POINT pt = { pointer->PixelLocation.PositionX, pointer->PixelLocation.PositionY };
++    INPUT input = { .type = INPUT_HARDWARE };
++    UINT32 options = pointer->PointerOptions;
++    WORD flags = POINTER_MESSAGE_FLAG_INRANGE;
++    HWND hwnd;
++
++    if (options & (InjectedInputPointerOptions_PointerUp | InjectedInputPointerOptions_Canceled)) input.hi.uMsg = WM_POINTERUP;
++    else if (options & InjectedInputPointerOptions_PointerDown)
++    {
++        input.hi.uMsg = WM_POINTERDOWN;
++        flags |= POINTER_MESSAGE_FLAG_NEW;
++    }
++    else input.hi.uMsg = WM_POINTERUPDATE;
++    if (options & (InjectedInputPointerOptions_InContact | InjectedInputPointerOptions_PointerDown)) flags |= POINTER_MESSAGE_FLAG_INCONTACT;
++    if (options & InjectedInputPointerOptions_Canceled) flags |= POINTER_MESSAGE_FLAG_CANCELED;
++    if (!(hwnd = WindowFromPoint( pt ))) hwnd = GetForegroundWindow();
++    /* the app numbers its contacts from 0; the system's pointer ids leave 1 to the mouse */
++    input.hi.wParamL = pointer->PointerId + 16;
++    input.hi.wParamH = flags;
++    TRACE( "id %u at %ld,%ld, message %#x, flags %#x, window %p.\n", pointer->PointerId, pt.x, pt.y, input.hi.uMsg, flags, hwnd );
++    NtUserSendHardwareInput( hwnd, 0, &input, MAKELPARAM( MulDiv( pt.x - left, 65535, width ), MulDiv( pt.y - top, 65535, height ) ) );
++}
++
+ static HRESULT WINAPI injector_InitializeTouchInjection( IInputInjector *iface, InjectedInputVisualizationMode mode )
+ {
+     TRACE( "iface %p, mode %d.\n", iface, mode );
+@@ -200,7 +234,7 @@
+     {
+         if (SUCCEEDED(IIterator_InjectedInputTouchInfo_get_Current( iterator, &info )))
+         {
+-            if (SUCCEEDED(IInjectedInputTouchInfo_get_PointerInfo( info, &pointer ))) inject_pointer( &pointer );
++            if (SUCCEEDED(IInjectedInputTouchInfo_get_PointerInfo( info, &pointer ))) inject_touch( &pointer );
+             IInjectedInputTouchInfo_Release( info );
+         }
+         if (FAILED(IIterator_InjectedInputTouchInfo_MoveNext( iterator, &has ))) break;
+diff --git a/dlls/twinapi.appcore/mouse.c b/dlls/twinapi.appcore/mouse.c
+--- a/dlls/twinapi.appcore/mouse.c
++++ b/dlls/twinapi.appcore/mouse.c
+@@ -313,19 +313,46 @@
+ 
+ /* ---- PointerDevice: the mouse ---- */
+ 
+-/* Every pointer here comes from the mouse (pointer id 1), so one PointerDevice describes it; PointerPoint's
+- * PointerDevice returns it and games check its PointerDeviceType to tell mouse input from touch. */
++/* A PointerDevice for each kind of pointer: the mouse (pointer id 1, always there), a touch screen and a pen.
++ * GetPointerDevice tells them apart by the pointer id: 1 is the mouse, 2 the pen XAML makes of mouse messages that carry
++ * the pen signature, and any other id the kind GetPointerType gives (touch contacts are numbered by the touch screen).
++ * PointerPoint's PointerDevice returns these, and games check PointerDeviceType to tell mouse input from touch.
++ * GetPointerDevices lists the mouse, and a touch screen or a pen once one has been used. */
++
++struct pdev
++{
++    IPointerDevice IPointerDevice_iface;
++    IPointerDevice2 IPointerDevice2_iface;
++    PointerDeviceType type;
++    BOOL seen;
++};
+ 
+ struct pointer_device
+ {
+     IActivationFactory IActivationFactory_iface;
+     IPointerDeviceStatics IPointerDeviceStatics_iface;
+-    IPointerDevice IPointerDevice_iface;
+-    IPointerDevice2 IPointerDevice2_iface;
++    struct pdev devices[3];   /* by PointerDeviceType: touch, pen, mouse */
+ };
+ 
+ static struct pointer_device pointer_device;
+ 
++#define PEN_POINTER_ID 2
++
++static PointerDeviceType type_of_pointer( UINT32 id )
++{
++    POINTER_INPUT_TYPE type;
++
++    if (GetPointerType( id, &type ))
++    {
++        if (type == PT_PEN) return PointerDeviceType_Pen;
++        if (type == PT_TOUCH) return PointerDeviceType_Touch;
++        if (type == PT_MOUSE || type == PT_TOUCHPAD) return PointerDeviceType_Mouse;
++    }
++    if (id == 1) return PointerDeviceType_Mouse;
++    if (id == PEN_POINTER_ID) return PointerDeviceType_Pen;
++    return PointerDeviceType_Touch;
++}
++
+ static HRESULT WINAPI pdev_factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
+ {
+     TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid(iid), out );
+@@ -355,8 +382,12 @@
+ 
+ static HRESULT WINAPI pdev_statics_GetPointerDevice( IPointerDeviceStatics *iface, UINT32 id, IPointerDevice **device )
+ {
++    struct pdev *dev = &pointer_device.devices[type_of_pointer( id )];
++
+     TRACE( "iface %p, id %u, device %p.\n", iface, id, device );
+-    *device = &pointer_device.IPointerDevice_iface;
++    if (!device) return E_POINTER;
++    dev->seen = TRUE;
++    *device = &dev->IPointerDevice_iface;
+     return S_OK;
+ }
+ 
+@@ -377,12 +408,28 @@
+     UINT32 index;
+ };
+ 
++/* the mouse first, then the touch screen and the pen once seen */
+ static IPointerDevice *device_at( UINT32 index )
+ {
+-    return index ? NULL : &pointer_device.IPointerDevice_iface;
++    static const PointerDeviceType order[] = { PointerDeviceType_Mouse, PointerDeviceType_Touch, PointerDeviceType_Pen };
++    UINT32 i;
++
++    for (i = 0; i < ARRAY_SIZE(order); i++)
++    {
++        struct pdev *dev = &pointer_device.devices[order[i]];
++        if (dev->type != PointerDeviceType_Mouse && !dev->seen) continue;
++        if (!index--) return &dev->IPointerDevice_iface;
++    }
++    return NULL;
+ }
+ 
+-static const UINT32 device_count = 1;
++static UINT32 device_count_now( void )
++{
++    UINT32 n = 0;
++    while (device_at( n )) n++;
++    return n;
++}
++#define device_count device_count_now()
+ static struct device_list device_list;
+ 
+ static HRESULT WINAPI list_QueryInterface( void *iface, REFIID iid, void **out )
+@@ -419,8 +466,17 @@
+ 
+ static HRESULT WINAPI view_IndexOf( void *iface, IPointerDevice *value, UINT32 *index, boolean *found )
+ {
+-    *found = value == device_at( 0 );
++    UINT32 i;
++
++    *found = FALSE;
+     *index = 0;
++    for (i = 0; device_at( i ); i++)
++        if (device_at( i ) == value)
++        {
++            *found = TRUE;
++            *index = i;
++            break;
++        }
+     return S_OK;
+ }
+ 
+@@ -533,13 +589,20 @@
+     pdev_statics_GetPointerDevice, pdev_statics_GetPointerDevices,
+ };
+ 
++static inline struct pdev *pdev_from_iface( IPointerDevice *iface )
++{
++    return CONTAINING_RECORD( iface, struct pdev, IPointerDevice_iface );
++}
++
+ static HRESULT WINAPI pdev_QueryInterface( IPointerDevice *iface, REFIID iid, void **out )
+ {
++    struct pdev *dev = pdev_from_iface( iface );
++
+     if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
+         IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IPointerDevice ))
+-        *out = &pointer_device.IPointerDevice_iface;
++        *out = &dev->IPointerDevice_iface;
+     else if (IsEqualGUID( iid, &IID_IPointerDevice2 ))
+-        *out = &pointer_device.IPointerDevice2_iface;
++        *out = &dev->IPointerDevice2_iface;
+     else
+     {
+         if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid) );
+@@ -563,19 +626,20 @@
+ 
+ static HRESULT WINAPI pdev_get_PointerDeviceType( IPointerDevice *iface, PointerDeviceType *value )
+ {
+-    *value = PointerDeviceType_Mouse;
++    *value = pdev_from_iface( iface )->type;
+     return S_OK;
+ }
+ 
++/* a touch screen or pen is the screen's own */
+ static HRESULT WINAPI pdev_get_IsIntegrated( IPointerDevice *iface, boolean *value )
+ {
+-    *value = FALSE;
++    *value = pdev_from_iface( iface )->type != PointerDeviceType_Mouse;
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI pdev_get_MaxContacts( IPointerDevice *iface, UINT32 *value )
+ {
+-    *value = 1;
++    *value = pdev_from_iface( iface )->type == PointerDeviceType_Touch ? 10 : 1;
+     return S_OK;
+ }
+ 
+@@ -616,7 +680,7 @@
+     pdev_get_PhysicalDeviceRect, pdev_get_ScreenRect, pdev_get_SupportedUsages,
+ };
+ 
+-DEFINE_IINSPECTABLE_( pdev2, IPointerDevice2, struct pointer_device, impl_from_IPointerDevice2, IPointerDevice2_iface,
++DEFINE_IINSPECTABLE_( pdev2, IPointerDevice2, struct pdev, impl_from_IPointerDevice2, IPointerDevice2_iface,
+                       &impl->IPointerDevice_iface )
+ 
+ static HRESULT WINAPI pdev2_get_MaxPointersWithZDistance( IPointerDevice2 *iface, UINT32 *value )
+@@ -636,13 +700,16 @@
+ {
+     { &pdev_factory_vtbl },
+     { &pdev_statics_vtbl },
+-    { &pdev_vtbl },
+-    { &pdev2_vtbl },
++    {
++        { { &pdev_vtbl }, { &pdev2_vtbl }, PointerDeviceType_Touch },
++        { { &pdev_vtbl }, { &pdev2_vtbl }, PointerDeviceType_Pen },
++        { { &pdev_vtbl }, { &pdev2_vtbl }, PointerDeviceType_Mouse, TRUE },
++    },
+ };
+ 
+ IActivationFactory *pointer_device_factory = &pointer_device.IActivationFactory_iface;
+ 
+ __x_ABI_CWindows_CDevices_CInput_CIPointerDevice *mouse_pointer_device( void )
+ {
+-    return &pointer_device.IPointerDevice_iface;
++    return &pointer_device.devices[PointerDeviceType_Mouse].IPointerDevice_iface;
+ }
+diff --git a/dlls/twinapi.appcore/Makefile.in b/dlls/twinapi.appcore/Makefile.in
+--- a/dlls/twinapi.appcore/Makefile.in
++++ b/dlls/twinapi.appcore/Makefile.in
+@@ -1,6 +1,6 @@
+ EXTRADEFS = -D_CONTRACT_GEN
+ MODULE    = twinapi.appcore.dll
+-IMPORTS   = combase advapi32 user32 gdi32 ole32 shcore
++IMPORTS   = combase advapi32 user32 gdi32 ole32 shcore win32u
+ DELAYIMPORTS = winhttp shell32
+ 
+ SOURCES = \
+diff --git a/dlls/windows.ui.xaml/pointer.c b/dlls/windows.ui.xaml/pointer.c
+--- a/dlls/windows.ui.xaml/pointer.c
++++ b/dlls/windows.ui.xaml/pointer.c
+@@ -45,7 +45,10 @@
+ static const GUID IID_IRoutedEventArgs_local = {0x5c985ac6,0xd802,0x4b38,{0xa2,0x23,0xbf,0x07,0x0c,0x43,0xfe,0xdf}};
+ 
+ #define MOUSE_POINTER_ID 1
+-#define POINTER_DEVICE_MOUSE 2   /* PointerDeviceType_Mouse */
++#define PEN_POINTER_ID 2         /* the pen made of mouse messages with the pen signature (twinapi.appcore's too) */
++#define POINTER_DEVICE_TOUCH 0   /* PointerDeviceType */
++#define POINTER_DEVICE_PEN 1
++#define POINTER_DEVICE_MOUSE 2
+ 
+ /* PointerUpdateKind */
+ enum update_kind { UPDATE_OTHER, UPDATE_LEFT_DOWN, UPDATE_LEFT_UP, UPDATE_RIGHT_DOWN, UPDATE_RIGHT_UP,
+@@ -61,8 +64,35 @@
+     BOOL horizontal;
+     UINT64 timestamp;      /* microseconds */
+     UINT32 frame;
++    UINT32 id;             /* PointerId: 1 the mouse, 2 a pen as the mouse, a touch contact's own */
++    INT32 device;          /* PointerDeviceType */
++    BOOL primary;
+ };
+ 
++/* where the mouse messages pointer_input gets come from: the mouse, or (window.c) a touch contact or pen given as the
++ * mouse */
++static struct { BOOL set; UINT32 id; INT32 device; } source;
++
++void pointer_set_source( UINT32 id, INT32 device )
++{
++    source.set = TRUE;
++    source.id = id;
++    source.device = device;
++}
++
++void pointer_clear_source( void )
++{
++    source.set = FALSE;
++}
++
++/* the device of the pointer whose input is being raised (gestures.c: Holding is touch and pen only) */
++static INT32 current_device = POINTER_DEVICE_MOUSE;
++
++INT32 pointer_current_device( void )
++{
++    return current_device;
++}
++
+ static UINT32 frame_id;
+ 
+ /* ---- a COM object with several vtables: each interface pointer is { vtbl, object } ---- */
+@@ -146,20 +176,34 @@
+ 
+ /* ---- Windows.UI.Xaml.Input.Pointer ---- */
+ 
+-struct pointer_object { struct multi_object base; BOOL in_contact; };
++struct pointer_object { struct multi_object base; BOOL in_contact; UINT32 id; INT32 device; };
+ 
+ static HRESULT WINAPI pointer_GetRuntimeClassName( void *iface, HSTRING *name )
+ {
+     return WindowsCreateString( L"Windows.UI.Xaml.Input.Pointer", 29, name );
+ }
+-static HRESULT WINAPI pointer_get_PointerId( void *iface, UINT32 *value ) { *value = MOUSE_POINTER_ID; return S_OK; }
+-static HRESULT WINAPI pointer_get_PointerDeviceType( void *iface, INT32 *value ) { *value = POINTER_DEVICE_MOUSE; return S_OK; }
++static HRESULT WINAPI pointer_get_PointerId( void *iface, UINT32 *value )
++{
++    *value = ((struct pointer_object *)OBJECT( iface ))->id;
++    return S_OK;
++}
++static HRESULT WINAPI pointer_get_PointerDeviceType( void *iface, INT32 *value )
++{
++    *value = ((struct pointer_object *)OBJECT( iface ))->device;
++    return S_OK;
++}
+ static HRESULT WINAPI pointer_get_IsInContact( void *iface, boolean *value )
+ {
+     *value = ((struct pointer_object *)OBJECT( iface ))->in_contact;
+     return S_OK;
+ }
+-static HRESULT WINAPI pointer_get_IsInRange( void *iface, boolean *value ) { *value = TRUE; return S_OK; }
++static HRESULT WINAPI pointer_get_IsInRange( void *iface, boolean *value )
++{
++    /* a touch contact is in range only while it touches */
++    struct pointer_object *impl = (struct pointer_object *)OBJECT( iface );
++    *value = impl->device != POINTER_DEVICE_TOUCH || impl->in_contact;
++    return S_OK;
++}
+ 
+ /* implements Windows.UI.Xaml.Input.IPointer */
+ static const void *const pointer_vtbl[] =
+@@ -168,7 +212,7 @@
+     pointer_get_PointerId, pointer_get_PointerDeviceType, pointer_get_IsInContact, pointer_get_IsInRange,
+ };
+ 
+-static IInspectable *pointer_create( BOOL in_contact )
++static IInspectable *pointer_create( const struct pointer_state *state )
+ {
+     static const GUID *const iids[] = { &IID_IPointer_local };
+     static const void *const *const vtbls[] = { pointer_vtbl };
+@@ -176,7 +220,9 @@
+ 
+     if (!(impl = calloc( 1, sizeof(*impl) ))) return NULL;
+     multi_init( &impl->base, destroy_free, iids, vtbls, 1 );
+-    impl->in_contact = in_contact;
++    impl->in_contact = !!(state->buttons & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON | MK_XBUTTON1 | MK_XBUTTON2));
++    impl->id = state->id;
++    impl->device = state->device;
+     return (IInspectable *)&impl->base.ifaces[0];
+ }
+ 
+@@ -195,7 +241,8 @@
+ {
+     return WindowsCreateString( L"Windows.UI.Input.PointerPoint", 29, name );
+ }
+-/* the system's PointerDevice for the mouse (Paint 3D asks the point's device for its type in every pointer handler) */
++/* the system's PointerDevice for the pointer: the mouse, the touch screen or the pen (Paint 3D asks the point's device
++ * for its type in every pointer handler) */
+ static HRESULT WINAPI point_get_PointerDevice( void *iface, IInspectable **value )
+ {
+     static const WCHAR name[] = L"Windows.Devices.Input.PointerDevice";
+@@ -207,7 +254,7 @@
+     *value = NULL;
+     WindowsCreateStringReference( name, wcslen( name ), &header, &class_name );
+     if (FAILED(RoGetActivationFactory( class_name, &IID___x_ABI_CWindows_CDevices_CInput_CIPointerDeviceStatics, (void **)&statics ))) return S_OK;
+-    if (SUCCEEDED(__x_ABI_CWindows_CDevices_CInput_CIPointerDeviceStatics_GetPointerDevice( statics, MOUSE_POINTER_ID, &device )))
++    if (SUCCEEDED(__x_ABI_CWindows_CDevices_CInput_CIPointerDeviceStatics_GetPointerDevice( statics, POINT_STATE( iface )->id, &device )))
+         *value = (IInspectable *)device;
+     __x_ABI_CWindows_CDevices_CInput_CIPointerDeviceStatics_Release( statics );
+     return S_OK;
+@@ -219,7 +266,7 @@
+     value->Y = impl->y;
+     return S_OK;
+ }
+-static HRESULT WINAPI point_get_PointerId( void *iface, UINT32 *value ) { *value = MOUSE_POINTER_ID; return S_OK; }
++static HRESULT WINAPI point_get_PointerId( void *iface, UINT32 *value ) { *value = POINT_STATE( iface )->id; return S_OK; }
+ static HRESULT WINAPI point_get_FrameId( void *iface, UINT32 *value ) { *value = POINT_STATE( iface )->frame; return S_OK; }
+ static HRESULT WINAPI point_get_Timestamp( void *iface, UINT64 *value ) { *value = POINT_STATE( iface )->timestamp; return S_OK; }
+ static HRESULT WINAPI point_get_IsInContact( void *iface, boolean *value )
+@@ -245,15 +292,31 @@
+ };
+ 
+ static HRESULT WINAPI props_float_zero( void *iface, FLOAT *value ) { *value = 0; return S_OK; }
+-static HRESULT WINAPI props_pressure( void *iface, FLOAT *value ) { *value = 0.5f; return S_OK; }   /* a mouse's */
++/* a mouse's and a touch screen's without pressure; a pen's while it touches */
++static HRESULT WINAPI props_pressure( void *iface, FLOAT *value )
++{
++    const struct pointer_state *state = POINT_STATE( iface );
++    if (state->device == POINTER_DEVICE_PEN) *value = (state->buttons & MK_LBUTTON) ? 0.5f : 0.0f;
++    else *value = 0.5f;
++    return S_OK;
++}
++static HRESULT WINAPI props_primary( void *iface, boolean *value ) { *value = POINT_STATE( iface )->primary; return S_OK; }
++static HRESULT WINAPI props_in_range( void *iface, boolean *value )
++{
++    const struct pointer_state *state = POINT_STATE( iface );
++    *value = state->device != POINTER_DEVICE_TOUCH || (state->buttons & MK_LBUTTON);
++    return S_OK;
++}
+ static HRESULT WINAPI props_false( void *iface, boolean *value ) { *value = FALSE; return S_OK; }
+ static HRESULT WINAPI props_true( void *iface, boolean *value ) { *value = TRUE; return S_OK; }
+ static HRESULT WINAPI props_contact_rect( void *iface, Rect *value )
+ {
+     struct point_object *impl = (struct point_object *)OBJECT( iface );
+-    value->X = impl->x;
+-    value->Y = impl->y;
+-    value->Width = value->Height = 1;
++    /* a finger touches more than a pixel: a contact about 8 px across, centred on the point */
++    float size = impl->state.device == POINTER_DEVICE_TOUCH ? 8 : 1;
++    value->X = impl->x - (size > 1 ? size / 2 : 0);
++    value->Y = impl->y - (size > 1 ? size / 2 : 0);
++    value->Width = value->Height = size;
+     return S_OK;
+ }
+ #define BUTTON_PROP( name, mask ) \
+@@ -281,7 +344,7 @@
+     props_pressure, props_false /* IsInverted */, props_false /* IsEraser */, props_float_zero /* Orientation */,
+     props_float_zero /* XTilt */, props_float_zero /* YTilt */, props_float_zero /* Twist */, props_contact_rect,
+     props_contact_rect /* ContactRectRaw */, props_true /* TouchConfidence */, props_left, props_right, props_middle,
+-    props_wheel, props_horizontal, props_true /* IsPrimary */, props_true /* IsInRange */, props_false /* IsCanceled */,
++    props_wheel, props_horizontal, props_primary, props_in_range, props_false /* IsCanceled */,
+     props_false /* IsBarrelButtonPressed */, props_x1, props_x2, props_update_kind, props_HasUsage, props_GetUsageValue,
+ };
+ 
+@@ -296,7 +359,7 @@
+ 
+ /* IPointerPointPhysicalPosition: a pen digitizer's position before it is mapped to the screen; a mouse has none, so
+  * IsPhysicalPositionSupported is FALSE and PhysicalPosition is the position, as on Windows */
+-static HRESULT WINAPI physical_get_IsPhysicalPositionSupported( void *iface, boolean *value ) { *value = FALSE; return S_OK; }
++static HRESULT WINAPI physical_get_IsPhysicalPositionSupported( void *iface, boolean *value ) { *value = FALSE; return S_OK; }   /* no digitizer mapping */
+ static HRESULT WINAPI physical_get_PhysicalPosition( void *iface, Point *value ) { return point_get_Position( iface, value ); }
+ 
+ static const void *const physical_vtbl[] =
+@@ -349,7 +412,7 @@
+ static HRESULT WINAPI args_get_Pointer( void *iface, IInspectable **value )
+ {
+     struct pointer_args *impl = ARGS( iface );
+-    *value = pointer_create( !!(impl->state.buttons & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON)) );
++    *value = pointer_create( &impl->state );
+     return *value ? S_OK : E_OUTOFMEMORY;
+ }
+ 
+@@ -440,7 +503,7 @@
+     return WindowsCreateString( n, wcslen( n ), name );
+ }
+ 
+-static HRESULT WINAPI tap_get_PointerDeviceType( void *iface, INT32 *value ) { *value = POINTER_DEVICE_MOUSE; return S_OK; }
++static HRESULT WINAPI tap_get_PointerDeviceType( void *iface, INT32 *value ) { *value = ARGS( iface )->state.device; return S_OK; }
+ 
+ static HRESULT WINAPI tap_GetPosition( void *iface, IInspectable *relative_to, Point *value )
+ {
+@@ -752,11 +815,36 @@
+ 
+ BOOL pointer_input( struct xaml_element *target, UINT msg, WPARAM wparam, float x, float y )
+ {
+-    struct pointer_state state = { .x = x, .y = y, .timestamp = timestamp_now() };
++    struct pointer_state state = { .x = x, .y = y, .timestamp = timestamp_now(), .primary = TRUE };
+     struct xaml_element *route = captured ? captured : target;
+     BOOL handled = FALSE;
+ 
+     state.frame = next_frame( state.timestamp );
++    if (source.set)
++    {
++        state.id = source.id;
++        state.device = source.device;
++    }
++    else
++    {
++        /* mouse messages Windows makes of pen and touch input carry the signature 0xff5157xx, with 0x80 for touch */
++        LPARAM extra = GetMessageExtraInfo();
++        INPUT_MESSAGE_SOURCE origin = { 0 };
++
++        /* (the system's own moves of the cursor, SetCursorPos's, are marked so too) */
++        if ((extra & 0xffffff00) == 0xff515700 &&
++            !(GetCurrentInputMessageSource( &origin ) && origin.originId == IMO_SYSTEM))
++        {
++            state.device = (extra & 0x80) ? POINTER_DEVICE_TOUCH : POINTER_DEVICE_PEN;
++            state.id = state.device == POINTER_DEVICE_PEN ? PEN_POINTER_ID : 0x100 + (extra & 0x7f);
++        }
++        else
++        {
++            state.device = POINTER_DEVICE_MOUSE;
++            state.id = MOUSE_POINTER_ID;
++        }
++    }
++    current_device = state.device;
+     /* the buttons as the message has them (a message posted by another program, a test's, doesn't change
+      * GetKeyState); WM_MOUSELEAVE has none */
+     if (msg == WM_MOUSELEAVE) state.buttons = buttons_now();
+@@ -799,9 +887,13 @@
+         break;
+     case WM_LBUTTONUP: case WM_RBUTTONUP: case WM_MBUTTONUP: case WM_XBUTTONUP:
+     {
++        BOOL held = msg == WM_LBUTTONUP && gestures_holding();
+         BOOL gesture = msg == WM_LBUTTONUP && gestures_release( x, y );   /* a hold or a manipulation is no tap */
+ 
+         handled = raise_routed( route, EV_RELEASED, &state );
++        /* a finger or pen held still and lifted is a right tap, as Windows raises it */
++        if (held && state.device != POINTER_DEVICE_MOUSE && pressed && target && is_ancestor_or_self( pressed, target ))
++            raise_routed( target, EV_RIGHT_TAPPED, &state );
+         if ((msg == WM_LBUTTONUP || msg == WM_RBUTTONUP) && !gesture && pressed && target &&
+             is_ancestor_or_self( pressed, target ) && fabsf( x - press_x ) < 10 && fabsf( y - press_y ) < 10)
+         {
+@@ -834,6 +926,105 @@
+     return handled;
+ }
+ 
++/* ---- touch contacts besides the primary one ---- */
++
++/* the primary pointer (the mouse, or the first finger, given as the mouse) uses hover, captured and pressed above; each
++ * other finger on the screen has its own element under it and its own capture */
++static struct contact
++{
++    UINT32 id;
++    INT32 device;
++    struct xaml_element *over, *captured;   /* referenced */
++    BOOL used;
++} contacts[10];
++
++static struct contact *contact_find( UINT32 id, BOOL create )
++{
++    UINT32 i;
++
++    for (i = 0; i < ARRAY_SIZE(contacts); i++) if (contacts[i].used && contacts[i].id == id) return &contacts[i];
++    if (!create) return NULL;
++    for (i = 0; i < ARRAY_SIZE(contacts); i++)
++    {
++        if (contacts[i].used) continue;
++        memset( &contacts[i], 0, sizeof(contacts[i]) );
++        contacts[i].used = TRUE;
++        contacts[i].id = id;
++        return &contacts[i];
++    }
++    return NULL;
++}
++
++static void contact_free( struct contact *c )
++{
++    set_ref( &c->over, NULL );
++    set_ref( &c->captured, NULL );
++    c->used = FALSE;
++}
++
++/* a WM_POINTERDOWN, WM_POINTERUPDATE or WM_POINTERUP of a touch contact that isn't the primary one, with the deepest
++ * element at its position: PointerEntered and PointerPressed as it touches, PointerMoved, and PointerReleased then
++ * PointerExited as it lifts, as Windows raises them for each finger */
++void pointer_contact( struct xaml_element *target, UINT msg, UINT32 id, INT32 device, float x, float y )
++{
++    struct pointer_state state = { .x = x, .y = y, .timestamp = timestamp_now(), .id = id, .device = device };
++    struct contact *c = contact_find( id, msg == WM_POINTERDOWN );
++    struct xaml_element *route, *element;
++
++    if (!c) return;
++    state.frame = next_frame( state.timestamp );
++    state.buttons = msg == WM_POINTERUP ? 0 : MK_LBUTTON;
++    state.kind = msg == WM_POINTERDOWN ? UPDATE_LEFT_DOWN : msg == WM_POINTERUP ? UPDATE_LEFT_UP : UPDATE_OTHER;
++    current_device = device;
++    c->device = device;
++    if (target != c->over && msg != WM_POINTERUP)
++    {
++        struct xaml_element *old = c->over;
++        if (old) IUIElement_AddRef( &old->IUIElement_iface );
++        set_ref( &c->over, target );
++        for (element = old; element; element = element->parent)
++            if (!is_ancestor_or_self( element, target )) raise_one( element, EV_EXITED, &state );
++        {
++            struct xaml_element *path[64];
++            UINT32 count = 0;
++            for (element = target; element && count < ARRAY_SIZE(path); element = element->parent)
++                if (!is_ancestor_or_self( element, old )) path[count++] = element;
++            while (count) raise_one( path[--count], EV_ENTERED, &state );
++        }
++        if (old) IUIElement_Release( &old->IUIElement_iface );
++    }
++    route = c->captured ? c->captured : target;
++    switch (msg)
++    {
++    case WM_POINTERDOWN: raise_routed( route, EV_PRESSED, &state ); break;
++    case WM_POINTERUPDATE: raise_routed( route, EV_MOVED, &state ); break;
++    case WM_POINTERUP:
++        raise_routed( route, EV_RELEASED, &state );
++        if (c->captured)
++        {
++            struct xaml_element *lost = c->captured;
++            IUIElement_AddRef( &lost->IUIElement_iface );
++            set_ref( &c->captured, NULL );
++            raise_routed( lost, EV_CAPTURE_LOST, &state );
++            IUIElement_Release( &lost->IUIElement_iface );
++        }
++        for (element = c->over; element; element = element->parent) raise_one( element, EV_EXITED, &state );
++        contact_free( c );
++        break;
++    }
++}
++
++/* UIElement.CapturePointer for a pointer: a finger other than the primary one is captured on its own */
++BOOL pointer_capture_id( struct xaml_element *element, UINT32 id )
++{
++    struct contact *c = contact_find( id, FALSE );
++
++    if (!c) return pointer_capture( element );
++    if (c->captured == element) return TRUE;
++    set_ref( &c->captured, element );
++    return TRUE;
++}
++
+ /* UIElement.CapturePointer: the element gets the pointer's events until the button goes up or it is released */
+ BOOL pointer_capture( struct xaml_element *element )
+ {
+@@ -865,6 +1056,14 @@
+ /* an element leaves the tree: it gets no more pointer events */
+ void pointer_element_removed( struct xaml_element *element )
+ {
++    UINT32 i;
++
++    for (i = 0; i < ARRAY_SIZE(contacts); i++)
++    {
++        if (!contacts[i].used) continue;
++        if (contacts[i].over && is_ancestor_or_self( element, contacts[i].over )) set_ref( &contacts[i].over, NULL );
++        if (contacts[i].captured && is_ancestor_or_self( element, contacts[i].captured )) set_ref( &contacts[i].captured, NULL );
++    }
+     gestures_element_removed( element );
+     if (hover && is_ancestor_or_self( element, hover )) set_ref( &hover, NULL );
+     if (pressed && is_ancestor_or_self( element, pressed )) set_ref( &pressed, NULL );
+diff --git a/dlls/windows.ui.xaml/window.c b/dlls/windows.ui.xaml/window.c
+--- a/dlls/windows.ui.xaml/window.c
++++ b/dlls/windows.ui.xaml/window.c
+@@ -718,6 +718,73 @@
+     }
+ }
+ 
++/* touch screens and pens: WM_POINTERDOWN, WM_POINTERUPDATE and WM_POINTERUP. The primary contact works as the
++ * mouse does (pressing, clicking and dragging controls, Tapped...), with its own device and pointer id in the events
++ * and, for a finger, no hover once it lifts; other fingers raise their own pointer events. The mouse messages the
++ * system also makes of the primary contact are then left out. */
++static BOOL touch_seen, after_touch;
++
++static BOOL window_touch( struct xaml_window *window, UINT msg, WPARAM wparam, LPARAM lparam )
++{
++    UINT32 id = GET_POINTERID_WPARAM( wparam );
++    POINTER_INPUT_TYPE type;
++    POINT pt = { (short)LOWORD( lparam ), (short)HIWORD( lparam ) };
++    float scale = view_scale(), x, y;
++    INT32 device;
++
++    if (!GetPointerType( id, &type ) || (type != PT_TOUCH && type != PT_PEN)) return FALSE;
++    device = type == PT_TOUCH ? 0 : 1;   /* PointerDeviceType Touch, Pen */
++    if (type == PT_TOUCH) touch_seen = TRUE;
++    ScreenToClient( window->hwnd, &pt );
++    x = pt.x / scale;
++    y = pt.y / scale;
++    TRACE( "pointer %u (%s) message %#x at %f,%f, flags %#x.\n", id, type == PT_TOUCH ? "touch" : "pen", msg, x, y,
++           HIWORD( wparam ) );
++    if (!IS_POINTER_PRIMARY_WPARAM( wparam ))
++    {
++        pointer_contact( pointer_hit( window, x, y ), msg, id, device, x, y );
++        return TRUE;
++    }
++    pointer_set_source( id, device );
++    switch (msg)
++    {
++    case WM_POINTERDOWN:
++        window_pointer( window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM( pt.x, pt.y ) );
++        break;
++    case WM_POINTERUPDATE:
++        /* a pen hovering over the screen moves as the mouse does; a finger only moves while it touches */
++        if (IS_POINTER_INCONTACT_WPARAM( wparam ) || type == PT_PEN)
++            window_pointer( window, WM_MOUSEMOVE, IS_POINTER_INCONTACT_WPARAM( wparam ) ? MK_LBUTTON : 0,
++                            MAKELPARAM( pt.x, pt.y ) );
++        break;
++    case WM_POINTERUP:
++        window_pointer( window, WM_LBUTTONUP, 0, MAKELPARAM( pt.x, pt.y ) );
++        if (type == PT_TOUCH)
++        {
++            window_pointer( window, WM_MOUSELEAVE, 0, 0 );   /* PointerExited, no hover left */
++            after_touch = TRUE;
++        }
++        break;
++    }
++    pointer_clear_source();
++    return TRUE;
++}
++
++/* a mouse message the system made of a touch screen's primary contact, which window_touch has already taken, or a
++ * move of the cursor the system makes after a finger lifts (a touch leaves no mouse hover); the mouse's own input
++ * starts again with its first message of its own */
++static BOOL from_touch( UINT msg )
++{
++    INPUT_MESSAGE_SOURCE origin = { 0 };
++
++    if (!touch_seen) return FALSE;
++    if ((GetMessageExtraInfo() & 0xffffff80) == 0xff515780) return TRUE;
++    if (after_touch && msg == WM_MOUSEMOVE && GetCurrentInputMessageSource( &origin ) && origin.originId == IMO_SYSTEM)
++        return TRUE;
++    after_touch = FALSE;
++    return FALSE;
++}
++
+ /* the wheel scrolls the nearest element under the pointer that scrolls: a ScrollViewer */
+ static void window_wheel( struct xaml_window *window, WPARAM wparam, LPARAM lparam, BOOL horizontal )
+ {
+@@ -1310,8 +1377,15 @@
+     case WM_XBUTTONDOWN:
+     case WM_XBUTTONUP:
+     case WM_MOUSELEAVE:
++        if (msg != WM_MOUSELEAVE && from_touch( msg )) break;
+         window_pointer( window, msg, wparam, lparam );
+         break;
++    case WM_POINTERDOWN:
++    case WM_POINTERUPDATE:
++    case WM_POINTERUP:
++        tooltip_hide();
++        if (window_touch( window, msg, wparam, lparam )) return 0;
++        break;
+     case WM_MOUSEWHEEL:
+     case WM_MOUSEHWHEEL:
+         tooltip_hide();
+diff --git a/dlls/windows.ui.xaml/gestures.c b/dlls/windows.ui.xaml/gestures.c
+--- a/dlls/windows.ui.xaml/gestures.c
++++ b/dlls/windows.ui.xaml/gestures.c
+@@ -1,8 +1,9 @@
+ /* Gestures on UIElements: Holding, the manipulation events (with inertia) and ContextRequested
+  *
+- * The pointer is the mouse, which is also what a touch screen gives the window. Holding: the left button held still
+- * for a moment (HoldingState Started, then Completed when it goes up, or Canceled when the pointer moves away); a press
+- * that became a hold or a manipulation is no Tapped. Manipulations: on the nearest element whose ManipulationMode isn't
++ * The primary pointer: the mouse, a touch screen's first finger or a pen (pointer.c). Holding: a finger or pen held
++ * still for a moment (HoldingState Started, then Completed when it lifts, or Canceled when it moves away), never the
++ * mouse, as on Windows; a press that became a hold or a manipulation is no Tapped (a touch hold is a RightTapped as it
++ * lifts, pointer.c). Manipulations: on the nearest element whose ManipulationMode isn't
+  * System or None, ManipulationStarting at the press, ManipulationStarted once the pointer has moved a few pixels,
+  * ManipulationDelta for each move (translation only, along the axes the mode allows), then ManipulationCompleted; with a
+  * TranslateInertia mode and a moving release, ManipulationInertiaStarting and inertial deltas that slow down at the
+@@ -48,6 +49,7 @@
+     float x, y;                         /* the press */
+     UINT_PTR hold_timer;
+     BOOL holding;                       /* Holding Started was raised */
++    INT32 device;                       /* the PointerDeviceType pressed */
+     BOOL moved;                         /* moved past the threshold since the press */
+     /* the manipulation */
+     struct xaml_element *container;     /* referenced */
+@@ -124,7 +126,7 @@
+ 
+     if (!g.pressed || !element_event_listened( g.pressed, L"Holding", TRUE )) return FALSE;
+     if (!(args = args_new( L"Windows.UI.Xaml.Input.HoldingRoutedEventArgs", g.pressed ))) return FALSE;
+-    args_set_int( args, L"PointerDeviceType", POINTER_DEVICE_MOUSE );
++    args_set_int( args, L"PointerDeviceType", g.device );
+     args_set_int( args, L"HoldingState", state );
+     args_set_position( args, x, y );
+     handled = element_event_raise( g.pressed, L"Holding", args, TRUE );
+@@ -146,7 +148,7 @@
+     g.holding = TRUE;
+     if (!raise_holding( HOLDING_STARTED, g.x, g.y ))
+     {
+-        /* a touch screen's press and hold is a context request; a mouse's only where there is a menu to show */
++        /* a touch screen's or pen's press and hold is a context request where there is a menu to show */
+         struct xaml_element *element;
+         for (element = g.pressed; element; element = element->parent)
+             if (element->context_flyout || element_event_listened( element, L"ContextRequested", FALSE )) break;
+@@ -172,7 +174,7 @@
+ 
+     if (!(args = args_new( class_name, g.container ))) return NULL;
+     args_set_object( args, L"Container", g.container->outer );
+-    if (args_has( args, L"PointerDeviceType" )) args_set_int( args, L"PointerDeviceType", POINTER_DEVICE_MOUSE );
++    if (args_has( args, L"PointerDeviceType" )) args_set_int( args, L"PointerDeviceType", g.device );
+     if (args_has( args, L"Cumulative" )) args_set( args, L"Cumulative", &g.cumulative, sizeof(g.cumulative) );
+     if (args_has( args, L"Velocities" )) args_set( args, L"Velocities", &g.velocity, sizeof(g.velocity) );
+     if (args_has( args, L"Position" ))
+@@ -334,9 +336,10 @@
+     g.y = g.last_y = y;
+     g.last_time = GetTickCount();
+     g.holding = g.moved = FALSE;
++    g.device = pointer_current_device();
+     if (!target) return;
+     stop_hold_timer();
+-    g.hold_timer = SetTimer( NULL, 0, HOLD_TIME, hold_timer_proc );
++    if (g.device != POINTER_DEVICE_MOUSE) g.hold_timer = SetTimer( NULL, 0, HOLD_TIME, hold_timer_proc );
+     thumb_press( target, x, y );
+ 
+     if (!(g.container = find_container( target, &g.mode ))) return;
+@@ -434,6 +437,12 @@
+     g.started = g.completed = FALSE;
+ }
+ 
++/* a finger or pen is being held (Holding Started was raised) */
++BOOL gestures_holding( void )
++{
++    return g.holding;
++}
++
+ /* the release: TRUE if the press was a hold or a manipulation, which is no tap */
+ BOOL gestures_release( float x, float y )
+ {
+diff --git a/dlls/windows.ui.xaml/element.c b/dlls/windows.ui.xaml/element.c
+--- a/dlls/windows.ui.xaml/element.c
++++ b/dlls/windows.ui.xaml/element.c
+@@ -1001,9 +1001,13 @@
+ 
+ static HRESULT WINAPI uielement_CapturePointer(IUIElement *iface, __x_ABI_CWindows_CUI_CXaml_CInput_CIPointer *value, boolean *result)
+ {
++    UINT32 id = 1;
++
+     TRACE( "iface %p, value %p.\n", iface, value );
+     if (!result) return E_POINTER;
+-    *result = pointer_capture( impl_from_IUIElement( iface ) );
++    /* each finger is captured on its own (the first one, like the mouse, by the window's capture) */
++    if (value) __x_ABI_CWindows_CUI_CXaml_CInput_CIPointer_get_PointerId( value, &id );
++    *result = pointer_capture_id( impl_from_IUIElement( iface ), id );
+     return S_OK;
+ }
+ 
+diff --git a/dlls/windows.ui.xaml/private.h b/dlls/windows.ui.xaml/private.h
+--- a/dlls/windows.ui.xaml/private.h
++++ b/dlls/windows.ui.xaml/private.h
+@@ -321,6 +321,11 @@
+ void control_override( struct xaml_element *element, enum control_override slot, void *args );
+ BOOL pointer_input( struct xaml_element *target, UINT msg, WPARAM wparam, float x, float y );
+ BOOL pointer_capture( struct xaml_element *element );
++BOOL pointer_capture_id( struct xaml_element *element, UINT32 id );
++void pointer_contact( struct xaml_element *target, UINT msg, UINT32 id, INT32 device, float x, float y );
++void pointer_set_source( UINT32 id, INT32 device );
++void pointer_clear_source( void );
++INT32 pointer_current_device( void );
+ void pointer_release_capture( struct xaml_element *element );
+ BOOL pointer_is_captured_by( struct xaml_element *element );
+ void pointer_element_removed( struct xaml_element *element );
+@@ -381,6 +386,7 @@
+ void gestures_press( struct xaml_element *target, float x, float y );
+ BOOL gestures_move( struct xaml_element *hit, float x, float y );
+ BOOL gestures_release( float x, float y );
++BOOL gestures_holding( void );
+ void gestures_element_removed( struct xaml_element *element );
+ 
+ /* transitions.c, transitions_gen.c */
