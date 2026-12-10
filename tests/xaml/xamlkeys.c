@@ -683,6 +683,79 @@ static void test_text_scale(void)
     ITextBlock_Release(block);
 }
 
+/* an element bigger than its slot: Stretch starts at the slot's left and top edges, Center sticks out on both sides */
+static Point offset_in(IUIElement *element, IUIElement *parent)
+{
+    IGeneralTransform *transform = NULL;
+    Point point = {0, 0}, out = {-999, -999};
+    if (SUCCEEDED(IUIElement_TransformToVisual(element, parent, &transform)) && transform)
+    {
+        IGeneralTransform_TransformPoint(transform, point, &out);
+        IGeneralTransform_Release(transform);
+    }
+    return out;
+}
+
+static void test_oversized_child(void)
+{
+    IGrid *grid = activate(L"Windows.UI.Xaml.Controls.Grid", &IID_IGrid);
+    IBorder *stretch = activate(L"Windows.UI.Xaml.Controls.Border", &IID_IBorder);
+    IBorder *centred = activate(L"Windows.UI.Xaml.Controls.Border", &IID_IBorder);
+    IFrameworkElement *fe;
+    IVector_UIElement *children, *grid_children;
+    IUIElement *grid_ui, *stretch_ui, *centred_ui;
+    IPanel *panel;
+    boolean found = FALSE;
+    UINT32 index;
+    Point p;
+
+    if (!grid || !stretch || !centred) return;
+    IGrid_QueryInterface(grid, &IID_IFrameworkElement, (void **)&fe);
+    IFrameworkElement_put_Width(fe, 60);
+    IFrameworkElement_put_Height(fe, 40);
+    IFrameworkElement_put_HorizontalAlignment(fe, HorizontalAlignment_Left);
+    IFrameworkElement_put_VerticalAlignment(fe, VerticalAlignment_Top);
+    IFrameworkElement_Release(fe);
+    IBorder_QueryInterface(stretch, &IID_IFrameworkElement, (void **)&fe);
+    IFrameworkElement_put_Width(fe, 100);
+    IFrameworkElement_put_Height(fe, 80);
+    IFrameworkElement_Release(fe);
+    IBorder_QueryInterface(centred, &IID_IFrameworkElement, (void **)&fe);
+    IFrameworkElement_put_Width(fe, 100);
+    IFrameworkElement_put_Height(fe, 80);
+    IFrameworkElement_put_HorizontalAlignment(fe, HorizontalAlignment_Center);
+    IFrameworkElement_put_VerticalAlignment(fe, VerticalAlignment_Center);
+    IFrameworkElement_Release(fe);
+    IGrid_QueryInterface(grid, &IID_IUIElement, (void **)&grid_ui);
+    IBorder_QueryInterface(stretch, &IID_IUIElement, (void **)&stretch_ui);
+    IBorder_QueryInterface(centred, &IID_IUIElement, (void **)&centred_ui);
+    IGrid_QueryInterface(grid, &IID_IPanel, (void **)&panel);
+    IPanel_get_Children(panel, &grid_children);
+    IVector_UIElement_Append(grid_children, stretch_ui);
+    IVector_UIElement_Append(grid_children, centred_ui);
+    IPanel_Release(panel);
+    IUIElement_QueryInterface(panel_ui, &IID_IPanel, (void **)&panel);
+    IPanel_get_Children(panel, &children);
+    IVector_UIElement_Append(children, grid_ui);
+    IUIElement_UpdateLayout(root);
+    pump(100);
+    p = offset_in(stretch_ui, grid_ui);
+    check(p.X == 0 && p.Y == 0, "a Stretch child bigger than its slot starts at its top left (%g,%g)", p.X, p.Y);
+    p = offset_in(centred_ui, grid_ui);
+    check(p.X == -20 && p.Y == -20, "a centred one sticks out on both sides (%g,%g)", p.X, p.Y);
+    if (SUCCEEDED(IVector_UIElement_IndexOf(children, grid_ui, &index, &found)) && found)
+        IVector_UIElement_RemoveAt(children, index);
+    IVector_UIElement_Release(children);
+    IVector_UIElement_Release(grid_children);
+    IPanel_Release(panel);
+    IUIElement_Release(grid_ui);
+    IUIElement_Release(stretch_ui);
+    IUIElement_Release(centred_ui);
+    IBorder_Release(stretch);
+    IBorder_Release(centred);
+    IGrid_Release(grid);
+}
+
 /* AnchorRequested: the handler sees the registered candidates and may name the anchor */
 static int anchor_requests, anchor_candidates;
 static IUIElement *anchor_choice;
@@ -1191,6 +1264,7 @@ static void run_tests(void)
     test_effective_viewport();
     test_anchor_requested();
     test_text_scale();
+    test_oversized_child();
 }
 
 static void CALLBACK start_tests(HWND unused, UINT msg, UINT_PTR id, DWORD time)
