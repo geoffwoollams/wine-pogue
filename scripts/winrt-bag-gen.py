@@ -8,6 +8,9 @@ Usage: winrt-bag-gen.py WINDOWS.WINMD[:MORE.WINMD...] PREFIX CLASS... > dlls/<dl
   --default=Class.Property=value   a property's value in a new object, when it isn't zero (a number, true or false)
   --no-statics   leaves the classes' statics to the DLL (XAML's dependency properties, statics_gen.c)
   --channel=NAME   the debug channel (the prefix unless given)
+  --query-hook=FUNC   HRESULT FUNC( IInspectable *object, REFIID iid, void **out ) answers the interfaces a class's
+                      objects don't have (an IDependencyObject tear-off, say); object is not referenced
+  --release-hook=FUNC   void FUNC( IInspectable *object ) is called as an object goes
 
 For classes whose job is to do nothing on Wine (ETW logging: LoggingChannel, LoggingFields, ...), or to hold what the app
 gives them. Every interface of a class is on its objects with the metadata's IIDs and vtable order, so 32-bit apps get
@@ -48,12 +51,15 @@ class Gen:
             self.hand[k] = v
         self.no_statics = '--no-statics' in specs
         self.channel = next((s[10:] for s in specs if s.startswith('--channel=')), None)
+        self.query_hook = next((s[13:] for s in specs if s.startswith('--query-hook=')), None)
+        self.release_hook = next((s[15:] for s in specs if s.startswith('--release-hook=')), None)
         self.defaults = {}
         for s in [s for s in specs if s.startswith('--default=')]:
             k, v = s[10:].split('=')
             cls, prop = k.rsplit('.', 1)
             self.defaults.setdefault(cls, []).append((prop, v))
-        specs = [s for s in specs if not s.startswith(('--hand=', '--default=', '--channel=')) and s != '--no-statics']
+        specs = [s for s in specs if not s.startswith(('--hand=', '--default=', '--channel=', '--query-hook=',
+                                                       '--release-hook=')) and s != '--no-statics']
         drop = [s[1:] for s in specs if s.startswith('-')]
         for s in specs:
             if s.startswith('-'): continue
@@ -407,8 +413,15 @@ class Gen:
                 ' * %s */\n\n' % ' '.join(sys.argv[3:]),
                 '#include <stdarg.h>\n#include "windef.h"\n#include "winbase.h"\n#define COBJMACROS\n'
                 '#include "winstring.h"\n#include "activation.h"\n#include "roapi.h"\n'
-                '#define WIDL_using_Windows_Foundation\n#include "windows.foundation.h"\n#include "wine/debug.h"\n'
-                '#include "wine/winrt_bag.h"\n\nWINE_DEFAULT_DEBUG_CHANNEL(%s);\n\n' % (self.channel or self.prefix)]
+                '#define WIDL_using_Windows_Foundation\n#include "windows.foundation.h"\n#include "wine/debug.h"\n']
+        if self.query_hook:
+            head.append('\nHRESULT %s( IInspectable *object, REFIID iid, void **out );\n#define BAG_QUERY_HOOK %s\n'
+                        % (self.query_hook, self.query_hook))
+        if self.release_hook:
+            head.append('\nvoid %s( IInspectable *object );\n#define BAG_RELEASE_HOOK %s\n'
+                        % (self.release_hook, self.release_hook))
+        head.append('\n' if self.query_hook or self.release_hook else '')
+        head.append('#include "wine/winrt_bag.h"\n\nWINE_DEFAULT_DEBUG_CHANNEL(%s);\n\n' % (self.channel or self.prefix))
         for s in sorted(self.structs):
             size, align = map(int, re.match(r'bag_struct(\d+)_(\d+)', s).groups())
             elem = {1: 'BYTE', 2: 'UINT16', 4: 'UINT32', 8: 'UINT64'}[align]
