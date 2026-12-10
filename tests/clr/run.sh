@@ -19,6 +19,16 @@ python3 -I "$REPO/scripts/uwptool.py" install-clr "$WINEPREFIX/drive_c" "$BUILD/
     die "could not install the .NET Core runtime"
 mkdir -p "$WINEPREFIX/drive_c/clrtest" && cd "$WINEPREFIX/drive_c/clrtest" || exit 1
 cp "$BUILD"/tests/clr/*.exe .
+# the clips the media checks read (media/clip.mp4: H.264 640x360 + AAC 44.1 kHz mono, as the transcoder and encoding
+# profile checks expect; media/test.flac), made with ffmpeg; without ffmpeg those checks say so and pass
+if command -v ffmpeg >/dev/null && [ ! -f media/clip.mp4 ]; then
+    mkdir -p media
+    ffmpeg -nostdin -loglevel error -y -f lavfi -i testsrc=size=640x360:rate=30:duration=5 \
+        -f lavfi -i sine=frequency=440:sample_rate=44100:duration=5 -c:v libx264 -pix_fmt yuv420p \
+        -c:a aac -ac 1 -shortest media/clip.mp4 &&
+    ffmpeg -nostdin -loglevel error -y -f lavfi -i sine=frequency=660:sample_rate=44100:duration=2 \
+        -c:a flac media/test.flac || info "could not make the media clips"
+fi
 if command -v gamescope >/dev/null; then HEADLESS=(gamescope --backend headless -W 1280 -H 720 -w 1280 -h 720 --)
 else HEADLESS=(xvfb-run -a -s "-screen 0 1280x720x24"); fi
 RC=0

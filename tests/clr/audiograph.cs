@@ -342,6 +342,7 @@ static class Program
         Func<string, Windows.Media.MediaProperties.MediaEncodingProfile, TimeSpan, Windows.Media.Transcoding.TranscodeFailureReason, bool> transcode =
             (output, profile, trim, expect) =>
         {
+            if (!File.Exists("media/clip.mp4")) { Console.WriteLine("     no media/clip.mp4"); return true; }
             var src = Windows.Storage.StorageFile.GetFileFromPathAsync(System.IO.Path.GetFullPath("media/clip.mp4")).AsTask().Result;
             var dst = folder.CreateFileAsync(output, Windows.Storage.CreationCollisionOption.ReplaceExisting).AsTask().Result;
             var transcoder = new Windows.Media.Transcoding.MediaTranscoder { TrimStartTime = trim };
@@ -373,6 +374,7 @@ static class Program
         // MediaEncodingProfile from a file and a stream: the file's own formats; the track lists
         Check("encoding profile from a file", () =>
         {
+            if (!File.Exists("media/clip.mp4")) { Console.WriteLine("     no media/clip.mp4"); return true; }
             var file = Windows.Storage.StorageFile.GetFileFromPathAsync(System.IO.Path.GetFullPath("media/clip.mp4")).AsTask().Result;
             var p = Windows.Media.MediaProperties.MediaEncodingProfile.CreateFromFileAsync(file).AsTask().Result;
             Console.WriteLine($"     {p.Container?.Subtype}: video {p.Video?.Subtype} {p.Video?.Width}x{p.Video?.Height}, audio {p.Audio?.Subtype} {p.Audio?.SampleRate} Hz {p.Audio?.ChannelCount} ch");
@@ -381,6 +383,7 @@ static class Program
         });
         Check("encoding profile from a stream", () =>
         {
+            if (!File.Exists("media/test.flac")) { Console.WriteLine("     no media/test.flac"); return true; }
             var file = Windows.Storage.StorageFile.GetFileFromPathAsync(System.IO.Path.GetFullPath("media/test.flac")).AsTask().Result;
             var stream = file.OpenReadAsync().AsTask().Result;
             var p = Windows.Media.MediaProperties.MediaEncodingProfile.CreateFromStreamAsync(stream).AsTask().Result;
