@@ -22,7 +22,7 @@ cp "$BUILD"/tests/xaml/*.png .
 if [ -n "${XAML_MS_XBF_DIR:-}" ]; then mkdir -p ms; cp "$XAML_MS_XBF_DIR"/*.xbf ms/; fi
 # optional: Windows' own theme resources and default styles, as scripts/xaml-compare.py extracts them (build/compare/xbf)
 if [ -n "${XAML_WINDOWS_XBF_DIR:-}" ]; then mkdir -p windows; cp "$XAML_WINDOWS_XBF_DIR"/*.xbf windows/; fi
-for t in xamlhello xamllayout xamlmarkup xamlink xamlinput; do
+for t in xamlhello xamllayout xamlmarkup xamlink xamlinput xamlkeys; do
     info "$t"
     cp "$BUILD/tests/xaml/$t.exe" .
     timeout 60 wine $t.exe || RC=1
