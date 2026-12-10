@@ -163,6 +163,40 @@ class App : Application
                 return true;
             });
             Check("Accelerometer (the phone's tilt)", () => Windows.Devices.Sensors.Accelerometer.GetDefault() != null);
+            // a VoIP app's call, and the phone call store a PC has (no cellular lines, no call history)
+            Check("VoipCallCoordinator: an outgoing call becomes active", () =>
+            {
+                var coordinator = Windows.ApplicationModel.Calls.VoipCallCoordinator.GetDefault();
+                var reserved = coordinator.ReserveCallResourcesAsync("Calls.Task").AsTask().Result;
+                var call = coordinator.RequestNewOutgoingCall("ctx", "Ada", "Pogue Talk",
+                                                              Windows.ApplicationModel.Calls.VoipPhoneCallMedia.Audio);
+                call.NotifyCallActive();
+                Info("reserved " + reserved + ", call to " + call.ContactName + ", media " + call.CallMedia +
+                     ", started " + call.StartTime.Year);
+                call.NotifyCallEnded();
+                return reserved == Windows.ApplicationModel.Calls.VoipPhoneCallResourceReservationStatus.Success &&
+                       call.ContactName == "Ada" && call.StartTime.Year >= 2020 &&
+                       Windows.ApplicationModel.Calls.VoipCallCoordinator.GetDefault() == coordinator;
+            });
+            Check("PhoneCallManager store: no phone lines on a PC, the watcher says so", () =>
+            {
+                var store = Windows.ApplicationModel.Calls.PhoneCallManager.RequestStoreAsync().AsTask().Result;
+                var line = store.GetDefaultLineAsync().AsTask().Result;
+                var watcher = store.RequestLineWatcher();
+                int found = 0, completed = 0;
+                watcher.LineAdded += (s, e) => found++;
+                watcher.EnumerationCompleted += (s, e) => completed++;
+                watcher.Start();
+                Info("default line " + line + ", " + found + " line(s), watcher " + watcher.Status);
+                return line == Guid.Empty && found == 0 && completed == 1 &&
+                       watcher.Status == Windows.ApplicationModel.Calls.PhoneLineWatcherStatus.EnumerationCompleted;
+            });
+            Check("PhoneCallHistoryStore: empty history", () =>
+            {
+                var history = Windows.ApplicationModel.Calls.PhoneCallHistoryManager.RequestStoreAsync(
+                    Windows.ApplicationModel.Calls.PhoneCallHistoryStoreAccessType.AppEntriesReadWrite).AsTask().Result;
+                return history.GetEntryReader().ReadBatchAsync().AsTask().Result.Count == 0;
+            });
             Check("ApplicationView full-screen mode (hides the status bar)", () =>
             {
                 var view = ApplicationView.GetForCurrentView();

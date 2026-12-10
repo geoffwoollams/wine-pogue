@@ -1,0 +1,2594 @@
+Subject: twinapi.appcore: Windows.ApplicationModel.Calls for VoIP apps, an empty phone call store and call history
+
+VoIP apps (CallsVoipContract) get their calls: VoipCallCoordinator.GetDefault gives the app's one coordinator,
+ReserveCallResourcesAsync succeeds, RequestNewIncomingCall/RequestNewOutgoingCall hand out calls holding their
+contact name and media, and NotifyCallActive starts the call's clock. A PC has no cellular line: PhoneCallManager's
+store has no default line and its line watcher, once started, finds none and says its enumeration is complete;
+PhoneCallHistoryManager's store reads an empty history. The call and history options, PhoneDialOptions,
+PhoneCallBlocking and PhoneCallOrigin keep what apps set. PhoneLine, PhoneCall and the transport devices stay
+unavailable, as on a PC without a phone line linked.
+diff --git a/dlls/twinapi.appcore/calls.c b/dlls/twinapi.appcore/calls.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/twinapi.appcore/calls.c
+@@ -0,0 +1,187 @@
++/* Windows.ApplicationModel.Calls on a PC: what calls_gen.c's classes do by hand
++ *
++ * Copyright 2026 wine-pogue contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ *
++ * A PC has no cellular line: the phone call store has no lines (its watcher finds none and says so), the call history
++ * is empty. VoIP apps get their calls: the coordinator reserves the call resources, hands out calls holding their
++ * contact and media, and a call becomes active when the app says so (its start time is then).
++ */
++
++#include <stdarg.h>
++#define COBJMACROS
++#include "windef.h"
++#include "winbase.h"
++#include "winstring.h"
++#include "objbase.h"
++#include "eventtoken.h"
++#include "activation.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
++
++typedef struct { UINT64 v[1]; } bag_struct8_8;   /* Windows.Foundation.DateTime and TimeSpan, as calls_gen.c passes them */
++
++extern IInspectable *calls_create( const WCHAR *name );   /* calls_gen.c */
++extern BOOL calls_set_value( IInspectable *object, const WCHAR *name, const void *value, size_t size );
++extern BOOL calls_get_value( IInspectable *object, const WCHAR *name, void *value, size_t size );
++extern BOOL calls_set_string( IInspectable *object, const WCHAR *name, HSTRING value );
++
++/* ---- VoipCallCoordinator: one per app, as GetDefault gives on Windows ---- */
++
++static IInspectable *coordinator;
++
++HRESULT voip_default( void *iface, IInspectable **value )
++{
++    IInspectable *created;
++
++    TRACE( "iface %p\n", iface );
++    if (!coordinator && (created = calls_create( L"Windows.ApplicationModel.Calls.VoipCallCoordinator" )))
++        if (InterlockedCompareExchangePointer( (void **)&coordinator, created, NULL )) IInspectable_Release( created );
++    if (!(*value = coordinator)) return E_OUTOFMEMORY;
++    IInspectable_AddRef( *value );
++    return S_OK;
++}
++
++static HRESULT new_call( HSTRING name, INT32 media, IInspectable **value )
++{
++    if (!(*value = calls_create( L"Windows.ApplicationModel.Calls.VoipPhoneCall" ))) return E_OUTOFMEMORY;
++    calls_set_string( *value, L"ContactName", name );
++    calls_set_value( *value, L"CallMedia", &media, sizeof(media) );
++    return S_OK;
++}
++
++HRESULT voip_incoming( void *iface, HSTRING context, HSTRING contact_name, HSTRING contact_number, IInspectable *contact_image,
++                       HSTRING service_name, IInspectable *branding_image, HSTRING call_details, IInspectable *ringtone,
++                       INT32 media, bag_struct8_8 ring_timeout, IInspectable **value )
++{
++    TRACE( "contact %s, service %s, media %#x\n", debugstr_hstring( contact_name ), debugstr_hstring( service_name ), media );
++    return new_call( contact_name, media, value );
++}
++
++HRESULT voip_outgoing( void *iface, HSTRING context, HSTRING contact_name, HSTRING service_name, INT32 media,
++                       IInspectable **value )
++{
++    TRACE( "contact %s, service %s, media %#x\n", debugstr_hstring( contact_name ), debugstr_hstring( service_name ), media );
++    return new_call( contact_name, media, value );
++}
++
++/* VoipPhoneCall.NotifyCallActive: the call has started (StartTime, a DateTime, counts like a FILETIME) */
++HRESULT voip_call_active( void *iface )
++{
++    UINT64 start = 0;
++    FILETIME now;
++
++    TRACE( "iface %p\n", iface );
++    calls_get_value( iface, L"StartTime", &start, sizeof(start) );
++    if (start) return S_OK;
++    GetSystemTimeAsFileTime( &now );
++    start = ((UINT64)now.dwHighDateTime << 32) | now.dwLowDateTime;
++    calls_set_value( iface, L"StartTime", &start, sizeof(start) );
++    return S_OK;
++}
++
++/* ---- PhoneLineWatcher: no lines to find; Start completes the enumeration and tells the handlers ---- */
++
++enum { WATCHER_CREATED, WATCHER_STARTED, WATCHER_COMPLETED, WATCHER_STOPPED };
++#define MAX_WATCH_HANDLERS 32
++
++static struct { void *watcher; IUnknown *handler; } watch_handlers[MAX_WATCH_HANDLERS];
++static CRITICAL_SECTION watch_cs;
++static CRITICAL_SECTION_DEBUG watch_cs_debug =
++{
++    0, 0, &watch_cs,
++    { &watch_cs_debug.ProcessLocksList, &watch_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": watch_cs") }
++};
++static CRITICAL_SECTION watch_cs = { &watch_cs_debug, -1, 0, 0, 0, 0 };
++
++/* TypedEventHandler<PhoneLineWatcher, Object>::Invoke */
++typedef HRESULT (WINAPI *watch_invoke)( IUnknown *handler, void *sender, IInspectable *args );
++
++HRESULT line_watcher_add_completed( void *iface, IInspectable *handler, EventRegistrationToken *token )
++{
++    UINT32 i;
++
++    TRACE( "iface %p, handler %p\n", iface, handler );
++    if (!token) return E_POINTER;
++    token->value = 0;
++    if (!handler) return E_INVALIDARG;
++    EnterCriticalSection( &watch_cs );
++    for (i = 0; i < MAX_WATCH_HANDLERS; i++)
++    {
++        if (watch_handlers[i].handler) continue;
++        IInspectable_AddRef( handler );
++        watch_handlers[i].watcher = iface;
++        watch_handlers[i].handler = (IUnknown *)handler;
++        token->value = i + 1;
++        break;
++    }
++    LeaveCriticalSection( &watch_cs );
++    return S_OK;
++}
++
++HRESULT line_watcher_remove_completed( void *iface, EventRegistrationToken token )
++{
++    IUnknown *handler = NULL;
++
++    TRACE( "iface %p, token %I64d\n", iface, token.value );
++    if (token.value < 1 || token.value > MAX_WATCH_HANDLERS) return S_OK;
++    EnterCriticalSection( &watch_cs );
++    if (watch_handlers[token.value - 1].watcher == iface)
++    {
++        handler = watch_handlers[token.value - 1].handler;
++        watch_handlers[token.value - 1].handler = NULL;
++        watch_handlers[token.value - 1].watcher = NULL;
++    }
++    LeaveCriticalSection( &watch_cs );
++    if (handler) IUnknown_Release( handler );
++    return S_OK;
++}
++
++HRESULT line_watcher_start( void *iface )
++{
++    IUnknown *handlers[MAX_WATCH_HANDLERS];
++    INT32 status = WATCHER_COMPLETED;
++    UINT32 i, count = 0;
++
++    TRACE( "iface %p: no phone lines on a PC\n", iface );
++    calls_set_value( iface, L"Status", &status, sizeof(status) );
++    EnterCriticalSection( &watch_cs );
++    for (i = 0; i < MAX_WATCH_HANDLERS; i++)
++        if (watch_handlers[i].handler && watch_handlers[i].watcher == iface)
++        {
++            handlers[count] = watch_handlers[i].handler;
++            IUnknown_AddRef( handlers[count] );
++            count++;
++        }
++    LeaveCriticalSection( &watch_cs );
++    for (i = 0; i < count; i++)
++    {
++        ((watch_invoke)((void **)handlers[i]->lpVtbl)[3])( handlers[i], iface, NULL );
++        IUnknown_Release( handlers[i] );
++    }
++    return S_OK;
++}
++
++HRESULT line_watcher_stop( void *iface )
++{
++    INT32 status = WATCHER_STOPPED;
++
++    TRACE( "iface %p\n", iface );
++    calls_set_value( iface, L"Status", &status, sizeof(status) );
++    return S_OK;
++}
+diff --git a/dlls/twinapi.appcore/calls_gen.c b/dlls/twinapi.appcore/calls_gen.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/twinapi.appcore/calls_gen.c
+@@ -0,0 +1,2352 @@
++/* Generated by scripts/winrt-bag-gen.py from Windows metadata: do not edit, run the script again.
++ * Windows.ApplicationModel.Calls.* Windows.ApplicationModel.Calls.Provider.* -Windows.ApplicationModel.Calls.PhoneLine -Windows.ApplicationModel.Calls.PhoneCall -Windows.ApplicationModel.Calls.PhoneLineTransportDevice -Windows.ApplicationModel.Calls.PhoneLineCellularDetails -Windows.ApplicationModel.Calls.PhoneLineConfiguration -Windows.ApplicationModel.Calls.PhoneVoicemail -Windows.ApplicationModel.Calls.PhoneCallInfo -Windows.ApplicationModel.Calls.PhoneLineDialResult -Windows.ApplicationModel.Calls.PhoneCallsResult -Windows.ApplicationModel.Calls.LockScreenCallUI -Windows.ApplicationModel.Calls.LockScreenCallEndCallDeferral -Windows.ApplicationModel.Calls.LockScreenCallEndRequestedEventArgs --hand=IVoipCallCoordinatorStatics.GetDefault=voip_default --hand=IVoipCallCoordinator.RequestNewIncomingCall=voip_incoming --hand=IVoipCallCoordinator.RequestNewOutgoingCall=voip_outgoing --hand=IVoipPhoneCall.NotifyCallActive=voip_call_active --hand=IPhoneLineWatcher.Start=line_watcher_start --hand=IPhoneLineWatcher.Stop=line_watcher_stop --hand=IPhoneLineWatcher.add_EnumerationCompleted=line_watcher_add_completed --hand=IPhoneLineWatcher.remove_EnumerationCompleted=line_watcher_remove_completed --channel=twinapi */
++
++#include <stdarg.h>
++#include "windef.h"
++#include "winbase.h"
++#define COBJMACROS
++#include "winstring.h"
++#include "activation.h"
++#include "roapi.h"
++#define WIDL_using_Windows_Foundation
++#include "windows.foundation.h"
++#include "wine/debug.h"
++#include "wine/winrt_bag.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(twinapi);
++
++typedef struct { UINT64 v[1]; } bag_struct8_8;
++
++static const GUID IID_bag_IAsyncAction = {0x5a648006,0x843a,0x4da9,{0x86,0x5b,0x9d,0x26,0xe5,0xdf,0xad,0x7b}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_IAcceptedVoipPhoneCallOptions = {0xe519c726,0xb86f,0x5add,{0x8a,0xe2,0x0f,0x46,0xac,0xd9,0x23,0x2d}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_IAcceptedVoipPhoneCallOptionsFactory = {0x6cf8a79b,0xacc1,0x54ce,{0xa7,0x5d,0xcc,0x78,0xd1,0x76,0x90,0xc8}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_IAppInitiatedVoipPhoneCallOptions = {0x86bebf63,0xff5a,0x57fd,{0x84,0xc6,0x2d,0x2c,0xf1,0x83,0x02,0xf8}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_IAppInitiatedVoipPhoneCallOptionsFactory = {0xca46c30c,0xf779,0x5f3b,{0x8e,0xbc,0xa6,0x35,0xe7,0xf6,0x52,0xb5}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_ICallAnswerEventArgs = {0xfd789617,0x2dd7,0x4c8c,{0xb2,0xbd,0x95,0xd1,0x7a,0x5b,0xb7,0x33}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_ICallAnswerEventArgs2 = {0x408208f7,0xc3f7,0x579a,{0x80,0x0d,0x54,0x10,0x82,0xcb,0xa0,0x51}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_ICallRejectEventArgs = {0xda47fad7,0x13d4,0x4d92,{0xa1,0xc2,0xb7,0x78,0x11,0xee,0x37,0xec}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_ICallStateChangeEventArgs = {0xeab2349e,0x66f5,0x47f9,{0x9f,0xb5,0x45,0x9c,0x51,0x98,0xc7,0x20}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_IIncomingVoipPhoneCallOptions = {0x4379fcd6,0xddd0,0x5e9b,{0x81,0xd8,0x51,0x10,0x49,0x57,0x64,0xae}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_IIncomingVoipPhoneCallOptionsFactory = {0x74062de4,0x08f0,0x5649,{0xbd,0x80,0x89,0xea,0x87,0x18,0x5c,0x78}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_IMuteChangeEventArgs = {0x8585e159,0x0c41,0x432c,{0x81,0x4d,0xc5,0xf1,0xfd,0xf5,0x30,0xbe}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_IOutgoingVoipPhoneCallOptions = {0xd6c59b57,0x57be,0x524f,{0x9d,0xc1,0xf2,0xc1,0x2e,0x5d,0x1b,0xcc}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_IOutgoingVoipPhoneCallOptionsFactory = {0x2ea2c6f4,0x0b7a,0x5789,{0x9d,0x33,0xfe,0x32,0x71,0xfd,0xef,0xa8}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_IPhoneCallBlockingStatics = {0x19646f84,0x2b79,0x26f1,{0xa4,0x6f,0x69,0x4b,0xe0,0x43,0xf3,0x13}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_IPhoneCallHistoryEntry = {0xfab0e129,0x32a4,0x4b85,{0x83,0xd1,0xf9,0x0d,0x8c,0x23,0xa8,0x57}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_IPhoneCallHistoryEntryAddress = {0x30f159da,0x3955,0x4042,{0x84,0xe6,0x66,0xee,0xbf,0x82,0xe6,0x7f}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_IPhoneCallHistoryEntryAddressFactory = {0xfb0fadba,0xc7f0,0x4bb6,{0x9f,0x6b,0xba,0x5d,0x73,0x20,0x9a,0xca}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_IPhoneCallHistoryEntryQueryOptions = {0x9c5fe15c,0x8bed,0x40ca,{0xb0,0x6e,0xc4,0xca,0x8e,0xae,0x5c,0x87}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_IPhoneCallHistoryEntryReader = {0x61ece4be,0x8d86,0x479f,{0x84,0x04,0xa9,0x84,0x69,0x20,0xfe,0xe6}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_IPhoneCallHistoryManagerForUser = {0xd925c523,0xf55f,0x4353,{0x9d,0xb4,0x02,0x05,0xa5,0x26,0x5a,0x55}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_IPhoneCallHistoryManagerStatics = {0xf5a6da39,0xb31f,0x4f45,{0xac,0x8e,0x1b,0x08,0x89,0x3c,0x1b,0x50}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_IPhoneCallHistoryManagerStatics2 = {0xefd474f0,0xa2db,0x4188,{0x9e,0x92,0xbc,0x3c,0xfa,0x68,0x13,0xcf}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_IPhoneCallHistoryStore = {0x2f907db8,0xb40e,0x422b,{0x85,0x45,0xcb,0x19,0x10,0xa6,0x1c,0x52}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_IPhoneCallManagerStatics = {0x60edac78,0x78a6,0x4872,{0xa3,0xef,0x98,0x32,0x5e,0xc8,0xb8,0x43}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_IPhoneCallManagerStatics2 = {0xc7e3c8bc,0x2370,0x431c,{0x98,0xfd,0x43,0xbe,0x5f,0x03,0x08,0x6d}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_IPhoneCallStore = {0x5f610748,0x18a6,0x4173,{0x86,0xd1,0x28,0xbe,0x9d,0xc6,0x2d,0xba}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_IPhoneCallVideoCapabilities = {0x02382786,0xb16a,0x4fdb,{0xbe,0x3b,0xc4,0x24,0x0e,0x13,0xad,0x0d}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_IPhoneCallVideoCapabilitiesManagerStatics = {0xf3c64b56,0xf00b,0x4a1c,{0xa0,0xc6,0xee,0x19,0x10,0x74,0x9c,0xe7}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_IPhoneDialOptions = {0xb639c4b8,0xf06f,0x36cb,{0xa8,0x63,0x82,0x37,0x42,0xb5,0xf2,0xd4}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_IPhoneLineWatcher = {0x8a45cd0a,0x6323,0x44e0,{0xa6,0xf6,0x9f,0x21,0xf6,0x4d,0xc9,0x0a}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_IPhoneLineWatcherEventArgs = {0xd07c753e,0x9e12,0x4a37,{0x82,0xb7,0xad,0x53,0x5d,0xad,0x6a,0x67}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_IVoipCallCoordinator = {0x4f118bcf,0xe8ef,0x4434,{0x9c,0x5f,0xa8,0xd8,0x93,0xfa,0xfe,0x79}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_IVoipCallCoordinator2 = {0xbeb4a9f3,0xc704,0x4234,{0x89,0xce,0xe8,0x8c,0xc0,0xd2,0x8f,0xbe}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_IVoipCallCoordinator3 = {0x338d0cbf,0x9b55,0x4021,{0x87,0xca,0xe6,0x4b,0x9b,0xd6,0x66,0xc7}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_IVoipCallCoordinator4 = {0x83737239,0x9311,0x468f,{0xbb,0x49,0x47,0xe0,0xdf,0xb5,0xd9,0x3e}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_IVoipCallCoordinator5 = {0xd4f79017,0xd1c1,0x5820,{0x95,0x5e,0x7a,0x16,0x76,0x35,0x5d,0x00}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_IVoipCallCoordinatorStatics = {0x7f5d1f2b,0xe04a,0x4d10,{0xb3,0x1a,0xa5,0x5c,0x92,0x2c,0xc2,0xfb}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_IVoipCallCoordinatorStatics2 = {0xb8d0288b,0x01ea,0x5478,{0x84,0x04,0xa1,0xfb,0x06,0xf2,0xb8,0x3b}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_IVoipPhoneCall = {0x6cf1f19a,0x7794,0x4a5a,{0x8c,0x68,0xae,0x87,0x94,0x7a,0x69,0x90}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_IVoipPhoneCall2 = {0x741b46e1,0x245f,0x41f3,{0x93,0x99,0x31,0x41,0xd2,0x5b,0x52,0xe3}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_IVoipPhoneCall3 = {0x0d891522,0xe258,0x4aa9,{0x90,0x7a,0x1a,0xa4,0x13,0xc2,0x55,0x23}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_IVoipPhoneCall4 = {0xeba66290,0xad6d,0x5899,{0xbd,0xda,0x81,0xbf,0xe9,0xf9,0x99,0xa1}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_Provider_IPhoneCallOrigin = {0x20613479,0x0ef9,0x4454,{0x87,0x1c,0xaf,0xb6,0x6a,0x14,0xb6,0xa5}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_Provider_IPhoneCallOrigin2 = {0x04c7e980,0x9ac2,0x4768,{0xb5,0x36,0xb6,0x8d,0xa4,0x95,0x7d,0x02}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_Provider_IPhoneCallOrigin3 = {0x49330fb4,0xd1a7,0x43a2,{0xae,0xee,0xc0,0x7b,0x6d,0xba,0xf0,0x68}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_Provider_IPhoneCallOriginManagerStatics = {0xccfc5a0a,0x9af7,0x6149,{0x39,0xd0,0xe0,0x76,0xfc,0xce,0x13,0x95}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_Provider_IPhoneCallOriginManagerStatics2 = {0x8bf3ee3f,0x40f4,0x4380,{0x8c,0x7c,0xae,0xa2,0xc9,0xb8,0xdd,0x7a}};
++static const GUID IID_bag_Windows_ApplicationModel_Calls_Provider_IPhoneCallOriginManagerStatics3 = {0x2ed69764,0xa6e3,0x50f0,{0xb7,0x6a,0xd6,0x7c,0xb3,0x9b,0xdf,0xde}};
++static const GUID IID_bag_p_0d9a97b0_8796_52bf_80da_b1435fe64a26 = {0x0d9a97b0,0x8796,0x52bf,{0x80,0xda,0xb1,0x43,0x5f,0xe6,0x4a,0x26}};
++static const GUID IID_bag_p_2258b912_eb70_5361_b20a_731e15bb9097 = {0x2258b912,0xeb70,0x5361,{0xb2,0x0a,0x73,0x1e,0x15,0xbb,0x90,0x97}};
++static const GUID IID_bag_p_2f13c006_a03a_5f69_b090_75a43e33423e = {0x2f13c006,0xa03a,0x5f69,{0xb0,0x90,0x75,0xa4,0x3e,0x33,0x42,0x3e}};
++static const GUID IID_bag_p_452ce6ed_a06d_58fb_be06_cb4330b7f5c7 = {0x452ce6ed,0xa06d,0x58fb,{0xbe,0x06,0xcb,0x43,0x30,0xb7,0xf5,0xc7}};
++static const GUID IID_bag_p_6607bc41_294b_5975_9c3f_4b49836d0916 = {0x6607bc41,0x294b,0x5975,{0x9c,0x3f,0x4b,0x49,0x83,0x6d,0x09,0x16}};
++static const GUID IID_bag_p_785e7cca_90e2_5d03_8f23_b3358d09c951 = {0x785e7cca,0x90e2,0x5d03,{0x8f,0x23,0xb3,0x35,0x8d,0x09,0xc9,0x51}};
++static const GUID IID_bag_p_7b4b280a_e312_5f06_b953_7e482b67cfcf = {0x7b4b280a,0xe312,0x5f06,{0xb9,0x53,0x7e,0x48,0x2b,0x67,0xcf,0xcf}};
++static const GUID IID_bag_p_8528be80_7ce9_5668_8e48_469ae5ba9ead = {0x8528be80,0x7ce9,0x5668,{0x8e,0x48,0x46,0x9a,0xe5,0xba,0x9e,0xad}};
++static const GUID IID_bag_p_871cad28_01e8_53b5_a14b_30316df65907 = {0x871cad28,0x01e8,0x53b5,{0xa1,0x4b,0x30,0x31,0x6d,0xf6,0x59,0x07}};
++static const GUID IID_bag_p_a3f93eea_c846_52c7_aa5a_3306707f6369 = {0xa3f93eea,0xc846,0x52c7,{0xaa,0x5a,0x33,0x06,0x70,0x7f,0x63,0x69}};
++static const GUID IID_bag_p_cdb5efb3_5788_509d_9be1_71ccb8a3362a = {0xcdb5efb3,0x5788,0x509d,{0x9b,0xe1,0x71,0xcc,0xb8,0xa3,0x36,0x2a}};
++static const GUID IID_bag_p_e2fcc7c1_3bfc_5a0b_b2b0_72e769d1cb7e = {0xe2fcc7c1,0x3bfc,0x5a0b,{0xb2,0xb0,0x72,0xe7,0x69,0xd1,0xcb,0x7e}};
++static const GUID IID_bag_p_ef60385f_be78_584b_aaef_7829ada2b0de = {0xef60385f,0xbe78,0x584b,{0xaa,0xef,0x78,0x29,0xad,0xa2,0xb0,0xde}};
++
++/* a new object of a class, as one of its interfaces */
++static inline IInspectable *bag_new_as( const struct bag_class *cls, const GUID *iid )
++{
++    IInspectable *obj = bag_new( cls ), *ret = NULL;
++    if (obj) { IInspectable_QueryInterface( obj, iid, (void **)&ret ); IInspectable_Release( obj ); }
++    return ret;
++}
++
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions;
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions_factory;
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions;
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions_factory;
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_CallAnswerEventArgs;
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_CallRejectEventArgs;
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_CallStateChangeEventArgs;
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions;
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_factory;
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_MuteChangeEventArgs;
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions;
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions_factory;
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_PhoneCallBlocking;
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_PhoneCallBlocking_statics;
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry;
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress;
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress_factory;
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryQueryOptions;
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryReader;
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_PhoneCallHistoryManager;
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_PhoneCallHistoryManager_statics;
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_PhoneCallHistoryManagerForUser;
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_PhoneCallHistoryStore;
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_PhoneCallManager;
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_PhoneCallManager_statics;
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_PhoneCallStore;
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilities;
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilitiesManager;
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilitiesManager_statics;
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_PhoneDialOptions;
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_PhoneLineWatcher;
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_PhoneLineWatcherEventArgs;
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_VoipCallCoordinator;
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_VoipCallCoordinator_statics;
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_VoipPhoneCall;
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_Provider_PhoneCallOrigin;
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_Provider_PhoneCallOriginManager;
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_Provider_PhoneCallOriginManager_statics;
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions_factory_IAcceptedVoipPhoneCallOptionsFactory_CreateInstance( void *iface, IInspectable * associatedDeviceIds, IInspectable * *value )
++{
++    IInspectable *obj;
++    TRACE( "iface %p.\n", iface );
++    if (!(obj = bag_new( &bag_class_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions ))) return E_OUTOFMEMORY;
++    bag_put_object( obj, 5, (IInspectable *)associatedDeviceIds );
++    *value = obj;
++    return S_OK;
++}
++/* implements Windows.ApplicationModel.Calls.IAcceptedVoipPhoneCallOptionsFactory */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions_factory_Windows_ApplicationModel_Calls_IAcceptedVoipPhoneCallOptionsFactory[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions_factory_IAcceptedVoipPhoneCallOptionsFactory_CreateInstance,
++};
++
++static const GUID *const bag_iids_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions_factory[] = { &IID_bag_Windows_ApplicationModel_Calls_IAcceptedVoipPhoneCallOptionsFactory };
++static const void *const *const bag_vtbls_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions_factory[] = { bag_vtbl_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions_factory_Windows_ApplicationModel_Calls_IAcceptedVoipPhoneCallOptionsFactory };
++static const WCHAR *const bag_names_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions_factory[] = { NULL };
++static const BYTE bag_kinds_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions_factory[] = { 0 };
++static const struct bag_class *const bag_autos_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions_factory[] = { NULL };
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions_factory = { L"Windows.ApplicationModel.Calls.AcceptedVoipPhoneCallOptions", 1, bag_iids_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions_factory, bag_vtbls_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions_factory, 0, bag_names_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions_factory, bag_kinds_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions_factory, bag_autos_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions_factory, FALSE, NULL, NULL, NULL };
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions_IAcceptedVoipPhoneCallOptions_get_Context( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 0, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions_IAcceptedVoipPhoneCallOptions_put_Context( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 0, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions_IAcceptedVoipPhoneCallOptions_get_ContactName( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 1, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions_IAcceptedVoipPhoneCallOptions_put_ContactName( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 1, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions_IAcceptedVoipPhoneCallOptions_get_ContactNumber( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 2, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions_IAcceptedVoipPhoneCallOptions_put_ContactNumber( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 2, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions_IAcceptedVoipPhoneCallOptions_get_ServiceName( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 3, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions_IAcceptedVoipPhoneCallOptions_put_ServiceName( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 3, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions_IAcceptedVoipPhoneCallOptions_get_Media( void *iface, INT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 4, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions_IAcceptedVoipPhoneCallOptions_put_Media( void *iface, INT32 value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_value( iface, 4, &value, sizeof(value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions_IAcceptedVoipPhoneCallOptions_get_AssociatedDeviceIds( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_object( iface, 5, (void **)value );
++}
++/* implements Windows.ApplicationModel.Calls.IAcceptedVoipPhoneCallOptions */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions_Windows_ApplicationModel_Calls_IAcceptedVoipPhoneCallOptions[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions_IAcceptedVoipPhoneCallOptions_get_Context,
++    bag_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions_IAcceptedVoipPhoneCallOptions_put_Context,
++    bag_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions_IAcceptedVoipPhoneCallOptions_get_ContactName,
++    bag_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions_IAcceptedVoipPhoneCallOptions_put_ContactName,
++    bag_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions_IAcceptedVoipPhoneCallOptions_get_ContactNumber,
++    bag_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions_IAcceptedVoipPhoneCallOptions_put_ContactNumber,
++    bag_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions_IAcceptedVoipPhoneCallOptions_get_ServiceName,
++    bag_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions_IAcceptedVoipPhoneCallOptions_put_ServiceName,
++    bag_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions_IAcceptedVoipPhoneCallOptions_get_Media,
++    bag_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions_IAcceptedVoipPhoneCallOptions_put_Media,
++    bag_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions_IAcceptedVoipPhoneCallOptions_get_AssociatedDeviceIds,
++};
++
++static const GUID *const bag_iids_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions[] = { &IID_bag_Windows_ApplicationModel_Calls_IAcceptedVoipPhoneCallOptions };
++static const void *const *const bag_vtbls_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions[] = { bag_vtbl_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions_Windows_ApplicationModel_Calls_IAcceptedVoipPhoneCallOptions };
++static const WCHAR *const bag_names_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions[] = { L"Context", L"ContactName", L"ContactNumber", L"ServiceName", L"Media", L"AssociatedDeviceIds", NULL };
++static const BYTE bag_kinds_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions[] = { BAG_STRING, BAG_STRING, BAG_STRING, BAG_STRING, BAG_VALUE, BAG_OBJECT };
++static const struct bag_class *const bag_autos_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions[] = { NULL, NULL, NULL, NULL, NULL, NULL };
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions = { L"Windows.ApplicationModel.Calls.AcceptedVoipPhoneCallOptions", 1, bag_iids_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions, bag_vtbls_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions, 6, bag_names_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions, bag_kinds_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions, bag_autos_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions, TRUE, &bag_class_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions_factory, NULL, NULL };
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions_factory_IAppInitiatedVoipPhoneCallOptionsFactory_CreateInstance( void *iface, IInspectable * associatedDeviceIds, IInspectable * *value )
++{
++    IInspectable *obj;
++    TRACE( "iface %p.\n", iface );
++    if (!(obj = bag_new( &bag_class_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions ))) return E_OUTOFMEMORY;
++    bag_put_object( obj, 5, (IInspectable *)associatedDeviceIds );
++    *value = obj;
++    return S_OK;
++}
++/* implements Windows.ApplicationModel.Calls.IAppInitiatedVoipPhoneCallOptionsFactory */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions_factory_Windows_ApplicationModel_Calls_IAppInitiatedVoipPhoneCallOptionsFactory[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions_factory_IAppInitiatedVoipPhoneCallOptionsFactory_CreateInstance,
++};
++
++static const GUID *const bag_iids_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions_factory[] = { &IID_bag_Windows_ApplicationModel_Calls_IAppInitiatedVoipPhoneCallOptionsFactory };
++static const void *const *const bag_vtbls_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions_factory[] = { bag_vtbl_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions_factory_Windows_ApplicationModel_Calls_IAppInitiatedVoipPhoneCallOptionsFactory };
++static const WCHAR *const bag_names_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions_factory[] = { NULL };
++static const BYTE bag_kinds_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions_factory[] = { 0 };
++static const struct bag_class *const bag_autos_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions_factory[] = { NULL };
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions_factory = { L"Windows.ApplicationModel.Calls.AppInitiatedVoipPhoneCallOptions", 1, bag_iids_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions_factory, bag_vtbls_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions_factory, 0, bag_names_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions_factory, bag_kinds_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions_factory, bag_autos_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions_factory, FALSE, NULL, NULL, NULL };
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions_IAppInitiatedVoipPhoneCallOptions_get_Context( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 0, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions_IAppInitiatedVoipPhoneCallOptions_put_Context( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 0, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions_IAppInitiatedVoipPhoneCallOptions_get_ContactName( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 1, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions_IAppInitiatedVoipPhoneCallOptions_put_ContactName( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 1, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions_IAppInitiatedVoipPhoneCallOptions_get_ContactNumber( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 2, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions_IAppInitiatedVoipPhoneCallOptions_put_ContactNumber( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 2, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions_IAppInitiatedVoipPhoneCallOptions_get_ServiceName( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 3, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions_IAppInitiatedVoipPhoneCallOptions_put_ServiceName( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 3, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions_IAppInitiatedVoipPhoneCallOptions_get_Media( void *iface, INT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 4, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions_IAppInitiatedVoipPhoneCallOptions_put_Media( void *iface, INT32 value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_value( iface, 4, &value, sizeof(value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions_IAppInitiatedVoipPhoneCallOptions_get_AssociatedDeviceIds( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_object( iface, 5, (void **)value );
++}
++/* implements Windows.ApplicationModel.Calls.IAppInitiatedVoipPhoneCallOptions */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions_Windows_ApplicationModel_Calls_IAppInitiatedVoipPhoneCallOptions[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions_IAppInitiatedVoipPhoneCallOptions_get_Context,
++    bag_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions_IAppInitiatedVoipPhoneCallOptions_put_Context,
++    bag_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions_IAppInitiatedVoipPhoneCallOptions_get_ContactName,
++    bag_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions_IAppInitiatedVoipPhoneCallOptions_put_ContactName,
++    bag_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions_IAppInitiatedVoipPhoneCallOptions_get_ContactNumber,
++    bag_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions_IAppInitiatedVoipPhoneCallOptions_put_ContactNumber,
++    bag_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions_IAppInitiatedVoipPhoneCallOptions_get_ServiceName,
++    bag_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions_IAppInitiatedVoipPhoneCallOptions_put_ServiceName,
++    bag_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions_IAppInitiatedVoipPhoneCallOptions_get_Media,
++    bag_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions_IAppInitiatedVoipPhoneCallOptions_put_Media,
++    bag_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions_IAppInitiatedVoipPhoneCallOptions_get_AssociatedDeviceIds,
++};
++
++static const GUID *const bag_iids_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions[] = { &IID_bag_Windows_ApplicationModel_Calls_IAppInitiatedVoipPhoneCallOptions };
++static const void *const *const bag_vtbls_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions[] = { bag_vtbl_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions_Windows_ApplicationModel_Calls_IAppInitiatedVoipPhoneCallOptions };
++static const WCHAR *const bag_names_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions[] = { L"Context", L"ContactName", L"ContactNumber", L"ServiceName", L"Media", L"AssociatedDeviceIds", NULL };
++static const BYTE bag_kinds_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions[] = { BAG_STRING, BAG_STRING, BAG_STRING, BAG_STRING, BAG_VALUE, BAG_OBJECT };
++static const struct bag_class *const bag_autos_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions[] = { NULL, NULL, NULL, NULL, NULL, NULL };
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions = { L"Windows.ApplicationModel.Calls.AppInitiatedVoipPhoneCallOptions", 1, bag_iids_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions, bag_vtbls_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions, 6, bag_names_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions, bag_kinds_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions, bag_autos_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions, TRUE, &bag_class_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions_factory, NULL, NULL };
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_CallAnswerEventArgs_ICallAnswerEventArgs_get_AcceptedMedia( void *iface, INT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 0, value, sizeof(*value) );
++}
++/* implements Windows.ApplicationModel.Calls.ICallAnswerEventArgs */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_CallAnswerEventArgs_Windows_ApplicationModel_Calls_ICallAnswerEventArgs[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_CallAnswerEventArgs_ICallAnswerEventArgs_get_AcceptedMedia,
++};
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_CallAnswerEventArgs_ICallAnswerEventArgs2_get_SourceDeviceId( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 1, value );
++}
++/* implements Windows.ApplicationModel.Calls.ICallAnswerEventArgs2 */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_CallAnswerEventArgs_Windows_ApplicationModel_Calls_ICallAnswerEventArgs2[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_CallAnswerEventArgs_ICallAnswerEventArgs2_get_SourceDeviceId,
++};
++
++static const GUID *const bag_iids_Windows_ApplicationModel_Calls_CallAnswerEventArgs[] = { &IID_bag_Windows_ApplicationModel_Calls_ICallAnswerEventArgs, &IID_bag_Windows_ApplicationModel_Calls_ICallAnswerEventArgs2 };
++static const void *const *const bag_vtbls_Windows_ApplicationModel_Calls_CallAnswerEventArgs[] = { bag_vtbl_Windows_ApplicationModel_Calls_CallAnswerEventArgs_Windows_ApplicationModel_Calls_ICallAnswerEventArgs, bag_vtbl_Windows_ApplicationModel_Calls_CallAnswerEventArgs_Windows_ApplicationModel_Calls_ICallAnswerEventArgs2 };
++static const WCHAR *const bag_names_Windows_ApplicationModel_Calls_CallAnswerEventArgs[] = { L"AcceptedMedia", L"SourceDeviceId", NULL };
++static const BYTE bag_kinds_Windows_ApplicationModel_Calls_CallAnswerEventArgs[] = { BAG_VALUE, BAG_STRING };
++static const struct bag_class *const bag_autos_Windows_ApplicationModel_Calls_CallAnswerEventArgs[] = { NULL, NULL };
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_CallAnswerEventArgs = { L"Windows.ApplicationModel.Calls.CallAnswerEventArgs", 2, bag_iids_Windows_ApplicationModel_Calls_CallAnswerEventArgs, bag_vtbls_Windows_ApplicationModel_Calls_CallAnswerEventArgs, 2, bag_names_Windows_ApplicationModel_Calls_CallAnswerEventArgs, bag_kinds_Windows_ApplicationModel_Calls_CallAnswerEventArgs, bag_autos_Windows_ApplicationModel_Calls_CallAnswerEventArgs, FALSE, NULL, NULL, NULL };
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_CallRejectEventArgs_ICallRejectEventArgs_get_RejectReason( void *iface, INT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 0, value, sizeof(*value) );
++}
++/* implements Windows.ApplicationModel.Calls.ICallRejectEventArgs */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_CallRejectEventArgs_Windows_ApplicationModel_Calls_ICallRejectEventArgs[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_CallRejectEventArgs_ICallRejectEventArgs_get_RejectReason,
++};
++
++static const GUID *const bag_iids_Windows_ApplicationModel_Calls_CallRejectEventArgs[] = { &IID_bag_Windows_ApplicationModel_Calls_ICallRejectEventArgs };
++static const void *const *const bag_vtbls_Windows_ApplicationModel_Calls_CallRejectEventArgs[] = { bag_vtbl_Windows_ApplicationModel_Calls_CallRejectEventArgs_Windows_ApplicationModel_Calls_ICallRejectEventArgs };
++static const WCHAR *const bag_names_Windows_ApplicationModel_Calls_CallRejectEventArgs[] = { L"RejectReason", NULL };
++static const BYTE bag_kinds_Windows_ApplicationModel_Calls_CallRejectEventArgs[] = { BAG_VALUE };
++static const struct bag_class *const bag_autos_Windows_ApplicationModel_Calls_CallRejectEventArgs[] = { NULL };
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_CallRejectEventArgs = { L"Windows.ApplicationModel.Calls.CallRejectEventArgs", 1, bag_iids_Windows_ApplicationModel_Calls_CallRejectEventArgs, bag_vtbls_Windows_ApplicationModel_Calls_CallRejectEventArgs, 1, bag_names_Windows_ApplicationModel_Calls_CallRejectEventArgs, bag_kinds_Windows_ApplicationModel_Calls_CallRejectEventArgs, bag_autos_Windows_ApplicationModel_Calls_CallRejectEventArgs, FALSE, NULL, NULL, NULL };
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_CallStateChangeEventArgs_ICallStateChangeEventArgs_get_State( void *iface, INT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 0, value, sizeof(*value) );
++}
++/* implements Windows.ApplicationModel.Calls.ICallStateChangeEventArgs */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_CallStateChangeEventArgs_Windows_ApplicationModel_Calls_ICallStateChangeEventArgs[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_CallStateChangeEventArgs_ICallStateChangeEventArgs_get_State,
++};
++
++static const GUID *const bag_iids_Windows_ApplicationModel_Calls_CallStateChangeEventArgs[] = { &IID_bag_Windows_ApplicationModel_Calls_ICallStateChangeEventArgs };
++static const void *const *const bag_vtbls_Windows_ApplicationModel_Calls_CallStateChangeEventArgs[] = { bag_vtbl_Windows_ApplicationModel_Calls_CallStateChangeEventArgs_Windows_ApplicationModel_Calls_ICallStateChangeEventArgs };
++static const WCHAR *const bag_names_Windows_ApplicationModel_Calls_CallStateChangeEventArgs[] = { L"State", NULL };
++static const BYTE bag_kinds_Windows_ApplicationModel_Calls_CallStateChangeEventArgs[] = { BAG_VALUE };
++static const struct bag_class *const bag_autos_Windows_ApplicationModel_Calls_CallStateChangeEventArgs[] = { NULL };
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_CallStateChangeEventArgs = { L"Windows.ApplicationModel.Calls.CallStateChangeEventArgs", 1, bag_iids_Windows_ApplicationModel_Calls_CallStateChangeEventArgs, bag_vtbls_Windows_ApplicationModel_Calls_CallStateChangeEventArgs, 1, bag_names_Windows_ApplicationModel_Calls_CallStateChangeEventArgs, bag_kinds_Windows_ApplicationModel_Calls_CallStateChangeEventArgs, bag_autos_Windows_ApplicationModel_Calls_CallStateChangeEventArgs, FALSE, NULL, NULL, NULL };
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_factory_IIncomingVoipPhoneCallOptionsFactory_CreateInstance( void *iface, IInspectable * associatedDeviceIds, IInspectable * *value )
++{
++    IInspectable *obj;
++    TRACE( "iface %p.\n", iface );
++    if (!(obj = bag_new( &bag_class_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions ))) return E_OUTOFMEMORY;
++    bag_put_object( obj, 11, (IInspectable *)associatedDeviceIds );
++    *value = obj;
++    return S_OK;
++}
++/* implements Windows.ApplicationModel.Calls.IIncomingVoipPhoneCallOptionsFactory */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_factory_Windows_ApplicationModel_Calls_IIncomingVoipPhoneCallOptionsFactory[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_factory_IIncomingVoipPhoneCallOptionsFactory_CreateInstance,
++};
++
++static const GUID *const bag_iids_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_factory[] = { &IID_bag_Windows_ApplicationModel_Calls_IIncomingVoipPhoneCallOptionsFactory };
++static const void *const *const bag_vtbls_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_factory[] = { bag_vtbl_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_factory_Windows_ApplicationModel_Calls_IIncomingVoipPhoneCallOptionsFactory };
++static const WCHAR *const bag_names_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_factory[] = { NULL };
++static const BYTE bag_kinds_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_factory[] = { 0 };
++static const struct bag_class *const bag_autos_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_factory[] = { NULL };
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_factory = { L"Windows.ApplicationModel.Calls.IncomingVoipPhoneCallOptions", 1, bag_iids_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_factory, bag_vtbls_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_factory, 0, bag_names_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_factory, bag_kinds_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_factory, bag_autos_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_factory, FALSE, NULL, NULL, NULL };
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_get_Context( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 0, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_put_Context( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 0, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_get_ContactName( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 1, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_put_ContactName( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 1, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_get_ContactNumber( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 2, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_put_ContactNumber( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 2, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_get_ContactImage( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_object( iface, 3, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_put_ContactImage( void *iface, IInspectable * value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_object( iface, 3, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_get_ServiceName( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 4, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_put_ServiceName( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 4, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_get_BrandingImage( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_object( iface, 5, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_put_BrandingImage( void *iface, IInspectable * value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_object( iface, 5, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_get_CallDetails( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 6, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_put_CallDetails( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 6, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_get_Ringtone( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_object( iface, 7, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_put_Ringtone( void *iface, IInspectable * value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_object( iface, 7, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_get_Media( void *iface, INT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 8, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_put_Media( void *iface, INT32 value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_value( iface, 8, &value, sizeof(value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_get_RingTimeout( void *iface, bag_struct8_8 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 9, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_put_RingTimeout( void *iface, bag_struct8_8 value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_value( iface, 9, &value, sizeof(value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_get_ContactRemoteId( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 10, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_put_ContactRemoteId( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 10, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_get_AssociatedDeviceIds( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_object( iface, 11, (void **)value );
++}
++/* implements Windows.ApplicationModel.Calls.IIncomingVoipPhoneCallOptions */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_Windows_ApplicationModel_Calls_IIncomingVoipPhoneCallOptions[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_get_Context,
++    bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_put_Context,
++    bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_get_ContactName,
++    bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_put_ContactName,
++    bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_get_ContactNumber,
++    bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_put_ContactNumber,
++    bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_get_ContactImage,
++    bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_put_ContactImage,
++    bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_get_ServiceName,
++    bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_put_ServiceName,
++    bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_get_BrandingImage,
++    bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_put_BrandingImage,
++    bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_get_CallDetails,
++    bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_put_CallDetails,
++    bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_get_Ringtone,
++    bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_put_Ringtone,
++    bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_get_Media,
++    bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_put_Media,
++    bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_get_RingTimeout,
++    bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_put_RingTimeout,
++    bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_get_ContactRemoteId,
++    bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_put_ContactRemoteId,
++    bag_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_IIncomingVoipPhoneCallOptions_get_AssociatedDeviceIds,
++};
++
++static const GUID *const bag_iids_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions[] = { &IID_bag_Windows_ApplicationModel_Calls_IIncomingVoipPhoneCallOptions };
++static const void *const *const bag_vtbls_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions[] = { bag_vtbl_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_Windows_ApplicationModel_Calls_IIncomingVoipPhoneCallOptions };
++static const WCHAR *const bag_names_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions[] = { L"Context", L"ContactName", L"ContactNumber", L"ContactImage", L"ServiceName", L"BrandingImage", L"CallDetails", L"Ringtone", L"Media", L"RingTimeout", L"ContactRemoteId", L"AssociatedDeviceIds", NULL };
++static const BYTE bag_kinds_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions[] = { BAG_STRING, BAG_STRING, BAG_STRING, BAG_OBJECT, BAG_STRING, BAG_OBJECT, BAG_STRING, BAG_OBJECT, BAG_VALUE, BAG_VALUE, BAG_STRING, BAG_OBJECT };
++static const struct bag_class *const bag_autos_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions[] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions = { L"Windows.ApplicationModel.Calls.IncomingVoipPhoneCallOptions", 1, bag_iids_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions, bag_vtbls_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions, 12, bag_names_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions, bag_kinds_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions, bag_autos_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions, TRUE, &bag_class_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions_factory, NULL, NULL };
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_MuteChangeEventArgs_IMuteChangeEventArgs_get_Muted( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 0, value, sizeof(*value) );
++}
++/* implements Windows.ApplicationModel.Calls.IMuteChangeEventArgs */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_MuteChangeEventArgs_Windows_ApplicationModel_Calls_IMuteChangeEventArgs[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_MuteChangeEventArgs_IMuteChangeEventArgs_get_Muted,
++};
++
++static const GUID *const bag_iids_Windows_ApplicationModel_Calls_MuteChangeEventArgs[] = { &IID_bag_Windows_ApplicationModel_Calls_IMuteChangeEventArgs };
++static const void *const *const bag_vtbls_Windows_ApplicationModel_Calls_MuteChangeEventArgs[] = { bag_vtbl_Windows_ApplicationModel_Calls_MuteChangeEventArgs_Windows_ApplicationModel_Calls_IMuteChangeEventArgs };
++static const WCHAR *const bag_names_Windows_ApplicationModel_Calls_MuteChangeEventArgs[] = { L"Muted", NULL };
++static const BYTE bag_kinds_Windows_ApplicationModel_Calls_MuteChangeEventArgs[] = { BAG_VALUE };
++static const struct bag_class *const bag_autos_Windows_ApplicationModel_Calls_MuteChangeEventArgs[] = { NULL };
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_MuteChangeEventArgs = { L"Windows.ApplicationModel.Calls.MuteChangeEventArgs", 1, bag_iids_Windows_ApplicationModel_Calls_MuteChangeEventArgs, bag_vtbls_Windows_ApplicationModel_Calls_MuteChangeEventArgs, 1, bag_names_Windows_ApplicationModel_Calls_MuteChangeEventArgs, bag_kinds_Windows_ApplicationModel_Calls_MuteChangeEventArgs, bag_autos_Windows_ApplicationModel_Calls_MuteChangeEventArgs, FALSE, NULL, NULL, NULL };
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions_factory_IOutgoingVoipPhoneCallOptionsFactory_CreateInstance( void *iface, IInspectable * associatedDeviceIds, IInspectable * *value )
++{
++    IInspectable *obj;
++    TRACE( "iface %p.\n", iface );
++    if (!(obj = bag_new( &bag_class_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions ))) return E_OUTOFMEMORY;
++    bag_put_object( obj, 4, (IInspectable *)associatedDeviceIds );
++    *value = obj;
++    return S_OK;
++}
++/* implements Windows.ApplicationModel.Calls.IOutgoingVoipPhoneCallOptionsFactory */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions_factory_Windows_ApplicationModel_Calls_IOutgoingVoipPhoneCallOptionsFactory[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions_factory_IOutgoingVoipPhoneCallOptionsFactory_CreateInstance,
++};
++
++static const GUID *const bag_iids_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions_factory[] = { &IID_bag_Windows_ApplicationModel_Calls_IOutgoingVoipPhoneCallOptionsFactory };
++static const void *const *const bag_vtbls_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions_factory[] = { bag_vtbl_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions_factory_Windows_ApplicationModel_Calls_IOutgoingVoipPhoneCallOptionsFactory };
++static const WCHAR *const bag_names_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions_factory[] = { NULL };
++static const BYTE bag_kinds_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions_factory[] = { 0 };
++static const struct bag_class *const bag_autos_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions_factory[] = { NULL };
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions_factory = { L"Windows.ApplicationModel.Calls.OutgoingVoipPhoneCallOptions", 1, bag_iids_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions_factory, bag_vtbls_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions_factory, 0, bag_names_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions_factory, bag_kinds_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions_factory, bag_autos_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions_factory, FALSE, NULL, NULL, NULL };
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions_IOutgoingVoipPhoneCallOptions_get_Context( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 0, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions_IOutgoingVoipPhoneCallOptions_put_Context( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 0, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions_IOutgoingVoipPhoneCallOptions_get_ContactName( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 1, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions_IOutgoingVoipPhoneCallOptions_put_ContactName( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 1, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions_IOutgoingVoipPhoneCallOptions_get_ServiceName( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 2, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions_IOutgoingVoipPhoneCallOptions_put_ServiceName( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 2, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions_IOutgoingVoipPhoneCallOptions_get_Media( void *iface, INT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 3, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions_IOutgoingVoipPhoneCallOptions_put_Media( void *iface, INT32 value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_value( iface, 3, &value, sizeof(value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions_IOutgoingVoipPhoneCallOptions_get_AssociatedDeviceIds( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_object( iface, 4, (void **)value );
++}
++/* implements Windows.ApplicationModel.Calls.IOutgoingVoipPhoneCallOptions */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions_Windows_ApplicationModel_Calls_IOutgoingVoipPhoneCallOptions[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions_IOutgoingVoipPhoneCallOptions_get_Context,
++    bag_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions_IOutgoingVoipPhoneCallOptions_put_Context,
++    bag_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions_IOutgoingVoipPhoneCallOptions_get_ContactName,
++    bag_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions_IOutgoingVoipPhoneCallOptions_put_ContactName,
++    bag_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions_IOutgoingVoipPhoneCallOptions_get_ServiceName,
++    bag_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions_IOutgoingVoipPhoneCallOptions_put_ServiceName,
++    bag_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions_IOutgoingVoipPhoneCallOptions_get_Media,
++    bag_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions_IOutgoingVoipPhoneCallOptions_put_Media,
++    bag_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions_IOutgoingVoipPhoneCallOptions_get_AssociatedDeviceIds,
++};
++
++static const GUID *const bag_iids_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions[] = { &IID_bag_Windows_ApplicationModel_Calls_IOutgoingVoipPhoneCallOptions };
++static const void *const *const bag_vtbls_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions[] = { bag_vtbl_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions_Windows_ApplicationModel_Calls_IOutgoingVoipPhoneCallOptions };
++static const WCHAR *const bag_names_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions[] = { L"Context", L"ContactName", L"ServiceName", L"Media", L"AssociatedDeviceIds", NULL };
++static const BYTE bag_kinds_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions[] = { BAG_STRING, BAG_STRING, BAG_STRING, BAG_VALUE, BAG_OBJECT };
++static const struct bag_class *const bag_autos_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions[] = { NULL, NULL, NULL, NULL, NULL };
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions = { L"Windows.ApplicationModel.Calls.OutgoingVoipPhoneCallOptions", 1, bag_iids_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions, bag_vtbls_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions, 5, bag_names_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions, bag_kinds_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions, bag_autos_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions, TRUE, &bag_class_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions_factory, NULL, NULL };
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallBlocking_statics_IPhoneCallBlockingStatics_get_BlockUnknownNumbers( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 0, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallBlocking_statics_IPhoneCallBlockingStatics_put_BlockUnknownNumbers( void *iface, boolean value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_value( iface, 0, &value, sizeof(value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallBlocking_statics_IPhoneCallBlockingStatics_get_BlockPrivateNumbers( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 1, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallBlocking_statics_IPhoneCallBlockingStatics_put_BlockPrivateNumbers( void *iface, boolean value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_value( iface, 1, &value, sizeof(value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallBlocking_statics_IPhoneCallBlockingStatics_SetCallBlockingListAsync( void *iface, IInspectable * phoneNumberList, IInspectable * *value )
++{
++    static const BYTE zero[1];
++    TRACE( "iface %p.\n", iface );
++    return bag_async_new( &IID_bag_p_cdb5efb3_5788_509d_9be1_71ccb8a3362a, BAG_RESULT_VALUE, NULL, zero, 1, (void **)value );
++}
++/* implements Windows.ApplicationModel.Calls.IPhoneCallBlockingStatics */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_PhoneCallBlocking_statics_Windows_ApplicationModel_Calls_IPhoneCallBlockingStatics[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_PhoneCallBlocking_statics_IPhoneCallBlockingStatics_get_BlockUnknownNumbers,
++    bag_Windows_ApplicationModel_Calls_PhoneCallBlocking_statics_IPhoneCallBlockingStatics_put_BlockUnknownNumbers,
++    bag_Windows_ApplicationModel_Calls_PhoneCallBlocking_statics_IPhoneCallBlockingStatics_get_BlockPrivateNumbers,
++    bag_Windows_ApplicationModel_Calls_PhoneCallBlocking_statics_IPhoneCallBlockingStatics_put_BlockPrivateNumbers,
++    bag_Windows_ApplicationModel_Calls_PhoneCallBlocking_statics_IPhoneCallBlockingStatics_SetCallBlockingListAsync,
++};
++
++static const GUID *const bag_iids_Windows_ApplicationModel_Calls_PhoneCallBlocking_statics[] = { &IID_bag_Windows_ApplicationModel_Calls_IPhoneCallBlockingStatics };
++static const void *const *const bag_vtbls_Windows_ApplicationModel_Calls_PhoneCallBlocking_statics[] = { bag_vtbl_Windows_ApplicationModel_Calls_PhoneCallBlocking_statics_Windows_ApplicationModel_Calls_IPhoneCallBlockingStatics };
++static const WCHAR *const bag_names_Windows_ApplicationModel_Calls_PhoneCallBlocking_statics[] = { L"BlockUnknownNumbers", L"BlockPrivateNumbers", NULL };
++static const BYTE bag_kinds_Windows_ApplicationModel_Calls_PhoneCallBlocking_statics[] = { BAG_VALUE, BAG_VALUE };
++static const struct bag_class *const bag_autos_Windows_ApplicationModel_Calls_PhoneCallBlocking_statics[] = { NULL, NULL };
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_PhoneCallBlocking_statics = { L"Windows.ApplicationModel.Calls.PhoneCallBlocking", 1, bag_iids_Windows_ApplicationModel_Calls_PhoneCallBlocking_statics, bag_vtbls_Windows_ApplicationModel_Calls_PhoneCallBlocking_statics, 2, bag_names_Windows_ApplicationModel_Calls_PhoneCallBlocking_statics, bag_kinds_Windows_ApplicationModel_Calls_PhoneCallBlocking_statics, bag_autos_Windows_ApplicationModel_Calls_PhoneCallBlocking_statics, FALSE, NULL, NULL, NULL };
++
++static const GUID *const bag_iids_Windows_ApplicationModel_Calls_PhoneCallBlocking[] = { NULL };
++static const void *const *const bag_vtbls_Windows_ApplicationModel_Calls_PhoneCallBlocking[] = { NULL };
++static const WCHAR *const bag_names_Windows_ApplicationModel_Calls_PhoneCallBlocking[] = { NULL };
++static const BYTE bag_kinds_Windows_ApplicationModel_Calls_PhoneCallBlocking[] = { 0 };
++static const struct bag_class *const bag_autos_Windows_ApplicationModel_Calls_PhoneCallBlocking[] = { NULL };
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_PhoneCallBlocking = { L"Windows.ApplicationModel.Calls.PhoneCallBlocking", 0, bag_iids_Windows_ApplicationModel_Calls_PhoneCallBlocking, bag_vtbls_Windows_ApplicationModel_Calls_PhoneCallBlocking, 0, bag_names_Windows_ApplicationModel_Calls_PhoneCallBlocking, bag_kinds_Windows_ApplicationModel_Calls_PhoneCallBlocking, bag_autos_Windows_ApplicationModel_Calls_PhoneCallBlocking, FALSE, NULL, &bag_class_Windows_ApplicationModel_Calls_PhoneCallBlocking_statics, NULL };
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_get_Id( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 0, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_get_Address( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_object( iface, 1, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_put_Address( void *iface, IInspectable * value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_object( iface, 1, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_get_Duration( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_object( iface, 2, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_put_Duration( void *iface, IInspectable * value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_object( iface, 2, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_get_IsCallerIdBlocked( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 3, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_put_IsCallerIdBlocked( void *iface, boolean value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_value( iface, 3, &value, sizeof(value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_get_IsEmergency( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 4, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_put_IsEmergency( void *iface, boolean value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_value( iface, 4, &value, sizeof(value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_get_IsIncoming( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 5, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_put_IsIncoming( void *iface, boolean value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_value( iface, 5, &value, sizeof(value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_get_IsMissed( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 6, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_put_IsMissed( void *iface, boolean value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_value( iface, 6, &value, sizeof(value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_get_IsRinging( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 7, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_put_IsRinging( void *iface, boolean value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_value( iface, 7, &value, sizeof(value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_get_IsSeen( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 8, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_put_IsSeen( void *iface, boolean value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_value( iface, 8, &value, sizeof(value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_get_IsSuppressed( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 9, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_put_IsSuppressed( void *iface, boolean value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_value( iface, 9, &value, sizeof(value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_get_IsVoicemail( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 10, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_put_IsVoicemail( void *iface, boolean value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_value( iface, 10, &value, sizeof(value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_get_Media( void *iface, INT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 11, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_put_Media( void *iface, INT32 value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_value( iface, 11, &value, sizeof(value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_get_OtherAppReadAccess( void *iface, INT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 12, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_put_OtherAppReadAccess( void *iface, INT32 value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_value( iface, 12, &value, sizeof(value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_get_RemoteId( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 13, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_put_RemoteId( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 13, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_get_SourceDisplayName( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 14, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_get_SourceId( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 15, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_put_SourceId( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 15, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_get_SourceIdKind( void *iface, INT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 16, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_put_SourceIdKind( void *iface, INT32 value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_value( iface, 16, &value, sizeof(value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_get_StartTime( void *iface, bag_struct8_8 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 17, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_put_StartTime( void *iface, bag_struct8_8 value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_value( iface, 17, &value, sizeof(value) );
++}
++/* implements Windows.ApplicationModel.Calls.IPhoneCallHistoryEntry */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_Windows_ApplicationModel_Calls_IPhoneCallHistoryEntry[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_get_Id,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_get_Address,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_put_Address,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_get_Duration,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_put_Duration,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_get_IsCallerIdBlocked,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_put_IsCallerIdBlocked,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_get_IsEmergency,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_put_IsEmergency,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_get_IsIncoming,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_put_IsIncoming,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_get_IsMissed,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_put_IsMissed,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_get_IsRinging,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_put_IsRinging,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_get_IsSeen,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_put_IsSeen,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_get_IsSuppressed,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_put_IsSuppressed,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_get_IsVoicemail,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_put_IsVoicemail,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_get_Media,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_put_Media,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_get_OtherAppReadAccess,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_put_OtherAppReadAccess,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_get_RemoteId,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_put_RemoteId,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_get_SourceDisplayName,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_get_SourceId,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_put_SourceId,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_get_SourceIdKind,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_put_SourceIdKind,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_get_StartTime,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_IPhoneCallHistoryEntry_put_StartTime,
++};
++
++static const GUID *const bag_iids_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry[] = { &IID_bag_Windows_ApplicationModel_Calls_IPhoneCallHistoryEntry };
++static const void *const *const bag_vtbls_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry[] = { bag_vtbl_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry_Windows_ApplicationModel_Calls_IPhoneCallHistoryEntry };
++static const WCHAR *const bag_names_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry[] = { L"Id", L"Address", L"Duration", L"IsCallerIdBlocked", L"IsEmergency", L"IsIncoming", L"IsMissed", L"IsRinging", L"IsSeen", L"IsSuppressed", L"IsVoicemail", L"Media", L"OtherAppReadAccess", L"RemoteId", L"SourceDisplayName", L"SourceId", L"SourceIdKind", L"StartTime", NULL };
++static const BYTE bag_kinds_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry[] = { BAG_STRING, BAG_OBJECT, BAG_OBJECT, BAG_VALUE, BAG_VALUE, BAG_VALUE, BAG_VALUE, BAG_VALUE, BAG_VALUE, BAG_VALUE, BAG_VALUE, BAG_VALUE, BAG_VALUE, BAG_STRING, BAG_STRING, BAG_STRING, BAG_VALUE, BAG_VALUE };
++static const struct bag_class *const bag_autos_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry[] = { NULL, &bag_class_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry = { L"Windows.ApplicationModel.Calls.PhoneCallHistoryEntry", 1, bag_iids_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry, bag_vtbls_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry, 18, bag_names_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry, bag_kinds_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry, bag_autos_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry, TRUE, NULL, NULL, NULL };
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress_factory_IPhoneCallHistoryEntryAddressFactory_Create( void *iface, HSTRING rawAddress, INT32 rawAddressKind, IInspectable * *value )
++{
++    IInspectable *obj;
++    TRACE( "iface %p.\n", iface );
++    if (!(obj = bag_new( &bag_class_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress ))) return E_OUTOFMEMORY;
++    bag_put_string( obj, 2, rawAddress );
++    bag_put_value( obj, 3, &rawAddressKind, sizeof(rawAddressKind) );
++    *value = obj;
++    return S_OK;
++}
++/* implements Windows.ApplicationModel.Calls.IPhoneCallHistoryEntryAddressFactory */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress_factory_Windows_ApplicationModel_Calls_IPhoneCallHistoryEntryAddressFactory[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress_factory_IPhoneCallHistoryEntryAddressFactory_Create,
++};
++
++static const GUID *const bag_iids_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress_factory[] = { &IID_bag_Windows_ApplicationModel_Calls_IPhoneCallHistoryEntryAddressFactory };
++static const void *const *const bag_vtbls_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress_factory[] = { bag_vtbl_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress_factory_Windows_ApplicationModel_Calls_IPhoneCallHistoryEntryAddressFactory };
++static const WCHAR *const bag_names_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress_factory[] = { NULL };
++static const BYTE bag_kinds_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress_factory[] = { 0 };
++static const struct bag_class *const bag_autos_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress_factory[] = { NULL };
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress_factory = { L"Windows.ApplicationModel.Calls.PhoneCallHistoryEntryAddress", 1, bag_iids_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress_factory, bag_vtbls_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress_factory, 0, bag_names_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress_factory, bag_kinds_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress_factory, bag_autos_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress_factory, FALSE, NULL, NULL, NULL };
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress_IPhoneCallHistoryEntryAddress_get_ContactId( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 0, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress_IPhoneCallHistoryEntryAddress_put_ContactId( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 0, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress_IPhoneCallHistoryEntryAddress_get_DisplayName( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 1, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress_IPhoneCallHistoryEntryAddress_put_DisplayName( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 1, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress_IPhoneCallHistoryEntryAddress_get_RawAddress( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 2, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress_IPhoneCallHistoryEntryAddress_put_RawAddress( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 2, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress_IPhoneCallHistoryEntryAddress_get_RawAddressKind( void *iface, INT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 3, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress_IPhoneCallHistoryEntryAddress_put_RawAddressKind( void *iface, INT32 value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_value( iface, 3, &value, sizeof(value) );
++}
++/* implements Windows.ApplicationModel.Calls.IPhoneCallHistoryEntryAddress */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress_Windows_ApplicationModel_Calls_IPhoneCallHistoryEntryAddress[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress_IPhoneCallHistoryEntryAddress_get_ContactId,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress_IPhoneCallHistoryEntryAddress_put_ContactId,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress_IPhoneCallHistoryEntryAddress_get_DisplayName,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress_IPhoneCallHistoryEntryAddress_put_DisplayName,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress_IPhoneCallHistoryEntryAddress_get_RawAddress,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress_IPhoneCallHistoryEntryAddress_put_RawAddress,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress_IPhoneCallHistoryEntryAddress_get_RawAddressKind,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress_IPhoneCallHistoryEntryAddress_put_RawAddressKind,
++};
++
++static const GUID *const bag_iids_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress[] = { &IID_bag_Windows_ApplicationModel_Calls_IPhoneCallHistoryEntryAddress };
++static const void *const *const bag_vtbls_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress[] = { bag_vtbl_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress_Windows_ApplicationModel_Calls_IPhoneCallHistoryEntryAddress };
++static const WCHAR *const bag_names_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress[] = { L"ContactId", L"DisplayName", L"RawAddress", L"RawAddressKind", NULL };
++static const BYTE bag_kinds_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress[] = { BAG_STRING, BAG_STRING, BAG_STRING, BAG_VALUE };
++static const struct bag_class *const bag_autos_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress[] = { NULL, NULL, NULL, NULL };
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress = { L"Windows.ApplicationModel.Calls.PhoneCallHistoryEntryAddress", 1, bag_iids_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress, bag_vtbls_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress, 4, bag_names_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress, bag_kinds_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress, bag_autos_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress, TRUE, &bag_class_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress_factory, NULL, NULL };
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryQueryOptions_IPhoneCallHistoryEntryQueryOptions_get_DesiredMedia( void *iface, INT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 0, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryQueryOptions_IPhoneCallHistoryEntryQueryOptions_put_DesiredMedia( void *iface, INT32 value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_value( iface, 0, &value, sizeof(value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryQueryOptions_IPhoneCallHistoryEntryQueryOptions_get_SourceIds( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_object( iface, 1, (void **)value );
++}
++/* implements Windows.ApplicationModel.Calls.IPhoneCallHistoryEntryQueryOptions */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryQueryOptions_Windows_ApplicationModel_Calls_IPhoneCallHistoryEntryQueryOptions[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryQueryOptions_IPhoneCallHistoryEntryQueryOptions_get_DesiredMedia,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryQueryOptions_IPhoneCallHistoryEntryQueryOptions_put_DesiredMedia,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryQueryOptions_IPhoneCallHistoryEntryQueryOptions_get_SourceIds,
++};
++
++static const GUID *const bag_iids_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryQueryOptions[] = { &IID_bag_Windows_ApplicationModel_Calls_IPhoneCallHistoryEntryQueryOptions };
++static const void *const *const bag_vtbls_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryQueryOptions[] = { bag_vtbl_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryQueryOptions_Windows_ApplicationModel_Calls_IPhoneCallHistoryEntryQueryOptions };
++static const WCHAR *const bag_names_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryQueryOptions[] = { L"DesiredMedia", L"SourceIds", NULL };
++static const BYTE bag_kinds_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryQueryOptions[] = { BAG_VALUE, BAG_OBJECT };
++static const struct bag_class *const bag_autos_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryQueryOptions[] = { NULL, NULL };
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryQueryOptions = { L"Windows.ApplicationModel.Calls.PhoneCallHistoryEntryQueryOptions", 1, bag_iids_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryQueryOptions, bag_vtbls_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryQueryOptions, 2, bag_names_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryQueryOptions, bag_kinds_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryQueryOptions, bag_autos_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryQueryOptions, TRUE, NULL, NULL, NULL };
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryReader_IPhoneCallHistoryEntryReader_ReadBatchAsync( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_async_new( &IID_bag_p_2258b912_eb70_5361_b20a_731e15bb9097, BAG_RESULT_OBJECT, bag_empty_new( BAG_VECTOR_VIEW, &IID_bag_p_452ce6ed_a06d_58fb_be06_cb4330b7f5c7, &IID_bag_p_a3f93eea_c846_52c7_aa5a_3306707f6369 ), NULL, 0, (void **)value );
++}
++/* implements Windows.ApplicationModel.Calls.IPhoneCallHistoryEntryReader */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryReader_Windows_ApplicationModel_Calls_IPhoneCallHistoryEntryReader[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryReader_IPhoneCallHistoryEntryReader_ReadBatchAsync,
++};
++
++static const GUID *const bag_iids_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryReader[] = { &IID_bag_Windows_ApplicationModel_Calls_IPhoneCallHistoryEntryReader };
++static const void *const *const bag_vtbls_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryReader[] = { bag_vtbl_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryReader_Windows_ApplicationModel_Calls_IPhoneCallHistoryEntryReader };
++static const WCHAR *const bag_names_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryReader[] = { NULL };
++static const BYTE bag_kinds_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryReader[] = { 0 };
++static const struct bag_class *const bag_autos_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryReader[] = { NULL };
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryReader = { L"Windows.ApplicationModel.Calls.PhoneCallHistoryEntryReader", 1, bag_iids_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryReader, bag_vtbls_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryReader, 0, bag_names_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryReader, bag_kinds_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryReader, bag_autos_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryReader, FALSE, NULL, NULL, NULL };
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryManager_statics_IPhoneCallHistoryManagerStatics_RequestStoreAsync( void *iface, INT32 accessType, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_async_new( &IID_bag_p_0d9a97b0_8796_52bf_80da_b1435fe64a26, BAG_RESULT_OBJECT, bag_new( &bag_class_Windows_ApplicationModel_Calls_PhoneCallHistoryStore ), NULL, 0, (void **)value );
++}
++/* implements Windows.ApplicationModel.Calls.IPhoneCallHistoryManagerStatics */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_PhoneCallHistoryManager_statics_Windows_ApplicationModel_Calls_IPhoneCallHistoryManagerStatics[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryManager_statics_IPhoneCallHistoryManagerStatics_RequestStoreAsync,
++};
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryManager_statics_IPhoneCallHistoryManagerStatics2_GetForUser( void *iface, IInspectable * user, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    *value = bag_new( &bag_class_Windows_ApplicationModel_Calls_PhoneCallHistoryManagerForUser );
++    return S_OK;
++}
++/* implements Windows.ApplicationModel.Calls.IPhoneCallHistoryManagerStatics2 */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_PhoneCallHistoryManager_statics_Windows_ApplicationModel_Calls_IPhoneCallHistoryManagerStatics2[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryManager_statics_IPhoneCallHistoryManagerStatics2_GetForUser,
++};
++
++static const GUID *const bag_iids_Windows_ApplicationModel_Calls_PhoneCallHistoryManager_statics[] = { &IID_bag_Windows_ApplicationModel_Calls_IPhoneCallHistoryManagerStatics, &IID_bag_Windows_ApplicationModel_Calls_IPhoneCallHistoryManagerStatics2 };
++static const void *const *const bag_vtbls_Windows_ApplicationModel_Calls_PhoneCallHistoryManager_statics[] = { bag_vtbl_Windows_ApplicationModel_Calls_PhoneCallHistoryManager_statics_Windows_ApplicationModel_Calls_IPhoneCallHistoryManagerStatics, bag_vtbl_Windows_ApplicationModel_Calls_PhoneCallHistoryManager_statics_Windows_ApplicationModel_Calls_IPhoneCallHistoryManagerStatics2 };
++static const WCHAR *const bag_names_Windows_ApplicationModel_Calls_PhoneCallHistoryManager_statics[] = { NULL };
++static const BYTE bag_kinds_Windows_ApplicationModel_Calls_PhoneCallHistoryManager_statics[] = { 0 };
++static const struct bag_class *const bag_autos_Windows_ApplicationModel_Calls_PhoneCallHistoryManager_statics[] = { NULL };
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_PhoneCallHistoryManager_statics = { L"Windows.ApplicationModel.Calls.PhoneCallHistoryManager", 2, bag_iids_Windows_ApplicationModel_Calls_PhoneCallHistoryManager_statics, bag_vtbls_Windows_ApplicationModel_Calls_PhoneCallHistoryManager_statics, 0, bag_names_Windows_ApplicationModel_Calls_PhoneCallHistoryManager_statics, bag_kinds_Windows_ApplicationModel_Calls_PhoneCallHistoryManager_statics, bag_autos_Windows_ApplicationModel_Calls_PhoneCallHistoryManager_statics, FALSE, NULL, NULL, NULL };
++
++static const GUID *const bag_iids_Windows_ApplicationModel_Calls_PhoneCallHistoryManager[] = { NULL };
++static const void *const *const bag_vtbls_Windows_ApplicationModel_Calls_PhoneCallHistoryManager[] = { NULL };
++static const WCHAR *const bag_names_Windows_ApplicationModel_Calls_PhoneCallHistoryManager[] = { NULL };
++static const BYTE bag_kinds_Windows_ApplicationModel_Calls_PhoneCallHistoryManager[] = { 0 };
++static const struct bag_class *const bag_autos_Windows_ApplicationModel_Calls_PhoneCallHistoryManager[] = { NULL };
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_PhoneCallHistoryManager = { L"Windows.ApplicationModel.Calls.PhoneCallHistoryManager", 0, bag_iids_Windows_ApplicationModel_Calls_PhoneCallHistoryManager, bag_vtbls_Windows_ApplicationModel_Calls_PhoneCallHistoryManager, 0, bag_names_Windows_ApplicationModel_Calls_PhoneCallHistoryManager, bag_kinds_Windows_ApplicationModel_Calls_PhoneCallHistoryManager, bag_autos_Windows_ApplicationModel_Calls_PhoneCallHistoryManager, FALSE, NULL, &bag_class_Windows_ApplicationModel_Calls_PhoneCallHistoryManager_statics, NULL };
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryManagerForUser_IPhoneCallHistoryManagerForUser_RequestStoreAsync( void *iface, INT32 accessType, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_async_new( &IID_bag_p_0d9a97b0_8796_52bf_80da_b1435fe64a26, BAG_RESULT_OBJECT, bag_new( &bag_class_Windows_ApplicationModel_Calls_PhoneCallHistoryStore ), NULL, 0, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryManagerForUser_IPhoneCallHistoryManagerForUser_get_User( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_object( iface, 0, (void **)value );
++}
++/* implements Windows.ApplicationModel.Calls.IPhoneCallHistoryManagerForUser */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_PhoneCallHistoryManagerForUser_Windows_ApplicationModel_Calls_IPhoneCallHistoryManagerForUser[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryManagerForUser_IPhoneCallHistoryManagerForUser_RequestStoreAsync,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryManagerForUser_IPhoneCallHistoryManagerForUser_get_User,
++};
++
++static const GUID *const bag_iids_Windows_ApplicationModel_Calls_PhoneCallHistoryManagerForUser[] = { &IID_bag_Windows_ApplicationModel_Calls_IPhoneCallHistoryManagerForUser };
++static const void *const *const bag_vtbls_Windows_ApplicationModel_Calls_PhoneCallHistoryManagerForUser[] = { bag_vtbl_Windows_ApplicationModel_Calls_PhoneCallHistoryManagerForUser_Windows_ApplicationModel_Calls_IPhoneCallHistoryManagerForUser };
++static const WCHAR *const bag_names_Windows_ApplicationModel_Calls_PhoneCallHistoryManagerForUser[] = { L"User", NULL };
++static const BYTE bag_kinds_Windows_ApplicationModel_Calls_PhoneCallHistoryManagerForUser[] = { BAG_OBJECT };
++static const struct bag_class *const bag_autos_Windows_ApplicationModel_Calls_PhoneCallHistoryManagerForUser[] = { NULL };
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_PhoneCallHistoryManagerForUser = { L"Windows.ApplicationModel.Calls.PhoneCallHistoryManagerForUser", 1, bag_iids_Windows_ApplicationModel_Calls_PhoneCallHistoryManagerForUser, bag_vtbls_Windows_ApplicationModel_Calls_PhoneCallHistoryManagerForUser, 1, bag_names_Windows_ApplicationModel_Calls_PhoneCallHistoryManagerForUser, bag_kinds_Windows_ApplicationModel_Calls_PhoneCallHistoryManagerForUser, bag_autos_Windows_ApplicationModel_Calls_PhoneCallHistoryManagerForUser, FALSE, NULL, NULL, NULL };
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryStore_IPhoneCallHistoryStore_GetEntryAsync( void *iface, HSTRING callHistoryEntryId, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_async_new( &IID_bag_p_785e7cca_90e2_5d03_8f23_b3358d09c951, BAG_RESULT_OBJECT, bag_new( &bag_class_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry ), NULL, 0, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryStore_IPhoneCallHistoryStore_GetEntryReader( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    *value = bag_new( &bag_class_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryReader );
++    return S_OK;
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryStore_IPhoneCallHistoryStore_GetEntryReaderWithOptions( void *iface, IInspectable * queryOptions, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    *value = bag_new( &bag_class_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryReader );
++    return S_OK;
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryStore_IPhoneCallHistoryStore_SaveEntryAsync( void *iface, IInspectable * callHistoryEntry, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_async_new( &IID_bag_IAsyncAction, BAG_RESULT_NONE, NULL, NULL, 0, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryStore_IPhoneCallHistoryStore_DeleteEntryAsync( void *iface, IInspectable * callHistoryEntry, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_async_new( &IID_bag_IAsyncAction, BAG_RESULT_NONE, NULL, NULL, 0, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryStore_IPhoneCallHistoryStore_DeleteEntriesAsync( void *iface, IInspectable * callHistoryEntries, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_async_new( &IID_bag_IAsyncAction, BAG_RESULT_NONE, NULL, NULL, 0, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryStore_IPhoneCallHistoryStore_MarkEntryAsSeenAsync( void *iface, IInspectable * callHistoryEntry, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_async_new( &IID_bag_IAsyncAction, BAG_RESULT_NONE, NULL, NULL, 0, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryStore_IPhoneCallHistoryStore_MarkEntriesAsSeenAsync( void *iface, IInspectable * callHistoryEntries, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_async_new( &IID_bag_IAsyncAction, BAG_RESULT_NONE, NULL, NULL, 0, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryStore_IPhoneCallHistoryStore_GetUnseenCountAsync( void *iface, IInspectable * *value )
++{
++    static const BYTE zero[4];
++    TRACE( "iface %p.\n", iface );
++    return bag_async_new( &IID_bag_p_ef60385f_be78_584b_aaef_7829ada2b0de, BAG_RESULT_VALUE, NULL, zero, 4, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryStore_IPhoneCallHistoryStore_MarkAllAsSeenAsync( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_async_new( &IID_bag_IAsyncAction, BAG_RESULT_NONE, NULL, NULL, 0, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryStore_IPhoneCallHistoryStore_GetSourcesUnseenCountAsync( void *iface, IInspectable * sourceIds, IInspectable * *value )
++{
++    static const BYTE zero[4];
++    TRACE( "iface %p.\n", iface );
++    return bag_async_new( &IID_bag_p_ef60385f_be78_584b_aaef_7829ada2b0de, BAG_RESULT_VALUE, NULL, zero, 4, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallHistoryStore_IPhoneCallHistoryStore_MarkSourcesAsSeenAsync( void *iface, IInspectable * sourceIds, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_async_new( &IID_bag_IAsyncAction, BAG_RESULT_NONE, NULL, NULL, 0, (void **)value );
++}
++/* implements Windows.ApplicationModel.Calls.IPhoneCallHistoryStore */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_PhoneCallHistoryStore_Windows_ApplicationModel_Calls_IPhoneCallHistoryStore[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryStore_IPhoneCallHistoryStore_GetEntryAsync,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryStore_IPhoneCallHistoryStore_GetEntryReader,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryStore_IPhoneCallHistoryStore_GetEntryReaderWithOptions,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryStore_IPhoneCallHistoryStore_SaveEntryAsync,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryStore_IPhoneCallHistoryStore_DeleteEntryAsync,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryStore_IPhoneCallHistoryStore_DeleteEntriesAsync,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryStore_IPhoneCallHistoryStore_MarkEntryAsSeenAsync,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryStore_IPhoneCallHistoryStore_MarkEntriesAsSeenAsync,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryStore_IPhoneCallHistoryStore_GetUnseenCountAsync,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryStore_IPhoneCallHistoryStore_MarkAllAsSeenAsync,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryStore_IPhoneCallHistoryStore_GetSourcesUnseenCountAsync,
++    bag_Windows_ApplicationModel_Calls_PhoneCallHistoryStore_IPhoneCallHistoryStore_MarkSourcesAsSeenAsync,
++};
++
++static const GUID *const bag_iids_Windows_ApplicationModel_Calls_PhoneCallHistoryStore[] = { &IID_bag_Windows_ApplicationModel_Calls_IPhoneCallHistoryStore };
++static const void *const *const bag_vtbls_Windows_ApplicationModel_Calls_PhoneCallHistoryStore[] = { bag_vtbl_Windows_ApplicationModel_Calls_PhoneCallHistoryStore_Windows_ApplicationModel_Calls_IPhoneCallHistoryStore };
++static const WCHAR *const bag_names_Windows_ApplicationModel_Calls_PhoneCallHistoryStore[] = { NULL };
++static const BYTE bag_kinds_Windows_ApplicationModel_Calls_PhoneCallHistoryStore[] = { 0 };
++static const struct bag_class *const bag_autos_Windows_ApplicationModel_Calls_PhoneCallHistoryStore[] = { NULL };
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_PhoneCallHistoryStore = { L"Windows.ApplicationModel.Calls.PhoneCallHistoryStore", 1, bag_iids_Windows_ApplicationModel_Calls_PhoneCallHistoryStore, bag_vtbls_Windows_ApplicationModel_Calls_PhoneCallHistoryStore, 0, bag_names_Windows_ApplicationModel_Calls_PhoneCallHistoryStore, bag_kinds_Windows_ApplicationModel_Calls_PhoneCallHistoryStore, bag_autos_Windows_ApplicationModel_Calls_PhoneCallHistoryStore, FALSE, NULL, NULL, NULL };
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallManager_statics_IPhoneCallManagerStatics_ShowPhoneCallUI( void *iface, HSTRING phoneNumber, HSTRING displayName )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++/* implements Windows.ApplicationModel.Calls.IPhoneCallManagerStatics */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_PhoneCallManager_statics_Windows_ApplicationModel_Calls_IPhoneCallManagerStatics[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_PhoneCallManager_statics_IPhoneCallManagerStatics_ShowPhoneCallUI,
++};
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallManager_statics_IPhoneCallManagerStatics2_add_CallStateChanged( void *iface, IInspectable * handler, EventRegistrationToken *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_add_event( iface, (IUnknown *)handler, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallManager_statics_IPhoneCallManagerStatics2_remove_CallStateChanged( void *iface, EventRegistrationToken token )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallManager_statics_IPhoneCallManagerStatics2_get_IsCallActive( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 0, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallManager_statics_IPhoneCallManagerStatics2_get_IsCallIncoming( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 1, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallManager_statics_IPhoneCallManagerStatics2_ShowPhoneCallSettingsUI( void *iface )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallManager_statics_IPhoneCallManagerStatics2_RequestStoreAsync( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_async_new( &IID_bag_p_871cad28_01e8_53b5_a14b_30316df65907, BAG_RESULT_OBJECT, bag_new( &bag_class_Windows_ApplicationModel_Calls_PhoneCallStore ), NULL, 0, (void **)value );
++}
++/* implements Windows.ApplicationModel.Calls.IPhoneCallManagerStatics2 */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_PhoneCallManager_statics_Windows_ApplicationModel_Calls_IPhoneCallManagerStatics2[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_PhoneCallManager_statics_IPhoneCallManagerStatics2_add_CallStateChanged,
++    bag_Windows_ApplicationModel_Calls_PhoneCallManager_statics_IPhoneCallManagerStatics2_remove_CallStateChanged,
++    bag_Windows_ApplicationModel_Calls_PhoneCallManager_statics_IPhoneCallManagerStatics2_get_IsCallActive,
++    bag_Windows_ApplicationModel_Calls_PhoneCallManager_statics_IPhoneCallManagerStatics2_get_IsCallIncoming,
++    bag_Windows_ApplicationModel_Calls_PhoneCallManager_statics_IPhoneCallManagerStatics2_ShowPhoneCallSettingsUI,
++    bag_Windows_ApplicationModel_Calls_PhoneCallManager_statics_IPhoneCallManagerStatics2_RequestStoreAsync,
++};
++
++static const GUID *const bag_iids_Windows_ApplicationModel_Calls_PhoneCallManager_statics[] = { &IID_bag_Windows_ApplicationModel_Calls_IPhoneCallManagerStatics, &IID_bag_Windows_ApplicationModel_Calls_IPhoneCallManagerStatics2 };
++static const void *const *const bag_vtbls_Windows_ApplicationModel_Calls_PhoneCallManager_statics[] = { bag_vtbl_Windows_ApplicationModel_Calls_PhoneCallManager_statics_Windows_ApplicationModel_Calls_IPhoneCallManagerStatics, bag_vtbl_Windows_ApplicationModel_Calls_PhoneCallManager_statics_Windows_ApplicationModel_Calls_IPhoneCallManagerStatics2 };
++static const WCHAR *const bag_names_Windows_ApplicationModel_Calls_PhoneCallManager_statics[] = { L"IsCallActive", L"IsCallIncoming", NULL };
++static const BYTE bag_kinds_Windows_ApplicationModel_Calls_PhoneCallManager_statics[] = { BAG_VALUE, BAG_VALUE };
++static const struct bag_class *const bag_autos_Windows_ApplicationModel_Calls_PhoneCallManager_statics[] = { NULL, NULL };
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_PhoneCallManager_statics = { L"Windows.ApplicationModel.Calls.PhoneCallManager", 2, bag_iids_Windows_ApplicationModel_Calls_PhoneCallManager_statics, bag_vtbls_Windows_ApplicationModel_Calls_PhoneCallManager_statics, 2, bag_names_Windows_ApplicationModel_Calls_PhoneCallManager_statics, bag_kinds_Windows_ApplicationModel_Calls_PhoneCallManager_statics, bag_autos_Windows_ApplicationModel_Calls_PhoneCallManager_statics, FALSE, NULL, NULL, NULL };
++
++static const GUID *const bag_iids_Windows_ApplicationModel_Calls_PhoneCallManager[] = { NULL };
++static const void *const *const bag_vtbls_Windows_ApplicationModel_Calls_PhoneCallManager[] = { NULL };
++static const WCHAR *const bag_names_Windows_ApplicationModel_Calls_PhoneCallManager[] = { NULL };
++static const BYTE bag_kinds_Windows_ApplicationModel_Calls_PhoneCallManager[] = { 0 };
++static const struct bag_class *const bag_autos_Windows_ApplicationModel_Calls_PhoneCallManager[] = { NULL };
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_PhoneCallManager = { L"Windows.ApplicationModel.Calls.PhoneCallManager", 0, bag_iids_Windows_ApplicationModel_Calls_PhoneCallManager, bag_vtbls_Windows_ApplicationModel_Calls_PhoneCallManager, 0, bag_names_Windows_ApplicationModel_Calls_PhoneCallManager, bag_kinds_Windows_ApplicationModel_Calls_PhoneCallManager, bag_autos_Windows_ApplicationModel_Calls_PhoneCallManager, FALSE, NULL, &bag_class_Windows_ApplicationModel_Calls_PhoneCallManager_statics, NULL };
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallStore_IPhoneCallStore_IsEmergencyPhoneNumberAsync( void *iface, HSTRING number, IInspectable * *value )
++{
++    static const BYTE zero[1];
++    TRACE( "iface %p.\n", iface );
++    return bag_async_new( &IID_bag_p_cdb5efb3_5788_509d_9be1_71ccb8a3362a, BAG_RESULT_VALUE, NULL, zero, 1, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallStore_IPhoneCallStore_GetDefaultLineAsync( void *iface, IInspectable * *value )
++{
++    static const BYTE zero[16];
++    TRACE( "iface %p.\n", iface );
++    return bag_async_new( &IID_bag_p_6607bc41_294b_5975_9c3f_4b49836d0916, BAG_RESULT_VALUE, NULL, zero, 16, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallStore_IPhoneCallStore_RequestLineWatcher( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    *value = bag_new( &bag_class_Windows_ApplicationModel_Calls_PhoneLineWatcher );
++    return S_OK;
++}
++/* implements Windows.ApplicationModel.Calls.IPhoneCallStore */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_PhoneCallStore_Windows_ApplicationModel_Calls_IPhoneCallStore[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_PhoneCallStore_IPhoneCallStore_IsEmergencyPhoneNumberAsync,
++    bag_Windows_ApplicationModel_Calls_PhoneCallStore_IPhoneCallStore_GetDefaultLineAsync,
++    bag_Windows_ApplicationModel_Calls_PhoneCallStore_IPhoneCallStore_RequestLineWatcher,
++};
++
++static const GUID *const bag_iids_Windows_ApplicationModel_Calls_PhoneCallStore[] = { &IID_bag_Windows_ApplicationModel_Calls_IPhoneCallStore };
++static const void *const *const bag_vtbls_Windows_ApplicationModel_Calls_PhoneCallStore[] = { bag_vtbl_Windows_ApplicationModel_Calls_PhoneCallStore_Windows_ApplicationModel_Calls_IPhoneCallStore };
++static const WCHAR *const bag_names_Windows_ApplicationModel_Calls_PhoneCallStore[] = { NULL };
++static const BYTE bag_kinds_Windows_ApplicationModel_Calls_PhoneCallStore[] = { 0 };
++static const struct bag_class *const bag_autos_Windows_ApplicationModel_Calls_PhoneCallStore[] = { NULL };
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_PhoneCallStore = { L"Windows.ApplicationModel.Calls.PhoneCallStore", 1, bag_iids_Windows_ApplicationModel_Calls_PhoneCallStore, bag_vtbls_Windows_ApplicationModel_Calls_PhoneCallStore, 0, bag_names_Windows_ApplicationModel_Calls_PhoneCallStore, bag_kinds_Windows_ApplicationModel_Calls_PhoneCallStore, bag_autos_Windows_ApplicationModel_Calls_PhoneCallStore, FALSE, NULL, NULL, NULL };
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilities_IPhoneCallVideoCapabilities_get_IsVideoCallingCapable( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 0, value, sizeof(*value) );
++}
++/* implements Windows.ApplicationModel.Calls.IPhoneCallVideoCapabilities */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilities_Windows_ApplicationModel_Calls_IPhoneCallVideoCapabilities[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilities_IPhoneCallVideoCapabilities_get_IsVideoCallingCapable,
++};
++
++static const GUID *const bag_iids_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilities[] = { &IID_bag_Windows_ApplicationModel_Calls_IPhoneCallVideoCapabilities };
++static const void *const *const bag_vtbls_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilities[] = { bag_vtbl_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilities_Windows_ApplicationModel_Calls_IPhoneCallVideoCapabilities };
++static const WCHAR *const bag_names_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilities[] = { L"IsVideoCallingCapable", NULL };
++static const BYTE bag_kinds_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilities[] = { BAG_VALUE };
++static const struct bag_class *const bag_autos_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilities[] = { NULL };
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilities = { L"Windows.ApplicationModel.Calls.PhoneCallVideoCapabilities", 1, bag_iids_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilities, bag_vtbls_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilities, 1, bag_names_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilities, bag_kinds_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilities, bag_autos_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilities, FALSE, NULL, NULL, NULL };
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilitiesManager_statics_IPhoneCallVideoCapabilitiesManagerStatics_GetCapabilitiesAsync( void *iface, HSTRING phoneNumber, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_async_new( &IID_bag_p_7b4b280a_e312_5f06_b953_7e482b67cfcf, BAG_RESULT_OBJECT, bag_new( &bag_class_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilities ), NULL, 0, (void **)value );
++}
++/* implements Windows.ApplicationModel.Calls.IPhoneCallVideoCapabilitiesManagerStatics */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilitiesManager_statics_Windows_ApplicationModel_Calls_IPhoneCallVideoCapabilitiesManagerStatics[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilitiesManager_statics_IPhoneCallVideoCapabilitiesManagerStatics_GetCapabilitiesAsync,
++};
++
++static const GUID *const bag_iids_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilitiesManager_statics[] = { &IID_bag_Windows_ApplicationModel_Calls_IPhoneCallVideoCapabilitiesManagerStatics };
++static const void *const *const bag_vtbls_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilitiesManager_statics[] = { bag_vtbl_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilitiesManager_statics_Windows_ApplicationModel_Calls_IPhoneCallVideoCapabilitiesManagerStatics };
++static const WCHAR *const bag_names_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilitiesManager_statics[] = { NULL };
++static const BYTE bag_kinds_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilitiesManager_statics[] = { 0 };
++static const struct bag_class *const bag_autos_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilitiesManager_statics[] = { NULL };
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilitiesManager_statics = { L"Windows.ApplicationModel.Calls.PhoneCallVideoCapabilitiesManager", 1, bag_iids_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilitiesManager_statics, bag_vtbls_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilitiesManager_statics, 0, bag_names_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilitiesManager_statics, bag_kinds_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilitiesManager_statics, bag_autos_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilitiesManager_statics, FALSE, NULL, NULL, NULL };
++
++static const GUID *const bag_iids_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilitiesManager[] = { NULL };
++static const void *const *const bag_vtbls_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilitiesManager[] = { NULL };
++static const WCHAR *const bag_names_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilitiesManager[] = { NULL };
++static const BYTE bag_kinds_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilitiesManager[] = { 0 };
++static const struct bag_class *const bag_autos_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilitiesManager[] = { NULL };
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilitiesManager = { L"Windows.ApplicationModel.Calls.PhoneCallVideoCapabilitiesManager", 0, bag_iids_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilitiesManager, bag_vtbls_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilitiesManager, 0, bag_names_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilitiesManager, bag_kinds_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilitiesManager, bag_autos_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilitiesManager, FALSE, NULL, &bag_class_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilitiesManager_statics, NULL };
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneDialOptions_IPhoneDialOptions_get_Number( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 0, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneDialOptions_IPhoneDialOptions_put_Number( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 0, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneDialOptions_IPhoneDialOptions_get_DisplayName( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 1, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneDialOptions_IPhoneDialOptions_put_DisplayName( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 1, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneDialOptions_IPhoneDialOptions_get_Contact( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_object( iface, 2, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneDialOptions_IPhoneDialOptions_put_Contact( void *iface, IInspectable * value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_object( iface, 2, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneDialOptions_IPhoneDialOptions_get_ContactPhone( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_object( iface, 3, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneDialOptions_IPhoneDialOptions_put_ContactPhone( void *iface, IInspectable * value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_object( iface, 3, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneDialOptions_IPhoneDialOptions_get_Media( void *iface, INT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 4, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneDialOptions_IPhoneDialOptions_put_Media( void *iface, INT32 value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_value( iface, 4, &value, sizeof(value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneDialOptions_IPhoneDialOptions_get_AudioEndpoint( void *iface, INT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 5, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneDialOptions_IPhoneDialOptions_put_AudioEndpoint( void *iface, INT32 value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_value( iface, 5, &value, sizeof(value) );
++}
++/* implements Windows.ApplicationModel.Calls.IPhoneDialOptions */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_PhoneDialOptions_Windows_ApplicationModel_Calls_IPhoneDialOptions[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_PhoneDialOptions_IPhoneDialOptions_get_Number,
++    bag_Windows_ApplicationModel_Calls_PhoneDialOptions_IPhoneDialOptions_put_Number,
++    bag_Windows_ApplicationModel_Calls_PhoneDialOptions_IPhoneDialOptions_get_DisplayName,
++    bag_Windows_ApplicationModel_Calls_PhoneDialOptions_IPhoneDialOptions_put_DisplayName,
++    bag_Windows_ApplicationModel_Calls_PhoneDialOptions_IPhoneDialOptions_get_Contact,
++    bag_Windows_ApplicationModel_Calls_PhoneDialOptions_IPhoneDialOptions_put_Contact,
++    bag_Windows_ApplicationModel_Calls_PhoneDialOptions_IPhoneDialOptions_get_ContactPhone,
++    bag_Windows_ApplicationModel_Calls_PhoneDialOptions_IPhoneDialOptions_put_ContactPhone,
++    bag_Windows_ApplicationModel_Calls_PhoneDialOptions_IPhoneDialOptions_get_Media,
++    bag_Windows_ApplicationModel_Calls_PhoneDialOptions_IPhoneDialOptions_put_Media,
++    bag_Windows_ApplicationModel_Calls_PhoneDialOptions_IPhoneDialOptions_get_AudioEndpoint,
++    bag_Windows_ApplicationModel_Calls_PhoneDialOptions_IPhoneDialOptions_put_AudioEndpoint,
++};
++
++static const GUID *const bag_iids_Windows_ApplicationModel_Calls_PhoneDialOptions[] = { &IID_bag_Windows_ApplicationModel_Calls_IPhoneDialOptions };
++static const void *const *const bag_vtbls_Windows_ApplicationModel_Calls_PhoneDialOptions[] = { bag_vtbl_Windows_ApplicationModel_Calls_PhoneDialOptions_Windows_ApplicationModel_Calls_IPhoneDialOptions };
++static const WCHAR *const bag_names_Windows_ApplicationModel_Calls_PhoneDialOptions[] = { L"Number", L"DisplayName", L"Contact", L"ContactPhone", L"Media", L"AudioEndpoint", NULL };
++static const BYTE bag_kinds_Windows_ApplicationModel_Calls_PhoneDialOptions[] = { BAG_STRING, BAG_STRING, BAG_OBJECT, BAG_OBJECT, BAG_VALUE, BAG_VALUE };
++static const struct bag_class *const bag_autos_Windows_ApplicationModel_Calls_PhoneDialOptions[] = { NULL, NULL, NULL, NULL, NULL, NULL };
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_PhoneDialOptions = { L"Windows.ApplicationModel.Calls.PhoneDialOptions", 1, bag_iids_Windows_ApplicationModel_Calls_PhoneDialOptions, bag_vtbls_Windows_ApplicationModel_Calls_PhoneDialOptions, 6, bag_names_Windows_ApplicationModel_Calls_PhoneDialOptions, bag_kinds_Windows_ApplicationModel_Calls_PhoneDialOptions, bag_autos_Windows_ApplicationModel_Calls_PhoneDialOptions, TRUE, NULL, NULL, NULL };
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneLineWatcher_IPhoneLineWatcher_Start( void *iface )
++{
++    extern HRESULT line_watcher_start( void *iface );
++    TRACE( "iface %p.\n", iface );
++    return line_watcher_start( iface );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneLineWatcher_IPhoneLineWatcher_Stop( void *iface )
++{
++    extern HRESULT line_watcher_stop( void *iface );
++    TRACE( "iface %p.\n", iface );
++    return line_watcher_stop( iface );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneLineWatcher_IPhoneLineWatcher_add_LineAdded( void *iface, IInspectable * handler, EventRegistrationToken *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_add_event( iface, (IUnknown *)handler, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneLineWatcher_IPhoneLineWatcher_remove_LineAdded( void *iface, EventRegistrationToken token )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneLineWatcher_IPhoneLineWatcher_add_LineRemoved( void *iface, IInspectable * handler, EventRegistrationToken *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_add_event( iface, (IUnknown *)handler, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneLineWatcher_IPhoneLineWatcher_remove_LineRemoved( void *iface, EventRegistrationToken token )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneLineWatcher_IPhoneLineWatcher_add_LineUpdated( void *iface, IInspectable * handler, EventRegistrationToken *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_add_event( iface, (IUnknown *)handler, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneLineWatcher_IPhoneLineWatcher_remove_LineUpdated( void *iface, EventRegistrationToken token )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneLineWatcher_IPhoneLineWatcher_add_EnumerationCompleted( void *iface, IInspectable * handler, EventRegistrationToken *value )
++{
++    extern HRESULT line_watcher_add_completed( void *iface, IInspectable * handler, EventRegistrationToken *value );
++    TRACE( "iface %p.\n", iface );
++    return line_watcher_add_completed( iface, handler, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneLineWatcher_IPhoneLineWatcher_remove_EnumerationCompleted( void *iface, EventRegistrationToken token )
++{
++    extern HRESULT line_watcher_remove_completed( void *iface, EventRegistrationToken token );
++    TRACE( "iface %p.\n", iface );
++    return line_watcher_remove_completed( iface, token );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneLineWatcher_IPhoneLineWatcher_add_Stopped( void *iface, IInspectable * handler, EventRegistrationToken *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_add_event( iface, (IUnknown *)handler, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneLineWatcher_IPhoneLineWatcher_remove_Stopped( void *iface, EventRegistrationToken token )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneLineWatcher_IPhoneLineWatcher_get_Status( void *iface, INT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 0, value, sizeof(*value) );
++}
++/* implements Windows.ApplicationModel.Calls.IPhoneLineWatcher */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_PhoneLineWatcher_Windows_ApplicationModel_Calls_IPhoneLineWatcher[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_PhoneLineWatcher_IPhoneLineWatcher_Start,
++    bag_Windows_ApplicationModel_Calls_PhoneLineWatcher_IPhoneLineWatcher_Stop,
++    bag_Windows_ApplicationModel_Calls_PhoneLineWatcher_IPhoneLineWatcher_add_LineAdded,
++    bag_Windows_ApplicationModel_Calls_PhoneLineWatcher_IPhoneLineWatcher_remove_LineAdded,
++    bag_Windows_ApplicationModel_Calls_PhoneLineWatcher_IPhoneLineWatcher_add_LineRemoved,
++    bag_Windows_ApplicationModel_Calls_PhoneLineWatcher_IPhoneLineWatcher_remove_LineRemoved,
++    bag_Windows_ApplicationModel_Calls_PhoneLineWatcher_IPhoneLineWatcher_add_LineUpdated,
++    bag_Windows_ApplicationModel_Calls_PhoneLineWatcher_IPhoneLineWatcher_remove_LineUpdated,
++    bag_Windows_ApplicationModel_Calls_PhoneLineWatcher_IPhoneLineWatcher_add_EnumerationCompleted,
++    bag_Windows_ApplicationModel_Calls_PhoneLineWatcher_IPhoneLineWatcher_remove_EnumerationCompleted,
++    bag_Windows_ApplicationModel_Calls_PhoneLineWatcher_IPhoneLineWatcher_add_Stopped,
++    bag_Windows_ApplicationModel_Calls_PhoneLineWatcher_IPhoneLineWatcher_remove_Stopped,
++    bag_Windows_ApplicationModel_Calls_PhoneLineWatcher_IPhoneLineWatcher_get_Status,
++};
++
++static const GUID *const bag_iids_Windows_ApplicationModel_Calls_PhoneLineWatcher[] = { &IID_bag_Windows_ApplicationModel_Calls_IPhoneLineWatcher };
++static const void *const *const bag_vtbls_Windows_ApplicationModel_Calls_PhoneLineWatcher[] = { bag_vtbl_Windows_ApplicationModel_Calls_PhoneLineWatcher_Windows_ApplicationModel_Calls_IPhoneLineWatcher };
++static const WCHAR *const bag_names_Windows_ApplicationModel_Calls_PhoneLineWatcher[] = { L"Status", NULL };
++static const BYTE bag_kinds_Windows_ApplicationModel_Calls_PhoneLineWatcher[] = { BAG_VALUE };
++static const struct bag_class *const bag_autos_Windows_ApplicationModel_Calls_PhoneLineWatcher[] = { NULL };
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_PhoneLineWatcher = { L"Windows.ApplicationModel.Calls.PhoneLineWatcher", 1, bag_iids_Windows_ApplicationModel_Calls_PhoneLineWatcher, bag_vtbls_Windows_ApplicationModel_Calls_PhoneLineWatcher, 1, bag_names_Windows_ApplicationModel_Calls_PhoneLineWatcher, bag_kinds_Windows_ApplicationModel_Calls_PhoneLineWatcher, bag_autos_Windows_ApplicationModel_Calls_PhoneLineWatcher, FALSE, NULL, NULL, NULL };
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_PhoneLineWatcherEventArgs_IPhoneLineWatcherEventArgs_get_LineId( void *iface, GUID *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 0, value, sizeof(*value) );
++}
++/* implements Windows.ApplicationModel.Calls.IPhoneLineWatcherEventArgs */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_PhoneLineWatcherEventArgs_Windows_ApplicationModel_Calls_IPhoneLineWatcherEventArgs[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_PhoneLineWatcherEventArgs_IPhoneLineWatcherEventArgs_get_LineId,
++};
++
++static const GUID *const bag_iids_Windows_ApplicationModel_Calls_PhoneLineWatcherEventArgs[] = { &IID_bag_Windows_ApplicationModel_Calls_IPhoneLineWatcherEventArgs };
++static const void *const *const bag_vtbls_Windows_ApplicationModel_Calls_PhoneLineWatcherEventArgs[] = { bag_vtbl_Windows_ApplicationModel_Calls_PhoneLineWatcherEventArgs_Windows_ApplicationModel_Calls_IPhoneLineWatcherEventArgs };
++static const WCHAR *const bag_names_Windows_ApplicationModel_Calls_PhoneLineWatcherEventArgs[] = { L"LineId", NULL };
++static const BYTE bag_kinds_Windows_ApplicationModel_Calls_PhoneLineWatcherEventArgs[] = { BAG_VALUE };
++static const struct bag_class *const bag_autos_Windows_ApplicationModel_Calls_PhoneLineWatcherEventArgs[] = { NULL };
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_PhoneLineWatcherEventArgs = { L"Windows.ApplicationModel.Calls.PhoneLineWatcherEventArgs", 1, bag_iids_Windows_ApplicationModel_Calls_PhoneLineWatcherEventArgs, bag_vtbls_Windows_ApplicationModel_Calls_PhoneLineWatcherEventArgs, 1, bag_names_Windows_ApplicationModel_Calls_PhoneLineWatcherEventArgs, bag_kinds_Windows_ApplicationModel_Calls_PhoneLineWatcherEventArgs, bag_autos_Windows_ApplicationModel_Calls_PhoneLineWatcherEventArgs, FALSE, NULL, NULL, NULL };
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_statics_IVoipCallCoordinatorStatics_GetDefault( void *iface, IInspectable * *value )
++{
++    extern HRESULT voip_default( void *iface, IInspectable * *value );
++    TRACE( "iface %p.\n", iface );
++    return voip_default( iface, value );
++}
++/* implements Windows.ApplicationModel.Calls.IVoipCallCoordinatorStatics */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_VoipCallCoordinator_statics_Windows_ApplicationModel_Calls_IVoipCallCoordinatorStatics[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_statics_IVoipCallCoordinatorStatics_GetDefault,
++};
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_statics_IVoipCallCoordinatorStatics2_IsCallControlDeviceKindSupportedForAssociation( void *iface, INT32 kind, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    memset( value, 0, sizeof(*value) );
++    return S_OK;
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_statics_IVoipCallCoordinatorStatics2_GetDeviceSelectorForCallControl( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    *value = NULL;
++    return S_OK;
++}
++/* implements Windows.ApplicationModel.Calls.IVoipCallCoordinatorStatics2 */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_VoipCallCoordinator_statics_Windows_ApplicationModel_Calls_IVoipCallCoordinatorStatics2[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_statics_IVoipCallCoordinatorStatics2_IsCallControlDeviceKindSupportedForAssociation,
++    bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_statics_IVoipCallCoordinatorStatics2_GetDeviceSelectorForCallControl,
++};
++
++static const GUID *const bag_iids_Windows_ApplicationModel_Calls_VoipCallCoordinator_statics[] = { &IID_bag_Windows_ApplicationModel_Calls_IVoipCallCoordinatorStatics, &IID_bag_Windows_ApplicationModel_Calls_IVoipCallCoordinatorStatics2 };
++static const void *const *const bag_vtbls_Windows_ApplicationModel_Calls_VoipCallCoordinator_statics[] = { bag_vtbl_Windows_ApplicationModel_Calls_VoipCallCoordinator_statics_Windows_ApplicationModel_Calls_IVoipCallCoordinatorStatics, bag_vtbl_Windows_ApplicationModel_Calls_VoipCallCoordinator_statics_Windows_ApplicationModel_Calls_IVoipCallCoordinatorStatics2 };
++static const WCHAR *const bag_names_Windows_ApplicationModel_Calls_VoipCallCoordinator_statics[] = { NULL };
++static const BYTE bag_kinds_Windows_ApplicationModel_Calls_VoipCallCoordinator_statics[] = { 0 };
++static const struct bag_class *const bag_autos_Windows_ApplicationModel_Calls_VoipCallCoordinator_statics[] = { NULL };
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_VoipCallCoordinator_statics = { L"Windows.ApplicationModel.Calls.VoipCallCoordinator", 2, bag_iids_Windows_ApplicationModel_Calls_VoipCallCoordinator_statics, bag_vtbls_Windows_ApplicationModel_Calls_VoipCallCoordinator_statics, 0, bag_names_Windows_ApplicationModel_Calls_VoipCallCoordinator_statics, bag_kinds_Windows_ApplicationModel_Calls_VoipCallCoordinator_statics, bag_autos_Windows_ApplicationModel_Calls_VoipCallCoordinator_statics, FALSE, NULL, NULL, NULL };
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_IVoipCallCoordinator_ReserveCallResourcesAsync( void *iface, HSTRING taskEntryPoint, IInspectable * *value )
++{
++    static const BYTE zero[4];
++    TRACE( "iface %p.\n", iface );
++    return bag_async_new( &IID_bag_p_8528be80_7ce9_5668_8e48_469ae5ba9ead, BAG_RESULT_VALUE, NULL, zero, 4, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_IVoipCallCoordinator_add_MuteStateChanged( void *iface, IInspectable * handler, EventRegistrationToken *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_add_event( iface, (IUnknown *)handler, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_IVoipCallCoordinator_remove_MuteStateChanged( void *iface, EventRegistrationToken token )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_IVoipCallCoordinator_RequestNewIncomingCall( void *iface, HSTRING context, HSTRING contactName, HSTRING contactNumber, IInspectable * contactImage, HSTRING serviceName, IInspectable * brandingImage, HSTRING callDetails, IInspectable * ringtone, INT32 media, bag_struct8_8 ringTimeout, IInspectable * *value )
++{
++    extern HRESULT voip_incoming( void *iface, HSTRING context, HSTRING contactName, HSTRING contactNumber, IInspectable * contactImage, HSTRING serviceName, IInspectable * brandingImage, HSTRING callDetails, IInspectable * ringtone, INT32 media, bag_struct8_8 ringTimeout, IInspectable * *value );
++    TRACE( "iface %p.\n", iface );
++    return voip_incoming( iface, context, contactName, contactNumber, contactImage, serviceName, brandingImage, callDetails, ringtone, media, ringTimeout, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_IVoipCallCoordinator_RequestNewOutgoingCall( void *iface, HSTRING context, HSTRING contactName, HSTRING serviceName, INT32 media, IInspectable * *value )
++{
++    extern HRESULT voip_outgoing( void *iface, HSTRING context, HSTRING contactName, HSTRING serviceName, INT32 media, IInspectable * *value );
++    TRACE( "iface %p.\n", iface );
++    return voip_outgoing( iface, context, contactName, serviceName, media, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_IVoipCallCoordinator_NotifyMuted( void *iface )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_IVoipCallCoordinator_NotifyUnmuted( void *iface )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_IVoipCallCoordinator_RequestOutgoingUpgradeToVideoCall( void *iface, GUID callUpgradeGuid, HSTRING context, HSTRING contactName, HSTRING serviceName, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    *value = bag_new( &bag_class_Windows_ApplicationModel_Calls_VoipPhoneCall );
++    return S_OK;
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_IVoipCallCoordinator_RequestIncomingUpgradeToVideoCall( void *iface, HSTRING context, HSTRING contactName, HSTRING contactNumber, IInspectable * contactImage, HSTRING serviceName, IInspectable * brandingImage, HSTRING callDetails, IInspectable * ringtone, bag_struct8_8 ringTimeout, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    *value = bag_new( &bag_class_Windows_ApplicationModel_Calls_VoipPhoneCall );
++    return S_OK;
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_IVoipCallCoordinator_TerminateCellularCall( void *iface, GUID callUpgradeGuid )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_IVoipCallCoordinator_CancelUpgrade( void *iface, GUID callUpgradeGuid )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++/* implements Windows.ApplicationModel.Calls.IVoipCallCoordinator */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_VoipCallCoordinator_Windows_ApplicationModel_Calls_IVoipCallCoordinator[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_IVoipCallCoordinator_ReserveCallResourcesAsync,
++    bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_IVoipCallCoordinator_add_MuteStateChanged,
++    bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_IVoipCallCoordinator_remove_MuteStateChanged,
++    bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_IVoipCallCoordinator_RequestNewIncomingCall,
++    bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_IVoipCallCoordinator_RequestNewOutgoingCall,
++    bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_IVoipCallCoordinator_NotifyMuted,
++    bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_IVoipCallCoordinator_NotifyUnmuted,
++    bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_IVoipCallCoordinator_RequestOutgoingUpgradeToVideoCall,
++    bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_IVoipCallCoordinator_RequestIncomingUpgradeToVideoCall,
++    bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_IVoipCallCoordinator_TerminateCellularCall,
++    bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_IVoipCallCoordinator_CancelUpgrade,
++};
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_IVoipCallCoordinator2_SetupNewAcceptedCall( void *iface, HSTRING context, HSTRING contactName, HSTRING contactNumber, HSTRING serviceName, INT32 media, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    *value = bag_new( &bag_class_Windows_ApplicationModel_Calls_VoipPhoneCall );
++    return S_OK;
++}
++/* implements Windows.ApplicationModel.Calls.IVoipCallCoordinator2 */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_VoipCallCoordinator_Windows_ApplicationModel_Calls_IVoipCallCoordinator2[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_IVoipCallCoordinator2_SetupNewAcceptedCall,
++};
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_IVoipCallCoordinator3_RequestNewAppInitiatedCall( void *iface, HSTRING context, HSTRING contactName, HSTRING contactNumber, HSTRING serviceName, INT32 media, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    *value = bag_new( &bag_class_Windows_ApplicationModel_Calls_VoipPhoneCall );
++    return S_OK;
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_IVoipCallCoordinator3_RequestNewIncomingCallWithContactRemoteId( void *iface, HSTRING context, HSTRING contactName, HSTRING contactNumber, IInspectable * contactImage, HSTRING serviceName, IInspectable * brandingImage, HSTRING callDetails, IInspectable * ringtone, INT32 media, bag_struct8_8 ringTimeout, HSTRING contactRemoteId, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    *value = bag_new( &bag_class_Windows_ApplicationModel_Calls_VoipPhoneCall );
++    return S_OK;
++}
++/* implements Windows.ApplicationModel.Calls.IVoipCallCoordinator3 */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_VoipCallCoordinator_Windows_ApplicationModel_Calls_IVoipCallCoordinator3[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_IVoipCallCoordinator3_RequestNewAppInitiatedCall,
++    bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_IVoipCallCoordinator3_RequestNewIncomingCallWithContactRemoteId,
++};
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_IVoipCallCoordinator4_ReserveOneProcessCallResourcesAsync( void *iface, IInspectable * *value )
++{
++    static const BYTE zero[4];
++    TRACE( "iface %p.\n", iface );
++    return bag_async_new( &IID_bag_p_8528be80_7ce9_5668_8e48_469ae5ba9ead, BAG_RESULT_VALUE, NULL, zero, 4, (void **)value );
++}
++/* implements Windows.ApplicationModel.Calls.IVoipCallCoordinator4 */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_VoipCallCoordinator_Windows_ApplicationModel_Calls_IVoipCallCoordinator4[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_IVoipCallCoordinator4_ReserveOneProcessCallResourcesAsync,
++};
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_IVoipCallCoordinator5_RequestNewIncomingCallWithOptions( void *iface, IInspectable * callOptions, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    *value = bag_new( &bag_class_Windows_ApplicationModel_Calls_VoipPhoneCall );
++    return S_OK;
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_IVoipCallCoordinator5_RequestNewOutgoingCallWithOptions( void *iface, IInspectable * callOptions, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    *value = bag_new( &bag_class_Windows_ApplicationModel_Calls_VoipPhoneCall );
++    return S_OK;
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_IVoipCallCoordinator5_SetupNewAcceptedCallWithOptions( void *iface, IInspectable * callOptions, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    *value = bag_new( &bag_class_Windows_ApplicationModel_Calls_VoipPhoneCall );
++    return S_OK;
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_IVoipCallCoordinator5_RequestNewAppInitiatedCallWithOptions( void *iface, IInspectable * callOptions, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    *value = bag_new( &bag_class_Windows_ApplicationModel_Calls_VoipPhoneCall );
++    return S_OK;
++}
++/* implements Windows.ApplicationModel.Calls.IVoipCallCoordinator5 */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_VoipCallCoordinator_Windows_ApplicationModel_Calls_IVoipCallCoordinator5[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_IVoipCallCoordinator5_RequestNewIncomingCallWithOptions,
++    bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_IVoipCallCoordinator5_RequestNewOutgoingCallWithOptions,
++    bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_IVoipCallCoordinator5_SetupNewAcceptedCallWithOptions,
++    bag_Windows_ApplicationModel_Calls_VoipCallCoordinator_IVoipCallCoordinator5_RequestNewAppInitiatedCallWithOptions,
++};
++
++static const GUID *const bag_iids_Windows_ApplicationModel_Calls_VoipCallCoordinator[] = { &IID_bag_Windows_ApplicationModel_Calls_IVoipCallCoordinator, &IID_bag_Windows_ApplicationModel_Calls_IVoipCallCoordinator2, &IID_bag_Windows_ApplicationModel_Calls_IVoipCallCoordinator3, &IID_bag_Windows_ApplicationModel_Calls_IVoipCallCoordinator4, &IID_bag_Windows_ApplicationModel_Calls_IVoipCallCoordinator5 };
++static const void *const *const bag_vtbls_Windows_ApplicationModel_Calls_VoipCallCoordinator[] = { bag_vtbl_Windows_ApplicationModel_Calls_VoipCallCoordinator_Windows_ApplicationModel_Calls_IVoipCallCoordinator, bag_vtbl_Windows_ApplicationModel_Calls_VoipCallCoordinator_Windows_ApplicationModel_Calls_IVoipCallCoordinator2, bag_vtbl_Windows_ApplicationModel_Calls_VoipCallCoordinator_Windows_ApplicationModel_Calls_IVoipCallCoordinator3, bag_vtbl_Windows_ApplicationModel_Calls_VoipCallCoordinator_Windows_ApplicationModel_Calls_IVoipCallCoordinator4, bag_vtbl_Windows_ApplicationModel_Calls_VoipCallCoordinator_Windows_ApplicationModel_Calls_IVoipCallCoordinator5 };
++static const WCHAR *const bag_names_Windows_ApplicationModel_Calls_VoipCallCoordinator[] = { NULL };
++static const BYTE bag_kinds_Windows_ApplicationModel_Calls_VoipCallCoordinator[] = { 0 };
++static const struct bag_class *const bag_autos_Windows_ApplicationModel_Calls_VoipCallCoordinator[] = { NULL };
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_VoipCallCoordinator = { L"Windows.ApplicationModel.Calls.VoipCallCoordinator", 5, bag_iids_Windows_ApplicationModel_Calls_VoipCallCoordinator, bag_vtbls_Windows_ApplicationModel_Calls_VoipCallCoordinator, 0, bag_names_Windows_ApplicationModel_Calls_VoipCallCoordinator, bag_kinds_Windows_ApplicationModel_Calls_VoipCallCoordinator, bag_autos_Windows_ApplicationModel_Calls_VoipCallCoordinator, FALSE, NULL, &bag_class_Windows_ApplicationModel_Calls_VoipCallCoordinator_statics, NULL };
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall_add_EndRequested( void *iface, IInspectable * handler, EventRegistrationToken *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_add_event( iface, (IUnknown *)handler, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall_remove_EndRequested( void *iface, EventRegistrationToken token )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall_add_HoldRequested( void *iface, IInspectable * handler, EventRegistrationToken *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_add_event( iface, (IUnknown *)handler, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall_remove_HoldRequested( void *iface, EventRegistrationToken token )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall_add_ResumeRequested( void *iface, IInspectable * handler, EventRegistrationToken *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_add_event( iface, (IUnknown *)handler, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall_remove_ResumeRequested( void *iface, EventRegistrationToken token )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall_add_AnswerRequested( void *iface, IInspectable * handler, EventRegistrationToken *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_add_event( iface, (IUnknown *)handler, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall_remove_AnswerRequested( void *iface, EventRegistrationToken token )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall_add_RejectRequested( void *iface, IInspectable * handler, EventRegistrationToken *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_add_event( iface, (IUnknown *)handler, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall_remove_RejectRequested( void *iface, EventRegistrationToken token )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall_NotifyCallHeld( void *iface )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall_NotifyCallActive( void *iface )
++{
++    extern HRESULT voip_call_active( void *iface );
++    TRACE( "iface %p.\n", iface );
++    return voip_call_active( iface );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall_NotifyCallEnded( void *iface )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall_get_ContactName( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 0, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall_put_ContactName( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 0, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall_get_StartTime( void *iface, bag_struct8_8 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 1, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall_put_StartTime( void *iface, bag_struct8_8 value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_value( iface, 1, &value, sizeof(value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall_get_CallMedia( void *iface, INT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 2, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall_put_CallMedia( void *iface, INT32 value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_value( iface, 2, &value, sizeof(value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall_NotifyCallReady( void *iface )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++/* implements Windows.ApplicationModel.Calls.IVoipPhoneCall */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_VoipPhoneCall_Windows_ApplicationModel_Calls_IVoipPhoneCall[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall_add_EndRequested,
++    bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall_remove_EndRequested,
++    bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall_add_HoldRequested,
++    bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall_remove_HoldRequested,
++    bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall_add_ResumeRequested,
++    bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall_remove_ResumeRequested,
++    bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall_add_AnswerRequested,
++    bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall_remove_AnswerRequested,
++    bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall_add_RejectRequested,
++    bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall_remove_RejectRequested,
++    bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall_NotifyCallHeld,
++    bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall_NotifyCallActive,
++    bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall_NotifyCallEnded,
++    bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall_get_ContactName,
++    bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall_put_ContactName,
++    bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall_get_StartTime,
++    bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall_put_StartTime,
++    bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall_get_CallMedia,
++    bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall_put_CallMedia,
++    bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall_NotifyCallReady,
++};
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall2_TryShowAppUI( void *iface )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++/* implements Windows.ApplicationModel.Calls.IVoipPhoneCall2 */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_VoipPhoneCall_Windows_ApplicationModel_Calls_IVoipPhoneCall2[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall2_TryShowAppUI,
++};
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall3_NotifyCallAccepted( void *iface, INT32 media )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++/* implements Windows.ApplicationModel.Calls.IVoipPhoneCall3 */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_VoipPhoneCall_Windows_ApplicationModel_Calls_IVoipPhoneCall3[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall3_NotifyCallAccepted,
++};
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall4_get_IsUsingAssociatedDevicesList( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 3, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall4_NotifyCallActiveOnDevices( void *iface, IInspectable * associatedDeviceIds )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall4_AddAssociatedCallControlDevice( void *iface, HSTRING deviceId )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall4_RemoveAssociatedCallControlDevice( void *iface, HSTRING deviceId )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall4_SetAssociatedCallControlDevices( void *iface, IInspectable * associatedDeviceIds )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall4_GetAssociatedCallControlDevices( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    *value = bag_empty_new( BAG_VECTOR_VIEW, &IID_bag_p_2f13c006_a03a_5f69_b090_75a43e33423e, &IID_bag_p_e2fcc7c1_3bfc_5a0b_b2b0_72e769d1cb7e );
++    return S_OK;
++}
++/* implements Windows.ApplicationModel.Calls.IVoipPhoneCall4 */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_VoipPhoneCall_Windows_ApplicationModel_Calls_IVoipPhoneCall4[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall4_get_IsUsingAssociatedDevicesList,
++    bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall4_NotifyCallActiveOnDevices,
++    bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall4_AddAssociatedCallControlDevice,
++    bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall4_RemoveAssociatedCallControlDevice,
++    bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall4_SetAssociatedCallControlDevices,
++    bag_Windows_ApplicationModel_Calls_VoipPhoneCall_IVoipPhoneCall4_GetAssociatedCallControlDevices,
++};
++
++static const GUID *const bag_iids_Windows_ApplicationModel_Calls_VoipPhoneCall[] = { &IID_bag_Windows_ApplicationModel_Calls_IVoipPhoneCall, &IID_bag_Windows_ApplicationModel_Calls_IVoipPhoneCall2, &IID_bag_Windows_ApplicationModel_Calls_IVoipPhoneCall3, &IID_bag_Windows_ApplicationModel_Calls_IVoipPhoneCall4 };
++static const void *const *const bag_vtbls_Windows_ApplicationModel_Calls_VoipPhoneCall[] = { bag_vtbl_Windows_ApplicationModel_Calls_VoipPhoneCall_Windows_ApplicationModel_Calls_IVoipPhoneCall, bag_vtbl_Windows_ApplicationModel_Calls_VoipPhoneCall_Windows_ApplicationModel_Calls_IVoipPhoneCall2, bag_vtbl_Windows_ApplicationModel_Calls_VoipPhoneCall_Windows_ApplicationModel_Calls_IVoipPhoneCall3, bag_vtbl_Windows_ApplicationModel_Calls_VoipPhoneCall_Windows_ApplicationModel_Calls_IVoipPhoneCall4 };
++static const WCHAR *const bag_names_Windows_ApplicationModel_Calls_VoipPhoneCall[] = { L"ContactName", L"StartTime", L"CallMedia", L"IsUsingAssociatedDevicesList", NULL };
++static const BYTE bag_kinds_Windows_ApplicationModel_Calls_VoipPhoneCall[] = { BAG_STRING, BAG_VALUE, BAG_VALUE, BAG_VALUE };
++static const struct bag_class *const bag_autos_Windows_ApplicationModel_Calls_VoipPhoneCall[] = { NULL, NULL, NULL, NULL };
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_VoipPhoneCall = { L"Windows.ApplicationModel.Calls.VoipPhoneCall", 4, bag_iids_Windows_ApplicationModel_Calls_VoipPhoneCall, bag_vtbls_Windows_ApplicationModel_Calls_VoipPhoneCall, 4, bag_names_Windows_ApplicationModel_Calls_VoipPhoneCall, bag_kinds_Windows_ApplicationModel_Calls_VoipPhoneCall, bag_autos_Windows_ApplicationModel_Calls_VoipPhoneCall, FALSE, NULL, NULL, NULL };
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_Provider_PhoneCallOrigin_IPhoneCallOrigin_get_Category( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 0, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_Provider_PhoneCallOrigin_IPhoneCallOrigin_put_Category( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 0, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_Provider_PhoneCallOrigin_IPhoneCallOrigin_get_CategoryDescription( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 1, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_Provider_PhoneCallOrigin_IPhoneCallOrigin_put_CategoryDescription( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 1, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_Provider_PhoneCallOrigin_IPhoneCallOrigin_get_Location( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 2, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_Provider_PhoneCallOrigin_IPhoneCallOrigin_put_Location( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 2, value );
++}
++/* implements Windows.ApplicationModel.Calls.Provider.IPhoneCallOrigin */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_Provider_PhoneCallOrigin_Windows_ApplicationModel_Calls_Provider_IPhoneCallOrigin[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_Provider_PhoneCallOrigin_IPhoneCallOrigin_get_Category,
++    bag_Windows_ApplicationModel_Calls_Provider_PhoneCallOrigin_IPhoneCallOrigin_put_Category,
++    bag_Windows_ApplicationModel_Calls_Provider_PhoneCallOrigin_IPhoneCallOrigin_get_CategoryDescription,
++    bag_Windows_ApplicationModel_Calls_Provider_PhoneCallOrigin_IPhoneCallOrigin_put_CategoryDescription,
++    bag_Windows_ApplicationModel_Calls_Provider_PhoneCallOrigin_IPhoneCallOrigin_get_Location,
++    bag_Windows_ApplicationModel_Calls_Provider_PhoneCallOrigin_IPhoneCallOrigin_put_Location,
++};
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_Provider_PhoneCallOrigin_IPhoneCallOrigin2_get_DisplayName( void *iface, HSTRING *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_string( iface, 3, value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_Provider_PhoneCallOrigin_IPhoneCallOrigin2_put_DisplayName( void *iface, HSTRING value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_string( iface, 3, value );
++}
++/* implements Windows.ApplicationModel.Calls.Provider.IPhoneCallOrigin2 */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_Provider_PhoneCallOrigin_Windows_ApplicationModel_Calls_Provider_IPhoneCallOrigin2[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_Provider_PhoneCallOrigin_IPhoneCallOrigin2_get_DisplayName,
++    bag_Windows_ApplicationModel_Calls_Provider_PhoneCallOrigin_IPhoneCallOrigin2_put_DisplayName,
++};
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_Provider_PhoneCallOrigin_IPhoneCallOrigin3_get_DisplayPicture( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_object( iface, 4, (void **)value );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_Provider_PhoneCallOrigin_IPhoneCallOrigin3_put_DisplayPicture( void *iface, IInspectable * value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_put_object( iface, 4, value );
++}
++/* implements Windows.ApplicationModel.Calls.Provider.IPhoneCallOrigin3 */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_Provider_PhoneCallOrigin_Windows_ApplicationModel_Calls_Provider_IPhoneCallOrigin3[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_Provider_PhoneCallOrigin_IPhoneCallOrigin3_get_DisplayPicture,
++    bag_Windows_ApplicationModel_Calls_Provider_PhoneCallOrigin_IPhoneCallOrigin3_put_DisplayPicture,
++};
++
++static const GUID *const bag_iids_Windows_ApplicationModel_Calls_Provider_PhoneCallOrigin[] = { &IID_bag_Windows_ApplicationModel_Calls_Provider_IPhoneCallOrigin, &IID_bag_Windows_ApplicationModel_Calls_Provider_IPhoneCallOrigin2, &IID_bag_Windows_ApplicationModel_Calls_Provider_IPhoneCallOrigin3 };
++static const void *const *const bag_vtbls_Windows_ApplicationModel_Calls_Provider_PhoneCallOrigin[] = { bag_vtbl_Windows_ApplicationModel_Calls_Provider_PhoneCallOrigin_Windows_ApplicationModel_Calls_Provider_IPhoneCallOrigin, bag_vtbl_Windows_ApplicationModel_Calls_Provider_PhoneCallOrigin_Windows_ApplicationModel_Calls_Provider_IPhoneCallOrigin2, bag_vtbl_Windows_ApplicationModel_Calls_Provider_PhoneCallOrigin_Windows_ApplicationModel_Calls_Provider_IPhoneCallOrigin3 };
++static const WCHAR *const bag_names_Windows_ApplicationModel_Calls_Provider_PhoneCallOrigin[] = { L"Category", L"CategoryDescription", L"Location", L"DisplayName", L"DisplayPicture", NULL };
++static const BYTE bag_kinds_Windows_ApplicationModel_Calls_Provider_PhoneCallOrigin[] = { BAG_STRING, BAG_STRING, BAG_STRING, BAG_STRING, BAG_OBJECT };
++static const struct bag_class *const bag_autos_Windows_ApplicationModel_Calls_Provider_PhoneCallOrigin[] = { NULL, NULL, NULL, NULL, NULL };
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_Provider_PhoneCallOrigin = { L"Windows.ApplicationModel.Calls.Provider.PhoneCallOrigin", 3, bag_iids_Windows_ApplicationModel_Calls_Provider_PhoneCallOrigin, bag_vtbls_Windows_ApplicationModel_Calls_Provider_PhoneCallOrigin, 5, bag_names_Windows_ApplicationModel_Calls_Provider_PhoneCallOrigin, bag_kinds_Windows_ApplicationModel_Calls_Provider_PhoneCallOrigin, bag_autos_Windows_ApplicationModel_Calls_Provider_PhoneCallOrigin, TRUE, NULL, NULL, NULL };
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_Provider_PhoneCallOriginManager_statics_IPhoneCallOriginManagerStatics_get_IsCurrentAppActiveCallOriginApp( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 0, value, sizeof(*value) );
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_Provider_PhoneCallOriginManager_statics_IPhoneCallOriginManagerStatics_ShowPhoneCallOriginSettingsUI( void *iface )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_Provider_PhoneCallOriginManager_statics_IPhoneCallOriginManagerStatics_SetCallOrigin( void *iface, GUID requestId, IInspectable * callOrigin )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++/* implements Windows.ApplicationModel.Calls.Provider.IPhoneCallOriginManagerStatics */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_Provider_PhoneCallOriginManager_statics_Windows_ApplicationModel_Calls_Provider_IPhoneCallOriginManagerStatics[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_Provider_PhoneCallOriginManager_statics_IPhoneCallOriginManagerStatics_get_IsCurrentAppActiveCallOriginApp,
++    bag_Windows_ApplicationModel_Calls_Provider_PhoneCallOriginManager_statics_IPhoneCallOriginManagerStatics_ShowPhoneCallOriginSettingsUI,
++    bag_Windows_ApplicationModel_Calls_Provider_PhoneCallOriginManager_statics_IPhoneCallOriginManagerStatics_SetCallOrigin,
++};
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_Provider_PhoneCallOriginManager_statics_IPhoneCallOriginManagerStatics2_RequestSetAsActiveCallOriginAppAsync( void *iface, IInspectable * *value )
++{
++    static const BYTE zero[1];
++    TRACE( "iface %p.\n", iface );
++    return bag_async_new( &IID_bag_p_cdb5efb3_5788_509d_9be1_71ccb8a3362a, BAG_RESULT_VALUE, NULL, zero, 1, (void **)value );
++}
++/* implements Windows.ApplicationModel.Calls.Provider.IPhoneCallOriginManagerStatics2 */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_Provider_PhoneCallOriginManager_statics_Windows_ApplicationModel_Calls_Provider_IPhoneCallOriginManagerStatics2[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_Provider_PhoneCallOriginManager_statics_IPhoneCallOriginManagerStatics2_RequestSetAsActiveCallOriginAppAsync,
++};
++
++static HRESULT WINAPI bag_Windows_ApplicationModel_Calls_Provider_PhoneCallOriginManager_statics_IPhoneCallOriginManagerStatics3_get_IsSupported( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_get_value( iface, 1, value, sizeof(*value) );
++}
++/* implements Windows.ApplicationModel.Calls.Provider.IPhoneCallOriginManagerStatics3 */
++static const void *const bag_vtbl_Windows_ApplicationModel_Calls_Provider_PhoneCallOriginManager_statics_Windows_ApplicationModel_Calls_Provider_IPhoneCallOriginManagerStatics3[] =
++{
++    BAG_HEAD,
++    bag_Windows_ApplicationModel_Calls_Provider_PhoneCallOriginManager_statics_IPhoneCallOriginManagerStatics3_get_IsSupported,
++};
++
++static const GUID *const bag_iids_Windows_ApplicationModel_Calls_Provider_PhoneCallOriginManager_statics[] = { &IID_bag_Windows_ApplicationModel_Calls_Provider_IPhoneCallOriginManagerStatics, &IID_bag_Windows_ApplicationModel_Calls_Provider_IPhoneCallOriginManagerStatics2, &IID_bag_Windows_ApplicationModel_Calls_Provider_IPhoneCallOriginManagerStatics3 };
++static const void *const *const bag_vtbls_Windows_ApplicationModel_Calls_Provider_PhoneCallOriginManager_statics[] = { bag_vtbl_Windows_ApplicationModel_Calls_Provider_PhoneCallOriginManager_statics_Windows_ApplicationModel_Calls_Provider_IPhoneCallOriginManagerStatics, bag_vtbl_Windows_ApplicationModel_Calls_Provider_PhoneCallOriginManager_statics_Windows_ApplicationModel_Calls_Provider_IPhoneCallOriginManagerStatics2, bag_vtbl_Windows_ApplicationModel_Calls_Provider_PhoneCallOriginManager_statics_Windows_ApplicationModel_Calls_Provider_IPhoneCallOriginManagerStatics3 };
++static const WCHAR *const bag_names_Windows_ApplicationModel_Calls_Provider_PhoneCallOriginManager_statics[] = { L"IsCurrentAppActiveCallOriginApp", L"IsSupported", NULL };
++static const BYTE bag_kinds_Windows_ApplicationModel_Calls_Provider_PhoneCallOriginManager_statics[] = { BAG_VALUE, BAG_VALUE };
++static const struct bag_class *const bag_autos_Windows_ApplicationModel_Calls_Provider_PhoneCallOriginManager_statics[] = { NULL, NULL };
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_Provider_PhoneCallOriginManager_statics = { L"Windows.ApplicationModel.Calls.Provider.PhoneCallOriginManager", 3, bag_iids_Windows_ApplicationModel_Calls_Provider_PhoneCallOriginManager_statics, bag_vtbls_Windows_ApplicationModel_Calls_Provider_PhoneCallOriginManager_statics, 2, bag_names_Windows_ApplicationModel_Calls_Provider_PhoneCallOriginManager_statics, bag_kinds_Windows_ApplicationModel_Calls_Provider_PhoneCallOriginManager_statics, bag_autos_Windows_ApplicationModel_Calls_Provider_PhoneCallOriginManager_statics, FALSE, NULL, NULL, NULL };
++
++static const GUID *const bag_iids_Windows_ApplicationModel_Calls_Provider_PhoneCallOriginManager[] = { NULL };
++static const void *const *const bag_vtbls_Windows_ApplicationModel_Calls_Provider_PhoneCallOriginManager[] = { NULL };
++static const WCHAR *const bag_names_Windows_ApplicationModel_Calls_Provider_PhoneCallOriginManager[] = { NULL };
++static const BYTE bag_kinds_Windows_ApplicationModel_Calls_Provider_PhoneCallOriginManager[] = { 0 };
++static const struct bag_class *const bag_autos_Windows_ApplicationModel_Calls_Provider_PhoneCallOriginManager[] = { NULL };
++static const struct bag_class bag_class_Windows_ApplicationModel_Calls_Provider_PhoneCallOriginManager = { L"Windows.ApplicationModel.Calls.Provider.PhoneCallOriginManager", 0, bag_iids_Windows_ApplicationModel_Calls_Provider_PhoneCallOriginManager, bag_vtbls_Windows_ApplicationModel_Calls_Provider_PhoneCallOriginManager, 0, bag_names_Windows_ApplicationModel_Calls_Provider_PhoneCallOriginManager, bag_kinds_Windows_ApplicationModel_Calls_Provider_PhoneCallOriginManager, bag_autos_Windows_ApplicationModel_Calls_Provider_PhoneCallOriginManager, FALSE, NULL, &bag_class_Windows_ApplicationModel_Calls_Provider_PhoneCallOriginManager_statics, NULL };
++
++static const struct bag_class *const bag_classes[] =
++{
++    &bag_class_Windows_ApplicationModel_Calls_AcceptedVoipPhoneCallOptions,
++    &bag_class_Windows_ApplicationModel_Calls_AppInitiatedVoipPhoneCallOptions,
++    &bag_class_Windows_ApplicationModel_Calls_CallAnswerEventArgs,
++    &bag_class_Windows_ApplicationModel_Calls_CallRejectEventArgs,
++    &bag_class_Windows_ApplicationModel_Calls_CallStateChangeEventArgs,
++    &bag_class_Windows_ApplicationModel_Calls_IncomingVoipPhoneCallOptions,
++    &bag_class_Windows_ApplicationModel_Calls_MuteChangeEventArgs,
++    &bag_class_Windows_ApplicationModel_Calls_OutgoingVoipPhoneCallOptions,
++    &bag_class_Windows_ApplicationModel_Calls_PhoneCallBlocking,
++    &bag_class_Windows_ApplicationModel_Calls_PhoneCallHistoryEntry,
++    &bag_class_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryAddress,
++    &bag_class_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryQueryOptions,
++    &bag_class_Windows_ApplicationModel_Calls_PhoneCallHistoryEntryReader,
++    &bag_class_Windows_ApplicationModel_Calls_PhoneCallHistoryManager,
++    &bag_class_Windows_ApplicationModel_Calls_PhoneCallHistoryManagerForUser,
++    &bag_class_Windows_ApplicationModel_Calls_PhoneCallHistoryStore,
++    &bag_class_Windows_ApplicationModel_Calls_PhoneCallManager,
++    &bag_class_Windows_ApplicationModel_Calls_PhoneCallStore,
++    &bag_class_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilities,
++    &bag_class_Windows_ApplicationModel_Calls_PhoneCallVideoCapabilitiesManager,
++    &bag_class_Windows_ApplicationModel_Calls_PhoneDialOptions,
++    &bag_class_Windows_ApplicationModel_Calls_PhoneLineWatcher,
++    &bag_class_Windows_ApplicationModel_Calls_PhoneLineWatcherEventArgs,
++    &bag_class_Windows_ApplicationModel_Calls_VoipCallCoordinator,
++    &bag_class_Windows_ApplicationModel_Calls_VoipPhoneCall,
++    &bag_class_Windows_ApplicationModel_Calls_Provider_PhoneCallOrigin,
++    &bag_class_Windows_ApplicationModel_Calls_Provider_PhoneCallOriginManager,
++    NULL
++};
++
++/* the type of each property slot (winrt-bag-gen.py slot_codes) */
++static const char *const bag_codes[] =
++{
++    "ssssio",
++    "ssssio",
++    "is",
++    "i",
++    "i",
++    "sssososoixso",
++    "b",
++    "sssio",
++    "",
++    "soobbbbbbbbiisssix",
++    "sssi",
++    "io",
++    "",
++    "",
++    "o",
++    "",
++    "",
++    "",
++    "b",
++    "",
++    "ssooii",
++    "i",
++    "x",
++    "",
++    "sxib",
++    "sssso",
++    "",
++    NULL
++};
++
++HRESULT calls_get_activation_factory( const WCHAR *name, IActivationFactory **factory )
++{
++    return bag_get_activation_factory( bag_classes, name, factory );
++}
++
++/* for the DLL: a new object of a class by name, whether an object is one of these, and its properties by name */
++IInspectable *calls_create( const WCHAR *name )
++{
++    UINT32 i;
++    for (i = 0; bag_classes[i]; i++) if (!wcscmp( bag_classes[i]->name, name )) return bag_new( bag_classes[i] );
++    return NULL;
++}
++
++BOOL calls_is_ours( IInspectable *object )
++{
++    UINT32 i;
++    if (!object || (*(void ***)object)[0] != (void *)bag_QueryInterface) return FALSE;
++    for (i = 0; bag_classes[i]; i++) if (bag_from( object )->cls == bag_classes[i]) return TRUE;
++    return FALSE;
++}
++
++/* an asynchronous operation (IAsyncOperation<T> of IID iid) complete at once with object (taken) */
++HRESULT calls_async_object( const GUID *iid, IInspectable *object, void **out )
++{
++    return bag_async_new( iid, BAG_RESULT_OBJECT, object, NULL, 0, out );
++}
++
++/* an IAsyncAction complete at once */
++HRESULT calls_async_action( void **out )
++{
++    static const GUID iid = {0x5a648006,0x843a,0x4da9,{0x86,0x5b,0x9d,0x26,0xe5,0xdf,0xad,0x7b}};
++    return bag_async_new( &iid, BAG_RESULT_NONE, NULL, NULL, 0, out );
++}
++
++BOOL calls_set_value( IInspectable *object, const WCHAR *name, const void *value, size_t size )
++{
++    int i = calls_is_ours( object ) ? bag_slot( bag_from( object )->cls, name ) : -1;
++    if (i < 0 || bag_from( object )->cls->kinds[i] != BAG_VALUE) return FALSE;
++    bag_put_value( object, i, value, size );
++    return TRUE;
++}
++
++BOOL calls_set_object( IInspectable *object, const WCHAR *name, IInspectable *value )
++{
++    int i = calls_is_ours( object ) ? bag_slot( bag_from( object )->cls, name ) : -1;
++    if (i < 0 || bag_from( object )->cls->kinds[i] != BAG_OBJECT) return FALSE;
++    bag_put_object( object, i, value );
++    return TRUE;
++}
++
++BOOL calls_set_string( IInspectable *object, const WCHAR *name, HSTRING value )
++{
++    int i = calls_is_ours( object ) ? bag_slot( bag_from( object )->cls, name ) : -1;
++    if (i < 0 || bag_from( object )->cls->kinds[i] != BAG_STRING) return FALSE;
++    bag_put_string( object, i, value );
++    return TRUE;
++}
++
++BOOL calls_get_value( IInspectable *object, const WCHAR *name, void *value, size_t size )
++{
++    int i = calls_is_ours( object ) ? bag_slot( bag_from( object )->cls, name ) : -1;
++    if (i < 0 || bag_from( object )->cls->kinds[i] != BAG_VALUE) return FALSE;
++    bag_get_value( object, i, value, size );
++    return TRUE;
++}
++
++BOOL calls_get_object( IInspectable *object, const WCHAR *name, IInspectable **value )
++{
++    int i = calls_is_ours( object ) ? bag_slot( bag_from( object )->cls, name ) : -1;
++    if (i < 0 || bag_from( object )->cls->kinds[i] != BAG_OBJECT) return FALSE;
++    bag_get_object( object, i, (void **)value );
++    return TRUE;
++}
++
++BOOL calls_get_string( IInspectable *object, const WCHAR *name, HSTRING *value )
++{
++    int i = calls_is_ours( object ) ? bag_slot( bag_from( object )->cls, name ) : -1;
++    if (i < 0 || bag_from( object )->cls->kinds[i] != BAG_STRING) return FALSE;
++    bag_get_string( object, i, value );
++    return TRUE;
++}
++
++/* markup's value for a property: text (strings, booleans, numbers, "#AARRGGBB" colours), a number or an object */
++BOOL calls_set_markup( IInspectable *object, const WCHAR *name, const WCHAR *str, const double *number,
++                       IInspectable *value )
++{
++    const struct bag_class *cls;
++    UINT32 c;
++    double d;
++    int i;
++
++    if (!calls_is_ours( object )) return FALSE;
++    cls = bag_from( object )->cls;
++    if ((i = bag_slot( cls, name )) < 0) return FALSE;
++    for (c = 0; bag_classes[c] && bag_classes[c] != cls; c++);
++    if (!bag_classes[c]) return FALSE;
++    d = number ? *number : str ? wcstod( str, NULL ) : 0;
++    switch (bag_codes[c][i])
++    {
++    case 's':
++    {
++        HSTRING h = NULL;
++        if (!str) return FALSE;
++        WindowsCreateString( str, wcslen( str ), &h );
++        bag_put_string( object, i, h );
++        WindowsDeleteString( h );
++        return TRUE;
++    }
++    case 'o': if (!value && str) return FALSE; bag_put_object( object, i, value ); return TRUE;
++    case 'b': { boolean b = str ? !wcsicmp( str, L"True" ) : d != 0; bag_put_value( object, i, &b, sizeof(b) ); return TRUE; }
++    case 'd': if (!number && !str) return FALSE; bag_put_value( object, i, &d, sizeof(d) ); return TRUE;
++    case 'f': { FLOAT f = d; if (!number && !str) return FALSE; bag_put_value( object, i, &f, sizeof(f) ); return TRUE; }
++    case 'i': { INT32 n = d; if (!number && !(str && (iswdigit( *str ) || *str == '-'))) return FALSE;
++                bag_put_value( object, i, &n, sizeof(n) ); return TRUE; }
++    case 'q': { INT64 n = d; if (!number && !str) return FALSE; bag_put_value( object, i, &n, sizeof(n) ); return TRUE; }
++    case 'c':
++    {
++        UINT32 argb;
++        BYTE rgba[4];
++        if (!str || *str != '#') return FALSE;
++        argb = wcstoul( str + 1, NULL, 16 );
++        if (wcslen( str ) == 7) argb |= 0xff000000;
++        rgba[0] = argb >> 24; rgba[1] = argb >> 16; rgba[2] = argb >> 8; rgba[3] = argb;
++        bag_put_value( object, i, rgba, sizeof(rgba) );
++        return TRUE;
++    }
++    }
++    return FALSE;
++}
++
++/* classes to register:
++ *   Windows.ApplicationModel.Calls.AcceptedVoipPhoneCallOptions
++ *   Windows.ApplicationModel.Calls.AppInitiatedVoipPhoneCallOptions
++ *   Windows.ApplicationModel.Calls.IncomingVoipPhoneCallOptions
++ *   Windows.ApplicationModel.Calls.OutgoingVoipPhoneCallOptions
++ *   Windows.ApplicationModel.Calls.PhoneCallBlocking
++ *   Windows.ApplicationModel.Calls.PhoneCallHistoryEntry
++ *   Windows.ApplicationModel.Calls.PhoneCallHistoryEntryAddress
++ *   Windows.ApplicationModel.Calls.PhoneCallHistoryEntryQueryOptions
++ *   Windows.ApplicationModel.Calls.PhoneCallHistoryManager
++ *   Windows.ApplicationModel.Calls.PhoneCallManager
++ *   Windows.ApplicationModel.Calls.PhoneCallVideoCapabilitiesManager
++ *   Windows.ApplicationModel.Calls.PhoneDialOptions
++ *   Windows.ApplicationModel.Calls.VoipCallCoordinator
++ *   Windows.ApplicationModel.Calls.Provider.PhoneCallOrigin
++ *   Windows.ApplicationModel.Calls.Provider.PhoneCallOriginManager
++ */
+diff --git a/dlls/twinapi.appcore/main.c b/dlls/twinapi.appcore/main.c
+--- a/dlls/twinapi.appcore/main.c
++++ b/dlls/twinapi.appcore/main.c
+@@ -352,6 +352,9 @@
+     else if (!wcsncmp( buffer, L"Windows.Foundation.Diagnostics.", 31 ) &&
+              wcscmp( buffer, L"Windows.Foundation.Diagnostics.AsyncCausalityTracer" ))
+         diag_get_activation_factory( buffer, (IActivationFactory **)factory );   /* diagnostics_gen.c: no ETW here */
++    else if (!wcsncmp( buffer, L"Windows.ApplicationModel.Calls.", 31 ) &&
++             SUCCEEDED(calls_get_activation_factory( buffer, (IActivationFactory **)factory )))
++        ;   /* calls_gen.c, calls.c: VoIP calls, an empty phone call store and history */
+     else if (!wcscmp( buffer, L"Windows.Foundation.Diagnostics.AsyncCausalityTracer" ))
+         IActivationFactory_QueryInterface( async_causality_tracer_factory, &IID_IActivationFactory, (void **)factory );
+     else if (!wcscmp( buffer, L"Windows.Networking.PushNotifications.PushNotificationChannelManager" ))
+diff --git a/dlls/twinapi.appcore/Makefile.in b/dlls/twinapi.appcore/Makefile.in
+--- a/dlls/twinapi.appcore/Makefile.in
++++ b/dlls/twinapi.appcore/Makefile.in
+@@ -17,6 +17,8 @@
+ 	brightness.c \
+ 	background_transfer.c \
+ 	background.c \
++	calls.c \
++	calls_gen.c \
+ 	camera_capture_ui.c \
+ 	causality.c \
+ 	classes.idl \
+diff --git a/dlls/twinapi.appcore/private.h b/dlls/twinapi.appcore/private.h
+--- a/dlls/twinapi.appcore/private.h
++++ b/dlls/twinapi.appcore/private.h
+@@ -107,6 +107,7 @@
+ extern IActivationFactory *spatial_audio_subtype_factory;
+ extern IActivationFactory *web_token_manager_factory, *web_token_request_factory, *web_account_provider_factory, *user_picker_factory, *system_user_factory, *launcher_factory, *web_account_factory, *web_token_response_factory, *thread_pool_timer_factory, *user_statics_factory, *named_policy_factory, *store_context_real_factory, *store_context_factory, *push_manager_factory;
+ extern HRESULT diag_get_activation_factory( const WCHAR *name, IActivationFactory **factory );   /* diagnostics_gen.c */
++extern HRESULT calls_get_activation_factory( const WCHAR *name, IActivationFactory **factory );   /* calls_gen.c */
+ extern IActivationFactory *async_causality_tracer_factory;   /* causality.c */
+ extern IActivationFactory *mouse_device_factory;   /* mouse.c */
+ extern IActivationFactory *ui_command_factory;   /* message_dialog.c */
