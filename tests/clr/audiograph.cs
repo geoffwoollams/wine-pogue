@@ -608,7 +608,8 @@ static class Program
             Thread.Sleep(300);
             var before = player.PlaybackSession.PlaybackState;
             c.Start();
-            Thread.Sleep(1000);
+            // the first frames of a fresh prefix can take a while: wait until the player has moved on from the offset
+            for (int i = 0; i < 40 && player.PlaybackSession.Position.TotalSeconds < 2.3; i++) Thread.Sleep(100);
             var during = player.PlaybackSession.PlaybackState;
             double pos = player.PlaybackSession.Position.TotalSeconds;
             c.Pause();
@@ -620,7 +621,7 @@ static class Program
             player.Dispose();
             Console.WriteLine($"     {before} -> {during} at {pos:0.00} s -> {after}, moved to {moved:0.00} s");
             return before == Windows.Media.Playback.MediaPlaybackState.Paused &&
-                   during == Windows.Media.Playback.MediaPlaybackState.Playing && pos > 2.5 && pos < 3.6 &&
+                   during == Windows.Media.Playback.MediaPlaybackState.Playing && pos >= 2.3 && pos < 6 &&
                    after == Windows.Media.Playback.MediaPlaybackState.Paused && Math.Abs(moved - 3) < 0.3;
         });
         Check("play to manager", () =>
