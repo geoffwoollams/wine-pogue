@@ -552,6 +552,77 @@ static class Program
                    !Windows.Media.FaceAnalysis.FaceTracker.IsBitmapPixelFormatSupported(Windows.Graphics.Imaging.BitmapPixelFormat.Bgra8) &&
                    faces.Count == 0 && tracked.Count == 0 && rejected && detector.MinDetectableFaceSize.Width == 60;
         });
+        // MediaTimelineController: a clock that runs at ClockRate, raises its events, loops or ends at its Duration,
+        // and that a MediaPlayer follows
+        Check("timeline controller", () =>
+        {
+            var c = new Windows.Media.MediaTimelineController();
+            int positions = 0, states = 0, ended = 0;
+            c.PositionChanged += (s, e) => Interlocked.Increment(ref positions);
+            c.StateChanged += (s, e) => Interlocked.Increment(ref states);
+            c.Ended += (s, e) => Interlocked.Increment(ref ended);
+            bool paused0 = c.State == Windows.Media.MediaTimelineControllerState.Paused && c.ClockRate == 1 && c.Duration == null;
+            c.ClockRate = 2;
+            c.Start();
+            Thread.Sleep(600);
+            double at = c.Position.TotalSeconds;
+            c.Pause();
+            double held = c.Position.TotalSeconds;
+            Thread.Sleep(200);
+            bool still = c.Position.TotalSeconds == held;
+            c.Position = TimeSpan.FromSeconds(10);
+            c.ClockRate = 1;
+            c.Duration = TimeSpan.FromSeconds(10.3);
+            c.Resume();
+            Thread.Sleep(800);
+            var endState = c.State;
+            double endPos = c.Position.TotalSeconds;
+            c.Position = TimeSpan.Zero;
+            c.Duration = TimeSpan.FromSeconds(0.3);
+            c.IsLoopingEnabled = true;
+            c.Start();
+            Thread.Sleep(800);
+            bool looping = c.State == Windows.Media.MediaTimelineControllerState.Running && c.Position.TotalSeconds < 0.31;
+            c.Pause();
+            var player = new Windows.Media.Playback.MediaPlayer();
+            player.TimelineController = c;
+            bool same = ReferenceEquals(player.TimelineController, c);
+            player.TimelineController = null;
+            player.Dispose();
+            Console.WriteLine($"     ran to {at:0.00} s at rate 2, held {still}, end {endState} at {endPos:0.00} s, ended {ended}, " +
+                              $"looping {looping}, {positions} position and {states} state events, player follows {same}");
+            return paused0 && at > 0.9 && at < 1.6 && still && endState == Windows.Media.MediaTimelineControllerState.Paused &&
+                   Math.Abs(endPos - 10.3) < 0.001 && ended == 1 && looping && positions > 3 && states >= 4 && same;
+        });
+        Check("timeline controller drives a player", () =>
+        {
+            if (!File.Exists("media/clip.mp4")) { Console.WriteLine("     no media/clip.mp4"); return true; }
+            var c = new Windows.Media.MediaTimelineController();
+            var player = new Windows.Media.Playback.MediaPlayer { AutoPlay = false, IsMuted = true };
+            var opened = new ManualResetEventSlim();
+            player.MediaOpened += (p, e) => opened.Set();
+            player.TimelineController = c;
+            player.TimelineControllerPositionOffset = TimeSpan.FromSeconds(2);
+            player.Source = Windows.Media.Core.MediaSource.CreateFromUri(new Uri(Path.GetFullPath("media/clip.mp4")));
+            opened.Wait(10000);
+            Thread.Sleep(300);
+            var before = player.PlaybackSession.PlaybackState;
+            c.Start();
+            Thread.Sleep(1000);
+            var during = player.PlaybackSession.PlaybackState;
+            double pos = player.PlaybackSession.Position.TotalSeconds;
+            c.Pause();
+            Thread.Sleep(300);
+            var after = player.PlaybackSession.PlaybackState;
+            c.Position = TimeSpan.FromSeconds(1);
+            Thread.Sleep(500);
+            double moved = player.PlaybackSession.Position.TotalSeconds;
+            player.Dispose();
+            Console.WriteLine($"     {before} -> {during} at {pos:0.00} s -> {after}, moved to {moved:0.00} s");
+            return before == Windows.Media.Playback.MediaPlaybackState.Paused &&
+                   during == Windows.Media.Playback.MediaPlaybackState.Playing && pos > 2.5 && pos < 3.6 &&
+                   after == Windows.Media.Playback.MediaPlaybackState.Paused && Math.Abs(moved - 3) < 0.3;
+        });
         Check("play to manager", () =>
         {
             var manager = Windows.Media.PlayTo.PlayToManager.GetForCurrentView();

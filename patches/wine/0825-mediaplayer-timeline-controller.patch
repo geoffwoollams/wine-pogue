@@ -1,0 +1,935 @@
+Subject: windows.media.playback.mediaplayer: MediaTimelineController runs and media players follow it
+
+MediaTimelineController was a generated property bag in twinapi.appcore whose Start, Resume and Pause
+returned E_NOTIMPL, and MediaPlayer.TimelineController always read null, so apps that drive playback
+or animations from a shared clock stopped at the first call. It is now a clock in the media player DLL:
+its position runs at ClockRate while it runs, PositionChanged is raised four times a second and
+StateChanged on every change, and with a Duration it starts over (IsLoopingEnabled) or stops there and
+raises Ended. Players given it as their TimelineController play, pause, seek and change rate with it,
+at its position plus their TimelineControllerPositionOffset, also when their source changes later.
+diff --git a/dlls/windows.media.playback.mediaplayer/timeline.c b/dlls/windows.media.playback.mediaplayer/timeline.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.media.playback.mediaplayer/timeline.c
+@@ -0,0 +1,590 @@
++/* Windows.Media.MediaTimelineController
++ *
++ * Copyright 2026 wine-pogue
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* A clock apps start, pause, move and speed up, and that media players follow (MediaPlayer.TimelineController):
++ * its position runs at ClockRate while it is running, PositionChanged is raised four times a second, and with a
++ * Duration it either starts over (IsLoopingEnabled) or stops there and raises Ended. Players following it play,
++ * pause, seek and change rate with it, each at the controller's position plus its TimelineControllerPositionOffset. */
++
++#include "private.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(mediaplayer);
++
++typedef const void *const *vtbl_t;
++
++static const GUID IID_IMediaTimelineController_ = {0x8ed361f3,0x0b78,0x4360,{0xbf,0x71,0x0c,0x84,0x19,0x99,0xea,0x1b}};
++static const GUID IID_IMediaTimelineController2_ = {0xef74ea38,0x9e72,0x4df9,{0x83,0x55,0x6e,0x90,0xc8,0x1b,0xba,0xdd}};
++
++enum { TIMELINE_PAUSED, TIMELINE_RUNNING, TIMELINE_STALLED, TIMELINE_ERROR };
++enum { EV_POSITION, EV_STATE, EV_FAILED, EV_ENDED, EV_TIMELINE_COUNT };
++
++#define TICK_MS 250
++
++struct timeline
++{
++    vtbl_t vtbl;     /* IMediaTimelineController */
++    vtbl_t vtbl2;    /* IMediaTimelineController2 */
++    LONG ref;
++
++    CRITICAL_SECTION cs;
++    INT32 state;
++    DOUBLE rate;
++    INT64 base;               /* the position when the clock last started or was moved */
++    LARGE_INTEGER started;    /* when it last started, while running */
++    BOOL has_duration;
++    INT64 duration;
++    boolean looping;
++    PTP_TIMER timer;
++    struct media_player **players;   /* not references: a player leaves before it goes */
++    UINT32 player_count, player_capacity;
++
++    struct event_list events[EV_TIMELINE_COUNT];
++};
++
++static const void *const timeline_vtbl[];
++static const void *const timeline2_vtbl[];
++
++static struct timeline *impl_from( void *iface ) { return CONTAINING_RECORD( iface, struct timeline, vtbl ); }
++static struct timeline *impl_from2( void *iface ) { return CONTAINING_RECORD( iface, struct timeline, vtbl2 ); }
++
++static INT64 now_position( struct timeline *impl )
++{
++    LARGE_INTEGER now, freq;
++
++    if (impl->state != TIMELINE_RUNNING) return impl->base;
++    QueryPerformanceCounter( &now );
++    QueryPerformanceFrequency( &freq );
++    return impl->base + (INT64)((DOUBLE)(now.QuadPart - impl->started.QuadPart) * 10000000.0 / freq.QuadPart * impl->rate);
++}
++
++/* tells the players what the clock does; cs held */
++static void follow( struct timeline *impl, BOOL seek )
++{
++    INT64 position = now_position( impl );
++    UINT32 i;
++
++    for (i = 0; i < impl->player_count; i++)
++        media_player_follow_timeline( impl->players[i], impl->state == TIMELINE_RUNNING, seek ? position : -1, impl->rate );
++}
++
++static void arm( struct timeline *impl )
++{
++    FILETIME due;
++    ULARGE_INTEGER t;
++
++    t.QuadPart = (ULONGLONG)(-(LONGLONG)TICK_MS * 10000);
++    due.dwLowDateTime = t.LowPart;
++    due.dwHighDateTime = t.HighPart;
++    SetThreadpoolTimer( impl->timer, impl->state == TIMELINE_RUNNING ? &due : NULL, TICK_MS, 10 );
++}
++
++static BOOL try_addref( struct timeline *impl )
++{
++    LONG ref = impl->ref;
++    while (ref)
++    {
++        LONG prev = InterlockedCompareExchange( &impl->ref, ref + 1, ref );
++        if (prev == ref) return TRUE;
++        ref = prev;
++    }
++    return FALSE;
++}
++
++static ULONG WINAPI timeline_Release( void *iface );
++
++static void CALLBACK timeline_tick( PTP_CALLBACK_INSTANCE instance, void *context, PTP_TIMER timer )
++{
++    struct timeline *impl = context;
++    BOOL ended = FALSE, running;
++    INT64 position;
++
++    if (!try_addref( impl )) return;
++    EnterCriticalSection( &impl->cs );
++    running = impl->state == TIMELINE_RUNNING;
++    position = now_position( impl );
++    if (running && impl->has_duration && impl->rate > 0 && position >= impl->duration)
++    {
++        if (impl->looping && impl->duration > 0)
++        {
++            impl->base = position % impl->duration;
++            QueryPerformanceCounter( &impl->started );
++            follow( impl, TRUE );
++        }
++        else
++        {
++            impl->base = impl->duration;
++            impl->state = TIMELINE_PAUSED;
++            arm( impl );
++            follow( impl, FALSE );
++            ended = TRUE;
++        }
++    }
++    else if (running && impl->has_duration && impl->rate < 0 && position <= 0)
++    {
++        impl->base = 0;
++        impl->state = TIMELINE_PAUSED;
++        arm( impl );
++        follow( impl, FALSE );
++        ended = TRUE;
++    }
++    LeaveCriticalSection( &impl->cs );
++
++    if (running) event_list_invoke( &impl->events[EV_POSITION], &impl->vtbl, NULL );
++    if (ended)
++    {
++        event_list_invoke( &impl->events[EV_STATE], &impl->vtbl, NULL );
++        event_list_invoke( &impl->events[EV_ENDED], &impl->vtbl, NULL );
++    }
++    timeline_Release( &impl->vtbl );
++}
++
++static HRESULT WINAPI timeline_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    struct timeline *impl = impl_from( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IMediaTimelineController_ ))
++        *out = &impl->vtbl;
++    else if (IsEqualGUID( iid, &IID_IMediaTimelineController2_ ))
++        *out = &impl->vtbl2;
++    else
++    {
++        *out = NULL;
++        FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        return E_NOINTERFACE;
++    }
++    InterlockedIncrement( &impl->ref );
++    return S_OK;
++}
++
++static ULONG WINAPI timeline_AddRef( void *iface )
++{
++    return InterlockedIncrement( &impl_from( iface )->ref );
++}
++
++static void CALLBACK timeline_free( PTP_CALLBACK_INSTANCE instance, void *context )
++{
++    struct timeline *impl = context;
++    UINT32 i;
++
++    WaitForThreadpoolTimerCallbacks( impl->timer, TRUE );
++    CloseThreadpoolTimer( impl->timer );
++    for (i = 0; i < ARRAY_SIZE(impl->events); i++) event_list_clear( &impl->events[i] );
++    free( impl->players );
++    impl->cs.DebugInfo->Spare[0] = 0;
++    DeleteCriticalSection( &impl->cs );
++    free( impl );
++}
++
++static ULONG WINAPI timeline_Release( void *iface )
++{
++    struct timeline *impl = impl_from( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    TRACE( "iface %p, ref %lu.\n", iface, ref );
++    if (!ref)
++    {
++        /* freed on another thread, after a tick that may be running (maybe the one releasing it) */
++        SetThreadpoolTimer( impl->timer, NULL, 0, 0 );
++        if (!TrySubmitThreadpoolCallback( timeline_free, impl, NULL )) timeline_free( NULL, impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI timeline_GetIids( void *iface, ULONG *count, IID **iids )
++{
++    *count = 0;
++    *iids = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI timeline_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    static const WCHAR class_name[] = L"Windows.Media.MediaTimelineController";
++    return WindowsCreateString( class_name, wcslen( class_name ), name );
++}
++
++static HRESULT WINAPI timeline_GetTrustLevel( void *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++/* Start runs the clock from zero, Resume from where it is */
++static HRESULT set_running( struct timeline *impl, BOOL running, BOOL from_start )
++{
++    INT32 state = running ? TIMELINE_RUNNING : TIMELINE_PAUSED;
++    BOOL changed;
++
++    EnterCriticalSection( &impl->cs );
++    impl->base = from_start ? 0 : now_position( impl );
++    changed = impl->state != state;
++    impl->state = state;
++    QueryPerformanceCounter( &impl->started );
++    arm( impl );
++    follow( impl, from_start );
++    LeaveCriticalSection( &impl->cs );
++    if (changed) event_list_invoke( &impl->events[EV_STATE], &impl->vtbl, NULL );
++    return S_OK;
++}
++
++static HRESULT WINAPI timeline_Start( void *iface )
++{
++    TRACE( "iface %p.\n", iface );
++    return set_running( impl_from( iface ), TRUE, TRUE );
++}
++
++static HRESULT WINAPI timeline_Resume( void *iface )
++{
++    TRACE( "iface %p.\n", iface );
++    return set_running( impl_from( iface ), TRUE, FALSE );
++}
++
++static HRESULT WINAPI timeline_Pause( void *iface )
++{
++    TRACE( "iface %p.\n", iface );
++    return set_running( impl_from( iface ), FALSE, FALSE );
++}
++
++static HRESULT WINAPI timeline_get_Position( void *iface, TimeSpan *value )
++{
++    struct timeline *impl = impl_from( iface );
++
++    if (!value) return E_POINTER;
++    EnterCriticalSection( &impl->cs );
++    value->Duration = now_position( impl );
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI timeline_put_Position( void *iface, TimeSpan value )
++{
++    struct timeline *impl = impl_from( iface );
++
++    TRACE( "iface %p, value %I64d.\n", iface, value.Duration );
++
++    EnterCriticalSection( &impl->cs );
++    impl->base = value.Duration;
++    QueryPerformanceCounter( &impl->started );
++    follow( impl, TRUE );
++    LeaveCriticalSection( &impl->cs );
++    event_list_invoke( &impl->events[EV_POSITION], &impl->vtbl, NULL );
++    return S_OK;
++}
++
++static HRESULT WINAPI timeline_get_ClockRate( void *iface, DOUBLE *value )
++{
++    struct timeline *impl = impl_from( iface );
++
++    if (!value) return E_POINTER;
++    EnterCriticalSection( &impl->cs );
++    *value = impl->rate;
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI timeline_put_ClockRate( void *iface, DOUBLE value )
++{
++    struct timeline *impl = impl_from( iface );
++
++    TRACE( "iface %p, value %f.\n", iface, value );
++
++    EnterCriticalSection( &impl->cs );
++    impl->base = now_position( impl );
++    QueryPerformanceCounter( &impl->started );
++    impl->rate = value;
++    follow( impl, FALSE );
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI timeline_get_State( void *iface, INT32 *value )
++{
++    struct timeline *impl = impl_from( iface );
++
++    if (!value) return E_POINTER;
++    EnterCriticalSection( &impl->cs );
++    *value = impl->state;
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI timeline_add_PositionChanged( void *iface, void *handler, EventRegistrationToken *token )
++{
++    return event_list_add( &impl_from( iface )->events[EV_POSITION], handler, token );
++}
++
++static HRESULT WINAPI timeline_remove_PositionChanged( void *iface, EventRegistrationToken token )
++{
++    return event_list_remove( &impl_from( iface )->events[EV_POSITION], token );
++}
++
++static HRESULT WINAPI timeline_add_StateChanged( void *iface, void *handler, EventRegistrationToken *token )
++{
++    return event_list_add( &impl_from( iface )->events[EV_STATE], handler, token );
++}
++
++static HRESULT WINAPI timeline_remove_StateChanged( void *iface, EventRegistrationToken token )
++{
++    return event_list_remove( &impl_from( iface )->events[EV_STATE], token );
++}
++
++static const void *const timeline_vtbl[] =
++{
++    timeline_QueryInterface,
++    timeline_AddRef,
++    timeline_Release,
++    timeline_GetIids,
++    timeline_GetRuntimeClassName,
++    timeline_GetTrustLevel,
++    timeline_Start,
++    timeline_Resume,
++    timeline_Pause,
++    timeline_get_Position,
++    timeline_put_Position,
++    timeline_get_ClockRate,
++    timeline_put_ClockRate,
++    timeline_get_State,
++    timeline_add_PositionChanged,
++    timeline_remove_PositionChanged,
++    timeline_add_StateChanged,
++    timeline_remove_StateChanged,
++};
++
++static HRESULT WINAPI timeline2_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    return timeline_QueryInterface( &impl_from2( iface )->vtbl, iid, out );
++}
++
++static ULONG WINAPI timeline2_AddRef( void *iface )
++{
++    return timeline_AddRef( &impl_from2( iface )->vtbl );
++}
++
++static ULONG WINAPI timeline2_Release( void *iface )
++{
++    return timeline_Release( &impl_from2( iface )->vtbl );
++}
++
++static HRESULT WINAPI timeline2_get_Duration( void *iface, IReference_TimeSpan **value )
++{
++    struct timeline *impl = impl_from2( iface );
++    BOOL has;
++    INT64 duration;
++
++    if (!value) return E_POINTER;
++    EnterCriticalSection( &impl->cs );
++    has = impl->has_duration;
++    duration = impl->duration;
++    LeaveCriticalSection( &impl->cs );
++    if (!has)
++    {
++        *value = NULL;
++        return S_OK;
++    }
++    return create_reference_timespan( duration, value );
++}
++
++static HRESULT WINAPI timeline2_put_Duration( void *iface, IReference_TimeSpan *value )
++{
++    struct timeline *impl = impl_from2( iface );
++    TimeSpan span = {0};
++    HRESULT hr;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    if (value && FAILED(hr = IReference_TimeSpan_get_Value( value, &span ))) return hr;
++    EnterCriticalSection( &impl->cs );
++    impl->has_duration = value != NULL;
++    impl->duration = span.Duration;
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI timeline2_get_IsLoopingEnabled( void *iface, boolean *value )
++{
++    if (!value) return E_POINTER;
++    *value = impl_from2( iface )->looping;
++    return S_OK;
++}
++
++static HRESULT WINAPI timeline2_put_IsLoopingEnabled( void *iface, boolean value )
++{
++    impl_from2( iface )->looping = value;
++    return S_OK;
++}
++
++/* Failed: raised when a player can't follow; ours always can */
++static HRESULT WINAPI timeline2_add_Failed( void *iface, void *handler, EventRegistrationToken *token )
++{
++    return event_list_add( &impl_from2( iface )->events[EV_FAILED], handler, token );
++}
++
++static HRESULT WINAPI timeline2_remove_Failed( void *iface, EventRegistrationToken token )
++{
++    return event_list_remove( &impl_from2( iface )->events[EV_FAILED], token );
++}
++
++static HRESULT WINAPI timeline2_add_Ended( void *iface, void *handler, EventRegistrationToken *token )
++{
++    return event_list_add( &impl_from2( iface )->events[EV_ENDED], handler, token );
++}
++
++static HRESULT WINAPI timeline2_remove_Ended( void *iface, EventRegistrationToken token )
++{
++    return event_list_remove( &impl_from2( iface )->events[EV_ENDED], token );
++}
++
++static const void *const timeline2_vtbl[] =
++{
++    timeline2_QueryInterface,
++    timeline2_AddRef,
++    timeline2_Release,
++    timeline_GetIids,
++    timeline_GetRuntimeClassName,
++    timeline_GetTrustLevel,
++    timeline2_get_Duration,
++    timeline2_put_Duration,
++    timeline2_get_IsLoopingEnabled,
++    timeline2_put_IsLoopingEnabled,
++    timeline2_add_Failed,
++    timeline2_remove_Failed,
++    timeline2_add_Ended,
++    timeline2_remove_Ended,
++};
++
++/* our controller behind an app's IInspectable, or NULL; not a reference */
++static struct timeline *timeline_from_object( IInspectable *object )
++{
++    void *iface;
++    struct timeline *impl;
++
++    if (!object || FAILED(IInspectable_QueryInterface( object, &IID_IMediaTimelineController_, &iface ))) return NULL;
++    impl = *(vtbl_t *)iface == timeline_vtbl ? impl_from( iface ) : NULL;
++    IUnknown_Release( (IUnknown *)iface );
++    return impl;
++}
++
++/* a player follows the controller from now on; the player keeps a reference to it */
++HRESULT timeline_attach( IInspectable *object, struct media_player *player )
++{
++    struct timeline *impl = timeline_from_object( object );
++    struct media_player **players;
++
++    if (!impl) return E_INVALIDARG;
++    EnterCriticalSection( &impl->cs );
++    if (impl->player_count == impl->player_capacity)
++    {
++        UINT32 capacity = max( 4, impl->player_capacity * 2 );
++        if (!(players = realloc( impl->players, capacity * sizeof(*players) )))
++        {
++            LeaveCriticalSection( &impl->cs );
++            return E_OUTOFMEMORY;
++        }
++        impl->players = players;
++        impl->player_capacity = capacity;
++    }
++    impl->players[impl->player_count++] = player;
++    media_player_follow_timeline( player, impl->state == TIMELINE_RUNNING, now_position( impl ), impl->rate );
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++void timeline_detach( IInspectable *object, struct media_player *player )
++{
++    struct timeline *impl = timeline_from_object( object );
++    UINT32 i;
++
++    if (!impl) return;
++    EnterCriticalSection( &impl->cs );
++    for (i = 0; i < impl->player_count; i++)
++    {
++        if (impl->players[i] != player) continue;
++        memmove( impl->players + i, impl->players + i + 1, (impl->player_count - i - 1) * sizeof(*impl->players) );
++        impl->player_count--;
++        break;
++    }
++    LeaveCriticalSection( &impl->cs );
++}
++
++/* a player following the controller has a new source: it plays or waits as the controller does */
++void timeline_sync( IInspectable *object, struct media_player *player )
++{
++    struct timeline *impl = timeline_from_object( object );
++
++    if (!impl) return;
++    EnterCriticalSection( &impl->cs );
++    media_player_follow_timeline( player, impl->state == TIMELINE_RUNNING, now_position( impl ), impl->rate );
++    LeaveCriticalSection( &impl->cs );
++}
++
++static HRESULT WINAPI factory_QueryInterface( IActivationFactory *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IActivationFactory ))
++    {
++        *out = iface;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++static ULONG WINAPI factory_AddRef( IActivationFactory *iface ) { return 2; }
++static ULONG WINAPI factory_Release( IActivationFactory *iface ) { return 1; }
++static HRESULT WINAPI factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name ) { return E_NOTIMPL; }
++static HRESULT WINAPI factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI factory_ActivateInstance( IActivationFactory *iface, IInspectable **instance )
++{
++    struct timeline *impl;
++    UINT32 i;
++
++    TRACE( "iface %p, instance %p.\n", iface, instance );
++
++    *instance = NULL;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    if (!(impl->timer = CreateThreadpoolTimer( timeline_tick, impl, NULL )))
++    {
++        free( impl );
++        return HRESULT_FROM_WIN32( GetLastError() );
++    }
++    impl->vtbl = timeline_vtbl;
++    impl->vtbl2 = timeline2_vtbl;
++    impl->ref = 1;
++    impl->rate = 1.0;
++    impl->state = TIMELINE_PAUSED;
++    InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
++    impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": timeline.cs");
++    for (i = 0; i < ARRAY_SIZE(impl->events); i++) event_list_init( &impl->events[i] );
++    *instance = (IInspectable *)&impl->vtbl;
++    return S_OK;
++}
++
++static const IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface, factory_AddRef, factory_Release, factory_GetIids,
++    factory_GetRuntimeClassName, factory_GetTrustLevel, factory_ActivateInstance,
++};
++static IActivationFactory factory = { &factory_vtbl };
++IActivationFactory *timeline_controller_factory = &factory;
+diff --git a/dlls/windows.media.playback.mediaplayer/main.c b/dlls/windows.media.playback.mediaplayer/main.c
+--- a/dlls/windows.media.playback.mediaplayer/main.c
++++ b/dlls/windows.media.playback.mediaplayer/main.c
+@@ -127,6 +127,12 @@
+ 
+     if (!ref)
+     {
++        if (impl->timeline)
++        {
++            timeline_detach( impl->timeline, impl );
++            IInspectable_Release( impl->timeline );
++            impl->timeline = NULL;
++        }
+         detach_source( impl );
+         /* the playback thread frees the player as it ends, so a handler running on it can't deadlock this */
+         EnterCriticalSection( &impl->cs );
+@@ -194,6 +200,7 @@
+     struct playback_item *item = NULL, *old_item;
+     struct media_source *media = NULL, *old_media;
+     IMediaPlaybackSource *old_source;
++    IInspectable *timeline;
+ 
+     if (source)
+     {
+@@ -230,8 +237,16 @@
+     impl->want_play = source && impl->autoplay;
+     impl->open_pending = TRUE;
+     wake_thread( impl );
++    if ((timeline = impl->timeline)) IInspectable_AddRef( timeline );
+     LeaveCriticalSection( &impl->cs );
+ 
++    /* with a TimelineController, the new source plays or waits as the controller does, at its position */
++    if (timeline)
++    {
++        if (source) timeline_sync( timeline, impl );
++        IInspectable_Release( timeline );
++    }
++
+     if (old_list)
+     {
+         EnterCriticalSection( &old_list->cs );
+@@ -854,6 +869,66 @@
+     return S_OK;
+ }
+ 
++/* what a TimelineController does, the player does too (timeline.c calls this with the controller's lock held);
++ * position -1: no seek */
++void media_player_follow_timeline( struct media_player *impl, BOOL running, INT64 position, DOUBLE rate )
++{
++    EnterCriticalSection( &impl->cs );
++    if (rate > 0 && impl->rate != rate)
++    {
++        impl->rate = rate;
++        impl->rate_changed = TRUE;
++    }
++    if (impl->source)
++    {
++        if (position >= 0)
++        {
++            impl->seek_to = max( 0, position + impl->timeline_offset );
++            impl->ended = FALSE;
++        }
++        impl->want_play = running;
++        wake_thread( impl );
++    }
++    LeaveCriticalSection( &impl->cs );
++}
++
++static HRESULT WINAPI media_player3_get_TimelineController( IMediaPlayer3 *iface, IInspectable **value )
++{
++    struct media_player *impl = impl_from_IMediaPlayer3( iface );
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++    EnterCriticalSection( &impl->cs );
++    if ((*value = impl->timeline)) IInspectable_AddRef( *value );
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
++static HRESULT WINAPI media_player3_put_TimelineController( IMediaPlayer3 *iface, IInspectable *value )
++{
++    struct media_player *impl = impl_from_IMediaPlayer3( iface );
++    IInspectable *old;
++    HRESULT hr;
++
++    TRACE( "iface %p, value %p.\n", iface, value );
++
++    EnterCriticalSection( &impl->cs );
++    old = impl->timeline;
++    impl->timeline = NULL;
++    LeaveCriticalSection( &impl->cs );
++    if (old)
++    {
++        timeline_detach( old, impl );
++        IInspectable_Release( old );
++    }
++    if (!value) return S_OK;
++    if (FAILED(hr = timeline_attach( value, impl ))) return hr;
++    IInspectable_AddRef( value );
++    EnterCriticalSection( &impl->cs );
++    impl->timeline = value;
++    LeaveCriticalSection( &impl->cs );
++    return S_OK;
++}
++
+ static HRESULT WINAPI media_player3_get_TimelineControllerPositionOffset( IMediaPlayer3 *iface, TimeSpan *value )
+ {
+     TRACE( "iface %p.\n", iface );
+@@ -910,8 +985,8 @@
+     media_player3_get_CommandManager,
+     media_player3_get_null,     /* AudioDevice */
+     media_player3_put_object,
+-    media_player3_get_null,     /* TimelineController */
+-    media_player3_put_object,
++    media_player3_get_TimelineController,
++    media_player3_put_TimelineController,
+     media_player3_get_TimelineControllerPositionOffset,
+     media_player3_put_TimelineControllerPositionOffset,
+     media_player3_get_PlaybackSession,
+@@ -1898,6 +1973,8 @@
+         IActivationFactory_QueryInterface( playback_marker_factory, &IID_IActivationFactory, (void **)factory );
+     else if (!wcscmp( buffer, L"Windows.Media.Core.MediaBinder" ))
+         IActivationFactory_QueryInterface( media_binder_factory, &IID_IActivationFactory, (void **)factory );
++    else if (!wcscmp( buffer, L"Windows.Media.MediaTimelineController" ))
++        IActivationFactory_QueryInterface( timeline_controller_factory, &IID_IActivationFactory, (void **)factory );
+     else if (!wcscmp( buffer, L"Windows.Media.Core.MediaStreamSource" ))
+         IActivationFactory_QueryInterface( stream_source_factory, &IID_IActivationFactory, (void **)factory );
+ 
+diff --git a/dlls/windows.media.playback.mediaplayer/private.h b/dlls/windows.media.playback.mediaplayer/private.h
+--- a/dlls/windows.media.playback.mediaplayer/private.h
++++ b/dlls/windows.media.playback.mediaplayer/private.h
+@@ -333,6 +333,7 @@
+     MediaPlayerAudioDeviceType device_type;
+     Rect source_rect;
+     INT64 timeline_offset;
++    IInspectable *timeline;     /* TimelineController (timeline.c), a reference; NULL: none */
+ 
+     /* what plays: the app's object, and ours behind it */
+     IMediaPlaybackSource *source;
+@@ -423,6 +424,11 @@
+ 
+ /* small helpers */
+ HRESULT create_reference_timespan( INT64 value, IReference_TimeSpan **out );
++extern IActivationFactory *timeline_controller_factory;   /* timeline.c */
++HRESULT timeline_attach( IInspectable *object, struct media_player *player );
++void timeline_detach( IInspectable *object, struct media_player *player );
++void timeline_sync( IInspectable *object, struct media_player *player );
++void media_player_follow_timeline( struct media_player *player, BOOL running, INT64 position, DOUBLE rate );
+ WCHAR *wcsdup_hstring( HSTRING str );
+ 
+ #endif
+diff --git a/dlls/windows.media.playback.mediaplayer/Makefile.in b/dlls/windows.media.playback.mediaplayer/Makefile.in
+--- a/dlls/windows.media.playback.mediaplayer/Makefile.in
++++ b/dlls/windows.media.playback.mediaplayer/Makefile.in
+@@ -18,5 +18,6 @@
+ 	surface.c \
+ 	timed.c \
+ 	timedtext.c \
++	timeline.c \
+ 	tracks.c \
+ 	video.c
+diff --git a/dlls/windows.media.playback.mediaplayer/classes.idl b/dlls/windows.media.playback.mediaplayer/classes.idl
+--- a/dlls/windows.media.playback.mediaplayer/classes.idl
++++ b/dlls/windows.media.playback.mediaplayer/classes.idl
+@@ -48,6 +48,14 @@
+     }
+ }
+ 
++namespace Windows.Media {
++    [activatable(Windows.Foundation.UniversalApiContract, 1.0), contract(Windows.Foundation.UniversalApiContract, 1.0)]
++    runtimeclass MediaTimelineController
++    {
++        [default] interface IInspectable;
++    }
++}
++
+ namespace Windows.Media.Streaming.Adaptive {
+     [activatable(Windows.Foundation.UniversalApiContract, 1.0), contract(Windows.Foundation.UniversalApiContract, 1.0)]
+     runtimeclass AdaptiveMediaSource
+diff --git a/dlls/twinapi.appcore/classes.idl b/dlls/twinapi.appcore/classes.idl
+--- a/dlls/twinapi.appcore/classes.idl
++++ b/dlls/twinapi.appcore/classes.idl
+@@ -2136,14 +2136,6 @@
+     }
+ }
+ 
+-namespace Windows.Media {
+-    [activatable(Windows.Foundation.UniversalApiContract, 1.0), contract(Windows.Foundation.UniversalApiContract, 1.0)]
+-    runtimeclass MediaTimelineController
+-    {
+-        [default] interface IInspectable;
+-    }
+-}
+-
+ namespace Windows.Media.PlayTo {
+     [activatable(Windows.Foundation.UniversalApiContract, 1.0), contract(Windows.Foundation.UniversalApiContract, 1.0)]
+     runtimeclass PlayToReceiver
+diff --git a/dlls/twinapi.appcore/objects_gen.c b/dlls/twinapi.appcore/objects_gen.c
+--- a/dlls/twinapi.appcore/objects_gen.c
++++ b/dlls/twinapi.appcore/objects_gen.c
+@@ -1229,8 +1229,6 @@
+ static const GUID IID_IVideoTransformEffectDefinition = {0x9664bb6a,0x1ea6,0x4aa6,{0x80,0x74,0xab,0xe8,0x85,0x1e,0xca,0xe2}};
+ static const GUID IID_IVideoTransformEffectDefinition2 = {0xf0a8089f,0x66c8,0x4694,{0x9f,0xd9,0x11,0x36,0xab,0xf7,0x44,0x4a}};
+ static const GUID IID_IVideoTransformSphericalProjection = {0xcf4401f0,0x9bf2,0x4c39,{0x9f,0x41,0xe0,0x22,0x51,0x4a,0x84,0x68}};
+-static const GUID IID_IMediaTimelineController = {0x8ed361f3,0x0b78,0x4360,{0xbf,0x71,0x0c,0x84,0x19,0x99,0xea,0x1b}};
+-static const GUID IID_IMediaTimelineController2 = {0xef74ea38,0x9e72,0x4df9,{0x83,0x55,0x6e,0x90,0xc8,0x1b,0xba,0xdd}};
+ static const GUID IID_IPlayToReceiver = {0xac15cf47,0xa162,0x4aa6,{0xaf,0x1b,0x3a,0xa3,0x5f,0x3b,0x90,0x69}};
+ static const GUID IID_IMediaBreak = {0x714be270,0x0def,0x4ebc,{0xa4,0x89,0x6b,0x34,0x93,0x0e,0x15,0x58}};
+ static const GUID IID_IMediaBreakFactory = {0x4516e002,0x18e0,0x4079,{0x8b,0x5f,0xd3,0x34,0x95,0xc1,0x5d,0x2e}};
+@@ -13464,60 +13462,6 @@
+ 
+ GEN_PUT_VAL( gen_Windows_Media_Effects_VideoTransformSphericalProjection_IVideoTransformSphericalProjection_put_ViewOrientation, 4, gen_Quaternion )
+ 
+-static const struct gen_class gen_Windows_Media_MediaTimelineController_class;
+-
+-static HRESULT WINAPI gen_Windows_Media_MediaTimelineController_IMediaTimelineController_Start( void *iface )
+-{
+-    FIXME( "iface %p stub!\n", iface );
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI gen_Windows_Media_MediaTimelineController_IMediaTimelineController_Resume( void *iface )
+-{
+-    FIXME( "iface %p stub!\n", iface );
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI gen_Windows_Media_MediaTimelineController_IMediaTimelineController_Pause( void *iface )
+-{
+-    FIXME( "iface %p stub!\n", iface );
+-    return E_NOTIMPL;
+-}
+-
+-GEN_GET_VAL( gen_Windows_Media_MediaTimelineController_IMediaTimelineController_get_Position, 0, gen_TimeSpan )
+-
+-GEN_PUT_VAL( gen_Windows_Media_MediaTimelineController_IMediaTimelineController_put_Position, 0, gen_TimeSpan )
+-
+-GEN_GET_VAL( gen_Windows_Media_MediaTimelineController_IMediaTimelineController_get_ClockRate, 1, DOUBLE )
+-
+-GEN_PUT_VAL( gen_Windows_Media_MediaTimelineController_IMediaTimelineController_put_ClockRate, 1, DOUBLE )
+-
+-GEN_GET_VAL( gen_Windows_Media_MediaTimelineController_IMediaTimelineController_get_State, 2, INT32 )
+-
+-GEN_ADD( gen_Windows_Media_MediaTimelineController_IMediaTimelineController_add_PositionChanged, 3 )
+-
+-GEN_REMOVE( gen_Windows_Media_MediaTimelineController_IMediaTimelineController_remove_PositionChanged, 3 )
+-
+-GEN_ADD( gen_Windows_Media_MediaTimelineController_IMediaTimelineController_add_StateChanged, 4 )
+-
+-GEN_REMOVE( gen_Windows_Media_MediaTimelineController_IMediaTimelineController_remove_StateChanged, 4 )
+-
+-GEN_GET_OBJ( gen_Windows_Media_MediaTimelineController_IMediaTimelineController2_get_Duration, 5 )
+-
+-GEN_PUT_OBJ( gen_Windows_Media_MediaTimelineController_IMediaTimelineController2_put_Duration, 5 )
+-
+-GEN_GET_VAL( gen_Windows_Media_MediaTimelineController_IMediaTimelineController2_get_IsLoopingEnabled, 6, boolean )
+-
+-GEN_PUT_VAL( gen_Windows_Media_MediaTimelineController_IMediaTimelineController2_put_IsLoopingEnabled, 6, boolean )
+-
+-GEN_ADD( gen_Windows_Media_MediaTimelineController_IMediaTimelineController2_add_Failed, 7 )
+-
+-GEN_REMOVE( gen_Windows_Media_MediaTimelineController_IMediaTimelineController2_remove_Failed, 7 )
+-
+-GEN_ADD( gen_Windows_Media_MediaTimelineController_IMediaTimelineController2_add_Ended, 8 )
+-
+-GEN_REMOVE( gen_Windows_Media_MediaTimelineController_IMediaTimelineController2_remove_Ended, 8 )
+-
+ static const struct gen_class gen_Windows_Media_PlayTo_PlayToReceiver_class;
+ 
+ GEN_ADD( gen_Windows_Media_PlayTo_PlayToReceiver_IPlayToReceiver_add_PlayRequested, 0 )
+@@ -27355,36 +27299,6 @@
+     (void *)gen_Windows_Media_Effects_VideoTransformSphericalProjection_IVideoTransformSphericalProjection_put_ViewOrientation
+ };
+ 
+-static void *gen_Windows_Media_MediaTimelineController_IMediaTimelineController_vtbl[] =
+-{
+-    GEN_IINSPECTABLE,
+-    (void *)gen_Windows_Media_MediaTimelineController_IMediaTimelineController_Start,
+-    (void *)gen_Windows_Media_MediaTimelineController_IMediaTimelineController_Resume,
+-    (void *)gen_Windows_Media_MediaTimelineController_IMediaTimelineController_Pause,
+-    (void *)gen_Windows_Media_MediaTimelineController_IMediaTimelineController_get_Position,
+-    (void *)gen_Windows_Media_MediaTimelineController_IMediaTimelineController_put_Position,
+-    (void *)gen_Windows_Media_MediaTimelineController_IMediaTimelineController_get_ClockRate,
+-    (void *)gen_Windows_Media_MediaTimelineController_IMediaTimelineController_put_ClockRate,
+-    (void *)gen_Windows_Media_MediaTimelineController_IMediaTimelineController_get_State,
+-    (void *)gen_Windows_Media_MediaTimelineController_IMediaTimelineController_add_PositionChanged,
+-    (void *)gen_Windows_Media_MediaTimelineController_IMediaTimelineController_remove_PositionChanged,
+-    (void *)gen_Windows_Media_MediaTimelineController_IMediaTimelineController_add_StateChanged,
+-    (void *)gen_Windows_Media_MediaTimelineController_IMediaTimelineController_remove_StateChanged
+-};
+-
+-static void *gen_Windows_Media_MediaTimelineController_IMediaTimelineController2_vtbl[] =
+-{
+-    GEN_IINSPECTABLE,
+-    (void *)gen_Windows_Media_MediaTimelineController_IMediaTimelineController2_get_Duration,
+-    (void *)gen_Windows_Media_MediaTimelineController_IMediaTimelineController2_put_Duration,
+-    (void *)gen_Windows_Media_MediaTimelineController_IMediaTimelineController2_get_IsLoopingEnabled,
+-    (void *)gen_Windows_Media_MediaTimelineController_IMediaTimelineController2_put_IsLoopingEnabled,
+-    (void *)gen_Windows_Media_MediaTimelineController_IMediaTimelineController2_add_Failed,
+-    (void *)gen_Windows_Media_MediaTimelineController_IMediaTimelineController2_remove_Failed,
+-    (void *)gen_Windows_Media_MediaTimelineController_IMediaTimelineController2_add_Ended,
+-    (void *)gen_Windows_Media_MediaTimelineController_IMediaTimelineController2_remove_Ended
+-};
+-
+ static void *gen_Windows_Media_PlayTo_PlayToReceiver_IPlayToReceiver_vtbl[] =
+ {
+     GEN_IINSPECTABLE,
+@@ -35239,15 +35153,6 @@
+ static const struct gen_class gen_Windows_Media_Effects_VideoTransformSphericalProjection_class =
+     { L"Windows.Media.Effects.VideoTransformSphericalProjection", 1, gen_Windows_Media_Effects_VideoTransformSphericalProjection_ifaces, 5, gen_Windows_Media_Effects_VideoTransformSphericalProjection_kinds, 0, NULL, FALSE, 0, NULL };
+ 
+-static const struct gen_class_iface gen_Windows_Media_MediaTimelineController_ifaces[] =
+-{
+-    { &IID_IMediaTimelineController, gen_Windows_Media_MediaTimelineController_IMediaTimelineController_vtbl },
+-    { &IID_IMediaTimelineController2, gen_Windows_Media_MediaTimelineController_IMediaTimelineController2_vtbl },
+-};
+-static const BYTE gen_Windows_Media_MediaTimelineController_kinds[] = { GEN_VAL, GEN_VAL, GEN_VAL, GEN_EVENT, GEN_EVENT, GEN_OBJ, GEN_VAL, GEN_EVENT, GEN_EVENT };
+-static const struct gen_class gen_Windows_Media_MediaTimelineController_class =
+-    { L"Windows.Media.MediaTimelineController", 2, gen_Windows_Media_MediaTimelineController_ifaces, 9, gen_Windows_Media_MediaTimelineController_kinds, 0, NULL, TRUE, 0, NULL };
+-
+ static const struct gen_class_iface gen_Windows_Media_PlayTo_PlayToReceiver_ifaces[] =
+ {
+     { &IID_IPlayToReceiver, gen_Windows_Media_PlayTo_PlayToReceiver_IPlayToReceiver_vtbl },
+@@ -37682,7 +37587,6 @@
+     &gen_Windows_Media_Effects_VideoCompositorDefinition_class,
+     &gen_Windows_Media_Effects_VideoEffectDefinition_class,
+     &gen_Windows_Media_Effects_VideoTransformEffectDefinition_class,
+-    &gen_Windows_Media_MediaTimelineController_class,
+     &gen_Windows_Media_PlayTo_PlayToReceiver_class,
+     &gen_Windows_Media_Playback_MediaBreak_class,
+     &gen_Windows_Media_Playback_PlaybackMediaMarker_class,
