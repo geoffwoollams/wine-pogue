@@ -35,6 +35,12 @@ BODIES = {
     _BD + 'IBackgroundDownloaderStaticMethods_GetCurrentDownloadsForGroupAsync': '    return background_current_downloads( result );\n',
     _BD + 'IBackgroundDownloaderStaticMethods2_GetCurrentDownloadsForTransferGroupAsync':
         '    return background_current_downloads( result );\n',
+    'gen_Windows_Networking_BackgroundTransfer_BackgroundUploader_IBackgroundUploaderStaticMethods_GetCurrentUploadsAsync':
+        '    return background_current_downloads( result );\n',
+    'gen_Windows_Networking_BackgroundTransfer_BackgroundUploader_IBackgroundUploaderStaticMethods_GetCurrentUploadsForGroupAsync':
+        '    return background_current_downloads( result );\n',
+    'gen_Windows_Networking_BackgroundTransfer_BackgroundUploader_IBackgroundUploaderStaticMethods2_GetCurrentUploadsForTransferGroupAsync':
+        '    return background_current_downloads( result );\n',
     'gen_Windows_UI_StartScreen_SecondaryTile_ISecondaryTileStatics_FindAllAsync': '    return secondary_tiles_none( result );\n',
     'gen_Windows_UI_StartScreen_SecondaryTile_ISecondaryTileStatics_FindAllForApplicationAsync':
         '    return secondary_tiles_none( result );\n',
@@ -42,6 +48,13 @@ BODIES = {
         '    return secondary_tiles_none( result );\n',
     'gen_Windows_Media_Capture_CameraCaptureUI_ICameraCaptureUI_CaptureFileAsync':
         '    return camera_capture_file( iface, p_mode, result );\n',
+    'gen_Windows_UI_Core_CoreWindowDialog_ICoreWindowDialog_ShowAsync':
+        '    return core_window_dialog_show( GEN_OBJECT( iface )->values[3].string, GEN_OBJECT( iface )->values[5].object,\n'
+        '                                    *(UINT32 *)GEN_OBJECT( iface )->values[6].bytes,\n'
+        '                                    *(UINT32 *)GEN_OBJECT( iface )->values[7].bytes, result );\n',
+    'gen_Windows_UI_Core_CoreWindowFlyout_ICoreWindowFlyout_ShowAsync':
+        '    return core_window_dialog_show( GEN_OBJECT( iface )->values[3].string, GEN_OBJECT( iface )->values[5].object,\n'
+        '                                    *(UINT32 *)GEN_OBJECT( iface )->values[6].bytes, ~0u, result );\n',
     'gen_Windows_UI_ViewManagement_ApplicationViewTransferContext_IApplicationViewTransferContextStatics_get_DataPackageFormatId':
         '    return WindowsCreateString( L"ApplicationViewTransferContext", 30, result );\n',
 }
@@ -495,6 +508,8 @@ extern HRESULT background_download_create( IInspectable *uri, IInspectable *file
 extern HRESULT background_current_downloads( IInspectable **result );
 extern HRESULT secondary_tiles_none( IInspectable **result );   /* launcher.c */
 extern HRESULT camera_capture_file( void *iface, INT32 mode, IInspectable **result );   /* camera_capture_ui.c */
+extern HRESULT core_window_dialog_show( HSTRING title, IInspectable *commands, UINT32 default_index, UINT32 cancel_index,
+                                        IInspectable **result );   /* message_dialog.c */
 struct vector_iids { const GUID *iterable, *iterator, *vector, *view; };
 extern HRESULT object_vector_create( const struct vector_iids *iids, void **out );   /* vector.c */
 
