@@ -603,6 +603,18 @@ static class Program
             return !capture.IsCapturingAudio && !capture.IsCapturingVideo && storage > 0 && rejected;
         });
 
+        // MediaCapture video profiles: none, so apps initialize without one
+        Check("capture video profiles", () =>
+        {
+            bool supported = Windows.Media.Capture.MediaCapture.IsVideoProfileSupported("camera");
+            var all = Windows.Media.Capture.MediaCapture.FindAllVideoProfiles("camera");
+            var concurrent = Windows.Media.Capture.MediaCapture.FindConcurrentProfiles("camera");
+            var known = Windows.Media.Capture.MediaCapture.FindKnownVideoProfiles("camera", Windows.Media.Capture.KnownVideoProfile.VideoRecording);
+            int n = 0; foreach (var p in all) n++;
+            Console.WriteLine($"     supported {supported}, {all.Count}/{concurrent.Count}/{known.Count} profiles");
+            return !supported && all.Count == 0 && concurrent.Count == 0 && known.Count == 0 && n == 0;
+        });
+
         // speech recognition: no engine, so a recognition hears nothing and ends after the initial silence timeout
         // (or StopRecognitionAsync) with no text, Rejected; the recognizer's state changes on the way
         Check("speech recognizer settings", () =>
