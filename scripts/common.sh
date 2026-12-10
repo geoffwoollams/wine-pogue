@@ -1,7 +1,7 @@
 # Shared settings for the wine-pogue scripts. Every path can be overridden from the environment.
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD="${UWP_BUILD_DIR:-$REPO/build}"                        # sources, objects and installed builds (also where a release unpacks)
-WINE_ROOT="$BUILD/wine-root/usr/local"                       # patched Wine installed here (make install DESTDIR)
+WINE_ROOT="${UWP_WINE_ROOT:-$BUILD/wine-root/usr/local}"   # patched Wine installed here (make install DESTDIR)
 DXVK_DXGI="$BUILD/dxvk/dxgi.dll"                             # patched DXVK dxgi.dll
 DXVK_D3D11="$BUILD/dxvk/d3d11.dll"                           # DXVK d3d11.dll: Wine's d3d11 needs Wine's dxgi
 DXVK_D3D10CORE="$BUILD/dxvk/d3d10core.dll"                   # and d3d10core.dll, which Wine's d2d1 (XAML drawing) uses
