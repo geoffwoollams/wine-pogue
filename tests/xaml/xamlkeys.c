@@ -591,6 +591,69 @@ static void test_scroll_anchor(void)
     IScrollAnchorProvider_Release(provider);
 }
 
+/* RegisterPropertyChangedCallback on a built-in property: called once when the control changes it itself (a click
+ * toggling IsOn: Calculator's x:Bind follows it) and once for SetValue */
+static int property_callbacks;
+
+static HRESULT WINAPI property_cb_QueryInterface(IDependencyPropertyChangedCallback *iface, REFIID iid, void **out)
+{
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IAgileObject) ||
+        IsEqualGUID(iid, &IID_IDependencyPropertyChangedCallback))
+    {
+        *out = iface;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI property_cb_AddRef(IDependencyPropertyChangedCallback *iface) { return 2; }
+static ULONG WINAPI property_cb_Release(IDependencyPropertyChangedCallback *iface) { return 1; }
+static HRESULT WINAPI property_cb_Invoke(IDependencyPropertyChangedCallback *iface, IDependencyObject *sender, IDependencyProperty *dp)
+{
+    property_callbacks++;
+    return S_OK;
+}
+static IDependencyPropertyChangedCallbackVtbl property_cb_vtbl =
+{
+    property_cb_QueryInterface, property_cb_AddRef, property_cb_Release, property_cb_Invoke
+};
+static IDependencyPropertyChangedCallback property_cb = { &property_cb_vtbl };
+
+static void test_property_callbacks(void)
+{
+    IToggleSwitchStatics *statics = get_factory(L"Windows.UI.Xaml.Controls.ToggleSwitch", &IID_IToggleSwitchStatics);
+    IToggleSwitch *toggle = activate(L"Windows.UI.Xaml.Controls.ToggleSwitch", &IID_IToggleSwitch);
+    IDependencyProperty *is_on = NULL;
+    IDependencyObject2 *do2 = NULL;
+    IDependencyObject *dobj = NULL;
+    IPropertyValueStatics *pv;
+    IInspectable *value = NULL;
+    INT64 token = 0;
+    HRESULT hr;
+
+    if (!statics || !toggle) { check(0, "a ToggleSwitch and its statics"); return; }
+    IToggleSwitchStatics_get_IsOnProperty(statics, &is_on);
+    IToggleSwitch_QueryInterface(toggle, &IID_IDependencyObject2, (void **)&do2);
+    IToggleSwitch_QueryInterface(toggle, &IID_IDependencyObject, (void **)&dobj);
+    hr = IDependencyObject2_RegisterPropertyChangedCallback(do2, is_on, &property_cb, &token);
+    check(hr == S_OK, "RegisterPropertyChangedCallback on ToggleSwitch.IsOnProperty (%#lx)", hr);
+    IToggleSwitch_put_IsOn(toggle, TRUE);
+    check(property_callbacks == 1, "IsOn changed by the control calls it once (%d)", property_callbacks);
+    property_callbacks = 0;
+    pv = get_factory(L"Windows.Foundation.PropertyValue", &IID_IPropertyValueStatics);
+    IPropertyValueStatics_CreateBoolean(pv, FALSE, &value);
+    IDependencyObject_SetValue(dobj, is_on, value);
+    check(property_callbacks == 1, "and SetValue once (%d)", property_callbacks);
+    IDependencyObject2_UnregisterPropertyChangedCallback(do2, is_on, token);
+    IInspectable_Release(value);
+    IPropertyValueStatics_Release(pv);
+    IDependencyObject_Release(dobj);
+    IDependencyObject2_Release(do2);
+    IDependencyProperty_Release(is_on);
+    IToggleSwitch_Release(toggle);
+    IToggleSwitchStatics_Release(statics);
+}
+
 static void test_frame_state(void)
 {
     IFrame *frame = activate(L"Windows.UI.Xaml.Controls.Frame", &IID_IFrame), *frame2;
@@ -885,6 +948,7 @@ static void run_tests(void)
         }
     }
     test_frame_state();
+    test_property_callbacks();
     test_control_overrides6();
     test_scroll_anchor();
 }
