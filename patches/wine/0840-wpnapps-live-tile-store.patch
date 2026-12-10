@@ -1,0 +1,1823 @@
+Subject: wpnapps: Keep each tile's notifications, schedule, periodic URIs and badge in the package's Settings\tiles.xml; implement BadgeUpdater
+
+There is no Start menu, so a tile's state lived only as long as the app's process. It is now saved on every
+change (Update, Clear, the queue, the schedule, the periodic URIs, the badge) to
+%LOCALAPPDATA%\Packages\<family>\Settings\tiles.xml, in a format documented at the top of tile_notification.c,
+for a launcher to draw the live tile from (Pogue does), and read back as the app next starts, so the queue and the
+schedule survive restarts as on Windows. Scheduled notifications are delivered when due, and expired notifications
+and badges dropped, whenever the tiles are read or changed. TileNotification keeps its ExpirationTime,
+TileUpdater gains ITileUpdater2 (the queue per tile size) and keeps the periodic URIs it is given.
+BadgeUpdater was generated do-nothing code: it now keeps the badge's value and expiry and its periodic URI with
+the tile (badge.c); BadgeUpdateManager hands its updaters out (badge_gen.c, generated again with those methods by
+hand).
+diff --git a/dlls/wpnapps/tile_notification.c b/dlls/wpnapps/tile_notification.c
+--- a/dlls/wpnapps/tile_notification.c
++++ b/dlls/wpnapps/tile_notification.c
+@@ -1,12 +1,39 @@
+ /*
+- * Windows.UI.Notifications tiles: TileUpdateManager, TileUpdater and TileNotification.
+- * There is no start menu to show tiles in, so updates are accepted and dropped.
++ * Windows.UI.Notifications tiles: TileUpdateManager, TileUpdater and TileNotification, and the store of each tile's
++ * state the badges' BadgeUpdater (badge.c) shares.
++ *
++ * There is no Start menu. Each tile's state is kept as Windows keeps it and saved, on every change, to
++ * %LOCALAPPDATA%\Packages\<package family>\Settings\tiles.xml, where a launcher can show the live tile (Pogue draws
++ * it on the app's card), and read back as the app next starts, so the queue survives restarts as on Windows:
++ *
++ *   <tiles version="1">
++ *     <tile id="" cleared="T" badgecleared="T">   the app's tile (""), or a secondary tile by its id; when the app
++ *                                                  last cleared it, and its badge
++ *       <queue square150x150="1" wide310x150="1" square310x310="1"/>     EnableNotificationQueue(For...)
++ *       <notification tag="t" updated="T" expires="T">tile XML, as text</notification>   shown now (since T),
++ *                                                                           oldest first, five at most
++ *       <scheduled id="i" tag="t" deliver="T" expires="T">tile XML</scheduled>    AddToSchedule
++ *       <periodic start="T" minutes="30"><uri>http://...</uri>...</periodic>    StartPeriodicUpdate(Batch)
++ *       <badge value="7" updated="T" expires="T"/>                           a number, or a glyph's name
++ *       <badgeperiodic start="T" minutes="60" uri="http://..."/>
++ *     </tile>
++ *   </tiles>
++ *
++ * T is seconds since 1970 (UTC); an attribute left out has no value. Scheduled notifications are delivered, and expired
++ * ones and badges dropped, whenever the store is read or changed; while the app isn't running a launcher does the same,
++ * and polls the periodic URIs (which return tile or badge XML) itself, putting what it gets on the tile after what the
++ * app sent before (the times tell which came last).
+  */
+ 
+ #define COBJMACROS
+ #include <roapi.h>
+ #include <winstring.h>
++#include "windef.h"
++#include "winbase.h"
++#include "appmodel.h"
+ 
++#define WIDL_using_Windows_Foundation
++#include "windows.foundation.h"
+ #include "private.h"
+ 
+ #include <wine/debug.h>
+@@ -20,6 +47,7 @@
+ struct tile_updater
+ {
+     ITileUpdater ITileUpdater_iface;
++    ITileUpdater2 ITileUpdater2_iface;
+     LONG ref;
+     struct tile_state *state;
+ };
+@@ -40,6 +68,11 @@
+         ITileUpdater_AddRef( (*out = &impl->ITileUpdater_iface) );
+         return S_OK;
+     }
++    if (IsEqualGUID( iid, &IID_ITileUpdater2 ))
++    {
++        ITileUpdater2_AddRef( (*out = &impl->ITileUpdater2_iface) );
++        return S_OK;
++    }
+ 
+     *out = NULL;
+     if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE\n", debugstr_guid( iid ) );
+@@ -60,50 +93,878 @@
+     return ref;
+ }
+ 
+-/* ---- the tiles' store: what each tile (the app's, or a secondary one by its id) was sent, kept for the process ----
+- * There is no Start menu to show a tile on; the notifications are kept as Windows keeps them, so an app reading back
+- * its schedule, or updating with a queue, sees what it set. */
++/* ---- the tiles' store: what each tile (the app's, or a secondary one by its id) was sent, and its badge ----
++ * Kept as Windows keeps it, so an app reading back its schedule, or updating with a queue, sees what it set; and saved
++ * to the package's Settings\tiles.xml (see the top of this file) for a launcher to show. */
+ 
+ #define MAX_TILE_QUEUE 5        /* Windows cycles through at most five notifications */
+ #define MAX_TILE_SCHEDULED 4096 /* Windows' limit per app */
++#define MAX_PERIODIC_URIS 5     /* StartPeriodicUpdateBatch: one per queued notification */
++#define TICKS_PER_SECOND 10000000
++#define TICKS_1970 116444736000000000   /* DateTime ticks (100 ns since 1601) at 1970-01-01 */
++
++enum { QUEUE_SQUARE150, QUEUE_WIDE310, QUEUE_SQUARE310, QUEUE_SIZES };
++static const char *const queue_names[QUEUE_SIZES] = { "square150x150", "wide310x150", "square310x310" };
+ 
+ struct tile_state
+ {
+     struct list entry;
+     WCHAR *id;                  /* "" for the app's tile */
+-    BOOL queue;
++    BOOL queue[QUEUE_SIZES];
+     UINT32 count;
+     ITileNotification *current[MAX_TILE_QUEUE];
+     UINT32 scheduled_count;
+     IScheduledTileNotification **scheduled;
+     UINT32 periodic_count;      /* the URIs StartPeriodicUpdate* polls on Windows */
++    WCHAR *periodic[MAX_PERIODIC_URIS];
+     PeriodicUpdateRecurrence recurrence;
++    INT64 periodic_start;       /* DateTime ticks, 0: at once */
++    INT64 cleared;              /* when the app last cleared the tile (DateTime ticks) */
++    WCHAR *badge;               /* the badge's value ("7", "alert"), NULL: none */
++    INT64 badge_updated, badge_expires, badge_cleared;
++    WCHAR *badge_uri;           /* BadgeUpdater.StartPeriodicUpdate's */
++    PeriodicUpdateRecurrence badge_recurrence;
++    INT64 badge_start;
+ };
+ 
+ static struct list tiles = LIST_INIT( tiles );
++static BOOL tiles_loaded;
+ static CRITICAL_SECTION tiles_cs;
+ static CRITICAL_SECTION_DEBUG tiles_cs_debug = { 0, 0, &tiles_cs, { &tiles_cs_debug.ProcessLocksList, &tiles_cs_debug.ProcessLocksList },
+                                                  0, 0, { (DWORD_PTR)(__FILE__ ": tiles_cs") } };
+ static CRITICAL_SECTION tiles_cs = { &tiles_cs_debug, -1, 0, 0, 0, 0 };
+ 
+-static struct tile_state *tile_state_get( const WCHAR *id )
++static HRESULT tile_notification_new( IXmlDocument *content, ITileNotification **out );
++static INT64 *tile_updated( ITileNotification *notification );
++
++static INT64 now_ticks(void)
++{
++    FILETIME ft;
++    GetSystemTimeAsFileTime( &ft );
++    return ((INT64)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
++}
++
++static INT64 reference_ticks( IReference_DateTime *ref )
++{
++    DateTime time = {0};
++    if (!ref || FAILED(IReference_DateTime_get_Value( ref, &time ))) return 0;
++    return time.UniversalTime;
++}
++
++/* a DateTime boxed as an IReference<DateTime>, as ExpirationTime gives it */
++static HRESULT box_ticks( INT64 ticks, IReference_DateTime **out )
++{
++    IPropertyValueStatics *statics;
++    IInspectable *boxed;
++    DateTime time;
++    HSTRING name;
++    HRESULT hr;
++
++    *out = NULL;
++    if (!ticks) return S_OK;
++    if (FAILED(hr = WindowsCreateString( RuntimeClass_Windows_Foundation_PropertyValue,
++                                         wcslen( RuntimeClass_Windows_Foundation_PropertyValue ), &name ))) return hr;
++    hr = RoGetActivationFactory( name, &IID_IPropertyValueStatics, (void **)&statics );
++    WindowsDeleteString( name );
++    if (FAILED(hr)) return hr;
++    time.UniversalTime = ticks;
++    if (SUCCEEDED(hr = IPropertyValueStatics_CreateDateTime( statics, time, &boxed )))
++    {
++        hr = IInspectable_QueryInterface( boxed, &IID_IReference_DateTime, (void **)out );
++        IInspectable_Release( boxed );
++    }
++    IPropertyValueStatics_Release( statics );
++    return hr;
++}
++
++static INT64 tile_expiry( ITileNotification *notification )
++{
++    IReference_DateTime *ref = NULL;
++    INT64 ticks;
++
++    ITileNotification_get_ExpirationTime( notification, &ref );
++    ticks = reference_ticks( ref );
++    if (ref) IReference_DateTime_Release( ref );
++    return ticks;
++}
++
++static INT64 scheduled_expiry( IScheduledTileNotification *notification )
++{
++    IReference_DateTime *ref = NULL;
++    INT64 ticks;
++
++    IScheduledTileNotification_get_ExpirationTime( notification, &ref );
++    ticks = reference_ticks( ref );
++    if (ref) IReference_DateTime_Release( ref );
++    return ticks;
++}
++
++static INT64 scheduled_delivery( IScheduledTileNotification *notification )
++{
++    DateTime time = {0};
++    IScheduledTileNotification_get_DeliveryTime( notification, &time );
++    return time.UniversalTime;
++}
++
++static BOOL same_tag( ITileNotification *a, ITileNotification *b );
++
++/* puts a notification on the tile, as TileUpdater.Update does: it replaces what was shown, or with the queue on, joins
++ * the queue (replacing the one with its tag; the oldest goes past five). Takes the reference. */
++static void tile_push( struct tile_state *state, ITileNotification *notification, INT64 when )
++{
++    INT64 *updated = tile_updated( notification );
++    UINT32 i;
++
++    if (updated) *updated = when;
++
++    if (!state->queue[QUEUE_SQUARE150] && !state->queue[QUEUE_WIDE310] && !state->queue[QUEUE_SQUARE310])
++    {
++        for (i = 0; i < state->count; i++) ITileNotification_Release( state->current[i] );
++        state->count = 0;
++    }
++    else
++    {
++        for (i = 0; i < state->count; i++)
++        {
++            if (!same_tag( state->current[i], notification )) continue;
++            ITileNotification_Release( state->current[i] );
++            memmove( &state->current[i], &state->current[i + 1], (state->count - i - 1) * sizeof(*state->current) );
++            state->count--;
++            break;
++        }
++        if (state->count == MAX_TILE_QUEUE)
++        {
++            ITileNotification_Release( state->current[0] );
++            memmove( &state->current[0], &state->current[1], (MAX_TILE_QUEUE - 1) * sizeof(*state->current) );
++            state->count--;
++        }
++    }
++    state->current[state->count++] = notification;
++}
++
++/* a scheduled notification as the tile notification it becomes when delivered */
++static HRESULT tile_from_scheduled( IScheduledTileNotification *scheduled, ITileNotification **out )
++{
++    IReference_DateTime *expires = NULL;
++    IXmlDocument *content = NULL;
++    HSTRING tag = NULL;
++    HRESULT hr;
++
++    IScheduledTileNotification_get_Content( scheduled, &content );
++    hr = tile_notification_new( content, out );
++    if (content) IXmlDocument_Release( content );
++    if (FAILED(hr)) return hr;
++    if (SUCCEEDED(IScheduledTileNotification_get_Tag( scheduled, &tag )) && tag)
++    {
++        ITileNotification_put_Tag( *out, tag );
++        WindowsDeleteString( tag );
++    }
++    if (SUCCEEDED(IScheduledTileNotification_get_ExpirationTime( scheduled, &expires )) && expires)
++    {
++        ITileNotification_put_ExpirationTime( *out, expires );
++        IReference_DateTime_Release( expires );
++    }
++    return S_OK;
++}
++
++/* delivers the scheduled notifications whose time has come, in time order, and drops the expired ones; TRUE when the
++ * tile changed. Called with tiles_cs held. */
++static BOOL tile_refresh( struct tile_state *state )
++{
++    INT64 now = now_ticks(), t;
++    ITileNotification *notification;
++    BOOL changed = FALSE;
++    UINT32 i, next;
++
++    for (;;)
++    {
++        for (i = 0, next = ~0u; i < state->scheduled_count; i++)
++            if ((t = scheduled_delivery( state->scheduled[i] )) <= now &&
++                (next == ~0u || t < scheduled_delivery( state->scheduled[next] ))) next = i;
++        if (next == ~0u) break;
++        if (SUCCEEDED(tile_from_scheduled( state->scheduled[next], &notification )))
++            tile_push( state, notification, scheduled_delivery( state->scheduled[next] ) );
++        IScheduledTileNotification_Release( state->scheduled[next] );
++        memmove( &state->scheduled[next], &state->scheduled[next + 1], (state->scheduled_count - next - 1) * sizeof(*state->scheduled) );
++        state->scheduled_count--;
++        changed = TRUE;
++    }
++    for (i = 0; i < state->count;)
++    {
++        if (!(t = tile_expiry( state->current[i] )) || t > now)
++        {
++            i++;
++            continue;
++        }
++        ITileNotification_Release( state->current[i] );
++        memmove( &state->current[i], &state->current[i + 1], (state->count - i - 1) * sizeof(*state->current) );
++        state->count--;
++        changed = TRUE;
++    }
++    for (i = 0; i < state->scheduled_count;)
++    {
++        if (!(t = scheduled_expiry( state->scheduled[i] )) || t > now)
++        {
++            i++;
++            continue;
++        }
++        IScheduledTileNotification_Release( state->scheduled[i] );
++        memmove( &state->scheduled[i], &state->scheduled[i + 1], (state->scheduled_count - i - 1) * sizeof(*state->scheduled) );
++        state->scheduled_count--;
++        changed = TRUE;
++    }
++    if (state->badge && state->badge_expires && state->badge_expires <= now)
++    {
++        free( state->badge );
++        state->badge = NULL;
++        state->badge_cleared = state->badge_expires;
++        state->badge_expires = 0;
++        changed = TRUE;
++    }
++    return changed;
++}
++
++/* ---- the file ---- */
++
++/* %LOCALAPPDATA%\Packages\<family>\Settings\tiles.xml; FALSE for a process without a package */
++static BOOL tiles_path( WCHAR *path, BOOL create )
++{
++    WCHAR base[MAX_PATH], family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
++    UINT32 len = ARRAY_SIZE(family);
++    DWORD n;
++
++    if (GetCurrentPackageFamilyName( &len, family )) return FALSE;
++    n = GetEnvironmentVariableW( L"LOCALAPPDATA", base, MAX_PATH );
++    if (!n || n >= MAX_PATH) return FALSE;
++    swprintf( path, MAX_PATH, L"%s\\Packages", base );
++    if (create) CreateDirectoryW( path, NULL );
++    swprintf( path, MAX_PATH, L"%s\\Packages\\%s", base, family );
++    if (create) CreateDirectoryW( path, NULL );
++    swprintf( path, MAX_PATH, L"%s\\Packages\\%s\\Settings", base, family );
++    if (create) CreateDirectoryW( path, NULL );
++    swprintf( path, MAX_PATH, L"%s\\Packages\\%s\\Settings\\tiles.xml", base, family );
++    return TRUE;
++}
++
++struct text
++{
++    char *data;
++    size_t len, size;
++    BOOL failed;
++};
++
++static void text_add( struct text *t, const char *s, size_t n )
++{
++    char *grown;
++
++    if (t->failed) return;
++    if (t->len + n + 1 > t->size)
++    {
++        size_t size = max( t->size * 2, t->len + n + 4096 );
++        if (!(grown = realloc( t->data, size )))
++        {
++            t->failed = TRUE;
++            return;
++        }
++        t->data = grown;
++        t->size = size;
++    }
++    memcpy( t->data + t->len, s, n );
++    t->len += n;
++    t->data[t->len] = 0;
++}
++
++static void text_str( struct text *t, const char *s )
++{
++    text_add( t, s, strlen( s ) );
++}
++
++/* UTF-16 text as UTF-8, escaped for an attribute or an element's text */
++static void text_escaped( struct text *t, const WCHAR *s, UINT32 len )
++{
++    char buf[512];
++    UINT32 i, start;
++    int n;
++
++    for (i = start = 0; i <= len; i++)
++    {
++        const char *entity = NULL;
++        if (i < len)
++        {
++            switch (s[i])
++            {
++            case '&': entity = "&amp;"; break;
++            case '<': entity = "&lt;"; break;
++            case '>': entity = "&gt;"; break;
++            case '"': entity = "&quot;"; break;
++            case '\r': entity = "&#13;"; break;
++            default: if (i - start < 120 || IS_LOW_SURROGATE( s[i] )) continue;
++            }
++        }
++        if (i > start && (n = WideCharToMultiByte( CP_UTF8, 0, s + start, i - start, buf, sizeof(buf), NULL, NULL )) > 0)
++            text_add( t, buf, n );
++        if (entity)
++        {
++            text_str( t, entity );
++            start = i + 1;
++        }
++        else start = i;
++    }
++}
++
++static void text_attr( struct text *t, const char *name, const WCHAR *value, UINT32 len )
++{
++    if (!value || !len) return;
++    text_str( t, " " );
++    text_str( t, name );
++    text_str( t, "=\"" );
++    text_escaped( t, value, len );
++    text_str( t, "\"" );
++}
++
++static void text_hattr( struct text *t, const char *name, HSTRING value )
++{
++    UINT32 len;
++    const WCHAR *s = WindowsGetStringRawBuffer( value, &len );
++    text_attr( t, name, s, len );
++}
++
++static void text_time( struct text *t, const char *name, INT64 ticks )
++{
++    char buf[64];
++
++    if (!ticks) return;
++    sprintf( buf, " %s=\"%I64d\"", name, (ticks - TICKS_1970) / TICKS_PER_SECOND );
++    text_str( t, buf );
++}
++
++static UINT32 recurrence_minutes( PeriodicUpdateRecurrence recurrence )
++{
++    switch (recurrence)
++    {
++    case PeriodicUpdateRecurrence_Hour: return 60;
++    case PeriodicUpdateRecurrence_SixHours: return 360;
++    case PeriodicUpdateRecurrence_TwelveHours: return 720;
++    case PeriodicUpdateRecurrence_Daily: return 1440;
++    default: return 30;
++    }
++}
++
++static PeriodicUpdateRecurrence recurrence_of( UINT32 minutes )
++{
++    if (minutes >= 1440) return PeriodicUpdateRecurrence_Daily;
++    if (minutes >= 720) return PeriodicUpdateRecurrence_TwelveHours;
++    if (minutes >= 360) return PeriodicUpdateRecurrence_SixHours;
++    if (minutes >= 60) return PeriodicUpdateRecurrence_Hour;
++    return PeriodicUpdateRecurrence_HalfHour;
++}
++
++static void text_content( struct text *t, IXmlDocument *content )
++{
++    IXmlNodeSerializer *serializer;
++    HSTRING xml = NULL;
++    UINT32 len;
++    const WCHAR *s;
++
++    if (!content || FAILED(IXmlDocument_QueryInterface( content, &IID_IXmlNodeSerializer, (void **)&serializer ))) return;
++    IXmlNodeSerializer_GetXml( serializer, &xml );
++    IXmlNodeSerializer_Release( serializer );
++    s = WindowsGetStringRawBuffer( xml, &len );
++    text_escaped( t, s, len );
++    WindowsDeleteString( xml );
++}
++
++/* writes every tile's state; called with tiles_cs held, after each change */
++static void tiles_save(void)
++{
++    struct text t = {0};
++    struct tile_state *state;
++    WCHAR path[MAX_PATH], temp[MAX_PATH + 8];
++    IXmlDocument *content;
++    HSTRING str;
++    HANDLE file;
++    DWORD written;
++    char buf[128];
++    UINT32 i;
++
++    if (!tiles_path( path, TRUE )) return;
++    text_str( &t, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<!-- wine-pogue: this package's tiles and badges, for a launcher to show -->\n<tiles version=\"1\">\n" );
++    LIST_FOR_EACH_ENTRY( state, &tiles, struct tile_state, entry )
++    {
++        text_str( &t, "  <tile id=\"" );
++        text_escaped( &t, state->id, wcslen( state->id ) );
++        text_str( &t, "\"" );
++        text_time( &t, "cleared", state->cleared );
++        text_time( &t, "badgecleared", state->badge_cleared );
++        text_str( &t, ">\n" );
++        if (state->queue[0] || state->queue[1] || state->queue[2])
++        {
++            text_str( &t, "    <queue" );
++            for (i = 0; i < QUEUE_SIZES; i++)
++            {
++                sprintf( buf, " %s=\"%d\"", queue_names[i], !!state->queue[i] );
++                text_str( &t, buf );
++            }
++            text_str( &t, "/>\n" );
++        }
++        for (i = 0; i < state->count; i++)
++        {
++            text_str( &t, "    <notification" );
++            if (SUCCEEDED(ITileNotification_get_Tag( state->current[i], &str )))
++            {
++                text_hattr( &t, "tag", str );
++                WindowsDeleteString( str );
++            }
++            if (tile_updated( state->current[i] )) text_time( &t, "updated", *tile_updated( state->current[i] ) );
++            text_time( &t, "expires", tile_expiry( state->current[i] ) );
++            text_str( &t, ">" );
++            content = NULL;
++            ITileNotification_get_Content( state->current[i], &content );
++            text_content( &t, content );
++            if (content) IXmlDocument_Release( content );
++            text_str( &t, "</notification>\n" );
++        }
++        for (i = 0; i < state->scheduled_count; i++)
++        {
++            text_str( &t, "    <scheduled" );
++            if (SUCCEEDED(IScheduledTileNotification_get_Id( state->scheduled[i], &str )))
++            {
++                text_hattr( &t, "id", str );
++                WindowsDeleteString( str );
++            }
++            if (SUCCEEDED(IScheduledTileNotification_get_Tag( state->scheduled[i], &str )))
++            {
++                text_hattr( &t, "tag", str );
++                WindowsDeleteString( str );
++            }
++            text_time( &t, "deliver", scheduled_delivery( state->scheduled[i] ) );
++            text_time( &t, "expires", scheduled_expiry( state->scheduled[i] ) );
++            text_str( &t, ">" );
++            content = NULL;
++            IScheduledTileNotification_get_Content( state->scheduled[i], &content );
++            text_content( &t, content );
++            if (content) IXmlDocument_Release( content );
++            text_str( &t, "</scheduled>\n" );
++        }
++        if (state->periodic_count)
++        {
++            text_str( &t, "    <periodic" );
++            text_time( &t, "start", state->periodic_start );
++            sprintf( buf, " minutes=\"%u\">", recurrence_minutes( state->recurrence ) );
++            text_str( &t, buf );
++            for (i = 0; i < state->periodic_count; i++)
++            {
++                text_str( &t, "<uri>" );
++                text_escaped( &t, state->periodic[i], wcslen( state->periodic[i] ) );
++                text_str( &t, "</uri>" );
++            }
++            text_str( &t, "</periodic>\n" );
++        }
++        if (state->badge)
++        {
++            text_str( &t, "    <badge" );
++            text_attr( &t, "value", state->badge, wcslen( state->badge ) );
++            text_time( &t, "updated", state->badge_updated );
++            text_time( &t, "expires", state->badge_expires );
++            text_str( &t, "/>\n" );
++        }
++        if (state->badge_uri)
++        {
++            text_str( &t, "    <badgeperiodic" );
++            text_time( &t, "start", state->badge_start );
++            sprintf( buf, " minutes=\"%u\"", recurrence_minutes( state->badge_recurrence ) );
++            text_str( &t, buf );
++            text_attr( &t, "uri", state->badge_uri, wcslen( state->badge_uri ) );
++            text_str( &t, "/>\n" );
++        }
++        text_str( &t, "  </tile>\n" );
++    }
++    text_str( &t, "</tiles>\n" );
++    if (t.failed)
++    {
++        free( t.data );
++        return;
++    }
++    /* a reader never sees half a file: written beside it, then moved over it */
++    swprintf( temp, ARRAY_SIZE(temp), L"%s.new", path );
++    file = CreateFileW( temp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL );
++    if (file != INVALID_HANDLE_VALUE)
++    {
++        BOOL ok = WriteFile( file, t.data, t.len, &written, NULL ) && written == t.len;
++        CloseHandle( file );
++        if (!ok || !MoveFileExW( temp, path, MOVEFILE_REPLACE_EXISTING )) DeleteFileW( temp );
++    }
++    else WARN( "can't write %s: %lu\n", debugstr_w( temp ), GetLastError() );
++    free( t.data );
++}
++
++/* reading it back, with Windows.Data.Xml.Dom */
++
++static HRESULT xml_parse( const WCHAR *text, UINT32 len, IXmlDocument **out )
++{
++    IXmlDocumentIO *io;
++    IInspectable *object;
++    HSTRING name, xml;
++    HRESULT hr;
++
++    *out = NULL;
++    if (FAILED(hr = WindowsCreateString( RuntimeClass_Windows_Data_Xml_Dom_XmlDocument,
++                                         wcslen( RuntimeClass_Windows_Data_Xml_Dom_XmlDocument ), &name ))) return hr;
++    hr = RoActivateInstance( name, &object );
++    WindowsDeleteString( name );
++    if (FAILED(hr)) return hr;
++    if (SUCCEEDED(hr = IInspectable_QueryInterface( object, &IID_IXmlDocumentIO, (void **)&io )))
++    {
++        if (SUCCEEDED(hr = WindowsCreateString( text, len, &xml )))
++        {
++            hr = IXmlDocumentIO_LoadXml( io, xml );
++            WindowsDeleteString( xml );
++        }
++        IXmlDocumentIO_Release( io );
++    }
++    if (SUCCEEDED(hr)) hr = IInspectable_QueryInterface( object, &IID_IXmlDocument, (void **)out );
++    IInspectable_Release( object );
++    return hr;
++}
++
++/* an element's attribute, NULL when it hasn't one (or it is empty) */
++static WCHAR *xml_attr( IXmlNode *node, const WCHAR *name )
++{
++    IXmlElement *element;
++    HSTRING hname, value = NULL;
++    WCHAR *ret = NULL;
++    UINT32 len;
++    const WCHAR *s;
++
++    if (FAILED(IXmlNode_QueryInterface( node, &IID_IXmlElement, (void **)&element ))) return NULL;
++    if (SUCCEEDED(WindowsCreateString( name, wcslen( name ), &hname )))
++    {
++        IXmlElement_GetAttribute( element, hname, &value );
++        WindowsDeleteString( hname );
++    }
++    IXmlElement_Release( element );
++    s = WindowsGetStringRawBuffer( value, &len );
++    if (len && (ret = malloc( (len + 1) * sizeof(WCHAR) )))
++    {
++        memcpy( ret, s, len * sizeof(WCHAR) );
++        ret[len] = 0;
++    }
++    WindowsDeleteString( value );
++    return ret;
++}
++
++WCHAR *tiles_xml_attr( IXmlDocument *doc, const WCHAR *name )
++{
++    IXmlElement *root = NULL;
++    IXmlNode *node;
++    WCHAR *ret = NULL;
++
++    if (!doc || FAILED(IXmlDocument_get_DocumentElement( doc, &root )) || !root) return NULL;
++    if (SUCCEEDED(IXmlElement_QueryInterface( root, &IID_IXmlNode, (void **)&node )))
++    {
++        ret = xml_attr( node, name );
++        IXmlNode_Release( node );
++    }
++    IXmlElement_Release( root );
++    return ret;
++}
++
++static INT64 xml_time( IXmlNode *node, const WCHAR *name )
++{
++    WCHAR *s = xml_attr( node, name );
++    INT64 ticks = 0;
++
++    if (s) ticks = _wcstoi64( s, NULL, 10 ) * TICKS_PER_SECOND + TICKS_1970;
++    free( s );
++    return ticks;
++}
++
++static UINT32 xml_number( IXmlNode *node, const WCHAR *name )
++{
++    WCHAR *s = xml_attr( node, name );
++    UINT32 n = s ? wcstoul( s, NULL, 10 ) : 0;
++    free( s );
++    return n;
++}
++
++static WCHAR *xml_text( IXmlNode *node )
++{
++    IXmlNodeSerializer *serializer;
++    HSTRING text = NULL;
++    WCHAR *ret;
++
++    if (FAILED(IXmlNode_QueryInterface( node, &IID_IXmlNodeSerializer, (void **)&serializer ))) return NULL;
++    IXmlNodeSerializer_get_InnerText( serializer, &text );
++    IXmlNodeSerializer_Release( serializer );
++    ret = wcsdup( WindowsGetStringRawBuffer( text, NULL ) );
++    WindowsDeleteString( text );
++    return ret;
++}
++
++/* calls fn for each element child of node */
++static void xml_children( IXmlNode *node, void (*fn)( IXmlNode *child, const WCHAR *name, void *ctx ), void *ctx )
++{
++    IXmlNodeList *list;
++    IXmlNode *child;
++    NodeType type;
++    HSTRING name;
++    UINT32 i, count = 0;
++
++    if (FAILED(IXmlNode_get_ChildNodes( node, &list ))) return;
++    IXmlNodeList_get_Length( list, &count );
++    for (i = 0; i < count; i++)
++    {
++        if (FAILED(IXmlNodeList_Item( list, i, &child )) || !child) continue;
++        if (SUCCEEDED(IXmlNode_get_NodeType( child, &type )) && type == NodeType_ElementNode &&
++            SUCCEEDED(IXmlNode_get_NodeName( child, &name )))
++        {
++            fn( child, WindowsGetStringRawBuffer( name, NULL ), ctx );
++            WindowsDeleteString( name );
++        }
++        IXmlNode_Release( child );
++    }
++    IXmlNodeList_Release( list );
++}
++
++static struct tile_state *state_find( const WCHAR *id )
+ {
+     struct tile_state *state;
+ 
+-    EnterCriticalSection( &tiles_cs );
+     LIST_FOR_EACH_ENTRY( state, &tiles, struct tile_state, entry )
+-        if (!wcscmp( state->id, id )) goto done;
++        if (!wcscmp( state->id, id )) return state;
+     if ((state = calloc( 1, sizeof(*state) )) && (state->id = wcsdup( id ))) list_add_tail( &tiles, &state->entry );
+     else
+     {
+         free( state );
+         state = NULL;
+     }
+-done:
++    return state;
++}
++
++static IXmlDocument *xml_content( IXmlNode *node )
++{
++    IXmlDocument *doc = NULL;
++    WCHAR *text = xml_text( node );
++
++    if (text && *text) xml_parse( text, wcslen( text ), &doc );
++    free( text );
++    return doc;
++}
++
++static void load_uri( IXmlNode *node, const WCHAR *name, void *ctx )
++{
++    struct tile_state *state = ctx;
++    if (wcscmp( name, L"uri" ) || state->periodic_count == MAX_PERIODIC_URIS) return;
++    if ((state->periodic[state->periodic_count] = xml_text( node ))) state->periodic_count++;
++}
++
++static void load_tile_part( IXmlNode *node, const WCHAR *name, void *ctx )
++{
++    struct tile_state *state = ctx;
++    IReference_DateTime *expires;
++    IXmlDocument *content;
++    WCHAR *str;
++    UINT32 i;
++
++    if (!wcscmp( name, L"queue" ))
++    {
++        static const WCHAR *const names[QUEUE_SIZES] = { L"square150x150", L"wide310x150", L"square310x310" };
++        for (i = 0; i < QUEUE_SIZES; i++) state->queue[i] = xml_number( node, names[i] ) != 0;
++    }
++    else if (!wcscmp( name, L"notification" ) && state->count < MAX_TILE_QUEUE)
++    {
++        ITileNotification *notification;
++        if (!(content = xml_content( node ))) return;
++        if (SUCCEEDED(tile_notification_new( content, &notification )))
++        {
++            HSTRING tag;
++            if ((str = xml_attr( node, L"tag" )) && SUCCEEDED(WindowsCreateString( str, wcslen( str ), &tag )))
++            {
++                ITileNotification_put_Tag( notification, tag );
++                WindowsDeleteString( tag );
++            }
++            free( str );
++            if (SUCCEEDED(box_ticks( xml_time( node, L"expires" ), &expires )) && expires)
++            {
++                ITileNotification_put_ExpirationTime( notification, expires );
++                IReference_DateTime_Release( expires );
++            }
++            *tile_updated( notification ) = xml_time( node, L"updated" );
++            state->current[state->count++] = notification;
++        }
++        IXmlDocument_Release( content );
++    }
++    else if (!wcscmp( name, L"scheduled" ) && state->scheduled_count < MAX_TILE_SCHEDULED)
++    {
++        IScheduledTileNotificationFactory *factory;
++        IScheduledTileNotification *scheduled, **grown;
++        DateTime deliver;
++        HSTRING hname, h;
++
++        if (!(content = xml_content( node ))) return;
++        deliver.UniversalTime = xml_time( node, L"deliver" );
++        if (SUCCEEDED(WindowsCreateString( RuntimeClass_Windows_UI_Notifications_ScheduledTileNotification,
++                                           wcslen( RuntimeClass_Windows_UI_Notifications_ScheduledTileNotification ), &hname )))
++        {
++            if (SUCCEEDED(RoGetActivationFactory( hname, &IID_IScheduledTileNotificationFactory, (void **)&factory )))
++            {
++                if (SUCCEEDED(IScheduledTileNotificationFactory_CreateScheduledTileNotification( factory, content, deliver, &scheduled )))
++                {
++                    if ((str = xml_attr( node, L"tag" )) && SUCCEEDED(WindowsCreateString( str, wcslen( str ), &h )))
++                    {
++                        IScheduledTileNotification_put_Tag( scheduled, h );
++                        WindowsDeleteString( h );
++                    }
++                    free( str );
++                    if ((str = xml_attr( node, L"id" )) && SUCCEEDED(WindowsCreateString( str, wcslen( str ), &h )))
++                    {
++                        IScheduledTileNotification_put_Id( scheduled, h );
++                        WindowsDeleteString( h );
++                    }
++                    free( str );
++                    if (SUCCEEDED(box_ticks( xml_time( node, L"expires" ), &expires )) && expires)
++                    {
++                        IScheduledTileNotification_put_ExpirationTime( scheduled, expires );
++                        IReference_DateTime_Release( expires );
++                    }
++                    if ((grown = realloc( state->scheduled, (state->scheduled_count + 1) * sizeof(*grown) )))
++                    {
++                        state->scheduled = grown;
++                        state->scheduled[state->scheduled_count++] = scheduled;
++                    }
++                    else IScheduledTileNotification_Release( scheduled );
++                }
++                IScheduledTileNotificationFactory_Release( factory );
++            }
++            WindowsDeleteString( hname );
++        }
++        IXmlDocument_Release( content );
++    }
++    else if (!wcscmp( name, L"periodic" ))
++    {
++        state->periodic_start = xml_time( node, L"start" );
++        state->recurrence = recurrence_of( xml_number( node, L"minutes" ) );
++        xml_children( node, load_uri, state );
++    }
++    else if (!wcscmp( name, L"badge" ))
++    {
++        free( state->badge );
++        state->badge = xml_attr( node, L"value" );
++        state->badge_updated = xml_time( node, L"updated" );
++        state->badge_expires = xml_time( node, L"expires" );
++    }
++    else if (!wcscmp( name, L"badgeperiodic" ))
++    {
++        free( state->badge_uri );
++        state->badge_uri = xml_attr( node, L"uri" );
++        state->badge_start = xml_time( node, L"start" );
++        state->badge_recurrence = recurrence_of( xml_number( node, L"minutes" ) );
++    }
++}
++
++static void load_tile( IXmlNode *node, const WCHAR *name, void *ctx )
++{
++    struct tile_state *state;
++    WCHAR *id;
++
++    if (wcscmp( name, L"tile" )) return;
++    id = xml_attr( node, L"id" );
++    if ((state = state_find( id ? id : L"" )) && !state->count && !state->scheduled_count)
++    {
++        state->cleared = xml_time( node, L"cleared" );
++        state->badge_cleared = xml_time( node, L"badgecleared" );
++        xml_children( node, load_tile_part, state );
++    }
++    free( id );
++}
++
++/* the saved tiles, read once as the first tile or badge is asked for; called with tiles_cs held */
++static void tiles_load(void)
++{
++    WCHAR path[MAX_PATH], *text = NULL;
++    IXmlDocument *doc = NULL;
++    IXmlElement *root = NULL;
++    IXmlNode *node;
++    LARGE_INTEGER size;
++    HANDLE file;
++    char *data = NULL;
++    DWORD got = 0;
++    int len = 0;
++
++    if (tiles_loaded) return;
++    tiles_loaded = TRUE;
++    if (!tiles_path( path, FALSE )) return;
++    file = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL );
++    if (file == INVALID_HANDLE_VALUE) return;
++    if (GetFileSizeEx( file, &size ) && size.QuadPart > 0 && size.QuadPart < 64 * 1024 * 1024 &&
++        (data = malloc( size.QuadPart )) && ReadFile( file, data, size.QuadPart, &got, NULL ) &&
++        (len = MultiByteToWideChar( CP_UTF8, 0, data, got, NULL, 0 )) > 0 && (text = malloc( len * sizeof(WCHAR) )))
++        MultiByteToWideChar( CP_UTF8, 0, data, got, text, len );
++    CloseHandle( file );
++    free( data );
++    if (text && SUCCEEDED(xml_parse( text, len, &doc )) &&
++        SUCCEEDED(IXmlDocument_get_DocumentElement( doc, &root )) && root &&
++        SUCCEEDED(IXmlElement_QueryInterface( root, &IID_IXmlNode, (void **)&node )))
++    {
++        xml_children( node, load_tile, NULL );
++        IXmlNode_Release( node );
++    }
++    else if (text) WARN( "%s isn't readable\n", debugstr_w( path ) );
++    if (root) IXmlElement_Release( root );
++    if (doc) IXmlDocument_Release( doc );
++    free( text );
++}
++
++/* a tile's state, made on first use, with the saved tiles read in and anything due delivered */
++static struct tile_state *tile_state_get( const WCHAR *id )
++{
++    struct tile_state *state;
++
++    EnterCriticalSection( &tiles_cs );
++    tiles_load();
++    if ((state = state_find( id )) && tile_refresh( state )) tiles_save();
+     LeaveCriticalSection( &tiles_cs );
+     return state;
+ }
+ 
++/* ---- badges (badge.c): a tile's badge, and the URI it polls for badge XML ---- */
++
++void tiles_set_badge( const WCHAR *id, const WCHAR *value, INT64 expires )
++{
++    struct tile_state *state;
++
++    EnterCriticalSection( &tiles_cs );
++    tiles_load();
++    if ((state = state_find( id )))
++    {
++        tile_refresh( state );
++        free( state->badge );
++        state->badge = value && *value ? wcsdup( value ) : NULL;
++        state->badge_expires = state->badge ? expires : 0;
++        if (state->badge) state->badge_updated = now_ticks();
++        else state->badge_cleared = now_ticks();
++        tiles_save();
++    }
++    LeaveCriticalSection( &tiles_cs );
++}
++
++void tiles_set_badge_periodic( const WCHAR *id, const WCHAR *uri, INT64 start, PeriodicUpdateRecurrence recurrence )
++{
++    struct tile_state *state;
++
++    EnterCriticalSection( &tiles_cs );
++    tiles_load();
++    if ((state = state_find( id )))
++    {
++        free( state->badge_uri );
++        state->badge_uri = uri && *uri ? wcsdup( uri ) : NULL;
++        state->badge_start = start;
++        state->badge_recurrence = recurrence;
++        tiles_save();
++    }
++    LeaveCriticalSection( &tiles_cs );
++}
++
+ static BOOL same_tag( ITileNotification *a, ITileNotification *b )
+ {
+     HSTRING tag_a = NULL, tag_b = NULL;
+@@ -395,67 +1256,49 @@
+ static HRESULT WINAPI tile_updater_Update( ITileUpdater *iface, ITileNotification *notification )
+ {
+     struct tile_state *state = impl_from_ITileUpdater( iface )->state;
+-    ITileNotification *dropped[MAX_TILE_QUEUE + 1];
+-    UINT32 i, dropped_count = 0;
+ 
+     TRACE( "(%p, %p)\n", iface, notification );
+     if (!notification) return E_POINTER;
+     ITileNotification_AddRef( notification );
+     EnterCriticalSection( &tiles_cs );
+-    if (!state->queue)
+-    {
+-        /* the notification replaces what the tile showed */
+-        for (i = 0; i < state->count; i++) dropped[dropped_count++] = state->current[i];
+-        state->count = 0;
+-    }
+-    else
+-    {
+-        /* one with the same tag replaces its predecessor; the oldest goes past five */
+-        for (i = 0; i < state->count; i++)
+-        {
+-            if (!same_tag( state->current[i], notification )) continue;
+-            dropped[dropped_count++] = state->current[i];
+-            memmove( &state->current[i], &state->current[i + 1], (state->count - i - 1) * sizeof(*state->current) );
+-            state->count--;
+-            break;
+-        }
+-        if (state->count == MAX_TILE_QUEUE)
+-        {
+-            dropped[dropped_count++] = state->current[0];
+-            memmove( &state->current[0], &state->current[1], (MAX_TILE_QUEUE - 1) * sizeof(*state->current) );
+-            state->count--;
+-        }
+-    }
+-    state->current[state->count++] = notification;
++    tile_refresh( state );
++    tile_push( state, notification, now_ticks() );
++    tile_refresh( state );   /* one already expired goes at once */
++    tiles_save();
+     LeaveCriticalSection( &tiles_cs );
+-    for (i = 0; i < dropped_count; i++) ITileNotification_Release( dropped[i] );
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI tile_updater_Clear( ITileUpdater *iface )
+ {
+     struct tile_state *state = impl_from_ITileUpdater( iface )->state;
+-    ITileNotification *dropped[MAX_TILE_QUEUE];
+-    UINT32 i, count;
++    UINT32 i;
+ 
+     TRACE( "(%p)\n", iface );
+     EnterCriticalSection( &tiles_cs );
+-    count = state->count;
+-    memcpy( dropped, state->current, count * sizeof(*dropped) );
++    for (i = 0; i < state->count; i++) ITileNotification_Release( state->current[i] );
+     state->count = 0;
++    state->cleared = now_ticks();
++    tile_refresh( state );
++    tiles_save();
+     LeaveCriticalSection( &tiles_cs );
+-    for (i = 0; i < count; i++) ITileNotification_Release( dropped[i] );
+     return S_OK;
+ }
+ 
+-static HRESULT WINAPI tile_updater_EnableNotificationQueue( ITileUpdater *iface, boolean enable )
++static void queue_enable( struct tile_state *state, int size, boolean enable )
+ {
+-    struct tile_state *state = impl_from_ITileUpdater( iface )->state;
++    int i;
+ 
+-    TRACE( "(%p, %d)\n", iface, enable );
+     EnterCriticalSection( &tiles_cs );
+-    state->queue = !!enable;
++    for (i = 0; i < QUEUE_SIZES; i++) if (size < 0 || i == size) state->queue[i] = !!enable;
++    tiles_save();
+     LeaveCriticalSection( &tiles_cs );
++}
++
++static HRESULT WINAPI tile_updater_EnableNotificationQueue( ITileUpdater *iface, boolean enable )
++{
++    TRACE( "(%p, %d)\n", iface, enable );
++    queue_enable( impl_from_ITileUpdater( iface )->state, -1, enable );
+     return S_OK;
+ }
+ 
+@@ -481,11 +1324,34 @@
+     {
+         state->scheduled = grown;
+         IScheduledTileNotification_AddRef( (state->scheduled[state->scheduled_count++] = scheduled) );
++        tile_refresh( state );   /* one already due shows at once */
++        tiles_save();
+     }
+     LeaveCriticalSection( &tiles_cs );
+     return hr;
+ }
+ 
++/* the one given, or one read back from the file: the same Id (or tag) and delivery time */
++static BOOL same_scheduled( IScheduledTileNotification *a, IScheduledTileNotification *b )
++{
++    HSTRING id_a = NULL, id_b = NULL;
++    INT32 order = 1;
++
++    if (a == b) return TRUE;
++    if (scheduled_delivery( a ) != scheduled_delivery( b )) return FALSE;
++    IScheduledTileNotification_get_Id( a, &id_a );
++    IScheduledTileNotification_get_Id( b, &id_b );
++    if (!WindowsGetStringLen( id_a ) && !WindowsGetStringLen( id_b ))
++    {
++        IScheduledTileNotification_get_Tag( a, &id_a );
++        IScheduledTileNotification_get_Tag( b, &id_b );
++    }
++    if (WindowsGetStringLen( id_a )) WindowsCompareStringOrdinal( id_a, id_b, &order );
++    WindowsDeleteString( id_a );
++    WindowsDeleteString( id_b );
++    return !order;
++}
++
+ static HRESULT WINAPI tile_updater_RemoveFromSchedule( ITileUpdater *iface, IScheduledTileNotification *scheduled )
+ {
+     struct tile_state *state = impl_from_ITileUpdater( iface )->state;
+@@ -493,13 +1359,15 @@
+     UINT32 i;
+ 
+     TRACE( "(%p, %p)\n", iface, scheduled );
++    if (!scheduled) return E_POINTER;
+     EnterCriticalSection( &tiles_cs );
+     for (i = 0; i < state->scheduled_count; i++)
+     {
+-        if (state->scheduled[i] != scheduled) continue;
+-        removed = scheduled;
++        if (!same_scheduled( state->scheduled[i], scheduled )) continue;
++        removed = state->scheduled[i];
+         memmove( &state->scheduled[i], &state->scheduled[i + 1], (state->scheduled_count - i - 1) * sizeof(*state->scheduled) );
+         state->scheduled_count--;
++        tiles_save();
+         break;
+     }
+     LeaveCriticalSection( &tiles_cs );
+@@ -513,28 +1381,49 @@
+     return tile_schedule_list( impl_from_ITileUpdater( iface )->state, notifications );
+ }
+ 
+-/* the URIs are kept; Windows polls them for tile XML, which only a tile on screen would show */
+-static void periodic_set( ITileUpdater *iface, UINT32 count, PeriodicUpdateRecurrence interval )
++/* the URIs are kept and saved; Windows polls them for tile XML, and a launcher showing the tile does */
++static void periodic_set( ITileUpdater *iface, WCHAR **uris, UINT32 count, INT64 start, PeriodicUpdateRecurrence interval )
+ {
+     struct tile_state *state = impl_from_ITileUpdater( iface )->state;
++    UINT32 i;
+ 
+     EnterCriticalSection( &tiles_cs );
++    for (i = 0; i < state->periodic_count; i++) free( state->periodic[i] );
++    for (i = 0; i < count; i++) state->periodic[i] = uris[i];
+     state->periodic_count = count;
++    state->periodic_start = start;
+     state->recurrence = interval;
++    tiles_save();
+     LeaveCriticalSection( &tiles_cs );
+ }
+ 
+-static UINT32 uri_count( __FIIterable_1_Windows__CFoundation__CUri *uris )
++WCHAR *tiles_uri_string( IUriRuntimeClass *uri )
++{
++    HSTRING str = NULL;
++    WCHAR *ret;
++
++    if (!uri || FAILED(IUriRuntimeClass_get_AbsoluteUri( uri, &str ))) return NULL;
++    ret = wcsdup( WindowsGetStringRawBuffer( str, NULL ) );
++    WindowsDeleteString( str );
++    return ret;
++}
++
++static UINT32 uri_strings( __FIIterable_1_Windows__CFoundation__CUri *uris, WCHAR **out )
+ {
+     __FIIterator_1_Windows__CFoundation__CUri *iterator;
++    IUriRuntimeClass *uri;
+     boolean more = FALSE;
+     UINT32 count = 0;
+ 
+     if (!uris || FAILED(__FIIterable_1_Windows__CFoundation__CUri_First( uris, &iterator ))) return 0;
+     __FIIterator_1_Windows__CFoundation__CUri_get_HasCurrent( iterator, &more );
+-    while (more && count < 5)
++    while (more && count < MAX_PERIODIC_URIS)
+     {
+-        count++;
++        if (SUCCEEDED(__FIIterator_1_Windows__CFoundation__CUri_get_Current( iterator, &uri )) && uri)
++        {
++            if ((out[count] = tiles_uri_string( uri ))) count++;
++            IUriRuntimeClass_Release( uri );
++        }
+         if (FAILED(__FIIterator_1_Windows__CFoundation__CUri_MoveNext( iterator, &more ))) break;
+     }
+     __FIIterator_1_Windows__CFoundation__CUri_Release( iterator );
+@@ -543,41 +1432,51 @@
+ 
+ static HRESULT WINAPI tile_updater_StartPeriodicUpdate( ITileUpdater *iface, __x_ABI_CWindows_CFoundation_CIUriRuntimeClass *uri, PeriodicUpdateRecurrence interval )
+ {
++    WCHAR *str;
++
+     TRACE( "(%p, %p, %d)\n", iface, uri, interval );
+     if (!uri) return E_POINTER;
+-    periodic_set( iface, 1, interval );
++    if (!(str = tiles_uri_string( uri ))) return E_INVALIDARG;
++    periodic_set( iface, &str, 1, 0, interval );
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI tile_updater_StartPeriodicUpdateAtTime( ITileUpdater *iface, __x_ABI_CWindows_CFoundation_CIUriRuntimeClass *uri, __x_ABI_CWindows_CFoundation_CDateTime start, PeriodicUpdateRecurrence interval )
+ {
+-    TRACE( "(%p, %p, %d)\n", iface, uri, interval );
++    WCHAR *str;
++
++    TRACE( "(%p, %p, %I64d, %d)\n", iface, uri, start.UniversalTime, interval );
+     if (!uri) return E_POINTER;
+-    periodic_set( iface, 1, interval );
++    if (!(str = tiles_uri_string( uri ))) return E_INVALIDARG;
++    periodic_set( iface, &str, 1, start.UniversalTime, interval );
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI tile_updater_StopPeriodicUpdate( ITileUpdater *iface )
+ {
+     TRACE( "(%p)\n", iface );
+-    periodic_set( iface, 0, 0 );
++    periodic_set( iface, NULL, 0, 0, 0 );
+     return S_OK;
+ }
+ 
+ /* up to five URIs, one per queued notification */
+ static HRESULT WINAPI tile_updater_StartPeriodicUpdateBatch( ITileUpdater *iface, __FIIterable_1_Windows__CFoundation__CUri *uris, PeriodicUpdateRecurrence interval )
+ {
++    WCHAR *strs[MAX_PERIODIC_URIS];
++
+     TRACE( "(%p, %p, %d)\n", iface, uris, interval );
+     if (!uris) return E_POINTER;
+-    periodic_set( iface, uri_count( uris ), interval );
++    periodic_set( iface, strs, uri_strings( uris, strs ), 0, interval );
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI tile_updater_StartPeriodicUpdateBatchAtTime( ITileUpdater *iface, __FIIterable_1_Windows__CFoundation__CUri *uris, __x_ABI_CWindows_CFoundation_CDateTime start, PeriodicUpdateRecurrence interval )
+ {
++    WCHAR *strs[MAX_PERIODIC_URIS];
++
+     TRACE( "(%p, %p, %d)\n", iface, uris, interval );
+     if (!uris) return E_POINTER;
+-    periodic_set( iface, uri_count( uris ), interval );
++    periodic_set( iface, strs, uri_strings( uris, strs ), start.UniversalTime, interval );
+     return S_OK;
+ }
+ 
+@@ -603,6 +1502,43 @@
+     tile_updater_StartPeriodicUpdateBatchAtTime,
+ };
+ 
++DEFINE_IINSPECTABLE( tile_updater2, ITileUpdater2, struct tile_updater, ITileUpdater_iface );
++
++/* the queue for each tile size; there is one list of notifications, queued when any size queues */
++static HRESULT WINAPI tile_updater2_EnableNotificationQueueForSquare150x150( ITileUpdater2 *iface, boolean enable )
++{
++    TRACE( "(%p, %d)\n", iface, enable );
++    queue_enable( impl_from_ITileUpdater2( iface )->state, QUEUE_SQUARE150, enable );
++    return S_OK;
++}
++
++static HRESULT WINAPI tile_updater2_EnableNotificationQueueForWide310x150( ITileUpdater2 *iface, boolean enable )
++{
++    TRACE( "(%p, %d)\n", iface, enable );
++    queue_enable( impl_from_ITileUpdater2( iface )->state, QUEUE_WIDE310, enable );
++    return S_OK;
++}
++
++static HRESULT WINAPI tile_updater2_EnableNotificationQueueForSquare310x310( ITileUpdater2 *iface, boolean enable )
++{
++    TRACE( "(%p, %d)\n", iface, enable );
++    queue_enable( impl_from_ITileUpdater2( iface )->state, QUEUE_SQUARE310, enable );
++    return S_OK;
++}
++
++static const ITileUpdater2Vtbl tile_updater2_vtbl =
++{
++    tile_updater2_QueryInterface,
++    tile_updater2_AddRef,
++    tile_updater2_Release,
++    tile_updater2_GetIids,
++    tile_updater2_GetRuntimeClassName,
++    tile_updater2_GetTrustLevel,
++    tile_updater2_EnableNotificationQueueForSquare150x150,
++    tile_updater2_EnableNotificationQueueForWide310x150,
++    tile_updater2_EnableNotificationQueueForSquare310x310,
++};
++
+ static HRESULT create_tile_updater( const WCHAR *id, ITileUpdater **out )
+ {
+     struct tile_updater *impl;
+@@ -616,6 +1552,7 @@
+         return E_OUTOFMEMORY;
+     }
+     impl->ITileUpdater_iface.lpVtbl = &tile_updater_vtbl;
++    impl->ITileUpdater2_iface.lpVtbl = &tile_updater2_vtbl;
+     impl->ref = 1;
+     *out = &impl->ITileUpdater_iface;
+     return S_OK;
+@@ -765,6 +1702,8 @@
+     ITileNotification ITileNotification_iface;
+     IXmlDocument *content;
+     HSTRING tag;
++    INT64 expires;              /* DateTime ticks, 0: never */
++    INT64 updated;              /* when it was put on the tile */
+     LONG ref;
+ };
+ 
+@@ -812,20 +1751,21 @@
+ 
+ static HRESULT WINAPI tile_notification_GetIids( ITileNotification *iface, ULONG *count, IID **iids )
+ {
+-    FIXME( "(%p, %p, %p): stub!\n", iface, count, iids );
+-    return E_NOTIMPL;
++    *count = 0;
++    *iids = NULL;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI tile_notification_GetRuntimeClassName( ITileNotification *iface, HSTRING *name )
+ {
+-    FIXME( "(%p, %p): stub!\n", iface, name );
+-    return E_NOTIMPL;
++    return WindowsCreateString( RuntimeClass_Windows_UI_Notifications_TileNotification,
++                                wcslen( RuntimeClass_Windows_UI_Notifications_TileNotification ), name );
+ }
+ 
+ static HRESULT WINAPI tile_notification_GetTrustLevel( ITileNotification *iface, TrustLevel *level )
+ {
+-    FIXME( "(%p, %p): stub!\n", iface, level );
+-    return E_NOTIMPL;
++    *level = BaseTrust;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI tile_notification_get_Content( ITileNotification *iface, IXmlDocument **value )
+@@ -837,17 +1777,19 @@
+     return S_OK;
+ }
+ 
++/* when the tile drops it (kept and saved: a launcher drops it then too) */
+ static HRESULT WINAPI tile_notification_put_ExpirationTime( ITileNotification *iface, __FIReference_1_DateTime *value )
+ {
+-    FIXME( "(%p, %p): semi-stub!\n", iface, value );
++    TRACE( "(%p, %p)\n", iface, value );
++    impl_from_ITileNotification( iface )->expires = reference_ticks( value );
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI tile_notification_get_ExpirationTime( ITileNotification *iface, __FIReference_1_DateTime **value )
+ {
+     TRACE( "(%p, %p)\n", iface, value );
+-    *value = NULL;
+-    return S_OK;
++    if (!value) return E_POINTER;
++    return box_ticks( impl_from_ITileNotification( iface )->expires, value );
+ }
+ 
+ static HRESULT WINAPI tile_notification_put_Tag( ITileNotification *iface, HSTRING value )
+@@ -934,25 +1876,27 @@
+ 
+ static HRESULT WINAPI tile_act_factory_GetIids( IActivationFactory *iface, ULONG *count, IID **iids )
+ {
+-    FIXME( "(%p, %p, %p): stub!\n", iface, count, iids );
+-    return E_NOTIMPL;
++    *count = 0;
++    *iids = NULL;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI tile_act_factory_GetRuntimeClassName( IActivationFactory *iface, HSTRING *name )
+ {
+-    FIXME( "(%p, %p): stub!\n", iface, name );
+-    return E_NOTIMPL;
++    return WindowsCreateString( RuntimeClass_Windows_UI_Notifications_TileNotification,
++                                wcslen( RuntimeClass_Windows_UI_Notifications_TileNotification ), name );
+ }
+ 
+ static HRESULT WINAPI tile_act_factory_GetTrustLevel( IActivationFactory *iface, TrustLevel *level )
+ {
+-    FIXME( "(%p, %p): stub!\n", iface, level );
+-    return E_NOTIMPL;
++    *level = BaseTrust;
++    return S_OK;
+ }
+ 
++/* made from its content only, as on Windows */
+ static HRESULT WINAPI tile_act_factory_ActivateInstance( IActivationFactory *iface, IInspectable **out )
+ {
+-    FIXME( "(%p, %p): stub!\n", iface, out );
++    *out = NULL;
+     return E_NOTIMPL;
+ }
+ 
+@@ -969,20 +1913,34 @@
+ 
+ DEFINE_IINSPECTABLE( tile_factory, ITileNotificationFactory, struct tile_factory, IActivationFactory_iface );
+ 
+-static HRESULT WINAPI tile_factory_CreateTileNotification( ITileNotificationFactory *iface, IXmlDocument *content, ITileNotification **out )
++/* when a notification was put on a tile: ours only (an app can't make its own) */
++static INT64 *tile_updated( ITileNotification *notification )
+ {
+-    struct tile_notification *impl;
++    if (notification->lpVtbl != &tile_notification_vtbl) return NULL;
++    return &impl_from_ITileNotification( notification )->updated;
++}
+ 
+-    TRACE( "(%p, %p, %p)\n", iface, content, out );
++static HRESULT tile_notification_new( IXmlDocument *content, ITileNotification **out )
++{
++    struct tile_notification *impl;
+ 
++    if (!out) return E_POINTER;
++    *out = NULL;
++    if (!content) return E_INVALIDARG;
+     if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
+     impl->ITileNotification_iface.lpVtbl = &tile_notification_vtbl;
+-    if ((impl->content = content)) IXmlDocument_AddRef( content );
++    IXmlDocument_AddRef( (impl->content = content) );
+     impl->ref = 1;
+     *out = &impl->ITileNotification_iface;
+     return S_OK;
+ }
+ 
++static HRESULT WINAPI tile_factory_CreateTileNotification( ITileNotificationFactory *iface, IXmlDocument *content, ITileNotification **out )
++{
++    TRACE( "(%p, %p, %p)\n", iface, content, out );
++    return tile_notification_new( content, out );
++}
++
+ static const ITileNotificationFactoryVtbl tile_factory_vtbl =
+ {
+     tile_factory_QueryInterface,
+diff --git a/dlls/wpnapps/badge.c b/dlls/wpnapps/badge.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/wpnapps/badge.c
+@@ -0,0 +1,212 @@
++/*
++ * Windows.UI.Notifications.BadgeUpdater: a tile's badge (a number, or a glyph such as "alert"), kept with the tile's
++ * state in the package's Settings\tiles.xml (tile_notification.c), where a launcher shows it on the app's tile.
++ * BadgeUpdateManager and BadgeNotification are badge_gen.c's.
++ */
++
++#define COBJMACROS
++#include <roapi.h>
++#include <winstring.h>
++#include "windef.h"
++#include "winbase.h"
++
++#define WIDL_using_Windows_Foundation
++#include "windows.foundation.h"
++#include "private.h"
++
++#include <wine/debug.h>
++#include "wine/iid_once.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(wpnapps);
++
++struct badge_updater
++{
++    IBadgeUpdater IBadgeUpdater_iface;
++    LONG ref;
++    WCHAR *id;                  /* "" for the app's tile, or a secondary tile's id */
++};
++
++static inline struct badge_updater *impl_from_IBadgeUpdater( IBadgeUpdater *iface )
++{
++    return CONTAINING_RECORD( iface, struct badge_updater, IBadgeUpdater_iface );
++}
++
++static HRESULT WINAPI badge_updater_QueryInterface( IBadgeUpdater *iface, REFIID iid, void **out )
++{
++    struct badge_updater *impl = impl_from_IBadgeUpdater( iface );
++
++    TRACE( "(%p, %s, %p)\n", iface, debugstr_guid( iid ), out );
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IBadgeUpdater ))
++    {
++        IBadgeUpdater_AddRef( (*out = &impl->IBadgeUpdater_iface) );
++        return S_OK;
++    }
++    *out = NULL;
++    if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE\n", debugstr_guid( iid ) );
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI badge_updater_AddRef( IBadgeUpdater *iface )
++{
++    return InterlockedIncrement( &impl_from_IBadgeUpdater( iface )->ref );
++}
++
++static ULONG WINAPI badge_updater_Release( IBadgeUpdater *iface )
++{
++    struct badge_updater *impl = impl_from_IBadgeUpdater( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++
++    if (!ref)
++    {
++        free( impl->id );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI badge_updater_GetIids( IBadgeUpdater *iface, ULONG *count, IID **iids )
++{
++    *count = 0;
++    *iids = NULL;
++    return S_OK;
++}
++
++static HRESULT WINAPI badge_updater_GetRuntimeClassName( IBadgeUpdater *iface, HSTRING *name )
++{
++    return WindowsCreateString( RuntimeClass_Windows_UI_Notifications_BadgeUpdater,
++                                wcslen( RuntimeClass_Windows_UI_Notifications_BadgeUpdater ), name );
++}
++
++static HRESULT WINAPI badge_updater_GetTrustLevel( IBadgeUpdater *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++/* <badge value="7"/>: the badge shows it until it expires, Clear, or another update; "none" and 0 take it away */
++static HRESULT WINAPI badge_updater_Update( IBadgeUpdater *iface, IBadgeNotification *notification )
++{
++    struct badge_updater *impl = impl_from_IBadgeUpdater( iface );
++    IReference_DateTime *expires = NULL;
++    IXmlDocument *content = NULL;
++    DateTime time = {0};
++    WCHAR *value;
++
++    TRACE( "(%p, %p)\n", iface, notification );
++    if (!notification) return E_POINTER;
++    IBadgeNotification_get_Content( notification, &content );
++    if (!content) return E_INVALIDARG;
++    value = tiles_xml_attr( content, L"value" );
++    IXmlDocument_Release( content );
++    if (SUCCEEDED(IBadgeNotification_get_ExpirationTime( notification, &expires )) && expires)
++    {
++        IReference_DateTime_get_Value( expires, &time );
++        IReference_DateTime_Release( expires );
++    }
++    TRACE( "badge %s\n", debugstr_w( value ) );
++    if (value && (!wcscmp( value, L"none" ) || (iswdigit( *value ) && !wcstoul( value, NULL, 10 ))))
++    {
++        free( value );
++        value = NULL;
++    }
++    tiles_set_badge( impl->id, value, time.UniversalTime );
++    free( value );
++    return S_OK;
++}
++
++static HRESULT WINAPI badge_updater_Clear( IBadgeUpdater *iface )
++{
++    TRACE( "(%p)\n", iface );
++    tiles_set_badge( impl_from_IBadgeUpdater( iface )->id, NULL, 0 );
++    return S_OK;
++}
++
++/* the URI is kept and saved: it returns badge XML, which a launcher showing the tile polls */
++static HRESULT WINAPI badge_updater_StartPeriodicUpdate( IBadgeUpdater *iface, IUriRuntimeClass *uri, PeriodicUpdateRecurrence interval )
++{
++    WCHAR *str;
++
++    TRACE( "(%p, %p, %d)\n", iface, uri, interval );
++    if (!uri) return E_POINTER;
++    if (!(str = tiles_uri_string( uri ))) return E_INVALIDARG;
++    tiles_set_badge_periodic( impl_from_IBadgeUpdater( iface )->id, str, 0, interval );
++    free( str );
++    return S_OK;
++}
++
++static HRESULT WINAPI badge_updater_StartPeriodicUpdateAtTime( IBadgeUpdater *iface, IUriRuntimeClass *uri, DateTime start, PeriodicUpdateRecurrence interval )
++{
++    WCHAR *str;
++
++    TRACE( "(%p, %p, %I64d, %d)\n", iface, uri, start.UniversalTime, interval );
++    if (!uri) return E_POINTER;
++    if (!(str = tiles_uri_string( uri ))) return E_INVALIDARG;
++    tiles_set_badge_periodic( impl_from_IBadgeUpdater( iface )->id, str, start.UniversalTime, interval );
++    free( str );
++    return S_OK;
++}
++
++static HRESULT WINAPI badge_updater_StopPeriodicUpdate( IBadgeUpdater *iface )
++{
++    TRACE( "(%p)\n", iface );
++    tiles_set_badge_periodic( impl_from_IBadgeUpdater( iface )->id, NULL, 0, 0 );
++    return S_OK;
++}
++
++static const IBadgeUpdaterVtbl badge_updater_vtbl =
++{
++    badge_updater_QueryInterface,
++    badge_updater_AddRef,
++    badge_updater_Release,
++    badge_updater_GetIids,
++    badge_updater_GetRuntimeClassName,
++    badge_updater_GetTrustLevel,
++    badge_updater_Update,
++    badge_updater_Clear,
++    badge_updater_StartPeriodicUpdate,
++    badge_updater_StartPeriodicUpdateAtTime,
++    badge_updater_StopPeriodicUpdate,
++};
++
++static HRESULT badge_updater_create( const WCHAR *id, IInspectable **out )
++{
++    struct badge_updater *impl;
++
++    if (!out) return E_POINTER;
++    *out = NULL;
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    if (!(impl->id = wcsdup( id )))
++    {
++        free( impl );
++        return E_OUTOFMEMORY;
++    }
++    impl->IBadgeUpdater_iface.lpVtbl = &badge_updater_vtbl;
++    impl->ref = 1;
++    *out = (IInspectable *)&impl->IBadgeUpdater_iface;
++    return S_OK;
++}
++
++/* BadgeUpdateManager's (and BadgeUpdateManagerForUser's) methods, from badge_gen.c */
++
++HRESULT badge_updater_for_app( void *iface, IInspectable **value )
++{
++    TRACE( "iface %p.\n", iface );
++    return badge_updater_create( L"", value );
++}
++
++/* an app's tile by its application ID in the package: this process' app has one */
++HRESULT badge_updater_for_app_id( void *iface, HSTRING app_id, IInspectable **value )
++{
++    TRACE( "iface %p, app_id %s.\n", iface, debugstr_hstring( app_id ) );
++    return badge_updater_create( L"", value );
++}
++
++HRESULT badge_updater_for_tile( void *iface, HSTRING tile_id, IInspectable **value )
++{
++    TRACE( "iface %p, tile_id %s.\n", iface, debugstr_hstring( tile_id ) );
++    if (!value) return E_POINTER;
++    *value = NULL;
++    if (!WindowsGetStringLen( tile_id )) return E_INVALIDARG;
++    return badge_updater_create( WindowsGetStringRawBuffer( tile_id, NULL ), value );
++}
+diff --git a/dlls/wpnapps/badge_gen.c b/dlls/wpnapps/badge_gen.c
+--- a/dlls/wpnapps/badge_gen.c
++++ b/dlls/wpnapps/badge_gen.c
+@@ -1,5 +1,5 @@
+ /* Generated by scripts/winrt-bag-gen.py from Windows metadata: do not edit, run the script again.
+- * Windows.UI.Notifications.BadgeUpdateManager Windows.UI.Notifications.BadgeUpdateManagerForUser Windows.UI.Notifications.BadgeUpdater Windows.UI.Notifications.BadgeNotification --hand=IBadgeUpdateManagerStatics.GetTemplateContent=badge_template_content --hand=IBadgeUpdateManagerForUser.GetTemplateContent=badge_template_content */
++ * Windows.UI.Notifications.BadgeUpdateManager Windows.UI.Notifications.BadgeUpdateManagerForUser -Windows.UI.Notifications.BadgeUpdater Windows.UI.Notifications.BadgeNotification --hand=IBadgeUpdateManagerStatics.CreateBadgeUpdaterForApplication=badge_updater_for_app --hand=IBadgeUpdateManagerStatics.CreateBadgeUpdaterForApplicationWithId=badge_updater_for_app_id --hand=IBadgeUpdateManagerStatics.CreateBadgeUpdaterForSecondaryTile=badge_updater_for_tile --hand=IBadgeUpdateManagerStatics.GetTemplateContent=badge_template_content --hand=IBadgeUpdateManagerForUser.CreateBadgeUpdaterForApplication=badge_updater_for_app --hand=IBadgeUpdateManagerForUser.CreateBadgeUpdaterForApplicationWithId=badge_updater_for_app_id --hand=IBadgeUpdateManagerForUser.CreateBadgeUpdaterForSecondaryTile=badge_updater_for_tile --hand=IBadgeUpdateManagerForUser.GetTemplateContent=badge_template_content */
+ 
+ #include <stdarg.h>
+ #include "windef.h"
+@@ -15,14 +15,12 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(badge);
+ 
+-typedef struct { UINT64 v[1]; } bag_struct8_8;
+ 
+ static const GUID IID_bag_Windows_UI_Notifications_IBadgeNotification = {0x075cb4ca,0xd08a,0x4e2f,{0x92,0x33,0x7e,0x28,0x9c,0x1f,0x77,0x22}};
+ static const GUID IID_bag_Windows_UI_Notifications_IBadgeNotificationFactory = {0xedf255ce,0x0618,0x4d59,{0x94,0x8a,0x5a,0x61,0x04,0x0c,0x52,0xf9}};
+ static const GUID IID_bag_Windows_UI_Notifications_IBadgeUpdateManagerForUser = {0x996b21bc,0x0386,0x44e5,{0xba,0x8d,0x0c,0x10,0x77,0xa6,0x2e,0x92}};
+ static const GUID IID_bag_Windows_UI_Notifications_IBadgeUpdateManagerStatics = {0x33400faa,0x6dd5,0x4105,{0xae,0xbc,0x9b,0x50,0xfc,0xa4,0x92,0xda}};
+ static const GUID IID_bag_Windows_UI_Notifications_IBadgeUpdateManagerStatics2 = {0x979a35ce,0xf940,0x48bf,{0x94,0xe8,0xca,0x24,0x4d,0x40,0x0b,0x41}};
+-static const GUID IID_bag_Windows_UI_Notifications_IBadgeUpdater = {0xb5fa1fd4,0x7562,0x4f6c,{0xbf,0xa3,0x1b,0x6e,0xd2,0xe5,0x7f,0x2f}};
+ 
+ /* a new object of a class, as one of its interfaces */
+ static inline IInspectable *bag_new_as( const struct bag_class *cls, const GUID *iid )
+@@ -35,27 +33,26 @@
+ static const struct bag_class bag_class_Windows_UI_Notifications_BadgeUpdateManager;
+ static const struct bag_class bag_class_Windows_UI_Notifications_BadgeUpdateManager_statics;
+ static const struct bag_class bag_class_Windows_UI_Notifications_BadgeUpdateManagerForUser;
+-static const struct bag_class bag_class_Windows_UI_Notifications_BadgeUpdater;
+ static const struct bag_class bag_class_Windows_UI_Notifications_BadgeNotification;
+ static const struct bag_class bag_class_Windows_UI_Notifications_BadgeNotification_factory;
+ 
+ static HRESULT WINAPI bag_Windows_UI_Notifications_BadgeUpdateManager_statics_IBadgeUpdateManagerStatics_CreateBadgeUpdaterForApplication( void *iface, IInspectable * *value )
+ {
++    extern HRESULT badge_updater_for_app( void *iface, IInspectable * *value );
+     TRACE( "iface %p.\n", iface );
+-    *value = bag_new( &bag_class_Windows_UI_Notifications_BadgeUpdater );
+-    return S_OK;
++    return badge_updater_for_app( iface, value );
+ }
+ static HRESULT WINAPI bag_Windows_UI_Notifications_BadgeUpdateManager_statics_IBadgeUpdateManagerStatics_CreateBadgeUpdaterForApplicationWithId( void *iface, HSTRING applicationId, IInspectable * *value )
+ {
++    extern HRESULT badge_updater_for_app_id( void *iface, HSTRING applicationId, IInspectable * *value );
+     TRACE( "iface %p.\n", iface );
+-    *value = bag_new( &bag_class_Windows_UI_Notifications_BadgeUpdater );
+-    return S_OK;
++    return badge_updater_for_app_id( iface, applicationId, value );
+ }
+ static HRESULT WINAPI bag_Windows_UI_Notifications_BadgeUpdateManager_statics_IBadgeUpdateManagerStatics_CreateBadgeUpdaterForSecondaryTile( void *iface, HSTRING tileId, IInspectable * *value )
+ {
++    extern HRESULT badge_updater_for_tile( void *iface, HSTRING tileId, IInspectable * *value );
+     TRACE( "iface %p.\n", iface );
+-    *value = bag_new( &bag_class_Windows_UI_Notifications_BadgeUpdater );
+-    return S_OK;
++    return badge_updater_for_tile( iface, tileId, value );
+ }
+ static HRESULT WINAPI bag_Windows_UI_Notifications_BadgeUpdateManager_statics_IBadgeUpdateManagerStatics_GetTemplateContent( void *iface, INT32 type, IInspectable * *value )
+ {
+@@ -102,21 +99,21 @@
+ 
+ static HRESULT WINAPI bag_Windows_UI_Notifications_BadgeUpdateManagerForUser_IBadgeUpdateManagerForUser_CreateBadgeUpdaterForApplication( void *iface, IInspectable * *value )
+ {
++    extern HRESULT badge_updater_for_app( void *iface, IInspectable * *value );
+     TRACE( "iface %p.\n", iface );
+-    *value = bag_new( &bag_class_Windows_UI_Notifications_BadgeUpdater );
+-    return S_OK;
++    return badge_updater_for_app( iface, value );
+ }
+ static HRESULT WINAPI bag_Windows_UI_Notifications_BadgeUpdateManagerForUser_IBadgeUpdateManagerForUser_CreateBadgeUpdaterForApplicationWithId( void *iface, HSTRING applicationId, IInspectable * *value )
+ {
++    extern HRESULT badge_updater_for_app_id( void *iface, HSTRING applicationId, IInspectable * *value );
+     TRACE( "iface %p.\n", iface );
+-    *value = bag_new( &bag_class_Windows_UI_Notifications_BadgeUpdater );
+-    return S_OK;
++    return badge_updater_for_app_id( iface, applicationId, value );
+ }
+ static HRESULT WINAPI bag_Windows_UI_Notifications_BadgeUpdateManagerForUser_IBadgeUpdateManagerForUser_CreateBadgeUpdaterForSecondaryTile( void *iface, HSTRING tileId, IInspectable * *value )
+ {
++    extern HRESULT badge_updater_for_tile( void *iface, HSTRING tileId, IInspectable * *value );
+     TRACE( "iface %p.\n", iface );
+-    *value = bag_new( &bag_class_Windows_UI_Notifications_BadgeUpdater );
+-    return S_OK;
++    return badge_updater_for_tile( iface, tileId, value );
+ }
+ static HRESULT WINAPI bag_Windows_UI_Notifications_BadgeUpdateManagerForUser_IBadgeUpdateManagerForUser_get_User( void *iface, IInspectable * *value )
+ {
+@@ -140,49 +137,6 @@
+ static const struct bag_class *const bag_autos_Windows_UI_Notifications_BadgeUpdateManagerForUser[] = { NULL };
+ static const struct bag_class bag_class_Windows_UI_Notifications_BadgeUpdateManagerForUser = { L"Windows.UI.Notifications.BadgeUpdateManagerForUser", 1, bag_iids_Windows_UI_Notifications_BadgeUpdateManagerForUser, bag_vtbls_Windows_UI_Notifications_BadgeUpdateManagerForUser, 1, bag_names_Windows_UI_Notifications_BadgeUpdateManagerForUser, bag_kinds_Windows_UI_Notifications_BadgeUpdateManagerForUser, bag_autos_Windows_UI_Notifications_BadgeUpdateManagerForUser, FALSE, NULL, NULL, NULL };
+ 
+-static HRESULT WINAPI bag_Windows_UI_Notifications_BadgeUpdater_IBadgeUpdater_Update( void *iface, IInspectable * notification )
+-{
+-    TRACE( "iface %p.\n", iface );
+-    return S_OK;
+-}
+-static HRESULT WINAPI bag_Windows_UI_Notifications_BadgeUpdater_IBadgeUpdater_Clear( void *iface )
+-{
+-    TRACE( "iface %p.\n", iface );
+-    return S_OK;
+-}
+-static HRESULT WINAPI bag_Windows_UI_Notifications_BadgeUpdater_IBadgeUpdater_StartPeriodicUpdate( void *iface, IInspectable * badgeContent, INT32 requestedInterval )
+-{
+-    TRACE( "iface %p.\n", iface );
+-    return S_OK;
+-}
+-static HRESULT WINAPI bag_Windows_UI_Notifications_BadgeUpdater_IBadgeUpdater_StartPeriodicUpdateAtTime( void *iface, IInspectable * badgeContent, bag_struct8_8 startTime, INT32 requestedInterval )
+-{
+-    TRACE( "iface %p.\n", iface );
+-    return S_OK;
+-}
+-static HRESULT WINAPI bag_Windows_UI_Notifications_BadgeUpdater_IBadgeUpdater_StopPeriodicUpdate( void *iface )
+-{
+-    TRACE( "iface %p.\n", iface );
+-    return S_OK;
+-}
+-/* implements Windows.UI.Notifications.IBadgeUpdater */
+-static const void *const bag_vtbl_Windows_UI_Notifications_BadgeUpdater_Windows_UI_Notifications_IBadgeUpdater[] =
+-{
+-    BAG_HEAD,
+-    bag_Windows_UI_Notifications_BadgeUpdater_IBadgeUpdater_Update,
+-    bag_Windows_UI_Notifications_BadgeUpdater_IBadgeUpdater_Clear,
+-    bag_Windows_UI_Notifications_BadgeUpdater_IBadgeUpdater_StartPeriodicUpdate,
+-    bag_Windows_UI_Notifications_BadgeUpdater_IBadgeUpdater_StartPeriodicUpdateAtTime,
+-    bag_Windows_UI_Notifications_BadgeUpdater_IBadgeUpdater_StopPeriodicUpdate,
+-};
+-
+-static const GUID *const bag_iids_Windows_UI_Notifications_BadgeUpdater[] = { &IID_bag_Windows_UI_Notifications_IBadgeUpdater };
+-static const void *const *const bag_vtbls_Windows_UI_Notifications_BadgeUpdater[] = { bag_vtbl_Windows_UI_Notifications_BadgeUpdater_Windows_UI_Notifications_IBadgeUpdater };
+-static const WCHAR *const bag_names_Windows_UI_Notifications_BadgeUpdater[] = { NULL };
+-static const BYTE bag_kinds_Windows_UI_Notifications_BadgeUpdater[] = { 0 };
+-static const struct bag_class *const bag_autos_Windows_UI_Notifications_BadgeUpdater[] = { NULL };
+-static const struct bag_class bag_class_Windows_UI_Notifications_BadgeUpdater = { L"Windows.UI.Notifications.BadgeUpdater", 1, bag_iids_Windows_UI_Notifications_BadgeUpdater, bag_vtbls_Windows_UI_Notifications_BadgeUpdater, 0, bag_names_Windows_UI_Notifications_BadgeUpdater, bag_kinds_Windows_UI_Notifications_BadgeUpdater, bag_autos_Windows_UI_Notifications_BadgeUpdater, FALSE, NULL, NULL, NULL };
+-
+ static HRESULT WINAPI bag_Windows_UI_Notifications_BadgeNotification_factory_IBadgeNotificationFactory_CreateBadgeNotification( void *iface, IInspectable * content, IInspectable * *value )
+ {
+     IInspectable *obj;
+@@ -241,7 +195,6 @@
+ {
+     &bag_class_Windows_UI_Notifications_BadgeUpdateManager,
+     &bag_class_Windows_UI_Notifications_BadgeUpdateManagerForUser,
+-    &bag_class_Windows_UI_Notifications_BadgeUpdater,
+     &bag_class_Windows_UI_Notifications_BadgeNotification,
+     NULL
+ };
+@@ -251,7 +204,6 @@
+ {
+     "",
+     "o",
+-    "",
+     "oo",
+     NULL
+ };
+@@ -283,6 +235,13 @@
+     return bag_async_new( iid, BAG_RESULT_OBJECT, object, NULL, 0, out );
+ }
+ 
++/* an IAsyncAction complete at once */
++HRESULT badge_async_action( void **out )
++{
++    static const GUID iid = {0x5a648006,0x843a,0x4da9,{0x86,0x5b,0x9d,0x26,0xe5,0xdf,0xad,0x7b}};
++    return bag_async_new( &iid, BAG_RESULT_NONE, NULL, NULL, 0, out );
++}
++
+ BOOL badge_set_value( IInspectable *object, const WCHAR *name, const void *value, size_t size )
+ {
+     int i = badge_is_ours( object ) ? bag_slot( bag_from( object )->cls, name ) : -1;
+diff --git a/dlls/wpnapps/private.h b/dlls/wpnapps/private.h
+--- a/dlls/wpnapps/private.h
++++ b/dlls/wpnapps/private.h
+@@ -95,3 +95,9 @@
+ 
+ #endif /* __WPNAPPS_PRIVATE_H */
+ HRESULT badge_get_activation_factory( const WCHAR *name, IActivationFactory **factory );   /* badge_gen.c */
++/* tile_notification.c: the tiles' store, shared with the badges (badge.c) */
++extern WCHAR *tiles_xml_attr( IXmlDocument *doc, const WCHAR *name );
++extern WCHAR *tiles_uri_string( __x_ABI_CWindows_CFoundation_CIUriRuntimeClass *uri );
++extern void tiles_set_badge( const WCHAR *id, const WCHAR *value, INT64 expires );
++extern void tiles_set_badge_periodic( const WCHAR *id, const WCHAR *uri, INT64 start,
++                                      __x_ABI_CWindows_CUI_CNotifications_CPeriodicUpdateRecurrence recurrence );
+diff --git a/dlls/wpnapps/Makefile.in b/dlls/wpnapps/Makefile.in
+--- a/dlls/wpnapps/Makefile.in
++++ b/dlls/wpnapps/Makefile.in
+@@ -4,6 +4,7 @@
+ UNIX_CFLAGS = $(DBUS_CFLAGS)
+ 
+ SOURCES = \
++	badge.c \
+ 	badge_gen.c \
+ 	classes.idl \
+ 	facebook.c \
+diff --git a/dlls/wpnapps/main.c b/dlls/wpnapps/main.c
+--- a/dlls/wpnapps/main.c
++++ b/dlls/wpnapps/main.c
+@@ -51,7 +51,7 @@
+         return IActivationFactory_QueryInterface( tile_manager_factory, &IID_IActivationFactory, (void **)factory );
+     if (!wcscmp( nameW, RuntimeClass_Windows_UI_Notifications_TileNotification ))
+         return IActivationFactory_QueryInterface( tile_notification_factory, &IID_IActivationFactory, (void **)factory );
+-    /* badges have nowhere to show: badge_gen.c's classes keep what apps give them */
++    /* badges: badge_gen.c's classes, with badge.c's BadgeUpdater keeping the tile's badge */
+     if (!wcsncmp( nameW, L"Windows.UI.Notifications.Badge", 30 ))
+         return badge_get_activation_factory( nameW, factory );
+ 

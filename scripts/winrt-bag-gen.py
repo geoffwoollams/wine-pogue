@@ -222,7 +222,10 @@ class Gen:
         body, decls = [], []
         name = m['name']
         prop = name[4:] if name[:4] in ('get_', 'put_') else None
-        hand = self.hand.get('%s.%s' % ((iface_name or '').rsplit('.', 1)[-1], name))
+        short = (iface_name or '').rsplit('.', 1)[-1]
+        # an overload by its overload name (CreateBadgeUpdaterForApplicationWithId), else by its name
+        overload = attr_string(m['attrs']['OverloadAttribute'], 2)[0] if 'OverloadAttribute' in m['attrs'] else None
+        hand = (overload and self.hand.get('%s.%s' % (short, overload))) or self.hand.get('%s.%s' % (short, name))
         if hand:
             decls.append('extern HRESULT %s( %s );' % (hand, ', '.join(params)))
             body.append('return %s( %s );' % (hand, ', '.join(['iface'] + args)))
