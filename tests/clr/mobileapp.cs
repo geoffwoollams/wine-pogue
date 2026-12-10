@@ -84,6 +84,15 @@ class App : Application
                 Info("device family " + Windows.System.Profile.AnalyticsInfo.VersionInfo.DeviceFamily);
                 return Windows.System.Profile.AnalyticsInfo.VersionInfo.DeviceFamily == "Windows.Mobile";
             });
+            Check("AnalyticsInfo.DeviceForm and GetSystemPropertiesAsync", () =>
+            {
+                var props = Windows.System.Profile.AnalyticsInfo.GetSystemPropertiesAsync(new[]
+                    { "DeviceFamily", "DeviceForm", "OSVersionFull", "FlightRing", "App", "AppVer", "NoSuchThing" }).AsTask().Result;
+                foreach (var p in props) Info(p.Key + " = " + p.Value);
+                return Windows.System.Profile.AnalyticsInfo.DeviceForm == "Mobile" && props["DeviceFamily"] == "Windows.Mobile" &&
+                       props["OSVersionFull"].Split('.').Length == 4 && props["FlightRing"] == "Retail" &&
+                       props["App"] == "WinePogue.ClrTestMobile10" && !props.ContainsKey("NoSuchThing");
+            });
             // what apps look for to tell a phone from a PC (the Windows 10 Mobile Extension SDK)
             Check("Mobile Extension SDK contracts and types present", () =>
             {
