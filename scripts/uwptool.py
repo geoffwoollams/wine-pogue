@@ -48,7 +48,8 @@
                                            list the app's add-ons (DLC) from the Microsoft Store's public catalogue: Store
                                            ID, in-app offer token, kind, price and title of every one, bundles with their
                                            contents (one request per page of the catalogue; nothing about the user is sent)
-  uwptool.py extract-package FILE ROOT    unpack an .appx/.msix (or the x64 app package of an .appxbundle/.msixbundle) into
+  uwptool.py extract-package FILE ROOT    unpack an .appx/.msix (or an .appxbundle/.msixbundle's x64/x86 app package with its
+                                           scale, DirectX level and player-language resource packages) into
                                            ROOT/<package name> unless that version is already there; print the folder
 """
 import base64
@@ -2344,14 +2345,88 @@ def convert_arm_il(folder):
     print("An ARM package of .NET code only: %d assemblies made x86/x64 ones" % (len(changed) - n), file=sys.stderr)
 
 
+RESOURCE_PRIS = ".wine-pogue-resources"   # in the package folder: the resource packages' resources.pri files
+
+
+def user_languages():
+    """The player's languages, as primary subtags ("de", "en"), from the locale variables; English always."""
+    langs = []
+    for var in ("LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"):
+        for item in os.environ.get(var, "").split(":"):
+            lang = re.split(r"[_.@-]", item)[0].lower()
+            if lang and lang not in ("c", "posix") and lang not in langs:
+                langs.append(lang)
+    return langs + ["en"] * ("en" not in langs)
+
+
+def bundle_resource_packages(bundle):
+    """The resource packages of a bundle manifest worth unpacking with its application package, as (file name,
+    resource id): every scale and DirectX feature level one (images and textures for other screens and graphics cards;
+    the folder's file lookup picks among them), and the language ones for the player's languages."""
+    wanted, langs = [], user_languages()
+    for m in re.finditer(r"<(?:\w+:)?Package\b([^>]*?)(/>|>(.*?)</(?:\w+:)?Package>)", bundle, re.S):
+        attrs = dict(re.findall(r'(\w+)="([^"]*)"', m.group(1)))
+        if attrs.get("Type", "application").lower() != "resource" or not attrs.get("FileName"):
+            continue
+        resources = [dict(re.findall(r'(\w+)="([^"]*)"', r)) for r in re.findall(r"<(?:\w+:)?Resource\b([^>]*)/?>",
+                                                                                    m.group(3) or "")]
+        languages = [r["Language"].lower() for r in resources if r.get("Language")]
+        if languages and not any(re.split(r"[-_]", l)[0] in langs for l in languages):
+            continue
+        wanted.append((attrs["FileName"], attrs.get("ResourceId") or os.path.splitext(attrs["FileName"])[0]))
+    return wanted
+
+
+PACKAGE_METADATA = {"appxmanifest.xml", "appxblockmap.xml", "appxsignature.p7x", "[content_types].xml"}
+
+
+def extract_resource_package(source, outer, member, rid, dest, folders, scratch):
+    """A bundle's resource package (a language, a scale) unpacked over its application package in dest, as Windows
+    merges them: its files beside the app's (never replacing one), its resources.pri as
+    .wine-pogue-resources/<resource id>.pri, where the resource manager looks for the strings of other languages."""
+    try:
+        z = zipfile.ZipFile(open_member(source, outer.getinfo(member), scratch))
+    except (zipfile.BadZipFile, OSError) as e:
+        print("Skipping resource package %s: %s" % (member, e), file=sys.stderr)
+        return
+    base = os.path.normpath(dest) + os.sep
+    count = 0
+    for info in z.infolist():
+        if info.is_dir():
+            continue
+        parts = urllib.parse.unquote(info.filename).replace("\\", "/").split("/")
+        if len(parts) == 1 and parts[0].lower() in PACKAGE_METADATA or parts[0].lower() == "appxmetadata":
+            continue
+        if len(parts) == 1 and parts[0].lower() == "resources.pri":
+            safe = re.sub(r"[^\w.-]", "_", rid)[:100] or "resources"
+            parts = [RESOURCE_PRIS, safe + ".pri"]
+        for i in range(len(parts) - 1):
+            key = tuple(p.lower() for p in parts[:i + 1])
+            parts[i] = folders.setdefault(key, parts[i])
+        target = os.path.normpath(os.path.join(dest, *parts))
+        if not target.startswith(base) or os.path.exists(target):
+            continue
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with z.open(info) as src, open(target, "wb") as out:
+            shutil.copyfileobj(src, out, 1 << 20)
+        count += 1
+    print("Added %d files of resource package %s" % (count, rid), file=sys.stderr)
+
+
 def extract_package(source, root):
     """Unpack a package file into root/<package name>, replacing an older version there; returns the folder."""
     z = open_package_file(source)
     names = set(z.namelist())
+    resource_packages = []
     if "AppxMetadata/AppxBundleManifest.xml" in names:
-        # a bundle: its application package that runs here, x64 before x86 before neutral (as 64-bit Windows picks);
-        # the resource packages (languages, scales) aren't needed
+        # a bundle: its application package that runs here, x64 before x86 before neutral (as 64-bit Windows picks),
+        # with the resource packages that suit this machine and player (bundle_resource_packages)
         bundle = z.read("AppxMetadata/AppxBundleManifest.xml").decode("utf-8", "replace")
+        outer, outer_names = z, names
+        for name, rid in bundle_resource_packages(bundle):
+            member = name if name in outer_names else urllib.parse.unquote(name)
+            if member in outer_names:
+                resource_packages.append((member, rid))
         rank = {"x64": 3, "x86": 2, "neutral": 1}
         chosen, best, others, arm_files = None, 0, set(), []
         for tag in re.findall(r"<(?:\w+:)?Package\b[^>]*>", bundle):
@@ -2425,6 +2500,8 @@ def extract_package(source, root):
             shutil.copyfileobj(src, out, 1 << 20)
     if convert:
         convert_arm_il(tmp)
+    for member, rid in resource_packages:
+        extract_resource_package(source, outer, member, rid, tmp, folders, root)
     shutil.rmtree(dest, ignore_errors=True)
     os.makedirs(root, exist_ok=True)
     os.replace(tmp, dest)
