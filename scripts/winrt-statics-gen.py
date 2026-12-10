@@ -55,6 +55,9 @@ ANSWERS = {
     ('Windows.System.Profile.SystemManufacturers.SystemSupportInfo', 'get_LocalDeviceInfo'): '    return machine_info( 2, result );\n',
     ('Windows.Services.Store.StoreRequestHelper', 'SendRequestAsync'): '    return store_send_request( p_requestKind, p_parametersAsJson, result );\n',
     ('Windows.ApplicationModel.UserActivities.UserActivityChannel', 'GetDefault'): '    return user_activity_channel( result );\n',
+    # no Start menu to pin to (shell_stubs.c)
+    ('Windows.UI.StartScreen.StartScreenManager', 'GetDefault'): '    return start_screen_manager( NULL, result );\n',
+    ('Windows.UI.StartScreen.StartScreenManager', 'GetForUser'): '    return start_screen_manager( p_user, result );\n',
     ('Windows.ApplicationModel.UserActivities.UserActivityChannel', 'GetForUser'): '    return user_activity_channel( result );\n',
     ('Windows.ApplicationModel.UserActivities.UserActivityChannel', 'TryGetForWebAccount'): '    return user_activity_channel( result );\n',
     ('Windows.System.AppDiagnosticInfo', 'RequestInfoAsync'): '    return app_diagnostic_info_request( 0, NULL, result );\n',
@@ -318,6 +321,7 @@ extern HRESULT battery_from_id( HSTRING id, IInspectable **operation );
 extern HRESULT battery_device_selector( HSTRING *out );
 extern HRESULT machine_info( UINT index, IInspectable **out );   /* client_device_information.c */
 extern HRESULT user_activity_channel( IInspectable **result );   /* user_activity.c */
+extern HRESULT start_screen_manager( IInspectable *user, IInspectable **result );   /* shell_stubs.c */
 extern HRESULT app_diagnostic_info_request( UINT32 kind, HSTRING id, IInspectable **result );   /* diagnostics.c */
 extern HRESULT app_diagnostic_access( IInspectable **result );   /* diagnostics.c */
 extern HRESULT system_diagnostic_info_current( IInspectable **result );   /* diagnostics.c */
