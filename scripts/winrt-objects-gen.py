@@ -257,6 +257,31 @@ class ObjGen(xgen.Gen):
             names.append(c)
         return tuple(names)
 
+    def value_vector(self, t):
+        """(value kind, the C names of IIterable, IIterator, IVector and IVectorView of T, is a view) for an IVector<T>
+        or IVectorView<T> of values value_vector.c keeps (strings, 32-bit integers and enums, booleans, 64-bit
+        integers, DateTime and TimeSpan), else None"""
+        from winmd2idl import Type
+        if t.kind != 'generic' or len(t.args) != 1: return None
+        if t.name not in ('Windows.Foundation.Collections.IVector`1', 'Windows.Foundation.Collections.IVectorView`1'):
+            return None
+        a = t.args[0]
+        prims = {'HSTRING': 'VALUE_HSTRING', 'INT32': 'VALUE_INT32', 'UINT32': 'VALUE_INT32', 'boolean': 'VALUE_BOOLEAN',
+                 'INT64': 'VALUE_INT64', 'UINT64': 'VALUE_INT64'}
+        if a.kind == 'prim': kind = prims.get(a.name)
+        elif a.kind == 'named' and a.name in ('Windows.Foundation.DateTime', 'Windows.Foundation.TimeSpan'): kind = 'VALUE_INT64'
+        elif a.kind == 'named' and self.kind_of(a.name) == 'enum': kind = 'VALUE_INT32'
+        else: kind = None
+        if not kind: return None
+        names = []
+        for g in ('IIterable`1', 'IIterator`1', 'IVector`1', 'IVectorView`1'):
+            try: u = self.piid(Type('generic', 'Windows.Foundation.Collections.' + g, [a]))
+            except KeyError: return None
+            c = 'gen_PIID_%s' % u.replace('-', '_')
+            self.guids[c] = u
+            names.append(c)
+        return kind, tuple(names), t.name.endswith('IVectorView`1')
+
     def prop_kind(self, t):
         if t.kind == 'prim' and t.name == 'HSTRING': return 'STR'
         if t.kind == 'prim' and t.name == 'IInspectable': return 'OBJ'
@@ -381,6 +406,20 @@ class ObjGen(xgen.Gen):
                                     '        if (InterlockedCompareExchangePointer( (void **)slot, vector, NULL )) IInspectable_Release( vector );\n'
                                     '    }\n    IInspectable_AddRef( (*result = *slot) );\n    return S_OK;\n}\n'
                                     % ((sig,) + iids + (props[prop][0],)))
+                                real += 1
+                                continue
+                            kind = None
+                        elif self.value_vector(t):
+                            # an empty IVector of values (or a view of one), made the first time it is read
+                            # (FindAppointmentsOptions.CalendarIds)
+                            if prop not in props: props[prop] = (len(props), 'OBJ', self.ctype(t))
+                            if props[prop][1] == 'OBJ':
+                                vkind, iids, view = self.value_vector(t)
+                                class_bodies.append(
+                                    '%s\n{\n    static const struct vector_iids iids = { &%s, &%s, &%s, &%s };\n\n'
+                                    '    TRACE( "iface %%p\\n", iface );\n'
+                                    '    return gen_value_vector( &GEN_OBJECT( iface )->values[%d].object, %s, &iids, %s, result );\n}\n'
+                                    % ((sig,) + iids + (props[prop][0], vkind, 'TRUE' if view else 'FALSE')))
                                 real += 1
                                 continue
                             kind = None
@@ -525,6 +564,8 @@ extern HRESULT core_window_dialog_show( HSTRING title, IInspectable *commands, U
                                         IInspectable **result );   /* message_dialog.c */
 struct vector_iids { const GUID *iterable, *iterator, *vector, *view; };
 extern HRESULT object_vector_create( const struct vector_iids *iids, void **out );   /* vector.c */
+enum value_kind { VALUE_INT32, VALUE_BOOLEAN, VALUE_INT64, VALUE_HSTRING };
+extern HRESULT value_vector_create( enum value_kind kind, const struct vector_iids *iids, void **out );   /* value_vector.c */
 
 #include "wine/debug.h"
 
@@ -784,6 +825,25 @@ static HRESULT WINAPI gen_GetTrustLevel( void *iface, TrustLevel *level )
     { \
         return gen_event_remove( &GEN_OBJECT( iface )->values[index].events, token ); \
     }
+
+/* a property's IVector of values, empty until the app fills it, made the first time it is read; or a view of it */
+static HRESULT gen_value_vector( IInspectable **slot, enum value_kind kind, const struct vector_iids *iids, BOOL view,
+                                 IInspectable **result )
+{
+    IInspectable *vector;
+    HRESULT hr;
+
+    if (!result) return E_POINTER;
+    if (!*slot)
+    {
+        if (FAILED(hr = value_vector_create( kind, iids, (void **)&vector ))) return hr;
+        if (InterlockedCompareExchangePointer( (void **)slot, vector, NULL )) IInspectable_Release( vector );
+    }
+    /* IVector<T>::GetView */
+    if (view) return ((HRESULT (WINAPI *)( IInspectable *, IInspectable ** ))(*(void ***)*slot)[8])( *slot, result );
+    IInspectable_AddRef( (*result = *slot) );
+    return S_OK;
+}
 
 static HRESULT gen_put_string( HSTRING *slot, HSTRING value )
 {
