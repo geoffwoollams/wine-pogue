@@ -128,6 +128,14 @@ class StaticsGen(xgen.Gen):
             for m in re.finditer(r'namespace\s+([\w.]+)\s*\{|runtimeclass\s+(\w+)\s*[;\n]', idl[idl.index(MARKER):]):
                 if m.group(1): ns = m.group(1)
                 else: self.registered.discard(ns + '.' + m.group(2))
+        # classes another DLL's classes.idl now declares (moved there from here) are that DLL's, whatever the prefix says
+        import glob
+        for path in glob.glob(os.path.join(tree, 'dlls', '*', 'classes.idl')):
+            if os.path.basename(os.path.dirname(path)) == 'twinapi.appcore': continue
+            ns = None
+            for m in re.finditer(r'namespace\s+([\w.]+)\s*\{|runtimeclass\s+(\w+)', open(path).read()):
+                if m.group(1): ns = m.group(1)
+                elif ns: self.registered.add(ns + '.' + m.group(2))
 
     def answer(self, m, cls=None):
         """the body of a static method, or None for a stub"""
