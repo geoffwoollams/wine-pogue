@@ -240,7 +240,7 @@ def write_svg(path, winmd, tree, known, implemented, winui2=None, phone=()):
     """The README's card, in its own colours (it reads the same in light and dark): the total, then one bar per feature
     (the UI frameworks, the Windows Runtime by feature), then what is built in without being methods.
     WinUI 2 counts the Windows APIs Microsoft's WinUI 2.8 DLL calls; Windows Phone the Windows.Phone methods of the
-    Phone SDKs' metadata (PHONE files); WinUI 3 is shown in progress until its apps run."""
+    Phone SDKs' metadata (PHONE files); WinUI 3 is shown as partially implemented (its apps start and draw, but don't take clicks yet)."""
     done, total = tally(known, known, implemented)
     frameworks = [('UWP XAML',) + tally([i for i in known if i.startswith('Windows.UI.Xaml.')], known, implemented)]
     if winui2:
@@ -281,7 +281,7 @@ def write_svg(path, winmd, tree, known, implemented, winui2=None, phone=()):
                 text(x1 - 50, y, f'{d:,} / {t:,}', 12, '#94a3b8', anchor='end')
                 text(x1, y, f'{100 * d / t:.0f}%', 14, '#f8fafc', 700, 'end')
             else:
-                text(bar_x, y, 'in progress', 13, '#94a3b8')
+                text(bar_x, y, 'partially implemented', 13, '#94a3b8')
             y += 27
         y += 10
     text(x0, y, 'ALSO BUILT IN', 11, '#64748b', 700)
@@ -372,7 +372,7 @@ def main():
                           if os.path.isdir(phone_dir) else [])
         fw, feat = write_svg(svg, args[0], args[1], known, implemented, winui2 or default_winui2(), phone)
         for t, d, n in fw + feat:
-            print(f'  {t:32} ' + (f'{d:6} / {n:6}  {100 * d / n:5.1f}%' if n else 'in progress'))
+            print(f'  {t:32} ' + (f'{d:6} / {n:6}  {100 * d / n:5.1f}%' if n else 'partially implemented'))
     if '--json' in sys.argv:
         print(json.dumps(dict(known_methods=total, implemented_methods=done, known_interfaces=len(known),
                               implemented_interfaces=ifaces)))
