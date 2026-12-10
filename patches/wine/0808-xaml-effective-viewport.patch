@@ -1,0 +1,341 @@
+Subject: windows.ui.xaml: Raise FrameworkElement.EffectiveViewportChanged
+
+The event's handlers were taken and dropped, so virtualizing layouts that size what they realize by it (WinUI's
+ItemsRepeater, apps' own virtualizing panels) never learned which part of them is on screen. It is now raised after a
+layout pass to the elements with handlers whose viewport changed, and once after a handler is added: the part of the
+window the ScrollViewers around the element leave visible, in the element's coordinates, with the window as
+MaxViewport and how far the element is from being wholly in view. The args class is generated with the others.
+diff --git a/dlls/windows.ui.xaml/element_ext.c b/dlls/windows.ui.xaml/element_ext.c
+--- a/dlls/windows.ui.xaml/element_ext.c
++++ b/dlls/windows.ui.xaml/element_ext.c
+@@ -26,8 +26,6 @@
+  * the answer. The values are kept for the app to read back; nothing here raises an event. The vtables are tables of
+  * pointers, as every method has its own signature and the arguments here are only passed on or ignored. */
+ 
+-static LONG ext_token_counter;
+-
+ DEFINE_IINSPECTABLE_( uielement4, IUIElement4, struct xaml_element, impl_from_IUIElement4, IUIElement4_iface, impl->outer )
+ DEFINE_IINSPECTABLE_( uielement5, IUIElement5, struct xaml_element, impl_from_IUIElement5, IUIElement5_iface, impl->outer )
+ DEFINE_IINSPECTABLE_( framework_element7, IFrameworkElement7, struct xaml_element, impl_from_IFrameworkElement7, IFrameworkElement7_iface, impl->outer )
+@@ -131,16 +129,6 @@
+ UI_EVENT( uielement7, PreviewKeyDown )
+ UI_EVENT( uielement7, PreviewKeyUp )
+ 
+-/* an event the element never raises: the handler is taken and not kept */
+-static HRESULT WINAPI ext_add_event( void *iface, IUnknown *handler, EventRegistrationToken *token )
+-{
+-    TRACE( "iface %p, handler %p (not kept).\n", iface, handler );
+-    token->value = InterlockedIncrement( &ext_token_counter );
+-    return S_OK;
+-}
+-
+-static HRESULT WINAPI ext_remove_event( void *iface, EventRegistrationToken token ) { return S_OK; }
+-
+ /* implements Windows.UI.Xaml.IUIElement4 */
+ static const void *const uielement4_vtbl[] =
+ {
+@@ -349,20 +337,195 @@
+     uielement5_StartBringIntoView, uielement5_StartBringIntoViewWithOptions,
+ };
+ 
+-/* IFrameworkElement7: IsLoaded, and the effective viewport event, which is never raised */
++/* IFrameworkElement7: IsLoaded, and EffectiveViewportChanged, raised after a layout pass to the elements with
++ * handlers whose viewport changed (and once after a handler is added): the part of the window that the ScrollViewers
++ * around the element leave visible, in the element's coordinates, wherever the element itself is (virtualizing
++ * layouts, ItemsRepeater's, make the items near it). MaxViewport is the window's; BringIntoViewDistanceX/Y how far
++ * the element is from being wholly inside the viewport. */
+ static HRESULT WINAPI framework_element7_get_IsLoaded( IFrameworkElement7 *iface, boolean *value )
+ {
+     *value = impl_from_IFrameworkElement7( iface )->loaded_done;
+     return S_OK;
+ }
+ 
++struct viewport_listener
++{
++    struct xaml_element *element;   /* not referenced: element_ext_free takes it out */
++    Rect last;
++    BOOL raised;
++};
++
++static struct viewport_listener *viewport_listeners;
++static UINT32 viewport_listener_count;
++
++static HRESULT WINAPI framework_element7_add_EffectiveViewportChanged( IFrameworkElement7 *iface, IUnknown *handler,
++                                                                       EventRegistrationToken *token )
++{
++    struct xaml_element *impl = impl_from_IFrameworkElement7( iface );
++    struct viewport_listener *grow;
++    HRESULT hr;
++    UINT32 i;
++
++    TRACE( "iface %p, handler %p.\n", iface, handler );
++    if (FAILED(hr = element_event_add( impl, L"EffectiveViewportChanged", handler, token ))) return hr;
++    for (i = 0; i < viewport_listener_count; i++) if (viewport_listeners[i].element == impl) break;
++    if (i == viewport_listener_count &&
++        (grow = realloc( viewport_listeners, (viewport_listener_count + 1) * sizeof(*grow) )))
++    {
++        viewport_listeners = grow;
++        i = viewport_listener_count++;
++        viewport_listeners[i].element = impl;
++    }
++    if (i < viewport_listener_count) viewport_listeners[i].raised = FALSE;   /* the new handler hears of it */
++    window_invalidate();
++    return S_OK;
++}
++
++static HRESULT WINAPI framework_element7_remove_EffectiveViewportChanged( IFrameworkElement7 *iface,
++                                                                          EventRegistrationToken token )
++{
++    TRACE( "iface %p, token %#I64x.\n", iface, token.value );
++    return element_event_remove( impl_from_IFrameworkElement7( iface ), L"EffectiveViewportChanged", token );
++}
++
++static void viewport_listener_remove( struct xaml_element *element )
++{
++    UINT32 i;
++
++    for (i = 0; i < viewport_listener_count; i++)
++    {
++        if (viewport_listeners[i].element != element) continue;
++        memmove( &viewport_listeners[i], &viewport_listeners[i + 1],
++                 (viewport_listener_count - i - 1) * sizeof(*viewport_listeners) );
++        viewport_listener_count--;
++        return;
++    }
++}
++
++static void window_rect_of( struct xaml_element *element, Rect *rect )
++{
++    float m[6], x0, y0, x1, y1;
++
++    element_to_window( element, m );
++    x0 = m[4]; y0 = m[5];
++    x1 = element->bounds.width * m[0] + element->bounds.height * m[2] + m[4];
++    y1 = element->bounds.width * m[1] + element->bounds.height * m[3] + m[5];
++    rect->X = min( x0, x1 );
++    rect->Y = min( y0, y1 );
++    rect->Width = fabsf( x1 - x0 );
++    rect->Height = fabsf( y1 - y0 );
++}
++
++static void rect_intersect( Rect *rect, const Rect *other )
++{
++    float left = max( rect->X, other->X ), top = max( rect->Y, other->Y );
++    float right = min( rect->X + rect->Width, other->X + other->Width );
++    float bottom = min( rect->Y + rect->Height, other->Y + other->Height );
++
++    rect->X = left;
++    rect->Y = top;
++    rect->Width = max( 0, right - left );
++    rect->Height = max( 0, bottom - top );
++}
++
++/* window coordinates to the element's (its transform without rotation: scale and offset) */
++static void rect_to_element( struct xaml_element *element, Rect *rect )
++{
++    float m[6], sx, sy;
++
++    element_to_window( element, m );
++    sx = m[0] ? m[0] : 1;
++    sy = m[3] ? m[3] : 1;
++    rect->X = (rect->X - m[4]) / sx;
++    rect->Y = (rect->Y - m[5]) / sy;
++    rect->Width /= fabsf( sx );
++    rect->Height /= fabsf( sy );
++}
++
++static float into_view_distance( float pos, float size, float view, float view_size )
++{
++    if (pos < view) return view - pos;
++    if (pos + size > view + view_size) return size > view_size ? pos - view : pos + size - (view + view_size);
++    return 0;
++}
++
++static BOOL element_visible_in_tree( struct xaml_element *element )
++{
++    for (; element; element = element->parent) if (element->visibility != Visibility_Visible) return FALSE;
++    return TRUE;
++}
++
++static void raise_effective_viewport( struct viewport_listener *listener )
++{
++    struct xaml_element *element = listener->element, *ancestor, *root = element;
++    Rect view, max_view, bounds;
++    IInspectable *args;
++
++    for (ancestor = element->parent; ancestor; ancestor = ancestor->parent) root = ancestor;
++    window_rect_of( root, &max_view );
++    view = max_view;
++    for (ancestor = element->parent; ancestor; ancestor = ancestor->parent)
++    {
++        if (!ancestor->class_name || wcscmp( ancestor->class_name, RuntimeClass_Windows_UI_Xaml_Controls_ScrollViewer ))
++            continue;
++        window_rect_of( ancestor, &bounds );
++        rect_intersect( &view, &bounds );
++    }
++    rect_to_element( element, &view );
++    rect_to_element( element, &max_view );
++    if (listener->raised && !memcmp( &view, &listener->last, sizeof(view) )) return;
++    listener->last = view;
++    listener->raised = TRUE;
++    if (!(args = args_new( L"Windows.UI.Xaml.EffectiveViewportChangedEventArgs", NULL ))) return;
++    args_set( args, L"EffectiveViewport", &view, sizeof(view) );
++    args_set( args, L"MaxViewport", &max_view, sizeof(max_view) );
++    {
++        DOUBLE dx = into_view_distance( 0, element->bounds.width, view.X, view.Width );
++        DOUBLE dy = into_view_distance( 0, element->bounds.height, view.Y, view.Height );
++        args_set( args, L"BringIntoViewDistanceX", &dx, sizeof(dx) );
++        args_set( args, L"BringIntoViewDistanceY", &dy, sizeof(dy) );
++    }
++    TRACE( "%s %p: viewport %.1f,%.1f %.1fx%.1f.\n", debugstr_w(element->class_name), element, view.X, view.Y,
++           view.Width, view.Height );
++    element_event_invoke_sender( element, L"EffectiveViewportChanged", (IInspectable *)&element->IFrameworkElement_iface,
++                                 args );
++    IInspectable_Release( args );
++}
++
++/* after a layout pass: the listening elements in the window's tree whose effective viewport changed */
++void element_effective_viewports_flush(void)
++{
++    struct xaml_element **elements;
++    UINT32 i, count = viewport_listener_count;
++
++    if (!count || !(elements = malloc( count * sizeof(*elements) ))) return;
++    for (i = 0; i < count; i++)
++    {
++        elements[i] = viewport_listeners[i].element;
++        IUIElement_AddRef( &elements[i]->IUIElement_iface );
++    }
++    /* handlers may add and remove listeners, or let the elements go */
++    for (i = 0; i < count; i++)
++    {
++        struct xaml_element *element = elements[i];
++        UINT32 j;
++
++        for (j = 0; j < viewport_listener_count; j++) if (viewport_listeners[j].element == element) break;
++        if (j < viewport_listener_count && element_event_listened( element, L"EffectiveViewportChanged", FALSE ) &&
++            window_tree_live( element ) && element_visible_in_tree( element ))
++            raise_effective_viewport( &viewport_listeners[j] );
++        IUIElement_Release( &element->IUIElement_iface );
++    }
++    free( elements );
++}
++
+ /* implements Windows.UI.Xaml.IFrameworkElement7 */
+ static const void *const framework_element7_vtbl[] =
+ {
+     framework_element7_QueryInterface, framework_element7_AddRef, framework_element7_Release,
+     framework_element7_GetIids, framework_element7_GetRuntimeClassName, framework_element7_GetTrustLevel,
+     framework_element7_get_IsLoaded,
+-    ext_add_event, ext_remove_event,   /* EffectiveViewportChanged */
++    framework_element7_add_EffectiveViewportChanged, framework_element7_remove_EffectiveViewportChanged,
+ };
+ 
+ static HRESULT WINAPI uielement7_get_KeyboardAccelerators( IUIElement7 *iface, void **value )
+@@ -415,6 +578,7 @@
+ 
+ void element_ext_free( struct xaml_element *element )
+ {
++    viewport_listener_remove( element );
+     if (element->context_flyout) IInspectable_Release( element->context_flyout );
+     if (element->access_key_scope_owner) IInspectable_Release( element->access_key_scope_owner );
+     WindowsDeleteString( element->access_key );
+diff --git a/dlls/windows.ui.xaml/element.c b/dlls/windows.ui.xaml/element.c
+--- a/dlls/windows.ui.xaml/element.c
++++ b/dlls/windows.ui.xaml/element.c
+@@ -2973,6 +2973,7 @@
+     swapchain_raise_scale_changed();
+     items_ranges_flush();
+     list_update_callbacks_flush();
++    element_effective_viewports_flush();
+     raise_layout_updated( changed );
+ }
+ 
+diff --git a/dlls/windows.ui.xaml/private.h b/dlls/windows.ui.xaml/private.h
+--- a/dlls/windows.ui.xaml/private.h
++++ b/dlls/windows.ui.xaml/private.h
+@@ -765,6 +765,7 @@
+ BOOL focus_move_xy( INT32 direction, FocusState state );   /* FocusNavigationDirection Up, Down, Left or Right */
+ INT32 element_xy_keyboard_navigation( struct xaml_element *element );   /* element_ext.c */
+ INT32 element_xy_strategy( struct xaml_element *element, INT32 direction );   /* element_ext.c */
++void element_effective_viewports_flush(void);   /* element_ext.c */
+ void focus_clear(void);
+ void focus_raise_pending(void);   /* the GotFocus and LostFocus events queued (WM_XAML_FOCUS_EVENTS) */
+ #define WM_XAML_FOCUS_EVENTS (WM_APP + 0x5eb)
+diff --git a/dlls/windows.ui.xaml/args_gen.c b/dlls/windows.ui.xaml/args_gen.c
+--- a/dlls/windows.ui.xaml/args_gen.c
++++ b/dlls/windows.ui.xaml/args_gen.c
+@@ -23,6 +23,7 @@
+ static const GUID IID_args_IDragUI = {0x2d9bd838,0x7c60,0x4842,{0x91,0x70,0x34,0x6f,0xe1,0x0a,0x22,0x6a}};
+ static const GUID IID_args_IDragUIOverride = {0xbd6c9dfa,0xc961,0x4861,{0xb7,0xa5,0xbf,0x4f,0xe4,0xa8,0xa6,0xef}};
+ static const GUID IID_args_IDropCompletedEventArgs = {0x6c4fc188,0x95bc,0x4261,{0x9e,0xc5,0x21,0xca,0xb6,0x77,0xb7,0x34}};
++static const GUID IID_args_IEffectiveViewportChangedEventArgs = {0x55ee2e81,0x1c18,0x59ed,{0xbd,0x3d,0xc4,0xca,0x8f,0xa7,0xd1,0x90}};
+ static const GUID IID_args_IRoutedEventArgs = {0x5c985ac6,0xd802,0x4b38,{0xa2,0x23,0xbf,0x07,0x0c,0x43,0xfe,0xdf}};
+ static const GUID IID_args_Input_IAccessKeyDisplayDismissedEventArgs = {0x8a610dc6,0xd72d,0x4ca8,{0x9f,0x66,0x55,0x6f,0x35,0xb5,0x13,0xda}};
+ static const GUID IID_args_Input_IAccessKeyDisplayRequestedEventArgs = {0x0c079e55,0x13fe,0x4d03,{0xa6,0x1d,0xe1,0x2f,0x06,0x56,0x72,0x86}};
+@@ -79,6 +80,7 @@
+ const struct args_class args_class_Controls_Primitives_DragStartedEventArgs;
+ const struct args_class args_class_Controls_Primitives_DragDeltaEventArgs;
+ const struct args_class args_class_Controls_Primitives_DragCompletedEventArgs;
++const struct args_class args_class_EffectiveViewportChangedEventArgs;
+ 
+ static HRESULT WINAPI args_Input_HoldingRoutedEventArgs_IHoldingRoutedEventArgs_get_PointerDeviceType( void *iface, INT32 *value )
+ {
+@@ -1574,6 +1576,36 @@
+     args_Controls_Primitives_DragCompletedEventArgs_IRoutedEventArgs_get_OriginalSource,
+ };
+ 
++static HRESULT WINAPI args_EffectiveViewportChangedEventArgs_IEffectiveViewportChangedEventArgs_get_EffectiveViewport( void *iface, args_struct16_4 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 0, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_EffectiveViewportChangedEventArgs_IEffectiveViewportChangedEventArgs_get_MaxViewport( void *iface, args_struct16_4 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 1, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_EffectiveViewportChangedEventArgs_IEffectiveViewportChangedEventArgs_get_BringIntoViewDistanceX( void *iface, DOUBLE *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 2, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_EffectiveViewportChangedEventArgs_IEffectiveViewportChangedEventArgs_get_BringIntoViewDistanceY( void *iface, DOUBLE *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 3, value, sizeof(*value) );
++}
++/* implements Windows.UI.Xaml.IEffectiveViewportChangedEventArgs */
++static const void *const args_vtbl_EffectiveViewportChangedEventArgs_IEffectiveViewportChangedEventArgs[] =
++{
++    ARGS_HEAD,
++    args_EffectiveViewportChangedEventArgs_IEffectiveViewportChangedEventArgs_get_EffectiveViewport,
++    args_EffectiveViewportChangedEventArgs_IEffectiveViewportChangedEventArgs_get_MaxViewport,
++    args_EffectiveViewportChangedEventArgs_IEffectiveViewportChangedEventArgs_get_BringIntoViewDistanceX,
++    args_EffectiveViewportChangedEventArgs_IEffectiveViewportChangedEventArgs_get_BringIntoViewDistanceY,
++};
++
+ static const GUID *const args_iids_Input_HoldingRoutedEventArgs[] = { &IID_args_Input_IHoldingRoutedEventArgs, &IID_args_IRoutedEventArgs };
+ static const void *const *const args_vtbls_Input_HoldingRoutedEventArgs[] = { args_vtbl_Input_HoldingRoutedEventArgs_Input_IHoldingRoutedEventArgs, args_vtbl_Input_HoldingRoutedEventArgs_IRoutedEventArgs };
+ static const WCHAR *const args_names_Input_HoldingRoutedEventArgs[] = { L"PointerDeviceType", L"HoldingState", L"Handled", L"Position", L"OriginalSource", L"HasPosition", L"Completed" };
+@@ -1784,6 +1816,13 @@
+ static const struct args_class *const args_autos_Controls_Primitives_DragCompletedEventArgs[] = { NULL, NULL, NULL, NULL, NULL, NULL };
+ const struct args_class args_class_Controls_Primitives_DragCompletedEventArgs = { L"Windows.UI.Xaml.Controls.Primitives.DragCompletedEventArgs", 2, args_iids_Controls_Primitives_DragCompletedEventArgs, args_vtbls_Controls_Primitives_DragCompletedEventArgs, 6, args_names_Controls_Primitives_DragCompletedEventArgs, args_kinds_Controls_Primitives_DragCompletedEventArgs, args_autos_Controls_Primitives_DragCompletedEventArgs };
+ 
++static const GUID *const args_iids_EffectiveViewportChangedEventArgs[] = { &IID_args_IEffectiveViewportChangedEventArgs };
++static const void *const *const args_vtbls_EffectiveViewportChangedEventArgs[] = { args_vtbl_EffectiveViewportChangedEventArgs_IEffectiveViewportChangedEventArgs };
++static const WCHAR *const args_names_EffectiveViewportChangedEventArgs[] = { L"EffectiveViewport", L"MaxViewport", L"BringIntoViewDistanceX", L"BringIntoViewDistanceY", L"HasPosition", L"Completed" };
++static const BYTE args_kinds_EffectiveViewportChangedEventArgs[] = { ARG_VALUE, ARG_VALUE, ARG_VALUE, ARG_VALUE, ARG_VALUE, ARG_VALUE };
++static const struct args_class *const args_autos_EffectiveViewportChangedEventArgs[] = { NULL, NULL, NULL, NULL, NULL, NULL };
++const struct args_class args_class_EffectiveViewportChangedEventArgs = { L"Windows.UI.Xaml.EffectiveViewportChangedEventArgs", 1, args_iids_EffectiveViewportChangedEventArgs, args_vtbls_EffectiveViewportChangedEventArgs, 6, args_names_EffectiveViewportChangedEventArgs, args_kinds_EffectiveViewportChangedEventArgs, args_autos_EffectiveViewportChangedEventArgs };
++
+ const struct args_class *const args_classes[] =
+ {
+     &args_class_Input_HoldingRoutedEventArgs,
+@@ -1816,5 +1855,6 @@
+     &args_class_Controls_Primitives_DragStartedEventArgs,
+     &args_class_Controls_Primitives_DragDeltaEventArgs,
+     &args_class_Controls_Primitives_DragCompletedEventArgs,
++    &args_class_EffectiveViewportChangedEventArgs,
+     NULL
+ };
