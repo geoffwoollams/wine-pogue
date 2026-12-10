@@ -1,0 +1,955 @@
+Subject: windows.ui.xaml: Draw access key tips, keep access key scopes, make XamlUICommand an ICommand, add FocusManager's async focus methods
+
+Alt showed no key tips, and AccessKeyManager always said display mode was off, so apps that show their own hints
+when it turns on never did. The display mode is now reported, IsDisplayModeEnabledChanged is raised and
+ExitDisplayMode leaves it. A label with each access key (or what is left of it to type) is drawn by its element,
+placed as KeyTipPlacementMode and the key tip offsets say. Keys inside an IsAccessKeyScope element only work once
+that element is invoked; Escape goes back to the scope around it.
+
+A Button whose Command was a XamlUICommand or StandardUICommand did nothing, as those didn't answer ICommand.
+Execute now raises ExecuteRequested and runs the command's own Command; CanExecute raises CanExecuteRequested; and
+NotifyCanExecuteChanged raises CanExecuteChanged, so a button using the command is enabled or disabled again.
+
+FocusManager.TryFocusAsync, TryMoveFocusAsync and TryMoveFocusWithOptionsAsync were missing. The focus moves at
+once, so they return a completed operation whose FocusMovementResult says whether it did.
+diff --git a/dlls/windows.ui.xaml/focus.c b/dlls/windows.ui.xaml/focus.c
+--- a/dlls/windows.ui.xaml/focus.c
++++ b/dlls/windows.ui.xaml/focus.c
+@@ -913,9 +913,30 @@
+ static BOOL access_keys_shown;
+ static BOOL alt_alone;              /* Alt went down and no other key since */
+ static WCHAR access_pressed[8];     /* the keys typed so far, for multi-key access keys */
++static struct xaml_element *access_scope;   /* the IsAccessKeyScope element entered, NULL for the window's */
+ 
+ struct access_list { struct xaml_element **items; UINT32 count, capacity; };
+ 
++static void collect_access_keys( struct xaml_element *element, struct access_list *list );
++
++/* the access keys of the current scope: those of the window, or of the scope entered, but not those inside another
++ * IsAccessKeyScope element, which show once that one is invoked */
++static void collect_scope_keys( struct access_list *list )
++{
++    struct xaml_element *root = access_scope ? access_scope : window_input_root();
++    UINT32 i, count;
++
++    if (!root) return;
++    if (!access_scope) { collect_access_keys( root, list ); return; }
++    if (!root->ops->child_count) return;
++    count = root->ops->child_count( root );
++    for (i = 0; i < count; i++)
++    {
++        struct xaml_element *child = root->ops->child_at( root, i );
++        if (child) collect_access_keys( child, list );
++    }
++}
++
+ static void collect_access_keys( struct xaml_element *element, struct access_list *list )
+ {
+     UINT32 i, count;
+@@ -933,6 +954,7 @@
+         }
+         list->items[list->count++] = element;
+     }
++    if (element->is_access_key_scope) return;   /* its own keys show once it is invoked */
+     if (!element->ops->child_count) return;
+     count = element->ops->child_count( element );
+     for (i = 0; i < count; i++)
+@@ -945,12 +967,10 @@
+ static void raise_access_display( BOOL requested )
+ {
+     struct access_list list = {0};
+-    struct xaml_element *root = window_input_root();
+     IInspectable *args;
+     UINT32 i;
+ 
+-    if (!root) return;
+-    collect_access_keys( root, &list );
++    collect_scope_keys( &list );
+     for (i = 0; i < list.count; i++)
+     {
+         const WCHAR *name = requested ? L"AccessKeyDisplayRequested" : L"AccessKeyDisplayDismissed";
+@@ -964,29 +984,117 @@
+     free( list.items );
+ }
+ 
++static void set_access_scope( struct xaml_element *scope )
++{
++    if (scope) IUIElement_AddRef( &scope->IUIElement_iface );
++    if (access_scope) IUIElement_Release( &access_scope->IUIElement_iface );
++    access_scope = scope;
++}
++
+ static void access_keys_dismiss(void)
+ {
+     if (!access_keys_shown) return;
++    raise_access_display( FALSE );
+     access_keys_shown = FALSE;
+     access_pressed[0] = 0;
+-    raise_access_display( FALSE );
++    set_access_scope( NULL );
++    window_invalidate();
++    access_keys_display_changed();
++}
++
++static void access_keys_show(void)
++{
++    access_keys_shown = TRUE;
++    access_pressed[0] = 0;
++    raise_access_display( TRUE );
++    window_invalidate();
++    access_keys_display_changed();
++}
++
++BOOL access_keys_display_mode(void)
++{
++    return access_keys_shown;
++}
++
++void access_keys_exit_display_mode(void)
++{
++    access_keys_dismiss();
++}
++
++/* the key tips: a small label with the access key (what is left of it to type) by each element of the scope */
++void access_keys_render( struct layout_context *ctx )
++{
++    struct access_list list = {0};
++    struct text_format format;
++    Thickness border = { 1, 1, 1, 1 };
++    Color back = { 0xff, 0, 0, 0 }, fore = { 0xff, 0, 0, 0 };
++    size_t typed = wcslen( access_pressed );
++    UINT32 i;
++
++    if (!access_keys_shown || !access_key_tips_enabled()) return;
++    collect_scope_keys( &list );
++    memset( &format, 0, sizeof(format) );
++    format.font_size = 12;
++    format.weight = 400;
++    format.alignment = TextAlignment_Left;
++    format.fixed_size = TRUE;
++    /* as Windows' key tips: dark on a light theme, light on a dark one */
++    if (ctx->dark) back.R = back.G = back.B = 0xf2;
++    else { back.R = back.G = back.B = 0x2b; fore.R = fore.G = fore.B = 0xff; }
++    for (i = 0; i < list.count; i++)
++    {
++        struct xaml_element *element = list.items[i];
++        const WCHAR *key = WindowsGetStringRawBuffer( element->access_key, NULL );
++        struct layout_rect box, text_rect, *b = &element->bounds;
++        double dx, dy;
++        INT32 placement;
++        HSTRING text;
++        float w = 0, h = 0;
++
++        if (typed && _wcsnicmp( key, access_pressed, typed )) continue;   /* doesn't start with what was typed */
++        if ((placement = element_key_tip_placement( element, &dx, &dy )) == 6) continue;   /* Hidden */
++        if (b->width <= 0 && b->height <= 0) continue;
++        if (WindowsCreateString( key + typed, wcslen( key + typed ), &text )) continue;
++        text_measure( ctx, &format, text, 200, &w, &h );
++        box.width = ceilf( w ) + 8;
++        box.height = ceilf( h ) + 2;
++        switch (placement)
++        {
++        case 2: box.x = b->x + (b->width - box.width) / 2; box.y = b->y - box.height; break;          /* Top */
++        case 3: box.x = b->x - box.width; box.y = b->y + (b->height - box.height) / 2; break;         /* Left */
++        case 4: box.x = b->x + b->width; box.y = b->y + (b->height - box.height) / 2; break;          /* Right */
++        case 5: box.x = b->x + (b->width - box.width) / 2; box.y = b->y + (b->height - box.height) / 2; break;
++        default: box.x = b->x + (b->width - box.width) / 2; box.y = b->y + b->height; break;          /* Bottom */
++        }
++        box.x = max( 0.0f, box.x + (float)dx );
++        box.y = max( 0.0f, box.y + (float)dy );
++        element_fill_argb( ctx, &box, back );
++        element_frame_color( ctx, &box, &border, ctx->dark ? RGB(0xcc, 0xcc, 0xcc) : RGB(0x76, 0x76, 0x76) );
++        text_rect.x = box.x + 4;
++        text_rect.y = box.y + 1;
++        text_rect.width = box.width - 8;
++        text_rect.height = box.height - 2;
++        text_draw_argb( ctx, &format, text, &text_rect, fore );
++        WindowsDeleteString( text );
++    }
++    free( list.items );
+ }
+ 
+ /* a key while access keys are shown (or with Alt held): TRUE if it invoked or narrowed down an access key */
+ static BOOL access_key_typed( WPARAM vk )
+ {
+     struct access_list list = {0};
+-    struct xaml_element *root = window_input_root(), *found = NULL;
++    struct xaml_element *found = NULL;
+     WCHAR ch = MapVirtualKeyW( vk, MAPVK_VK_TO_CHAR );
+     size_t len = wcslen( access_pressed );
+     BOOL prefix = FALSE;
+     IInspectable *args;
+     UINT32 i;
+ 
+-    if (!root || !ch || len + 1 >= ARRAY_SIZE(access_pressed)) return FALSE;
++    if (!window_input_root() || !ch || len + 1 >= ARRAY_SIZE(access_pressed)) return FALSE;
+     access_pressed[len] = towupper( ch );
+     access_pressed[len + 1] = 0;
+-    collect_access_keys( root, &list );
++    collect_scope_keys( &list );
+     for (i = 0; i < list.count && !found; i++)
+     {
+         const WCHAR *key = WindowsGetStringRawBuffer( list.items[i]->access_key, NULL );
+@@ -997,7 +1105,11 @@
+     if (!found)
+     {
+         if (!prefix) access_pressed[len] = 0;
+-        else if (access_keys_shown) raise_access_display( TRUE );   /* the keys left to type */
++        else if (access_keys_shown)
++        {
++            raise_access_display( TRUE );   /* the keys left to type */
++            window_invalidate();
++        }
+         return prefix;
+     }
+     TRACE( "access key %s invokes %s.\n", debugstr_w(access_pressed), debugstr_w(found->class_name) );
+@@ -1013,8 +1125,21 @@
+             if (found->ops->key && found->ops->key( found, TRUE, VK_SPACE )) found->ops->key( found, FALSE, VK_SPACE );
+         }
+     }
+-    if (!found->keep_access_key_display) access_keys_dismiss();
+-    else access_pressed[0] = 0;
++    if (found->is_access_key_scope && access_keys_shown)
++    {
++        /* a scope: its own access keys show now */
++        raise_access_display( FALSE );
++        set_access_scope( found );
++        access_pressed[0] = 0;
++        raise_access_display( TRUE );
++        window_invalidate();
++    }
++    else if (!found->keep_access_key_display) access_keys_dismiss();
++    else
++    {
++        access_pressed[0] = 0;
++        window_invalidate();
++    }
+     IUIElement_Release( &found->IUIElement_iface );
+     return TRUE;
+ }
+@@ -1028,19 +1153,27 @@
+         if (!alt_alone) return FALSE;
+         alt_alone = FALSE;
+         if (access_keys_shown) access_keys_dismiss();
+-        else
+-        {
+-            access_keys_shown = TRUE;
+-            access_pressed[0] = 0;
+-            raise_access_display( TRUE );
+-        }
++        else access_keys_show();
+         return TRUE;
+     }
+     if (!down) return FALSE;
+     alt_alone = FALSE;
+     if (access_keys_shown && vk == VK_ESCAPE)
+     {
+-        access_keys_dismiss();
++        struct xaml_element *outer;
++
++        if (!access_scope)
++        {
++            access_keys_dismiss();
++            return TRUE;
++        }
++        /* back out of the scope entered, to the one around it */
++        raise_access_display( FALSE );
++        for (outer = access_scope->parent; outer && !outer->is_access_key_scope; outer = outer->parent) ;
++        set_access_scope( outer );
++        access_pressed[0] = 0;
++        raise_access_display( TRUE );
++        window_invalidate();
+         return TRUE;
+     }
+     if (access_keys_shown || GetKeyState( VK_MENU ) < 0) return access_key_typed( vk );
+@@ -1111,6 +1244,7 @@
+     IFocusManagerStatics2 IFocusManagerStatics2_iface;
+     IFocusManagerStatics3 IFocusManagerStatics3_iface;
+     IFocusManagerStatics4 IFocusManagerStatics4_iface;
++    IFocusManagerStatics5 IFocusManagerStatics5_iface;
+     IFocusManagerStatics6 IFocusManagerStatics6_iface;
+     IFocusManagerStatics7 IFocusManagerStatics7_iface;
+ };
+@@ -1128,6 +1262,7 @@
+     else if (IsEqualGUID( iid, &IID_IFocusManagerStatics2 )) *out = &focus_manager.IFocusManagerStatics2_iface;
+     else if (IsEqualGUID( iid, &IID_IFocusManagerStatics3 )) *out = &focus_manager.IFocusManagerStatics3_iface;
+     else if (IsEqualGUID( iid, &IID_IFocusManagerStatics4 )) *out = &focus_manager.IFocusManagerStatics4_iface;
++    else if (IsEqualGUID( iid, &IID_IFocusManagerStatics5 )) *out = &focus_manager.IFocusManagerStatics5_iface;
+     else if (IsEqualGUID( iid, &IID_IFocusManagerStatics6 )) *out = &focus_manager.IFocusManagerStatics6_iface;
+     else if (IsEqualGUID( iid, &IID_IFocusManagerStatics7 )) *out = &focus_manager.IFocusManagerStatics7_iface;
+     else
+@@ -1325,6 +1460,102 @@
+     manager6_add_GettingFocus, manager6_remove_GettingFocus, manager6_add_LosingFocus, manager6_remove_LosingFocus,
+ };
+ 
++/* FocusMovementResult: whether the focus moved; the two answers are shared, unchanging objects */
++struct focus_result
++{
++    IFocusMovementResult IFocusMovementResult_iface;
++    boolean succeeded;
++};
++
++static HRESULT WINAPI focus_result_QueryInterface( IFocusMovementResult *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IFocusMovementResult ))
++    {
++        *out = iface;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI focus_result_AddRef( IFocusMovementResult *iface ) { return 2; }
++static ULONG WINAPI focus_result_Release( IFocusMovementResult *iface ) { return 1; }
++static HRESULT WINAPI focus_result_GetIids( IFocusMovementResult *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI focus_result_GetRuntimeClassName( IFocusMovementResult *iface, HSTRING *name )
++{
++    return WindowsCreateString( L"Windows.UI.Xaml.Input.FocusMovementResult", 41, name );
++}
++static HRESULT WINAPI focus_result_GetTrustLevel( IFocusMovementResult *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++static HRESULT WINAPI focus_result_get_Succeeded( IFocusMovementResult *iface, boolean *value )
++{
++    *value = CONTAINING_RECORD( iface, struct focus_result, IFocusMovementResult_iface )->succeeded;
++    return S_OK;
++}
++
++static const struct IFocusMovementResultVtbl focus_result_vtbl =
++{
++    focus_result_QueryInterface, focus_result_AddRef, focus_result_Release,
++    focus_result_GetIids, focus_result_GetRuntimeClassName, focus_result_GetTrustLevel,
++    focus_result_get_Succeeded,
++};
++
++static struct focus_result focus_results[2] = { { { &focus_result_vtbl }, FALSE }, { { &focus_result_vtbl }, TRUE } };
++
++/* the async forms: the focus moves at once (the events run before they return), so the operation is complete */
++static HRESULT focus_result_async( boolean succeeded, IAsyncOperation_FocusMovementResult **value )
++{
++    return async_done_create( &IID_IAsyncOperation_FocusMovementResult,
++                              (IInspectable *)&focus_results[!!succeeded].IFocusMovementResult_iface, FALSE, FALSE,
++                              (IInspectable **)value );
++}
++
++DEFINE_IINSPECTABLE( manager5, IFocusManagerStatics5, struct focus_manager, IActivationFactory_iface )
++
++static HRESULT WINAPI manager5_TryFocusAsync( IFocusManagerStatics5 *iface, IDependencyObject *object, FocusState state,
++                                              IAsyncOperation_FocusMovementResult **value )
++{
++    struct xaml_element *element = object ? element_from_object( (IInspectable *)object ) : NULL;
++    boolean moved = FALSE;
++
++    TRACE( "object %p, state %d.\n", object, state );
++    if (!value) return E_POINTER;
++    if (element && state != FocusState_Unfocused) moved = focus_set( element, state );
++    return focus_result_async( moved, value );
++}
++
++static HRESULT WINAPI manager5_TryMoveFocusAsync( IFocusManagerStatics5 *iface, FocusNavigationDirection direction,
++                                                  IAsyncOperation_FocusMovementResult **value )
++{
++    boolean moved = FALSE;
++
++    if (!value) return E_POINTER;
++    manager2_TryMoveFocus( &focus_manager.IFocusManagerStatics2_iface, direction, &moved );
++    return focus_result_async( moved, value );
++}
++
++static HRESULT WINAPI manager5_TryMoveFocusWithOptionsAsync( IFocusManagerStatics5 *iface, FocusNavigationDirection direction,
++                                                             IFindNextElementOptions *options,
++                                                             IAsyncOperation_FocusMovementResult **value )
++{
++    boolean moved = FALSE;
++
++    if (!value) return E_POINTER;
++    manager4_TryMoveFocusWithOptions( &focus_manager.IFocusManagerStatics4_iface, direction, options, &moved );
++    return focus_result_async( moved, value );
++}
++
++static const struct IFocusManagerStatics5Vtbl manager5_vtbl =
++{
++    manager5_QueryInterface, manager5_AddRef, manager5_Release,
++    manager5_GetIids, manager5_GetRuntimeClassName, manager5_GetTrustLevel,
++    manager5_TryFocusAsync, manager5_TryMoveFocusAsync, manager5_TryMoveFocusWithOptionsAsync,
++};
++
+ DEFINE_IINSPECTABLE( manager7, IFocusManagerStatics7, struct focus_manager, IActivationFactory_iface )
+ 
+ static HRESULT WINAPI manager7_GetFocusedElement( IFocusManagerStatics7 *iface, IXamlRoot *root, IInspectable **value )
+@@ -1346,6 +1577,7 @@
+     { &manager2_vtbl },
+     { &manager3_vtbl },
+     { &manager4_vtbl },
++    { &manager5_vtbl },
+     { &manager6_vtbl },
+     { &manager7_vtbl },
+ };
+diff --git a/dlls/windows.ui.xaml/access_keys.c b/dlls/windows.ui.xaml/access_keys.c
+--- a/dlls/windows.ui.xaml/access_keys.c
++++ b/dlls/windows.ui.xaml/access_keys.c
+@@ -17,9 +17,9 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
+-/* Access keys (Alt shows key tips over the controls that have an AccessKey, the letter then invokes them): XAML here
+- * doesn't show key tips, so access-key display mode is never entered and its changed event never raised; whether
+- * apps want key tips is kept. Paint 3D asks at start-up. */
++/* Access keys (Alt shows key tips over the controls that have an AccessKey, the letter then invokes them): focus.c
++ * enters and leaves the display mode and draws the key tips (unless an app turns them off: Paint 3D asks at start-up);
++ * here IsDisplayModeEnabled reports it and IsDisplayModeEnabledChanged is raised when it changes. */
+ 
+ #include "private.h"
+ #include "wine/iid_once.h"
+@@ -36,8 +36,33 @@
+     const void *const *statics2_vtbl;
+     BOOL key_tips;
+     LONG next_token;
++    struct { IUnknown *handler; INT64 token; } *handlers;   /* IsDisplayModeEnabledChanged */
++    UINT32 handler_count;
+ } keys = { NULL, NULL, NULL, TRUE };
+ 
++BOOL access_key_tips_enabled(void)
++{
++    return keys.key_tips;
++}
++
++/* TypedEventHandler<Object, Object>, with no sender or arguments as on Windows */
++void access_keys_display_changed(void)
++{
++    typedef HRESULT (WINAPI *invoke_fn)( IUnknown *, IInspectable *, IInspectable * );
++    UINT32 i, count = keys.handler_count;
++    IUnknown **list;
++
++    if (!count || !(list = malloc( count * sizeof(*list) ))) return;
++    for (i = 0; i < count; i++) IUnknown_AddRef( (list[i] = keys.handlers[i].handler) );
++    TRACE( "display mode %d, %u handlers.\n", access_keys_display_mode(), count );
++    for (i = 0; i < count; i++)
++    {
++        ((invoke_fn)((void **)list[i]->lpVtbl)[3])( list[i], NULL, NULL );
++        IUnknown_Release( list[i] );
++    }
++    free( list );
++}
++
+ static HRESULT WINAPI keys_QueryInterface( void *iface, REFIID iid, void **out )
+ {
+     if (IsEqualGUID( iid, &IID_IAccessKeyManagerStatics_ )) *out = &keys.statics_vtbl;
+@@ -65,26 +90,43 @@
+ 
+ static HRESULT WINAPI keys_get_IsDisplayModeEnabled( void *iface, boolean *value )
+ {
+-    *value = FALSE;
++    *value = access_keys_display_mode();
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI keys_add_IsDisplayModeEnabledChanged( void *iface, IUnknown *handler, EventRegistrationToken *token )
+ {
+-    TRACE( "iface %p, handler %p (display mode is never entered).\n", iface, handler );
++    void *grow;
++
++    TRACE( "iface %p, handler %p.\n", iface, handler );
+     if (!handler || !token) return E_POINTER;
+-    token->value = InterlockedIncrement( &keys.next_token );
++    if (!(grow = realloc( keys.handlers, (keys.handler_count + 1) * sizeof(*keys.handlers) ))) return E_OUTOFMEMORY;
++    keys.handlers = grow;
++    IUnknown_AddRef( handler );
++    keys.handlers[keys.handler_count].handler = handler;
++    keys.handlers[keys.handler_count++].token = token->value = InterlockedIncrement( &keys.next_token );
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI keys_remove_IsDisplayModeEnabledChanged( void *iface, EventRegistrationToken token )
+ {
++    UINT32 i;
++
++    for (i = 0; i < keys.handler_count; i++)
++    {
++        if (keys.handlers[i].token != token.value) continue;
++        IUnknown_Release( keys.handlers[i].handler );
++        memmove( &keys.handlers[i], &keys.handlers[i + 1], (keys.handler_count - i - 1) * sizeof(*keys.handlers) );
++        keys.handler_count--;
++        break;
++    }
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI keys_ExitDisplayMode( void *iface )
+ {
+     TRACE( "iface %p.\n", iface );
++    access_keys_exit_display_mode();
+     return S_OK;
+ }
+ 
+diff --git a/dlls/windows.ui.xaml/element_ext.c b/dlls/windows.ui.xaml/element_ext.c
+--- a/dlls/windows.ui.xaml/element_ext.c
++++ b/dlls/windows.ui.xaml/element_ext.c
+@@ -174,6 +174,14 @@
+ EXT5_ENUM( HighContrastAdjustment, EXT5_HIGH_CONTRAST )
+ EXT5_ENUM( TabFocusNavigation, EXT5_TAB_NAVIGATION )
+ 
++/* KeyTipPlacementMode (Auto 0, Bottom, Top, Left, Right, Center, Hidden 6) and the key tip's offsets */
++INT32 element_key_tip_placement( struct xaml_element *element, double *dx, double *dy )
++{
++    *dx = element->key_tip_offset[0];
++    *dy = element->key_tip_offset[1];
++    return element->ext5_enum[EXT5_KEY_TIP_PLACEMENT];
++}
++
+ /* XYFocusKeyboardNavigation that applies to the element: its own, or the nearest ancestor's that isn't Auto */
+ INT32 element_xy_keyboard_navigation( struct xaml_element *element )
+ {
+diff --git a/dlls/windows.ui.xaml/window.c b/dlls/windows.ui.xaml/window.c
+--- a/dlls/windows.ui.xaml/window.c
++++ b/dlls/windows.ui.xaml/window.c
+@@ -592,6 +592,7 @@
+         element_render( element, &ctx );
+         for (i = 0; i < window->popup_count; i++) element_render( window->popups[i], &ctx );
+         tooltip_render( &ctx, client.right / ctx.scale, client.bottom / ctx.scale );
++        access_keys_render( &ctx );
+         render_end( &ctx );
+     }
+     if (core_title_bar_paint) core_title_bar_paint( mem, client.right, ctx.dark );
+diff --git a/dlls/windows.ui.xaml/private.h b/dlls/windows.ui.xaml/private.h
+--- a/dlls/windows.ui.xaml/private.h
++++ b/dlls/windows.ui.xaml/private.h
+@@ -351,6 +351,9 @@
+ void xaml_generated_free_tearoffs( void *tearoffs );
+ BOOL xaml_generated_is_tearoff( void *iface );
+ BOOL xaml_generated_raise( IInspectable *target, const WCHAR *name, IInspectable *sender, IInspectable *args );
++BOOL uicommand_query( const WCHAR *class_name, IInspectable *outer, void **slot, REFIID iid, void **out );   /* uicommand.c */
++void uicommand_free( void *slot );
++HRESULT uicommand_notify_can_execute_changed( IInspectable *object );
+ BOOL xaml_generated_set_markup( IInspectable *target, const WCHAR *owner, const WCHAR *name, const WCHAR *str,
+                                 BOOL has_number, double number, BOOL is_object, IInspectable *object );
+ void xaml_generated_free( IDependencyObject *key );
+@@ -767,6 +770,11 @@
+ BOOL focus_move_xy( INT32 direction, FocusState state );   /* FocusNavigationDirection Up, Down, Left or Right */
+ INT32 element_xy_keyboard_navigation( struct xaml_element *element );   /* element_ext.c */
+ INT32 element_xy_strategy( struct xaml_element *element, INT32 direction );   /* element_ext.c */
++INT32 element_key_tip_placement( struct xaml_element *element, double *dx, double *dy );   /* element_ext.c */
++BOOL access_keys_display_mode(void);                  /* focus.c */
++void access_keys_exit_display_mode(void);             /* focus.c */
++BOOL access_key_tips_enabled(void);                   /* access_keys.c */
++void access_keys_display_changed(void);               /* access_keys.c: raises IsDisplayModeEnabledChanged */
+ void element_effective_viewports_flush(void);   /* element_ext.c */
+ void focus_clear(void);
+ void focus_raise_pending(void);   /* the GotFocus and LostFocus events queued (WM_XAML_FOCUS_EVENTS) */
+@@ -1270,6 +1278,7 @@
+                    float *width, float *height );
+ void text_draw( struct layout_context *ctx, const struct text_format *format, HSTRING text, const struct layout_rect *rect,
+                 COLORREF color );
++void access_keys_render( struct layout_context *ctx );   /* focus.c: the key tips */
+ void text_draw_argb( struct layout_context *ctx, const struct text_format *format, HSTRING text,
+                      const struct layout_rect *rect, Color color );
+ 
+diff --git a/dlls/windows.ui.xaml/uicommand.c b/dlls/windows.ui.xaml/uicommand.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.ui.xaml/uicommand.c
+@@ -0,0 +1,254 @@
++/* Windows.UI.Xaml.Input.XamlUICommand and StandardUICommand as an ICommand
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* A XamlUICommand (and a StandardUICommand) is a button's Command: Execute raises its ExecuteRequested, then runs
++ * the ICommand set as its Command; CanExecute raises CanExecuteRequested, whose handlers may say no, and asks that
++ * Command too; NotifyCanExecuteChanged raises CanExecuteChanged, so the buttons using it ask again. Its other members
++ * (Label, IconSource, KeyboardAccelerators...) are generated (statics_gen.c). */
++
++#include "private.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(xaml);
++
++/* ICommand (not in Wine's IDL): 6 add_CanExecuteChanged, 7 remove_CanExecuteChanged, 8 CanExecute, 9 Execute */
++static const GUID IID_ICommand_uicommand = {0xe5af3542,0xca67,0x4081,{0x99,0x5b,0x70,0x9d,0xd1,0x37,0x92,0xdf}};
++
++typedef struct command_iface { const struct command_vtbl *lpVtbl; } command_iface;
++struct command_vtbl
++{
++    HRESULT (WINAPI *QueryInterface)( command_iface *, REFIID, void ** );
++    ULONG (WINAPI *AddRef)( command_iface * );
++    ULONG (WINAPI *Release)( command_iface * );
++    HRESULT (WINAPI *GetIids)( command_iface *, ULONG *, IID ** );
++    HRESULT (WINAPI *GetRuntimeClassName)( command_iface *, HSTRING * );
++    HRESULT (WINAPI *GetTrustLevel)( command_iface *, TrustLevel * );
++    HRESULT (WINAPI *add_CanExecuteChanged)( command_iface *, IUnknown *, EventRegistrationToken * );
++    HRESULT (WINAPI *remove_CanExecuteChanged)( command_iface *, EventRegistrationToken );
++    HRESULT (WINAPI *CanExecute)( command_iface *, IInspectable *, boolean * );
++    HRESULT (WINAPI *Execute)( command_iface *, IInspectable * );
++};
++
++struct uicommand
++{
++    command_iface ICommand_iface;
++    IInspectable *outer;                 /* the XamlUICommand, not referenced: this lives as long as it */
++    struct { IUnknown *handler; INT64 token; } *handlers;   /* CanExecuteChanged */
++    UINT32 handler_count;
++    LONG next_token;
++};
++
++static struct uicommand *impl_from_ICommand( command_iface *iface )
++{
++    return CONTAINING_RECORD( iface, struct uicommand, ICommand_iface );
++}
++
++static HRESULT WINAPI command_QueryInterface( command_iface *iface, REFIID iid, void **out )
++{
++    return IInspectable_QueryInterface( impl_from_ICommand( iface )->outer, iid, out );
++}
++
++static ULONG WINAPI command_AddRef( command_iface *iface )
++{
++    return IInspectable_AddRef( impl_from_ICommand( iface )->outer );
++}
++
++static ULONG WINAPI command_Release( command_iface *iface )
++{
++    return IInspectable_Release( impl_from_ICommand( iface )->outer );
++}
++
++static HRESULT WINAPI command_GetIids( command_iface *iface, ULONG *count, IID **iids )
++{
++    return IInspectable_GetIids( impl_from_ICommand( iface )->outer, count, iids );
++}
++
++static HRESULT WINAPI command_GetRuntimeClassName( command_iface *iface, HSTRING *name )
++{
++    return IInspectable_GetRuntimeClassName( impl_from_ICommand( iface )->outer, name );
++}
++
++static HRESULT WINAPI command_GetTrustLevel( command_iface *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI command_add_CanExecuteChanged( command_iface *iface, IUnknown *handler, EventRegistrationToken *token )
++{
++    struct uicommand *impl = impl_from_ICommand( iface );
++    void *grow;
++
++    if (!handler || !token) return E_POINTER;
++    if (!(grow = realloc( impl->handlers, (impl->handler_count + 1) * sizeof(*impl->handlers) ))) return E_OUTOFMEMORY;
++    impl->handlers = grow;
++    IUnknown_AddRef( handler );
++    impl->handlers[impl->handler_count].handler = handler;
++    impl->handlers[impl->handler_count++].token = token->value = InterlockedIncrement( &impl->next_token );
++    return S_OK;
++}
++
++static HRESULT WINAPI command_remove_CanExecuteChanged( command_iface *iface, EventRegistrationToken token )
++{
++    struct uicommand *impl = impl_from_ICommand( iface );
++    UINT32 i;
++
++    for (i = 0; i < impl->handler_count; i++)
++    {
++        if (impl->handlers[i].token != token.value) continue;
++        IUnknown_Release( impl->handlers[i].handler );
++        memmove( &impl->handlers[i], &impl->handlers[i + 1], (impl->handler_count - i - 1) * sizeof(*impl->handlers) );
++        impl->handler_count--;
++        break;
++    }
++    return S_OK;
++}
++
++/* the ICommand set as the XamlUICommand's Command, or NULL */
++static command_iface *inner_command( struct uicommand *impl )
++{
++    command_iface *command = NULL;
++    IInspectable *value;
++
++    if (!(value = markup_get_generated( impl->outer, L"XamlUICommand", L"Command" ))) return NULL;
++    if (FAILED(IInspectable_QueryInterface( value, &IID_ICommand_uicommand, (void **)&command ))) command = NULL;
++    IInspectable_Release( value );
++    if (command == &impl->ICommand_iface)   /* itself: no loop */
++    {
++        command->lpVtbl->Release( command );
++        command = NULL;
++    }
++    return command;
++}
++
++static HRESULT WINAPI command_CanExecute( command_iface *iface, IInspectable *parameter, boolean *value )
++{
++    struct uicommand *impl = impl_from_ICommand( iface );
++    command_iface *command;
++    IInspectable *args;
++
++    if (!value) return E_POINTER;
++    *value = TRUE;
++    if ((args = args_new( L"Windows.UI.Xaml.Input.CanExecuteRequestedEventArgs", NULL )))
++    {
++        args_set_object( args, L"Parameter", parameter );
++        args_set_bool( args, L"CanExecute", TRUE );
++        xaml_generated_raise( impl->outer, L"CanExecuteRequested", impl->outer, args );
++        *value = args_get_bool( args, L"CanExecute" );
++        IInspectable_Release( args );
++    }
++    if (*value && (command = inner_command( impl )))
++    {
++        command->lpVtbl->CanExecute( command, parameter, value );
++        command->lpVtbl->Release( command );
++    }
++    TRACE( "%p: %d.\n", impl->outer, *value );
++    return S_OK;
++}
++
++static HRESULT WINAPI command_Execute( command_iface *iface, IInspectable *parameter )
++{
++    struct uicommand *impl = impl_from_ICommand( iface );
++    command_iface *command;
++    IInspectable *args;
++
++    TRACE( "%p, parameter %p.\n", impl->outer, parameter );
++    if ((args = args_new( L"Windows.UI.Xaml.Input.ExecuteRequestedEventArgs", NULL )))
++    {
++        args_set_object( args, L"Parameter", parameter );
++        xaml_generated_raise( impl->outer, L"ExecuteRequested", impl->outer, args );
++        IInspectable_Release( args );
++    }
++    if ((command = inner_command( impl )))
++    {
++        command->lpVtbl->Execute( command, parameter );
++        command->lpVtbl->Release( command );
++    }
++    return S_OK;
++}
++
++static const struct command_vtbl command_vtbl =
++{
++    command_QueryInterface, command_AddRef, command_Release, command_GetIids, command_GetRuntimeClassName,
++    command_GetTrustLevel, command_add_CanExecuteChanged, command_remove_CanExecuteChanged, command_CanExecute,
++    command_Execute,
++};
++
++/* the ICommand of a XamlUICommand or StandardUICommand (a DependencyObject of that class): made on the first query,
++ * kept in *slot until uicommand_free */
++BOOL uicommand_query( const WCHAR *class_name, IInspectable *outer, void **slot, REFIID iid, void **out )
++{
++    struct uicommand *impl;
++
++    if (!IsEqualGUID( iid, &IID_ICommand_uicommand )) return FALSE;
++    if (wcscmp( class_name, L"Windows.UI.Xaml.Input.XamlUICommand" ) &&
++        wcscmp( class_name, L"Windows.UI.Xaml.Input.StandardUICommand" )) return FALSE;
++    if (!(impl = *slot))
++    {
++        if (!(impl = calloc( 1, sizeof(*impl) ))) return FALSE;
++        impl->ICommand_iface.lpVtbl = &command_vtbl;
++        impl->outer = outer;
++        *slot = impl;
++    }
++    *out = &impl->ICommand_iface;
++    IInspectable_AddRef( outer );
++    return TRUE;
++}
++
++void uicommand_free( void *slot )
++{
++    struct uicommand *impl = slot;
++    UINT32 i;
++
++    if (!impl) return;
++    for (i = 0; i < impl->handler_count; i++) IUnknown_Release( impl->handlers[i].handler );
++    free( impl->handlers );
++    free( impl );
++}
++
++/* XamlUICommand.NotifyCanExecuteChanged: CanExecuteChanged, EventHandler<Object> with the command as sender */
++HRESULT uicommand_notify_can_execute_changed( IInspectable *object )
++{
++    typedef HRESULT (WINAPI *invoke_fn)( IUnknown *, IInspectable *, IInspectable * );
++    command_iface *iface;
++    struct uicommand *impl;
++    IUnknown **list;
++    UINT32 i, count;
++
++    if (FAILED(IInspectable_QueryInterface( object, &IID_ICommand_uicommand, (void **)&iface ))) return S_OK;
++    if (iface->lpVtbl != &command_vtbl)
++    {
++        iface->lpVtbl->Release( iface );
++        return S_OK;
++    }
++    impl = impl_from_ICommand( iface );
++    count = impl->handler_count;
++    TRACE( "%p: %u handlers.\n", object, count );
++    if (count && (list = malloc( count * sizeof(*list) )))
++    {
++        for (i = 0; i < count; i++) IUnknown_AddRef( (list[i] = impl->handlers[i].handler) );
++        for (i = 0; i < count; i++)
++        {
++            ((invoke_fn)((void **)list[i]->lpVtbl)[3])( list[i], (IInspectable *)iface, NULL );
++            IUnknown_Release( list[i] );
++        }
++        free( list );
++    }
++    iface->lpVtbl->Release( iface );
++    return S_OK;
++}
+diff --git a/dlls/windows.ui.xaml/dependency.c b/dlls/windows.ui.xaml/dependency.c
+--- a/dlls/windows.ui.xaml/dependency.c
++++ b/dlls/windows.ui.xaml/dependency.c
+@@ -1546,6 +1546,7 @@
+     LONG ref;
+     const WCHAR *class_name;          /* a class made as a DependencyObject (generic.c), or NULL */
+     void *tearoffs;                   /* that class's own interfaces (statics_gen.c) */
++    void *command;                    /* a XamlUICommand's ICommand (uicommand.c) */
+     WCHAR *app_class;                 /* the app's class composing it, made from markup (a behavior), or NULL */
+ };
+ 
+@@ -1566,6 +1567,8 @@
+         *out = &impl->IDependencyObject2_iface;
+     else if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+         *out = &impl->weak.IWeakReferenceSource_iface;
++    else if (impl->class_name && uicommand_query( impl->class_name, impl->outer, &impl->command, iid, out ))
++        return S_OK;
+     else if (impl->class_name && xaml_generated_query( impl->class_name, impl->outer, &impl->tearoffs, iid, out ))
+         return S_OK;
+     else
+@@ -1592,6 +1595,7 @@
+     {
+         xaml_weak_source_free( &impl->weak );
+         xaml_generated_free_tearoffs( impl->tearoffs );
++        uicommand_free( impl->command );
+         dp_store_free( &impl->IDependencyObject_iface );
+         free( impl->app_class );
+         free( impl );
+diff --git a/dlls/windows.ui.xaml/Makefile.in b/dlls/windows.ui.xaml/Makefile.in
+--- a/dlls/windows.ui.xaml/Makefile.in
++++ b/dlls/windows.ui.xaml/Makefile.in
+@@ -99,6 +99,7 @@
+ 	timer.c \
+ 	transitions.c \
+ 	transitions_gen.c \
++	uicommand.c \
+ 	uievents.c \
+ 	uid.c \
+ 	viewbox.c \
+diff --git a/dlls/windows.ui.xaml/statics_gen.c b/dlls/windows.ui.xaml/statics_gen.c
+--- a/dlls/windows.ui.xaml/statics_gen.c
++++ b/dlls/windows.ui.xaml/statics_gen.c
+@@ -19662,7 +19662,7 @@
+ 
+ static HRESULT WINAPI gen_IXamlUICommand_NotifyCanExecuteChanged( void *iface )
+ {
+-    return S_OK;
++    return uicommand_notify_can_execute_changed( GEN_TARGET );
+ }
+ 
+ GEN_M_GET( gen_INotifyCollectionChangedEventArgs_get_Action, NotifyCollectionChangedEventArgs, Action, INT32, Int32 )
+diff --git a/dlls/windows.ui.xaml/args_gen.c b/dlls/windows.ui.xaml/args_gen.c
+--- a/dlls/windows.ui.xaml/args_gen.c
++++ b/dlls/windows.ui.xaml/args_gen.c
+@@ -29,8 +29,10 @@
+ static const GUID IID_args_Input_IAccessKeyDisplayDismissedEventArgs = {0x8a610dc6,0xd72d,0x4ca8,{0x9f,0x66,0x55,0x6f,0x35,0xb5,0x13,0xda}};
+ static const GUID IID_args_Input_IAccessKeyDisplayRequestedEventArgs = {0x0c079e55,0x13fe,0x4d03,{0xa6,0x1d,0xe1,0x2f,0x06,0x56,0x72,0x86}};
+ static const GUID IID_args_Input_IAccessKeyInvokedEventArgs = {0xcfe9cd97,0xc718,0x4091,{0xb7,0xdd,0xad,0xf1,0xc0,0x72,0xb1,0xe1}};
++static const GUID IID_args_Input_ICanExecuteRequestedEventArgs = {0xc8e75256,0x1950,0x505d,{0x99,0x3b,0x75,0x90,0x7e,0xf9,0x68,0x30}};
+ static const GUID IID_args_Input_ICharacterReceivedRoutedEventArgs = {0x7849fd82,0x48e4,0x444d,{0x94,0x19,0x93,0xab,0x88,0x92,0xc1,0x07}};
+ static const GUID IID_args_Input_IContextRequestedEventArgs = {0x42618e0a,0x1cb6,0x46fb,{0x83,0x74,0x0a,0xec,0x68,0xaa,0x5e,0x51}};
++static const GUID IID_args_Input_IExecuteRequestedEventArgs = {0xe07fa734,0xa0b6,0x5755,{0x9e,0x87,0x24,0xf5,0x4c,0xca,0x93,0x72}};
+ static const GUID IID_args_Input_IGettingFocusEventArgs = {0xfa05b9ce,0xc67c,0x4be8,{0x8f,0xd4,0xc4,0x4d,0x67,0x87,0x7e,0x0d}};
+ static const GUID IID_args_Input_IGettingFocusEventArgs2 = {0x88754d7b,0xb4b9,0x4959,{0x8b,0xce,0x89,0xbf,0x21,0x2e,0xd4,0xeb}};
+ static const GUID IID_args_Input_IGettingFocusEventArgs3 = {0x4e024891,0xdb3f,0x5e78,{0xb7,0x5a,0x62,0xbf,0xc3,0x51,0x07,0x35}};
+@@ -83,6 +85,8 @@
+ const struct args_class args_class_Controls_Primitives_DragCompletedEventArgs;
+ const struct args_class args_class_EffectiveViewportChangedEventArgs;
+ const struct args_class args_class_Controls_AnchorRequestedEventArgs;
++const struct args_class args_class_Input_ExecuteRequestedEventArgs;
++const struct args_class args_class_Input_CanExecuteRequestedEventArgs;
+ 
+ static HRESULT WINAPI args_Input_HoldingRoutedEventArgs_IHoldingRoutedEventArgs_get_PointerDeviceType( void *iface, INT32 *value )
+ {
+@@ -1632,6 +1636,42 @@
+     args_Controls_AnchorRequestedEventArgs_IAnchorRequestedEventArgs_get_AnchorCandidates,
+ };
+ 
++static HRESULT WINAPI args_Input_ExecuteRequestedEventArgs_IExecuteRequestedEventArgs_get_Parameter( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_object( iface, 0, value );
++}
++/* implements Windows.UI.Xaml.Input.IExecuteRequestedEventArgs */
++static const void *const args_vtbl_Input_ExecuteRequestedEventArgs_Input_IExecuteRequestedEventArgs[] =
++{
++    ARGS_HEAD,
++    args_Input_ExecuteRequestedEventArgs_IExecuteRequestedEventArgs_get_Parameter,
++};
++
++static HRESULT WINAPI args_Input_CanExecuteRequestedEventArgs_ICanExecuteRequestedEventArgs_get_Parameter( void *iface, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_object( iface, 0, value );
++}
++static HRESULT WINAPI args_Input_CanExecuteRequestedEventArgs_ICanExecuteRequestedEventArgs_get_CanExecute( void *iface, boolean *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_get_value( iface, 1, value, sizeof(*value) );
++}
++static HRESULT WINAPI args_Input_CanExecuteRequestedEventArgs_ICanExecuteRequestedEventArgs_put_CanExecute( void *iface, boolean value )
++{
++    TRACE( "iface %p.\n", iface );
++    return args_put_value( iface, 1, &value, sizeof(value) );
++}
++/* implements Windows.UI.Xaml.Input.ICanExecuteRequestedEventArgs */
++static const void *const args_vtbl_Input_CanExecuteRequestedEventArgs_Input_ICanExecuteRequestedEventArgs[] =
++{
++    ARGS_HEAD,
++    args_Input_CanExecuteRequestedEventArgs_ICanExecuteRequestedEventArgs_get_Parameter,
++    args_Input_CanExecuteRequestedEventArgs_ICanExecuteRequestedEventArgs_get_CanExecute,
++    args_Input_CanExecuteRequestedEventArgs_ICanExecuteRequestedEventArgs_put_CanExecute,
++};
++
+ static const GUID *const args_iids_Input_HoldingRoutedEventArgs[] = { &IID_args_Input_IHoldingRoutedEventArgs, &IID_args_IRoutedEventArgs };
+ static const void *const *const args_vtbls_Input_HoldingRoutedEventArgs[] = { args_vtbl_Input_HoldingRoutedEventArgs_Input_IHoldingRoutedEventArgs, args_vtbl_Input_HoldingRoutedEventArgs_IRoutedEventArgs };
+ static const WCHAR *const args_names_Input_HoldingRoutedEventArgs[] = { L"PointerDeviceType", L"HoldingState", L"Handled", L"Position", L"OriginalSource", L"HasPosition", L"Completed" };
+@@ -1856,6 +1896,20 @@
+ static const struct args_class *const args_autos_Controls_AnchorRequestedEventArgs[] = { NULL, NULL, NULL, NULL };
+ const struct args_class args_class_Controls_AnchorRequestedEventArgs = { L"Windows.UI.Xaml.Controls.AnchorRequestedEventArgs", 1, args_iids_Controls_AnchorRequestedEventArgs, args_vtbls_Controls_AnchorRequestedEventArgs, 4, args_names_Controls_AnchorRequestedEventArgs, args_kinds_Controls_AnchorRequestedEventArgs, args_autos_Controls_AnchorRequestedEventArgs };
+ 
++static const GUID *const args_iids_Input_ExecuteRequestedEventArgs[] = { &IID_args_Input_IExecuteRequestedEventArgs };
++static const void *const *const args_vtbls_Input_ExecuteRequestedEventArgs[] = { args_vtbl_Input_ExecuteRequestedEventArgs_Input_IExecuteRequestedEventArgs };
++static const WCHAR *const args_names_Input_ExecuteRequestedEventArgs[] = { L"Parameter", L"HasPosition", L"Completed" };
++static const BYTE args_kinds_Input_ExecuteRequestedEventArgs[] = { ARG_OBJECT, ARG_VALUE, ARG_VALUE };
++static const struct args_class *const args_autos_Input_ExecuteRequestedEventArgs[] = { NULL, NULL, NULL };
++const struct args_class args_class_Input_ExecuteRequestedEventArgs = { L"Windows.UI.Xaml.Input.ExecuteRequestedEventArgs", 1, args_iids_Input_ExecuteRequestedEventArgs, args_vtbls_Input_ExecuteRequestedEventArgs, 3, args_names_Input_ExecuteRequestedEventArgs, args_kinds_Input_ExecuteRequestedEventArgs, args_autos_Input_ExecuteRequestedEventArgs };
++
++static const GUID *const args_iids_Input_CanExecuteRequestedEventArgs[] = { &IID_args_Input_ICanExecuteRequestedEventArgs };
++static const void *const *const args_vtbls_Input_CanExecuteRequestedEventArgs[] = { args_vtbl_Input_CanExecuteRequestedEventArgs_Input_ICanExecuteRequestedEventArgs };
++static const WCHAR *const args_names_Input_CanExecuteRequestedEventArgs[] = { L"Parameter", L"CanExecute", L"HasPosition", L"Completed" };
++static const BYTE args_kinds_Input_CanExecuteRequestedEventArgs[] = { ARG_OBJECT, ARG_VALUE, ARG_VALUE, ARG_VALUE };
++static const struct args_class *const args_autos_Input_CanExecuteRequestedEventArgs[] = { NULL, NULL, NULL, NULL };
++const struct args_class args_class_Input_CanExecuteRequestedEventArgs = { L"Windows.UI.Xaml.Input.CanExecuteRequestedEventArgs", 1, args_iids_Input_CanExecuteRequestedEventArgs, args_vtbls_Input_CanExecuteRequestedEventArgs, 4, args_names_Input_CanExecuteRequestedEventArgs, args_kinds_Input_CanExecuteRequestedEventArgs, args_autos_Input_CanExecuteRequestedEventArgs };
++
+ const struct args_class *const args_classes[] =
+ {
+     &args_class_Input_HoldingRoutedEventArgs,
+@@ -1890,5 +1944,7 @@
+     &args_class_Controls_Primitives_DragCompletedEventArgs,
+     &args_class_EffectiveViewportChangedEventArgs,
+     &args_class_Controls_AnchorRequestedEventArgs,
++    &args_class_Input_ExecuteRequestedEventArgs,
++    &args_class_Input_CanExecuteRequestedEventArgs,
+     NULL
+ };
