@@ -362,6 +362,126 @@ FRAMEWORK_DOWNLOADS = {
                 "tools/MSIX/win10-x86/Microsoft.WindowsAppRuntime.2.msix",
                 "594578f2a6fc25fe03fc26b37010b5c31ee796935c54f22cbc59f3db5c9dac3a"),
     },
+    "Microsoft.Advertising.Xaml": {
+        "x64": ("10.1811.1.0",
+                NUGET + "microsoft.advertising.xaml/10.1811.22001/"
+                "microsoft.advertising.xaml.10.1811.22001.nupkg",
+                "SDK/Windows%20Kits/10/ExtensionSDKs/Microsoft.Advertising.Xaml/10.0/Appx/x64/Microsoft.Advertising.Xaml.x64.10.0.appx",
+                "01f4a38b4f203b49287fbe2664f609446e90842765d27666f8fa2c3204981710"),
+        "x86": ("10.1811.1.0",
+                NUGET + "microsoft.advertising.xaml/10.1811.22001/"
+                "microsoft.advertising.xaml.10.1811.22001.nupkg",
+                "SDK/Windows%20Kits/10/ExtensionSDKs/Microsoft.Advertising.Xaml/10.0/Appx/x86/Microsoft.Advertising.Xaml.x86.10.0.appx",
+                "4257009c262848cefca60aa6c492e89cf8a76b41155ac4590e9ef613530b0ca6"),
+    },
+    "Microsoft.Services.Store.Engagement": {
+        "x64": ("10.0.23012.0",
+                NUGET + "microsoft.services.store.engagement/10.2307.3001/"
+                "microsoft.services.store.engagement.10.2307.3001.nupkg",
+                "SDK/Windows%20Kits/10/ExtensionSDKs/Microsoft.Services.Store.Engagement/10.0/Appx/x64/Microsoft.Services.Store.Engagement.x64.10.0.appx",
+                "b6a50a8155bafd82727b5d5d1a3db513e8e972e3a08740f7cd241a5b474eb328"),
+        "x86": ("10.0.23012.0",
+                NUGET + "microsoft.services.store.engagement/10.2307.3001/"
+                "microsoft.services.store.engagement.10.2307.3001.nupkg",
+                "SDK/Windows%20Kits/10/ExtensionSDKs/Microsoft.Services.Store.Engagement/10.0/Appx/x86/Microsoft.Services.Store.Engagement.x86.10.0.appx",
+                "06394f4dae46b7e110e919b671dc39400b4dc1fee5e0aead4ae07cd770ed69cd"),
+    },
+    "Microsoft.NET.Native.Framework.1.6": {
+        "x64": ("1.6.27413.0",
+                NUGET + "microsoft.net.native.sharedlibrary-x64/1.6.4/"
+                "microsoft.net.native.sharedlibrary-x64.1.6.4.nupkg",
+                "tools/SharedLibrary/ret/Native/Microsoft.NET.Native.Framework.1.6.appx",
+                "667eb2e456b65de651b3a67bd34c3a1e0b343d6deb0be2ed733fb4d2e6524c9e"),
+        "x86": ("1.6.27413.0",
+                NUGET + "microsoft.net.native.sharedlibrary-x86/1.6.4/"
+                "microsoft.net.native.sharedlibrary-x86.1.6.4.nupkg",
+                "tools/SharedLibrary/ret/Native/Microsoft.NET.Native.Framework.1.6.appx",
+                "caa700ead219d3b7b4bdc4add7f2a94c5ea51db24be5f1d569a8c51dda38e7fe"),
+    },
+    "Microsoft.NET.Native.Framework.1.7": {
+        "x64": ("1.7.27413.0",
+                NUGET + "microsoft.net.native.sharedlibrary-x64/1.7.3/"
+                "microsoft.net.native.sharedlibrary-x64.1.7.3.nupkg",
+                "tools/SharedLibrary/ret/Native/Microsoft.NET.Native.Framework.1.7.appx",
+                "8ae47a272034c1bdf41f93e30d5bed092965af4ed70963a37ff2ed54ed1160e7"),
+        "x86": ("1.7.27413.0",
+                NUGET + "microsoft.net.native.sharedlibrary-x86/1.7.3/"
+                "microsoft.net.native.sharedlibrary-x86.1.7.3.nupkg",
+                "tools/SharedLibrary/ret/Native/Microsoft.NET.Native.Framework.1.7.appx",
+                "7cdbdb48280f5df15a9bb37b31cb4c5b808aac02add317e2155bac5b20477895"),
+    },
+    "Microsoft.NET.Native.Framework.2.0": {
+        "x64": ("2.0.27427.0",
+                NUGET + "microsoft.net.native.sharedlibrary-x64/2.0.3/"
+                "microsoft.net.native.sharedlibrary-x64.2.0.3.nupkg",
+                "tools/SharedLibrary/ret/Native/Microsoft.NET.Native.Framework.2.0.appx",
+                "bd56c281578a352d0e5aceeb03d972c3ab653bc4457d6be6db32c1022ec9767e"),
+        "x86": ("2.0.27427.0",
+                NUGET + "microsoft.net.native.sharedlibrary-x86/2.0.3/"
+                "microsoft.net.native.sharedlibrary-x86.2.0.3.nupkg",
+                "tools/SharedLibrary/ret/Native/Microsoft.NET.Native.Framework.2.0.appx",
+                "5adb70b8951a1e7745158e68029cf71c5277e5f07f0ab79c0290528b763ed294"),
+    },
+    "Microsoft.NET.Native.Framework.2.1": {
+        "x64": ("2.1.27427.0",
+                NUGET + "runtime.win10-x64.microsoft.net.native.sharedlibrary/2.1.11/"
+                "runtime.win10-x64.microsoft.net.native.sharedlibrary.2.1.11.nupkg",
+                "tools/SharedLibrary/ret/Native/Microsoft.NET.Native.Framework.2.1.appx",
+                "8e4d2c2c6a450201a000c0fa14f4ea61ceeff55d5b313cc6150b59dd640d110c"),
+        "x86": ("2.1.27427.0",
+                NUGET + "runtime.win10-x86.microsoft.net.native.sharedlibrary/2.1.11/"
+                "runtime.win10-x86.microsoft.net.native.sharedlibrary.2.1.11.nupkg",
+                "tools/SharedLibrary/ret/Native/Microsoft.NET.Native.Framework.2.1.appx",
+                "e46685f6660c197fcb714f1c97f2b0d9c9fd138d14934001e9f372fb70f13040"),
+    },
+    "Microsoft.NET.Native.Runtime.1.6": {
+        "x64": ("1.6.24903.0",
+                NUGET + "microsoft.net.native.compiler/1.6.6/"
+                "microsoft.net.native.compiler.1.6.6.nupkg",
+                "tools/Runtime/x64/Microsoft.NET.Native.Runtime.1.6.appx",
+                "613d74252f2680f0170220ae2808fab98c6bf181712eb3e7dad0df836ff4cc59"),
+        "x86": ("1.6.24903.0",
+                NUGET + "microsoft.net.native.compiler/1.6.6/"
+                "microsoft.net.native.compiler.1.6.6.nupkg",
+                "tools/Runtime/x86/Microsoft.NET.Native.Runtime.1.6.appx",
+                "a43b96295e82ca04a4fc4acc6c21725d7f48535c7d5d99382b561e425007c624"),
+    },
+    "Microsoft.NET.Native.Runtime.1.7": {
+        "x64": ("1.7.25531.0",
+                NUGET + "microsoft.net.native.compiler/1.7.6/"
+                "microsoft.net.native.compiler.1.7.6.nupkg",
+                "tools/Runtime/x64/Microsoft.NET.Native.Runtime.1.7.appx",
+                "f1e3b0ae4bf6bcc6fb450153490917e4328dce6332e05236beb0e255a5f9b95b"),
+        "x86": ("1.7.25531.0",
+                NUGET + "microsoft.net.native.compiler/1.7.6/"
+                "microsoft.net.native.compiler.1.7.6.nupkg",
+                "tools/Runtime/x86/Microsoft.NET.Native.Runtime.1.7.appx",
+                "f6e077d46f42c6815412bd5b716945ab3331e6818ed057caa0f3bb605902f481"),
+    },
+    "Microsoft.NET.Native.Runtime.2.0": {
+        "x64": ("2.0.25709.0",
+                NUGET + "microsoft.net.native.compiler/2.0.6/"
+                "microsoft.net.native.compiler.2.0.6.nupkg",
+                "tools/Runtime/x64/Microsoft.NET.Native.Runtime.2.0.appx",
+                "36fee67caa19bf12f1b7e318dc7fb0d2b3f6ef14ccfb08a5a13190327d70c023"),
+        "x86": ("2.0.25709.0",
+                NUGET + "microsoft.net.native.compiler/2.0.6/"
+                "microsoft.net.native.compiler.2.0.6.nupkg",
+                "tools/Runtime/x86/Microsoft.NET.Native.Runtime.2.0.appx",
+                "de42990404385cc94048cabf4f26409a8a0bb1232401c2d47a2f0285575c4ad9"),
+    },
+    "Microsoft.NET.Native.Runtime.2.1": {
+        "x64": ("2.1.26424.0",
+                NUGET + "runtime.win10-x64.microsoft.net.native.compiler/2.1.11/"
+                "runtime.win10-x64.microsoft.net.native.compiler.2.1.11.nupkg",
+                "tools/Runtime/x64/Microsoft.NET.Native.Runtime.2.1.appx",
+                "b4b4dee87febf5fdd45f56472422d584d46b34b25755017274051fdbc61de7bd"),
+        "x86": ("2.1.26424.0",
+                NUGET + "runtime.win10-x86.microsoft.net.native.compiler/2.1.11/"
+                "runtime.win10-x86.microsoft.net.native.compiler.2.1.11.nupkg",
+                "tools/Runtime/x86/Microsoft.NET.Native.Runtime.2.1.appx",
+                "a52b9e26498c9bd44719fc5b20a57d5be1c3aead337267e2a349d5057afbc11b"),
+    },
     "Microsoft.NET.Native.Framework.2.2": {
         "x64": ("2.2.29512.0",
                 NUGET + "runtime.win10-x64.microsoft.net.native.sharedlibrary/2.2.8-rel-29512-01/"
