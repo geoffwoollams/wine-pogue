@@ -1127,7 +1127,20 @@ static int vfp( struct exec *e, unsigned h1, unsigned h2 )  /* 1110 11xx, coproc
     struct arm_cpu *c = e->cpu;
     unsigned op1 = (h1 >> 4) & 0x3f, rn = h1 & 15, rt = h2 >> 12, dbl = (h2 >> 8) & 1;
 
-    if ((h2 & 0x0e00) != 0x0a00) return udf( e, (h1 << 16) | h2 );
+    if ((h2 & 0x0e00) != 0x0a00)
+    {
+        /* MRC/MCR p15, 0, Rt, c13, c0, 2 or 3: the user thread ID registers */
+        if ((h1 & 0xffef) == 0xee0d && (h2 & 0x0fdf) == 0x0f50 && rt != 15)
+        {
+            int ro = (h2 >> 5) & 1, read = (h1 >> 4) & 1;
+            uint32_t *reg = ro ? &c->tpidruro : &c->tpidrurw;
+            if (read) c->r[rt] = *reg;
+            else if (!ro) *reg = c->r[rt];
+            else return udf( e, (h1 << 16) | h2 );
+            return 1;
+        }
+        return udf( e, (h1 << 16) | h2 );
+    }
     if ((op1 & 0x3e) == 0x04)  /* VMOV two core registers <-> two singles or a double */
     {
         unsigned rt2 = rn, vm = h2 & 15, M = (h2 >> 5) & 1;
@@ -1279,6 +1292,36 @@ static int vfp( struct exec *e, unsigned h1, unsigned h2 )  /* 1110 11xx, coproc
     }
 }
 
+/* Advanced SIMD element or structure load/store: VLD1/VST1 of 1-4 whole registers (what memcpy and memset use);
+ * the interleaving forms (VLD2-4) and single lanes are not here yet */
+static int neon_ldst( struct exec *e, unsigned h1, unsigned h2 )
+{
+    struct arm_cpu *c = e->cpu;
+    unsigned a = (h1 >> 7) & 1, l = (h1 >> 5) & 1, rn = h1 & 15, rm = h2 & 15;
+    unsigned d = ((h1 >> 6) & 1) << 4 | (h2 >> 12), type = (h2 >> 8) & 15, align = (h2 >> 4) & 3, regs, i;
+    uint32_t addr = c->r[rn];
+
+    if (a) return udf( e, (h1 << 16) | h2 );
+    switch (type)
+    {
+    case 7: regs = 1; if (align & 2) return udf( e, (h1 << 16) | h2 ); break;
+    case 10: regs = 2; if (align == 3) return udf( e, (h1 << 16) | h2 ); break;
+    case 6: regs = 3; if (align & 2) return udf( e, (h1 << 16) | h2 ); break;
+    case 2: regs = 4; break;
+    default: return udf( e, (h1 << 16) | h2 );
+    }
+    if (rn == 15 || d + regs > 32) return udf( e, (h1 << 16) | h2 );
+    if (align && (addr & ((4u << align) - 1))) return udf( e, (h1 << 16) | h2 );   /* alignment fault */
+    for (i = 0; i < regs; i++)
+    {
+        if (l) memcpy( &c->vfp.d[d + i], (void *)(uintptr_t)(addr + 8 * i), 8 );
+        else memcpy( (void *)(uintptr_t)(addr + 8 * i), &c->vfp.d[d + i], 8 );
+    }
+    if (rm == 13) c->r[rn] = addr + 8 * regs;
+    else if (rm != 15) c->r[rn] = addr + c->r[rm];
+    return 1;
+}
+
 static int exec32( struct exec *e, unsigned h1, unsigned h2 )
 {
     struct arm_cpu *c = e->cpu;
@@ -1348,6 +1391,7 @@ static int exec32( struct exec *e, unsigned h1, unsigned h2 )
         }
         return plain_imm( e, h1, h2 );
     case 3:
+        if ((h1 & 0xff10) == 0xf900) return neon_ldst( e, h1, h2 );
         if ((h1 & 0x0e00) == 0x0800) return ldst_single( e, h1, h2 );
         if ((h1 & 0x0f00) == 0x0a00) return dp_reg( e, h1, h2 );
         if ((h1 & 0x0f80) == 0x0b00) return multiply( e, h1, h2 );
