@@ -102,6 +102,13 @@ def verify(game_dir):
     root = ET.parse(path).getroot()
     ok, bad, missing = 0, [], []
     files = [f for ns in BLOCKMAP_NS for f in root.iter(ns + "File")]
+    try:   # an ARM package of .NET code: the files changed at unpacking (convert_arm_il)
+        converted = set(open(os.path.join(game_dir, CONVERTED_LIST)).read().split("\n")) - {""}
+    except OSError:
+        converted = set()
+    if converted:
+        print("skipping %d files changed to run the ARM package's .NET code here" % len(converted))
+        files = [f for f in files if f.get("Name").replace("\\", "/") not in converted]
     for i, f in enumerate(files):
         name = f.get("Name").replace("\\", "/")
         full = os.path.join(game_dir, name)
@@ -698,9 +705,10 @@ def fetch_codec(name, store):
 
 
 def pe_clr_info(path):
-    """(is the file an IL-only .NET image, its COR20 flags, is it PE32+, its metadata bytes) or None"""
+    """(is the file an IL-only .NET image, its COR20 flags, is it PE32+, its metadata bytes) or None; path may also be
+    the file's bytes"""
     try:
-        with open(path, "rb") as f:
+        with (io.BytesIO(path) if isinstance(path, bytes) else open(path, "rb")) as f:
             data = f.read(4096)   # the headers: the rest only for a .NET image (games' programs can be large)
             pe = struct.unpack_from("<I", data, 0x3c)[0]
             if data[pe:pe + 4] != b"PE\0\0":
@@ -2235,6 +2243,75 @@ def arm_only_message(source, archs, manifest):
             % (os.path.basename(source), " and ".join(sorted(a.upper() for a in archs)), what))
 
 
+ARM_MACHINES = {0x1c4: ("x86", 0x14c), 0xaa64: ("x64", 0x8664)}   # ARMNT -> i386, ARM64 -> AMD64
+CONVERTED_LIST = ".wine-pogue-converted"   # in the package folder: files changed at unpacking, which verify skips
+
+
+def arm_il_only(z):
+    """whether an ARM package's code is all .NET IL (a C# or VB app, such as most Windows Phone 8.1 apps): its programs
+    run on CoreCLR like any IL-only app, as it would with the machine its assemblies name changed. False when any
+    program or library is native ARM code."""
+    programs = 0
+    for info in z.infolist():
+        if info.is_dir() or not info.filename.lower().endswith((".exe", ".dll")):
+            continue
+        clr = pe_clr_info(z.read(info))
+        if not clr or not clr[0]:
+            return False
+        programs += 1
+    return programs > 0
+
+
+def convert_arm_il(folder):
+    """An IL-only ARM package unpacked in folder: its assemblies marked for ARM become x86 ones (32-bit, as on the
+    phone; ARM64 ones x64) and its manifest's architecture follows, so CoreCLR loads them and the frameworks matched
+    are the PC's. The changed files are listed in CONVERTED_LIST."""
+    changed = []
+    for base, _, files in os.walk(folder):
+        for name in files:
+            if not name.lower().endswith((".exe", ".dll", ".winmd")):
+                continue
+            path = os.path.join(base, name)
+            with open(path, "r+b") as f:
+                head = f.read(4096)
+                try:
+                    pe = struct.unpack_from("<I", head, 0x3c)[0]
+                    machine = struct.unpack_from("<H", head, pe + 4)[0]
+                except struct.error:
+                    continue
+                if head[pe:pe + 4] != b"PE\0\0" or machine not in ARM_MACHINES:
+                    continue
+                clr = pe_clr_info(path)
+                if not clr or not clr[0]:
+                    continue
+                f.seek(pe + 4)
+                f.write(struct.pack("<H", ARM_MACHINES[machine][1]))
+                if machine == 0x1c4:
+                    # the COR20 header's flags: 32BITREQUIRED, as ARMNT code is 32-bit
+                    magic = struct.unpack_from("<H", head, pe + 24)[0]
+                    dirs = pe + 24 + (112 if magic == 0x20b else 96)
+                    clr_rva = struct.unpack_from("<I", head, dirs + 14 * 8)[0]
+                    nsec, optsz = struct.unpack_from("<H", head, pe + 6)[0], struct.unpack_from("<H", head, pe + 20)[0]
+                    for i in range(nsec):
+                        vsize, va, rsize, raw = struct.unpack_from("<IIII", head, pe + 24 + optsz + 40 * i + 8)
+                        if va <= clr_rva < va + max(vsize, rsize):
+                            f.seek(clr_rva - va + raw + 16)
+                            f.write(struct.pack("<I", clr[1] | 0x2))
+                            break
+            changed.append(os.path.relpath(path, folder).replace(os.sep, "/"))
+    manifest = os.path.join(folder, "AppxManifest.xml")
+    text = open(manifest, encoding="utf-8").read()
+    text, n = re.subn(r'(<(?:\w+:)?Identity\b[^>]*\bProcessorArchitecture=")(arm64|arm)(")',
+                      lambda m: m.group(1) + ("x64" if m.group(2) == "arm64" else "x86") + m.group(3), text, count=1)
+    if n:
+        with open(manifest, "w", encoding="utf-8") as f:
+            f.write(text)
+        changed.append("AppxManifest.xml")
+    with open(os.path.join(folder, CONVERTED_LIST), "w") as f:
+        f.write("".join(name + "\n" for name in changed))
+    print("An ARM package of .NET code only: %d assemblies made x86/x64 ones" % (len(changed) - n), file=sys.stderr)
+
+
 def extract_package(source, root):
     """Unpack a package file into root/<package name>, replacing an older version there; returns the folder."""
     z = open_package_file(source)
@@ -2244,7 +2321,7 @@ def extract_package(source, root):
         # the resource packages (languages, scales) aren't needed
         bundle = z.read("AppxMetadata/AppxBundleManifest.xml").decode("utf-8", "replace")
         rank = {"x64": 3, "x86": 2, "neutral": 1}
-        chosen, best, others = None, 0, set()
+        chosen, best, others, arm_files = None, 0, set(), []
         for tag in re.findall(r"<(?:\w+:)?Package\b[^>]*>", bundle):
             attrs = dict(re.findall(r'(\w+)="([^"]*)"', tag))
             if attrs.get("Type", "application").lower() != "application":
@@ -2254,6 +2331,14 @@ def extract_package(source, root):
                 chosen, best = attrs.get("FileName"), rank[arch]
             elif arch not in rank:
                 others.add(arch)
+                if arch in ("arm", "arm64") and attrs.get("FileName"):
+                    arm_files.append(attrs["FileName"])
+        for name in arm_files if not chosen else ():
+            # an ARM-only bundle runs when its package is .NET code only
+            member = name if name in names else urllib.parse.unquote(name)
+            if member in names and arm_il_only(zipfile.ZipFile(open_member(source, z.getinfo(member), root))):
+                chosen = name
+                break
         if not chosen:
             if others and others <= {"arm", "arm64"}:
                 sys.exit(arm_only_message(source, others, bundle))
@@ -2270,9 +2355,10 @@ def extract_package(source, root):
     if not ident or not ident[0]:
         sys.exit("%s: no package identity in AppxManifest.xml" % source)
     name, version, arch, _ = ident
-    if arch in ("arm", "arm64"):
+    convert = arch in ("arm", "arm64") and arm_il_only(z)
+    if arch in ("arm", "arm64") and not convert:
         sys.exit(arm_only_message(source, {arch}, z.read("AppxManifest.xml").decode("utf-8", "replace")))
-    if arch not in ("x64", "x86", "neutral"):
+    if arch not in ("x64", "x86", "neutral") and not convert:
         sys.exit("%s is a %s package; only x64, x86 and neutral ones run here" % (source, arch))
     dest = os.path.join(root, name)
     manifest = os.path.join(dest, "AppxManifest.xml")
@@ -2305,6 +2391,8 @@ def extract_package(source, root):
         os.makedirs(os.path.dirname(target), exist_ok=True)
         with z.open(info) as src, open(target, "wb") as out:
             shutil.copyfileobj(src, out, 1 << 20)
+    if convert:
+        convert_arm_il(tmp)
     shutil.rmtree(dest, ignore_errors=True)
     os.makedirs(root, exist_ok=True)
     os.replace(tmp, dest)

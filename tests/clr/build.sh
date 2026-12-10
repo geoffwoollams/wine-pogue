@@ -50,5 +50,11 @@ for t in winrtcore xamlapp phoneapp; do
             -out:"$BUILD/tests/clr/${platform#*:}.exe" "${refs[@]}" "${extra[@]}" "$REPO/tests/clr/$t.cs"
         dotnet "$CLR/winrefs-tool/winrefs.dll" --windows "$BUILD/tests/clr/${platform#*:}.exe" >/dev/null
     done
+    # the phone app built for ARM, as most Windows Phone 8.1 apps were (tests/clr/packagearm)
+    if [ $t = phoneapp ]; then
+        dotnet "$CSC" -nologo -noconfig -nostdlib -platform:arm -target:exe -out:"$BUILD/tests/clr/phoneapparm.exe" \
+            "${refs[@]}" "${extra[@]}" "$REPO/tests/clr/$t.cs"
+        dotnet "$CLR/winrefs-tool/winrefs.dll" --windows "$BUILD/tests/clr/phoneapparm.exe" >/dev/null
+    fi
 done
 info "test apps in $BUILD/tests/clr"
