@@ -1,0 +1,250 @@
+Subject: d2d1: One lock for every use of a Direct3D immediate context
+
+Device contexts only locked their drawing for multithreaded factories, and each factory had its own
+lock. WinUI 3 draws its SVG images on thread pool threads, each with its own factory, on one Direct3D
+device, so their drawing interleaved on its immediate context and Windows 11 Paint crashed in the
+middle of a draw. All contexts now take one lock around drawing, constant buffer updates, clears,
+flushes and bitmap copies, maps and uploads; ID2D1Multithread::Enter takes the same lock. The device
+is also made multithread protected, as Windows' d2d1 does, so other users of it (the compositor) are
+kept apart call by call.
+
+diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -21,6 +21,14 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(d2d);
+ 
++static CRITICAL_SECTION_DEBUG d2d_d3d_cs_debug =
++{
++    0, 0, &d2d_d3d_cs,
++    { &d2d_d3d_cs_debug.ProcessLocksList, &d2d_d3d_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": d2d_d3d_cs") }
++};
++CRITICAL_SECTION d2d_d3d_cs = { &d2d_d3d_cs_debug, -1, 0, 0, 0, 0 };
++
+ #define INITIAL_CLIP_STACK_SIZE 4
+ 
+ static const D2D1_MATRIX_3X2_F identity =
+@@ -323,9 +331,11 @@
+     if (!context->flush_shared)
+         return;
+     context->flush_shared = FALSE;
++    EnterCriticalSection(&d2d_d3d_cs);
+     ID3D11Device1_GetImmediateContext1(context->d3d_device, &d3d_context);
+     ID3D11DeviceContext1_Flush(d3d_context);
+     ID3D11DeviceContext1_Release(d3d_context);
++    LeaveCriticalSection(&d2d_d3d_cs);
+ }
+ 
+ /* Sets the target, and limits drawing to an update rectangle of it (in pixels) until it is called again
+@@ -1126,7 +1136,7 @@
+     ID2D1EllipseGeometry_Release(geometry);
+ }
+ 
+-static HRESULT d2d_device_context_update_ps_cb(struct d2d_device_context *context,
++static HRESULT d2d_device_context_update_ps_cb_unlocked(struct d2d_device_context *context,
+         struct d2d_brush *brush, struct d2d_brush *opacity_brush, BOOL outline, BOOL is_arc)
+ {
+     D3D11_MAPPED_SUBRESOURCE map_desc;
+@@ -1160,7 +1170,18 @@
+     return hr;
+ }
+ 
+-static HRESULT d2d_device_context_update_vs_cb(struct d2d_device_context *context,
++static HRESULT d2d_device_context_update_ps_cb(struct d2d_device_context *context,
++        struct d2d_brush *brush, struct d2d_brush *opacity_brush, BOOL outline, BOOL is_arc)
++{
++    HRESULT hr;
++
++    EnterCriticalSection(&d2d_d3d_cs);
++    hr = d2d_device_context_update_ps_cb_unlocked(context, brush, opacity_brush, outline, is_arc);
++    LeaveCriticalSection(&d2d_d3d_cs);
++    return hr;
++}
++
++static HRESULT d2d_device_context_update_vs_cb_unlocked(struct d2d_device_context *context,
+         const D2D_MATRIX_3X2_F *geometry_transform, float stroke_width)
+ {
+     D3D11_MAPPED_SUBRESOURCE map_desc;
+@@ -1210,6 +1231,17 @@
+     return S_OK;
+ }
+ 
++static HRESULT d2d_device_context_update_vs_cb(struct d2d_device_context *context,
++        const D2D_MATRIX_3X2_F *geometry_transform, float stroke_width)
++{
++    HRESULT hr;
++
++    EnterCriticalSection(&d2d_d3d_cs);
++    hr = d2d_device_context_update_vs_cb_unlocked(context, geometry_transform, stroke_width);
++    LeaveCriticalSection(&d2d_d3d_cs);
++    return hr;
++}
++
+ static void d2d_device_context_draw_geometry(struct d2d_device_context *render_target,
+         const struct d2d_geometry *geometry, struct d2d_brush *brush, float stroke_width)
+ {
+@@ -2348,7 +2380,7 @@
+     d2d_clip_stack_pop(&context->clip_stack);
+ }
+ 
+-static void STDMETHODCALLTYPE d2d_device_context_Clear(ID2D1DeviceContext6 *iface, const D2D1_COLOR_F *colour)
++static void d2d_device_context_Clear_unlocked(ID2D1DeviceContext6 *iface, const D2D1_COLOR_F *colour)
+ {
+     struct d2d_device_context *context = impl_from_ID2D1DeviceContext(iface);
+     D3D11_MAPPED_SUBRESOURCE map_desc;
+@@ -2434,6 +2466,13 @@
+             context->vb, context->vb_stride, NULL, NULL);
+ }
+ 
++static void STDMETHODCALLTYPE d2d_device_context_Clear(ID2D1DeviceContext6 *iface, const D2D1_COLOR_F *colour)
++{
++    EnterCriticalSection(&d2d_d3d_cs);
++    d2d_device_context_Clear_unlocked(iface, colour);
++    LeaveCriticalSection(&d2d_d3d_cs);
++}
++
+ static void STDMETHODCALLTYPE d2d_device_context_BeginDraw(ID2D1DeviceContext6 *iface)
+ {
+     struct d2d_device_context *context = impl_from_ID2D1DeviceContext(iface);
+@@ -4643,7 +4682,6 @@
+     IDWriteFactory *dwrite_factory;
+     D3D11_RASTERIZER_DESC rs_desc;
+     D3D11_BUFFER_DESC buffer_desc;
+-    struct d2d_factory *factory;
+     ID3D10Blob *precompiled;
+     unsigned int i;
+     HRESULT hr;
+@@ -4671,9 +4709,10 @@
+     render_target->device = device;
+     ID2D1Device6_AddRef(&render_target->device->ID2D1Device6_iface);
+ 
+-    factory = unsafe_impl_from_ID2D1Factory(render_target->factory);
+-    if (factory->factory_type == D2D1_FACTORY_TYPE_MULTI_THREADED)
+-        render_target->cs = &factory->cs;
++    /* contexts of different factories, on different threads, can share a Direct3D device (WinUI 3 draws its
++     * SVG images on thread pool threads, each with its own factory): their use of its immediate context must
++     * not interleave, so they all take the same lock */
++    render_target->cs = &d2d_d3d_cs;
+ 
+     render_target->outer_unknown = outer_unknown ? outer_unknown : &render_target->IUnknown_iface;
+     render_target->ops = ops;
+@@ -5292,6 +5331,18 @@
+     IDXGIDevice_AddRef(device->dxgi_device);
+     device->allow_get_dxgi_device = allow_get_dxgi_device;
+ 
++    /* as on Windows, the Direct3D device's immediate context is used under its multithread lock, so drawing on
++     * other threads (the Windows App Runtime's compositor shares the device) doesn't interleave with ours */
++    {
++        ID3D10Multithread *multithread;
++
++        if (SUCCEEDED(IDXGIDevice_QueryInterface(dxgi_device, &IID_ID3D10Multithread, (void **)&multithread)))
++        {
++            ID3D10Multithread_SetMultithreadProtected(multithread, TRUE);
++            ID3D10Multithread_Release(multithread);
++        }
++    }
++
+     for (unsigned int i = 0; i < ARRAY_SIZE(shape_info); ++i)
+     {
+         const struct shape_info *si = &shape_info[i];
+diff --git a/dlls/d2d1/bitmap.c b/dlls/d2d1/bitmap.c
+--- a/dlls/d2d1/bitmap.c
++++ b/dlls/d2d1/bitmap.c
+@@ -35,9 +35,11 @@
+         return D2DERR_WRONG_STATE;
+ 
+     ID3D11Resource_GetDevice(bitmap->resource, &device);
++    EnterCriticalSection(&d2d_d3d_cs);
+     ID3D11Device_GetImmediateContext(device, &context);
+     ID3D11DeviceContext_Unmap(context, bitmap->resource, 0);
+     ID3D11DeviceContext_Release(context);
++    LeaveCriticalSection(&d2d_d3d_cs);
+     ID3D11Device_Release(device);
+ 
+     memset(&bitmap->mapped_resource, 0, sizeof(bitmap->mapped_resource));
+@@ -172,11 +174,13 @@
+     }
+ 
+     ID3D11Resource_GetDevice(dst_bitmap->resource, &device);
++    EnterCriticalSection(&d2d_d3d_cs);
+     ID3D11Device_GetImmediateContext(device, &context);
+     ID3D11DeviceContext_CopySubresourceRegion(context, dst_bitmap->resource, 0,
+             dst_point ? dst_point->x : 0, dst_point ? dst_point->y : 0, 0,
+             src_bitmap->resource, 0, src_rect ? &box : NULL);
+     ID3D11DeviceContext_Release(context);
++    LeaveCriticalSection(&d2d_d3d_cs);
+     ID3D11Device_Release(device);
+ 
+     return S_OK;
+@@ -239,9 +243,11 @@
+     }
+ 
+     ID3D11Resource_GetDevice(bitmap->resource, &device);
++    EnterCriticalSection(&d2d_d3d_cs);
+     ID3D11Device_GetImmediateContext(device, &context);
+     ID3D11DeviceContext_UpdateSubresource(context, bitmap->resource, 0, dst_rect ? &box : NULL, src_data, pitch, 0);
+     ID3D11DeviceContext_Release(context);
++    LeaveCriticalSection(&d2d_d3d_cs);
+     ID3D11Device_Release(device);
+ 
+     return S_OK;
+@@ -307,6 +313,7 @@
+     }
+ 
+     ID3D11Resource_GetDevice(bitmap->resource, &device);
++    EnterCriticalSection(&d2d_d3d_cs);
+     ID3D11Device_GetImmediateContext(device, &context);
+     if (SUCCEEDED(hr = ID3D11DeviceContext_Map(context, bitmap->resource, 0, map_type,
+             0, &mapped_resource)))
+@@ -314,6 +321,7 @@
+         bitmap->mapped_resource = mapped_resource;
+     }
+     ID3D11DeviceContext_Release(context);
++    LeaveCriticalSection(&d2d_d3d_cs);
+     ID3D11Device_Release(device);
+ 
+     if (FAILED(hr))
+diff --git a/dlls/d2d1/factory.c b/dlls/d2d1/factory.c
+--- a/dlls/d2d1/factory.c
++++ b/dlls/d2d1/factory.c
+@@ -1307,22 +1307,19 @@
+     return TRUE;
+ }
+ 
++/* the lock d2d's drawing takes, so the app's own use of the Direct3D device doesn't interleave with it */
+ static void STDMETHODCALLTYPE d2d_factory_mt_Enter(ID2D1Multithread *iface)
+ {
+-    struct d2d_factory *factory = impl_from_ID2D1Multithread(iface);
+-
+     TRACE("%p.\n", iface);
+ 
+-    EnterCriticalSection(&factory->cs);
++    EnterCriticalSection(&d2d_d3d_cs);
+ }
+ 
+ static void STDMETHODCALLTYPE d2d_factory_mt_Leave(ID2D1Multithread *iface)
+ {
+-    struct d2d_factory *factory = impl_from_ID2D1Multithread(iface);
+-
+     TRACE("%p.\n", iface);
+ 
+-    LeaveCriticalSection(&factory->cs);
++    LeaveCriticalSection(&d2d_d3d_cs);
+ }
+ 
+ static BOOL STDMETHODCALLTYPE d2d_factory_st_GetMultithreadProtected(ID2D1Multithread *iface)
+diff --git a/dlls/d2d1/d2d1_private.h b/dlls/d2d1/d2d1_private.h
+--- a/dlls/d2d1/d2d1_private.h
++++ b/dlls/d2d1/d2d1_private.h
+@@ -491,6 +491,9 @@
+ HRESULT d2d_sprite_batch_create(ID2D1Factory *factory, struct d2d_sprite_batch **batch);
+ struct d2d_sprite_batch *unsafe_impl_from_ID2D1SpriteBatch(ID2D1SpriteBatch *iface);
+ 
++/* taken around every use of a Direct3D immediate context, which contexts of all factories can share */
++extern CRITICAL_SECTION d2d_d3d_cs;
++
+ struct d2d_svg_doc
+ {
+     ID2D1SvgDocument ID2D1SvgDocument_iface;

@@ -1,0 +1,721 @@
+Subject: d2d1: SVG documents have a root element
+
+ID2D1SvgDocument::GetRoot returned nothing, and XAML's SvgImageSource (Windows 11 Paint's icons)
+crashed using the root. A document now starts with an empty <svg> root, and elements are kept as a
+tree: tag name, children (append, insert, replace, remove, create), text content and attributes set
+as strings or plain values, read back as set. The document's XML isn't read yet and DrawSvgDocument
+still draws nothing, so SVG images show empty instead of crashing their app.
+
+diff --git a/dlls/d2d1/svg.c b/dlls/d2d1/svg.c
+--- a/dlls/d2d1/svg.c
++++ b/dlls/d2d1/svg.c
+@@ -25,6 +25,595 @@
+     return CONTAINING_RECORD(iface, struct d2d_svg_doc, ID2D1SvgDocument_iface);
+ }
+ 
++static const struct ID2D1SvgElementVtbl d2d_svg_element_vtbl;
++
++static struct d2d_svg_element *unsafe_impl_from_ID2D1SvgElement(ID2D1SvgElement *iface)
++{
++    if (!iface || iface->lpVtbl != &d2d_svg_element_vtbl)
++        return NULL;
++    return CONTAINING_RECORD(iface, struct d2d_svg_element, ID2D1SvgElement_iface);
++}
++
++static inline struct d2d_svg_element *impl_from_ID2D1SvgElement(ID2D1SvgElement *iface)
++{
++    return CONTAINING_RECORD(iface, struct d2d_svg_element, ID2D1SvgElement_iface);
++}
++
++static void d2d_svg_element_set_doc(struct d2d_svg_element *element, struct d2d_svg_doc *doc)
++{
++    struct d2d_svg_element *child;
++
++    element->doc = doc;
++    LIST_FOR_EACH_ENTRY(child, &element->children, struct d2d_svg_element, entry)
++        d2d_svg_element_set_doc(child, doc);
++}
++
++static void d2d_svg_element_detach(struct d2d_svg_element *child)
++{
++    list_remove(&child->entry);
++    child->parent = NULL;
++    d2d_svg_element_set_doc(child, NULL);
++    ID2D1SvgElement_Release(&child->ID2D1SvgElement_iface);
++}
++
++static HRESULT d2d_svg_element_create(ID2D1Factory *factory, struct d2d_svg_doc *doc, const WCHAR *tag_name,
++        struct d2d_svg_element **element);
++
++static HRESULT STDMETHODCALLTYPE d2d_svg_element_QueryInterface(ID2D1SvgElement *iface, REFIID iid, void **out)
++{
++    if (IsEqualGUID(iid, &IID_ID2D1SvgElement)
++            || IsEqualGUID(iid, &IID_ID2D1Resource)
++            || IsEqualGUID(iid, &IID_IUnknown))
++    {
++        ID2D1SvgElement_AddRef(iface);
++        *out = iface;
++        return S_OK;
++    }
++
++    WARN("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
++
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG STDMETHODCALLTYPE d2d_svg_element_AddRef(ID2D1SvgElement *iface)
++{
++    struct d2d_svg_element *element = impl_from_ID2D1SvgElement(iface);
++    ULONG refcount = InterlockedIncrement(&element->refcount);
++
++    TRACE("%p increasing refcount to %lu.\n", iface, refcount);
++
++    return refcount;
++}
++
++static ULONG STDMETHODCALLTYPE d2d_svg_element_Release(ID2D1SvgElement *iface)
++{
++    struct d2d_svg_element *element = impl_from_ID2D1SvgElement(iface);
++    ULONG refcount = InterlockedDecrement(&element->refcount);
++    struct d2d_svg_element *child, *next;
++    size_t i;
++
++    TRACE("%p decreasing refcount to %lu.\n", iface, refcount);
++
++    if (!refcount)
++    {
++        LIST_FOR_EACH_ENTRY_SAFE(child, next, &element->children, struct d2d_svg_element, entry)
++            d2d_svg_element_detach(child);
++        for (i = 0; i < element->attribute_count; ++i)
++        {
++            free(element->attributes[i].name);
++            free(element->attributes[i].value);
++        }
++        free(element->attributes);
++        free(element->tag_name);
++        free(element->text);
++        ID2D1Factory_Release(element->factory);
++        free(element);
++    }
++
++    return refcount;
++}
++
++static void STDMETHODCALLTYPE d2d_svg_element_GetFactory(ID2D1SvgElement *iface, ID2D1Factory **factory)
++{
++    struct d2d_svg_element *element = impl_from_ID2D1SvgElement(iface);
++
++    TRACE("iface %p, factory %p.\n", iface, factory);
++
++    ID2D1Factory_AddRef(*factory = element->factory);
++}
++
++static void STDMETHODCALLTYPE d2d_svg_element_GetDocument(ID2D1SvgElement *iface, ID2D1SvgDocument **document)
++{
++    struct d2d_svg_element *element = impl_from_ID2D1SvgElement(iface);
++
++    TRACE("iface %p, document %p.\n", iface, document);
++
++    if ((*document = element->doc ? &element->doc->ID2D1SvgDocument_iface : NULL))
++        ID2D1SvgDocument_AddRef(*document);
++}
++
++static HRESULT copy_string(const WCHAR *src, WCHAR *dst, UINT32 count)
++{
++    if (wcslen(src) >= count)
++        return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
++    wcscpy(dst, src);
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_svg_element_GetTagName(ID2D1SvgElement *iface, WCHAR *name, UINT32 name_count)
++{
++    struct d2d_svg_element *element = impl_from_ID2D1SvgElement(iface);
++
++    TRACE("iface %p, name %p, name_count %u.\n", iface, name, name_count);
++
++    return copy_string(element->tag_name, name, name_count);
++}
++
++static UINT32 STDMETHODCALLTYPE d2d_svg_element_GetTagNameLength(ID2D1SvgElement *iface)
++{
++    struct d2d_svg_element *element = impl_from_ID2D1SvgElement(iface);
++
++    TRACE("iface %p.\n", iface);
++
++    return wcslen(element->tag_name);
++}
++
++static BOOL STDMETHODCALLTYPE d2d_svg_element_IsTextContent(ID2D1SvgElement *iface)
++{
++    struct d2d_svg_element *element = impl_from_ID2D1SvgElement(iface);
++
++    TRACE("iface %p.\n", iface);
++
++    return !element->tag_name[0];
++}
++
++static void STDMETHODCALLTYPE d2d_svg_element_GetParent(ID2D1SvgElement *iface, ID2D1SvgElement **parent)
++{
++    struct d2d_svg_element *element = impl_from_ID2D1SvgElement(iface);
++
++    TRACE("iface %p, parent %p.\n", iface, parent);
++
++    if ((*parent = element->parent ? &element->parent->ID2D1SvgElement_iface : NULL))
++        ID2D1SvgElement_AddRef(*parent);
++}
++
++static BOOL STDMETHODCALLTYPE d2d_svg_element_HasChildren(ID2D1SvgElement *iface)
++{
++    struct d2d_svg_element *element = impl_from_ID2D1SvgElement(iface);
++
++    TRACE("iface %p.\n", iface);
++
++    return !list_empty(&element->children);
++}
++
++static void return_element(struct list *entry, ID2D1SvgElement **out)
++{
++    struct d2d_svg_element *element = entry ? LIST_ENTRY(entry, struct d2d_svg_element, entry) : NULL;
++
++    if ((*out = element ? &element->ID2D1SvgElement_iface : NULL))
++        ID2D1SvgElement_AddRef(*out);
++}
++
++static void STDMETHODCALLTYPE d2d_svg_element_GetFirstChild(ID2D1SvgElement *iface, ID2D1SvgElement **child)
++{
++    struct d2d_svg_element *element = impl_from_ID2D1SvgElement(iface);
++
++    TRACE("iface %p, child %p.\n", iface, child);
++
++    return_element(list_head(&element->children), child);
++}
++
++static void STDMETHODCALLTYPE d2d_svg_element_GetLastChild(ID2D1SvgElement *iface, ID2D1SvgElement **child)
++{
++    struct d2d_svg_element *element = impl_from_ID2D1SvgElement(iface);
++
++    TRACE("iface %p, child %p.\n", iface, child);
++
++    return_element(list_tail(&element->children), child);
++}
++
++static struct d2d_svg_element *child_of(struct d2d_svg_element *element, ID2D1SvgElement *iface)
++{
++    struct d2d_svg_element *child = unsafe_impl_from_ID2D1SvgElement(iface);
++
++    return child && child->parent == element ? child : NULL;
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_svg_element_GetPreviousChild(ID2D1SvgElement *iface,
++        ID2D1SvgElement *ref_child, ID2D1SvgElement **prev_child)
++{
++    struct d2d_svg_element *element = impl_from_ID2D1SvgElement(iface), *ref;
++
++    TRACE("iface %p, ref_child %p, prev_child %p.\n", iface, ref_child, prev_child);
++
++    if (!(ref = child_of(element, ref_child)))
++        return E_INVALIDARG;
++    return_element(list_prev(&element->children, &ref->entry), prev_child);
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_svg_element_GetNextChild(ID2D1SvgElement *iface,
++        ID2D1SvgElement *ref_child, ID2D1SvgElement **next_child)
++{
++    struct d2d_svg_element *element = impl_from_ID2D1SvgElement(iface), *ref;
++
++    TRACE("iface %p, ref_child %p, next_child %p.\n", iface, ref_child, next_child);
++
++    if (!(ref = child_of(element, ref_child)))
++        return E_INVALIDARG;
++    return_element(list_next(&element->children, &ref->entry), next_child);
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_svg_element_InsertChildBefore(ID2D1SvgElement *iface,
++        ID2D1SvgElement *new_child, ID2D1SvgElement *ref_child)
++{
++    struct d2d_svg_element *element = impl_from_ID2D1SvgElement(iface), *child, *ref = NULL, *p;
++
++    TRACE("iface %p, new_child %p, ref_child %p.\n", iface, new_child, ref_child);
++
++    if (!(child = unsafe_impl_from_ID2D1SvgElement(new_child)) || child->parent)
++        return E_INVALIDARG;
++    if (ref_child && !(ref = child_of(element, ref_child)))
++        return E_INVALIDARG;
++    for (p = element; p; p = p->parent)
++        if (p == child) return E_INVALIDARG;
++
++    ID2D1SvgElement_AddRef(new_child);
++    child->parent = element;
++    d2d_svg_element_set_doc(child, element->doc);
++    if (ref)
++        list_add_before(&ref->entry, &child->entry);
++    else
++        list_add_tail(&element->children, &child->entry);
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_svg_element_AppendChild(ID2D1SvgElement *iface, ID2D1SvgElement *new_child)
++{
++    TRACE("iface %p, new_child %p.\n", iface, new_child);
++
++    return d2d_svg_element_InsertChildBefore(iface, new_child, NULL);
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_svg_element_RemoveChild(ID2D1SvgElement *iface, ID2D1SvgElement *old_child)
++{
++    struct d2d_svg_element *element = impl_from_ID2D1SvgElement(iface), *child;
++
++    TRACE("iface %p, old_child %p.\n", iface, old_child);
++
++    if (!(child = child_of(element, old_child)))
++        return E_INVALIDARG;
++    d2d_svg_element_detach(child);
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_svg_element_ReplaceChild(ID2D1SvgElement *iface,
++        ID2D1SvgElement *new_child, ID2D1SvgElement *old_child)
++{
++    struct d2d_svg_element *element = impl_from_ID2D1SvgElement(iface), *old;
++    HRESULT hr;
++
++    TRACE("iface %p, new_child %p, old_child %p.\n", iface, new_child, old_child);
++
++    if (!(old = child_of(element, old_child)))
++        return E_INVALIDARG;
++    if (FAILED(hr = d2d_svg_element_InsertChildBefore(iface, new_child, old_child)))
++        return hr;
++    d2d_svg_element_detach(old);
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_svg_element_CreateChild(ID2D1SvgElement *iface, const WCHAR *tag_name,
++        ID2D1SvgElement **new_child)
++{
++    struct d2d_svg_element *element = impl_from_ID2D1SvgElement(iface), *child;
++    HRESULT hr;
++
++    TRACE("iface %p, tag_name %s, new_child %p.\n", iface, debugstr_w(tag_name), new_child);
++
++    if (!tag_name)
++        return E_INVALIDARG;
++    if (FAILED(hr = d2d_svg_element_create(element->factory, element->doc, tag_name, &child)))
++        return hr;
++    if (FAILED(hr = d2d_svg_element_AppendChild(iface, &child->ID2D1SvgElement_iface)))
++    {
++        ID2D1SvgElement_Release(&child->ID2D1SvgElement_iface);
++        return hr;
++    }
++    *new_child = &child->ID2D1SvgElement_iface;
++    return S_OK;
++}
++
++static struct d2d_svg_attribute *find_attribute(struct d2d_svg_element *element, const WCHAR *name)
++{
++    size_t i;
++
++    if (!name) return NULL;
++    for (i = 0; i < element->attribute_count; ++i)
++        if (!wcscmp(element->attributes[i].name, name)) return &element->attributes[i];
++    return NULL;
++}
++
++static BOOL STDMETHODCALLTYPE d2d_svg_element_IsAttributeSpecified(ID2D1SvgElement *iface, const WCHAR *name,
++        BOOL *inherited)
++{
++    struct d2d_svg_element *element = impl_from_ID2D1SvgElement(iface);
++
++    TRACE("iface %p, name %s, inherited %p.\n", iface, debugstr_w(name), inherited);
++
++    if (inherited) *inherited = FALSE;
++    return !!find_attribute(element, name);
++}
++
++static UINT32 STDMETHODCALLTYPE d2d_svg_element_GetSpecifiedAttributeCount(ID2D1SvgElement *iface)
++{
++    struct d2d_svg_element *element = impl_from_ID2D1SvgElement(iface);
++
++    TRACE("iface %p.\n", iface);
++
++    return element->attribute_count;
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_svg_element_GetSpecifiedAttributeName(ID2D1SvgElement *iface, UINT32 index,
++        WCHAR *name, UINT32 name_count, BOOL *inherited)
++{
++    struct d2d_svg_element *element = impl_from_ID2D1SvgElement(iface);
++
++    TRACE("iface %p, index %u, name %p, name_count %u, inherited %p.\n", iface, index, name, name_count, inherited);
++
++    if (index >= element->attribute_count)
++        return E_INVALIDARG;
++    if (inherited) *inherited = FALSE;
++    return copy_string(element->attributes[index].name, name, name_count);
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_svg_element_GetSpecifiedAttributeNameLength(ID2D1SvgElement *iface,
++        UINT32 index, UINT32 *name_length, BOOL *inherited)
++{
++    struct d2d_svg_element *element = impl_from_ID2D1SvgElement(iface);
++
++    TRACE("iface %p, index %u, name_length %p, inherited %p.\n", iface, index, name_length, inherited);
++
++    if (index >= element->attribute_count)
++        return E_INVALIDARG;
++    if (inherited) *inherited = FALSE;
++    *name_length = wcslen(element->attributes[index].name);
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_svg_element_RemoveAttribute(ID2D1SvgElement *iface, const WCHAR *name)
++{
++    struct d2d_svg_element *element = impl_from_ID2D1SvgElement(iface);
++    struct d2d_svg_attribute *attribute;
++    size_t i;
++
++    TRACE("iface %p, name %s.\n", iface, debugstr_w(name));
++
++    if (!(attribute = find_attribute(element, name)))
++        return E_INVALIDARG;
++    i = attribute - element->attributes;
++    free(attribute->name);
++    free(attribute->value);
++    memmove(attribute, attribute + 1, (element->attribute_count - i - 1) * sizeof(*attribute));
++    --element->attribute_count;
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_svg_element_SetTextValue(ID2D1SvgElement *iface, const WCHAR *text,
++        UINT32 text_count)
++{
++    struct d2d_svg_element *element = impl_from_ID2D1SvgElement(iface);
++    WCHAR *copy;
++
++    TRACE("iface %p, text %s, text_count %u.\n", iface, debugstr_wn(text, text_count), text_count);
++
++    if (element->tag_name[0])
++        return E_INVALIDARG;
++    if (!(copy = malloc((text_count + 1) * sizeof(WCHAR))))
++        return E_OUTOFMEMORY;
++    memcpy(copy, text, text_count * sizeof(WCHAR));
++    copy[text_count] = 0;
++    free(element->text);
++    element->text = copy;
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_svg_element_GetTextValue(ID2D1SvgElement *iface, WCHAR *text,
++        UINT32 text_count)
++{
++    struct d2d_svg_element *element = impl_from_ID2D1SvgElement(iface);
++
++    TRACE("iface %p, text %p, text_count %u.\n", iface, text, text_count);
++
++    return copy_string(element->text ? element->text : L"", text, text_count);
++}
++
++static UINT32 STDMETHODCALLTYPE d2d_svg_element_GetTextValueLength(ID2D1SvgElement *iface)
++{
++    struct d2d_svg_element *element = impl_from_ID2D1SvgElement(iface);
++
++    TRACE("iface %p.\n", iface);
++
++    return element->text ? wcslen(element->text) : 0;
++}
++
++static HRESULT set_attribute(struct d2d_svg_element *element, const WCHAR *name, BOOL is_string,
++        D2D1_SVG_ATTRIBUTE_STRING_TYPE string_type, D2D1_SVG_ATTRIBUTE_POD_TYPE pod_type,
++        const void *value, UINT32 value_size)
++{
++    struct d2d_svg_attribute *attribute;
++    void *copy;
++
++    if (!name || !value)
++        return E_INVALIDARG;
++    if (!(copy = malloc(value_size)))
++        return E_OUTOFMEMORY;
++    memcpy(copy, value, value_size);
++
++    if (!(attribute = find_attribute(element, name)))
++    {
++        if (!d2d_array_reserve((void **)&element->attributes, &element->attributes_size,
++                element->attribute_count + 1, sizeof(*element->attributes))
++                || !(element->attributes[element->attribute_count].name = wcsdup(name)))
++        {
++            free(copy);
++            return E_OUTOFMEMORY;
++        }
++        attribute = &element->attributes[element->attribute_count++];
++        attribute->value = NULL;
++    }
++    free(attribute->value);
++    attribute->is_string = is_string;
++    attribute->string_type = string_type;
++    attribute->pod_type = pod_type;
++    attribute->value = copy;
++    attribute->value_size = value_size;
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_svg_element_SetAttributeValue_2(ID2D1SvgElement *iface, const WCHAR *name,
++        ID2D1SvgAttribute *value)
++{
++    FIXME("iface %p, name %s, value %p stub!\n", iface, debugstr_w(name), value);
++
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_svg_element_SetAttributeValue_1(ID2D1SvgElement *iface, const WCHAR *name,
++        D2D1_SVG_ATTRIBUTE_POD_TYPE type, const void *value, UINT32 value_size)
++{
++    struct d2d_svg_element *element = impl_from_ID2D1SvgElement(iface);
++
++    TRACE("iface %p, name %s, type %d, value %p, value_size %u.\n", iface, debugstr_w(name), type, value, value_size);
++
++    return set_attribute(element, name, FALSE, 0, type, value, value_size);
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_svg_element_SetAttributeValue(ID2D1SvgElement *iface, const WCHAR *name,
++        D2D1_SVG_ATTRIBUTE_STRING_TYPE type, const WCHAR *value)
++{
++    struct d2d_svg_element *element = impl_from_ID2D1SvgElement(iface);
++
++    TRACE("iface %p, name %s, type %d, value %s.\n", iface, debugstr_w(name), type, debugstr_w(value));
++
++    if (!value)
++        return E_INVALIDARG;
++    return set_attribute(element, name, TRUE, type, 0, value, (wcslen(value) + 1) * sizeof(WCHAR));
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_svg_element_GetAttributeValue_2(ID2D1SvgElement *iface, const WCHAR *name,
++        REFIID riid, void **value)
++{
++    FIXME("iface %p, name %s, riid %s, value %p stub!\n", iface, debugstr_w(name), debugstr_guid(riid), value);
++
++    *value = NULL;
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_svg_element_GetAttributeValue_1(ID2D1SvgElement *iface, const WCHAR *name,
++        D2D1_SVG_ATTRIBUTE_POD_TYPE type, void *value, UINT32 value_size)
++{
++    struct d2d_svg_element *element = impl_from_ID2D1SvgElement(iface);
++    struct d2d_svg_attribute *attribute;
++
++    TRACE("iface %p, name %s, type %d, value %p, value_size %u.\n", iface, debugstr_w(name), type, value, value_size);
++
++    if (!(attribute = find_attribute(element, name)) || attribute->is_string || attribute->pod_type != type
++            || attribute->value_size != value_size)
++        return E_INVALIDARG;
++    memcpy(value, attribute->value, value_size);
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_svg_element_GetAttributeValue(ID2D1SvgElement *iface, const WCHAR *name,
++        D2D1_SVG_ATTRIBUTE_STRING_TYPE type, WCHAR *value, UINT32 value_count)
++{
++    struct d2d_svg_element *element = impl_from_ID2D1SvgElement(iface);
++    struct d2d_svg_attribute *attribute;
++
++    TRACE("iface %p, name %s, type %d, value %p, value_count %u.\n", iface, debugstr_w(name), type, value, value_count);
++
++    if (!(attribute = find_attribute(element, name)) || !attribute->is_string)
++        return E_INVALIDARG;
++    return copy_string(attribute->value, value, value_count);
++}
++
++static HRESULT STDMETHODCALLTYPE d2d_svg_element_GetAttributeValueLength(ID2D1SvgElement *iface, const WCHAR *name,
++        D2D1_SVG_ATTRIBUTE_STRING_TYPE type, UINT32 *value_length)
++{
++    struct d2d_svg_element *element = impl_from_ID2D1SvgElement(iface);
++    struct d2d_svg_attribute *attribute;
++
++    TRACE("iface %p, name %s, type %d, value_length %p.\n", iface, debugstr_w(name), type, value_length);
++
++    if (!(attribute = find_attribute(element, name)) || !attribute->is_string)
++        return E_INVALIDARG;
++    *value_length = wcslen(attribute->value);
++    return S_OK;
++}
++
++static const struct ID2D1SvgElementVtbl d2d_svg_element_vtbl =
++{
++    d2d_svg_element_QueryInterface,
++    d2d_svg_element_AddRef,
++    d2d_svg_element_Release,
++    d2d_svg_element_GetFactory,
++    d2d_svg_element_GetDocument,
++    d2d_svg_element_GetTagName,
++    d2d_svg_element_GetTagNameLength,
++    d2d_svg_element_IsTextContent,
++    d2d_svg_element_GetParent,
++    d2d_svg_element_HasChildren,
++    d2d_svg_element_GetFirstChild,
++    d2d_svg_element_GetLastChild,
++    d2d_svg_element_GetPreviousChild,
++    d2d_svg_element_GetNextChild,
++    d2d_svg_element_InsertChildBefore,
++    d2d_svg_element_AppendChild,
++    d2d_svg_element_ReplaceChild,
++    d2d_svg_element_RemoveChild,
++    d2d_svg_element_CreateChild,
++    d2d_svg_element_IsAttributeSpecified,
++    d2d_svg_element_GetSpecifiedAttributeCount,
++    d2d_svg_element_GetSpecifiedAttributeName,
++    d2d_svg_element_GetSpecifiedAttributeNameLength,
++    d2d_svg_element_RemoveAttribute,
++    d2d_svg_element_SetTextValue,
++    d2d_svg_element_GetTextValue,
++    d2d_svg_element_GetTextValueLength,
++    d2d_svg_element_SetAttributeValue_2,
++    d2d_svg_element_SetAttributeValue_1,
++    d2d_svg_element_SetAttributeValue,
++    d2d_svg_element_GetAttributeValue_2,
++    d2d_svg_element_GetAttributeValue_1,
++    d2d_svg_element_GetAttributeValue,
++    d2d_svg_element_GetAttributeValueLength,
++};
++
++/* an element; an empty tag name makes a text content element */
++static HRESULT d2d_svg_element_create(ID2D1Factory *factory, struct d2d_svg_doc *doc, const WCHAR *tag_name,
++        struct d2d_svg_element **element)
++{
++    struct d2d_svg_element *object;
++
++    if (!(object = calloc(1, sizeof(*object))))
++        return E_OUTOFMEMORY;
++    if (!(object->tag_name = wcsdup(tag_name)))
++    {
++        free(object);
++        return E_OUTOFMEMORY;
++    }
++    object->ID2D1SvgElement_iface.lpVtbl = &d2d_svg_element_vtbl;
++    object->refcount = 1;
++    ID2D1Factory_AddRef(object->factory = factory);
++    object->doc = doc;
++    list_init(&object->children);
++    *element = object;
++    return S_OK;
++}
++
+ static HRESULT STDMETHODCALLTYPE d2d_svg_doc_QueryInterface(ID2D1SvgDocument *iface, REFIID iid, void **out)
+ {
+     if (IsEqualGUID(iid, &IID_ID2D1SvgDocument)
+@@ -61,6 +650,11 @@
+ 
+     if (!refcount)
+     {
++        if (doc->root)
++        {
++            d2d_svg_element_set_doc(doc->root, NULL);
++            ID2D1SvgElement_Release(&doc->root->ID2D1SvgElement_iface);
++        }
+         ID2D1Factory_Release(doc->factory);
+         free(doc);
+     }
+@@ -102,14 +696,35 @@
+ 
+ static HRESULT STDMETHODCALLTYPE d2d_svg_doc_SetRoot(ID2D1SvgDocument *iface, ID2D1SvgElement *root)
+ {
+-    FIXME("iface %p, root %p stub!\n", iface, root);
++    struct d2d_svg_doc *doc = impl_from_ID2D1SvgDocument(iface);
++    struct d2d_svg_element *element = unsafe_impl_from_ID2D1SvgElement(root);
+ 
+-    return E_NOTIMPL;
++    TRACE("iface %p, root %p.\n", iface, root);
++
++    if (!element || element->parent || wcscmp(element->tag_name, L"svg"))
++        return E_INVALIDARG;
++    if (element == doc->root)
++        return S_OK;
++
++    ID2D1SvgElement_AddRef(root);
++    if (doc->root)
++    {
++        d2d_svg_element_set_doc(doc->root, NULL);
++        ID2D1SvgElement_Release(&doc->root->ID2D1SvgElement_iface);
++    }
++    doc->root = element;
++    d2d_svg_element_set_doc(element, doc);
++    return S_OK;
+ }
+ 
+ static void STDMETHODCALLTYPE d2d_svg_doc_GetRoot(ID2D1SvgDocument *iface, ID2D1SvgElement **root)
+ {
+-    FIXME("iface %p, root %p stub!\n", iface, root);
++    struct d2d_svg_doc *doc = impl_from_ID2D1SvgDocument(iface);
++
++    TRACE("iface %p, root %p.\n", iface, root);
++
++    if ((*root = doc->root ? &doc->root->ID2D1SvgElement_iface : NULL))
++        ID2D1SvgElement_AddRef(*root);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d2d_svg_doc_FindElementById(ID2D1SvgDocument *iface, const WCHAR *id,
+@@ -196,6 +811,8 @@
+ HRESULT d2d_svg_doc_create(struct d2d_device_context *context, IStream *input_xml_stream,
+         D2D1_SIZE_F viewport_size, struct d2d_svg_doc **doc)
+ {
++    HRESULT hr;
++
+     if (viewport_size.width <= 0.0 || viewport_size.height <= 0.0)
+         return E_INVALIDARG;
+ 
+@@ -206,6 +823,16 @@
+     (*doc)->refcount = 1;
+     ID2D1Factory_AddRef((*doc)->factory = context->factory);
+     (*doc)->viewport_size = viewport_size;
++    /* the document's contents aren't read yet: it starts with an empty root, as for a document made without a
++     * stream, so its users can build on it or find it empty */
++    if (input_xml_stream)
++        FIXME("Ignoring the document's XML, drawing nothing.\n");
++    if (FAILED(hr = d2d_svg_element_create(context->factory, *doc, L"svg", &(*doc)->root)))
++    {
++        ID2D1Factory_Release((*doc)->factory);
++        free(*doc);
++        return hr;
++    }
+     TRACE("Created svg document %p.\n", *doc);
+ 
+     return S_OK;
+diff --git a/dlls/d2d1/d2d1_private.h b/dlls/d2d1/d2d1_private.h
+--- a/dlls/d2d1/d2d1_private.h
++++ b/dlls/d2d1/d2d1_private.h
+@@ -498,6 +498,33 @@
+ 
+     ID2D1Factory *factory;
+     D2D1_SIZE_F viewport_size;
++    struct d2d_svg_element *root;
++};
++
++struct d2d_svg_attribute
++{
++    WCHAR *name;
++    BOOL is_string;
++    D2D1_SVG_ATTRIBUTE_STRING_TYPE string_type;
++    D2D1_SVG_ATTRIBUTE_POD_TYPE pod_type;
++    void *value;
++    UINT32 value_size;
++};
++
++struct d2d_svg_element
++{
++    ID2D1SvgElement ID2D1SvgElement_iface;
++    LONG refcount;
++
++    ID2D1Factory *factory;
++    struct d2d_svg_doc *doc;            /* not referenced */
++    struct d2d_svg_element *parent;     /* not referenced */
++    struct list entry;                  /* in the parent's children */
++    struct list children;               /* each child referenced */
++    WCHAR *tag_name;
++    WCHAR *text;
++    struct d2d_svg_attribute *attributes;
++    size_t attributes_size, attribute_count;
+ };
+ 
+ HRESULT d2d_svg_doc_create(struct d2d_device_context *context, IStream *input_xml_stream,
