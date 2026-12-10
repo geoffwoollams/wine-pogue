@@ -513,6 +513,21 @@ static class Program
             });
         }
 
+        // AudioStateMonitor: an app's sound is never muted or ducked by another's here
+        Check("audio state monitor", () =>
+        {
+            var render = Windows.Media.Audio.AudioStateMonitor.CreateForRenderMonitoring(AudioRenderCategory.GameMedia);
+            var capture = Windows.Media.Audio.AudioStateMonitor.CreateForCaptureMonitoring(Windows.Media.Capture.MediaCategory.Speech,
+                                                                                            Windows.Media.Devices.AudioDeviceRole.Communications);
+            var plain = Windows.Media.Audio.AudioStateMonitor.CreateForRenderMonitoring();
+            int changes = 0;
+            Windows.Foundation.TypedEventHandler<Windows.Media.Audio.AudioStateMonitor, object> handler = (m, e) => changes++;
+            render.SoundLevelChanged += handler;
+            render.SoundLevelChanged -= handler;
+            Console.WriteLine($"     render {render.SoundLevel}, capture {capture.SoundLevel}, default {plain.SoundLevel}");
+            return render.SoundLevel == SoundLevel.Full && capture.SoundLevel == SoundLevel.Full && plain.SoundLevel == SoundLevel.Full;
+        });
+
         // speech recognition: no engine, so a recognition hears nothing and ends after the initial silence timeout
         // (or StopRecognitionAsync) with no text, Rejected; the recognizer's state changes on the way
         Check("speech recognizer settings", () =>
