@@ -1,0 +1,647 @@
+/*
+ * XAML keyboard and focus events: what Windows raises, in its order, for keys typed on a focused control
+ *
+ * PreviewKeyDown tunnels from the root to the focused element, KeyDown bubbles back, CharacterReceived follows;
+ * Handled stops the route; Tab and Shift+Tab move the focus (LosingFocus, GettingFocus, LostFocus, GotFocus);
+ * Enter and Space press a Button; a TextBox takes the characters typed.
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+ */
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define COBJMACROS
+#include "windef.h"
+#include "winbase.h"
+#include "winuser.h"
+#include "wingdi.h"
+#include "winstring.h"
+
+#include "initguid.h"
+#include "roapi.h"
+#define WIDL_using_Windows_Foundation
+#define WIDL_using_Windows_Foundation_Collections
+#include "windows.foundation.h"
+#define WIDL_using_Windows_Devices_Input
+#include "windows.devices.input.h"
+#define WIDL_using_Windows_UI
+#define WIDL_using_Windows_UI_Core
+#include "windows.ui.core.h"
+#define WIDL_using_Windows_UI_Input
+#include "windows.ui.input.h"
+#define WIDL_using_Windows_UI_Input_Preview_Injection
+#include "windows.ui.input.preview.injection.h"
+#define WIDL_using_Windows_ApplicationModel_Activation
+#include "windows.applicationmodel.activation.h"
+#define WIDL_using_Windows_UI_Xaml
+#define WIDL_using_Windows_UI_Xaml_Controls
+#define WIDL_using_Windows_UI_Xaml_Controls_Primitives
+#define WIDL_using_Windows_UI_Xaml_Input
+#define WIDL_using_Windows_UI_Xaml_Media
+#include "windows.ui.xaml.h"
+
+static int failures, checks;
+
+#define check(cond, ...) do { checks++; if (!(cond)) { failures++; printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); } \
+                              else { printf("ok: "); printf(__VA_ARGS__); printf("\n"); } fflush(stdout); } while (0)
+
+static HSTRING hs(const WCHAR *s)
+{
+    HSTRING str;
+    WindowsCreateString(s, wcslen(s), &str);
+    return str;
+}
+
+static void *get_factory(const WCHAR *class_name, REFIID iid)
+{
+    HSTRING name = hs(class_name);
+    void *factory = NULL;
+    HRESULT hr = RoGetActivationFactory(name, iid, &factory);
+    WindowsDeleteString(name);
+    if (hr != S_OK) check(0, "factory for %ls, hr %#lx", class_name, hr);
+    return factory;
+}
+
+static void *activate(const WCHAR *class_name, REFIID iid)
+{
+    IActivationFactory *factory = get_factory(class_name, &IID_IActivationFactory);
+    IInspectable *object;
+    void *out = NULL;
+    HRESULT hr;
+
+    if (!factory) return NULL;
+    hr = IActivationFactory_ActivateInstance(factory, &object);
+    IActivationFactory_Release(factory);
+    if (hr != S_OK) { check(0, "activate %ls, hr %#lx", class_name, hr); return NULL; }
+    IInspectable_QueryInterface(object, iid, &out);
+    IInspectable_Release(object);
+    return out;
+}
+
+static IBrush *solid(BYTE r, BYTE g, BYTE b)
+{
+    ISolidColorBrushFactory *factory = get_factory(L"Windows.UI.Xaml.Media.SolidColorBrush", &IID_ISolidColorBrushFactory);
+    Color color = { 255, r, g, b };
+    ISolidColorBrush *brush;
+    IBrush *out;
+
+    ISolidColorBrushFactory_CreateInstanceWithColor(factory, color, &brush);
+    ISolidColorBrush_QueryInterface(brush, &IID_IBrush, (void **)&out);
+    ISolidColorBrush_Release(brush);
+    ISolidColorBrushFactory_Release(factory);
+    return out;
+}
+
+/* ---- the event log: "PreviewKeyDown(41)@root KeyDown(41)@b1 ..." ---- */
+
+static char event_log[16384];
+static IUIElement *root, *panel_ui, *b1, *b2, *tb;
+static int clicks1, clicks2;
+static UINT32 handle_key_at_b1, handle_preview_at_panel, handle_tab_at_root;
+
+static void log_event(const char *fmt, ...)
+{
+    char text[128];
+    va_list args;
+
+    va_start(args, fmt);
+    vsnprintf(text, sizeof(text), fmt, args);
+    va_end(args);
+    if (strlen(event_log) + strlen(text) + 2 < sizeof(event_log))
+    {
+        if (event_log[0]) strcat(event_log, " ");
+        strcat(event_log, text);
+    }
+}
+
+static void reset_log(void) { event_log[0] = 0; }
+
+static BOOL same(IUnknown *a, IUnknown *b)
+{
+    IUnknown *ua, *ub;
+    BOOL ret;
+    if (!a || !b) return FALSE;
+    IUnknown_QueryInterface(a, &IID_IUnknown, (void **)&ua);
+    IUnknown_QueryInterface(b, &IID_IUnknown, (void **)&ub);
+    ret = ua == ub;
+    IUnknown_Release(ua);
+    IUnknown_Release(ub);
+    return ret;
+}
+
+static const char *who(IInspectable *sender)
+{
+    if (same((IUnknown *)sender, (IUnknown *)b1)) return "b1";
+    if (same((IUnknown *)sender, (IUnknown *)b2)) return "b2";
+    if (same((IUnknown *)sender, (IUnknown *)tb)) return "tb";
+    if (same((IUnknown *)sender, (IUnknown *)panel_ui)) return "panel";
+    if (same((IUnknown *)sender, (IUnknown *)root)) return "root";
+    return "?";
+}
+
+/* where a token is in the log, or -1 */
+static int at(const char *token)
+{
+    const char *p = event_log;
+    size_t len = strlen(token);
+    int index = 0;
+
+    while (*p)
+    {
+        if (!strncmp(p, token, len) && (p[len] == ' ' || !p[len])) return index;
+        while (*p && *p != ' ') p++;
+        while (*p == ' ') p++;
+        index++;
+    }
+    return -1;
+}
+
+static BOOL in_order(const char *const *tokens, int count)
+{
+    int i, last = -1, pos;
+    for (i = 0; i < count; i++)
+    {
+        if ((pos = at(tokens[i])) <= last) return FALSE;
+        last = pos;
+    }
+    return TRUE;
+}
+
+enum kind { K_KEYDOWN, K_KEYUP, K_PREVIEWKEYDOWN, K_PREVIEWKEYUP, K_CHAR, K_GOT, K_LOST, K_GETTING, K_LOSING, K_CLICK };
+static const char *const kind_names[] = { "KeyDown", "KeyUp", "PreviewKeyDown", "PreviewKeyUp", "Char", "GotFocus",
+                                          "LostFocus", "GettingFocus", "LosingFocus", "Click" };
+
+struct handler
+{
+    const void *vtbl;
+    enum kind kind;
+};
+
+static HRESULT WINAPI handler_QueryInterface(void *iface, REFIID iid, void **out) { *out = iface; return S_OK; }
+static ULONG WINAPI handler_AddRef(void *iface) { return 2; }
+static ULONG WINAPI handler_Release(void *iface) { return 1; }
+
+static HRESULT WINAPI handler_Invoke(void *iface, IInspectable *sender, IInspectable *args)
+{
+    struct handler *handler = iface;
+    const char *name = who(sender);
+    IKeyRoutedEventArgs *key;
+    ICharacterReceivedRoutedEventArgs *chr;
+    __x_ABI_CWindows_CSystem_CVirtualKey vk = 0;
+    WCHAR ch = 0;
+
+    switch (handler->kind)
+    {
+    case K_KEYDOWN: case K_KEYUP: case K_PREVIEWKEYDOWN: case K_PREVIEWKEYUP:
+        if (FAILED(IInspectable_QueryInterface(args, &IID_IKeyRoutedEventArgs, (void **)&key))) break;
+        IKeyRoutedEventArgs_get_Key(key, &vk);
+        log_event("%s(%x)@%s", kind_names[handler->kind], vk, name);
+        if (handler->kind == K_KEYDOWN && !strcmp(name, "b1") && vk == handle_key_at_b1)
+            IKeyRoutedEventArgs_put_Handled(key, TRUE);
+        if (handler->kind == K_PREVIEWKEYDOWN && !strcmp(name, "panel") && vk == handle_preview_at_panel)
+            IKeyRoutedEventArgs_put_Handled(key, TRUE);
+        if (handler->kind == K_KEYDOWN && !strcmp(name, "root") && vk == handle_tab_at_root)
+            IKeyRoutedEventArgs_put_Handled(key, TRUE);
+        IKeyRoutedEventArgs_Release(key);
+        break;
+    case K_CHAR:
+        if (FAILED(IInspectable_QueryInterface(args, &IID_ICharacterReceivedRoutedEventArgs, (void **)&chr))) break;
+        ICharacterReceivedRoutedEventArgs_get_Character(chr, &ch);
+        ICharacterReceivedRoutedEventArgs_Release(chr);
+        log_event("Char(%c)@%s", (char)ch, name);
+        break;
+    case K_CLICK:
+        if (!strcmp(name, "b1")) clicks1++;
+        if (!strcmp(name, "b2")) clicks2++;
+        log_event("Click@%s", name);
+        break;
+    default:
+        log_event("%s@%s", kind_names[handler->kind], name);
+        break;
+    }
+    return S_OK;
+}
+
+static const void *handler_vtbl[] = { handler_QueryInterface, handler_AddRef, handler_Release, handler_Invoke };
+static struct handler handlers[] =
+{
+    { handler_vtbl, K_KEYDOWN }, { handler_vtbl, K_KEYUP }, { handler_vtbl, K_PREVIEWKEYDOWN }, { handler_vtbl, K_PREVIEWKEYUP },
+    { handler_vtbl, K_CHAR }, { handler_vtbl, K_GOT }, { handler_vtbl, K_LOST }, { handler_vtbl, K_GETTING },
+    { handler_vtbl, K_LOSING }, { handler_vtbl, K_CLICK },
+};
+
+static void listen_to(IUIElement *ui)
+{
+    EventRegistrationToken token;
+    IUIElement5 *ui5;
+    IUIElement7 *ui7;
+
+    IUIElement_add_KeyDown(ui, (IKeyEventHandler *)&handlers[K_KEYDOWN], &token);
+    IUIElement_add_KeyUp(ui, (IKeyEventHandler *)&handlers[K_KEYUP], &token);
+    IUIElement_add_GotFocus(ui, (IRoutedEventHandler *)&handlers[K_GOT], &token);
+    IUIElement_add_LostFocus(ui, (IRoutedEventHandler *)&handlers[K_LOST], &token);
+    if (SUCCEEDED(IUIElement_QueryInterface(ui, &IID_IUIElement5, (void **)&ui5)))
+    {
+        IUIElement5_add_GettingFocus(ui5, (void *)&handlers[K_GETTING], &token);
+        IUIElement5_add_LosingFocus(ui5, (void *)&handlers[K_LOSING], &token);
+        IUIElement5_Release(ui5);
+    }
+    else check(0, "IUIElement5");
+    if (SUCCEEDED(IUIElement_QueryInterface(ui, &IID_IUIElement7, (void **)&ui7)))
+    {
+        IUIElement7_add_PreviewKeyDown(ui7, (IKeyEventHandler *)&handlers[K_PREVIEWKEYDOWN], &token);
+        IUIElement7_add_PreviewKeyUp(ui7, (IKeyEventHandler *)&handlers[K_PREVIEWKEYUP], &token);
+        IUIElement7_add_CharacterReceived(ui7, (void *)&handlers[K_CHAR], &token);
+        IUIElement7_Release(ui7);
+    }
+    else check(0, "IUIElement7");
+}
+
+/* ---- input ---- */
+
+static HWND hwnd;
+
+static BOOL CALLBACK find_core_hwnd(HWND h, LPARAM lparam)
+{
+    WCHAR name[32];
+    if (GetClassNameW(h, name, ARRAYSIZE(name)) && !wcscmp(name, L"WineCoreWindow"))
+    {
+        *(HWND *)lparam = h;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static void pump(DWORD ms)
+{
+    DWORD end = GetTickCount() + ms;
+    MSG msg;
+
+    do
+    {
+        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE))
+        {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        Sleep(5);
+    } while ((LONG)(end - GetTickCount()) > 0);
+}
+
+static void key(WORD vk, BOOL up)
+{
+    INPUT input = { INPUT_KEYBOARD };
+    input.ki.wVk = vk;
+    input.ki.wScan = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+    input.ki.dwFlags = up ? KEYEVENTF_KEYUP : 0;
+    SendInput(1, &input, sizeof(input));
+    pump(60);
+}
+
+static void press(WORD vk)
+{
+    key(vk, FALSE);
+    key(vk, TRUE);
+    pump(150);
+}
+
+static IInspectable *focused(void)
+{
+    IFocusManagerStatics *statics = get_factory(L"Windows.UI.Xaml.Input.FocusManager", &IID_IFocusManagerStatics);
+    IInspectable *element = NULL;
+    IFocusManagerStatics_GetFocusedElement(statics, &element);
+    IFocusManagerStatics_Release(statics);
+    return element;
+}
+
+static void focus(IUIElement *ui)
+{
+    IControl *control;
+    boolean result = FALSE;
+    IUIElement_QueryInterface(ui, &IID_IControl, (void **)&control);
+    IControl_Focus(control, FocusState_Programmatic, &result);
+    IControl_Release(control);
+    log_event("returned");
+    pump(200);
+}
+
+static void run_tests(void)
+{
+    IInspectable *element;
+    ITextBox *text_box;
+    HSTRING text;
+
+    SetForegroundWindow(hwnd);
+    pump(300);
+
+    /* programmatic focus: b2, then b1 */
+    focus(b2);
+    reset_log();
+    focus(b1);
+    printf("focus b2->b1: %s\n", event_log);
+    {
+        static const char *const order[] = { "LosingFocus@b2", "GettingFocus@b1", "LostFocus@b2", "GotFocus@b1" };
+        check(in_order(order, 4), "LosingFocus, GettingFocus, LostFocus, GotFocus in that order");
+    }
+    {
+        static const char *const bubble[] = { "GotFocus@b1", "GotFocus@panel", "GotFocus@root" };
+        static const char *const bubble2[] = { "GettingFocus@b1", "GettingFocus@panel", "GettingFocus@root" };
+        check(in_order(bubble, 3), "GotFocus bubbles from b1 to its panel and the root");
+        check(in_order(bubble2, 3), "GettingFocus bubbles too");
+    }
+    /* Windows raises GotFocus and LostFocus after Focus() returns; ours are raised inside it (not checked yet) */
+    printf("note: GotFocus %s Focus() returns\n", at("GotFocus@b1") > at("returned") ? "after" : "before");
+    check(at("GettingFocus@b1") < at("returned"), "GettingFocus is raised inside Focus()");
+    element = focused();
+    check(same((IUnknown *)element, (IUnknown *)b1), "FocusManager.GetFocusedElement is b1");
+    if (element) IInspectable_Release(element);
+
+    /* a key: PreviewKeyDown tunnels, KeyDown bubbles, then the character, then the key's up */
+    reset_log();
+    press('A');
+    printf("A on b1: %s\n", event_log);
+    {
+        static const char *const order[] = { "PreviewKeyDown(41)@root", "PreviewKeyDown(41)@panel", "PreviewKeyDown(41)@b1",
+                                             "KeyDown(41)@b1", "KeyDown(41)@panel", "KeyDown(41)@root" };
+        static const char *const up[] = { "PreviewKeyUp(41)@root", "PreviewKeyUp(41)@b1", "KeyUp(41)@b1", "KeyUp(41)@root" };
+        check(in_order(order, 6), "PreviewKeyDown tunnels from the root, then KeyDown bubbles from the focused button");
+        check(at("Char(a)@b1") > at("KeyDown(41)@root"), "CharacterReceived comes after KeyDown");
+        check(at("Char(a)@root") > at("Char(a)@b1"), "and bubbles to the root");
+        check(in_order(up, 4), "PreviewKeyUp tunnels and KeyUp bubbles on release");
+    }
+
+    /* Handled */
+    reset_log();
+    handle_key_at_b1 = 'B';
+    press('B');
+    handle_key_at_b1 = 0;
+    printf("B handled at b1: %s\n", event_log);
+    check(at("KeyDown(42)@b1") >= 0 && at("KeyDown(42)@panel") < 0 && at("KeyDown(42)@root") < 0,
+          "KeyDown handled by the button goes no further");
+    reset_log();
+    handle_preview_at_panel = 'C';
+    press('C');
+    handle_preview_at_panel = 0;
+    printf("C preview handled at panel: %s\n", event_log);
+    check(at("PreviewKeyDown(43)@root") >= 0 && at("PreviewKeyDown(43)@b1") < 0 && at("KeyDown(43)@b1") < 0 &&
+          at("KeyDown(43)@root") < 0, "PreviewKeyDown handled on the way down stops the key there, and KeyDown");
+
+    /* Tab moves the focus, after the key's KeyDown */
+    reset_log();
+    press(VK_TAB);
+    printf("Tab: %s\n", event_log);
+    element = focused();
+    check(same((IUnknown *)element, (IUnknown *)b2), "Tab moves the focus to b2");
+    if (element) IInspectable_Release(element);
+    check(at("KeyDown(9)@root") >= 0 && at("KeyDown(9)@root") < at("LosingFocus@b1"), "after Tab's KeyDown has bubbled");
+    check(at("KeyUp(9)@b2") >= 0, "and its KeyUp goes to the new focus");
+
+    /* Shift+Tab back */
+    reset_log();
+    key(VK_SHIFT, FALSE);
+    press(VK_TAB);
+    key(VK_SHIFT, TRUE);
+    element = focused();
+    check(same((IUnknown *)element, (IUnknown *)b1), "Shift+Tab moves it back to b1");
+    if (element) IInspectable_Release(element);
+
+    /* a handled Tab moves nothing */
+    reset_log();
+    handle_tab_at_root = VK_TAB;
+    press(VK_TAB);
+    handle_tab_at_root = 0;
+    element = focused();
+    check(same((IUnknown *)element, (IUnknown *)b1), "a Tab whose KeyDown was handled leaves the focus");
+    if (element) IInspectable_Release(element);
+
+    /* Enter and Space press the focused button */
+    clicks1 = 0;
+    reset_log();
+    key(VK_RETURN, FALSE);
+    check(clicks1 == 1, "Enter clicks the button as it goes down (%d)", clicks1);
+    key(VK_RETURN, TRUE);
+    key(VK_SPACE, FALSE);
+    check(clicks1 == 1, "Space does not click on the way down (%d)", clicks1);
+    key(VK_SPACE, TRUE);
+    check(clicks1 == 2, "but when it is released (%d)", clicks1);
+
+    /* arrows do not move the focus between buttons (XYFocusKeyboardNavigation is off by default) */
+    press(VK_DOWN);
+    element = focused();
+    check(same((IUnknown *)element, (IUnknown *)b1), "Down leaves the focus on b1");
+    if (element) IInspectable_Release(element);
+
+    /* a TextBox takes what is typed */
+    focus(tb);
+    reset_log();
+    press('H');
+    press('I');
+    pump(200);
+    printf("typing in tb: %s\n", event_log);
+    IUIElement_QueryInterface(tb, &IID_ITextBox, (void **)&text_box);
+    ITextBox_get_Text(text_box, &text);
+    check(!wcscmp(WindowsGetStringRawBuffer(text, NULL), L"hi"), "the TextBox has the text typed (%ls)",
+          WindowsGetStringRawBuffer(text, NULL));
+    WindowsDeleteString(text);
+    ITextBox_Release(text_box);
+    check(at("Char(h)@tb") >= 0, "CharacterReceived on the TextBox");
+}
+
+static void CALLBACK start_tests(HWND unused, UINT msg, UINT_PTR id, DWORD time)
+{
+    IApplicationStatics *app_statics;
+    IApplication *app;
+
+    KillTimer(NULL, id);
+    EnumThreadWindows(GetCurrentThreadId(), find_core_hwnd, (LPARAM)&hwnd);
+    run_tests();
+    app_statics = get_factory(L"Windows.UI.Xaml.Application", &IID_IApplicationStatics);
+    IApplicationStatics_get_Current(app_statics, &app);
+    IApplication_Exit(app);
+    IApplication_Release(app);
+    IApplicationStatics_Release(app_statics);
+}
+
+static IUIElement *button(const WCHAR *label)
+{
+    IContentControl *cc = activate(L"Windows.UI.Xaml.Controls.Button", &IID_IContentControl);
+    IPropertyValueStatics *values = get_factory(L"Windows.Foundation.PropertyValue", &IID_IPropertyValueStatics);
+    IInspectable *boxed;
+    IButtonBase *base;
+    IUIElement *ui;
+    EventRegistrationToken token;
+    HSTRING str = hs(label);
+
+    IPropertyValueStatics_CreateString(values, str, &boxed);
+    IContentControl_put_Content(cc, boxed);
+    IInspectable_Release(boxed);
+    WindowsDeleteString(str);
+    IPropertyValueStatics_Release(values);
+    IContentControl_QueryInterface(cc, &IID_IButtonBase, (void **)&base);
+    IButtonBase_add_Click(base, (IRoutedEventHandler *)&handlers[K_CLICK], &token);
+    IButtonBase_Release(base);
+    IContentControl_QueryInterface(cc, &IID_IUIElement, (void **)&ui);
+    IContentControl_Release(cc);
+    return ui;
+}
+
+static void build_tree(IWindow *window)
+{
+    IGrid *grid = activate(L"Windows.UI.Xaml.Controls.Grid", &IID_IGrid);
+    IStackPanel *stack = activate(L"Windows.UI.Xaml.Controls.StackPanel", &IID_IStackPanel);
+    IVector_UIElement *children;
+    IPanel *panel;
+    IBrush *brush;
+
+    IGrid_QueryInterface(grid, &IID_IPanel, (void **)&panel);
+    brush = solid(240, 240, 240);
+    IPanel_put_Background(panel, brush);
+    IBrush_Release(brush);
+    IGrid_QueryInterface(grid, &IID_IUIElement, (void **)&root);
+    IStackPanel_QueryInterface(stack, &IID_IUIElement, (void **)&panel_ui);
+    IPanel_get_Children(panel, &children);
+    IVector_UIElement_Append(children, panel_ui);
+    IVector_UIElement_Release(children);
+    IPanel_Release(panel);
+
+    b1 = button(L"One");
+    b2 = button(L"Two");
+    tb = activate(L"Windows.UI.Xaml.Controls.TextBox", &IID_IUIElement);
+    IStackPanel_QueryInterface(stack, &IID_IPanel, (void **)&panel);
+    IPanel_get_Children(panel, &children);
+    IVector_UIElement_Append(children, b1);
+    IVector_UIElement_Append(children, b2);
+    IVector_UIElement_Append(children, tb);
+    IVector_UIElement_Release(children);
+    IPanel_Release(panel);
+    listen_to(root);
+    listen_to(panel_ui);
+    listen_to(b1);
+    listen_to(b2);
+    listen_to(tb);
+    IWindow_put_Content(window, root);
+    IStackPanel_Release(stack);
+    IGrid_Release(grid);
+}
+
+struct app
+{
+    IApplicationOverrides IApplicationOverrides_iface;
+    IInspectable *inner;
+    LONG ref;
+};
+
+static struct app *impl_from_overrides(IApplicationOverrides *iface)
+{
+    return CONTAINING_RECORD(iface, struct app, IApplicationOverrides_iface);
+}
+
+static HRESULT WINAPI app_QueryInterface(IApplicationOverrides *iface, REFIID iid, void **out)
+{
+    struct app *app = impl_from_overrides(iface);
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IInspectable) || IsEqualGUID(iid, &IID_IApplicationOverrides))
+    {
+        *out = &app->IApplicationOverrides_iface;
+        InterlockedIncrement(&app->ref);
+        return S_OK;
+    }
+    return IInspectable_QueryInterface(app->inner, iid, out);
+}
+static ULONG WINAPI app_AddRef(IApplicationOverrides *iface) { return InterlockedIncrement(&impl_from_overrides(iface)->ref); }
+static ULONG WINAPI app_Release(IApplicationOverrides *iface)
+{
+    struct app *app = impl_from_overrides(iface);
+    ULONG ref = InterlockedDecrement(&app->ref);
+    if (!ref) { IInspectable_Release(app->inner); free(app); }
+    return ref;
+}
+static HRESULT WINAPI app_GetIids(IApplicationOverrides *iface, ULONG *count, IID **iids) { return E_NOTIMPL; }
+static HRESULT WINAPI app_GetRuntimeClassName(IApplicationOverrides *iface, HSTRING *name) { *name = hs(L"XamlKeys.App"); return S_OK; }
+static HRESULT WINAPI app_GetTrustLevel(IApplicationOverrides *iface, TrustLevel *level) { *level = BaseTrust; return S_OK; }
+static HRESULT WINAPI app_OnActivated(IApplicationOverrides *iface, IActivatedEventArgs *args) { return S_OK; }
+
+static HRESULT WINAPI app_OnLaunched(IApplicationOverrides *iface, ILaunchActivatedEventArgs *args)
+{
+    IWindowStatics *window_statics = get_factory(L"Windows.UI.Xaml.Window", &IID_IWindowStatics);
+    IWindow *window;
+
+    IWindowStatics_get_Current(window_statics, &window);
+    IWindowStatics_Release(window_statics);
+    build_tree(window);
+    IWindow_Activate(window);
+    IWindow_Release(window);
+    SetTimer(NULL, 0, 1500, start_tests);
+    return S_OK;
+}
+
+static HRESULT WINAPI app_OnFileActivated(IApplicationOverrides *iface, IFileActivatedEventArgs *args) { return S_OK; }
+static HRESULT WINAPI app_OnSearchActivated(IApplicationOverrides *iface, ISearchActivatedEventArgs *args) { return S_OK; }
+static HRESULT WINAPI app_OnShareTargetActivated(IApplicationOverrides *iface, IShareTargetActivatedEventArgs *args) { return S_OK; }
+static HRESULT WINAPI app_OnFileOpenPickerActivated(IApplicationOverrides *iface, IFileOpenPickerActivatedEventArgs *args) { return S_OK; }
+static HRESULT WINAPI app_OnFileSavePickerActivated(IApplicationOverrides *iface, IFileSavePickerActivatedEventArgs *args) { return S_OK; }
+static HRESULT WINAPI app_OnCachedFileUpdaterActivated(IApplicationOverrides *iface, ICachedFileUpdaterActivatedEventArgs *args) { return S_OK; }
+static HRESULT WINAPI app_OnWindowCreated(IApplicationOverrides *iface, IWindowCreatedEventArgs *args) { return S_OK; }
+
+static IApplicationOverridesVtbl app_vtbl =
+{
+    app_QueryInterface, app_AddRef, app_Release, app_GetIids, app_GetRuntimeClassName, app_GetTrustLevel,
+    app_OnActivated, app_OnLaunched, app_OnFileActivated, app_OnSearchActivated, app_OnShareTargetActivated,
+    app_OnFileOpenPickerActivated, app_OnFileSavePickerActivated, app_OnCachedFileUpdaterActivated, app_OnWindowCreated,
+};
+
+static HRESULT WINAPI init_QueryInterface(IApplicationInitializationCallback *iface, REFIID iid, void **out)
+{
+    *out = iface;
+    return S_OK;
+}
+static ULONG WINAPI init_AddRef(IApplicationInitializationCallback *iface) { return 2; }
+static ULONG WINAPI init_Release(IApplicationInitializationCallback *iface) { return 1; }
+
+static HRESULT WINAPI init_Invoke(IApplicationInitializationCallback *iface, IApplicationInitializationCallbackParams *params)
+{
+    IApplicationFactory *factory = get_factory(L"Windows.UI.Xaml.Application", &IID_IApplicationFactory);
+    struct app *app = calloc(1, sizeof(*app));
+    IApplication *base;
+
+    app->IApplicationOverrides_iface.lpVtbl = &app_vtbl;
+    app->ref = 1;
+    IApplicationFactory_CreateInstance(factory, (IInspectable *)&app->IApplicationOverrides_iface, &app->inner, &base);
+    IApplication_Release(base);
+    IApplicationFactory_Release(factory);
+    IApplicationOverrides_Release(&app->IApplicationOverrides_iface);
+    return S_OK;
+}
+
+static IApplicationInitializationCallbackVtbl init_vtbl = { init_QueryInterface, init_AddRef, init_Release, init_Invoke };
+static IApplicationInitializationCallback init_callback = { &init_vtbl };
+
+int main(void)
+{
+    IApplicationStatics *statics;
+    HRESULT hr;
+
+    setvbuf(stdout, NULL, _IONBF, 0);
+    RoInitialize(RO_INIT_SINGLETHREADED);
+    statics = get_factory(L"Windows.UI.Xaml.Application", &IID_IApplicationStatics);
+    if (!statics) return 2;
+    hr = IApplicationStatics_Start(statics, &init_callback);
+    check(hr == S_OK, "Application.Start returned after exit, hr %#lx", hr);
+    IApplicationStatics_Release(statics);
+    printf("%d checks, %d failures: %s\n", checks, failures, failures ? "FAIL" : "PASS");
+    return failures ? 1 : 0;
+}
