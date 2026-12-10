@@ -1,0 +1,236 @@
+Subject: dcomp: Compose surfaces drawn on another device and other devices' commits
+
+The Windows App Runtime's compositor draws WinUI 3 content with its own
+DirectComposition device and Direct3D device into visuals of the app's
+windows, whose compositors use another Direct3D device. Such a surface's
+texture is now made shareable and opened on the window compositor's
+device (kept until the texture changes), and its drawing is flushed at
+EndDraw. A commit on one device also composes the windows of other
+devices whose visual trees show its visuals or surfaces: before, those
+windows kept their first frame.
+
+diff --git a/dlls/dcomp/dcomp_private.h b/dlls/dcomp/dcomp_private.h
+--- a/dlls/dcomp/dcomp_private.h
++++ b/dlls/dcomp/dcomp_private.h
+@@ -131,6 +131,9 @@
+     ID2D1DeviceContext *d2d_context;    /* while drawing with Direct2D */
+     BOOL drawing;
+     LONG updates;                       /* EndDraw count, for the compositor */
++    /* the texture opened on another device (a window compositor's), through its shared handle */
++    ID3D11Device *shared_d3d;
++    ID3D11Texture2D *shared_texture;
+ };
+ 
+ struct compositor;
+@@ -161,6 +164,7 @@
+     UINT64 frame_id;
+     const void *const *batch_vtbl;  /* the private interface the Windows App Runtime's compositor uses */
+     HANDLE commit_event;            /* set when a commit has been composed */
++    struct list entry;              /* in the list of all devices */
+ };
+ 
+ struct surface *unsafe_surface_from_iface( IUnknown *iface );
+@@ -170,6 +174,7 @@
+ /* ---- the compositor (render.c) ---- */
+ 
+ void compositor_commit( struct target *target );
++BOOL compositor_shows_device( struct target *target, struct device *device );
+ void compositor_destroy( struct compositor *compositor );
+ 
+ #endif /* __WINE_DCOMP_PRIVATE_H */
+diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -524,6 +524,8 @@
+     if (!ref)
+     {
+         if (surface->d2d_context) ID2D1DeviceContext_Release( surface->d2d_context );
++        if (surface->shared_texture) ID3D11Texture2D_Release( surface->shared_texture );
++        if (surface->shared_d3d) ID3D11Device_Release( surface->shared_d3d );
+         if (surface->texture) ID3D11Texture2D_Release( surface->texture );
+         if (surface->d3d) ID3D11Device_Release( surface->d3d );
+         if (surface->rendering_device) IUnknown_Release( surface->rendering_device );
+@@ -570,7 +572,15 @@
+         desc.SampleDesc.Count = 1;
+         desc.Usage = D3D11_USAGE_DEFAULT;
+         desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+-        if (FAILED(hr = ID3D11Device_CreateTexture2D( surface->d3d, &desc, NULL, &texture )))
++        /* shared, for a window compositor on another device */
++        desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
++        if (FAILED(ID3D11Device_CreateTexture2D( surface->d3d, &desc, NULL, &texture )))
++        {
++            desc.MiscFlags = 0;
++            hr = ID3D11Device_CreateTexture2D( surface->d3d, &desc, NULL, &texture );
++        }
++        else hr = S_OK;
++        if (FAILED(hr))
+         {
+             WARN( "texture %ux%u format %#x: %#lx\n", width, height, surface->format, hr );
+             return hr;
+@@ -578,6 +588,8 @@
+     }
+     if (surface->texture) ID3D11Texture2D_Release( surface->texture );
+     surface->texture = texture;
++    if (surface->shared_texture) ID3D11Texture2D_Release( surface->shared_texture );
++    surface->shared_texture = NULL;
+     surface->width = width;
+     surface->height = height;
+     return S_OK;
+@@ -672,6 +684,14 @@
+             ID2D1Image_Release( target );
+         }
+     }
++    if (surface->shared_texture)
++    {
++        /* another device reads the texture: send the drawing to the GPU now */
++        ID3D11DeviceContext *context;
++        ID3D11Device_GetImmediateContext( surface->d3d, &context );
++        ID3D11DeviceContext_Flush( context );
++        ID3D11DeviceContext_Release( context );
++    }
+     surface->drawing = FALSE;
+     InterlockedIncrement( &surface->updates );
+     return hr;
+@@ -1026,6 +1046,18 @@
+ 
+ static BOOL is_desktop_private( REFIID iid );
+ static HRESULT device_query( struct device *device, REFIID iid, void **out );
++/* all devices: a commit on one also composes the windows of others that show its visuals (the Windows App
++ * Runtime's compositor draws on its own device into visuals of the app's) */
++static struct list all_devices = LIST_INIT( all_devices );
++static CRITICAL_SECTION devices_cs;
++static CRITICAL_SECTION_DEBUG devices_cs_debug =
++{
++    0, 0, &devices_cs,
++    { &devices_cs_debug.ProcessLocksList, &devices_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": devices_cs") }
++};
++static CRITICAL_SECTION devices_cs = { &devices_cs_debug, -1, 0, 0, 0, 0 };
++
+ static ULONG device_addref( struct device *device );
+ static ULONG device_release( struct device *device );
+ 
+@@ -1126,6 +1158,9 @@
+ 
+     if (!ref)
+     {
++        EnterCriticalSection( &devices_cs );
++        list_remove( &device->entry );
++        LeaveCriticalSection( &devices_cs );
+         if (device->rendering_device) IUnknown_Release( device->rendering_device );
+         if (device->commit_event) CloseHandle( device->commit_event );
+         device->cs.DebugInfo->Spare[0] = 0;
+@@ -1138,6 +1173,7 @@
+ static HRESULT device_commit( struct device *device )
+ {
+     struct target *target;
++    struct device *other;
+ 
+     TRACE( "%p\n", device );
+ 
+@@ -1147,6 +1183,18 @@
+     /* the compositor threads take the snapshots from here on, so the commit counts as composed */
+     if (device->commit_event) SetEvent( device->commit_event );
+     LeaveCriticalSection( &device->cs );
++
++    /* the windows of other devices showing this one's visuals: never with this device's lock held */
++    EnterCriticalSection( &devices_cs );
++    LIST_FOR_EACH_ENTRY( other, &all_devices, struct device, entry )
++    {
++        if (other == device || list_empty( &other->targets )) continue;
++        EnterCriticalSection( &other->cs );
++        LIST_FOR_EACH_ENTRY( target, &other->targets, struct target, entry )
++            if (compositor_shows_device( target, device )) compositor_commit( target );
++        LeaveCriticalSection( &other->cs );
++    }
++    LeaveCriticalSection( &devices_cs );
+     return S_OK;
+ }
+ 
+@@ -1767,6 +1815,9 @@
+     list_init( &device->targets );
+     QueryPerformanceFrequency( &device->frequency );
+     device->batch_vtbl = batch_vtbl;
++    EnterCriticalSection( &devices_cs );
++    list_add_tail( &all_devices, &device->entry );
++    LeaveCriticalSection( &devices_cs );
+ 
+     hr = device_query( device, iid, out );
+     device_release( device );
+diff --git a/dlls/dcomp/render.c b/dlls/dcomp/render.c
+--- a/dlls/dcomp/render.c
++++ b/dlls/dcomp/render.c
+@@ -415,6 +415,38 @@
+     return out->left < out->right && out->top < out->bottom;
+ }
+ 
++/* a surface drawn on another device (the Windows App Runtime's compositor has its own): its texture opened on the
++ * window compositor's device through the texture's shared handle, kept until the texture changes */
++static ID3D11Texture2D *shared_texture( struct compositor *compositor, struct surface *surface )
++{
++    ID3D11Texture2D *texture = NULL;
++    IDXGIResource *resource;
++    HANDLE handle = NULL;
++    HRESULT hr;
++
++    if (surface->shared_texture && surface->shared_d3d == compositor->d3d)
++    {
++        ID3D11Texture2D_AddRef( surface->shared_texture );
++        return surface->shared_texture;
++    }
++    if (FAILED(ID3D11Texture2D_QueryInterface( surface->texture, &IID_IDXGIResource, (void **)&resource ))) return NULL;
++    hr = IDXGIResource_GetSharedHandle( resource, &handle );
++    IDXGIResource_Release( resource );
++    if (FAILED(hr) || !handle) return NULL;
++    if (FAILED(hr = ID3D11Device_OpenSharedResource( compositor->d3d, handle, &IID_ID3D11Texture2D, (void **)&texture )))
++    {
++        WARN( "surface %p: opening its texture on the compositor's device failed, %#lx\n", surface, hr );
++        return NULL;
++    }
++    if (surface->shared_texture) ID3D11Texture2D_Release( surface->shared_texture );
++    if (surface->shared_d3d) ID3D11Device_Release( surface->shared_d3d );
++    surface->shared_texture = texture;
++    ID3D11Device_AddRef( (surface->shared_d3d = compositor->d3d) );
++    ID3D11Texture2D_AddRef( texture );
++    TRACE( "surface %p shared with device %p as %p\n", surface, compositor->d3d, texture );
++    return texture;
++}
++
+ static ID3D11Texture2D *content_texture( struct compositor *compositor, IUnknown *content )
+ {
+     ID3D11Texture2D *texture = NULL;
+@@ -429,6 +461,7 @@
+             ID3D11Texture2D_AddRef( surface->texture );
+             return surface->texture;
+         }
++        if (surface->texture && (texture = shared_texture( compositor, surface ))) return texture;
+         if (surface->texture && !compositor->warned_content)
+         {
+             FIXME( "surface %p is on another Direct3D device\n", surface );
+@@ -739,6 +772,26 @@
+     return compositor;
+ }
+ 
++static BOOL visual_shows_device( struct visual *visual, struct device *device, unsigned int depth )
++{
++    struct surface *surface;
++    struct visual *child;
++
++    if (depth > 64) return FALSE;
++    if (visual->device == device) return TRUE;
++    if ((surface = unsafe_surface_from_iface( visual->content )) && surface->device == device) return TRUE;
++    LIST_FOR_EACH_ENTRY( child, &visual->children, struct visual, entry )
++        if (visual_shows_device( child, device, depth + 1 )) return TRUE;
++    if (visual->hosted) return visual_shows_device( visual->hosted, device, depth + 1 );
++    return FALSE;
++}
++
++/* whether a target's tree has visuals or surfaces of another device; called with the target's device locked */
++BOOL compositor_shows_device( struct target *target, struct device *device )
++{
++    return target->root && visual_shows_device( target->root, device, 0 );
++}
++
+ /* called with the device locked */
+ void compositor_commit( struct target *target )
+ {
