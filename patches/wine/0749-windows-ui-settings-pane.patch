@@ -1,0 +1,353 @@
+Subject: windows.ui: SettingsPane.Show shows a Settings pane
+
+Windows shows the commands an app gives SettingsPane in a pane along the
+right edge of the app, with "Settings" and the app's name above them. We
+showed a small context menu at the pointer instead. The pane is drawn over
+the app like a menu (without taking the activation, so a compositor that
+shows one window at a time keeps the app under it), highlights the command
+under the pointer, picks one with a click, Up/Down and Enter or a
+controller's d-pad and A, and closes on Escape, B or a click on the app.
+Microsoft Jigsaw's Settings button opens it.
+diff --git a/dlls/windows.ui/settingspane.c b/dlls/windows.ui/settingspane.c
+--- a/dlls/windows.ui/settingspane.c
++++ b/dlls/windows.ui/settingspane.c
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include "private.h"
++#include "xinput.h"
+ 
+ #include "wine/debug.h"
+ #include "wine/iid_once.h"
+@@ -632,7 +633,285 @@
+     requested_args_get_Request,
+ };
+ 
+-/* the app's commands, then the one picked from a menu at the pointer (or the only one) run */
++/* ---- the Settings pane ---- */
++
++/* Windows shows SettingsPane.Show()'s commands in a pane along the right edge of the app: "Settings" and the app's
++ * name at the top, then each command on a line of its own. The pane closes when one is picked, on Escape (or a
++ * controller's B), or when the app is clicked; Up, Down and Enter, or the d-pad and A, pick one with the keys. */
++struct pane
++{
++    const WCHAR **labels;
++    UINT32 count;
++    int hot;          /* the command under the pointer or chosen with the keys, or -1 */
++    int chosen;       /* the result: an index, or -1 */
++    BOOL done;
++    WCHAR app_name[128];
++    HFONT title_font, name_font, item_font;
++    int dpi;
++};
++
++#ifndef VK_GAMEPAD_A
++#define VK_GAMEPAD_A                     0xc3
++#define VK_GAMEPAD_B                     0xc4
++#define VK_GAMEPAD_DPAD_UP               0xcb
++#define VK_GAMEPAD_DPAD_DOWN             0xcc
++#define VK_GAMEPAD_LEFT_THUMBSTICK_UP    0xd3
++#define VK_GAMEPAD_LEFT_THUMBSTICK_DOWN  0xd4
++#endif
++
++#define PANE_WIDTH   346
++#define PANE_MARGIN  40
++#define PANE_ITEMS_Y 120
++#define PANE_ITEM_H  40
++
++static int pane_px( const struct pane *pane, int px ) { return MulDiv( px, pane->dpi, 96 ); }
++
++static int pane_item_at( const struct pane *pane, int y )
++{
++    int top = pane_px( pane, PANE_ITEMS_Y ), item_h = pane_px( pane, PANE_ITEM_H );
++    if (y < top) return -1;
++    if ((y - top) / item_h >= (int)pane->count) return -1;
++    return (y - top) / item_h;
++}
++
++static void pane_paint( HWND hwnd, struct pane *pane )
++{
++    PAINTSTRUCT ps;
++    RECT client, rc;
++    HBRUSH brush;
++    UINT32 i;
++    HDC hdc = BeginPaint( hwnd, &ps );
++
++    GetClientRect( hwnd, &client );
++    brush = CreateSolidBrush( RGB( 0xf2, 0xf2, 0xf2 ) );
++    FillRect( hdc, &client, brush );
++    DeleteObject( brush );
++    /* the edge toward the app */
++    SetRect( &rc, 0, 0, 1, client.bottom );
++    brush = CreateSolidBrush( RGB( 0xcc, 0xcc, 0xcc ) );
++    FillRect( hdc, &rc, brush );
++    DeleteObject( brush );
++
++    SetBkMode( hdc, TRANSPARENT );
++    SetTextColor( hdc, RGB( 0, 0, 0 ) );
++    SelectObject( hdc, pane->title_font );
++    SetRect( &rc, pane_px( pane, PANE_MARGIN ), pane_px( pane, 28 ), client.right - pane_px( pane, 16 ), pane_px( pane, 72 ) );
++    DrawTextW( hdc, L"Settings", -1, &rc, DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS );
++    SelectObject( hdc, pane->name_font );
++    SetTextColor( hdc, RGB( 0x55, 0x55, 0x55 ) );
++    SetRect( &rc, pane_px( pane, PANE_MARGIN ), pane_px( pane, 72 ), client.right - pane_px( pane, 16 ), pane_px( pane, 100 ) );
++    DrawTextW( hdc, pane->app_name, -1, &rc, DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS );
++
++    SelectObject( hdc, pane->item_font );
++    SetTextColor( hdc, RGB( 0, 0, 0 ) );
++    for (i = 0; i < pane->count; i++)
++    {
++        SetRect( &rc, 0, pane_px( pane, PANE_ITEMS_Y ) + i * pane_px( pane, PANE_ITEM_H ), client.right,
++                 pane_px( pane, PANE_ITEMS_Y ) + (i + 1) * pane_px( pane, PANE_ITEM_H ) );
++        if ((int)i == pane->hot)
++        {
++            brush = CreateSolidBrush( RGB( 0xda, 0xda, 0xda ) );
++            FillRect( hdc, &rc, brush );
++            DeleteObject( brush );
++        }
++        rc.left = pane_px( pane, PANE_MARGIN );
++        rc.right -= pane_px( pane, 16 );
++        DrawTextW( hdc, pane->labels[i], -1, &rc, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS );
++    }
++    EndPaint( hwnd, &ps );
++}
++
++static void pane_set_hot( HWND hwnd, struct pane *pane, int hot )
++{
++    if (pane->hot == hot) return;
++    pane->hot = hot;
++    InvalidateRect( hwnd, NULL, FALSE );
++}
++
++static LRESULT CALLBACK pane_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
++{
++    struct pane *pane = (struct pane *)GetWindowLongPtrW( hwnd, GWLP_USERDATA );
++
++    if (!pane) return DefWindowProcW( hwnd, msg, wparam, lparam );
++    switch (msg)
++    {
++    case WM_PAINT:
++        pane_paint( hwnd, pane );
++        return 0;
++    case WM_ERASEBKGND:
++        return 1;
++    case WM_MOUSEMOVE:
++    {
++        TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 };
++        TrackMouseEvent( &tme );
++        pane_set_hot( hwnd, pane, pane_item_at( pane, (short)HIWORD(lparam) ) );
++        return 0;
++    }
++    case WM_MOUSELEAVE:
++        pane_set_hot( hwnd, pane, -1 );
++        return 0;
++    case WM_LBUTTONUP:
++    {
++        int item = pane_item_at( pane, (short)HIWORD(lparam) );
++        if (item >= 0)
++        {
++            pane->chosen = item;
++            pane->done = TRUE;
++        }
++        return 0;
++    }
++    case WM_KEYDOWN:
++        switch (wparam)
++        {
++        case VK_ESCAPE: case VK_BACK: case VK_GAMEPAD_B:
++            pane->done = TRUE;
++            break;
++        case VK_UP: case VK_GAMEPAD_DPAD_UP: case VK_GAMEPAD_LEFT_THUMBSTICK_UP:
++            pane_set_hot( hwnd, pane, pane->hot <= 0 ? pane->count - 1 : pane->hot - 1 );
++            break;
++        case VK_DOWN: case VK_GAMEPAD_DPAD_DOWN: case VK_GAMEPAD_LEFT_THUMBSTICK_DOWN:
++            pane_set_hot( hwnd, pane, pane->hot < 0 || pane->hot + 1 >= (int)pane->count ? 0 : pane->hot + 1 );
++            break;
++        case VK_RETURN: case VK_SPACE: case VK_GAMEPAD_A:
++            if (pane->hot >= 0)
++            {
++                pane->chosen = pane->hot;
++                pane->done = TRUE;
++            }
++            break;
++        }
++        return 0;
++    case WM_CLOSE:
++        pane->done = TRUE;
++        return 0;
++    }
++    return DefWindowProcW( hwnd, msg, wparam, lparam );
++}
++
++/* the first controller's d-pad (or left stick), A and B, as the keys they stand for: the pane runs its own loop, so
++ * XAML's controller handling does not reach it */
++static void pane_poll_gamepad( HWND hwnd, WORD *last )
++{
++    static DWORD (WINAPI *get_state)( DWORD, XINPUT_STATE * );
++    static BOOL loaded;
++    XINPUT_STATE state;
++    WORD now, pressed;
++
++    if (!loaded)
++    {
++        HMODULE module = LoadLibraryW( L"xinput1_4.dll" );
++        if (module) get_state = (void *)GetProcAddress( module, "XInputGetState" );
++        loaded = TRUE;
++    }
++    if (!get_state || get_state( 0, &state )) return;
++    now = state.Gamepad.wButtons & (XINPUT_GAMEPAD_DPAD_UP | XINPUT_GAMEPAD_DPAD_DOWN | XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_B);
++    if (state.Gamepad.sThumbLY > 16000) now |= XINPUT_GAMEPAD_DPAD_UP;
++    if (state.Gamepad.sThumbLY < -16000) now |= XINPUT_GAMEPAD_DPAD_DOWN;
++    pressed = now & ~*last;
++    *last = now;
++    if (pressed & XINPUT_GAMEPAD_DPAD_UP) SendMessageW( hwnd, WM_KEYDOWN, VK_GAMEPAD_DPAD_UP, 0 );
++    if (pressed & XINPUT_GAMEPAD_DPAD_DOWN) SendMessageW( hwnd, WM_KEYDOWN, VK_GAMEPAD_DPAD_DOWN, 0 );
++    if (pressed & XINPUT_GAMEPAD_A) SendMessageW( hwnd, WM_KEYDOWN, VK_GAMEPAD_A, 0 );
++    if (pressed & XINPUT_GAMEPAD_B) SendMessageW( hwnd, WM_KEYDOWN, VK_GAMEPAD_B, 0 );
++}
++
++static HFONT pane_font( int dpi, int points, int weight )
++{
++    LOGFONTW font = { 0 };
++
++    font.lfHeight = -MulDiv( points, dpi, 72 );
++    font.lfWeight = weight;
++    font.lfCharSet = DEFAULT_CHARSET;
++    font.lfQuality = CLEARTYPE_QUALITY;
++    wcscpy( font.lfFaceName, L"Tahoma" );
++    return CreateFontIndirectW( &font );
++}
++
++/* shows the pane over the right edge of owner's client area; returns the chosen command's index, or -1 */
++static int settings_pane_run( HWND owner, const WCHAR **labels, UINT32 count )
++{
++    static const WCHAR class_name[] = L"WinePogueSettingsPane";
++    WNDCLASSW cls = { 0 };
++    struct pane pane = { 0 };
++    RECT area;
++    HWND hwnd;
++    MSG msg;
++    int width;
++
++    pane.labels = labels;
++    pane.count = count;
++    pane.hot = -1;
++    pane.chosen = -1;
++    pane.dpi = owner ? GetDpiForWindow( owner ) : GetDpiForSystem();
++    if (!pane.dpi) pane.dpi = 96;
++    if (!owner || !GetWindowTextW( owner, pane.app_name, ARRAY_SIZE(pane.app_name) )) pane.app_name[0] = 0;
++
++    if (owner && GetClientRect( owner, &area ))
++        MapWindowPoints( owner, NULL, (POINT *)&area, 2 );
++    else
++        SystemParametersInfoW( SPI_GETWORKAREA, 0, &area, 0 );
++    width = min( pane_px( &pane, PANE_WIDTH ), area.right - area.left );
++
++    cls.lpfnWndProc = pane_proc;
++    cls.hInstance = GetModuleHandleW( NULL );
++    cls.hCursor = LoadCursorW( NULL, (const WCHAR *)IDC_ARROW );
++    cls.lpszClassName = class_name;
++    RegisterClassW( &cls );   /* fails harmlessly the second time */
++
++    pane.title_font = pane_font( pane.dpi, 20, FW_LIGHT );
++    pane.name_font = pane_font( pane.dpi, 11, FW_NORMAL );
++    pane.item_font = pane_font( pane.dpi, 11, FW_NORMAL );
++    hwnd = CreateWindowExW( WS_EX_TOOLWINDOW | WS_EX_TOPMOST, class_name, L"Settings", WS_POPUP,
++                            area.right - width, area.top, width, area.bottom - area.top, owner, NULL, cls.hInstance, NULL );
++    if (hwnd)
++    {
++        SetWindowLongPtrW( hwnd, GWLP_USERDATA, (LONG_PTR)&pane );
++        /* shown without taking the activation, as a menu is: the app keeps it, and the window system draws the
++         * pane over the app as it does menus (gamescope, which shows one window at a time, included) */
++        SetWindowPos( hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW );
++        WORD buttons = 0xffff;   /* what is held as the pane opens (the A that opened it) is not a press */
++
++        while (!pane.done)
++        {
++            if (!PeekMessageW( &msg, NULL, 0, 0, PM_REMOVE ))
++            {
++                MsgWaitForMultipleObjects( 0, NULL, FALSE, 30, QS_ALLINPUT );
++                pane_poll_gamepad( hwnd, &buttons );
++                continue;
++            }
++            if (msg.message == WM_QUIT)
++            {
++                PostQuitMessage( (int)msg.wParam );
++                break;
++            }
++            /* a click anywhere else closes it, as a click on the app does on Windows */
++            if ((msg.message == WM_LBUTTONDOWN || msg.message == WM_RBUTTONDOWN || msg.message == WM_NCLBUTTONDOWN ||
++                 msg.message == WM_POINTERDOWN) && msg.hwnd != hwnd)
++            {
++                pane.done = TRUE;
++                break;
++            }
++            /* the keys are the pane's while it is open, wherever the focus is (like a menu's, it may not get it) */
++            if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN)
++            {
++                SendMessageW( hwnd, WM_KEYDOWN, msg.wParam, msg.lParam );
++                continue;
++            }
++            if (msg.message == WM_KEYUP || msg.message == WM_SYSKEYUP || msg.message == WM_CHAR) continue;
++            TranslateMessage( &msg );
++            DispatchMessageW( &msg );
++        }
++        SetWindowLongPtrW( hwnd, GWLP_USERDATA, 0 );
++        DestroyWindow( hwnd );
++    }
++    DeleteObject( pane.title_font );
++    DeleteObject( pane.name_font );
++    DeleteObject( pane.item_font );
++    TRACE( "chose %d of %u.\n", pane.chosen, count );
++    return pane.chosen;
++}
++
++/* the app's commands, then the one picked in the Settings pane (or the only one) run */
+ static HRESULT settings_show(void)
+ {
+     ITypedEventHandler_SettingsPane_SettingsPaneCommandsRequestedEventArgs *handlers[MAX_HANDLERS];
+@@ -640,9 +919,6 @@
+     IUICommandInvokedHandler *invoked;
+     IUICommand *chosen = NULL;
+     UINT32 i, n = 0;
+-    HSTRING label;
+-    POINT pt;
+-    HMENU menu;
+     HWND hwnd;
+     int item;
+ 
+@@ -664,21 +940,24 @@
+     TRACE( "%u handlers gave %u commands.\n", n, request->count );
+ 
+     if (request->count == 1) chosen = request->commands[0];
+-    else if (request->count > 1 && (menu = CreatePopupMenu()))
++    else if (request->count > 1)
+     {
+-        for (i = 0; i < request->count; i++)
++        const WCHAR *labels[MAX_COMMANDS];
++        HSTRING names[MAX_COMMANDS];
++        UINT32 count = min( request->count, MAX_COMMANDS );
++
++        for (i = 0; i < count; i++)
+         {
+-            label = NULL;
+-            IUICommand_get_Label( request->commands[i], &label );
+-            AppendMenuW( menu, MF_STRING, i + 1, label ? WindowsGetStringRawBuffer( label, NULL ) : L"" );
+-            WindowsDeleteString( label );
++            names[i] = NULL;
++            IUICommand_get_Label( request->commands[i], &names[i] );
++            labels[i] = names[i] ? WindowsGetStringRawBuffer( names[i], NULL ) : L"";
+         }
+-        GetCursorPos( &pt );
+         hwnd = GetActiveWindow();
+         if (!hwnd) hwnd = GetForegroundWindow();
+-        item = TrackPopupMenu( menu, TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_TOPALIGN | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, NULL );
+-        DestroyMenu( menu );
+-        if (item > 0 && item <= request->count) chosen = request->commands[item - 1];
++        if (hwnd) hwnd = GetAncestor( hwnd, GA_ROOT );
++        item = settings_pane_run( hwnd, labels, count );
++        for (i = 0; i < count; i++) WindowsDeleteString( names[i] );
++        if (item >= 0 && item < (int)count) chosen = request->commands[item];
+     }
+     if (chosen && SUCCEEDED(IUICommand_get_Invoked( chosen, &invoked )) && invoked)
+     {
