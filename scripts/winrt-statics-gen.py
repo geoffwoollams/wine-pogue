@@ -34,6 +34,20 @@ ANSWERS = {
     # no provider defers a file's updates, so they are complete (FileUpdateStatus_Complete), as on a PC without one
     ('Windows.Storage.CachedFileManager', 'CompleteUpdatesAsync'):
         '    return completed_int_operation( 1, (void **)result );\n',
+    # the game list holds the running app (store.c)
+    ('Windows.Gaming.Preview.GamesEnumeration.GameList', 'FindAllAsync'): '    return game_list_find_all( NULL, result );\n',
+    ('Windows.Gaming.Preview.GamesEnumeration.GameList', 'FindAllAsyncPackageFamilyName'): '    return game_list_find_all( p_packageFamilyName, result );\n',
+    ('Windows.Gaming.Preview.GamesEnumeration.GameList', 'MergeEntriesAsync'): '    return game_list_merge( p_left, p_right, result );\n',
+    ('Windows.Gaming.Preview.GamesEnumeration.GameList', 'UnmergeEntryAsync'): '    return game_list_unmerge( p_mergedEntry, result );\n',
+    ('Windows.Gaming.Preview.GamesEnumeration.GameModeUserConfiguration', 'GetDefault'): '    return game_mode_user_configuration( result );\n',
+    # the groups of property names (data_paths.c)
+    ('Windows.Storage.SystemProperties', 'get_Audio'): '    return system_property_group( 0, result );\n',
+    ('Windows.Storage.SystemProperties', 'get_GPS'): '    return system_property_group( 1, result );\n',
+    ('Windows.Storage.SystemProperties', 'get_Media'): '    return system_property_group( 2, result );\n',
+    ('Windows.Storage.SystemProperties', 'get_Music'): '    return system_property_group( 3, result );\n',
+    ('Windows.Storage.SystemProperties', 'get_Photo'): '    return system_property_group( 4, result );\n',
+    ('Windows.Storage.SystemProperties', 'get_Video'): '    return system_property_group( 5, result );\n',
+    ('Windows.Storage.SystemProperties', 'get_Image'): '    return system_property_group( 6, result );\n',
 }
 INT64_LIKE = {'INT64', 'UINT64'}
 
@@ -44,6 +58,12 @@ VALUES = {
     'Windows.UI.Text.Core.CoreTextServicesConstants.get_HiddenCharacter': '0xf8fd',
     'Windows.ApplicationModel.PackageContentGroup.get_RequiredGroupName': 'L"Required"',
     'Windows.Graphics.Display.Core.HdmiDisplayInformation.GetForCurrentView': 'NULL',   # only an Xbox has one
+    'Windows.Storage.SystemProperties.get_Author': 'L"System.Author"',
+    'Windows.Storage.SystemProperties.get_Comment': 'L"System.Comment"',
+    'Windows.Storage.SystemProperties.get_ItemNameDisplay': 'L"System.ItemNameDisplay"',
+    'Windows.Storage.SystemProperties.get_Keywords': 'L"System.Keywords"',
+    'Windows.Storage.SystemProperties.get_Rating': 'L"System.Rating"',
+    'Windows.Storage.SystemProperties.get_Title': 'L"System.Title"',
 }
 
 # the constants Windows' own statics answer, from scripts/winrt-constants.py
@@ -77,6 +97,9 @@ class StaticsGen(xgen.Gen):
 
     def answer(self, m, cls=None):
         """the body of a static method, or None for a stub"""
+        if 'OverloadAttribute' in m['attrs']:   # an overload by its own name (FindAllAsyncPackageFamilyName)
+            overload = attr_string(m['attrs']['OverloadAttribute'], 2)[0]
+            if (cls, overload) in ANSWERS: return ANSWERS[(cls, overload)]
         if (cls, m['name']) in ANSWERS: return ANSWERS[(cls, m['name'])]
         if any(a[2] & 2 for a in m['args']) or any(a[1].kind == 'byref' for a in m['args']): return None
         r = m['ret']
@@ -242,6 +265,11 @@ extern HRESULT completed_int_operation( INT32 result, void **out );
 extern HRESULT completed_ptr_operation( void *ptr, void **out );
 extern HRESULT completed_int64_operation( INT64 result, void **out );
 extern HRESULT completed_action( void **out );   /* current_app.c */
+extern HRESULT system_property_group( UINT index, IInspectable **result );   /* data_paths.c */
+extern HRESULT game_list_find_all( HSTRING family, IInspectable **operation );   /* store.c */
+extern HRESULT game_list_merge( IInspectable *left, IInspectable *right, IInspectable **operation );
+extern HRESULT game_list_unmerge( IInspectable *entry, IInspectable **operation );
+extern HRESULT game_mode_user_configuration( IInspectable **out );
 
 #include "wine/debug.h"
 
