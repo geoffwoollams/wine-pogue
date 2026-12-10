@@ -213,6 +213,29 @@ static class Program
             return done == 1 && loud > 8000 && loud < 10000 && node.LoopCount == 0;
         });
 
+        // a MediaSource (from a file) played by a MediaSourceAudioInputNode, MediaSourceCompleted at its end
+        Check("media source input", () =>
+        {
+            var graph = NewGraph();
+            var file = Wait(Windows.Storage.StorageFile.GetFileFromPathAsync(WriteWav("tone3.wav", 0.25)));
+            var source = Windows.Media.Core.MediaSource.CreateFromStorageFile(file);
+            var result = Wait(graph.CreateMediaSourceAudioInputNodeAsync(source));
+            if (result.Status != MediaSourceAudioInputNodeCreationStatus.Success) throw new Exception("status " + result.Status);
+            var node = result.Node;
+            var output = graph.CreateFrameOutputNode();
+            node.AddOutgoingConnection(output);
+            int done = 0;
+            node.MediaSourceCompleted += (s, e) => Interlocked.Increment(ref done);
+            graph.Start();
+            Thread.Sleep(500);
+            graph.Stop();
+            float peak = Peak(Read(output.GetFrame()));
+            Console.WriteLine($"     duration {node.Duration.TotalMilliseconds} ms, peak {peak:F3}, completed {done}, " +
+                              $"same source {ReferenceEquals(node.MediaSource, source)}, state {source.State}");
+            graph.Dispose();
+            return done == 1 && Math.Abs(peak - 0.5f) < 0.02f && Math.Abs(node.Duration.TotalMilliseconds - 250) < 5;
+        });
+
         // compressed files (FLAC, Vorbis, AAC, ALAC, AC-3, WMA, ...) when the folder "media" holds some
         var media = Path.Combine(Environment.CurrentDirectory, "media");
         if (Directory.Exists(media))
@@ -278,6 +301,37 @@ static class Program
                       input.EffectDefinitions != null && input.EffectDefinitions.Count == 0;
             graph.Dispose();
             return ok;
+        });
+
+        // MediaPlayer.SetMediaSource with a MediaStreamSource (how Windows 8.1 apps played generated sound), and an
+        // optional audio effect that doesn't exist
+        Check("media player stream source", () =>
+        {
+            var props = Windows.Media.MediaProperties.AudioEncodingProperties.CreatePcm(48000, 2, 16);
+            var mss = new Windows.Media.Core.MediaStreamSource(new Windows.Media.Core.AudioStreamDescriptor(props));
+            mss.Duration = TimeSpan.FromSeconds(1);
+            long time = 0;
+            int requests = 0;
+            mss.SampleRequested += (s, e) =>
+            {
+                Interlocked.Increment(ref requests);
+                if (time >= 10000000) return;   // the end
+                var buffer = new Windows.Storage.Streams.Buffer(19200) { Length = 19200 };
+                e.Request.Sample = Windows.Media.Core.MediaStreamSample.CreateFromBuffer(buffer, TimeSpan.FromTicks(time));
+                e.Request.Sample.Duration = TimeSpan.FromMilliseconds(100);
+                time += 1000000;
+            };
+            var player = new Windows.Media.Playback.MediaPlayer();
+            var opened = new ManualResetEventSlim();
+            player.MediaOpened += (s, e) => opened.Set();
+            player.AddAudioEffect("Wine.Test.NoSuchEffect", true, null);
+            player.SetMediaSource(mss);
+            player.Play();
+            bool ok = opened.Wait(5000);
+            Thread.Sleep(500);
+            Console.WriteLine($"     opened {ok}, {requests} samples asked for, state {player.PlaybackSession.PlaybackState}");
+            player.Dispose();
+            return ok && requests > 0;
         });
 
         Console.WriteLine(failed == 0 ? "all checks passed" : failed + " check(s) FAILED");
