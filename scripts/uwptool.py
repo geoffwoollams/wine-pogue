@@ -2337,8 +2337,43 @@ class FileSlice(io.RawIOBase):
         return len(data)
 
 
+class BundleFolder:
+    """An .appxbundle unpacked into a folder (its packages as files beside AppxMetadata/AppxBundleManifest.xml, as
+    players often get them), read like the bundle file: the few ZipFile methods extract_package uses."""
+    class Member:
+        def __init__(self, path, name):
+            self.path, self.filename = path, name
+    def __init__(self, folder):
+        self.folder, self.members = folder, {}
+        for top, _, files in os.walk(folder):
+            for f in files:
+                path = os.path.join(top, f)
+                self.members[os.path.relpath(path, folder).replace(os.sep, "/")] = path
+    def namelist(self): return list(self.members)
+    def getinfo(self, name): return BundleFolder.Member(self.members[name], name)
+    def read(self, name):
+        with open(self.members[name], "rb") as f:
+            return f.read()
+
+
+def is_bundle_folder(path):
+    return (os.path.isdir(path) and os.path.isfile(os.path.join(path, "AppxMetadata", "AppxBundleManifest.xml"))
+            and not os.path.isfile(os.path.join(path, "AppxManifest.xml")))
+
+
+def bundle_member(name, names):
+    """a bundle manifest's FileName as the bundle names the member: as written, or %-escaped either way (zip members
+    are escaped; a bundle unpacked by some tools keeps the escapes in its file names)"""
+    for member in (name, urllib.parse.unquote(name), urllib.parse.quote(name, safe="/")):
+        if member in names:
+            return member
+    return None
+
+
 def open_member(path, info, scratch):
     """A bundle's inner package as a seekable file: in place when stored, else copied out to a temporary file."""
+    if isinstance(info, BundleFolder.Member):
+        return open(info.path, "rb")
     if info.compress_type == zipfile.ZIP_STORED:
         with open(path, "rb") as f:
             f.seek(info.header_offset)
@@ -2355,6 +2390,8 @@ def open_member(path, info, scratch):
 
 
 def open_package_file(source):
+    if is_bundle_folder(source):
+        return BundleFolder(source)
     try:
         return zipfile.ZipFile(source)
     except (zipfile.BadZipFile, OSError):
@@ -2544,8 +2581,8 @@ def extract_package(source, root):
         bundle = z.read("AppxMetadata/AppxBundleManifest.xml").decode("utf-8", "replace")
         outer, outer_names = z, names
         for name, rid in bundle_resource_packages(bundle):
-            member = name if name in outer_names else urllib.parse.unquote(name)
-            if member in outer_names:
+            member = bundle_member(name, outer_names)
+            if member:
                 resource_packages.append((member, rid))
         rank = {"x64": 3, "x86": 2, "neutral": 1}
         chosen, best, others, arm_files = None, 0, set(), []
@@ -2562,8 +2599,8 @@ def extract_package(source, root):
                     arm_files.append(attrs["FileName"])
         for name in arm_files if not chosen else ():
             # an ARM-only bundle runs when its package is .NET code only
-            member = name if name in names else urllib.parse.unquote(name)
-            if member in names and arm_il_only(zipfile.ZipFile(open_member(source, z.getinfo(member), root))):
+            member = bundle_member(name, names)
+            if member and arm_il_only(zipfile.ZipFile(open_member(source, z.getinfo(member), root))):
                 chosen = name
                 break
         if not chosen:
@@ -2572,7 +2609,9 @@ def extract_package(source, root):
             sys.exit("%s has only %s application packages; only x64, x86 and neutral ones run here"
                      % (source, " and ".join(sorted(others)) or "no"))
         inner = urllib.parse.unquote(chosen)
-        member = chosen if chosen in names else inner
+        member = bundle_member(chosen, names)
+        if not member:
+            sys.exit("%s names %s, which isn't in the bundle" % (source, inner))
         print("Using %s from the bundle" % inner, file=sys.stderr)
         z = zipfile.ZipFile(open_member(source, z.getinfo(member), root))
         names = set(z.namelist())
