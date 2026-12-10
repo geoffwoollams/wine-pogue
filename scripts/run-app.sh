@@ -20,9 +20,9 @@ source "$(dirname "$0")/common.sh"
 shopt -s nullglob
 NAME="${1:-}"
 # a package folder or file: set it up unless it already is, from that same folder
-if [ -n "$NAME" ] && { [ -f "$NAME" ] || [ -f "$NAME/AppxManifest.xml" ]; }; then
+if [ -n "$NAME" ] && { [ -f "$NAME" ] || [ -f "$NAME/AppxManifest.xml" ] || [ -f "$NAME/AppxMetadata/AppxBundleManifest.xml" ]; }; then
     PKG_DIR="$(cd "$(dirname "$NAME")" && pwd)/$(basename "$NAME")"
-    if [ -f "$PKG_DIR" ]; then
+    if [ -f "$PKG_DIR" ] || [ ! -f "$PKG_DIR/AppxManifest.xml" ]; then   # a package file, or an unpacked bundle
         PKG_DIR="$(python3 -I "$REPO/scripts/uwptool.py" extract-package "$PKG_DIR" "$PACKAGES")" || die "could not unpack $NAME"
     fi
     PKG_DIR="$(cd "$PKG_DIR" && pwd)"

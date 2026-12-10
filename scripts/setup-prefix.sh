@@ -91,8 +91,8 @@ if python3 -I "$REPO/scripts/uwptool.py" is-framework "$PKG_DIR" 2>/dev/null; th
 fi
 [ -x "$WINE_ROOT/bin/wine" ] || die "patched Wine not found in $WINE_ROOT: run scripts/fetch-release.sh or scripts/build-wine.sh first"
 [ -f "$DXVK_DXGI" ] || die "patched dxgi.dll not found at $DXVK_DXGI: run scripts/fetch-release.sh or scripts/build-dxvk.sh first"
-if [ -f "$PKG_DIR" ]; then
-    # a package file: unpack it once into the packages folder (again when it is a different version), and set up from
+if [ -f "$PKG_DIR" ] || [ -f "$PKG_DIR/AppxMetadata/AppxBundleManifest.xml" -a ! -f "$PKG_DIR/AppxManifest.xml" ]; then
+    # a package file (or a bundle unpacked into a folder): unpack it once into the packages folder (again when it is a different version), and set up from
     # there; with a version slot, into the slot's own folder, so it doesn't replace another version's files
     IFS=$'\t' read -r file_name _ < <(python3 -I "$REPO/scripts/uwptool.py" package-identity "$PKG_DIR") || die "could not read the package"
     [ -z "$SLOT" ] && SLOT="$(app_slot "$file_name")"
