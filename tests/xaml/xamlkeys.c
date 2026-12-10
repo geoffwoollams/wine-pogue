@@ -884,6 +884,35 @@ static void run_tests(void)
         check(state == FocusState_Keyboard, "focus moved by the d-pad is in the Keyboard state (%d)", state);
     }
 
+    /* a control's XYFocusDown names where the d-pad's Down goes, if that can take the focus */
+    {
+        IControl4 *control4 = NULL;
+        IDependencyObject *target = NULL;
+        IUIElement_QueryInterface(b1, &IID_IControl4, (void **)&control4);
+        IUIElement_QueryInterface(b4, &IID_IDependencyObject, (void **)&target);
+        if (control4 && target)
+        {
+            IControl4_put_XYFocusDown(control4, target);
+            focus(b1);
+            press(VK_GAMEPAD_DPAD_DOWN);
+            check(is_focused(b4), "XYFocusDown b4: d-pad Down goes from b1 to b4");
+            IUIElement_put_Visibility(b4, Visibility_Collapsed);
+            pump(100);
+            focus(b1);
+            press(VK_GAMEPAD_DPAD_DOWN);
+            check(is_focused(b2), "a collapsed XYFocusDown target is passed over: b1 to b2");
+            IUIElement_put_Visibility(b4, Visibility_Visible);
+            pump(100);
+            IControl4_put_XYFocusDown(control4, NULL);
+            focus(b1);
+            press(VK_GAMEPAD_DPAD_DOWN);
+            check(is_focused(b2), "and with none set, b1 to b2 again");
+        }
+        else check(FALSE, "a Button has IControl4 (%p)", control4);
+        if (target) IDependencyObject_Release(target);
+        if (control4) IControl4_Release(control4);
+    }
+
     /* FocusManager.TryMoveFocus in a direction */
     {
         IFocusManagerStatics2 *statics = get_factory(L"Windows.UI.Xaml.Input.FocusManager", &IID_IFocusManagerStatics2);
