@@ -12,6 +12,84 @@
 #include <string.h>
 #include "armcpu.h"
 
+#ifdef ARMCPU_NO_LIBM
+/* built into a Windows DLL that links no C library (Wine's WoW64 CPU DLL): the few math functions the
+ * interpreter needs, on SSE2 (every x86-64 CPU), with FMA when the CPU has it */
+#include <emmintrin.h>
+#include <cpuid.h>
+
+static double arm_sqrt( double x ) { return _mm_cvtsd_f64( _mm_sqrt_sd( _mm_set_sd( x ), _mm_set_sd( x ) ) ); }
+static float arm_sqrtf( float x ) { return _mm_cvtss_f32( _mm_sqrt_ss( _mm_set_ss( x ) ) ); }
+static double arm_copysign( double x, double y ) { return __builtin_copysign( x, y ); }
+static double arm_nearbyint( double x )   /* in the current rounding mode */
+{
+    volatile double t = arm_copysign( 4503599627370496.0, x ), r;
+    if (!(__builtin_fabs( x ) < 4503599627370496.0)) return x;
+    r = x + t;
+    r = r - t;
+    return arm_copysign( r, x );
+}
+static double arm_trunc( double x )
+{
+    if (!(__builtin_fabs( x ) < 4503599627370496.0)) return x;
+    return arm_copysign( (double)(long long)x, x );
+}
+static double arm_floor( double x ) { double t = arm_trunc( x ); return t > x ? t - 1.0 : t; }
+static double arm_ceil( double x ) { double t = arm_trunc( x ); return t < x ? arm_copysign( t + 1.0, x ) : t; }
+static double arm_ldexp( double x, int n )   /* x * 2^n, for the small n used here */
+{
+    while (n > 0) { int k = n > 60 ? 60 : n; x *= (double)(1ull << k); n -= k; }
+    while (n < 0) { int k = -n > 60 ? 60 : -n; x /= (double)(1ull << k); n += k; }
+    return x;
+}
+static int have_fma = -1;
+static int cpu_has_fma(void)
+{
+    unsigned a, b, c, d;
+    if (have_fma < 0) have_fma = __get_cpuid( 1, &a, &b, &c, &d ) && (c & (1u << 12)) && (c & (1u << 27));
+    return have_fma;
+}
+__attribute__((target("fma"))) static double fma_hw( double x, double y, double z ) { return __builtin_fma( x, y, z ); }
+__attribute__((target("fma"))) static float fmaf_hw( float x, float y, float z ) { return __builtin_fmaf( x, y, z ); }
+static double arm_fma( double x, double y, double z )
+{
+    if (cpu_has_fma()) return fma_hw( x, y, z );
+    return x * y + z;   /* old CPUs: rounded twice */
+}
+static float arm_fmaf( float x, float y, float z )
+{
+    if (cpu_has_fma()) return fmaf_hw( x, y, z );
+    return (float)((double)x * y + z);   /* the product is exact in double */
+}
+static unsigned arm_popcount( unsigned x )
+{
+    x = x - ((x >> 1) & 0x55555555);
+    x = (x & 0x33333333) + ((x >> 2) & 0x33333333);
+    return (((x + (x >> 4)) & 0x0f0f0f0f) * 0x01010101) >> 24;
+}
+static void host_round( int mode )   /* 0 nearest, 1 up, 2 down, 3 toward zero: MXCSR.RC */
+{
+    static const unsigned rc[4] = { 0, 2, 1, 3 };
+    _mm_setcsr( (_mm_getcsr() & ~0x6000u) | (rc[mode] << 13) );
+}
+#define __builtin_sqrt arm_sqrt
+#define __builtin_sqrtf arm_sqrtf
+#define __builtin_nearbyint arm_nearbyint
+#define __builtin_trunc arm_trunc
+#define __builtin_floor arm_floor
+#define __builtin_ceil arm_ceil
+#define __builtin_ldexp arm_ldexp
+#define __builtin_fma arm_fma
+#define __builtin_fmaf arm_fmaf
+#define __builtin_popcount arm_popcount
+#else
+static void host_round( int mode )
+{
+    static const int modes[4] = { FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO };
+    fesetround( modes[mode] );
+}
+#endif
+
 /* guest memory is host memory */
 static inline uint32_t rd8( uint32_t a ) { return *(volatile uint8_t *)(uintptr_t)a; }
 static inline uint32_t rd16( uint32_t a ) { uint16_t v; memcpy( &v, (void *)(uintptr_t)a, 2 ); return v; }
@@ -1211,13 +1289,12 @@ static int vfp( struct exec *e, unsigned h1, unsigned h2 )  /* 1110 11xx, coproc
     if ((op1 & 0x30) != 0x20) return udf( e, (h1 << 16) | h2 );
     if (!(h2 & 0x10))
     {
-        static const int modes[4] = { FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO };
         unsigned rmode = (c->fpscr >> 22) & 3;
         int ret;
         if (!rmode) return vfp_dp( e, h1, h2 );
-        fesetround( modes[rmode] );
+        host_round( rmode );
         ret = vfp_dp( e, h1, h2 );
-        fesetround( FE_TONEAREST );
+        host_round( 0 );
         return ret;
     }
 
@@ -1980,6 +2057,42 @@ static int neon_scalar( struct arm_cpu *c, uint32_t a )
     return 1;
 }
 
+/* IEEE half <-> single (no _Float16 on every compiler): exact one way, rounded to nearest even the other */
+static uint32_t half_to_single( uint32_t h )
+{
+    uint32_t sign = (h & 0x8000) << 16, e = (h >> 10) & 0x1f, m = h & 0x3ff;
+
+    if (e == 0x1f) return sign | 0x7f800000 | (m << 13);
+    if (e) return sign | ((e + 112) << 23) | (m << 13);
+    if (!m) return sign;
+    e = 113;
+    while (!(m & 0x400)) { m <<= 1; e--; }
+    return sign | (e << 23) | ((m & 0x3ff) << 13);
+}
+
+static uint32_t single_to_half( uint32_t x )
+{
+    uint32_t sign = (x >> 16) & 0x8000, m = x & 0x7fffff, shift, rest, half;
+    int e = (x >> 23) & 0xff;
+
+    if (e == 0xff) return sign | 0x7c00 | (m ? 0x200 | (m >> 13) : 0);
+    e -= 112;
+    if (e >= 0x1f) return sign | 0x7c00;
+    if (e <= 0)   /* a subnormal half, or zero */
+    {
+        if (e < -10) return sign;
+        m |= 0x800000;
+        shift = 14 - e;
+    }
+    else shift = 13;
+    rest = m & ((1u << shift) - 1);
+    half = 1u << (shift - 1);
+    m >>= shift;
+    if (rest > half || (rest == half && (m & 1))) m++;
+    if (e <= 0) return sign | m;   /* rounding up into the smallest normal carries into the exponent bits */
+    return sign + (((uint32_t)e << 10) + m);   /* a carry out of the mantissa raises the exponent (to infinity at most) */
+}
+
 static int neon_misc( struct arm_cpu *c, uint32_t a )
 {
     unsigned size = (a >> 18) & 3, opa = (a >> 16) & 3, opb = (a >> 6) & 31, q = (a >> 6) & 1;
@@ -2026,14 +2139,8 @@ static int neon_misc( struct arm_cpu *c, uint32_t a )
                 vload( c, &vm, m, 1 );
                 for (i = 0; i < 4; i++)
                 {
-                    uint16_t h = eget( &vm, i, 2 );
-                    _Float16 hf;
-                    float f;
-                    uint32_t x;
-                    memcpy( &hf, &h, 2 );
-                    f = hf;
-                    memcpy( &x, &f, 4 );
-                    eset( &r, i, 4, f != f ? 0x7fc00000 : x );
+                    uint32_t x = half_to_single( eget( &vm, i, 2 ) );
+                    eset( &r, i, 4, (x & 0x7fffffff) > 0x7f800000 ? 0x7fc00000 : x );
                 }
                 vstore( c, &r, d, 2 );
             }
@@ -2044,9 +2151,9 @@ static int neon_misc( struct arm_cpu *c, uint32_t a )
                 for (i = 0; i < 4; i++)
                 {
                     float f = nf( eget( &vm, i, 4 ) );
-                    uint16_t h;
-                    { volatile _Float16 hf = (_Float16)f; memcpy( &h, (const void *)&hf, 2 ); }
-                    eset( &r, i, 2, f != f ? 0x7e00 : h );
+                    uint32_t x;
+                    memcpy( &x, &f, 4 );
+                    eset( &r, i, 2, f != f ? 0x7e00 : single_to_half( x ) );
                 }
                 vstore( c, &r, d, 1 );
             }
