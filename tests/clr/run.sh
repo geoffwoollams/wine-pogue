@@ -23,7 +23,7 @@ if command -v gamescope >/dev/null; then HEADLESS=(gamescope --backend headless 
 else HEADLESS=(xvfb-run -a -s "-screen 0 1280x720x24"); fi
 RC=0
 # xamlphone: the XAML app in phone mode (a portrait window the app turns sideways)
-for t in winrtcore winrtcore32 phoneapp phoneapp32 xamlapp xamlapp32 xamlphone; do
+for t in winrtcore winrtcore32 phoneapp phoneapp32 audiograph audiograph32 xamlapp xamlapp32 xamlphone; do
     info "$t"
     out="$BUILD/clr/$t.out"
     case $t in xamlphone) WINE_UWP_PHONE=1 timeout 120 "${HEADLESS[@]}" timeout 60 wine xamlapp.exe > "$out" 2>&1 ;;

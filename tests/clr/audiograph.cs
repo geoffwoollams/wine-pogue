@@ -1,0 +1,286 @@
+// IL-only WinRT test app (no UI): Windows.Media.Audio.AudioGraph as C# games use it: frames in and out, a WAV file
+// played through a submix, connection and node gains, looping, FileCompleted, AudioFrameCompleted, a WAV file written
+// by a file output node, the device output node. Built by tests/clr/build.sh, run by tests/clr/run.sh. Prints one
+// line per check; exit status 0 means every check passed.
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
+using System.Threading;
+using System.Threading.Tasks;
+using Windows.Media;
+using Windows.Media.Audio;
+using Windows.Media.Render;
+
+[assembly: TargetFramework(".NETCore,Version=v5.0", FrameworkDisplayName = ".NET for Windows Universal")]
+
+[ComImport, Guid("5b0d3235-4dba-4d44-865e-8f1d0e4fd04d"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IMemoryBufferByteAccess
+{
+    void GetBuffer(out IntPtr buffer, out uint capacity);
+}
+
+static class Program
+{
+    static int failed;
+
+    static void Check(string name, Func<bool> test)
+    {
+        bool ok;
+        string detail = "";
+        try { ok = test(); }
+        catch (Exception e)
+        {
+            ok = false;
+            detail = Environment.GetEnvironmentVariable("CLRTEST_VERBOSE") != null ? "\n" + e : " (" + e.GetType().Name + ": " + e.Message + ")";
+        }
+        Console.WriteLine((ok ? "ok   " : "FAIL ") + name + detail);
+        if (!ok) failed++;
+    }
+
+    static T Wait<T>(Windows.Foundation.IAsyncOperation<T> op) => op.AsTask().GetAwaiter().GetResult();
+
+    static AudioGraph NewGraph()
+    {
+        var result = Wait(AudioGraph.CreateAsync(new AudioGraphSettings(AudioRenderCategory.GameEffects)));
+        if (result.Status != AudioGraphCreationStatus.Success) throw new Exception("graph: " + result.Status);
+        return result.Graph;
+    }
+
+    static float[] Read(AudioFrame frame)
+    {
+        using (var buffer = frame.LockBuffer(AudioBufferAccessMode.Read))
+        using (var reference = buffer.CreateReference())
+        {
+            ((IMemoryBufferByteAccess)reference).GetBuffer(out IntPtr data, out uint capacity);
+            var samples = new float[buffer.Length / 4];
+            Marshal.Copy(data, samples, 0, samples.Length);
+            return samples;
+        }
+    }
+
+    // a frame of stereo float at the graph's format: a 1 kHz sine of the given amplitude
+    static AudioFrame Sine(int frames, float amplitude)
+    {
+        var frame = new AudioFrame((uint)(frames * 8));
+        using (var buffer = frame.LockBuffer(AudioBufferAccessMode.Write))
+        using (var reference = buffer.CreateReference())
+        {
+            ((IMemoryBufferByteAccess)reference).GetBuffer(out IntPtr data, out uint capacity);
+            var samples = new float[frames * 2];
+            for (int i = 0; i < frames; i++)
+                samples[2 * i] = samples[2 * i + 1] = amplitude * (float)Math.Sin(2 * Math.PI * 1000 * i / 48000.0);
+            Marshal.Copy(samples, 0, data, samples.Length);
+            buffer.Length = (uint)(frames * 8);
+        }
+        return frame;
+    }
+
+    static float Peak(float[] samples)
+    {
+        float peak = 0;
+        foreach (var s in samples) peak = Math.Max(peak, Math.Abs(s));
+        return peak;
+    }
+
+    // a mono 16-bit WAV at 44.1 kHz: a 440 Hz sine at half scale
+    static string WriteWav(string name, double seconds)
+    {
+        int frames = (int)(44100 * seconds);
+        var path = Path.Combine(Environment.CurrentDirectory, name);
+        using (var w = new BinaryWriter(File.Create(path)))
+        {
+            w.Write(new[] { (byte)'R', (byte)'I', (byte)'F', (byte)'F' }); w.Write(36 + frames * 2);
+            w.Write(new[] { (byte)'W', (byte)'A', (byte)'V', (byte)'E', (byte)'f', (byte)'m', (byte)'t', (byte)' ' });
+            w.Write(16); w.Write((short)1); w.Write((short)1); w.Write(44100); w.Write(88200); w.Write((short)2); w.Write((short)16);
+            w.Write(new[] { (byte)'d', (byte)'a', (byte)'t', (byte)'a' }); w.Write(frames * 2);
+            for (int i = 0; i < frames; i++) w.Write((short)(16384 * Math.Sin(2 * Math.PI * 440 * i / 44100.0)));
+        }
+        return path;
+    }
+
+    static int Main()
+    {
+        Console.WriteLine("runtime " + Environment.Version + ", " + (IntPtr.Size * 8) + "-bit");
+
+        Check("graph format", () =>
+        {
+            var graph = NewGraph();
+            bool ok = graph.SamplesPerQuantum == 480 && graph.EncodingProperties.SampleRate == 48000 &&
+                      graph.EncodingProperties.ChannelCount == 2 && graph.EncodingProperties.Subtype == "Float";
+            graph.Dispose();
+            return ok;
+        });
+
+        // frames in -> frames out, with the gain of the connection and of the node, the graph's quantum events
+        Check("frame input to frame output", () =>
+        {
+            var graph = NewGraph();
+            var input = graph.CreateFrameInputNode();
+            var output = graph.CreateFrameOutputNode();
+            input.AddOutgoingConnection(output, 0.5);
+            input.OutgoingGain = 0.5;
+            int completed = 0, quanta = 0;
+            input.AudioFrameCompleted += (s, e) => { if (e.Frame != null) Interlocked.Increment(ref completed); };
+            graph.QuantumProcessed += (s, e) => Interlocked.Increment(ref quanta);
+            input.AddFrame(Sine(4800, 0.8f));
+            input.AddFrame(Sine(4800, 0.8f));
+            graph.Start();
+            Thread.Sleep(500);
+            graph.Stop();
+            var samples = Read(output.GetFrame());
+            float peak = Peak(samples);
+            Console.WriteLine($"     {samples.Length / 2} frames, peak {peak:F3}, {completed} frames completed, {quanta} quanta, " +
+                              $"count {graph.CompletedQuantumCount}");
+            bool ok = samples.Length / 2 >= 9600 && Math.Abs(peak - 0.2f) < 0.01f && completed == 2 && quanta >= 20 &&
+                      graph.CompletedQuantumCount >= 20 && input.QueuedSampleCount == 0 && input.OutgoingConnections.Count == 1 &&
+                      Math.Abs(input.OutgoingConnections[0].Gain - 0.5) < 1e-9;
+            graph.Dispose();
+            return ok;
+        });
+
+        // the frame input node asks for samples each quantum
+        Check("frame input QuantumStarted", () =>
+        {
+            var graph = NewGraph();
+            var input = graph.CreateFrameInputNode();
+            var output = graph.CreateFrameOutputNode();
+            input.AddOutgoingConnection(output);
+            int asked = 0, required = 0;
+            input.QuantumStarted += (s, e) =>
+            {
+                if (e.RequiredSamples > 0) { Interlocked.Increment(ref asked); required = e.RequiredSamples; s.AddFrame(Sine(e.RequiredSamples, 0.5f)); }
+            };
+            graph.Start();
+            Thread.Sleep(300);
+            graph.Stop();
+            float peak = Peak(Read(output.GetFrame()));
+            Console.WriteLine($"     asked {asked} times for {required} samples, peak {peak:F3}");
+            graph.Dispose();
+            return asked >= 10 && required == 480 && Math.Abs(peak - 0.5f) < 0.01f;
+        });
+
+        // a WAV file at 44.1 kHz through a submix, resampled to 48 kHz; FileCompleted at its end; LoopCount
+        Check("file input through a submix", () =>
+        {
+            var graph = NewGraph();
+            var file = Wait(Windows.Storage.StorageFile.GetFileFromPathAsync(WriteWav("tone.wav", 0.25)));
+            var result = Wait(graph.CreateFileInputNodeAsync(file));
+            if (result.Status != AudioFileNodeCreationStatus.Success) throw new Exception("file node: " + result.Status);
+            var node = result.FileInputNode;
+            var submix = graph.CreateSubmixNode();
+            var output = graph.CreateFrameOutputNode();
+            node.AddOutgoingConnection(submix);
+            submix.AddOutgoingConnection(output);
+            node.LoopCount = 1;   // plays twice
+            int done = 0;
+            node.FileCompleted += (s, e) => Interlocked.Increment(ref done);
+            Console.WriteLine($"     duration {node.Duration.TotalMilliseconds} ms, {node.EncodingProperties.SampleRate} Hz");
+            graph.Start();
+            Thread.Sleep(900);
+            graph.Stop();
+            var samples = Read(output.GetFrame());
+            int loud = 0;
+            for (int i = 0; i < samples.Length; i += 2) if (Math.Abs(samples[i]) > 0.05f) loud++;
+            float peak = Peak(samples);
+            Console.WriteLine($"     {loud} loud frames, peak {peak:F3}, completed {done}, position {node.Position.TotalMilliseconds} ms");
+            graph.Dispose();
+            return Math.Abs(node.Duration.TotalMilliseconds - 250) < 5 && done == 1 && Math.Abs(peak - 0.5f) < 0.02f &&
+                   loud > 20000 && loud < 24500;
+        });
+
+        // Seek and EndTime on a file input node
+        Check("file input seek and end time", () =>
+        {
+            var graph = NewGraph();
+            var file = Wait(Windows.Storage.StorageFile.GetFileFromPathAsync(WriteWav("tone2.wav", 1.0)));
+            var node = Wait(graph.CreateFileInputNodeAsync(file)).FileInputNode;
+            var output = graph.CreateFrameOutputNode();
+            node.AddOutgoingConnection(output);
+            node.Seek(TimeSpan.FromMilliseconds(500));
+            node.EndTime = TimeSpan.FromMilliseconds(700);
+            int done = 0;
+            node.FileCompleted += (s, e) => Interlocked.Increment(ref done);
+            graph.Start();
+            Thread.Sleep(500);
+            graph.Stop();
+            var samples = Read(output.GetFrame());
+            int loud = 0;
+            for (int i = 0; i < samples.Length; i += 2) if (Math.Abs(samples[i]) > 0.05f) loud++;
+            Console.WriteLine($"     {loud} loud frames, completed {done}, position {node.Position.TotalMilliseconds} ms, " +
+                              $"end {node.EndTime}, loops {node.LoopCount}");
+            graph.Dispose();
+            return done == 1 && loud > 8000 && loud < 10000 && node.LoopCount == 0;
+        });
+
+        // compressed files (FLAC, Vorbis, AAC, ALAC, AC-3, WMA, ...) when the folder "media" holds some
+        var media = Path.Combine(Environment.CurrentDirectory, "media");
+        if (Directory.Exists(media))
+        {
+            foreach (var path in Directory.GetFiles(media))
+            {
+                Check("file input " + Path.GetFileName(path), () =>
+                {
+                    var graph = NewGraph();
+                    var file = Wait(Windows.Storage.StorageFile.GetFileFromPathAsync(path));
+                    var result = Wait(graph.CreateFileInputNodeAsync(file));
+                    if (result.Status != AudioFileNodeCreationStatus.Success) throw new Exception("status " + result.Status);
+                    var output = graph.CreateFrameOutputNode();
+                    result.FileInputNode.AddOutgoingConnection(output);
+                    graph.Start();
+                    Thread.Sleep(400);
+                    graph.Stop();
+                    var samples = Read(output.GetFrame());
+                    float peak = Peak(samples);
+                    Console.WriteLine($"     {result.FileInputNode.EncodingProperties.SampleRate} Hz, " +
+                                      $"{result.FileInputNode.Duration.TotalSeconds:F2} s, {samples.Length / 2} frames, peak {peak:F3}");
+                    graph.Dispose();
+                    return peak > 0.01f && samples.Length / 2 >= 9600;
+                });
+            }
+        }
+
+        // what a file output node is given becomes a WAV file, or AAC in an MP4 file
+        foreach (var name in new[] { "out.wav", "out.m4a" })
+        Check("file output node " + name, () =>
+        {
+            var graph = NewGraph();
+            var folder = Wait(Windows.Storage.StorageFolder.GetFolderFromPathAsync(Environment.CurrentDirectory));
+            var file = Wait(folder.CreateFileAsync(name, Windows.Storage.CreationCollisionOption.ReplaceExisting));
+            var result = Wait(graph.CreateFileOutputNodeAsync(file));
+            if (result.Status != AudioFileNodeCreationStatus.Success) throw new Exception("file output: " + result.Status);
+            var input = graph.CreateFrameInputNode();
+            input.AddOutgoingConnection(result.FileOutputNode);
+            input.AddFrame(Sine(9600, 0.5f));
+            graph.Start();
+            Thread.Sleep(400);
+            graph.Stop();
+            var reason = Wait(result.FileOutputNode.FinalizeAsync());
+            long length = new FileInfo(Path.Combine(Environment.CurrentDirectory, name)).Length;
+            Console.WriteLine($"     {reason}, {length} bytes");
+            graph.Dispose();
+            return reason == Windows.Media.Transcoding.TranscodeFailureReason.None &&
+                   length >= (name.EndsWith(".wav") ? 44 + 9600 * 4 : 2000);
+        });
+
+        Check("device output node", () =>
+        {
+            var graph = NewGraph();
+            var result = Wait(graph.CreateDeviceOutputNodeAsync());
+            var input = graph.CreateFrameInputNode();
+            input.AddOutgoingConnection(result.DeviceOutputNode);
+            input.AddFrame(Sine(4800, 0.0f));
+            graph.Start();
+            Thread.Sleep(300);
+            graph.Stop();
+            Console.WriteLine($"     {result.Status}, {graph.CompletedQuantumCount} quanta, latency {graph.LatencyInSamples}");
+            bool ok = result.Status == AudioDeviceNodeCreationStatus.Success && graph.CompletedQuantumCount >= 15 &&
+                      input.EffectDefinitions != null && input.EffectDefinitions.Count == 0;
+            graph.Dispose();
+            return ok;
+        });
+
+        Console.WriteLine(failed == 0 ? "all checks passed" : failed + " check(s) FAILED");
+        return failed == 0 ? 0 : 1;
+    }
+}
