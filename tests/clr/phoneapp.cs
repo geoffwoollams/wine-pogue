@@ -15,6 +15,9 @@ static class Program
 {
     static int failed;
 
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+
     [System.Runtime.InteropServices.DllImport("ntdll.dll")]
     static extern void RtlGetDeviceFamilyInfoEnum(out ulong version, out uint family, out uint form);
 
@@ -107,6 +110,23 @@ static class Program
                    Windows.Foundation.Metadata.ApiInformation.IsEventPresent("Windows.Phone.UI.Input.HardwareButtons", "BackPressed") == phone &&
                    Windows.Foundation.Metadata.ApiInformation.IsTypePresent("Windows.UI.ViewManagement.ApplicationView");
         });
+        // a phone has an accelerometer: without a motion controller it is tilted with the left stick or the arrow keys
+        if (Environment.GetEnvironmentVariable("WINE_UWP_PHONE") == "1")
+            Check("Accelerometer tilted by the arrow keys", () =>
+            {
+                var acc = Windows.Devices.Sensors.Accelerometer.GetDefault();
+                if (acc == null) return false;
+                var rest = acc.GetCurrentReading();
+                for (int i = 0; i < 40 && rest == null; i++) { System.Threading.Thread.Sleep(50); rest = acc.GetCurrentReading(); }
+                if (rest == null) return false;
+                keybd_event(0x27 /* VK_RIGHT */, 0, 1 /* extended */, UIntPtr.Zero);
+                System.Threading.Thread.Sleep(800);
+                var tilted = acc.GetCurrentReading();
+                keybd_event(0x27, 0, 1 | 2 /* key up */, UIntPtr.Zero);
+                Console.WriteLine("     at rest " + rest.AccelerationX.ToString("0.00") + " " + rest.AccelerationZ.ToString("0.00") +
+                                  ", right " + tilted.AccelerationX.ToString("0.00") + " " + tilted.AccelerationZ.ToString("0.00"));
+                return rest.AccelerationZ < -0.9 && tilted.AccelerationX > 0.5;
+            });
         Check("Battery", () =>
         {
             int percent = Windows.Phone.Devices.Power.Battery.GetDefault().RemainingChargePercent;
