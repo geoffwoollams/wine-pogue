@@ -1,0 +1,553 @@
+Subject: windows.media.devices: Record sound with MediaCapture
+
+Recordings had video only. Capture the microphone with WASAPI, encode it as AAC and write it to the MP4
+next to the video, or alone for audio-only profiles.
+diff --git a/dlls/windows.media.devices/recording.c b/dlls/windows.media.devices/recording.c
+--- a/dlls/windows.media.devices/recording.c
++++ b/dlls/windows.media.devices/recording.c
+@@ -22,13 +22,21 @@
+ #include "mfidl.h"
+ #include "mferror.h"
+ #include "mftransform.h"
++#include "mmdeviceapi.h"
++#include "audioclient.h"
++
++/* No import library carries these two. */
++static const IID rec_IID_IAudioClient = {0x1cb9ad4c,0xdbfa,0x4c32,{0xb1,0x78,0xc2,0xf5,0x68,0xa7,0x03,0xb2}};
++static const IID rec_IID_IAudioCaptureClient = {0xc8adbd64,0xe71e,0x48a0,{0xa4,0xde,0x18,0x5c,0x39,0x5c,0xd3,0x17}};
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(capture);
+ 
+ /* The camera's frames (BGRA, from the sample grabber) are turned into NV12 and handed to a worker thread, which
+  * runs them through the H.264 encoder MFT (winedmo) and gives the encoded samples to the MPEG-4 media sink on
+  * a presentation clock of its own, at a constant frame rate. A frame that comes while the worker is busy replaces the
+- * one waiting. Stopping drains the encoder and finalizes the file. There is no sound yet. */
++ * one waiting. The microphone's sound is captured on a thread of its own (WASAPI, shared mode), as 16-bit PCM
++ * through the AAC encoder MFT to the sink's audio stream; a recording can be sound only (an M4A). Stopping drains
++ * the encoders and finalizes the file. */
+ 
+ struct recorder
+ {
+@@ -53,6 +61,16 @@
+     LARGE_INTEGER paused_at;
+     IMFAsyncResult *finalize_result;
+     UINT64 frames;
++
++    BOOL video;                   /* FALSE for a recording of sound only */
++    /* sound: the microphone through the AAC encoder to the sink's audio stream */
++    WCHAR *audio_device;          /* the microphone's MMDevice id, or NULL for the default one */
++    IMFTransform *audio_encoder;
++    IMFStreamSink *audio_stream;
++    HANDLE audio_thread, audio_ready, audio_go;
++    HRESULT audio_hr;
++    UINT32 audio_rate, audio_channels, audio_bitrate;
++    UINT64 audio_samples;         /* samples recorded, pauses left out */
+ };
+ 
+ static inline struct recorder *impl_from_IMFAsyncCallback( IMFAsyncCallback *iface )
+@@ -308,12 +326,12 @@
+     return S_OK;
+ }
+ 
+-static HRESULT create_sink( struct recorder *impl, IMFMediaType *type )
++static HRESULT create_sink( struct recorder *impl, IMFMediaType *type, IMFMediaType *audio_type )
+ {
+     IMFPresentationTimeSource *source;
+     HRESULT hr;
+ 
+-    if (FAILED(hr = MFCreateMPEG4MediaSink( impl->bytestream, type, NULL, &impl->sink ))) return hr;
++    if (FAILED(hr = MFCreateMPEG4MediaSink( impl->bytestream, type, audio_type, &impl->sink ))) return hr;
+     if (FAILED(hr = MFCreatePresentationClock( &impl->clock ))) return hr;
+     if (FAILED(hr = MFCreateSystemTimeSource( &source ))) return hr;
+     hr = IMFPresentationClock_SetTimeSource( impl->clock, source );
+@@ -321,12 +339,275 @@
+     if (FAILED(hr)) return hr;
+     if (FAILED(hr = IMFMediaSink_SetPresentationClock( impl->sink, impl->clock ))) return hr;
+     if (FAILED(hr = IMFPresentationClock_Start( impl->clock, 0 ))) return hr;
+-    return IMFMediaSink_GetStreamSinkByIndex( impl->sink, 0, &impl->stream );
++    /* the video stream first, then the sound */
++    if (type && FAILED(hr = IMFMediaSink_GetStreamSinkByIndex( impl->sink, 0, &impl->stream ))) return hr;
++    if (audio_type) hr = IMFMediaSink_GetStreamSinkByIndex( impl->sink, type ? 1 : 0, &impl->audio_stream );
++    return hr;
++}
++
++/* ---- sound ---- */
++
++static HRESULT audio_types( struct recorder *impl, IMFMediaType **output )
++{
++    IMFMediaType *input;
++    HRESULT hr;
++
++    if (FAILED(hr = MFCreateMediaType( &input ))) return hr;
++    IMFMediaType_SetGUID( input, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio );
++    IMFMediaType_SetGUID( input, &MF_MT_SUBTYPE, &MFAudioFormat_PCM );
++    IMFMediaType_SetUINT32( input, &MF_MT_AUDIO_BITS_PER_SAMPLE, 16 );
++    IMFMediaType_SetUINT32( input, &MF_MT_AUDIO_SAMPLES_PER_SECOND, impl->audio_rate );
++    IMFMediaType_SetUINT32( input, &MF_MT_AUDIO_NUM_CHANNELS, impl->audio_channels );
++    IMFMediaType_SetUINT32( input, &MF_MT_AUDIO_BLOCK_ALIGNMENT, impl->audio_channels * 2 );
++    IMFMediaType_SetUINT32( input, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, impl->audio_channels * 2 * impl->audio_rate );
++    hr = IMFTransform_SetInputType( impl->audio_encoder, 0, input, 0 );
++    IMFMediaType_Release( input );
++    if (FAILED(hr)) return hr;
++
++    if (FAILED(hr = MFCreateMediaType( output ))) return hr;
++    IMFMediaType_SetGUID( *output, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio );
++    IMFMediaType_SetGUID( *output, &MF_MT_SUBTYPE, &MFAudioFormat_AAC );
++    IMFMediaType_SetUINT32( *output, &MF_MT_AUDIO_BITS_PER_SAMPLE, 16 );
++    IMFMediaType_SetUINT32( *output, &MF_MT_AUDIO_SAMPLES_PER_SECOND, impl->audio_rate );
++    IMFMediaType_SetUINT32( *output, &MF_MT_AUDIO_NUM_CHANNELS, impl->audio_channels );
++    IMFMediaType_SetUINT32( *output, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, impl->audio_bitrate / 8 );
++    IMFMediaType_SetUINT32( *output, &MF_MT_AAC_PAYLOAD_TYPE, 0 );
++    if (FAILED(hr = IMFTransform_SetOutputType( impl->audio_encoder, 0, *output, 0 )))
++    {
++        IMFMediaType_Release( *output );
++        return hr;
++    }
++    IMFMediaType_Release( *output );
++    /* with the encoder's AudioSpecificConfig, which the MP4 file needs */
++    return IMFTransform_GetOutputCurrentType( impl->audio_encoder, 0, output );
++}
++
++/* the AAC encoder for the microphone's sound; its output type for the sink */
++static HRESULT create_audio_encoder( struct recorder *impl, IMFMediaType **output_type )
++{
++    MFT_REGISTER_TYPE_INFO input = {MFMediaType_Audio, MFAudioFormat_PCM}, output = {MFMediaType_Audio, MFAudioFormat_AAC};
++    IMFActivate **activates;
++    UINT32 count = 0, i;
++    HRESULT hr;
++
++    if (FAILED(hr = MFTEnumEx( MFT_CATEGORY_AUDIO_ENCODER, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
++                               &input, &output, &activates, &count ))) return hr;
++    if (!count) return MF_E_TOPO_CODEC_NOT_FOUND;
++    hr = IMFActivate_ActivateObject( activates[0], &IID_IMFTransform, (void **)&impl->audio_encoder );
++    for (i = 0; i < count; i++) IMFActivate_Release( activates[i] );
++    CoTaskMemFree( activates );
++    if (FAILED(hr)) return hr;
++    if (FAILED(hr = audio_types( impl, output_type ))) return hr;
++    IMFTransform_ProcessMessage( impl->audio_encoder, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0 );
++    IMFTransform_ProcessMessage( impl->audio_encoder, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0 );
++    return S_OK;
++}
++
++/* encoded sound to the sink, until the encoder wants more */
++static HRESULT write_audio_output( struct recorder *impl )
++{
++    MFT_OUTPUT_DATA_BUFFER output;
++    IMFMediaBuffer *buffer;
++    IMFSample *sample;
++    DWORD status;
++    HRESULT hr;
++
++    for (;;)
++    {
++        if (FAILED(hr = MFCreateMemoryBuffer( 768 * impl->audio_channels + 7, &buffer ))) return hr;
++        if (FAILED(hr = MFCreateSample( &sample )))
++        {
++            IMFMediaBuffer_Release( buffer );
++            return hr;
++        }
++        IMFSample_AddBuffer( sample, buffer );
++        IMFMediaBuffer_Release( buffer );
++        memset( &output, 0, sizeof(output) );
++        output.pSample = sample;
++        hr = IMFTransform_ProcessOutput( impl->audio_encoder, 0, 1, &output, &status );
++        if (output.pEvents) IMFCollection_Release( output.pEvents );
++        if (SUCCEEDED(hr)) hr = IMFStreamSink_ProcessSample( impl->audio_stream, sample );
++        IMFSample_Release( sample );
++        if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) return S_OK;
++        if (FAILED(hr))
++        {
++            WARN( "hr %#lx.\n", hr );
++            return hr;
++        }
++    }
++}
++
++static HRESULT encode_audio( struct recorder *impl, const INT16 *pcm, UINT32 frames )
++{
++    UINT32 size = frames * impl->audio_channels * 2;
++    IMFMediaBuffer *buffer;
++    IMFSample *sample;
++    BYTE *data;
++    HRESULT hr;
++
++    if (FAILED(hr = MFCreateMemoryBuffer( size, &buffer ))) return hr;
++    if (SUCCEEDED(hr = IMFMediaBuffer_Lock( buffer, &data, NULL, NULL )))
++    {
++        memcpy( data, pcm, size );
++        IMFMediaBuffer_Unlock( buffer );
++        IMFMediaBuffer_SetCurrentLength( buffer, size );
++    }
++    if (SUCCEEDED(hr) && SUCCEEDED(hr = MFCreateSample( &sample )))
++    {
++        IMFSample_AddBuffer( sample, buffer );
++        IMFSample_SetSampleTime( sample, impl->audio_samples * 10000000 / impl->audio_rate );
++        IMFSample_SetSampleDuration( sample, (LONGLONG)frames * 10000000 / impl->audio_rate );
++        impl->audio_samples += frames;
++        if (SUCCEEDED(hr = IMFTransform_ProcessInput( impl->audio_encoder, 0, sample, 0 ))) hr = write_audio_output( impl );
++        IMFSample_Release( sample );
++    }
++    IMFMediaBuffer_Release( buffer );
++    return hr;
++}
++
++/* the microphone's samples (any WASAPI mix format) as 16-bit PCM of the recording's channels */
++static void to_pcm16( const BYTE *src, const WAVEFORMATEX *format, BOOL is_float, UINT32 frames, INT16 *dst,
++                      UINT32 channels )
++{
++    UINT32 i, c, in_channels = format->nChannels, bits = format->wBitsPerSample;
++
++    for (i = 0; i < frames; i++, src += format->nBlockAlign)
++    {
++        for (c = 0; c < channels; c++)
++        {
++            UINT32 from = min( c, in_channels - 1 );   /* a mono microphone fills both channels */
++            int value;
++
++            if (is_float && bits == 32) value = (int)(max( -1.0f, min( 1.0f, ((const float *)src)[from] ) ) * 32767.0f);
++            else if (bits == 16) value = ((const INT16 *)src)[from];
++            else if (bits == 24) value = (INT16)(src[from * 3 + 1] | (src[from * 3 + 2] << 8));
++            else if (bits == 32) value = ((const INT32 *)src)[from] >> 16;
++            else value = (src[from] - 128) << 8;
++            dst[i * channels + c] = value;
++        }
++    }
++}
++
++static IMMDevice *open_microphone( const WCHAR *id )
++{
++    IMMDeviceEnumerator *enumerator;
++    IMMDevice *device = NULL;
++
++    if (FAILED(CoCreateInstance( &CLSID_MMDeviceEnumerator, NULL, CLSCTX_INPROC_SERVER, &IID_IMMDeviceEnumerator,
++                                 (void **)&enumerator ))) return NULL;
++    if (!id || FAILED(IMMDeviceEnumerator_GetDevice( enumerator, id, &device )))
++        IMMDeviceEnumerator_GetDefaultAudioEndpoint( enumerator, eCapture, eConsole, &device );
++    IMMDeviceEnumerator_Release( enumerator );
++    return device;
++}
++
++static DWORD WINAPI audio_thread( void *arg )
++{
++    struct recorder *impl = arg;
++    IAudioCaptureClient *capture = NULL;
++    IAudioClient *client = NULL;
++    WAVEFORMATEX *format = NULL;
++    IMMDevice *device;
++    HANDLE event = CreateEventW( NULL, FALSE, FALSE, NULL );
++    INT16 *pcm = NULL;
++    BOOL is_float, stop;
++    HRESULT hr;
++
++    SetThreadDescription( GetCurrentThread(), L"wine_media_capture_audio" );
++    CoInitializeEx( NULL, COINIT_MULTITHREADED );
++    if (!(device = open_microphone( impl->audio_device ))) hr = MF_E_NO_CAPTURE_DEVICES_AVAILABLE;
++    else if (SUCCEEDED(hr = IMMDevice_Activate( device, &rec_IID_IAudioClient, CLSCTX_INPROC_SERVER, NULL, (void **)&client )) &&
++             SUCCEEDED(hr = IAudioClient_GetMixFormat( client, &format )) &&
++             SUCCEEDED(hr = IAudioClient_Initialize( client, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
++                                                     2000000, 0, format, NULL )) &&
++             SUCCEEDED(hr = IAudioClient_SetEventHandle( client, event )))
++        hr = IAudioClient_GetService( client, &rec_IID_IAudioCaptureClient, (void **)&capture );
++    if (device) IMMDevice_Release( device );
++    if (SUCCEEDED(hr))
++    {
++        /* the AAC encoder takes 44.1 or 48 kHz, mono or stereo: the microphone's own when it can */
++        impl->audio_rate = format->nSamplesPerSec == 44100 ? 44100 : 48000;
++        impl->audio_channels = format->nChannels == 1 ? 1 : 2;
++        if (format->nSamplesPerSec != impl->audio_rate)
++        {
++            WARN( "microphone at %lu Hz, not recorded\n", format->nSamplesPerSec );
++            hr = MF_E_UNSUPPORTED_RATE;
++        }
++    }
++    is_float = format && (format->wFormatTag == WAVE_FORMAT_IEEE_FLOAT || (format->wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
++               IsEqualGUID( &((WAVEFORMATEXTENSIBLE *)format)->SubFormat, &MFAudioFormat_Float )));   /* the same GUID */
++    impl->audio_hr = hr;
++    SetEvent( impl->audio_ready );
++    /* recorder_start sets up the encoder and the sink, then lets the sound in */
++    WaitForSingleObject( impl->audio_go, INFINITE );
++    if (SUCCEEDED(hr) && impl->audio_stream) hr = IAudioClient_Start( client );
++    if (SUCCEEDED(hr) && impl->audio_stream)
++    {
++        TRACE( "recording sound: %lu Hz, %u channels (%u bits%s) to %u Hz, %u channels\n", format->nSamplesPerSec,
++               format->nChannels, format->wBitsPerSample, is_float ? " float" : "", impl->audio_rate, impl->audio_channels );
++        for (;;)
++        {
++            UINT32 frames, capacity = 0;
++            DWORD flags;
++            BYTE *data;
++
++            WaitForSingleObject( event, 100 );
++            EnterCriticalSection( &impl->cs );
++            stop = impl->stopping;
++            LeaveCriticalSection( &impl->cs );
++            if (stop) break;
++            while (SUCCEEDED(IAudioCaptureClient_GetNextPacketSize( capture, &frames )) && frames)
++            {
++                BOOL paused;
++
++                if (FAILED(IAudioCaptureClient_GetBuffer( capture, &data, &frames, &flags, NULL, NULL ))) break;
++                EnterCriticalSection( &impl->cs );
++                paused = impl->paused;
++                LeaveCriticalSection( &impl->cs );
++                if (!paused && frames)
++                {
++                    if (frames > capacity)
++                    {
++                        free( pcm );
++                        pcm = malloc( (capacity = frames) * impl->audio_channels * sizeof(*pcm) );
++                    }
++                    if (pcm)
++                    {
++                        if (flags & AUDCLNT_BUFFERFLAGS_SILENT) memset( pcm, 0, frames * impl->audio_channels * sizeof(*pcm) );
++                        else to_pcm16( data, format, is_float, frames, pcm, impl->audio_channels );
++                        encode_audio( impl, pcm, frames );
++                    }
++                }
++                IAudioCaptureClient_ReleaseBuffer( capture, frames );
++            }
++        }
++        IAudioClient_Stop( client );
++    }
++    free( pcm );
++    CoTaskMemFree( format );
++    if (capture) IAudioCaptureClient_Release( capture );
++    if (client) IAudioClient_Release( client );
++    CloseHandle( event );
++    CoUninitialize();
++    return 0;
+ }
+ 
+ static void recorder_free( struct recorder *impl )
+ {
+     if (impl->stream) IMFStreamSink_Release( impl->stream );
++    if (impl->audio_stream) IMFStreamSink_Release( impl->audio_stream );
++    if (impl->audio_encoder) IMFTransform_Release( impl->audio_encoder );
++    if (impl->audio_thread)
++    {
++        /* one that didn't start: let it go */
++        impl->stopping = TRUE;
++        SetEvent( impl->audio_go );
++        WaitForSingleObject( impl->audio_thread, INFINITE );
++        CloseHandle( impl->audio_thread );
++    }
++    if (impl->audio_ready) CloseHandle( impl->audio_ready );
++    if (impl->audio_go) CloseHandle( impl->audio_go );
++    free( impl->audio_device );
+     if (impl->sink)
+     {
+         IMFMediaSink_Shutdown( impl->sink );
+@@ -353,13 +634,14 @@
+     MFShutdown();
+ }
+ 
+-/* a recording of frames width x height (made even) to the MP4 file at path */
+-HRESULT recorder_start( const WCHAR *path, UINT32 width, UINT32 height, UINT32 fps, UINT32 bitrate,
+-                        struct recorder **out )
++/* a recording to the MP4 file at path: of frames width x height (made even) when video, of the microphone's sound
++ * (the default one when audio_device is NULL) when audio */
++HRESULT recorder_start( const WCHAR *path, BOOL video, UINT32 width, UINT32 height, UINT32 fps, UINT32 bitrate,
++                        BOOL audio, const WCHAR *audio_device, UINT32 audio_bitrate, struct recorder **out )
+ {
+-    IMFMediaType *type = NULL;
++    IMFMediaType *type = NULL, *audio_type = NULL;
+     struct recorder *impl;
+-    HRESULT hr;
++    HRESULT hr = S_OK;
+ 
+     if (FAILED(hr = MFStartup( MF_VERSION, MFSTARTUP_FULL ))) return hr;
+     if (!(impl = calloc( 1, sizeof(*impl) )))
+@@ -368,33 +650,63 @@
+         return E_OUTOFMEMORY;
+     }
+     impl->IMFAsyncCallback_iface.lpVtbl = &finalize_callback_vtbl;
++    impl->video = video;
+     impl->width = width & ~1;
+     impl->height = height & ~1;
+     impl->fps = fps ? fps : 30;
+     if (!bitrate) bitrate = max( 1000000, impl->width * impl->height * impl->fps / 5 );
++    /* the AAC encoder's rates: 96, 128, 160 or 192 kbit/s */
++    impl->audio_bitrate = audio_bitrate >= 176000 ? 192000 : audio_bitrate >= 144000 ? 160000 :
++                          audio_bitrate >= 112000 || !audio_bitrate ? 128000 : 96000;
+     InitializeCriticalSectionEx( &impl->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
+     impl->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": recorder.cs");
+     impl->wake = CreateEventW( NULL, FALSE, FALSE, NULL );
+     impl->finalized = CreateEventW( NULL, TRUE, FALSE, NULL );
+ 
+-    if (!(impl->nv12 = malloc( impl->width * impl->height * 3 / 2 ))) hr = E_OUTOFMEMORY;
+-    else if (SUCCEEDED(hr = create_encoder( impl, bitrate, &type )) &&
++    if (audio)
++    {
++        /* the microphone is opened first, so the encoder can take its rate and channels */
++        if (audio_device) impl->audio_device = wcsdup( audio_device );
++        impl->audio_ready = CreateEventW( NULL, FALSE, FALSE, NULL );
++        impl->audio_go = CreateEventW( NULL, FALSE, FALSE, NULL );
++        if (!(impl->audio_thread = CreateThread( NULL, 0, audio_thread, impl, 0, NULL ))) impl->audio_hr = E_FAIL;
++        else if (WaitForSingleObject( impl->audio_ready, 5000 )) impl->audio_hr = HRESULT_FROM_WIN32( ERROR_TIMEOUT );
++        if (SUCCEEDED(impl->audio_hr)) impl->audio_hr = create_audio_encoder( impl, &audio_type );
++        if (FAILED(impl->audio_hr))
++        {
++            WARN( "no sound in the recording: %#lx.\n", impl->audio_hr );
++            if (impl->audio_encoder) IMFTransform_Release( impl->audio_encoder );
++            impl->audio_encoder = NULL;
++            if (!video) hr = impl->audio_hr;
++        }
++    }
++
++    if (FAILED(hr)) ;
++    else if (video && !(impl->nv12 = malloc( impl->width * impl->height * 3 / 2 ))) hr = E_OUTOFMEMORY;
++    else if ((!video || SUCCEEDED(hr = create_encoder( impl, bitrate, &type ))) &&
+              SUCCEEDED(hr = MFCreateFile( MF_ACCESSMODE_WRITE, MF_OPENMODE_DELETE_IF_EXIST, MF_FILEFLAGS_NONE, path,
+                                           &impl->bytestream )))
+-        hr = create_sink( impl, type );
++        hr = create_sink( impl, type, audio_type );
+     if (type) IMFMediaType_Release( type );
+-    if (SUCCEEDED(hr) && !(impl->thread = CreateThread( NULL, 0, recorder_thread, impl, 0, NULL )))
++    if (audio_type) IMFMediaType_Release( audio_type );
++    if (SUCCEEDED(hr) && video && !(impl->thread = CreateThread( NULL, 0, recorder_thread, impl, 0, NULL )))
+         hr = HRESULT_FROM_WIN32( GetLastError() );
+     if (FAILED(hr))
+     {
+         ERR( "could not record to %s: %#lx.\n", debugstr_w(path), hr );
++        if (impl->audio_stream)
++        {
++            IMFStreamSink_Release( impl->audio_stream );
++            impl->audio_stream = NULL;
++        }
+         recorder_free( impl );
+         return hr;
+     }
+     QueryPerformanceFrequency( &impl->frequency );
+     QueryPerformanceCounter( &impl->start );
+-    TRACE( "recording %ux%u at %u fps, %u bit/s, to %s.\n", impl->width, impl->height, impl->fps, bitrate,
+-           debugstr_w(path) );
++    if (impl->audio_thread) SetEvent( impl->audio_go );   /* sound from now on (or the thread ends, without a stream) */
++    TRACE( "recording %s%ux%u at %u fps, %u bit/s, %s, to %s.\n", video ? "" : "no video, ", impl->width, impl->height,
++           impl->fps, bitrate, impl->audio_stream ? "with sound" : "no sound", debugstr_w(path) );
+     *out = impl;
+     return S_OK;
+ }
+@@ -422,12 +734,30 @@
+     impl->stopping = TRUE;
+     SetEvent( impl->wake );
+     LeaveCriticalSection( &impl->cs );
+-    WaitForSingleObject( impl->thread, INFINITE );
+-    CloseHandle( impl->thread );
++    if (impl->thread)
++    {
++        WaitForSingleObject( impl->thread, INFINITE );
++        CloseHandle( impl->thread );
++    }
++    if (impl->audio_thread)
++    {
++        WaitForSingleObject( impl->audio_thread, INFINITE );
++        CloseHandle( impl->audio_thread );
++        impl->audio_thread = NULL;
++    }
+ 
+-    IMFTransform_ProcessMessage( impl->encoder, MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0 );
+-    if (SUCCEEDED(hr = IMFTransform_ProcessMessage( impl->encoder, MFT_MESSAGE_COMMAND_DRAIN, 0 )))
+-        write_output( impl );
++    if (impl->encoder)
++    {
++        IMFTransform_ProcessMessage( impl->encoder, MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0 );
++        if (SUCCEEDED(hr = IMFTransform_ProcessMessage( impl->encoder, MFT_MESSAGE_COMMAND_DRAIN, 0 )))
++            write_output( impl );
++    }
++    if (impl->audio_stream)
++    {
++        IMFTransform_ProcessMessage( impl->audio_encoder, MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0 );
++        if (SUCCEEDED(IMFTransform_ProcessMessage( impl->audio_encoder, MFT_MESSAGE_COMMAND_DRAIN, 0 )))
++            write_audio_output( impl );
++    }
+     if (SUCCEEDED(hr = IMFMediaSink_QueryInterface( impl->sink, &IID_IMFFinalizableMediaSink, (void **)&finalizable )))
+     {
+         if (SUCCEEDED(hr = IMFFinalizableMediaSink_BeginFinalize( finalizable, &impl->IMFAsyncCallback_iface, NULL )))
+@@ -437,7 +767,7 @@
+         }
+         IMFFinalizableMediaSink_Release( finalizable );
+     }
+-    TRACE( "%I64u frames, hr %#lx.\n", impl->frames, hr );
++    TRACE( "%I64u frames, %I64u sound samples, hr %#lx.\n", impl->frames, impl->audio_samples, hr );
+     recorder_free( impl );
+     return hr;
+ }
+diff --git a/dlls/windows.media.devices/capture.c b/dlls/windows.media.devices/capture.c
+--- a/dlls/windows.media.devices/capture.c
++++ b/dlls/windows.media.devices/capture.c
+@@ -2291,17 +2291,26 @@
+ 
+ static HRESULT start_recording( struct media_capture *impl, IMediaEncodingProfile *profile, const WCHAR *path )
+ {
+-    UINT32 fps = 30, bitrate = 0, numerator = 0, denominator = 0;
++    UINT32 fps = 30, bitrate = 0, numerator = 0, denominator = 0, audio_bitrate = 0;
+     IVideoEncodingProperties *video = NULL;
+     IAudioEncodingProperties *audio = NULL;
++    BOOL started = FALSE, want_video, want_audio;
++    WCHAR microphone[128], *end;
+     struct recorder *recorder;
++    const WCHAR *id;
+     IMediaRatio *ratio;
+-    BOOL started = FALSE;
+     HRESULT hr;
+ 
+-    if (!impl->initialized || !impl->control) return HRESULT_FROM_WIN32( ERROR_INVALID_STATE );
++    if (!impl->initialized) return HRESULT_FROM_WIN32( ERROR_INVALID_STATE );
+     if (impl->recorder) return HRESULT_FROM_WIN32( ERROR_INVALID_STATE );
+-    if (profile && SUCCEEDED(IMediaEncodingProfile_get_Video( profile, &video )) && video)
++    /* video when the camera is open and the profile has some (or no profile), sound when there's a microphone and the
++     * profile has some */
++    want_video = impl->control && impl->mode != StreamingCaptureMode_Audio;
++    want_audio = impl->mode != StreamingCaptureMode_Video && !WindowsIsStringEmpty( impl->audio_device_id );
++    if (profile && SUCCEEDED(IMediaEncodingProfile_get_Video( profile, &video )) && !video) want_video = FALSE;
++    if (profile && SUCCEEDED(IMediaEncodingProfile_get_Audio( profile, &audio )) && !audio) want_audio = FALSE;
++    if (!want_video && !want_audio) return HRESULT_FROM_WIN32( ERROR_INVALID_STATE );
++    if (video)
+     {
+         IVideoEncodingProperties_get_Bitrate( video, &bitrate );
+         if (SUCCEEDED(IVideoEncodingProperties_get_FrameRate( video, &ratio )) && ratio)
+@@ -2313,18 +2322,26 @@
+         }
+         IVideoEncodingProperties_Release( video );
+     }
+-    if (profile && SUCCEEDED(IMediaEncodingProfile_get_Audio( profile, &audio )) && audio)
++    if (audio)
+     {
+-        FIXME( "no sound in the recording.\n" );
++        IAudioEncodingProperties_get_Bitrate( audio, &audio_bitrate );
+         IAudioEncodingProperties_Release( audio );
+     }
++    /* the microphone's MMDevice id, from its interface path (\\?\SWD#MMDEVAPI#<id>#{interface}) */
++    microphone[0] = 0;
++    if (want_audio && (id = wcsstr( WindowsGetStringRawBuffer( impl->audio_device_id, NULL ), L"MMDEVAPI#" )))
++    {
++        lstrcpynW( microphone, id + 9, ARRAY_SIZE(microphone) );
++        if ((end = wcschr( microphone, '#' ))) *end = 0;
++    }
+     /* the camera's own size: the frames aren't scaled */
+-    if (!impl->previewing && !impl->streaming)
++    if (want_video && !impl->previewing && !impl->streaming)
+     {
+         if (FAILED(hr = run_camera( impl ))) return hr;
+         started = TRUE;
+     }
+-    if (FAILED(hr = recorder_start( path, impl->width, impl->height, fps, bitrate, &recorder )))
++    if (FAILED(hr = recorder_start( path, want_video, impl->width, impl->height, fps, bitrate, want_audio,
++                                    microphone[0] ? microphone : NULL, audio_bitrate, &recorder )))
+     {
+         if (started) IMediaControl_Stop( impl->control );
+         return hr;
+diff --git a/dlls/windows.media.devices/capture_private.h b/dlls/windows.media.devices/capture_private.h
+--- a/dlls/windows.media.devices/capture_private.h
++++ b/dlls/windows.media.devices/capture_private.h
+@@ -121,8 +121,8 @@
+ extern HRESULT photo_to_file( IMediaCapture *capture, IImageEncodingProperties *type, IStorageFile *file,
+                               IAsyncAction **value );
+ struct recorder;
+-extern HRESULT recorder_start( const WCHAR *path, UINT32 width, UINT32 height, UINT32 fps, UINT32 bitrate,
+-                               struct recorder **out );
++extern HRESULT recorder_start( const WCHAR *path, BOOL video, UINT32 width, UINT32 height, UINT32 fps, UINT32 bitrate,
++                               BOOL audio, const WCHAR *audio_device, UINT32 audio_bitrate, struct recorder **out );
+ extern void recorder_frame( struct recorder *recorder, const BYTE *bgra, UINT32 frame_width );
+ extern void recorder_pause( struct recorder *recorder, BOOL pause );
+ extern LONGLONG recorder_duration( struct recorder *recorder );
