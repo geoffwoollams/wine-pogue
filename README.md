@@ -28,7 +28,7 @@ UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplica
 - motion sensors from a game controller: a Nintendo Switch Pro Controller or Joy-Con (USB or Bluetooth), a Sony DualSense or DualShock 4 (USB or Bluetooth; the Sony ones are written from the reports' documented layout and not yet tested on hardware) back `Windows.Devices.Sensors` (`Accelerometer`, `Gyrometer`, `Inclinometer`, `OrientationSensor`, `SimpleOrientationSensor`), so games that steer by tilt (Asphalt 7) can be played by tilting the controller; without one a PC has no sensors, as before. `WINE_UWP_IMU_AXES="x,y,z"` (in an app's `.env` file) chooses which controller axis is which of the game's (`"-y,x,z"`: a minus flips one); `WINE_UWP_IMU_FAKE=1` is a synthetic sensor for testing
 - a DXVK `dxgi.dll` with `CreateSwapChainForCoreWindow`, so D3D12 apps (through vkd3d-proton) and D3D11 apps (through DXVK's `d3d11.dll`) can draw into the CoreWindow
 
-<p align="center"><img src=".github/winrt-methods.svg" width="800" alt="19,073 of 33,757 Windows Runtime methods implemented (56.5%), by Wine DLL, written in Wine's C, no Microsoft DLLs"></p>
+<p align="center"><img src=".github/winrt-methods.svg" width="800" alt="19,073 of 33,757 Windows Runtime methods implemented (56.5%), by Wine DLL, written in Wine's C"></p>
 
 **Tested apps:**
 

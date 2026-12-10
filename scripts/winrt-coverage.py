@@ -300,7 +300,7 @@ def write_svg(path, done, total, dlls):
     </g>
     {grid}
     <rect x="{x0}" y="196" width="{x1 - x0}" height="1" fill="#ffffff" fill-opacity=".08"/>
-    <text x="{x0}" y="{H - 22}" font-size="14" fill="#94a3b8"><tspan fill="#e2e8f0" font-weight="700">+ {len(rest)} more DLLs</tspan> &#183; written in Wine&#8217;s C &#183; <tspan fill="#e2e8f0" font-weight="700">no Microsoft DLLs</tspan></text>
+    <text x="{x0}" y="{H - 22}" font-size="14" fill="#94a3b8"><tspan fill="#e2e8f0" font-weight="700">+ {len(rest)} more DLLs</tspan> &#183; written in Wine&#8217;s C</text>
   </g>
 </svg>
 '''
