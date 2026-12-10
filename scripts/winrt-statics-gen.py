@@ -40,6 +40,19 @@ ANSWERS = {
     ('Windows.Gaming.Preview.GamesEnumeration.GameList', 'MergeEntriesAsync'): '    return game_list_merge( p_left, p_right, result );\n',
     ('Windows.Gaming.Preview.GamesEnumeration.GameList', 'UnmergeEntryAsync'): '    return game_list_unmerge( p_mergedEntry, result );\n',
     ('Windows.Gaming.Preview.GamesEnumeration.GameModeUserConfiguration', 'GetDefault'): '    return game_mode_user_configuration( result );\n',
+    # no arcade or flight sticks among the controllers (store.c)
+    ('Windows.Gaming.Input.ArcadeStick', 'get_ArcadeSticks'): '    return gaming_stick_list( 0, result );\n',
+    ('Windows.Gaming.Input.FlightStick', 'get_FlightSticks'): '    return gaming_stick_list( 1, result );\n',
+    ('Windows.Gaming.Input.ArcadeStick', 'FromGameController'): '    *result = NULL;\n    return S_OK;\n',
+    ('Windows.Gaming.Input.FlightStick', 'FromGameController'): '    *result = NULL;\n    return S_OK;\n',
+    # the aggregate battery (power_formats.c)
+    ('Windows.Devices.Power.Battery', 'get_AggregateBattery'): '    return battery_aggregate( result );\n',
+    ('Windows.Devices.Power.Battery', 'FromIdAsync'): '    return battery_from_id( p_deviceId, result );\n',
+    ('Windows.Devices.Power.Battery', 'GetDeviceSelector'): '    return battery_device_selector( result );\n',
+    # what the firmware and OEM information say (client_device_information.c)
+    ('Windows.ApplicationModel.Store.Preview.StoreConfiguration', 'get_HardwareManufacturerInfo'): '    return machine_info( 0, result );\n',
+    ('Windows.System.Profile.SystemManufacturers.SystemSupportInfo', 'get_OemSupportInfo'): '    return machine_info( 1, result );\n',
+    ('Windows.System.Profile.SystemManufacturers.SystemSupportInfo', 'get_LocalDeviceInfo'): '    return machine_info( 2, result );\n',
     # the groups of property names (data_paths.c)
     ('Windows.Storage.SystemProperties', 'get_Audio'): '    return system_property_group( 0, result );\n',
     ('Windows.Storage.SystemProperties', 'get_GPS'): '    return system_property_group( 1, result );\n',
@@ -270,6 +283,11 @@ extern HRESULT game_list_find_all( HSTRING family, IInspectable **operation );  
 extern HRESULT game_list_merge( IInspectable *left, IInspectable *right, IInspectable **operation );
 extern HRESULT game_list_unmerge( IInspectable *entry, IInspectable **operation );
 extern HRESULT game_mode_user_configuration( IInspectable **out );
+extern HRESULT gaming_stick_list( UINT kind, IInspectable **result );
+extern HRESULT battery_aggregate( IInspectable **out );   /* power_formats.c */
+extern HRESULT battery_from_id( HSTRING id, IInspectable **operation );
+extern HRESULT battery_device_selector( HSTRING *out );
+extern HRESULT machine_info( UINT index, IInspectable **out );   /* client_device_information.c */
 
 #include "wine/debug.h"
 
