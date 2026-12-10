@@ -30,6 +30,10 @@ MAX_OTHER = 6   # methods besides properties and events a class may have, as stu
 # methods given a body elsewhere in twinapi.appcore, by generated function name
 _BD = 'gen_Windows_Networking_BackgroundTransfer_BackgroundDownloader_'
 BODIES = {
+    'gen_Windows_ApplicationModel_UserActivities_UserActivity_IUserActivity_SaveAsync':
+        '    return user_activity_save( iface, result );\n',
+    'gen_Windows_ApplicationModel_UserActivities_UserActivity_IUserActivity_CreateSession':
+        '    return user_activity_create_session( iface, result );\n',
     _BD + 'IBackgroundDownloader_CreateDownload': '    return background_download_create( p_uri, p_resultFile, result );\n',
     _BD + 'IBackgroundDownloaderStaticMethods_GetCurrentDownloadsAsync': '    return background_current_downloads( result );\n',
     _BD + 'IBackgroundDownloaderStaticMethods_GetCurrentDownloadsForGroupAsync': '    return background_current_downloads( result );\n',
@@ -122,6 +126,8 @@ DEFAULTS = {
         'DetectionMode': '2'},
     'Windows.Services.Store.StorePackageInstallOptions': {'AllowForcedAppRestart': 'TRUE'},
     'Windows.UI.Shell.WindowTab': {'Group': 'Windows.UI.Shell.WindowTabGroup'},
+    'Windows.ApplicationModel.UserActivities.UserActivity': {
+        'VisualElements': 'Windows.ApplicationModel.UserActivities.UserActivityVisualElements'},
     'Windows.Data.Pdf.PdfPageRenderOptions': {
         'BackgroundColor': '{ 255, 255, 255, 255 }',
         'IsIgnoringHighContrast': 'TRUE',
@@ -166,7 +172,8 @@ INTERNAL = {'Windows.Media.Capture.CameraCaptureUIPhotoCaptureSettings',
             'Windows.Media.Devices.Core.FrameExposureControl', 'Windows.Media.Devices.Core.FrameExposureCompensationControl',
             'Windows.Media.Devices.Core.FrameIsoSpeedControl', 'Windows.Media.Devices.Core.FrameFocusControl',
             'Windows.Media.Devices.Core.FrameFlashControl',
-            'Windows.Media.Casting.CastingDevicePickerFilter', 'Windows.Devices.Enumeration.DevicePickerAppearance'}
+            'Windows.Media.Casting.CastingDevicePickerFilter', 'Windows.Devices.Enumeration.DevicePickerAppearance',
+            'Windows.ApplicationModel.UserActivities.UserActivityVisualElements'}
 
 # interfaces a class lists that its objects leave out (Windows' DnssdRegistrationResult doesn't answer IStringable)
 DROP_IFACES = {
@@ -560,6 +567,8 @@ extern HRESULT background_download_create( IInspectable *uri, IInspectable *file
 extern HRESULT background_current_downloads( IInspectable **result );
 extern HRESULT secondary_tiles_none( IInspectable **result );   /* launcher.c */
 extern HRESULT camera_capture_file( void *iface, INT32 mode, IInspectable **result );   /* camera_capture_ui.c */
+extern HRESULT user_activity_save( void *iface, IInspectable **result );   /* user_activity.c */
+extern HRESULT user_activity_create_session( void *iface, IInspectable **result );
 extern HRESULT core_window_dialog_show( HSTRING title, IInspectable *commands, UINT32 default_index, UINT32 cancel_index,
                                         IInspectable **result );   /* message_dialog.c */
 struct vector_iids { const GUID *iterable, *iterator, *vector, *view; };
