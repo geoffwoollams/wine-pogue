@@ -318,9 +318,9 @@ Apps from that era often ship **managed WinRT components** (NotificationsExtensi
 
 Packages whose only device family is `Windows.Mobile` install and run when they carry x86, x64 or neutral (.NET IL) code; the framework packages they name for phones (`Microsoft.VCLibs.140.00.Phone` ...) are matched with the desktop ones. Packages and bundles with ARM code only can't run, since wine-pogue has no ARM translation, and `uwptool.py` and Pogue say so when you add one. These apps, and Windows Phone 8.1 apps, run in **phone mode** (Pogue's "Phone window" option, or `WINE_UWP_PHONE=1` for any app):
 
-- a portrait 9:16 window, or 16:9 for a game that only plays sideways, as tall as fits your screen; the window remembers where you leave it;
+- a portrait 9:16 window, or 16:9 for a game that only plays sideways (from its manifest, or when it sets `DisplayInformation.AutoRotationPreferences` while running, which turns the window), as tall as fits your screen; the window remembers where you leave it;
 - the title bar is the phone's status bar: signal, battery (your computer's), the clock, and what the app shows there (`StatusBar` colours, opacity, text and progress indicator); it stays above the app, since a phone has no title bar to extend into. The window's minimise, full screen and close buttons stay at its right;
-- `AnalyticsInfo` reports the `Windows.Mobile` device family, and `ApiInformation` finds the `Windows.Phone` types and the phone contracts, so apps take their phone paths; on a desktop they find neither, as on Windows;
+- `AnalyticsInfo` (and, for native code, `RtlGetDeviceFamilyInfoEnum`) reports the `Windows.Mobile` device family, and `ApiInformation` finds the `Windows.Phone` types and the phone contracts, so apps take their phone paths; on a desktop they find neither, as on Windows;
 - the hardware buttons: back is Esc, Backspace or the controller's B (`BackRequested` and `HardwareButtons.BackPressed`); the camera button is F9, or the controller's right trigger, half pulled to focus and fully to take the picture;
 - the phone's package details (`IPackageWithMetadata`: install date, product id, author) and toasts for secondary tiles.
 
