@@ -1298,34 +1298,114 @@ static int vfp( struct exec *e, unsigned h1, unsigned h2 )  /* 1110 11xx, coproc
     }
 }
 
-/* Advanced SIMD element or structure load/store: VLD1/VST1 of 1-4 whole registers (what memcpy and memset use);
- * the interleaving forms (VLD2-4) and single lanes are not here yet */
+/* Advanced SIMD element or structure loads and stores: VLD1-4/VST1-4 of whole registers (n-element structures
+ * spread over n registers), of one lane, and VLD1-4 to all lanes */
 static int neon_ldst( struct exec *e, unsigned h1, unsigned h2 )
 {
     struct arm_cpu *c = e->cpu;
     unsigned a = (h1 >> 7) & 1, l = (h1 >> 5) & 1, rn = h1 & 15, rm = h2 & 15;
-    unsigned d = ((h1 >> 6) & 1) << 4 | (h2 >> 12), type = (h2 >> 8) & 15, align = (h2 >> 4) & 3, regs, i;
-    uint32_t addr = c->r[rn];
+    unsigned d = ((h1 >> 6) & 1) << 4 | (h2 >> 12), type = (h2 >> 8) & 15, n, regs = 1, inc = 1, es, align = 0;
+    unsigned i, j, r, k = 0;
+    uint32_t addr = c->r[rn], total;
+    uint8_t *reg;
 
-    if (a) return udf( e, (h1 << 16) | h2 );
-    switch (type)
+    if (rn == 15) goto undefined;
+    if (!a)   /* multiple structures */
     {
-    case 7: regs = 1; if (align & 2) return udf( e, (h1 << 16) | h2 ); break;
-    case 10: regs = 2; if (align == 3) return udf( e, (h1 << 16) | h2 ); break;
-    case 6: regs = 3; if (align & 2) return udf( e, (h1 << 16) | h2 ); break;
-    case 2: regs = 4; break;
-    default: return udf( e, (h1 << 16) | h2 );
+        unsigned size = (h2 >> 6) & 3, al = (h2 >> 4) & 3;
+        es = 1u << size;
+        switch (type)
+        {
+        case 7: n = 1; regs = 1; if (al & 2) goto undefined; break;
+        case 10: n = 1; regs = 2; if (al == 3) goto undefined; break;
+        case 6: n = 1; regs = 3; if (al & 2) goto undefined; break;
+        case 2: n = 1; regs = 4; break;
+        case 8: case 9: n = 2; inc = type - 7; if (al == 3 || size == 3) goto undefined; break;
+        case 3: n = 2; regs = 2; inc = 2; if (size == 3) goto undefined; break;
+        case 4: case 5: n = 3; inc = type - 3; if (size == 3 || (al & 2)) goto undefined; break;
+        case 0: case 1: n = 4; inc = type + 1; if (size == 3) goto undefined; break;
+        default: goto undefined;
+        }
+        if (d + (n - 1) * inc + regs > 32) goto undefined;
+        if (al && (addr & ((4u << al) - 1))) goto undefined;   /* alignment fault */
+        for (r = 0; r < regs; r++)
+            for (i = 0; i < 8 / es; i++)
+                for (j = 0; j < n; j++, k += es)
+                {
+                    reg = (uint8_t *)&c->vfp.d[d + r + j * inc] + i * es;
+                    if (l) memcpy( reg, (void *)(uintptr_t)(addr + k), es );
+                    else memcpy( (void *)(uintptr_t)(addr + k), reg, es );
+                }
+        total = k;
     }
-    if (rn == 15 || d + regs > 32) return udf( e, (h1 << 16) | h2 );
-    if (align && (addr & ((4u << align) - 1))) return udf( e, (h1 << 16) | h2 );   /* alignment fault */
-    for (i = 0; i < regs; i++)
+    else if (((h2 >> 10) & 3) == 3)   /* one structure to all lanes */
     {
-        if (l) memcpy( &c->vfp.d[d + i], (void *)(uintptr_t)(addr + 8 * i), 8 );
-        else memcpy( (void *)(uintptr_t)(addr + 8 * i), &c->vfp.d[d + i], 8 );
+        unsigned sz = (h2 >> 6) & 3, t = (h2 >> 5) & 1, aa = (h2 >> 4) & 1;
+        n = ((h2 >> 8) & 3) + 1;
+        if (!l) goto undefined;
+        if (sz == 3) { if (n != 4 || !aa) goto undefined; es = 4; }
+        else es = 1u << sz;
+        if (n == 1) { regs = t + 1; if (aa && !sz) goto undefined; }
+        else inc = t + 1;
+        if (aa)
+        {
+            if (n == 3) goto undefined;
+            align = n == 1 ? es : n == 2 ? 2 * es : sz == 3 ? 16 : sz == 2 ? 8 : 4 * es;
+        }
+        if (d + (n - 1) * inc + regs > 32) goto undefined;
+        if (align && (addr & (align - 1))) goto undefined;
+        for (j = 0; j < n; j++)
+        {
+            uint8_t v[4];
+            memcpy( v, (void *)(uintptr_t)(addr + j * es), es );
+            for (r = 0; r < regs; r++)
+                for (i = 0; i < 8 / es; i++) memcpy( (uint8_t *)&c->vfp.d[d + r + j * inc] + i * es, v, es );
+        }
+        total = n * es;
     }
-    if (rm == 13) c->r[rn] = addr + 8 * regs;
+    else   /* one lane */
+    {
+        unsigned size = (h2 >> 10) & 3, ia = (h2 >> 4) & 15, index;
+        n = ((h2 >> 8) & 3) + 1;
+        es = 1u << size;
+        index = ia >> (size + 1);
+        switch (size)
+        {
+        case 0:
+            if ((n == 1 || n == 3) && (ia & 1)) goto undefined;
+            if (ia & 1) align = n == 2 ? 2 : 4;
+            break;
+        case 1:
+            if (n == 1 && (ia & 2)) goto undefined;
+            if (n == 3 && (ia & 1)) goto undefined;
+            if (n > 1 && (ia & 2)) inc = 2;
+            if (ia & 1) align = n == 1 ? 2 : n == 2 ? 4 : 8;
+            break;
+        default:
+            if (n == 1 && ((ia & 4) || ((ia & 3) && (ia & 3) != 3))) goto undefined;
+            if (n == 2 && (ia & 2)) goto undefined;
+            if (n == 3 && (ia & 3)) goto undefined;
+            if (n == 4 && (ia & 3) == 3) goto undefined;
+            if (n > 1 && (ia & 4)) inc = 2;
+            if (ia & 3) align = n == 1 ? 4 : n == 2 ? 8 : 4u << (ia & 3);
+            break;
+        }
+        if (d + (n - 1) * inc >= 32) goto undefined;
+        if (align && (addr & (align - 1))) goto undefined;
+        for (j = 0; j < n; j++)
+        {
+            reg = (uint8_t *)&c->vfp.d[d + j * inc] + index * es;
+            if (l) memcpy( reg, (void *)(uintptr_t)(addr + j * es), es );
+            else memcpy( (void *)(uintptr_t)(addr + j * es), reg, es );
+        }
+        total = n * es;
+    }
+    if (rm == 13) c->r[rn] = addr + total;
     else if (rm != 15) c->r[rn] = addr + c->r[rm];
     return 1;
+
+undefined:
+    return udf( e, (h1 << 16) | h2 );
 }
 
 /* ------------------------------------------------------------------ Advanced SIMD (NEON) data processing */
@@ -1408,6 +1488,53 @@ static uint32_t nstep( uint32_t a, uint32_t b, int rsqrt )  /* VRECPS: 2 - a*b; 
     return rsqrt ? nres( (3.0 - (double)nf( p )) / 2 ) : nres( 2.0 - (double)nf( p ) );
 }
 
+/* VRECPE and VRSQRTE: the architecture's estimates, from 9 bits of the operand scaled into [0.5, 1) or [0.25, 1);
+ * the 52-bit fraction of the estimate, which is in [1, 2) */
+static uint64_t recip_estimate( double a )
+{
+    int q = (int)(a * 512.0), s = (int)(256.0 * (1.0 / ((q + 0.5) / 512.0)) + 0.5);
+    double r = s / 256.0;
+    uint64_t b;
+    memcpy( &b, &r, 8 );
+    return b & ((1ull << 52) - 1);
+}
+
+static uint64_t rsqrt_estimate( double a )
+{
+    int q, s;
+    double r;
+    uint64_t b;
+    if (a < 0.5) { q = (int)(a * 512.0); r = 1.0 / __builtin_sqrt( (q + 0.5) / 512.0 ); }
+    else { q = (int)(a * 256.0); r = 1.0 / __builtin_sqrt( (q + 0.5) / 256.0 ); }
+    s = (int)(256.0 * r + 0.5);
+    r = s / 256.0;
+    memcpy( &b, &r, 8 );
+    return b & ((1ull << 52) - 1);
+}
+
+static uint32_t neon_estimate( uint32_t x, int is_float, int rsqrt )
+{
+    uint32_t sign = x & 0x80000000, exp;
+    if (!is_float)
+    {
+        if (rsqrt ? !(x >> 30) : !(x >> 31)) return 0xffffffff;
+        if (rsqrt) return 0x80000000 | (uint32_t)(rsqrt_estimate( (x >> 31 ? 0.5 : 0.25) + (x & (x >> 31 ? 0x7fffffff : 0x3fffffff)) / 4294967296.0 ) >> 21);
+        return 0x80000000 | (uint32_t)(recip_estimate( 0.5 + (x & 0x7fffffff) / 4294967296.0 ) >> 21);
+    }
+    x = nftz( x );
+    exp = (x >> 23) & 0xff;
+    if (exp == 0xff && (x & 0x7fffff)) return 0x7fc00000;
+    if (!(x & 0x7fffffff)) return sign | 0x7f800000;
+    if (rsqrt)
+    {
+        if (sign) return 0x7fc00000;
+        if (exp == 0xff) return 0;
+        return ((380 - exp) / 2) << 23 | (uint32_t)(rsqrt_estimate( (exp & 1 ? 0.25 : 0.5) + (x & 0x7fffff) / (exp & 1 ? 33554432.0 : 16777216.0) ) >> 29);
+    }
+    if (exp >= 253) return sign;
+    return sign | (253 - exp) << 23 | (uint32_t)(recip_estimate( 0.5 + (x & 0x7fffff) / 16777216.0 ) >> 29);
+}
+
 #define VD(a) ((((a) >> 22) & 1) << 4 | (((a) >> 12) & 15))
 #define VN(a) ((((a) >> 7) & 1) << 4 | (((a) >> 16) & 15))
 #define VM(a) ((((a) >> 5) & 1) << 4 | ((a) & 15))
@@ -1475,6 +1602,38 @@ static uint64_t shift_reg( struct arm_cpu *c, uint64_t x, int8_t shift, unsigned
     return (uint64_t)(v >> s) & emask( es );
 }
 
+/* saturating shift by a signed amount (VQSHL, VQRSHL, VQSHLU): v is the extended operand, the result saturates
+ * to the destination's signedness */
+static uint64_t qshift( struct arm_cpu *c, __int128 v, int s, unsigned es, int dst_unsigned, int round )
+{
+    if (s >= 64) v = v > 0 ? (__int128)1 << 100 : v < 0 ? -((__int128)1 << 100) : 0;   /* saturates unless 0 */
+    else if (s >= 0) v = v << s;
+    else
+    {
+        s = -s > 100 ? 100 : -s;
+        if (round) v += (__int128)1 << (s - 1);
+        v >>= s;
+    }
+    return dst_unsigned ? sat_unsigned( c, v, es ) : sat_signed( c, v, es );
+}
+
+/* VQDMULH, VQRDMULH: the high half of twice the product, saturated */
+static uint64_t qdmulh( struct arm_cpu *c, uint64_t x, uint64_t y, unsigned es, int round )
+{
+    __int128 p = 2 * (__int128)sxt( x, es ) * sxt( y, es );
+    if (round) p += (__int128)1 << (8 * es - 1);
+    return sat_signed( c, p >> (8 * es), es );
+}
+
+/* VQDMULL, VQDMLAL, VQDMLSL: twice the product, saturated to the double width, then accumulated with saturation */
+static uint64_t qdmlal( struct arm_cpu *c, uint64_t acc, uint64_t x, uint64_t y, unsigned es, int op )
+{
+    int64_t p = sxt( sat_signed( c, 2 * (__int128)sxt( x, es ) * sxt( y, es ), 2 * es ), 2 * es );
+    __int128 z = sxt( acc, 2 * es );
+    if (op == 0) return (uint64_t)p & emask( 2 * es );
+    return sat_signed( c, op > 0 ? z + p : z - p, 2 * es );
+}
+
 static uint8_t pmul8( uint8_t x, uint8_t y )
 {
     uint8_t r = 0;
@@ -1519,9 +1678,9 @@ static int neon_3same( struct arm_cpu *c, uint32_t a )
     if ((opc == 10 || (opc == 11 && b4)) && q) return 0;   /* pairwise: doubleword only */
     count = 8 * (q + 1) / es;
     r = vd;
-    if (opc == 10 || opc == 11)
+    if (opc == 10 || (opc == 11 && b4))
     {
-        if (opc == 11 && (!b4 || u)) return 0;   /* VQDMULH, VQRDMULH not yet */
+        if (opc == 11 && u) return 0;
         for (i = 0; i < count; i++)
         {
             const vec *src = i < count / 2 ? &vn : &vm;
@@ -1559,7 +1718,12 @@ static int neon_3same( struct arm_cpu *c, uint32_t a )
         case 19:                                                           /* VMUL, VMUL.P8 */
             if (u && size) return 0;
             v = u ? pmul8( xr, yr ) : xr * yr; break;
-        default: return 0;   /* VQSHL, VQRSHL (register) not yet */
+        case 9: v = qshift( c, y, (int8_t)xr, es, u, 0 ); break;          /* VQSHL (register) */
+        case 11: v = qshift( c, y, (int8_t)xr, es, u, 1 ); break;         /* VQRSHL */
+        case 22:                                                           /* VQDMULH, VQRDMULH */
+            if (size == 0) return 0;
+            v = qdmulh( c, xr, yr, es, u ); break;
+        default: return 0;
         }
         eset( &r, i, es, v & emask( es ) );
     }
@@ -1614,18 +1778,48 @@ static int neon_shift( struct arm_cpu *c, uint32_t a )
     else if (imm6 & 32) { es = 4; right = 64 - imm6; left = imm6 - 32; }
     else if (imm6 & 16) { es = 2; right = 32 - imm6; left = imm6 - 16; }
     else { es = 1; right = 16 - imm6; left = imm6 - 8; }
+    if (opc == 9)   /* VQSHRN, VQRSHRN */
+    {
+        if (l || (m & 1)) return 0;
+        vload( c, &vm, m, 2 );
+        for (i = 0; i < 8 / es; i++)
+        {
+            __int128 x = ext( eget( &vm, i, 2 * es ), 2 * es, u );
+            if (q) x += (__int128)1 << (right - 1);
+            x >>= right;
+            eset( &r, i, es, u ? sat_unsigned( c, x, es ) : sat_signed( c, x, es ) );
+        }
+        vstore( c, &r, d, 1 );
+        return 1;
+    }
+    if (opc >= 14)   /* VCVT between single precision and 32-bit fixed point: 64 - imm6 fraction bits */
+    {
+        double scale;
+        if (l || !(imm6 & 32) || (q && ((d | m) & 1))) return 0;
+        scale = __builtin_ldexp( 1.0, 64 - imm6 );
+        vload( c, &vm, m, q + 1 );
+        for (i = 0; i < 2 * (q + 1); i++)
+        {
+            uint32_t x = eget( &vm, i, 4 );
+            eset( &r, i, 4, opc == 14 ? nres( (u ? (double)x : (double)(int32_t)x) / scale )
+                                       : fp_to_int( c, (double)nf( x ) * scale, !u, 1 ) );
+        }
+        vstore( c, &r, d, q + 1 );
+        return 1;
+    }
     if (opc == 8 || opc == 10)   /* narrowing and lengthening: no Q bit */
     {
         if (l) return 0;
-        if (opc == 8)   /* VSHRN, VRSHRN: Vd = Vm (twice as wide) shifted right */
+        if (opc == 8)   /* VSHRN, VRSHRN, VQSHRUN, VQRSHRUN: Vd = Vm (twice as wide) shifted right */
         {
-            if (u || (m & 1)) return 0;   /* VQSHRUN, VQRSHRUN not yet */
+            if (m & 1) return 0;
             vload( c, &vm, m, 2 );
             for (i = 0; i < 8 / es; i++)
             {
-                unsigned __int128 x = eget( &vm, i, 2 * es );
-                if (q) x += (unsigned __int128)1 << (right - 1);
-                eset( &r, i, es, (uint64_t)(x >> right) & emask( es ) );
+                __int128 x = ext( eget( &vm, i, 2 * es ), 2 * es, !u );
+                if (q) x += (__int128)1 << (right - 1);
+                x >>= right;
+                eset( &r, i, es, u ? sat_unsigned( c, x, es ) : (uint64_t)x & emask( es ) );
             }
             vstore( c, &r, d, 1 );
             return 1;
@@ -1661,7 +1855,12 @@ static int neon_shift( struct arm_cpu *c, uint32_t a )
         case 5:   /* VSHL, VSLI */
             v = u ? (zr & ~lsl64( mask, left )) | lsl64( xr, left ) : lsl64( xr, left );
             break;
-        default: return 0;   /* VQSHL, VQSHLU (immediate), VCVT fixed point: not yet */
+        case 6:   /* VQSHLU: signed to unsigned */
+            if (!u) return 0;
+            v = qshift( c, sxt( xr, es ), left, es, 1, 0 ); break;
+        case 7:   /* VQSHL (immediate) */
+            v = qshift( c, x, left, es, u, 0 ); break;
+        default: return 0;
         }
         eset( &r, i, es, v & mask );
     }
@@ -1718,7 +1917,10 @@ static int neon_3diff( struct arm_cpu *c, uint32_t a )
             v = p;
             break;
         }
-        default: return 0;   /* VQDMLAL, VQDMLSL, VQDMULL not yet */
+        case 9: case 11: case 13:                                       /* VQDMLAL, VQDMLSL, VQDMULL */
+            if (u || !size) return 0;
+            v = qdmlal( c, (uint64_t)z, (uint64_t)x, (uint64_t)y, es, opc == 9 ? 1 : opc == 11 ? -1 : 0 ); break;
+        default: return 0;
         }
         eset( &r, i, 2 * es, v & emask( 2 * es ) );
     }
@@ -1730,12 +1932,13 @@ static int neon_scalar( struct arm_cpu *c, uint32_t a )
 {
     unsigned qu = (a >> 24) & 1, size = (a >> 20) & 3, opc = (a >> 8) & 15, d = VD( a ), n = VN( a );
     unsigned es = 1u << size, vm, index, i, count;
-    int is_float = opc == 1 || opc == 5 || opc == 9, is_long = opc == 2 || opc == 6 || opc == 10;
+    int is_float = opc == 1 || opc == 5 || opc == 9, is_long = opc == 2 || opc == 3 || opc == 6 || opc == 7 || opc == 10 || opc == 11;
     uint64_t s;
     vec vn, vd, tmp, r;
 
     if (size == 0 || (is_float && size != 2)) return 0;
-    if (!is_float && !is_long && opc != 0 && opc != 4 && opc != 8) return 0;   /* the saturating doubling ones */
+    if (!is_float && !is_long && opc != 0 && opc != 4 && opc != 8 && opc != 12 && opc != 13) return 0;
+    if (is_long && (opc & 1) && qu) return 0;   /* VQDMLAL, VQDMLSL, VQDMULL are signed only */
     if (size == 1) { vm = a & 7; index = ((a >> 5) & 1) << 1 | ((a >> 3) & 1); }
     else { vm = a & 15; index = (a >> 5) & 1; }
     vload( c, &tmp, vm, 1 );
@@ -1749,6 +1952,7 @@ static int neon_scalar( struct arm_cpu *c, uint32_t a )
         {
             __int128 p = ext( eget( &vn, i, es ), es, qu ) * ext( s, es, qu ), z = eget( &vd, i, 2 * es );
             uint64_t v = (uint64_t)(opc == 10 ? p : opc == 2 ? z + p : z - p);
+            if (opc & 1) v = qdmlal( c, (uint64_t)z, eget( &vn, i, es ), s, es, opc == 3 ? 1 : opc == 7 ? -1 : 0 );
             eset( &r, i, 2 * es, v & emask( 2 * es ) );
         }
         vstore( c, &r, d, 2 );
@@ -1768,6 +1972,7 @@ static int neon_scalar( struct arm_cpu *c, uint32_t a )
             if (opc == 1) v = nadd( z, v );
             else if (opc == 5) v = nsub( z, v );
         }
+        else if (opc >= 12) v = qdmulh( c, x, s, es, opc == 13 );
         else v = opc == 8 ? x * s : opc == 0 ? z + x * s : z - x * s;
         eset( &r, i, es, v & emask( es ) );
     }
@@ -1813,7 +2018,41 @@ static int neon_misc( struct arm_cpu *c, uint32_t a )
             vstore( c, &r, d, 2 );
             return 1;
         }
-        return 0;   /* VCVT between half and single precision: not yet */
+        if ((opb & 0x1b) == 0x18 && size == 1)   /* VCVT between half and single precision (IEEE half) */
+        {
+            if (opb & 4)   /* F32 <- F16: Vd is a quadword */
+            {
+                if (d & 1) return 0;
+                vload( c, &vm, m, 1 );
+                for (i = 0; i < 4; i++)
+                {
+                    uint16_t h = eget( &vm, i, 2 );
+                    _Float16 hf;
+                    float f;
+                    uint32_t x;
+                    memcpy( &hf, &h, 2 );
+                    f = hf;
+                    memcpy( &x, &f, 4 );
+                    eset( &r, i, 4, f != f ? 0x7fc00000 : x );
+                }
+                vstore( c, &r, d, 2 );
+            }
+            else   /* F16 <- F32 */
+            {
+                if (m & 1) return 0;
+                vload( c, &vm, m, 2 );
+                for (i = 0; i < 4; i++)
+                {
+                    float f = nf( eget( &vm, i, 4 ) );
+                    uint16_t h;
+                    { volatile _Float16 hf = (_Float16)f; memcpy( &h, (const void *)&hf, 2 ); }
+                    eset( &r, i, 2, f != f ? 0x7e00 : h );
+                }
+                vstore( c, &r, d, 1 );
+            }
+            return 1;
+        }
+        return 0;
     }
     if (q && ((d | m) & 1)) return 0;
     vload( c, &vm, m, q + 1 );
@@ -1862,7 +2101,14 @@ static int neon_misc( struct arm_cpu *c, uint32_t a )
     if (opa == 3)   /* VCVT between single precision and 32-bit integers */
     {
         unsigned op = (a >> 7) & 3;
-        if ((opb >> 3) != 3 || size != 2) return 0;   /* VRECPE, VRSQRTE: not yet */
+        if (size != 2) return 0;
+        if ((opb >> 3) == 2)   /* VRECPE, VRSQRTE */
+        {
+            for (i = 0; i < count; i++) eset( &r, i, 4, neon_estimate( eget( &vm, i, 4 ), (opb >> 2) & 1, (opb >> 1) & 1 ) );
+            vstore( c, &r, d, q + 1 );
+            return 1;
+        }
+        if ((opb >> 3) != 3) return 0;
         for (i = 0; i < count; i++)
         {
             uint32_t x = eget( &vm, i, 4 ), v;

@@ -505,7 +505,37 @@ def g_neon_ldst():
     return t32(0xf900 | L << 5 | rn, vd << 12 | typ << 8 | size << 6 | rm), ov, "vld1/vst1"
 
 
-GENS += [(g_vfp_dp, 6), (g_vfp_misc, 6), (g_neon_ldst, 3)]
+def g_neon_ldst_struct():
+    # VLD1-4/VST1-4: whole registers (multiple structures), one lane, or one structure to all lanes (loads only);
+    # no alignment hints
+    rn = lo() if R.randrange(2) else R.randrange(13)
+    kind = R.randrange(3)
+    wb = R.randrange(3)
+    rm = 15 if wb == 0 else 13 if wb == 1 else R.choice([r for r in range(13) if r != rn])
+    ov = scratch_reg_overrides([rn], [rm] if rm < 13 else [])
+    L = R.randrange(2)
+    if kind == 0:
+        typ = R.choice([7, 10, 6, 2, 8, 9, 3, 4, 5, 0, 1])
+        n, regs, inc = {7: (1, 1, 1), 10: (1, 2, 1), 6: (1, 3, 1), 2: (1, 4, 1), 8: (2, 1, 1), 9: (2, 1, 2),
+                        3: (2, 2, 2), 4: (3, 1, 1), 5: (3, 1, 2), 0: (4, 1, 1), 1: (4, 1, 2)}[typ]
+        size = R.randrange(4 if n == 1 else 3)
+        vd = R.randrange(0, 16 - ((n - 1) * inc + regs) + 1)
+        return t32(0xf900 | L << 5 | rn, vd << 12 | typ << 8 | size << 6 | rm), ov, "vld/vst structures"
+    n = R.randrange(1, 5)
+    if kind == 1:
+        size = R.randrange(3)
+        inc = R.randrange(1, 3) if n > 1 and size else 1
+        index = R.randrange(8 >> size)
+        ia = index << (size + 1) | (inc - 1) << size
+        vd = R.randrange(0, 16 - (n - 1) * inc)
+        return t32(0xf980 | L << 5 | rn, vd << 12 | size << 10 | (n - 1) << 8 | ia << 4 | rm), ov, "vld/vst lane"
+    sz, t = R.randrange(3), R.randrange(2)
+    regs, inc = (t + 1, 1) if n == 1 else (1, t + 1)
+    vd = R.randrange(0, 16 - ((n - 1) * inc + regs) + 1)
+    return t32(0xf9a0 | rn, vd << 12 | 3 << 10 | (n - 1) << 8 | sz << 6 | t << 5 | rm), ov, "vld all lanes"
+
+
+GENS += [(g_vfp_dp, 6), (g_vfp_misc, 6), (g_neon_ldst, 3), (g_neon_ldst_struct, 3)]
 
 
 # ---------------------------------------------------------------- NEON data processing (A32 fields in Thumb form)
@@ -531,12 +561,13 @@ NEON_INT3 = [  # (opc, b4, u choices, sizes)
     (7, 0, (0, 1), (0, 1, 2)), (7, 1, (0, 1), (0, 1, 2)), (8, 0, (0, 1), (0, 1, 2, 3)), (8, 1, (0, 1), (0, 1, 2)),
     (9, 0, (0, 1), (0, 1, 2)), (9, 1, (0,), (0, 1, 2)), (9, 1, (1,), (0,)),
     (10, 0, (0, 1), (0, 1, 2)), (10, 1, (0, 1), (0, 1, 2)), (11, 1, (0,), (0, 1, 2)),
+    (4, 1, (0, 1), (0, 1, 2, 3)), (5, 1, (0, 1), (0, 1, 2, 3)), (11, 0, (0, 1), (1, 2)),
 ]
 
 
 def g_neon_int3():
     opc, b4, us, sizes = R.choice(NEON_INT3)
-    q = 0 if opc >= 10 else R.randrange(2)
+    q = 0 if opc == 10 or (opc == 11 and b4) else R.randrange(2)
     d, n, m = nregs(q)
     return three(R.choice(us), R.choice(sizes), opc, b4, q, d, n, m), {}, "neon int 3-same"
 
@@ -568,26 +599,27 @@ def g_neon_modimm():
 
 def g_neon_shift():
     kind = R.randrange(10)
-    if kind < 7:   # VSHR, VSRA, VRSHR, VRSRA, VSRI, VSHL, VSLI
-        opc = R.choice([0, 1, 2, 3, 4, 5])
-        u = 1 if opc == 4 else R.randrange(2)
-        L = R.randrange(2)
-        imm6 = R.randrange(64) if L else R.randrange(8, 64)
+    if kind < 7:   # VSHR, VSRA, VRSHR, VRSRA, VSRI, VSHL, VSLI, VQSHLU, VQSHL, VCVT fixed point
+        opc = R.choice([0, 1, 2, 3, 4, 5, 6, 7, 14, 15])
+        u = 1 if opc in (4, 6) else R.randrange(2)
+        L = 0 if opc >= 14 else R.randrange(2)
+        imm6 = R.randrange(32, 64) if opc >= 14 else R.randrange(64) if L else R.randrange(8, 64)
         q = R.randrange(2)
         d, m = nregs(q, 2)
         return neon(u, 1 << 7 | imm6, d << 12 | opc << 8 | L << 7 | q << 6 | 1 << 4 | m), {}, "neon shift"
     imm6 = R.randrange(8, 64)
-    if kind < 9:   # VSHRN, VRSHRN
+    if kind < 9:   # VSHRN, VRSHRN, VQSHRUN, VQRSHRUN, VQSHRN, VQRSHRN
         d, m = R.randrange(16), R.randrange(8) * 2
-        return neon(0, 1 << 7 | imm6, d << 12 | 8 << 8 | R.randrange(2) << 6 | 1 << 4 | m), {}, "neon shift narrow"
+        return neon(R.randrange(2), 1 << 7 | imm6, d << 12 | R.choice([8, 9]) << 8 | R.randrange(2) << 6 | 1 << 4 | m), \
+            {}, "neon shift narrow"
     d, m = R.randrange(8) * 2, R.randrange(16)   # VSHLL, VMOVL
     return neon(R.randrange(2), 1 << 7 | imm6, d << 12 | 10 << 8 | 1 << 4 | m), {}, "neon shift long"
 
 
 def g_neon_3diff():
-    opc = R.choice([0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14])
-    size = 0 if opc == 14 else R.randrange(3)
-    u = 0 if opc == 14 else R.randrange(2)
+    opc = R.choice([0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 9, 11, 13])
+    size = 0 if opc == 14 else R.randrange(1, 3) if opc in (9, 11, 13) else R.randrange(3)
+    u = 0 if opc in (14, 9, 11, 13) else R.randrange(2)
     if opc in (4, 6):
         d, n, m = R.randrange(16), R.randrange(8) * 2, R.randrange(8) * 2
     else:
@@ -597,11 +629,11 @@ def g_neon_3diff():
 
 
 def g_neon_scalar():
-    opc = R.choice([0, 4, 8, 1, 5, 9, 2, 6, 10])
+    opc = R.choice([0, 4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11, 12, 13])
     size = 2 if opc in (1, 5, 9) else R.randrange(1, 3)
-    long_ = opc in (2, 6, 10)
+    long_ = opc in (2, 6, 10, 3, 7, 11)
     q = 0 if long_ else R.randrange(2)
-    u = R.randrange(2) if long_ else q
+    u = (0 if opc & 1 else R.randrange(2)) if long_ else q
     d = R.randrange(8) * 2 if long_ or q else R.randrange(16)
     n = R.randrange(8) * 2 if q else R.randrange(16)
     m = R.randrange(8) if size == 1 else R.randrange(16)
@@ -621,6 +653,7 @@ NEON_MISC = [  # (opa, opb>>1 or full opb, sizes, q allowed)
     (1, 15, (2,), 1),
     (2, 0, (0,), 1), (2, 1, (0, 1, 2), 1), (2, 2, (0, 1, 2), 2), (2, 3, (0, 1, 2), 2),
     (3, 12, (2,), 1), (3, 13, (2,), 1), (3, 14, (2,), 1), (3, 15, (2,), 1),
+    (3, 8, (2,), 1), (3, 9, (2,), 1), (3, 10, (2,), 1), (3, 11, (2,), 1),
 ]
 
 
@@ -630,6 +663,10 @@ def g_neon_misc():
         d, m = R.randrange(16), R.randrange(8) * 2
         return neon(1, 1 << 7 | 3 << 4 | R.randrange(3) << 2 | 2, d << 12 | (8 | R.randrange(4)) << 6 | m), {}, \
             "neon narrow"
+    if kind == 2:   # VCVT between half and single precision
+        op = R.randrange(2)
+        d, m = (R.randrange(8) * 2, R.randrange(16)) if op else (R.randrange(16), R.randrange(8) * 2)
+        return neon(1, 1 << 7 | 3 << 4 | 1 << 2 | 2, d << 12 | (0x18 | op << 2) << 6 | m), {}, "neon vcvt half"
     if kind == 1:   # VSHLL by the element size
         d, m = R.randrange(8) * 2, R.randrange(16)
         return neon(1, 1 << 7 | 3 << 4 | R.randrange(3) << 2 | 2, d << 12 | 12 << 6 | m), {}, "neon vshll max"
