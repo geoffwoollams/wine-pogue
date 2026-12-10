@@ -591,6 +591,60 @@ static void test_scroll_anchor(void)
     IScrollAnchorProvider_Release(provider);
 }
 
+/* AnchorRequested: the handler sees the registered candidates and may name the anchor */
+static int anchor_requests, anchor_candidates;
+static IUIElement *anchor_choice;
+
+static HRESULT WINAPI anchor_req_QueryInterface(void *iface, REFIID iid, void **out) { *out = iface; return S_OK; }
+static ULONG WINAPI anchor_req_AddRef(void *iface) { return 2; }
+static ULONG WINAPI anchor_req_Release(void *iface) { return 1; }
+static HRESULT WINAPI anchor_req_Invoke(void *iface, IInspectable *sender, IAnchorRequestedEventArgs *args)
+{
+    IVector_UIElement *candidates = NULL;
+    UINT32 size = 0;
+
+    anchor_requests++;
+    IAnchorRequestedEventArgs_get_AnchorCandidates(args, &candidates);
+    if (candidates)
+    {
+        IVector_UIElement_get_Size(candidates, &size);
+        IVector_UIElement_Release(candidates);
+    }
+    anchor_candidates = size;
+    if (anchor_choice) IAnchorRequestedEventArgs_put_Anchor(args, anchor_choice);
+    return S_OK;
+}
+static const void *anchor_req_vtbl[] = { anchor_req_QueryInterface, anchor_req_AddRef, anchor_req_Release, anchor_req_Invoke };
+static struct { const void *vtbl; } anchor_req_handler = { anchor_req_vtbl };
+
+static void test_anchor_requested(void)
+{
+    IScrollAnchorProvider *provider;
+    EventRegistrationToken token;
+    IScrollViewer4 *sv4;
+    IUIElement *anchor = NULL;
+
+    if (!anchor_sv) return;
+    IScrollViewer_QueryInterface(anchor_sv, &IID_IScrollViewer4, (void **)&sv4);
+    IScrollViewer_QueryInterface(anchor_sv, &IID_IScrollAnchorProvider, (void **)&provider);
+    IFrameworkElement_QueryInterface(anchor_items[7], &IID_IUIElement, (void **)&anchor_choice);
+    IScrollViewer4_add_AnchorRequested(sv4, (void *)&anchor_req_handler, &token);
+    IScrollViewer_ScrollToVerticalOffset(anchor_sv, 100);
+    pump(200);
+    IUIElement_UpdateLayout(root);
+    pump(150);
+    check(anchor_requests > 0 && anchor_candidates == 10, "AnchorRequested raised with the 10 candidates (%d, %d)",
+          anchor_requests, anchor_candidates);
+    IScrollAnchorProvider_get_CurrentAnchor(provider, &anchor);
+    check(anchor && same((IUnknown *)anchor, (IUnknown *)anchor_choice), "the anchor its handler names is the anchor");
+    if (anchor) IUIElement_Release(anchor);
+    IScrollViewer4_remove_AnchorRequested(sv4, token);
+    IUIElement_Release(anchor_choice);
+    anchor_choice = NULL;
+    IScrollAnchorProvider_Release(provider);
+    IScrollViewer4_Release(sv4);
+}
+
 /* EffectiveViewportChanged: after a layout, the visible part of the ScrollViewers around the element in its own
  * coordinates, again whenever that changes */
 static int viewport_calls;
@@ -1043,6 +1097,7 @@ static void run_tests(void)
     test_control_overrides6();
     test_scroll_anchor();
     test_effective_viewport();
+    test_anchor_requested();
 }
 
 static void CALLBACK start_tests(HWND unused, UINT msg, UINT_PTR id, DWORD time)
