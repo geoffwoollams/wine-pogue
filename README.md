@@ -2,7 +2,7 @@
 
 <h1 align="center">wine-pogue</h1>
 
-<p align="center">Run **UWP (Microsoft Store) apps and games** and **retro games (Windows 3.x and DOS)** with 16-bit fixes on Linux with a patched Wine 12. Both are the project's priorities; see [Windows 3.x and DOS games](#windows-3x-and-dos-games) for the retro side.</p>
+<p align="center">Run <b>UWP (Microsoft Store) apps and games</b> and <b>retro games (Windows 3.x and DOS)</b> with 16-bit fixes on Linux with a patched Wine 12. Both are the project's priorities; see <a href="#windows-3x-and-dos-games">Windows 3.x and DOS games</a> for the retro side.</p>
 
 <p align="center"><img src=".github/wine-pogue-vs-wine.svg" width="800" alt="What wine-pogue adds to Wine 12. UWP and Microsoft Store apps (Windows 10 and 11): Wine 12 doesn't run them; wine-pogue does, with CoreWindow and XAML apps and games, Xbox Live sign-in answered offline and controller gyro. Windows 8.x and Windows Phone 8.1 apps: Wine 12 doesn't run them; wine-pogue runs .NET apps on CoreCLR, fetched for you, with the Windows Phone 8.1 APIs, as 32-bit and 64-bit packages. Windows 3.x: Wine 12 runs them; wine-pogue goes further with a 256-colour palette, a MIDI synthesizer, full-screen scaling, the controller as keys and mouse and the Visual Basic runtimes fetched. DOS: Wine 12 only with DOSBox installed separately; wine-pogue has DOSBox-X built in, with a CRT look, Sound Blaster 16 and MIDI, speed matched to the game's year and the controller as keys."></p>
 
