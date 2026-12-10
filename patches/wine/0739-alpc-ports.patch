@@ -1,0 +1,1634 @@
+Subject: server, ntdll: ALPC ports that connect, send, receive and reply
+
+The Windows App Runtime's CoreMessaging (CoreMessagingXP.dll) keeps a registrar per process on an ALPC port, and
+every WinUI 3 app's dispatcher queue and XAML start-up talk to it: Wine only created ports. The wineserver now
+keeps connection and communication ports with their message queues, so NtAlpcConnectPort, NtAlpcAcceptConnectPort,
+NtAlpcSendWaitReceivePort (requests, datagrams, replies and synchronous requests, with context and handle
+attributes), NtAlpcDisconnectPort and NtAlpcImpersonateClientOfPort work between threads and processes, ports are
+waitable, and NtAlpcQueryInformation gives the basic and server session information.
+diff --git a/server/alpc.c b/server/alpc.c
+--- a/server/alpc.c
++++ b/server/alpc.c
+@@ -36,6 +36,8 @@
+ #include "security.h"
+ #include "request.h"
+ 
++#include "process.h"
++
+ static const WCHAR alpc_port_name[] = {'A','L','P','C',' ','P','o','r','t'};
+ 
+ struct type_descr alpc_port_type =
+@@ -64,14 +66,67 @@
+     DISCONNECTED
+ };
+ 
++/* message types (the low byte of ALPC_PORT_MESSAGE's Type) */
++#define ALPC_REQUEST            1
++#define ALPC_REPLY              2
++#define ALPC_DATAGRAM           3
++#define ALPC_PORT_CLOSED        5
++#define ALPC_CONNECTION_REQUEST 10
++#define ALPC_CONNECTION_REPLY   11
++
++/*
++ * A server creates a named connection port and receives on it. A client connects: it gets a client
++ * communication port, and the connection request waits on the connection port until the server accepts
++ * it, which gives the server a server communication port paired with the client's. What a client sends
++ * arrives on the connection port (and is received there or on the server communication port it came
++ * through); what the server sends on a communication port arrives on the client's. Requests wait in their
++ * receiver's pending list until replied to; a synchronous sender waits on an event for the reply.
++ * Ports only point at each other weakly: whichever goes first unhooks itself.
++ */
++
++struct alpc_message
++{
++    struct list              entry;        /* in a port's queue or pending list */
++    struct alpc_port        *where;        /* the port whose list holds it, or NULL */
++    int                      pending;      /* in the pending list (not the queue) */
++    struct list              sent_entry;   /* in the sender's sent list */
++    struct alpc_port        *from;         /* sender waiting for a reply, or NULL */
++    struct alpc_port        *target;       /* server communication port a client message came through */
++    unsigned int             id;
++    unsigned int             type;
++    unsigned int             sequence;
++    process_id_t             pid;
++    thread_id_t              tid;
++    thread_id_t              receiver;     /* the thread that received it */
++    struct object           *passed;       /* handle attribute */
++    unsigned int             passed_access;
++    struct event            *event;        /* signaled when replied to (sync requests, connections) */
++    int                      replied;
++    unsigned int             reply_status;
++    struct alpc_message     *reply;
++    data_size_t              size;
++    char                     data[1];
++};
++
+ struct alpc_port
+ {
+     struct object            obj;                   /* object header */
++    struct object           *sync;                  /* signaled while there is a message to receive */
+     enum alpc_port_enum_type type;                  /* communication port or connection port */
+     enum alpc_port_status    status;                /* port status */
+     struct thread           *thread;                /* thread owning the port */
+     unsigned int             flags;                 /* flags in port attributes */
+     mem_size_t               max_msg_len;           /* max message length in port attributes */
++    int                      is_server;             /* a server communication port */
++    struct alpc_port        *connection;            /* communication ports: their connection port */
++    struct list              conn_entry;            /* in the connection port's ports list */
++    struct list              ports;                 /* connection port: its communication ports */
++    struct alpc_port        *peer;                  /* communication ports: the other end */
++    client_ptr_t             context;               /* port context, from the accept */
++    unsigned int             sequence;
++    struct list              queue;                 /* messages to receive */
++    struct list              pending;               /* received requests waiting for a reply or an accept */
++    struct list              sent;                  /* requests this port sent that wait for a reply */
+ };
+ 
+ struct alpc_port_init_data
+@@ -81,8 +136,11 @@
+     mem_size_t               max_msg_len;
+ };
+ 
++static unsigned int alpc_next_id = 1;
++
+ static void alpc_port_dump( struct object *obj, int verbose );
+ static bool alpc_port_init( struct object *obj, const void *init_data );
++static struct object *alpc_port_get_sync( struct object *obj );
+ static void alpc_port_destroy( struct object *obj );
+ 
+ static const struct object_ops alpc_port_ops =
+@@ -91,8 +149,7 @@
+     .type         = &alpc_port_type,
+     .dump         = alpc_port_dump,
+     .init         = alpc_port_init,
+-    .add_queue    = add_queue,
+-    .remove_queue = remove_queue,
++    .get_sync     = alpc_port_get_sync,
+     .destroy      = alpc_port_destroy
+ };
+ 
+@@ -103,24 +160,276 @@
+     fprintf( stderr, "ALPC Port type=%d status=%d\n", port->type, port->status );
+ }
+ 
++static bool init_port( struct alpc_port *port, enum alpc_port_enum_type type, unsigned int flags, mem_size_t max_msg_len )
++{
++    port->type        = type;
++    port->flags       = flags;
++    port->max_msg_len = max_msg_len;
++    port->status      = UNINITIALIZED;
++    port->thread      = (struct thread *)grab_object( current );
++    port->is_server   = 0;
++    port->connection  = NULL;
++    port->peer        = NULL;
++    port->context     = 0;
++    port->sequence    = 0;
++    list_init( &port->conn_entry );
++    list_init( &port->ports );
++    list_init( &port->queue );
++    list_init( &port->pending );
++    list_init( &port->sent );
++    return !!(port->sync = create_internal_sync( 1, 0 ));
++}
++
+ static bool alpc_port_init( struct object *obj, const void *init_data )
+ {
+-    struct alpc_port *port = (struct alpc_port *)obj;
+     const struct alpc_port_init_data *data = init_data;
+ 
+-    port->type        = data->type;
+-    port->flags       = data->flags;
+-    port->max_msg_len = data->max_msg_len;
+-    port->status      = UNINITIALIZED;
+-    port->thread      = (struct thread *)grab_object( current );
+-    return true;
++    return init_port( (struct alpc_port *)obj, data->type, data->flags, data->max_msg_len );
++}
++
++/* an unnamed communication port */
++static struct alpc_port *create_comm_port( struct alpc_port *connection, int is_server )
++{
++    struct alpc_port *port;
++
++    if (!(port = alloc_object( &alpc_port_ops ))) return NULL;
++    if (!init_port( port, COMMUNICATION_PORT, connection->flags, connection->max_msg_len ))
++    {
++        release_object( port );
++        return NULL;
++    }
++    port->is_server = is_server;
++    port->connection = connection;
++    list_add_tail( &connection->ports, &port->conn_entry );
++    return port;
++}
++
++static struct alpc_port *get_alpc_port( obj_handle_t handle, unsigned int access )
++{
++    return (struct alpc_port *)get_handle_obj( current->process, handle, access, &alpc_port_ops );
++}
++
++/* the port whose queue holds what this port receives, and whose pending list holds what it must answer */
++static struct alpc_port *receiving_port( struct alpc_port *port )
++{
++    if (port->type == COMMUNICATION_PORT && port->is_server) return port->connection;
++    return port;
++}
++
++static struct alpc_message *alloc_message( unsigned int type, const void *data, data_size_t size )
++{
++    struct alpc_message *msg;
++
++    if (!(msg = mem_alloc( offsetof(struct alpc_message, data[size ? size : 1]) ))) return NULL;
++    memset( msg, 0, offsetof(struct alpc_message, data) );
++    list_init( &msg->entry );
++    list_init( &msg->sent_entry );
++    msg->id = alpc_next_id++;
++    if (!alpc_next_id) alpc_next_id = 1;
++    msg->type = type;
++    msg->pid = current ? current->process->id : 0;
++    msg->tid = current ? current->id : 0;
++    msg->size = size;
++    if (size) memcpy( msg->data, data, size );
++    return msg;
++}
++
++static struct alpc_message *next_message( struct alpc_port *port )
++{
++    struct alpc_port *queue = receiving_port( port );
++    struct alpc_message *msg;
++
++    if (!queue) return NULL;
++    LIST_FOR_EACH_ENTRY( msg, &queue->queue, struct alpc_message, entry )
++        if (queue == port || msg->target == port) return msg;
++    return NULL;
++}
++
++static struct object *alpc_port_get_sync( struct object *obj )
++{
++    struct alpc_port *port = (struct alpc_port *)obj;
++    assert( obj->ops == &alpc_port_ops );
++    return grab_object( port->sync );
++}
++
++static void update_port_sync( struct alpc_port *port )
++{
++    if (!port->sync) return;
++    if (next_message( port )) signal_sync( port->sync );
++    else reset_sync( port->sync );
++}
++
++/* a queue changed: the port that holds it, and the server ports that receive from it */
++static void queue_changed( struct alpc_port *queue )
++{
++    struct alpc_port *port;
++
++    update_port_sync( queue );
++    if (queue->type != CONNECTION_PORT) return;
++    LIST_FOR_EACH_ENTRY( port, &queue->ports, struct alpc_port, conn_entry )
++        if (port->is_server) update_port_sync( port );
++}
++
++static void unlink_message( struct alpc_message *msg )
++{
++    struct alpc_port *where = msg->where;
++    int queued = !msg->pending;
++
++    if (!where) return;
++    list_remove( &msg->entry );
++    list_init( &msg->entry );
++    msg->where = NULL;
++    msg->pending = 0;
++    if (queued) queue_changed( where );
++}
++
++static void free_message( struct alpc_message *msg )
++{
++    unlink_message( msg );
++    if (msg->from)
++    {
++        list_remove( &msg->sent_entry );
++        msg->from = NULL;
++    }
++    if (msg->passed) release_object( msg->passed );
++    if (msg->event) release_object( msg->event );
++    if (msg->reply) free_message( msg->reply );
++    free( msg );
++}
++
++/* a message nobody will reply to: wake its sender, or drop it */
++static void fail_message( struct alpc_message *msg, unsigned int status )
++{
++    unlink_message( msg );
++    if (msg->from && msg->event)
++    {
++        msg->replied = 1;
++        msg->reply_status = status;
++        set_event( msg->event );
++    }
++    else free_message( msg );
++}
++
++/* put a message where a port receives it */
++static void deliver( struct alpc_port *port, struct alpc_message *msg )
++{
++    struct alpc_port *queue = receiving_port( port );
++
++    if (!queue)
++    {
++        fail_message( msg, STATUS_PORT_DISCONNECTED );
++        return;
++    }
++    msg->target = (queue != port) ? port : NULL;
++    msg->sequence = ++port->sequence;
++    msg->where = queue;
++    msg->pending = 0;
++    list_add_tail( &queue->queue, &msg->entry );
++    queue_changed( queue );
++}
++
++static void send_port_closed( struct alpc_port *to )
++{
++    struct alpc_message *msg;
++
++    if ((msg = alloc_message( ALPC_PORT_CLOSED, NULL, 0 ))) deliver( to, msg );
++}
++
++/* unpair a communication port, and fail what waits on the other end */
++static void disconnect_port( struct alpc_port *port )
++{
++    struct alpc_port *peer = port->peer;
++    struct alpc_message *msg, *next;
++
++    if (port->status == CONNECTED) port->status = DISCONNECTED;
++    if (!peer) return;
++    port->peer = NULL;
++    peer->peer = NULL;
++    if (peer->status == CONNECTED) peer->status = DISCONNECTED;
++
++    /* requests each end sent the other that will now never be answered */
++    LIST_FOR_EACH_ENTRY_SAFE( msg, next, &port->sent, struct alpc_message, sent_entry )
++        if (!msg->replied && msg->type != ALPC_CONNECTION_REQUEST) fail_message( msg, STATUS_PORT_DISCONNECTED );
++    LIST_FOR_EACH_ENTRY_SAFE( msg, next, &peer->sent, struct alpc_message, sent_entry )
++        if (!msg->replied && msg->type != ALPC_CONNECTION_REQUEST) fail_message( msg, STATUS_PORT_DISCONNECTED );
++
++    send_port_closed( peer );
+ }
+ 
+ static void alpc_port_destroy( struct object *obj )
+ {
+     struct alpc_port *port = (struct alpc_port *)obj;
++    struct alpc_message *msg, *next;
++    struct alpc_port *other, *next_port;
+     assert( obj->ops == &alpc_port_ops );
++
++    disconnect_port( port );
++
++    /* what this port sent: its replies can't be delivered any more */
++    LIST_FOR_EACH_ENTRY_SAFE( msg, next, &port->sent, struct alpc_message, sent_entry )
++    {
++        list_remove( &msg->sent_entry );
++        list_init( &msg->sent_entry );
++        msg->from = NULL;
++        if (!msg->where) free_message( msg );
++    }
++    /* what waits here to be received or answered */
++    LIST_FOR_EACH_ENTRY_SAFE( msg, next, &port->queue, struct alpc_message, entry )
++        fail_message( msg, STATUS_PORT_DISCONNECTED );
++    LIST_FOR_EACH_ENTRY_SAFE( msg, next, &port->pending, struct alpc_message, entry )
++        fail_message( msg, msg->type == ALPC_CONNECTION_REQUEST ? STATUS_PORT_CONNECTION_REFUSED
++                                                                  : STATUS_PORT_DISCONNECTED );
++    if (port->type == CONNECTION_PORT)
++    {
++        LIST_FOR_EACH_ENTRY_SAFE( other, next_port, &port->ports, struct alpc_port, conn_entry )
++        {
++            list_remove( &other->conn_entry );
++            list_init( &other->conn_entry );
++            other->connection = NULL;
++        }
++    }
++    else if (port->connection)
++    {
++        /* client messages that came through this server port */
++        if (port->is_server)
++        {
++            LIST_FOR_EACH_ENTRY_SAFE( msg, next, &port->connection->queue, struct alpc_message, entry )
++                if (msg->target == port) fail_message( msg, STATUS_PORT_DISCONNECTED );
++            LIST_FOR_EACH_ENTRY( msg, &port->connection->pending, struct alpc_message, entry )
++                if (msg->target == port) msg->target = NULL;
++        }
++        list_remove( &port->conn_entry );
++    }
+     release_object( port->thread );
++    if (port->sync) release_object( port->sync );
++}
++
++static struct alpc_message *find_message( struct list *list, unsigned int id, int sent )
++{
++    struct alpc_message *msg;
++
++    if (sent)
++    {
++        LIST_FOR_EACH_ENTRY( msg, list, struct alpc_message, sent_entry ) if (msg->id == id) return msg;
++    }
++    else
++    {
++        LIST_FOR_EACH_ENTRY( msg, list, struct alpc_message, entry ) if (msg->id == id) return msg;
++    }
++    return NULL;
++}
++
++static struct event *create_reply_event( obj_handle_t *handle )
++{
++    struct event *event = create_event( NULL, (struct unicode_str){ NULL, 0 }, 0, 1, 0, NULL );
++
++    if (!event) return NULL;
++    if (!(*handle = alloc_handle_no_access_check( current->process, event, SYNCHRONIZE, 0 )))
++    {
++        release_object( event );
++        return NULL;
++    }
++    return event;
+ }
+ 
+ /* Create an ALPC port */
+@@ -141,3 +450,313 @@
+ 
+     if (params.root) release_object( params.root );
+ }
++
++/* Connect to a named connection port */
++DECL_HANDLER(alpc_connect_port)
++{
++    struct object_params params = { .ops = &alpc_port_ops };
++    struct alpc_port *connection, *port;
++    struct alpc_message *msg;
++    const void *data;
++    data_size_t size;
++
++    if (!get_req_object_attributes( &params )) return;
++    data = get_req_data_after_objattr( &params, &size );
++
++    connection = open_named_object( &params );
++    if (params.root) release_object( params.root );
++    if (!connection) return;
++    if (connection->type != CONNECTION_PORT)
++    {
++        set_error( STATUS_OBJECT_TYPE_MISMATCH );
++        release_object( connection );
++        return;
++    }
++
++    if ((port = create_comm_port( connection, 0 )))
++    {
++        if ((msg = alloc_message( ALPC_CONNECTION_REQUEST, data, size )))
++        {
++            if ((msg->event = create_reply_event( &reply->event )))
++            {
++                msg->from = port;
++                list_add_tail( &port->sent, &msg->sent_entry );
++                reply->msg_id = msg->id;
++                deliver( connection, msg );
++                reply->handle = alloc_handle_no_access_check( current->process, port, ALPC_PORT_ALL_ACCESS, 0 );
++            }
++            else free_message( msg );
++        }
++        release_object( port );
++    }
++    release_object( connection );
++}
++
++/* Get the answer to a connection request */
++DECL_HANDLER(alpc_connect_result)
++{
++    struct alpc_port *port;
++    struct alpc_message *msg;
++
++    if (!(port = get_alpc_port( req->handle, 0 ))) return;
++    LIST_FOR_EACH_ENTRY( msg, &port->sent, struct alpc_message, sent_entry )
++    {
++        if (msg->type != ALPC_CONNECTION_REQUEST) continue;
++        if (!msg->replied && !req->cancel)
++        {
++            set_error( STATUS_PENDING );
++            break;
++        }
++        reply->msg_id = msg->id;
++        if (msg->replied)
++        {
++            if (msg->reply)
++            {
++                reply->pid = msg->reply->pid;
++                reply->tid = msg->reply->tid;
++                set_reply_data( msg->reply->data, min( msg->reply->size, get_reply_max_size() ));
++            }
++            set_error( msg->reply_status );
++        }
++        else set_error( STATUS_TIMEOUT );
++        free_message( msg );
++        break;
++    }
++    release_object( port );
++}
++
++/* Accept or refuse a connection request */
++DECL_HANDLER(alpc_accept_port)
++{
++    struct alpc_port *connection, *port;
++    struct alpc_message *msg;
++
++    if (!(connection = get_alpc_port( req->handle, 0 ))) return;
++    if (connection->type != CONNECTION_PORT ||
++        !(msg = find_message( &connection->pending, req->msg_id, 0 )) || msg->type != ALPC_CONNECTION_REQUEST)
++    {
++        set_error( STATUS_INVALID_PARAMETER );
++        release_object( connection );
++        return;
++    }
++    if (!msg->from)
++    {
++        free_message( msg );
++        set_error( STATUS_PORT_DISCONNECTED );
++        release_object( connection );
++        return;
++    }
++
++    unlink_message( msg );
++    msg->replied = 1;
++    msg->reply = alloc_message( ALPC_CONNECTION_REPLY, get_req_data(), get_req_data_size() );
++    if (!req->accept)
++    {
++        msg->from->status = REFUSED;
++        msg->reply_status = STATUS_PORT_CONNECTION_REFUSED;
++    }
++    else if ((port = create_comm_port( connection, 1 )))
++    {
++        port->context = req->context;
++        port->peer = msg->from;
++        port->status = CONNECTED;
++        msg->from->peer = port;
++        msg->from->status = CONNECTED;
++        msg->reply_status = STATUS_SUCCESS;
++        reply->comm_port = alloc_handle_no_access_check( current->process, port, ALPC_PORT_ALL_ACCESS, 0 );
++        release_object( port );
++    }
++    else msg->reply_status = STATUS_NO_MEMORY;
++    set_event( msg->event );
++    release_object( connection );
++}
++
++/* Send a message or a reply */
++DECL_HANDLER(alpc_send)
++{
++    struct alpc_port *port, *dest;
++    struct alpc_message *msg, *request;
++    unsigned int reply_to;
++
++    if (!(port = get_alpc_port( req->handle, 0 ))) return;
++
++    if (!(msg = alloc_message( req->reply_to ? ALPC_REPLY : req->type, get_req_data(), get_req_data_size() )))
++    {
++        release_object( port );
++        return;
++    }
++    reply->msg_id = msg->id;
++
++    if (req->pass_handle)
++    {
++        if (!(msg->passed = get_handle_obj( current->process, req->pass_handle, 0, NULL )))
++        {
++            free_message( msg );
++            release_object( port );
++            return;
++        }
++        msg->passed_access = req->pass_access ? req->pass_access
++                                              : get_handle_access( current->process, req->pass_handle );
++    }
++
++    reply_to = req->reply_to;
++
++    if (reply_to)
++    {
++        struct alpc_port *queue = receiving_port( port );
++
++        if (!queue || !(request = find_message( &queue->pending, reply_to, 0 )))
++        {
++            free_message( msg );
++            set_error( STATUS_REPLY_MESSAGE_MISMATCH );
++            release_object( port );
++            return;
++        }
++        unlink_message( request );
++        if (!request->from) free_message( request );                 /* the sender is gone */
++        else if (request->event)                                     /* a synchronous request */
++        {
++            request->replied = 1;
++            request->reply_status = STATUS_SUCCESS;
++            request->reply = msg;
++            set_event( request->event );
++            msg = NULL;
++        }
++        else                                                         /* an asynchronous one */
++        {
++            dest = request->from;
++            free_message( request );
++            deliver( dest, msg );
++            msg = NULL;
++        }
++        if (msg) free_message( msg );
++        release_object( port );
++        return;
++    }
++
++    if (port->type == CONNECTION_PORT)
++    {
++        /* the server posting to its own connection port: it gets it back in its receive loop */
++        msg->type = ALPC_DATAGRAM;
++        deliver( port, msg );
++        release_object( port );
++        return;
++    }
++    if (!(dest = port->peer))
++    {
++        free_message( msg );
++        set_error( port->status == UNINITIALIZED ? STATUS_PORT_NOT_SET : STATUS_PORT_DISCONNECTED );
++        release_object( port );
++        return;
++    }
++
++    if (req->sync) msg->type = ALPC_REQUEST;
++    else if (msg->type != ALPC_REQUEST) msg->type = ALPC_DATAGRAM;
++    if (msg->type == ALPC_REQUEST)
++    {
++        if (req->sync && !(msg->event = create_reply_event( &reply->event )))
++        {
++            free_message( msg );
++            release_object( port );
++            return;
++        }
++        msg->from = port;
++        list_add_tail( &port->sent, &msg->sent_entry );
++    }
++    deliver( dest, msg );
++    release_object( port );
++}
++
++/* Receive the next message */
++DECL_HANDLER(alpc_receive)
++{
++    struct alpc_port *port, *queue;
++    struct alpc_message *msg;
++
++    if (!(port = get_alpc_port( req->handle, 0 ))) return;
++    if (!(msg = next_message( port )))
++    {
++        set_error( port->type == COMMUNICATION_PORT && !port->peer && port->status == DISCONNECTED
++                   ? STATUS_PORT_DISCONNECTED : STATUS_PENDING );
++        release_object( port );
++        return;
++    }
++    reply->total = msg->size;
++    if (msg->size > req->max_size)
++    {
++        set_error( STATUS_BUFFER_TOO_SMALL );
++        release_object( port );
++        return;
++    }
++    queue = msg->where;
++    reply->type     = msg->type;
++    reply->msg_id   = msg->id;
++    reply->pid      = msg->pid;
++    reply->tid      = msg->tid;
++    reply->sequence = msg->sequence;
++    reply->context  = msg->target ? msg->target->context : port->context;
++    if (msg->passed && req->want_handle)
++        reply->passed = alloc_handle_no_access_check( current->process, msg->passed, msg->passed_access, 0 );
++    set_reply_data( msg->data, msg->size );
++
++    unlink_message( msg );
++    msg->receiver = current->id;
++    if (msg->type == ALPC_CONNECTION_REQUEST || (msg->type == ALPC_REQUEST && msg->from))
++    {
++        msg->where = queue;
++        msg->pending = 1;
++        list_add_tail( &queue->pending, &msg->entry );
++    }
++    else if (!msg->from) free_message( msg );
++    release_object( port );
++}
++
++/* Get the reply to a synchronous request */
++DECL_HANDLER(alpc_get_reply)
++{
++    struct alpc_port *port;
++    struct alpc_message *msg;
++
++    if (!(port = get_alpc_port( req->handle, 0 ))) return;
++    if (!(msg = find_message( &port->sent, req->msg_id, 1 )))
++    {
++        set_error( STATUS_INVALID_PARAMETER );
++        release_object( port );
++        return;
++    }
++    if (!msg->replied)
++    {
++        if (req->cancel) free_message( msg );
++        set_error( req->cancel ? STATUS_TIMEOUT : STATUS_PENDING );
++        release_object( port );
++        return;
++    }
++    if (msg->reply)
++    {
++        reply->total = msg->reply->size;
++        if (msg->reply->size > req->max_size)
++        {
++            set_error( STATUS_BUFFER_TOO_SMALL );
++            release_object( port );
++            return;
++        }
++        reply->type     = msg->reply->type;
++        reply->reply_id = msg->reply->id;
++        reply->pid      = msg->reply->pid;
++        reply->tid      = msg->reply->tid;
++        set_reply_data( msg->reply->data, msg->reply->size );
++    }
++    set_error( msg->reply_status );
++    free_message( msg );
++    release_object( port );
++}
++
++/* Disconnect a communication port */
++DECL_HANDLER(alpc_disconnect)
++{
++    struct alpc_port *port;
++
++    if (!(port = get_alpc_port( req->handle, 0 ))) return;
++    if (port->type == COMMUNICATION_PORT) disconnect_port( port );
++    release_object( port );
++}
+diff --git a/server/protocol.def b/server/protocol.def
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -4375,3 +4375,95 @@
+ @REPLY
+     obj_handle_t        handle;         /* handle to the ALPC port */
+ @END
++
++
++/* Connect to a named ALPC connection port */
++@REQ(alpc_connect_port)
++    unsigned int        flags;          /* flags in port attributes */
++    VARARG(objattr,object_attributes);  /* the connection port's name */
++    VARARG(data,bytes);                 /* the connection message */
++@REPLY
++    obj_handle_t        handle;         /* the client communication port */
++    obj_handle_t        event;          /* signaled when the server accepts or refuses */
++    unsigned int        msg_id;         /* the connection request */
++@END
++
++
++/* Get the server's answer to a connection request */
++@REQ(alpc_connect_result)
++    obj_handle_t        handle;         /* the client communication port */
++    int                 cancel;         /* give up waiting */
++@REPLY
++    process_id_t        pid;            /* the server's process */
++    thread_id_t         tid;            /* the thread that accepted */
++    unsigned int        msg_id;         /* the connection request */
++    VARARG(data,bytes);                 /* the reply message */
++@END
++
++
++/* Accept or refuse a connection request */
++@REQ(alpc_accept_port)
++    obj_handle_t        handle;         /* the connection port */
++    unsigned int        msg_id;         /* the connection request */
++    int                 accept;         /* accept it */
++    client_ptr_t        context;        /* port context of the new communication port */
++    VARARG(data,bytes);                 /* the reply message */
++@REPLY
++    obj_handle_t        comm_port;      /* the server communication port */
++@END
++
++
++/* Send a message, or a reply to one, on an ALPC port */
++@REQ(alpc_send)
++    obj_handle_t        handle;         /* the port */
++    unsigned int        flags;          /* ALPC_MSGFLG_* */
++    unsigned int        reply_to;       /* id of the message this answers, or 0 */
++    unsigned int        type;           /* message type */
++    int                 sync;           /* the sender waits for the reply */
++    obj_handle_t        pass_handle;    /* handle attribute: a handle for the receiver */
++    unsigned int        pass_access;    /* its access, 0 for the same */
++    VARARG(data,bytes);                 /* the message */
++@REPLY
++    unsigned int        msg_id;         /* the new message */
++    obj_handle_t        event;          /* signaled when the reply arrives (sync) */
++@END
++
++
++/* Receive the next message of an ALPC port */
++@REQ(alpc_receive)
++    obj_handle_t        handle;         /* the port */
++    data_size_t         max_size;       /* room for the message data */
++    int                 want_handle;    /* the receiver takes a passed handle */
++@REPLY
++    unsigned int        type;           /* message type */
++    unsigned int        msg_id;         /* message id */
++    process_id_t        pid;            /* the sender */
++    thread_id_t         tid;
++    client_ptr_t        context;        /* port context */
++    unsigned int        sequence;       /* message sequence number */
++    data_size_t         total;          /* message data size */
++    obj_handle_t        passed;         /* the handle passed with the message */
++    VARARG(data,bytes);                 /* the message */
++@END
++
++
++/* Get the reply to a synchronous request */
++@REQ(alpc_get_reply)
++    obj_handle_t        handle;         /* the port that sent it */
++    unsigned int        msg_id;         /* the request */
++    int                 cancel;         /* give up waiting */
++    data_size_t         max_size;       /* room for the reply data */
++@REPLY
++    unsigned int        type;           /* message type */
++    unsigned int        reply_id;       /* the reply's id */
++    process_id_t        pid;            /* who replied */
++    thread_id_t         tid;
++    data_size_t         total;          /* reply data size */
++    VARARG(data,bytes);                 /* the reply */
++@END
++
++
++/* Disconnect an ALPC communication port */
++@REQ(alpc_disconnect)
++    obj_handle_t        handle;         /* the port */
++@END
+diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
+--- a/include/wine/server_protocol.h
++++ b/include/wine/server_protocol.h
+@@ -6269,6 +6269,141 @@
+ };
+ 
+ 
++
++struct alpc_connect_port_request
++{
++    struct request_header __header;
++    unsigned int        flags;
++    /* VARARG(objattr,object_attributes); */
++    /* VARARG(data,bytes); */
++};
++struct alpc_connect_port_reply
++{
++    struct reply_header __header;
++    obj_handle_t        handle;
++    obj_handle_t        event;
++    unsigned int        msg_id;
++    char __pad_20[4];
++};
++
++
++
++struct alpc_connect_result_request
++{
++    struct request_header __header;
++    obj_handle_t        handle;
++    int                 cancel;
++    char __pad_20[4];
++};
++struct alpc_connect_result_reply
++{
++    struct reply_header __header;
++    process_id_t        pid;
++    thread_id_t         tid;
++    unsigned int        msg_id;
++    /* VARARG(data,bytes); */
++    char __pad_20[4];
++};
++
++
++
++struct alpc_accept_port_request
++{
++    struct request_header __header;
++    obj_handle_t        handle;
++    unsigned int        msg_id;
++    int                 accept;
++    client_ptr_t        context;
++    /* VARARG(data,bytes); */
++};
++struct alpc_accept_port_reply
++{
++    struct reply_header __header;
++    obj_handle_t        comm_port;
++    char __pad_12[4];
++};
++
++
++
++struct alpc_send_request
++{
++    struct request_header __header;
++    obj_handle_t        handle;
++    unsigned int        flags;
++    unsigned int        reply_to;
++    unsigned int        type;
++    int                 sync;
++    obj_handle_t        pass_handle;
++    unsigned int        pass_access;
++    /* VARARG(data,bytes); */
++};
++struct alpc_send_reply
++{
++    struct reply_header __header;
++    unsigned int        msg_id;
++    obj_handle_t        event;
++};
++
++
++
++struct alpc_receive_request
++{
++    struct request_header __header;
++    obj_handle_t        handle;
++    data_size_t         max_size;
++    int                 want_handle;
++};
++struct alpc_receive_reply
++{
++    struct reply_header __header;
++    unsigned int        type;
++    unsigned int        msg_id;
++    process_id_t        pid;
++    thread_id_t         tid;
++    client_ptr_t        context;
++    unsigned int        sequence;
++    data_size_t         total;
++    obj_handle_t        passed;
++    /* VARARG(data,bytes); */
++    char __pad_44[4];
++};
++
++
++
++struct alpc_get_reply_request
++{
++    struct request_header __header;
++    obj_handle_t        handle;
++    unsigned int        msg_id;
++    int                 cancel;
++    data_size_t         max_size;
++    char __pad_28[4];
++};
++struct alpc_get_reply_reply
++{
++    struct reply_header __header;
++    unsigned int        type;
++    unsigned int        reply_id;
++    process_id_t        pid;
++    thread_id_t         tid;
++    data_size_t         total;
++    /* VARARG(data,bytes); */
++    char __pad_28[4];
++};
++
++
++
++struct alpc_disconnect_request
++{
++    struct request_header __header;
++    obj_handle_t        handle;
++};
++struct alpc_disconnect_reply
++{
++    struct reply_header __header;
++};
++
++
+ enum request
+ {
+     REQ_new_process,
+@@ -6578,6 +6713,13 @@
+     REQ_d3dkmt_sync_wait,
+     REQ_d3dkmt_sync_signal,
+     REQ_alpc_create_port,
++    REQ_alpc_connect_port,
++    REQ_alpc_connect_result,
++    REQ_alpc_accept_port,
++    REQ_alpc_send,
++    REQ_alpc_receive,
++    REQ_alpc_get_reply,
++    REQ_alpc_disconnect,
+     REQ_NB_REQUESTS
+ };
+ 
+@@ -6892,6 +7034,13 @@
+     struct d3dkmt_sync_wait_request d3dkmt_sync_wait_request;
+     struct d3dkmt_sync_signal_request d3dkmt_sync_signal_request;
+     struct alpc_create_port_request alpc_create_port_request;
++    struct alpc_connect_port_request alpc_connect_port_request;
++    struct alpc_connect_result_request alpc_connect_result_request;
++    struct alpc_accept_port_request alpc_accept_port_request;
++    struct alpc_send_request alpc_send_request;
++    struct alpc_receive_request alpc_receive_request;
++    struct alpc_get_reply_request alpc_get_reply_request;
++    struct alpc_disconnect_request alpc_disconnect_request;
+ };
+ union generic_reply
+ {
+@@ -7204,8 +7353,15 @@
+     struct d3dkmt_sync_wait_reply d3dkmt_sync_wait_reply;
+     struct d3dkmt_sync_signal_reply d3dkmt_sync_signal_reply;
+     struct alpc_create_port_reply alpc_create_port_reply;
++    struct alpc_connect_port_reply alpc_connect_port_reply;
++    struct alpc_connect_result_reply alpc_connect_result_reply;
++    struct alpc_accept_port_reply alpc_accept_port_reply;
++    struct alpc_send_reply alpc_send_reply;
++    struct alpc_receive_reply alpc_receive_reply;
++    struct alpc_get_reply_reply alpc_get_reply_reply;
++    struct alpc_disconnect_reply alpc_disconnect_reply;
+ };
+ 
+-#define SERVER_PROTOCOL_VERSION 993
++#define SERVER_PROTOCOL_VERSION 995
+ 
+ #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
+diff --git a/server/request_handlers.h b/server/request_handlers.h
+--- a/server/request_handlers.h
++++ b/server/request_handlers.h
+@@ -314,6 +314,13 @@
+ DECL_HANDLER(d3dkmt_sync_wait);
+ DECL_HANDLER(d3dkmt_sync_signal);
+ DECL_HANDLER(alpc_create_port);
++DECL_HANDLER(alpc_connect_port);
++DECL_HANDLER(alpc_connect_result);
++DECL_HANDLER(alpc_accept_port);
++DECL_HANDLER(alpc_send);
++DECL_HANDLER(alpc_receive);
++DECL_HANDLER(alpc_get_reply);
++DECL_HANDLER(alpc_disconnect);
+ 
+ typedef void (*req_handler)( const void *req, void *reply );
+ static const req_handler req_handlers[REQ_NB_REQUESTS] =
+@@ -625,6 +632,13 @@
+     (req_handler)req_d3dkmt_sync_wait,
+     (req_handler)req_d3dkmt_sync_signal,
+     (req_handler)req_alpc_create_port,
++    (req_handler)req_alpc_connect_port,
++    (req_handler)req_alpc_connect_result,
++    (req_handler)req_alpc_accept_port,
++    (req_handler)req_alpc_send,
++    (req_handler)req_alpc_receive,
++    (req_handler)req_alpc_get_reply,
++    (req_handler)req_alpc_disconnect,
+ };
+ 
+ C_ASSERT( sizeof(abstime_t) == 8 );
+@@ -2386,3 +2400,60 @@
+ C_ASSERT( sizeof(struct alpc_create_port_request) == 24 );
+ C_ASSERT( offsetof(struct alpc_create_port_reply, handle) == 8 );
+ C_ASSERT( sizeof(struct alpc_create_port_reply) == 16 );
++C_ASSERT( offsetof(struct alpc_connect_port_request, flags) == 12 );
++C_ASSERT( sizeof(struct alpc_connect_port_request) == 16 );
++C_ASSERT( offsetof(struct alpc_connect_port_reply, handle) == 8 );
++C_ASSERT( offsetof(struct alpc_connect_port_reply, event) == 12 );
++C_ASSERT( offsetof(struct alpc_connect_port_reply, msg_id) == 16 );
++C_ASSERT( sizeof(struct alpc_connect_port_reply) == 24 );
++C_ASSERT( offsetof(struct alpc_connect_result_request, handle) == 12 );
++C_ASSERT( offsetof(struct alpc_connect_result_request, cancel) == 16 );
++C_ASSERT( sizeof(struct alpc_connect_result_request) == 24 );
++C_ASSERT( offsetof(struct alpc_connect_result_reply, pid) == 8 );
++C_ASSERT( offsetof(struct alpc_connect_result_reply, tid) == 12 );
++C_ASSERT( offsetof(struct alpc_connect_result_reply, msg_id) == 16 );
++C_ASSERT( sizeof(struct alpc_connect_result_reply) == 24 );
++C_ASSERT( offsetof(struct alpc_accept_port_request, handle) == 12 );
++C_ASSERT( offsetof(struct alpc_accept_port_request, msg_id) == 16 );
++C_ASSERT( offsetof(struct alpc_accept_port_request, accept) == 20 );
++C_ASSERT( offsetof(struct alpc_accept_port_request, context) == 24 );
++C_ASSERT( sizeof(struct alpc_accept_port_request) == 32 );
++C_ASSERT( offsetof(struct alpc_accept_port_reply, comm_port) == 8 );
++C_ASSERT( sizeof(struct alpc_accept_port_reply) == 16 );
++C_ASSERT( offsetof(struct alpc_send_request, handle) == 12 );
++C_ASSERT( offsetof(struct alpc_send_request, flags) == 16 );
++C_ASSERT( offsetof(struct alpc_send_request, reply_to) == 20 );
++C_ASSERT( offsetof(struct alpc_send_request, type) == 24 );
++C_ASSERT( offsetof(struct alpc_send_request, sync) == 28 );
++C_ASSERT( offsetof(struct alpc_send_request, pass_handle) == 32 );
++C_ASSERT( offsetof(struct alpc_send_request, pass_access) == 36 );
++C_ASSERT( sizeof(struct alpc_send_request) == 40 );
++C_ASSERT( offsetof(struct alpc_send_reply, msg_id) == 8 );
++C_ASSERT( offsetof(struct alpc_send_reply, event) == 12 );
++C_ASSERT( sizeof(struct alpc_send_reply) == 16 );
++C_ASSERT( offsetof(struct alpc_receive_request, handle) == 12 );
++C_ASSERT( offsetof(struct alpc_receive_request, max_size) == 16 );
++C_ASSERT( offsetof(struct alpc_receive_request, want_handle) == 20 );
++C_ASSERT( sizeof(struct alpc_receive_request) == 24 );
++C_ASSERT( offsetof(struct alpc_receive_reply, type) == 8 );
++C_ASSERT( offsetof(struct alpc_receive_reply, msg_id) == 12 );
++C_ASSERT( offsetof(struct alpc_receive_reply, pid) == 16 );
++C_ASSERT( offsetof(struct alpc_receive_reply, tid) == 20 );
++C_ASSERT( offsetof(struct alpc_receive_reply, context) == 24 );
++C_ASSERT( offsetof(struct alpc_receive_reply, sequence) == 32 );
++C_ASSERT( offsetof(struct alpc_receive_reply, total) == 36 );
++C_ASSERT( offsetof(struct alpc_receive_reply, passed) == 40 );
++C_ASSERT( sizeof(struct alpc_receive_reply) == 48 );
++C_ASSERT( offsetof(struct alpc_get_reply_request, handle) == 12 );
++C_ASSERT( offsetof(struct alpc_get_reply_request, msg_id) == 16 );
++C_ASSERT( offsetof(struct alpc_get_reply_request, cancel) == 20 );
++C_ASSERT( offsetof(struct alpc_get_reply_request, max_size) == 24 );
++C_ASSERT( sizeof(struct alpc_get_reply_request) == 32 );
++C_ASSERT( offsetof(struct alpc_get_reply_reply, type) == 8 );
++C_ASSERT( offsetof(struct alpc_get_reply_reply, reply_id) == 12 );
++C_ASSERT( offsetof(struct alpc_get_reply_reply, pid) == 16 );
++C_ASSERT( offsetof(struct alpc_get_reply_reply, tid) == 20 );
++C_ASSERT( offsetof(struct alpc_get_reply_reply, total) == 24 );
++C_ASSERT( sizeof(struct alpc_get_reply_reply) == 32 );
++C_ASSERT( offsetof(struct alpc_disconnect_request, handle) == 12 );
++C_ASSERT( sizeof(struct alpc_disconnect_request) == 16 );
+diff --git a/server/request_trace.h b/server/request_trace.h
+--- a/server/request_trace.h
++++ b/server/request_trace.h
+@@ -3530,6 +3530,109 @@
+     fprintf( stderr, " handle=%04x", req->handle );
+ }
+ 
++static void dump_alpc_connect_port_request( const struct alpc_connect_port_request *req )
++{
++    fprintf( stderr, " flags=%08x", req->flags );
++    dump_varargs_object_attributes( ", objattr=", cur_size );
++    dump_varargs_bytes( ", data=", cur_size );
++}
++
++static void dump_alpc_connect_port_reply( const struct alpc_connect_port_reply *req )
++{
++    fprintf( stderr, " handle=%04x", req->handle );
++    fprintf( stderr, ", event=%04x", req->event );
++    fprintf( stderr, ", msg_id=%08x", req->msg_id );
++}
++
++static void dump_alpc_connect_result_request( const struct alpc_connect_result_request *req )
++{
++    fprintf( stderr, " handle=%04x", req->handle );
++    fprintf( stderr, ", cancel=%d", req->cancel );
++}
++
++static void dump_alpc_connect_result_reply( const struct alpc_connect_result_reply *req )
++{
++    fprintf( stderr, " pid=%04x", req->pid );
++    fprintf( stderr, ", tid=%04x", req->tid );
++    fprintf( stderr, ", msg_id=%08x", req->msg_id );
++    dump_varargs_bytes( ", data=", cur_size );
++}
++
++static void dump_alpc_accept_port_request( const struct alpc_accept_port_request *req )
++{
++    fprintf( stderr, " handle=%04x", req->handle );
++    fprintf( stderr, ", msg_id=%08x", req->msg_id );
++    fprintf( stderr, ", accept=%d", req->accept );
++    dump_uint64( ", context=", &req->context );
++    dump_varargs_bytes( ", data=", cur_size );
++}
++
++static void dump_alpc_accept_port_reply( const struct alpc_accept_port_reply *req )
++{
++    fprintf( stderr, " comm_port=%04x", req->comm_port );
++}
++
++static void dump_alpc_send_request( const struct alpc_send_request *req )
++{
++    fprintf( stderr, " handle=%04x", req->handle );
++    fprintf( stderr, ", flags=%08x", req->flags );
++    fprintf( stderr, ", reply_to=%08x", req->reply_to );
++    fprintf( stderr, ", type=%08x", req->type );
++    fprintf( stderr, ", sync=%d", req->sync );
++    fprintf( stderr, ", pass_handle=%04x", req->pass_handle );
++    fprintf( stderr, ", pass_access=%08x", req->pass_access );
++    dump_varargs_bytes( ", data=", cur_size );
++}
++
++static void dump_alpc_send_reply( const struct alpc_send_reply *req )
++{
++    fprintf( stderr, " msg_id=%08x", req->msg_id );
++    fprintf( stderr, ", event=%04x", req->event );
++}
++
++static void dump_alpc_receive_request( const struct alpc_receive_request *req )
++{
++    fprintf( stderr, " handle=%04x", req->handle );
++    fprintf( stderr, ", max_size=%u", req->max_size );
++    fprintf( stderr, ", want_handle=%d", req->want_handle );
++}
++
++static void dump_alpc_receive_reply( const struct alpc_receive_reply *req )
++{
++    fprintf( stderr, " type=%08x", req->type );
++    fprintf( stderr, ", msg_id=%08x", req->msg_id );
++    fprintf( stderr, ", pid=%04x", req->pid );
++    fprintf( stderr, ", tid=%04x", req->tid );
++    dump_uint64( ", context=", &req->context );
++    fprintf( stderr, ", sequence=%08x", req->sequence );
++    fprintf( stderr, ", total=%u", req->total );
++    fprintf( stderr, ", passed=%04x", req->passed );
++    dump_varargs_bytes( ", data=", cur_size );
++}
++
++static void dump_alpc_get_reply_request( const struct alpc_get_reply_request *req )
++{
++    fprintf( stderr, " handle=%04x", req->handle );
++    fprintf( stderr, ", msg_id=%08x", req->msg_id );
++    fprintf( stderr, ", cancel=%d", req->cancel );
++    fprintf( stderr, ", max_size=%u", req->max_size );
++}
++
++static void dump_alpc_get_reply_reply( const struct alpc_get_reply_reply *req )
++{
++    fprintf( stderr, " type=%08x", req->type );
++    fprintf( stderr, ", reply_id=%08x", req->reply_id );
++    fprintf( stderr, ", pid=%04x", req->pid );
++    fprintf( stderr, ", tid=%04x", req->tid );
++    fprintf( stderr, ", total=%u", req->total );
++    dump_varargs_bytes( ", data=", cur_size );
++}
++
++static void dump_alpc_disconnect_request( const struct alpc_disconnect_request *req )
++{
++    fprintf( stderr, " handle=%04x", req->handle );
++}
++
+ typedef void (*dump_func)( const void *req );
+ 
+ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
+@@ -3841,6 +3944,13 @@
+     (dump_func)dump_d3dkmt_sync_wait_request,
+     (dump_func)dump_d3dkmt_sync_signal_request,
+     (dump_func)dump_alpc_create_port_request,
++    (dump_func)dump_alpc_connect_port_request,
++    (dump_func)dump_alpc_connect_result_request,
++    (dump_func)dump_alpc_accept_port_request,
++    (dump_func)dump_alpc_send_request,
++    (dump_func)dump_alpc_receive_request,
++    (dump_func)dump_alpc_get_reply_request,
++    (dump_func)dump_alpc_disconnect_request,
+ };
+ 
+ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
+@@ -4152,6 +4262,13 @@
+     (dump_func)dump_d3dkmt_sync_wait_reply,
+     NULL,
+     (dump_func)dump_alpc_create_port_reply,
++    (dump_func)dump_alpc_connect_port_reply,
++    (dump_func)dump_alpc_connect_result_reply,
++    (dump_func)dump_alpc_accept_port_reply,
++    (dump_func)dump_alpc_send_reply,
++    (dump_func)dump_alpc_receive_reply,
++    (dump_func)dump_alpc_get_reply_reply,
++    NULL,
+ };
+ 
+ static const char * const req_names[REQ_NB_REQUESTS] =
+@@ -4463,6 +4580,13 @@
+     "d3dkmt_sync_wait",
+     "d3dkmt_sync_signal",
+     "alpc_create_port",
++    "alpc_connect_port",
++    "alpc_connect_result",
++    "alpc_accept_port",
++    "alpc_send",
++    "alpc_receive",
++    "alpc_get_reply",
++    "alpc_disconnect",
+ };
+ 
+ static const struct
+@@ -4591,6 +4715,8 @@
+     { "PIPE_EMPTY",                  STATUS_PIPE_EMPTY },
+     { "PIPE_LISTENING",              STATUS_PIPE_LISTENING },
+     { "PIPE_NOT_AVAILABLE",          STATUS_PIPE_NOT_AVAILABLE },
++    { "PORT_CONNECTION_REFUSED",     STATUS_PORT_CONNECTION_REFUSED },
++    { "PORT_DISCONNECTED",           STATUS_PORT_DISCONNECTED },
+     { "PORT_NOT_SET",                STATUS_PORT_NOT_SET },
+     { "PREDEFINED_HANDLE",           STATUS_PREDEFINED_HANDLE },
+     { "PRIVILEGE_NOT_HELD",          STATUS_PRIVILEGE_NOT_HELD },
+@@ -4599,6 +4725,7 @@
+     { "PROCESS_NOT_IN_JOB",          STATUS_PROCESS_NOT_IN_JOB },
+     { "RANGE_NOT_LOCKED",            STATUS_RANGE_NOT_LOCKED },
+     { "REPARSE_POINT_NOT_RESOLVED",  STATUS_REPARSE_POINT_NOT_RESOLVED },
++    { "REPLY_MESSAGE_MISMATCH",      STATUS_REPLY_MESSAGE_MISMATCH },
+     { "SECTION_TOO_BIG",             STATUS_SECTION_TOO_BIG },
+     { "SEMAPHORE_LIMIT_EXCEEDED",    STATUS_SEMAPHORE_LIMIT_EXCEEDED },
+     { "SHARING_VIOLATION",           STATUS_SHARING_VIOLATION },
+diff --git a/dlls/ntdll/unix/alpc.c b/dlls/ntdll/unix/alpc.c
+--- a/dlls/ntdll/unix/alpc.c
++++ b/dlls/ntdll/unix/alpc.c
+@@ -29,15 +29,78 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(alpc);
+ 
++/* where an attribute sits in an attribute buffer: higher bits come first */
++static void *get_attribute( ALPC_MESSAGE_ATTRIBUTES *attr, ULONG flag )
++{
++    static const struct { ULONG flag; SIZE_T size; } sizes[] =
++    {
++        { ALPC_MESSAGE_SECURITY_ATTRIBUTE, sizeof(ALPC_SECURITY_ATTR) },
++        { ALPC_MESSAGE_VIEW_ATTRIBUTE, sizeof(ALPC_VIEW_ATTR) },
++        { ALPC_MESSAGE_CONTEXT_ATTRIBUTE, sizeof(ALPC_CONTEXT_ATTR) },
++        { ALPC_MESSAGE_HANDLE_ATTRIBUTE, sizeof(ALPC_HANDLE_ATTR) },
++        { ALPC_MESSAGE_TOKEN_ATTRIBUTE, sizeof(ALPC_TOKEN_ATTR) },
++        { ALPC_MESSAGE_DIRECT_ATTRIBUTE, sizeof(ALPC_DIRECT_ATTR) },
++        { ALPC_MESSAGE_WORK_ON_BEHALF_ATTRIBUTE, sizeof(ALPC_WORK_ON_BEHALF_ATTR) },
++    };
++    SIZE_T offset = sizeof(*attr);
++    unsigned int i;
++
++    if (!attr || !(attr->AllocatedAttributes & flag)) return NULL;
++    for (i = 0; i < ARRAY_SIZE(sizes) && sizes[i].flag != flag; i++)
++        if (attr->AllocatedAttributes & sizes[i].flag) offset += sizes[i].size;
++    return (char *)attr + offset;
++}
++
++static void fill_header( ALPC_PORT_MESSAGE *msg, unsigned int type, unsigned int id, process_id_t pid,
++                         thread_id_t tid, data_size_t size )
++{
++    msg->DataLength = size;
++    msg->TotalLength = sizeof(*msg) + size;
++    msg->Type = type;
++    msg->DataInfoOffset = 0;
++    msg->ClientId.UniqueProcess = ULongToHandle( pid );
++    msg->ClientId.UniqueThread = ULongToHandle( tid );
++    msg->MessageId = id;
++    msg->ClientViewSize = 0;
++}
++
++/* room for message data in a buffer of buffer_size bytes, header included */
++static data_size_t data_room( SIZE_T *buffer_size )
++{
++    SIZE_T size = buffer_size ? *buffer_size : 0x10000;
++
++    if (size <= sizeof(ALPC_PORT_MESSAGE)) return 0;
++    size -= sizeof(ALPC_PORT_MESSAGE);
++    return min( size, 0xffff - sizeof(ALPC_PORT_MESSAGE) );
++}
++
+ NTSTATUS WINAPI NtAlpcAcceptConnectPort( HANDLE *communication_port, HANDLE connection_port,
+                                          DWORD flags, OBJECT_ATTRIBUTES *obj_attr,
+                                          ALPC_PORT_ATTRIBUTES *port_attr, void *port_context,
+                                          ALPC_PORT_MESSAGE *send_msg,
+                                          ALPC_MESSAGE_ATTRIBUTES *send_msg_attr, BOOLEAN accept )
+ {
+-    FIXME( "%p, %p, %#x, %p, %p, %p, %p, %p, %d stub!\n", communication_port, connection_port,
++    unsigned int status;
++
++    TRACE( "%p, %p, %#x, %p, %p, %p, %p, %p, %d\n", communication_port, connection_port,
+            (unsigned int)flags, obj_attr, port_attr, port_context, send_msg, send_msg_attr, accept );
+-    return STATUS_NOT_IMPLEMENTED;
++
++    if (!send_msg) return STATUS_INVALID_PARAMETER;
++    if (communication_port) *communication_port = NULL;
++
++    SERVER_START_REQ( alpc_accept_port )
++    {
++        req->handle  = wine_server_obj_handle( connection_port );
++        req->msg_id  = send_msg->MessageId;
++        req->accept  = accept;
++        req->context = wine_server_client_ptr( port_context );
++        wine_server_add_data( req, send_msg + 1, send_msg->DataLength );
++        if (!(status = wine_server_call( req )) && communication_port)
++            *communication_port = wine_server_ptr_handle( reply->comm_port );
++    }
++    SERVER_END_REQ;
++    TRACE( "-> %#x, %p\n", status, communication_port ? *communication_port : NULL );
++    return status;
+ }
+ 
+ NTSTATUS WINAPI NtAlpcConnectPort( HANDLE *port_handle, UNICODE_STRING *port_name,
+@@ -47,10 +110,65 @@
+                                    ALPC_MESSAGE_ATTRIBUTES *send_msg_attr,
+                                    ALPC_MESSAGE_ATTRIBUTES *recv_msg_attr, LARGE_INTEGER *timeout )
+ {
+-    FIXME( "%p, %s, %p, %p, %#x, %p, %p, %p, %p, %p, %p stub!\n", port_handle,
++    struct object_attributes *objattr;
++    OBJECT_ATTRIBUTES attr;
++    HANDLE port = 0, event = 0;
++    unsigned int status, msg_id = 0;
++    data_size_t len;
++
++    TRACE( "%p, %s, %p, %p, %#x, %p, %p, %p, %p, %p, %p\n", port_handle,
+            debugstr_us( port_name ), obj_attr, port_attr, (unsigned int)flags, required_server_sid,
+            connect_msg, connect_msg_size, send_msg_attr, recv_msg_attr, timeout );
+-    return STATUS_NOT_IMPLEMENTED;
++
++    if (!port_handle || !port_name) return STATUS_INVALID_PARAMETER;
++    *port_handle = NULL;
++
++    InitializeObjectAttributes( &attr, port_name, OBJ_CASE_INSENSITIVE, 0, NULL );
++    if ((status = wine_server_alloc_object_attributes( &attr, &objattr, &len ))) return status;
++
++    SERVER_START_REQ( alpc_connect_port )
++    {
++        req->flags = port_attr ? port_attr->Flags : 0;
++        wine_server_add_data( req, objattr, len );
++        if (connect_msg) wine_server_add_data( req, connect_msg + 1, connect_msg->DataLength );
++        if (!(status = wine_server_call( req )))
++        {
++            port = wine_server_ptr_handle( reply->handle );
++            event = wine_server_ptr_handle( reply->event );
++            msg_id = reply->msg_id;
++        }
++    }
++    SERVER_END_REQ;
++    free( objattr );
++    if (status)
++    {
++        TRACE( "-> %#x\n", status );
++        return status;
++    }
++
++    status = NtWaitForSingleObject( event, FALSE, timeout );
++    NtClose( event );
++
++    SERVER_START_REQ( alpc_connect_result )
++    {
++        req->handle = wine_server_obj_handle( port );
++        req->cancel = (status == STATUS_TIMEOUT);
++        if (connect_msg) wine_server_set_reply( req, connect_msg + 1, data_room( connect_msg_size ) );
++        status = wine_server_call( req );
++        if (connect_msg)
++        {
++            fill_header( connect_msg, 11 /* LPC_CONNECTION_REPLY */, msg_id, reply->pid, reply->tid,
++                         wine_server_reply_size( reply ) );
++            if (connect_msg_size) *connect_msg_size = connect_msg->TotalLength;
++        }
++    }
++    SERVER_END_REQ;
++
++    if (recv_msg_attr) recv_msg_attr->ValidAttributes = 0;
++    if (status) NtClose( port );
++    else *port_handle = port;
++    TRACE( "-> %#x, %p\n", status, *port_handle );
++    return status;
+ }
+ 
+ NTSTATUS WINAPI NtAlpcCreatePort( HANDLE *port_handle, OBJECT_ATTRIBUTES *attr, ALPC_PORT_ATTRIBUTES *port_attr )
+@@ -112,8 +230,42 @@
+ 
+ NTSTATUS WINAPI NtAlpcDisconnectPort( HANDLE port_handle, ULONG flags )
+ {
+-    FIXME( "%p, %#x stub!\n", port_handle, (unsigned int)flags );
+-    return STATUS_NOT_IMPLEMENTED;
++    unsigned int status;
++
++    TRACE( "%p, %#x\n", port_handle, (unsigned int)flags );
++
++    SERVER_START_REQ( alpc_disconnect )
++    {
++        req->handle = wine_server_obj_handle( port_handle );
++        status = wine_server_call( req );
++    }
++    SERVER_END_REQ;
++    return status;
++}
++
++static void fill_receive_attributes( ALPC_MESSAGE_ATTRIBUTES *attr, client_ptr_t context, unsigned int sequence,
++                                     unsigned int id, obj_handle_t passed )
++{
++    ALPC_CONTEXT_ATTR *context_attr;
++    ALPC_HANDLE_ATTR *handle_attr;
++
++    if (!attr) return;
++    attr->ValidAttributes = 0;
++    if ((context_attr = get_attribute( attr, ALPC_MESSAGE_CONTEXT_ATTRIBUTE )))
++    {
++        context_attr->PortContext = wine_server_get_ptr( context );
++        context_attr->MessageContext = NULL;
++        context_attr->Sequence = sequence;
++        context_attr->MessageId = id;
++        context_attr->CallbackId = 0;
++        attr->ValidAttributes |= ALPC_MESSAGE_CONTEXT_ATTRIBUTE;
++    }
++    if (passed && (handle_attr = get_attribute( attr, ALPC_MESSAGE_HANDLE_ATTRIBUTE )))
++    {
++        memset( handle_attr, 0, sizeof(*handle_attr) );
++        handle_attr->Handle = wine_server_ptr_handle( passed );
++        attr->ValidAttributes |= ALPC_MESSAGE_HANDLE_ATTRIBUTE;
++    }
+ }
+ 
+ NTSTATUS WINAPI NtAlpcSendWaitReceivePort( HANDLE port_handle, ULONG flags,
+@@ -123,13 +275,139 @@
+                                            ALPC_MESSAGE_ATTRIBUTES *recv_msg_attr,
+                                            LARGE_INTEGER *timeout )
+ {
+-    FIXME( "%p, %#x, %p, %p, %p, %p, %p, %p stub!\n", port_handle, (unsigned int)flags, send_msg,
++    BOOL sync = (flags & 0x20000 /* ALPC_MSGFLG_SYNC_REQUEST */) && recv_msg;
++    unsigned int status = STATUS_SUCCESS, msg_id = 0;
++    HANDLE event = 0;
++
++    TRACE( "%p, %#x, %p, %p, %p, %p, %p, %p\n", port_handle, (unsigned int)flags, send_msg,
+            send_msg_attr, recv_msg, recv_buffer_size, recv_msg_attr, timeout );
+-    return STATUS_NOT_IMPLEMENTED;
++
++    if (send_msg)
++    {
++        ALPC_HANDLE_ATTR *handle_attr = NULL;
++
++        if (send_msg_attr && (send_msg_attr->ValidAttributes & ALPC_MESSAGE_HANDLE_ATTRIBUTE))
++            handle_attr = get_attribute( send_msg_attr, ALPC_MESSAGE_HANDLE_ATTRIBUTE );
++        if (send_msg_attr && (send_msg_attr->ValidAttributes & ~(ALPC_MESSAGE_HANDLE_ATTRIBUTE |
++                                                                 ALPC_MESSAGE_CONTEXT_ATTRIBUTE)))
++            FIXME( "send attributes %#x\n", (unsigned int)send_msg_attr->ValidAttributes );
++
++        SERVER_START_REQ( alpc_send )
++        {
++            req->handle      = wine_server_obj_handle( port_handle );
++            req->flags       = flags;
++            req->reply_to    = send_msg->MessageId;
++            req->type        = send_msg->Type & 0xff;
++            req->sync        = sync;
++            req->pass_handle = handle_attr ? wine_server_obj_handle( handle_attr->Handle ) : 0;
++            req->pass_access = handle_attr ? handle_attr->DesiredAccess : 0;
++            wine_server_add_data( req, send_msg + 1, send_msg->DataLength );
++            if (!(status = wine_server_call( req )))
++            {
++                msg_id = reply->msg_id;
++                event = wine_server_ptr_handle( reply->event );
++            }
++        }
++        SERVER_END_REQ;
++        if (TRACE_ON(alpc))
++        {
++            const unsigned int *h = (const unsigned int *)send_msg;
++            TRACE( "header %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
++                   h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8], h[9] );
++        }
++        TRACE( "sent %u (reply to %u, type %u, %u bytes) -> %#x\n", msg_id, (unsigned int)send_msg->MessageId,
++               send_msg->Type & 0xff, send_msg->DataLength, status );
++        if (status) return status;
++        if (send_msg_attr) send_msg_attr->ValidAttributes = 0;
++    }
++
++    if (sync)
++    {
++        status = NtWaitForSingleObject( event, FALSE, timeout );
++        NtClose( event );
++        SERVER_START_REQ( alpc_get_reply )
++        {
++            req->handle   = wine_server_obj_handle( port_handle );
++            req->msg_id   = msg_id;
++            req->cancel   = (status != STATUS_SUCCESS);
++            req->max_size = data_room( recv_buffer_size );
++            wine_server_set_reply( req, recv_msg + 1, data_room( recv_buffer_size ) );
++            status = wine_server_call( req );
++            if (!status)
++            {
++                fill_header( recv_msg, reply->type, reply->reply_id, reply->pid, reply->tid,
++                             wine_server_reply_size( reply ) );
++                if (recv_buffer_size) *recv_buffer_size = recv_msg->TotalLength;
++            }
++            else if (status == STATUS_BUFFER_TOO_SMALL && recv_buffer_size)
++                *recv_buffer_size = sizeof(*recv_msg) + reply->total;
++        }
++        SERVER_END_REQ;
++        if (!status) fill_receive_attributes( recv_msg_attr, 0, 0, recv_msg->MessageId, 0 );
++        TRACE( "reply to %u -> %#x\n", msg_id, status );
++        return status;
++    }
++
++    if (!recv_msg) return status;
++
++    for (;;)
++    {
++        client_ptr_t context = 0;
++        unsigned int sequence = 0;
++        obj_handle_t passed = 0;
++
++        SERVER_START_REQ( alpc_receive )
++        {
++            req->handle      = wine_server_obj_handle( port_handle );
++            req->max_size    = data_room( recv_buffer_size );
++            req->want_handle = get_attribute( recv_msg_attr, ALPC_MESSAGE_HANDLE_ATTRIBUTE ) != NULL;
++            wine_server_set_reply( req, recv_msg + 1, data_room( recv_buffer_size ) );
++            status = wine_server_call( req );
++            if (!status)
++            {
++                fill_header( recv_msg, reply->type, reply->msg_id, reply->pid, reply->tid,
++                             wine_server_reply_size( reply ) );
++                if (recv_buffer_size) *recv_buffer_size = recv_msg->TotalLength;
++                context = reply->context;
++                sequence = reply->sequence;
++                passed = reply->passed;
++            }
++            else if (status == STATUS_BUFFER_TOO_SMALL && recv_buffer_size)
++                *recv_buffer_size = sizeof(*recv_msg) + reply->total;
++        }
++        SERVER_END_REQ;
++
++        if (!status)
++        {
++            fill_receive_attributes( recv_msg_attr, context, sequence, recv_msg->MessageId, passed );
++            TRACE( "received %u (type %u, %u bytes)\n", (unsigned int)recv_msg->MessageId,
++                   recv_msg->Type, recv_msg->DataLength );
++            return status;
++        }
++        if (status != STATUS_PENDING) return status;
++        if (timeout && !timeout->QuadPart) return STATUS_TIMEOUT;
++        status = NtWaitForSingleObject( port_handle, (flags & 0x200000) != 0 /* ALPC_MSGFLG_WAIT_ALERTABLE */, timeout );
++        if (status) return status;
++    }
+ }
+ 
+ NTSTATUS WINAPI NtAlpcImpersonateClientOfPort( HANDLE port_handle, ALPC_PORT_MESSAGE *msg, void *reserved )
+ {
+-    FIXME( "%p, %p, %p stub!\n", port_handle, msg, reserved );
+-    return STATUS_NOT_IMPLEMENTED;
++    SECURITY_QUALITY_OF_SERVICE qos = { sizeof(qos), SecurityImpersonation, SECURITY_DYNAMIC_TRACKING, FALSE };
++    OBJECT_ATTRIBUTES attr;
++    HANDLE token, dup;
++    unsigned int status;
++
++    TRACE( "%p, %p, %p\n", port_handle, msg, reserved );
++
++    /* clients run as the same user: impersonate with this process's token */
++    if ((status = NtOpenProcessToken( NtCurrentProcess(), TOKEN_DUPLICATE, &token ))) return status;
++    InitializeObjectAttributes( &attr, NULL, 0, 0, NULL );
++    attr.SecurityQualityOfService = &qos;
++    status = NtDuplicateToken( token, TOKEN_IMPERSONATE | TOKEN_QUERY, &attr, FALSE, TokenImpersonation, &dup );
++    NtClose( token );
++    if (status) return status;
++    status = NtSetInformationThread( GetCurrentThread(), ThreadImpersonationToken, &dup, sizeof(dup) );
++    NtClose( dup );
++    return status;
+ }
+diff --git a/dlls/ntdll/threadpool.c b/dlls/ntdll/threadpool.c
+--- a/dlls/ntdll/threadpool.c
++++ b/dlls/ntdll/threadpool.c
+@@ -3694,6 +3694,28 @@
+  */
+ NTSTATUS WINAPI NtAlpcQueryInformation( HANDLE port, ULONG class, void *info, ULONG len, ULONG *ret_len )
+ {
++    switch (class)
++    {
++    case 0: /* AlpcBasicInformation */
++    {
++        ALPC_BASIC_INFORMATION *basic = info;
++
++        if (len < sizeof(*basic)) return STATUS_INFO_LENGTH_MISMATCH;
++        memset( basic, 0, sizeof(*basic) );
++        if (ret_len) *ret_len = sizeof(*basic);
++        return STATUS_SUCCESS;
++    }
++    case 12: /* AlpcServerSessionInformation: ports live in this session; their servers in this process */
++    {
++        ULONG *session = info;
++
++        if (len < 2 * sizeof(ULONG)) return STATUS_INFO_LENGTH_MISMATCH;
++        session[0] = NtCurrentTeb()->Peb->SessionId;
++        session[1] = HandleToULong( NtCurrentTeb()->ClientId.UniqueProcess );
++        if (ret_len) *ret_len = 2 * sizeof(ULONG);
++        return STATUS_SUCCESS;
++    }
++    }
+     FIXME( "%p %lu %p %lu %p: stub\n", port, class, info, len, ret_len );
+     return STATUS_NOT_IMPLEMENTED;
+ }
