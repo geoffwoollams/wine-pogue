@@ -54,10 +54,14 @@ info "Adding licences and source information"
 cp "$BUILD/src/wine/COPYING.LIB" "$STAGE/licenses/LGPL-2.1.txt"
 cp "$BUILD/src/wine/LICENSE" "$STAGE/licenses/Wine-LICENSE.txt"
 cp "$BUILD/src/dxvk/LICENSE" "$STAGE/licenses/DXVK-zlib.txt"
+cp "$BUILD/src/ffmpeg/COPYING.LGPLv2.1" "$STAGE/licenses/FFmpeg-LGPL-2.1.txt"
+cp "$BUILD/src/ffmpeg/LICENSE.md" "$STAGE/licenses/FFmpeg-LICENSE.md"
+cp "$BUILD/src/dav1d/COPYING" "$STAGE/licenses/dav1d-BSD-2-Clause.txt"
 cp "$REPO/NOTICE" "$STAGE/licenses/wine-pogue-NOTICE.txt"
 cp "$REPO/LICENCE" "$STAGE/licenses/LGPL-3.0.txt"
 cp "$REPO/COPYING" "$STAGE/licenses/GPL-3.0.txt"
 cp -r "$REPO/patches" "$REPO/docker" "$REPO/scripts" "$STAGE/source/"
+FFMPEG_VER="$(sed -n 's/^FFMPEG_COMMIT=.*# *FFmpeg \([^ ]*\).*/\1/p' "$REPO/scripts/common.sh")"
 cat > "$STAGE/SOURCE.txt" <<EOT
 wine-pogue release $VERSION
 
@@ -72,6 +76,10 @@ Everything in this archive is free software. The source for each part:
   (Wine, LGPL 2.1 or later) are unmodified copies from $GE_PROTON_VERSION by GloriousEggroll, https://github.com/GloriousEggroll/proton-ge-custom
   (tag $GE_PROTON_VERSION; its vkd3d-proton and wine sources are the submodules at that tag). Wine's own source is at
   https://gitlab.winehq.org/wine/wine and vkd3d-proton's at https://github.com/HansKristian-Work/vkd3d-proton.
+* wine-root/usr/local/lib/wine/x86_64-unix/winedmo.so (audio and video decoding) contains FFmpeg $FFMPEG_VER (LGPL 2.1 or later,
+  configured without its GPL parts) and dav1d (BSD 2-clause), linked in statically: commit $FFMPEG_COMMIT of
+  https://github.com/FFmpeg/FFmpeg and commit $DAV1D_COMMIT of https://code.videolan.org/videolan/dav1d, unmodified.
+  Build recipe: source/scripts/build-ffmpeg.sh and source/docker/Dockerfile.ffmpeg.
 * wine-root/usr/local/share/wine/gecko/: Wine Gecko $GECKO_VERSION for 64-bit and 32-bit apps (Mozilla Public License 2.0),
   the unmodified builds from $GECKO_URL; its source is wine-gecko-$GECKO_VERSION-src.tar.xz there.
 * wine-root/usr/local/lib/wine/x86_64-unix/uwpweb.so contains QuickJS-ng $QUICKJS_VERSION (MIT, $QUICKJS_URL).
@@ -150,6 +158,7 @@ Prebuilt Wine $WINE_TAG with UWP/WinRT support, a CoreWindow-capable DXVK (64-bi
 * DXVK ${DXVK_VER:-$DXVK_COMMIT} (D3D10/11 over Vulkan, with CoreWindow swap chains), 64-bit and 32-bit
 * vkd3d-proton ${VKD3D_VER:-from $GE_PROTON_VERSION} (D3D12 over Vulkan), from $GE_PROTON_VERSION
 * wintypes and windows.storage from $GE_PROTON_VERSION's Wine
+* FFmpeg ${FFMPEG_VER:-$FFMPEG_COMMIT} with dav1d (audio and video decoding: H.264, HEVC, AV1, VP9, WMV, WMA, AAC, MP3, Ogg, WebM, ...), built in
 * Wine Gecko $GECKO_VERSION (the HTML engine behind WebView and WebView2), 64-bit and 32-bit (in \`$RELEASE_ASSET\` and \`$RUNNER_GECKO_ASSET\`)
 * QuickJS-ng $QUICKJS_VERSION with Babel 7.29.17, core-js 3.51.0, whatwg-fetch 3.6.20 and abortcontroller-polyfill 1.7.8 (current JavaScript for web views, made into what Wine's script engine runs)
 
