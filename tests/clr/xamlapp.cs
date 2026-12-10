@@ -105,6 +105,20 @@ class App : Application
             break;
         case 4:
             Check("back key raises BackRequested", backRequested);
+            if (Environment.GetEnvironmentVariable("WINE_UWP_PHONE") == "1")
+            {
+                // a phone held upright, turned sideways by the app
+                var display = Windows.Graphics.Display.DisplayInformation.GetForCurrentView();
+                Check("phone: upright (portrait window, NativeOrientation)", Window.Current.Bounds.Height > Window.Current.Bounds.Width &&
+                      display.NativeOrientation == Windows.Graphics.Display.DisplayOrientations.Portrait);
+                Windows.Graphics.Display.DisplayInformation.AutoRotationPreferences = Windows.Graphics.Display.DisplayOrientations.Landscape;
+                break;
+            }
+            goto case 5;
+        case 5:
+            if (Environment.GetEnvironmentVariable("WINE_UWP_PHONE") == "1")
+                Check("phone: AutoRotationPreferences turns it sideways", Window.Current.Bounds.Width > Window.Current.Bounds.Height &&
+                      Windows.Graphics.Display.DisplayInformation.GetForCurrentView().CurrentOrientation == Windows.Graphics.Display.DisplayOrientations.Landscape);
             timer.Stop();
             Console.WriteLine(failed == 0 ? "all checks passed" : failed + " check(s) FAILED");
             Environment.ExitCode = failed == 0 ? 0 : 1;

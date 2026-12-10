@@ -22,10 +22,12 @@ cp "$BUILD"/tests/clr/*.exe .
 if command -v gamescope >/dev/null; then HEADLESS=(gamescope --backend headless -W 1280 -H 720 -w 1280 -h 720 --)
 else HEADLESS=(xvfb-run -a -s "-screen 0 1280x720x24"); fi
 RC=0
-for t in winrtcore winrtcore32 phoneapp phoneapp32 xamlapp xamlapp32; do
+# xamlphone: the XAML app in phone mode (a portrait window the app turns sideways)
+for t in winrtcore winrtcore32 phoneapp phoneapp32 xamlapp xamlapp32 xamlphone; do
     info "$t"
     out="$BUILD/clr/$t.out"
-    case $t in xaml*) timeout 120 "${HEADLESS[@]}" timeout 60 wine $t.exe > "$out" 2>&1 ;;
+    case $t in xamlphone) WINE_UWP_PHONE=1 timeout 120 "${HEADLESS[@]}" timeout 60 wine xamlapp.exe > "$out" 2>&1 ;;
+               xaml*) timeout 120 "${HEADLESS[@]}" timeout 60 wine $t.exe > "$out" 2>&1 ;;
                *) timeout 60 wine $t.exe > "$out" 2>&1 ;; esac
     grep -E "^(ok|FAIL|runtime) |check|err:" "$out" | grep -v "err:setupapi" | sed 's/^/  /'
     grep -q "^all checks passed" "$out" || { RC=1; info "$t FAILED (output in $out)"; }
