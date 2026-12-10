@@ -579,6 +579,30 @@ static class Program
             }
         });
 
+        // AppCapture: nothing records the game; the metadata writer checks what it's given
+        Check("app capture", () =>
+        {
+            var capture = Windows.Media.Capture.AppCapture.GetForCurrentView();
+            Windows.Foundation.TypedEventHandler<Windows.Media.Capture.AppCapture, object> handler = (c, e) => { };
+            capture.CapturingChanged += handler;
+            capture.CapturingChanged -= handler;
+            Windows.Media.Capture.AppCapture.SetAllowedAsync(true).AsTask().GetAwaiter().GetResult();
+            var writer = new Windows.Media.Capture.AppCaptureMetadataWriter();
+            writer.AddStringEvent("map", "Harbour", Windows.Media.Capture.AppCaptureMetadataPriority.Informational);
+            writer.AddInt32Event("score", 1200, Windows.Media.Capture.AppCaptureMetadataPriority.Important);
+            writer.AddDoubleEvent("speed", 12.5, Windows.Media.Capture.AppCaptureMetadataPriority.Informational);
+            writer.StartStringState("level", "1", Windows.Media.Capture.AppCaptureMetadataPriority.Important);
+            writer.StartInt32State("lives", 3, Windows.Media.Capture.AppCaptureMetadataPriority.Informational);
+            writer.StopState("level");
+            writer.StopAllStates();
+            bool rejected = false;
+            try { writer.AddInt32Event("", 1, Windows.Media.Capture.AppCaptureMetadataPriority.Important); } catch (ArgumentException) { rejected = true; }
+            ulong storage = writer.RemainingStorageBytesAvailable;
+            writer.Dispose();
+            Console.WriteLine($"     capturing {capture.IsCapturingAudio}/{capture.IsCapturingVideo}, storage {storage}, empty name rejected {rejected}");
+            return !capture.IsCapturingAudio && !capture.IsCapturingVideo && storage > 0 && rejected;
+        });
+
         // speech recognition: no engine, so a recognition hears nothing and ends after the initial silence timeout
         // (or StopRecognitionAsync) with no text, Rejected; the recognizer's state changes on the way
         Check("speech recognizer settings", () =>
