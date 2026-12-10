@@ -756,6 +756,323 @@ static void test_oversized_child(void)
     IGrid_Release(grid);
 }
 
+/* access keys: Alt enters the display mode (AccessKeyManager reports it and raises IsDisplayModeEnabledChanged),
+ * the key invokes; keys inside an IsAccessKeyScope element work once that one is invoked */
+static const GUID IID_IAccessKeyManagerStatics_test = {0x4ca0efe6,0xd9c8,0x4ebc,{0xb4,0xc7,0x30,0xd1,0x83,0x8a,0x81,0xf1}};
+typedef struct { struct akm_vtbl *lpVtbl; } akm;
+struct akm_vtbl
+{
+    void *qi, *addref;
+    ULONG (WINAPI *Release)(akm *);
+    void *iids, *name, *trust;
+    HRESULT (WINAPI *get_IsDisplayModeEnabled)(akm *, boolean *);
+    HRESULT (WINAPI *add_IsDisplayModeEnabledChanged)(akm *, IUnknown *, EventRegistrationToken *);
+    HRESULT (WINAPI *remove_IsDisplayModeEnabledChanged)(akm *, EventRegistrationToken);
+    HRESULT (WINAPI *ExitDisplayMode)(akm *);
+};
+
+static LONG display_changes;
+static HRESULT WINAPI dm_cb_QueryInterface(void *iface, REFIID iid, void **out) { *out = iface; return S_OK; }
+static ULONG WINAPI dm_cb_AddRef(void *iface) { return 2; }
+static ULONG WINAPI dm_cb_Release(void *iface) { return 1; }
+static HRESULT WINAPI dm_cb_Invoke(void *iface, IInspectable *sender, IInspectable *args)
+{
+    display_changes++;
+    return S_OK;
+}
+static const void *dm_cb_vtbl[] = { dm_cb_QueryInterface, dm_cb_AddRef, dm_cb_Release, dm_cb_Invoke };
+static struct { const void *vtbl; } dm_cb = { dm_cb_vtbl };
+
+struct invoked_cb { const void *vtbl; int count; };
+static HRESULT WINAPI inv_cb_QueryInterface(void *iface, REFIID iid, void **out) { *out = iface; return S_OK; }
+static ULONG WINAPI inv_cb_AddRef(void *iface) { return 2; }
+static ULONG WINAPI inv_cb_Release(void *iface) { return 1; }
+static HRESULT WINAPI inv_cb_Invoke(void *iface, IInspectable *sender, IInspectable *args)
+{
+    ((struct invoked_cb *)iface)->count++;
+    return S_OK;
+}
+static const void *inv_cb_vtbl[] = { inv_cb_QueryInterface, inv_cb_AddRef, inv_cb_Release, inv_cb_Invoke };
+
+static IUIElement4 *access_button(const WCHAR *key, struct invoked_cb *cb)
+{
+    IUIElement4 *e4 = activate(L"Windows.UI.Xaml.Controls.Button", &IID_IUIElement4);
+    EventRegistrationToken token;
+    HSTRING str;
+
+    if (!e4) return NULL;
+    WindowsCreateString(key, wcslen(key), &str);
+    IUIElement4_put_AccessKey(e4, str);
+    WindowsDeleteString(str);
+    IUIElement4_add_AccessKeyInvoked(e4, (void *)cb, &token);
+    return e4;
+}
+
+/* a pixel of the window as drawn now (0xRRGGBB), or 0xdeadbeef */
+static DWORD window_pixel(int x, int y)
+{
+    BITMAPINFO info = {{ sizeof(info.bmiHeader) }};
+    DWORD *bits, ret = 0xdeadbeef;
+    HDC hdc, mem;
+    HBITMAP bitmap;
+
+    RedrawWindow(hwnd, NULL, NULL, RDW_INVALIDATE | RDW_UPDATENOW);
+    hdc = GetDC(hwnd);
+    mem = CreateCompatibleDC(hdc);
+    info.bmiHeader.biWidth = 1;
+    info.bmiHeader.biHeight = -1;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    bitmap = CreateDIBSection(mem, &info, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
+    SelectObject(mem, bitmap);
+    if (BitBlt(mem, 0, 0, 1, 1, hdc, x, y, SRCCOPY)) ret = bits[0] & 0xffffff;
+    DeleteDC(mem);
+    DeleteObject(bitmap);
+    ReleaseDC(hwnd, hdc);
+    return ret;
+}
+
+static void test_access_keys(void)
+{
+    static struct invoked_cb outer_cb = { inv_cb_vtbl }, inner_cb = { inv_cb_vtbl }, scope_cb = { inv_cb_vtbl };
+    akm *manager = get_factory(L"Windows.UI.Xaml.Input.AccessKeyManager", &IID_IAccessKeyManagerStatics_test);
+    IUIElement4 *outer, *inner, *scope4;
+    IStackPanel *scope;
+    IVector_UIElement *children, *scope_children;
+    IUIElement *ui;
+    IPanel *panel;
+    EventRegistrationToken token;
+    boolean mode = TRUE, found = FALSE;
+    UINT32 index;
+    HSTRING str;
+
+    if (!manager) return;
+    outer = access_button(L"T", &outer_cb);
+    inner = access_button(L"Q", &inner_cb);
+    scope = activate(L"Windows.UI.Xaml.Controls.StackPanel", &IID_IStackPanel);
+    if (!outer || !inner || !scope) return;
+    IStackPanel_QueryInterface(scope, &IID_IUIElement4, (void **)&scope4);
+    IUIElement4_put_IsAccessKeyScope(scope4, TRUE);
+    WindowsCreateString(L"S", 1, &str);
+    IUIElement4_put_AccessKey(scope4, str);
+    WindowsDeleteString(str);
+    IUIElement4_add_AccessKeyInvoked(scope4, (void *)&scope_cb, &token);
+    IStackPanel_QueryInterface(scope, &IID_IPanel, (void **)&panel);
+    IPanel_get_Children(panel, &scope_children);
+    IPanel_Release(panel);
+    IUIElement4_QueryInterface(inner, &IID_IUIElement, (void **)&ui);
+    IVector_UIElement_Append(scope_children, ui);
+    IUIElement_Release(ui);
+    IUIElement_QueryInterface(panel_ui, &IID_IPanel, (void **)&panel);
+    IPanel_get_Children(panel, &children);
+    IUIElement4_QueryInterface(outer, &IID_IUIElement, (void **)&ui);
+    IVector_UIElement_Append(children, ui);
+    IUIElement_Release(ui);
+    IUIElement4_QueryInterface(scope4, &IID_IUIElement, (void **)&ui);
+    IVector_UIElement_Append(children, ui);
+    IUIElement_Release(ui);
+    IUIElement_UpdateLayout(root);
+    pump(100);
+
+    manager->lpVtbl->add_IsDisplayModeEnabledChanged(manager, (IUnknown *)&dm_cb, &token);
+    manager->lpVtbl->get_IsDisplayModeEnabled(manager, &mode);
+    check(!mode, "not in access key display mode at first");
+    press(VK_MENU);
+    manager->lpVtbl->get_IsDisplayModeEnabled(manager, &mode);
+    check(mode && display_changes == 1, "Alt enters it, IsDisplayModeEnabledChanged raised (%d, %ld)", mode, display_changes);
+    {
+        /* the key tip: a dark label centred under the button, just below it */
+        IFrameworkElement *fe;
+        double w = 0, h = 0;
+        Point p;
+        DWORD c;
+
+        IUIElement4_QueryInterface(outer, &IID_IUIElement, (void **)&ui);
+        p = offset_in(ui, root);
+        IUIElement_QueryInterface(ui, &IID_IFrameworkElement, (void **)&fe);
+        IFrameworkElement_get_ActualWidth(fe, &w);
+        IFrameworkElement_get_ActualHeight(fe, &h);
+        IFrameworkElement_Release(fe);
+        IUIElement_Release(ui);
+        c = window_pixel((int)(p.X + w / 2 + 5), (int)(p.Y + h + 4));
+        check(c == 0x2b2b2b, "a key tip is drawn under the button (%#lx at %g,%g)", c, p.X + w / 2, p.Y + h + 3);
+    }
+    press(VK_ESCAPE);
+    manager->lpVtbl->get_IsDisplayModeEnabled(manager, &mode);
+    check(!mode && display_changes == 2, "Escape leaves it (%d, %ld)", mode, display_changes);
+    press(VK_MENU);
+    manager->lpVtbl->ExitDisplayMode(manager);
+    manager->lpVtbl->get_IsDisplayModeEnabled(manager, &mode);
+    check(!mode && display_changes == 4, "so does ExitDisplayMode (%d, %ld)", mode, display_changes);
+
+    press(VK_MENU);
+    press('Q');
+    check(inner_cb.count == 0, "a key inside an access key scope does nothing from outside it (%d)", inner_cb.count);
+    press('S');
+    manager->lpVtbl->get_IsDisplayModeEnabled(manager, &mode);
+    check(scope_cb.count == 1 && mode, "the scope's own key enters it, still in display mode (%d, %d)", scope_cb.count, mode);
+    press('T');
+    check(outer_cb.count == 0, "where the keys outside it don't work (%d)", outer_cb.count);
+    press('Q');
+    manager->lpVtbl->get_IsDisplayModeEnabled(manager, &mode);
+    check(inner_cb.count == 1 && !mode, "but its own do, which leaves the display mode (%d, %d)", inner_cb.count, mode);
+    press(VK_MENU);
+    press('T');
+    check(outer_cb.count == 1, "and the window's keys work again (%d)", outer_cb.count);
+    manager->lpVtbl->ExitDisplayMode(manager);
+    manager->lpVtbl->remove_IsDisplayModeEnabledChanged(manager, token);
+
+    IUIElement4_QueryInterface(outer, &IID_IUIElement, (void **)&ui);
+    if (SUCCEEDED(IVector_UIElement_IndexOf(children, ui, &index, &found)) && found) IVector_UIElement_RemoveAt(children, index);
+    IUIElement_Release(ui);
+    IUIElement4_QueryInterface(scope4, &IID_IUIElement, (void **)&ui);
+    if (SUCCEEDED(IVector_UIElement_IndexOf(children, ui, &index, &found)) && found) IVector_UIElement_RemoveAt(children, index);
+    IUIElement_Release(ui);
+    IVector_UIElement_Release(children);
+    IVector_UIElement_Release(scope_children);
+    IPanel_Release(panel);
+    IUIElement4_Release(scope4);
+    IStackPanel_Release(scope);
+    IUIElement4_Release(inner);
+    IUIElement4_Release(outer);
+    manager->lpVtbl->Release(manager);
+}
+
+/* XamlUICommand as a button's Command: Execute raises ExecuteRequested, CanExecuteRequested may say no, and
+ * NotifyCanExecuteChanged makes the button ask again */
+static const GUID IID_IXamlUICommandFactory_test = {0x1eec08c3,0xe061,0x5e10,{0x9f,0x2a,0x2b,0xaa,0x84,0x08,0x85,0xc2}};
+static const GUID IID_IXamlUICommand_test = {0x8494f8d4,0xead1,0x5f01,{0xad,0x2e,0xa8,0xca,0xd4,0xf9,0xdc,0x0e}};
+static const GUID IID_ICanExecuteRequestedEventArgs_test = {0xc8e75256,0x1950,0x505d,{0x99,0x3b,0x75,0x90,0x7e,0xf9,0x68,0x30}};
+static const GUID IID_ICommand_test = {0xe5af3542,0xca67,0x4081,{0x99,0x5b,0x70,0x9d,0xd1,0x37,0x92,0xdf}};
+typedef HRESULT (WINAPI *create_fn)(void *, IInspectable *, IInspectable **, IInspectable **);
+typedef HRESULT (WINAPI *add_fn)(void *, void *, EventRegistrationToken *);
+typedef HRESULT (WINAPI *void_fn)(void *);
+typedef HRESULT (WINAPI *put_bool_fn)(void *, boolean);
+#define VTBL(obj, i) (((void **)*(void **)(obj))[i])
+
+static int executes;
+static BOOL refuse;
+static HRESULT WINAPI exec_cb_Invoke(void *iface, IInspectable *sender, IInspectable *args)
+{
+    executes++;
+    return S_OK;
+}
+static HRESULT WINAPI can_cb_Invoke(void *iface, IInspectable *sender, IInspectable *args)
+{
+    void *can = NULL;
+    if (refuse && SUCCEEDED(IInspectable_QueryInterface(args, &IID_ICanExecuteRequestedEventArgs_test, &can)))
+    {
+        ((put_bool_fn)VTBL(can, 8))(can, FALSE);
+        IUnknown_Release((IUnknown *)can);
+    }
+    return S_OK;
+}
+static const void *exec_cb_vtbl[] = { inv_cb_QueryInterface, inv_cb_AddRef, inv_cb_Release, exec_cb_Invoke };
+static const void *can_cb_vtbl[] = { inv_cb_QueryInterface, inv_cb_AddRef, inv_cb_Release, can_cb_Invoke };
+static struct { const void *vtbl; } exec_cb = { exec_cb_vtbl }, can_cb = { can_cb_vtbl };
+
+static void test_ui_command(void)
+{
+    void *factory = get_factory(L"Windows.UI.Xaml.Input.XamlUICommand", &IID_IXamlUICommandFactory_test);
+    IInspectable *inner = NULL, *object = NULL;
+    void *command = NULL, *icommand = NULL;
+    IButtonBase *base = NULL;
+    IButton *button;
+    IUIElement *ui;
+    IControl *control;
+    IVector_UIElement *children;
+    IPanel *panel;
+    EventRegistrationToken token;
+    boolean enabled = FALSE, found = FALSE;
+    UINT32 index;
+
+    if (!factory) return;
+    ((create_fn)VTBL(factory, 6))(factory, NULL, &inner, &object);
+    IUnknown_Release((IUnknown *)factory);
+    check(object != NULL, "XamlUICommand made");
+    if (!object) return;
+    IInspectable_QueryInterface(object, &IID_IXamlUICommand_test, &command);
+    IInspectable_QueryInterface(object, &IID_ICommand_test, &icommand);
+    check(command && icommand, "it is an ICommand (%p, %p)", command, icommand);
+    if (!command || !icommand) return;
+    ((add_fn)VTBL(command, 17))(command, &exec_cb, &token);
+    ((add_fn)VTBL(command, 19))(command, &can_cb, &token);
+
+    button = activate(L"Windows.UI.Xaml.Controls.Button", &IID_IButton);
+    IButton_QueryInterface(button, &IID_IButtonBase, (void **)&base);
+    IButtonBase_put_Command(base, icommand);
+    IButton_QueryInterface(button, &IID_IUIElement, (void **)&ui);
+    IButton_QueryInterface(button, &IID_IControl, (void **)&control);
+    IUIElement_QueryInterface(panel_ui, &IID_IPanel, (void **)&panel);
+    IPanel_get_Children(panel, &children);
+    IVector_UIElement_Append(children, ui);
+    IUIElement_UpdateLayout(root);
+    pump(100);
+    focus(ui);
+    press(VK_SPACE);
+    check(executes == 1, "pressing the button raises the command's ExecuteRequested (%d)", executes);
+    refuse = TRUE;
+    ((void_fn)VTBL(command, 21))(command);
+    pump(100);
+    IControl_get_IsEnabled(control, &enabled);
+    check(!enabled, "NotifyCanExecuteChanged with CanExecuteRequested saying no disables the button");
+    refuse = FALSE;
+    ((void_fn)VTBL(command, 21))(command);
+    pump(100);
+    IControl_get_IsEnabled(control, &enabled);
+    check(enabled, "and enables it again when it says yes");
+
+    if (SUCCEEDED(IVector_UIElement_IndexOf(children, ui, &index, &found)) && found) IVector_UIElement_RemoveAt(children, index);
+    IVector_UIElement_Release(children);
+    IPanel_Release(panel);
+    IControl_Release(control);
+    IUIElement_Release(ui);
+    IButtonBase_Release(base);
+    IButton_Release(button);
+    IUnknown_Release((IUnknown *)icommand);
+    IUnknown_Release((IUnknown *)command);
+    IInspectable_Release(object);
+    if (inner) IInspectable_Release(inner);
+}
+
+/* FocusManager.TryFocusAsync / TryMoveFocusAsync: the focus moves and the operation reports it */
+static void test_try_focus_async(void)
+{
+    IFocusManagerStatics5 *statics = get_factory(L"Windows.UI.Xaml.Input.FocusManager", &IID_IFocusManagerStatics5);
+    IAsyncOperation_FocusMovementResult *op = NULL;
+    IFocusMovementResult *result = NULL;
+    IDependencyObject *object;
+    AsyncStatus status = 0;
+    IAsyncInfo *info;
+    boolean ok = FALSE;
+
+    if (!statics) return;
+    focus(b1);
+    IUIElement_QueryInterface(b2, &IID_IDependencyObject, (void **)&object);
+    IFocusManagerStatics5_TryFocusAsync(statics, object, FocusState_Keyboard, &op);
+    IDependencyObject_Release(object);
+    check(op != NULL, "TryFocusAsync gives an operation");
+    if (!op) { IFocusManagerStatics5_Release(statics); return; }
+    IAsyncOperation_FocusMovementResult_QueryInterface(op, &IID_IAsyncInfo, (void **)&info);
+    IAsyncInfo_get_Status(info, &status);
+    IAsyncInfo_Release(info);
+    IAsyncOperation_FocusMovementResult_GetResults(op, &result);
+    if (result) IFocusMovementResult_get_Succeeded(result, &ok);
+    check(status == Completed && ok && is_focused(b2), "completed, succeeded, with b2 focused (%d, %d)", status, ok);
+    if (result) IFocusMovementResult_Release(result);
+    IAsyncOperation_FocusMovementResult_Release(op);
+    op = NULL;
+    IFocusManagerStatics5_TryMoveFocusAsync(statics, FocusNavigationDirection_Previous, &op);
+    result = NULL;
+    ok = FALSE;
+    if (op) IAsyncOperation_FocusMovementResult_GetResults(op, &result);
+    if (result) IFocusMovementResult_get_Succeeded(result, &ok);
+    check(ok && is_focused(b1), "TryMoveFocusAsync(Previous) moves back to b1 (%d)", ok);
+    if (result) IFocusMovementResult_Release(result);
+    if (op) IAsyncOperation_FocusMovementResult_Release(op);
+    IFocusManagerStatics5_Release(statics);
+}
+
 /* AnchorRequested: the handler sees the registered candidates and may name the anchor */
 static int anchor_requests, anchor_candidates;
 static IUIElement *anchor_choice;
@@ -1265,6 +1582,9 @@ static void run_tests(void)
     test_anchor_requested();
     test_text_scale();
     test_oversized_child();
+    test_access_keys();
+    test_ui_command();
+    test_try_focus_async();
 }
 
 static void CALLBACK start_tests(HWND unused, UINT msg, UINT_PTR id, DWORD time)

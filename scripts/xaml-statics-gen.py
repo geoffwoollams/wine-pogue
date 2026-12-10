@@ -55,7 +55,8 @@ MEMBER_HAND = {('IControl', 'Focus'): 'control_focus', ('IControl', 'get_FocusSt
                ('IRichTextBlock', 'Focus'): 'element_focus_member', ('IRichTextBlockOverflow', 'Focus'): 'element_focus_member',
                ('ISettingsFlyout', 'Show'): 'settings_flyout_show',
                ('ISettingsFlyout', 'ShowIndependent'): 'settings_flyout_show_independent',
-               ('ISettingsFlyout', 'Hide'): 'settings_flyout_hide'}
+               ('ISettingsFlyout', 'Hide'): 'settings_flyout_hide',
+               ('IXamlUICommand', 'NotifyCanExecuteChanged'): 'uicommand_notify_can_execute_changed'}
 # methods whose whole work is a line or two (often accepting what Wine has nothing to do for): the body, with {result}
 # the out parameter, {0}, {1}... the others
 _OK = 'return S_OK;'

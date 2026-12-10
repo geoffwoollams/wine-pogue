@@ -27,7 +27,7 @@ Input.ProcessKeyboardAcceleratorEventArgs BringIntoViewRequestedEventArgs DragEv
 DropCompletedEventArgs DragUI DragUIOverride RoutedEventArgs Input.KeyboardAcceleratorInvokedEventArgs
 DataContextChangedEventArgs Controls.Primitives.DragStartedEventArgs Controls.Primitives.DragDeltaEventArgs
 Controls.Primitives.DragCompletedEventArgs EffectiveViewportChangedEventArgs
-Controls.AnchorRequestedEventArgs
+Controls.AnchorRequestedEventArgs Input.ExecuteRequestedEventArgs Input.CanExecuteRequestedEventArgs
 '''.split()
 NS = 'Windows.UI.Xaml.'
 
