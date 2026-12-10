@@ -34,19 +34,25 @@ for t in winrtcore winrtcore32 phoneapp phoneapp32 xamlapp xamlapp32 xamlphone; 
     wineserver -w
 done
 # the same apps as a player's: packages (tests/clr/package81: the XAML app as a Windows 8.1 app; tests/clr/packagephone:
-# the Phone app as a Windows Phone 8.1 app; tests/clr/packagemobile: as a Windows 10 Mobile app, both in phone mode)
+# the Phone app as a Windows Phone 8.1 app; tests/clr/packagemobile: as a Windows 10 Mobile app; tests/clr/packagearm:
+# built for ARM, as a Windows Phone 8.1 .appx for ARM phones; all in phone mode)
 # set up with setup-prefix.sh and started with run-app.sh, in a data folder of their own (their own prefix, store and
 # logs; nothing of the player's is touched)
 export UWP_DATA_DIR="$TMP/data"
 mkdir -p "$UWP_DATA_DIR/frameworks" && cp -rl "$BUILD/clr/store/clr" "$UWP_DATA_DIR/frameworks/" 2>/dev/null   # no download again
 for pkg in package81:WinePogue.ClrTest81:xamlapp32.exe packagephone:WinePogue.ClrTestPhone:phoneapp32.exe \
-           packagemobile:WinePogue.ClrTestMobile:phoneapp32.exe; do
+           packagemobile:WinePogue.ClrTestMobile:phoneapp32.exe packagearm:WinePogue.ClrTestArm:phoneapparm.exe; do
     IFS=: read -r t name exe <<< "$pkg"
     info "$t (setup-prefix.sh and run-app.sh)"
     PKG="$TMP/$t" && mkdir -p "$PKG"
     cp "$REPO/tests/clr/$t/AppxManifest.xml" "$BUILD/tests/clr/$exe" "$PKG/"
     python3 -I -c 'import base64,sys; open(sys.argv[1],"wb").write(base64.b64decode(
 "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="))' "$PKG/Logo.png"
+    # packagearm: an ARM .appx file, unpacked by setup-prefix.sh as a player's would be
+    if [ $t = packagearm ]; then
+        (cd "$PKG" && python3 -I -c 'import sys, zipfile; z = zipfile.ZipFile(sys.argv[1], "w")
+for f in sys.argv[2:]: z.write(f)' "$TMP/$t.appx" AppxManifest.xml "$exe" Logo.png) && PKG="$TMP/$t.appx"
+    fi
     if "$REPO/scripts/setup-prefix.sh" "$PKG" --no-shortcut > "$BUILD/clr/$t-setup.out" 2>&1; then
         "${HEADLESS[@]}" timeout 60 "$REPO/scripts/run-app.sh" "$name" 40 > "$BUILD/clr/$t.out" 2>&1
         log="$(ls -t "$UWP_DATA_DIR"/logs/run-"$name"-*.log 2>/dev/null | head -1)"
