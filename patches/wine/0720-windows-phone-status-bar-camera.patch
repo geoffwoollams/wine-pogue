@@ -1,0 +1,766 @@
+Subject: windows.phone: status bar, camera button and fixes for Windows 10 Mobile apps
+
+StatusBar's colours, opacity, Show/Hide and its progress indicator now reach the window's status bar (drawn by
+twinapi.appcore in phone mode), HardwareButtons' CameraHalfPressed/CameraPressed/CameraReleased are raised from the
+keyboard and controllers, and the back button handlers are no longer added a reference twice.
+diff --git a/dlls/windows.phone/phone.c b/dlls/windows.phone/phone.c
+--- a/dlls/windows.phone/phone.c
++++ b/dlls/windows.phone/phone.c
+@@ -59,7 +59,12 @@
+ 
+     EnterCriticalSection( &back_cs );
+     for (i = 0; i < MAX_BACK_HANDLERS; i++)
+-        if (back_handlers[i]) IUnknown_AddRef( (handlers[count++] = back_handlers[i]) );
++        if (back_handlers[i])
++        {
++            handlers[count] = back_handlers[i];
++            IUnknown_AddRef( handlers[count] );
++            count++;
++        }
+     LeaveCriticalSection( &back_cs );
+     if (!count) return FALSE;
+ 
+@@ -122,6 +127,93 @@
+     return S_OK;
+ }
+ 
++/* ---- HardwareButtons' camera button: twinapi.appcore calls camera_button() for F9 and the controllers' right
++ * trigger (half pulled: CameraHalfPressed, fully: CameraPressed, let go: CameraReleased) once an app listens ---- */
++
++#define MAX_CAMERA_HANDLERS 16
++
++static IUnknown *camera_handlers[3][MAX_CAMERA_HANDLERS];
++static const GUID IID_ICameraEventArgs = {0xb4063bda,0x201f,0x473d,{0xbc,0x69,0xe9,0xe4,0xac,0x57,0xc9,0xd0}};
++
++static void CDECL camera_button( int state )
++{
++    IUnknown *handlers[MAX_CAMERA_HANDLERS];
++    IInspectable *object, *args = NULL;
++    UINT32 i, count = 0;
++
++    if (state < 0 || state > 2) return;
++    EnterCriticalSection( &back_cs );
++    for (i = 0; i < MAX_CAMERA_HANDLERS; i++)
++        if (camera_handlers[state][i])
++        {
++            handlers[count] = camera_handlers[state][i];
++            IUnknown_AddRef( handlers[count] );
++            count++;
++        }
++    LeaveCriticalSection( &back_cs );
++    if (!count) return;
++
++    TRACE( "camera button %s, %u handlers\n", state == 0 ? "half pressed" : state == 1 ? "pressed" : "released", count );
++    if ((object = phone_create( L"Windows.Phone.UI.Input.CameraEventArgs" )))
++        IInspectable_QueryInterface( object, &IID_ICameraEventArgs, (void **)&args );
++    for (i = 0; i < count; i++)
++    {
++        ((back_invoke)((void **)handlers[i]->lpVtbl)[3])( handlers[i], NULL, args );
++        IUnknown_Release( handlers[i] );
++    }
++    if (args) IInspectable_Release( args );
++    if (object) IInspectable_Release( object );
++}
++
++static HRESULT camera_add( int state, IInspectable *handler, EventRegistrationToken *token )
++{
++    static BOOL hooked;
++    UINT32 i;
++
++    TRACE( "state %d, handler %p\n", state, handler );
++    token->value = 0;
++    if (!handler) return E_INVALIDARG;
++    if (!hooked)
++    {
++        HMODULE module = LoadLibraryW( L"twinapi.appcore.dll" );
++        void (CDECL *phone_camera)( void (CDECL *)(int) ) = module ? (void *)GetProcAddress( module, "__wine_core_phone_camera" ) : NULL;
++        if (phone_camera) phone_camera( camera_button );
++        hooked = TRUE;
++    }
++    EnterCriticalSection( &back_cs );
++    for (i = 0; i < MAX_CAMERA_HANDLERS; i++)
++    {
++        if (camera_handlers[state][i]) continue;
++        IInspectable_AddRef( handler );
++        camera_handlers[state][i] = (IUnknown *)handler;
++        token->value = i + 1;
++        break;
++    }
++    LeaveCriticalSection( &back_cs );
++    return S_OK;
++}
++
++static HRESULT camera_remove( int state, EventRegistrationToken token )
++{
++    IUnknown *handler;
++
++    TRACE( "state %d, token %I64d\n", state, token.value );
++    if (token.value < 1 || token.value > MAX_CAMERA_HANDLERS) return S_OK;
++    EnterCriticalSection( &back_cs );
++    handler = camera_handlers[state][token.value - 1];
++    camera_handlers[state][token.value - 1] = NULL;
++    LeaveCriticalSection( &back_cs );
++    if (handler) IUnknown_Release( handler );
++    return S_OK;
++}
++
++HRESULT camera_half_add( void *iface, IInspectable *handler, EventRegistrationToken *token ) { return camera_add( 0, handler, token ); }
++HRESULT camera_half_remove( void *iface, EventRegistrationToken token ) { return camera_remove( 0, token ); }
++HRESULT camera_pressed_add( void *iface, IInspectable *handler, EventRegistrationToken *token ) { return camera_add( 1, handler, token ); }
++HRESULT camera_pressed_remove( void *iface, EventRegistrationToken token ) { return camera_remove( 1, token ); }
++HRESULT camera_released_add( void *iface, IInspectable *handler, EventRegistrationToken *token ) { return camera_add( 2, handler, token ); }
++HRESULT camera_released_remove( void *iface, EventRegistrationToken token ) { return camera_remove( 2, token ); }
++
+ /* ---- Windows.Phone.Devices.Notification.VibrationDevice: the controllers' rumble ---- */
+ 
+ static DWORD (WINAPI *pXInputSetState)( DWORD, XINPUT_VIBRATION * );
+@@ -281,25 +373,176 @@
+     return phone_async_object( &IID_phone_async_inspectable, result, (void **)value );
+ }
+ 
+-/* ---- Windows.UI.ViewManagement.StatusBar: one per view, and there is no status bar on a PC (OccludedRect is
+- * empty, ShowAsync and HideAsync complete at once) ---- */
++/* ---- Windows.UI.ViewManagement.StatusBar: one per view. On a PC it takes no room from the view (OccludedRect is
++ * empty). In phone mode twinapi.appcore draws the window's title bar as the phone's status bar: it gets this one's
++ * colours, its progress indicator and whether it is shown (ShowAsync and HideAsync complete at once). ---- */
++
++struct phone_status_bar   /* as twinapi.appcore's core_gen.c takes it */
++{
++    BOOL visible;
++    BOOL has_back, has_fore;
++    COLORREF back, fore;
++    double opacity;
++    WCHAR text[64];
++    double progress;
++};
++
++static IInspectable *status_bar;
++static BOOL status_bar_hidden, progress_shown;
++
++static const GUID IID_IStatusBar_local = {0x0ffcc5bf,0x98d0,0x4864,{0xb1,0xe8,0xb3,0xf4,0x02,0x0b,0xe8,0xb4}};
++
++/* an IReference<Color>'s colour, Get_Value being its slot 6 */
++static BOOL color_reference( IInspectable *reference, COLORREF *color )
++{
++    struct { BYTE a, r, g, b; } value;
++
++    if (!reference || FAILED(((HRESULT (WINAPI *)( IInspectable *, void * ))(*(void ***)reference)[6])( reference, &value )))
++        return FALSE;
++    *color = RGB( value.r, value.g, value.b );
++    return TRUE;
++}
++
++static void status_bar_sync(void)
++{
++    static void (CDECL *set_bar)( const struct phone_status_bar * );
++    static BOOL loaded;
++    struct phone_status_bar bar = { 0 };
++    IInspectable *object = NULL, *indicator = NULL;
++    HSTRING text = NULL;
++    const WCHAR *str;
++    double value;
++
++    if (!loaded)
++    {
++        HMODULE module = LoadLibraryW( L"twinapi.appcore.dll" );
++        if (module) set_bar = (void *)GetProcAddress( module, "__wine_core_phone_status_bar" );
++        loaded = TRUE;
++    }
++    if (!set_bar || !status_bar) return;
++    bar.visible = !status_bar_hidden;
++    phone_get_value( status_bar, L"BackgroundOpacity", &bar.opacity, sizeof(bar.opacity) );
++    if (phone_get_object( status_bar, L"BackgroundColor", &object ) && object)
++    {
++        bar.has_back = color_reference( object, &bar.back );
++        IInspectable_Release( object );
++        object = NULL;
++    }
++    if (phone_get_object( status_bar, L"ForegroundColor", &object ) && object)
++    {
++        bar.has_fore = color_reference( object, &bar.fore );
++        IInspectable_Release( object );
++        object = NULL;
++    }
++    bar.progress = -1.0;
++    if (progress_shown && phone_get_object( status_bar, L"ProgressIndicator", &indicator ) && indicator)
++    {
++        if (phone_get_string( indicator, L"Text", &text ) && (str = WindowsGetStringRawBuffer( text, NULL )))
++            lstrcpynW( bar.text, str, ARRAY_SIZE(bar.text) );
++        WindowsDeleteString( text );
++        bar.progress = 2.0;   /* no value: the moving dots */
++        if (phone_get_object( indicator, L"ProgressValue", &object ) && object)
++        {
++            /* IReference<double>.Value, slot 6 */
++            if (SUCCEEDED(((HRESULT (WINAPI *)( IInspectable *, double * ))(*(void ***)object)[6])( object, &value )))
++                bar.progress = max( 0.0, min( 1.0, value ) );
++            IInspectable_Release( object );
++        }
++        IInspectable_Release( indicator );
++    }
++    set_bar( &bar );
++}
+ 
+ HRESULT status_bar_current( void *iface, IInspectable **value )
+ {
+-    static IInspectable *status_bar;
+-    IInspectable *created;
++    IInspectable *created, *bar;
+ 
+     if (!status_bar && (created = phone_create( L"Windows.UI.ViewManagement.StatusBar" )))
+     {
++        /* the app's IStatusBar, as Windows hands out */
+         double opacity = 0;
+         phone_set_value( created, L"BackgroundOpacity", &opacity, sizeof(opacity) );
+-        if (InterlockedCompareExchangePointer( (void **)&status_bar, created, NULL )) IInspectable_Release( created );
++        if (FAILED(IInspectable_QueryInterface( created, &IID_IStatusBar_local, (void **)&bar ))) bar = created;
++        else IInspectable_Release( created );
++        if (InterlockedCompareExchangePointer( (void **)&status_bar, bar, NULL )) IInspectable_Release( bar );
+     }
+     if (!status_bar) return E_OUTOFMEMORY;
+     IInspectable_AddRef( (*value = status_bar) );
+     return S_OK;
+ }
+ 
++HRESULT status_bar_show( void *iface, IInspectable **value )
++{
++    TRACE( "iface %p\n", iface );
++    status_bar_hidden = FALSE;
++    status_bar_sync();
++    return phone_async_action( (void **)value );
++}
++
++HRESULT status_bar_hide( void *iface, IInspectable **value )
++{
++    TRACE( "iface %p\n", iface );
++    status_bar_hidden = TRUE;
++    status_bar_sync();
++    return phone_async_action( (void **)value );
++}
++
++HRESULT status_bar_put_opacity( void *iface, DOUBLE value )
++{
++    TRACE( "iface %p, value %f\n", iface, value );
++    phone_set_value( iface, L"BackgroundOpacity", &value, sizeof(value) );
++    status_bar_sync();
++    return S_OK;
++}
++
++HRESULT status_bar_put_foreground( void *iface, IInspectable *value )
++{
++    TRACE( "iface %p, value %p\n", iface, value );
++    phone_set_object( iface, L"ForegroundColor", value );
++    status_bar_sync();
++    return S_OK;
++}
++
++HRESULT status_bar_put_background( void *iface, IInspectable *value )
++{
++    TRACE( "iface %p, value %p\n", iface, value );
++    phone_set_object( iface, L"BackgroundColor", value );
++    status_bar_sync();
++    return S_OK;
++}
++
++HRESULT progress_show( void *iface, IInspectable **value )
++{
++    TRACE( "iface %p\n", iface );
++    progress_shown = TRUE;
++    status_bar_sync();
++    return phone_async_action( (void **)value );
++}
++
++HRESULT progress_hide( void *iface, IInspectable **value )
++{
++    TRACE( "iface %p\n", iface );
++    progress_shown = FALSE;
++    status_bar_sync();
++    return phone_async_action( (void **)value );
++}
++
++HRESULT progress_put_text( void *iface, HSTRING value )
++{
++    TRACE( "iface %p, value %s\n", iface, debugstr_hstring( value ) );
++    phone_set_string( iface, L"Text", value );
++    status_bar_sync();
++    return S_OK;
++}
++
++HRESULT progress_put_value( void *iface, IInspectable *value )
++{
++    TRACE( "iface %p, value %p\n", iface, value );
++    phone_set_object( iface, L"ProgressValue", value );
++    status_bar_sync();
++    return S_OK;
++}
++
+ /* Windows Phone 8.0: MemoryManager, the app's committed memory and its limit (a phone gave a game 150 to 1024 MB:
+  * this reports what the PC can give, at most 2 GB, so games choose their richest assets) */
+ HRESULT memory_committed_bytes( void *iface, UINT64 *value )
+diff --git a/dlls/windows.phone/private.h b/dlls/windows.phone/private.h
+--- a/dlls/windows.phone/private.h
++++ b/dlls/windows.phone/private.h
+@@ -39,5 +39,10 @@
+ extern HRESULT phone_async_object( const GUID *iid, IInspectable *object, void **out );
+ extern BOOL phone_set_value( IInspectable *object, const WCHAR *name, const void *value, size_t size );
+ extern BOOL phone_get_value( IInspectable *object, const WCHAR *name, void *value, size_t size );
++extern BOOL phone_set_object( IInspectable *object, const WCHAR *name, IInspectable *value );
++extern BOOL phone_get_object( IInspectable *object, const WCHAR *name, IInspectable **value );
++extern BOOL phone_set_string( IInspectable *object, const WCHAR *name, HSTRING value );
++extern BOOL phone_get_string( IInspectable *object, const WCHAR *name, HSTRING *value );
++extern HRESULT phone_async_action( void **out );
+ 
+ #endif
+diff --git a/dlls/windows.phone/phone_gen.c b/dlls/windows.phone/phone_gen.c
+--- a/dlls/windows.phone/phone_gen.c
++++ b/dlls/windows.phone/phone_gen.c
+@@ -1,5 +1,5 @@
+ /* Generated by scripts/winrt-bag-gen.py from Windows metadata: do not edit, run the script again.
+- * Windows.Phone.ApplicationModel.* Windows.Phone.Devices.Notification.* Windows.Phone.Devices.Power.* Windows.Phone.Management.Deployment.* Windows.Phone.Media.Devices.* Windows.Phone.Notification.Management.* Windows.Phone.PersonalInformation.* Windows.Phone.PersonalInformation.Provisioning.* Windows.Phone.StartScreen.* Windows.Phone.System.* Windows.Phone.System.Power.* Windows.Phone.System.Profile.* Windows.Phone.System.UserProfile.GameServices.Core.* Windows.Phone.UI.Input.* Windows.Phone.Media.Capture.* Windows.Phone.Networking.NetworkOperators.* Windows.Phone.Networking.Voip.* Windows.Phone.Speech.Recognition.* Windows.Phone.Speech.Synthesis.* Windows.Phone.Speech.VoiceCommands.* Windows.Phone.Storage.SharedAccess.* Windows.Phone.System.Analytics.* Windows.Phone.System.Memory.* Windows.Phone.System.UserProfile.* Windows.Phone.UI.Core.* Windows.UI.ViewManagement.StatusBar Windows.UI.ViewManagement.StatusBarProgressIndicator Windows.Media.SpeechRecognition.VoiceCommandManager Windows.Media.SpeechRecognition.VoiceCommandSet Windows.Media.Capture.ScreenCapture Windows.Media.Capture.SourceSuspensionChangedEventArgs Windows.ApplicationModel.CameraApplicationManager Windows.Media.Effects.SlowMotionEffectDefinition --hand=IHardwareButtonsStatics.add_BackPressed=hardware_buttons_add_back --hand=IHardwareButtonsStatics.remove_BackPressed=hardware_buttons_remove_back --hand=IVibrationDevice.Vibrate=vibration_vibrate --hand=IVibrationDevice.Cancel=vibration_cancel --hand=IBattery.get_RemainingChargePercent=battery_percent --hand=IBattery.get_RemainingDischargeTime=battery_discharge_time --hand=IPowerManagerStatics.get_PowerSavingMode=power_saving_mode --hand=IPowerManagerStatics2.get_PowerSavingModeEnabled=power_saving_enabled --hand=IGameServicePropertyCollection.GetPropertyAsync=game_property --hand=IStatusBarStatics.GetForCurrentView=status_bar_current --hand=IMemoryManagerStatics.get_ProcessCommittedBytes=memory_committed_bytes --hand=IMemoryManagerStatics.get_ProcessCommittedLimit=memory_committed_limit --hand=IHostInformationStatics.get_PublisherHostId=host_publisher_id --channel=phone */
++ * Windows.Phone.ApplicationModel.* Windows.Phone.Devices.Notification.* Windows.Phone.Devices.Power.* Windows.Phone.Management.Deployment.* Windows.Phone.Media.Devices.* Windows.Phone.Notification.Management.* Windows.Phone.PersonalInformation.* Windows.Phone.PersonalInformation.Provisioning.* Windows.Phone.StartScreen.* Windows.Phone.System.* Windows.Phone.System.Power.* Windows.Phone.System.Profile.* Windows.Phone.System.UserProfile.GameServices.Core.* Windows.Phone.UI.Input.* Windows.Phone.Media.Capture.* Windows.Phone.Networking.NetworkOperators.* Windows.Phone.Networking.Voip.* Windows.Phone.Speech.Recognition.* Windows.Phone.Speech.Synthesis.* Windows.Phone.Speech.VoiceCommands.* Windows.Phone.Storage.SharedAccess.* Windows.Phone.System.Analytics.* Windows.Phone.System.Memory.* Windows.Phone.System.UserProfile.* Windows.Phone.UI.Core.* Windows.UI.ViewManagement.StatusBar Windows.UI.ViewManagement.StatusBarProgressIndicator Windows.Media.SpeechRecognition.VoiceCommandManager Windows.Media.SpeechRecognition.VoiceCommandSet Windows.Media.Capture.ScreenCapture Windows.Media.Capture.SourceSuspensionChangedEventArgs Windows.ApplicationModel.CameraApplicationManager Windows.Media.Effects.SlowMotionEffectDefinition --hand=IHardwareButtonsStatics.add_BackPressed=hardware_buttons_add_back --hand=IHardwareButtonsStatics.remove_BackPressed=hardware_buttons_remove_back --hand=IVibrationDevice.Vibrate=vibration_vibrate --hand=IVibrationDevice.Cancel=vibration_cancel --hand=IBattery.get_RemainingChargePercent=battery_percent --hand=IBattery.get_RemainingDischargeTime=battery_discharge_time --hand=IPowerManagerStatics.get_PowerSavingMode=power_saving_mode --hand=IPowerManagerStatics2.get_PowerSavingModeEnabled=power_saving_enabled --hand=IGameServicePropertyCollection.GetPropertyAsync=game_property --hand=IStatusBarStatics.GetForCurrentView=status_bar_current --hand=IMemoryManagerStatics.get_ProcessCommittedBytes=memory_committed_bytes --hand=IMemoryManagerStatics.get_ProcessCommittedLimit=memory_committed_limit --hand=IHostInformationStatics.get_PublisherHostId=host_publisher_id --hand=IHardwareButtonsStatics2.add_CameraHalfPressed=camera_half_add --hand=IHardwareButtonsStatics2.remove_CameraHalfPressed=camera_half_remove --hand=IHardwareButtonsStatics2.add_CameraPressed=camera_pressed_add --hand=IHardwareButtonsStatics2.remove_CameraPressed=camera_pressed_remove --hand=IHardwareButtonsStatics2.add_CameraReleased=camera_released_add --hand=IHardwareButtonsStatics2.remove_CameraReleased=camera_released_remove --hand=IStatusBar.ShowAsync=status_bar_show --hand=IStatusBar.HideAsync=status_bar_hide --hand=IStatusBar.put_BackgroundOpacity=status_bar_put_opacity --hand=IStatusBar.put_ForegroundColor=status_bar_put_foreground --hand=IStatusBar.put_BackgroundColor=status_bar_put_background --hand=IStatusBarProgressIndicator.ShowAsync=progress_show --hand=IStatusBarProgressIndicator.HideAsync=progress_hide --hand=IStatusBarProgressIndicator.put_Text=progress_put_text --hand=IStatusBarProgressIndicator.put_ProgressValue=progress_put_value --channel=phone */
+ 
+ #include <stdarg.h>
+ #include "windef.h"
+@@ -604,33 +604,6 @@
+ static const struct bag_class *const bag_autos_Windows_Phone_Management_Deployment_EnterpriseEnrollmentResult[] = { &bag_class_Windows_Phone_Management_Deployment_Enterprise, NULL };
+ static const struct bag_class bag_class_Windows_Phone_Management_Deployment_EnterpriseEnrollmentResult = { L"Windows.Phone.Management.Deployment.EnterpriseEnrollmentResult", 1, bag_iids_Windows_Phone_Management_Deployment_EnterpriseEnrollmentResult, bag_vtbls_Windows_Phone_Management_Deployment_EnterpriseEnrollmentResult, 2, bag_names_Windows_Phone_Management_Deployment_EnterpriseEnrollmentResult, bag_kinds_Windows_Phone_Management_Deployment_EnterpriseEnrollmentResult, bag_autos_Windows_Phone_Management_Deployment_EnterpriseEnrollmentResult, FALSE, NULL, NULL, NULL };
+ 
+-static HRESULT WINAPI bag_Windows_Phone_Management_Deployment_InstallationManager_statics_IInstallationManagerStatics2_RemovePackageAsync( void *iface, HSTRING packageFullName, INT32 removalOptions, IInspectable * *value )
+-{
+-    TRACE( "iface %p.\n", iface );
+-    *value = NULL;
+-    return S_OK;
+-}
+-static HRESULT WINAPI bag_Windows_Phone_Management_Deployment_InstallationManager_statics_IInstallationManagerStatics2_RegisterPackageAsync( void *iface, IInspectable * manifestUri, IInspectable * dependencyPackageUris, INT32 deploymentOptions, IInspectable * *value )
+-{
+-    TRACE( "iface %p.\n", iface );
+-    *value = NULL;
+-    return S_OK;
+-}
+-static HRESULT WINAPI bag_Windows_Phone_Management_Deployment_InstallationManager_statics_IInstallationManagerStatics2_FindPackagesByNamePublisher( void *iface, HSTRING packageName, HSTRING packagePublisher, IInspectable * *value )
+-{
+-    TRACE( "iface %p.\n", iface );
+-    *value = bag_empty_new( BAG_ITERABLE, &IID_bag_p_69ad6aa7_0c49_5f27_a5eb_ef4d59467b6d, &IID_bag_p_69ad6aa7_0c49_5f27_a5eb_ef4d59467b6d );
+-    return S_OK;
+-}
+-/* implements Windows.Phone.Management.Deployment.IInstallationManagerStatics2 */
+-static const void *const bag_vtbl_Windows_Phone_Management_Deployment_InstallationManager_statics_Windows_Phone_Management_Deployment_IInstallationManagerStatics2[] =
+-{
+-    BAG_HEAD,
+-    bag_Windows_Phone_Management_Deployment_InstallationManager_statics_IInstallationManagerStatics2_RemovePackageAsync,
+-    bag_Windows_Phone_Management_Deployment_InstallationManager_statics_IInstallationManagerStatics2_RegisterPackageAsync,
+-    bag_Windows_Phone_Management_Deployment_InstallationManager_statics_IInstallationManagerStatics2_FindPackagesByNamePublisher,
+-};
+-
+ static HRESULT WINAPI bag_Windows_Phone_Management_Deployment_InstallationManager_statics_IInstallationManagerStatics_AddPackageAsync( void *iface, HSTRING title, IInspectable * sourceLocation, IInspectable * *value )
+ {
+     TRACE( "iface %p.\n", iface );
+@@ -672,8 +645,35 @@
+     bag_Windows_Phone_Management_Deployment_InstallationManager_statics_IInstallationManagerStatics_FindPackages,
+ };
+ 
+-static const GUID *const bag_iids_Windows_Phone_Management_Deployment_InstallationManager_statics[] = { &IID_bag_Windows_Phone_Management_Deployment_IInstallationManagerStatics2, &IID_bag_Windows_Phone_Management_Deployment_IInstallationManagerStatics };
+-static const void *const *const bag_vtbls_Windows_Phone_Management_Deployment_InstallationManager_statics[] = { bag_vtbl_Windows_Phone_Management_Deployment_InstallationManager_statics_Windows_Phone_Management_Deployment_IInstallationManagerStatics2, bag_vtbl_Windows_Phone_Management_Deployment_InstallationManager_statics_Windows_Phone_Management_Deployment_IInstallationManagerStatics };
++static HRESULT WINAPI bag_Windows_Phone_Management_Deployment_InstallationManager_statics_IInstallationManagerStatics2_RemovePackageAsync( void *iface, HSTRING packageFullName, INT32 removalOptions, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    *value = NULL;
++    return S_OK;
++}
++static HRESULT WINAPI bag_Windows_Phone_Management_Deployment_InstallationManager_statics_IInstallationManagerStatics2_RegisterPackageAsync( void *iface, IInspectable * manifestUri, IInspectable * dependencyPackageUris, INT32 deploymentOptions, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    *value = NULL;
++    return S_OK;
++}
++static HRESULT WINAPI bag_Windows_Phone_Management_Deployment_InstallationManager_statics_IInstallationManagerStatics2_FindPackagesByNamePublisher( void *iface, HSTRING packageName, HSTRING packagePublisher, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    *value = bag_empty_new( BAG_ITERABLE, &IID_bag_p_69ad6aa7_0c49_5f27_a5eb_ef4d59467b6d, &IID_bag_p_69ad6aa7_0c49_5f27_a5eb_ef4d59467b6d );
++    return S_OK;
++}
++/* implements Windows.Phone.Management.Deployment.IInstallationManagerStatics2 */
++static const void *const bag_vtbl_Windows_Phone_Management_Deployment_InstallationManager_statics_Windows_Phone_Management_Deployment_IInstallationManagerStatics2[] =
++{
++    BAG_HEAD,
++    bag_Windows_Phone_Management_Deployment_InstallationManager_statics_IInstallationManagerStatics2_RemovePackageAsync,
++    bag_Windows_Phone_Management_Deployment_InstallationManager_statics_IInstallationManagerStatics2_RegisterPackageAsync,
++    bag_Windows_Phone_Management_Deployment_InstallationManager_statics_IInstallationManagerStatics2_FindPackagesByNamePublisher,
++};
++
++static const GUID *const bag_iids_Windows_Phone_Management_Deployment_InstallationManager_statics[] = { &IID_bag_Windows_Phone_Management_Deployment_IInstallationManagerStatics, &IID_bag_Windows_Phone_Management_Deployment_IInstallationManagerStatics2 };
++static const void *const *const bag_vtbls_Windows_Phone_Management_Deployment_InstallationManager_statics[] = { bag_vtbl_Windows_Phone_Management_Deployment_InstallationManager_statics_Windows_Phone_Management_Deployment_IInstallationManagerStatics, bag_vtbl_Windows_Phone_Management_Deployment_InstallationManager_statics_Windows_Phone_Management_Deployment_IInstallationManagerStatics2 };
+ static const WCHAR *const bag_names_Windows_Phone_Management_Deployment_InstallationManager_statics[] = { NULL };
+ static const BYTE bag_kinds_Windows_Phone_Management_Deployment_InstallationManager_statics[] = { 0 };
+ static const struct bag_class *const bag_autos_Windows_Phone_Management_Deployment_InstallationManager_statics[] = { NULL };
+@@ -1066,6 +1066,36 @@
+     bag_Windows_Phone_Notification_Management_AccessoryManager_statics_IAccessoryManager_GetAppIcon,
+ };
+ 
++static HRESULT WINAPI bag_Windows_Phone_Notification_Management_AccessoryManager_statics_IAccessoryManager3_SnoozeAlarmByInstanceId( void *iface, HSTRING instanceId )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++static HRESULT WINAPI bag_Windows_Phone_Notification_Management_AccessoryManager_statics_IAccessoryManager3_DismissAlarmByInstanceId( void *iface, HSTRING instanceId )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++static HRESULT WINAPI bag_Windows_Phone_Notification_Management_AccessoryManager_statics_IAccessoryManager3_SnoozeReminderByInstanceId( void *iface, HSTRING instanceId )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++static HRESULT WINAPI bag_Windows_Phone_Notification_Management_AccessoryManager_statics_IAccessoryManager3_DismissReminderByInstanceId( void *iface, HSTRING instanceId )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++/* implements Windows.Phone.Notification.Management.IAccessoryManager3 */
++static const void *const bag_vtbl_Windows_Phone_Notification_Management_AccessoryManager_statics_Windows_Phone_Notification_Management_IAccessoryManager3[] =
++{
++    BAG_HEAD,
++    bag_Windows_Phone_Notification_Management_AccessoryManager_statics_IAccessoryManager3_SnoozeAlarmByInstanceId,
++    bag_Windows_Phone_Notification_Management_AccessoryManager_statics_IAccessoryManager3_DismissAlarmByInstanceId,
++    bag_Windows_Phone_Notification_Management_AccessoryManager_statics_IAccessoryManager3_SnoozeReminderByInstanceId,
++    bag_Windows_Phone_Notification_Management_AccessoryManager_statics_IAccessoryManager3_DismissReminderByInstanceId,
++};
++
+ static HRESULT WINAPI bag_Windows_Phone_Notification_Management_AccessoryManager_statics_IAccessoryManager2_RingDevice( void *iface )
+ {
+     TRACE( "iface %p.\n", iface );
+@@ -1164,38 +1194,8 @@
+     bag_Windows_Phone_Notification_Management_AccessoryManager_statics_IAccessoryManager2_UpdateEmailReadStatus,
+ };
+ 
+-static HRESULT WINAPI bag_Windows_Phone_Notification_Management_AccessoryManager_statics_IAccessoryManager3_SnoozeAlarmByInstanceId( void *iface, HSTRING instanceId )
+-{
+-    TRACE( "iface %p.\n", iface );
+-    return S_OK;
+-}
+-static HRESULT WINAPI bag_Windows_Phone_Notification_Management_AccessoryManager_statics_IAccessoryManager3_DismissAlarmByInstanceId( void *iface, HSTRING instanceId )
+-{
+-    TRACE( "iface %p.\n", iface );
+-    return S_OK;
+-}
+-static HRESULT WINAPI bag_Windows_Phone_Notification_Management_AccessoryManager_statics_IAccessoryManager3_SnoozeReminderByInstanceId( void *iface, HSTRING instanceId )
+-{
+-    TRACE( "iface %p.\n", iface );
+-    return S_OK;
+-}
+-static HRESULT WINAPI bag_Windows_Phone_Notification_Management_AccessoryManager_statics_IAccessoryManager3_DismissReminderByInstanceId( void *iface, HSTRING instanceId )
+-{
+-    TRACE( "iface %p.\n", iface );
+-    return S_OK;
+-}
+-/* implements Windows.Phone.Notification.Management.IAccessoryManager3 */
+-static const void *const bag_vtbl_Windows_Phone_Notification_Management_AccessoryManager_statics_Windows_Phone_Notification_Management_IAccessoryManager3[] =
+-{
+-    BAG_HEAD,
+-    bag_Windows_Phone_Notification_Management_AccessoryManager_statics_IAccessoryManager3_SnoozeAlarmByInstanceId,
+-    bag_Windows_Phone_Notification_Management_AccessoryManager_statics_IAccessoryManager3_DismissAlarmByInstanceId,
+-    bag_Windows_Phone_Notification_Management_AccessoryManager_statics_IAccessoryManager3_SnoozeReminderByInstanceId,
+-    bag_Windows_Phone_Notification_Management_AccessoryManager_statics_IAccessoryManager3_DismissReminderByInstanceId,
+-};
+-
+-static const GUID *const bag_iids_Windows_Phone_Notification_Management_AccessoryManager_statics[] = { &IID_bag_Windows_Phone_Notification_Management_IAccessoryManager, &IID_bag_Windows_Phone_Notification_Management_IAccessoryManager2, &IID_bag_Windows_Phone_Notification_Management_IAccessoryManager3 };
+-static const void *const *const bag_vtbls_Windows_Phone_Notification_Management_AccessoryManager_statics[] = { bag_vtbl_Windows_Phone_Notification_Management_AccessoryManager_statics_Windows_Phone_Notification_Management_IAccessoryManager, bag_vtbl_Windows_Phone_Notification_Management_AccessoryManager_statics_Windows_Phone_Notification_Management_IAccessoryManager2, bag_vtbl_Windows_Phone_Notification_Management_AccessoryManager_statics_Windows_Phone_Notification_Management_IAccessoryManager3 };
++static const GUID *const bag_iids_Windows_Phone_Notification_Management_AccessoryManager_statics[] = { &IID_bag_Windows_Phone_Notification_Management_IAccessoryManager, &IID_bag_Windows_Phone_Notification_Management_IAccessoryManager3, &IID_bag_Windows_Phone_Notification_Management_IAccessoryManager2 };
++static const void *const *const bag_vtbls_Windows_Phone_Notification_Management_AccessoryManager_statics[] = { bag_vtbl_Windows_Phone_Notification_Management_AccessoryManager_statics_Windows_Phone_Notification_Management_IAccessoryManager, bag_vtbl_Windows_Phone_Notification_Management_AccessoryManager_statics_Windows_Phone_Notification_Management_IAccessoryManager3, bag_vtbl_Windows_Phone_Notification_Management_AccessoryManager_statics_Windows_Phone_Notification_Management_IAccessoryManager2 };
+ static const WCHAR *const bag_names_Windows_Phone_Notification_Management_AccessoryManager_statics[] = { L"PhoneLineDetails", L"PhoneMute", L"PhoneCallAudioEndpoint", L"MediaPlaybackCapabilities", L"MediaPlaybackStatus", L"DoNotDisturbEnabled", L"DrivingModeEnabled", L"BatterySaverState", L"SpeedDialList", L"IsPhonePinLocked", L"VolumeInfo", NULL };
+ static const BYTE bag_kinds_Windows_Phone_Notification_Management_AccessoryManager_statics[] = { BAG_OBJECT, BAG_VALUE, BAG_VALUE, BAG_VALUE, BAG_VALUE, BAG_VALUE, BAG_VALUE, BAG_VALUE, BAG_OBJECT, BAG_VALUE, BAG_OBJECT };
+ static const struct bag_class *const bag_autos_Windows_Phone_Notification_Management_AccessoryManager_statics[] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &bag_class_Windows_Phone_Notification_Management_VolumeInfo };
+@@ -3267,18 +3267,6 @@
+ static const struct bag_class *const bag_autos_Windows_Phone_PersonalInformation_StoredContact[] = { &bag_class_Windows_Phone_PersonalInformation_ContactStore, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
+ static const struct bag_class bag_class_Windows_Phone_PersonalInformation_StoredContact = { L"Windows.Phone.PersonalInformation.StoredContact", 3, bag_iids_Windows_Phone_PersonalInformation_StoredContact, bag_vtbls_Windows_Phone_PersonalInformation_StoredContact, 10, bag_names_Windows_Phone_PersonalInformation_StoredContact, bag_kinds_Windows_Phone_PersonalInformation_StoredContact, bag_autos_Windows_Phone_PersonalInformation_StoredContact, FALSE, &bag_class_Windows_Phone_PersonalInformation_StoredContact_factory, NULL, NULL };
+ 
+-static HRESULT WINAPI bag_Windows_Phone_PersonalInformation_Provisioning_ContactPartnerProvisioningManager_statics_IContactPartnerProvisioningManagerStatics2_AssociateSocialNetworkAccountAsync( void *iface, IInspectable * store, HSTRING networkName, HSTRING networkAccountId, IInspectable * *value )
+-{
+-    TRACE( "iface %p.\n", iface );
+-    return bag_async_new( &IID_bag_IAsyncAction, BAG_RESULT_NONE, NULL, NULL, 0, (void **)value );
+-}
+-/* implements Windows.Phone.PersonalInformation.Provisioning.IContactPartnerProvisioningManagerStatics2 */
+-static const void *const bag_vtbl_Windows_Phone_PersonalInformation_Provisioning_ContactPartnerProvisioningManager_statics_Windows_Phone_PersonalInformation_Provisioning_IContactPartnerProvisioningManagerStatics2[] =
+-{
+-    BAG_HEAD,
+-    bag_Windows_Phone_PersonalInformation_Provisioning_ContactPartnerProvisioningManager_statics_IContactPartnerProvisioningManagerStatics2_AssociateSocialNetworkAccountAsync,
+-};
+-
+ static HRESULT WINAPI bag_Windows_Phone_PersonalInformation_Provisioning_ContactPartnerProvisioningManager_statics_IContactPartnerProvisioningManagerStatics_AssociateNetworkAccountAsync( void *iface, IInspectable * store, HSTRING networkName, HSTRING networkAccountId, IInspectable * *value )
+ {
+     TRACE( "iface %p.\n", iface );
+@@ -3297,8 +3285,20 @@
+     bag_Windows_Phone_PersonalInformation_Provisioning_ContactPartnerProvisioningManager_statics_IContactPartnerProvisioningManagerStatics_ImportVcardToSystemAsync,
+ };
+ 
+-static const GUID *const bag_iids_Windows_Phone_PersonalInformation_Provisioning_ContactPartnerProvisioningManager_statics[] = { &IID_bag_Windows_Phone_PersonalInformation_Provisioning_IContactPartnerProvisioningManagerStatics2, &IID_bag_Windows_Phone_PersonalInformation_Provisioning_IContactPartnerProvisioningManagerStatics };
+-static const void *const *const bag_vtbls_Windows_Phone_PersonalInformation_Provisioning_ContactPartnerProvisioningManager_statics[] = { bag_vtbl_Windows_Phone_PersonalInformation_Provisioning_ContactPartnerProvisioningManager_statics_Windows_Phone_PersonalInformation_Provisioning_IContactPartnerProvisioningManagerStatics2, bag_vtbl_Windows_Phone_PersonalInformation_Provisioning_ContactPartnerProvisioningManager_statics_Windows_Phone_PersonalInformation_Provisioning_IContactPartnerProvisioningManagerStatics };
++static HRESULT WINAPI bag_Windows_Phone_PersonalInformation_Provisioning_ContactPartnerProvisioningManager_statics_IContactPartnerProvisioningManagerStatics2_AssociateSocialNetworkAccountAsync( void *iface, IInspectable * store, HSTRING networkName, HSTRING networkAccountId, IInspectable * *value )
++{
++    TRACE( "iface %p.\n", iface );
++    return bag_async_new( &IID_bag_IAsyncAction, BAG_RESULT_NONE, NULL, NULL, 0, (void **)value );
++}
++/* implements Windows.Phone.PersonalInformation.Provisioning.IContactPartnerProvisioningManagerStatics2 */
++static const void *const bag_vtbl_Windows_Phone_PersonalInformation_Provisioning_ContactPartnerProvisioningManager_statics_Windows_Phone_PersonalInformation_Provisioning_IContactPartnerProvisioningManagerStatics2[] =
++{
++    BAG_HEAD,
++    bag_Windows_Phone_PersonalInformation_Provisioning_ContactPartnerProvisioningManager_statics_IContactPartnerProvisioningManagerStatics2_AssociateSocialNetworkAccountAsync,
++};
++
++static const GUID *const bag_iids_Windows_Phone_PersonalInformation_Provisioning_ContactPartnerProvisioningManager_statics[] = { &IID_bag_Windows_Phone_PersonalInformation_Provisioning_IContactPartnerProvisioningManagerStatics, &IID_bag_Windows_Phone_PersonalInformation_Provisioning_IContactPartnerProvisioningManagerStatics2 };
++static const void *const *const bag_vtbls_Windows_Phone_PersonalInformation_Provisioning_ContactPartnerProvisioningManager_statics[] = { bag_vtbl_Windows_Phone_PersonalInformation_Provisioning_ContactPartnerProvisioningManager_statics_Windows_Phone_PersonalInformation_Provisioning_IContactPartnerProvisioningManagerStatics, bag_vtbl_Windows_Phone_PersonalInformation_Provisioning_ContactPartnerProvisioningManager_statics_Windows_Phone_PersonalInformation_Provisioning_IContactPartnerProvisioningManagerStatics2 };
+ static const WCHAR *const bag_names_Windows_Phone_PersonalInformation_Provisioning_ContactPartnerProvisioningManager_statics[] = { NULL };
+ static const BYTE bag_kinds_Windows_Phone_PersonalInformation_Provisioning_ContactPartnerProvisioningManager_statics[] = { 0 };
+ static const struct bag_class *const bag_autos_Windows_Phone_PersonalInformation_Provisioning_ContactPartnerProvisioningManager_statics[] = { NULL };
+@@ -3464,32 +3464,32 @@
+ static const struct bag_class *const bag_autos_Windows_Phone_StartScreen_DualSimTile[] = { NULL, NULL };
+ static const struct bag_class bag_class_Windows_Phone_StartScreen_DualSimTile = { L"Windows.Phone.StartScreen.DualSimTile", 1, bag_iids_Windows_Phone_StartScreen_DualSimTile, bag_vtbls_Windows_Phone_StartScreen_DualSimTile, 2, bag_names_Windows_Phone_StartScreen_DualSimTile, bag_kinds_Windows_Phone_StartScreen_DualSimTile, bag_autos_Windows_Phone_StartScreen_DualSimTile, TRUE, NULL, &bag_class_Windows_Phone_StartScreen_DualSimTile_statics, NULL };
+ 
+-static HRESULT WINAPI bag_Windows_Phone_System_SystemProtection_statics_ISystemProtectionUnlockStatics_RequestScreenUnlock( void *iface )
++static HRESULT WINAPI bag_Windows_Phone_System_SystemProtection_statics_ISystemProtectionStatics_get_ScreenLocked( void *iface, boolean *value )
+ {
+     TRACE( "iface %p.\n", iface );
+-    return S_OK;
++    return bag_get_value( iface, 0, value, sizeof(*value) );
+ }
+-/* implements Windows.Phone.System.ISystemProtectionUnlockStatics */
+-static const void *const bag_vtbl_Windows_Phone_System_SystemProtection_statics_Windows_Phone_System_ISystemProtectionUnlockStatics[] =
++/* implements Windows.Phone.System.ISystemProtectionStatics */
++static const void *const bag_vtbl_Windows_Phone_System_SystemProtection_statics_Windows_Phone_System_ISystemProtectionStatics[] =
+ {
+     BAG_HEAD,
+-    bag_Windows_Phone_System_SystemProtection_statics_ISystemProtectionUnlockStatics_RequestScreenUnlock,
++    bag_Windows_Phone_System_SystemProtection_statics_ISystemProtectionStatics_get_ScreenLocked,
+ };
+ 
+-static HRESULT WINAPI bag_Windows_Phone_System_SystemProtection_statics_ISystemProtectionStatics_get_ScreenLocked( void *iface, boolean *value )
++static HRESULT WINAPI bag_Windows_Phone_System_SystemProtection_statics_ISystemProtectionUnlockStatics_RequestScreenUnlock( void *iface )
+ {
+     TRACE( "iface %p.\n", iface );
+-    return bag_get_value( iface, 0, value, sizeof(*value) );
++    return S_OK;
+ }
+-/* implements Windows.Phone.System.ISystemProtectionStatics */
+-static const void *const bag_vtbl_Windows_Phone_System_SystemProtection_statics_Windows_Phone_System_ISystemProtectionStatics[] =
++/* implements Windows.Phone.System.ISystemProtectionUnlockStatics */
++static const void *const bag_vtbl_Windows_Phone_System_SystemProtection_statics_Windows_Phone_System_ISystemProtectionUnlockStatics[] =
+ {
+     BAG_HEAD,
+-    bag_Windows_Phone_System_SystemProtection_statics_ISystemProtectionStatics_get_ScreenLocked,
++    bag_Windows_Phone_System_SystemProtection_statics_ISystemProtectionUnlockStatics_RequestScreenUnlock,
+ };
+ 
+-static const GUID *const bag_iids_Windows_Phone_System_SystemProtection_statics[] = { &IID_bag_Windows_Phone_System_ISystemProtectionUnlockStatics, &IID_bag_Windows_Phone_System_ISystemProtectionStatics };
+-static const void *const *const bag_vtbls_Windows_Phone_System_SystemProtection_statics[] = { bag_vtbl_Windows_Phone_System_SystemProtection_statics_Windows_Phone_System_ISystemProtectionUnlockStatics, bag_vtbl_Windows_Phone_System_SystemProtection_statics_Windows_Phone_System_ISystemProtectionStatics };
++static const GUID *const bag_iids_Windows_Phone_System_SystemProtection_statics[] = { &IID_bag_Windows_Phone_System_ISystemProtectionStatics, &IID_bag_Windows_Phone_System_ISystemProtectionUnlockStatics };
++static const void *const *const bag_vtbls_Windows_Phone_System_SystemProtection_statics[] = { bag_vtbl_Windows_Phone_System_SystemProtection_statics_Windows_Phone_System_ISystemProtectionStatics, bag_vtbl_Windows_Phone_System_SystemProtection_statics_Windows_Phone_System_ISystemProtectionUnlockStatics };
+ static const WCHAR *const bag_names_Windows_Phone_System_SystemProtection_statics[] = { L"ScreenLocked", NULL };
+ static const BYTE bag_kinds_Windows_Phone_System_SystemProtection_statics[] = { BAG_VALUE };
+ static const struct bag_class *const bag_autos_Windows_Phone_System_SystemProtection_statics[] = { NULL };
+@@ -3580,25 +3580,6 @@
+ static const struct bag_class *const bag_autos_Windows_Phone_System_Profile_RetailMode[] = { NULL };
+ static const struct bag_class bag_class_Windows_Phone_System_Profile_RetailMode = { L"Windows.Phone.System.Profile.RetailMode", 0, bag_iids_Windows_Phone_System_Profile_RetailMode, bag_vtbls_Windows_Phone_System_Profile_RetailMode, 0, bag_names_Windows_Phone_System_Profile_RetailMode, bag_kinds_Windows_Phone_System_Profile_RetailMode, bag_autos_Windows_Phone_System_Profile_RetailMode, FALSE, NULL, &bag_class_Windows_Phone_System_Profile_RetailMode_statics, NULL };
+ 
+-static HRESULT WINAPI bag_Windows_Phone_System_UserProfile_GameServices_Core_GameService_statics_IGameService2_NotifyPartnerTokenExpired( void *iface, IInspectable * audienceUri )
+-{
+-    TRACE( "iface %p.\n", iface );
+-    return S_OK;
+-}
+-static HRESULT WINAPI bag_Windows_Phone_System_UserProfile_GameServices_Core_GameService_statics_IGameService2_GetAuthenticationStatus( void *iface, UINT32 *value )
+-{
+-    TRACE( "iface %p.\n", iface );
+-    memset( value, 0, sizeof(*value) );
+-    return S_OK;
+-}
+-/* implements Windows.Phone.System.UserProfile.GameServices.Core.IGameService2 */
+-static const void *const bag_vtbl_Windows_Phone_System_UserProfile_GameServices_Core_GameService_statics_Windows_Phone_System_UserProfile_GameServices_Core_IGameService2[] =
+-{
+-    BAG_HEAD,
+-    bag_Windows_Phone_System_UserProfile_GameServices_Core_GameService_statics_IGameService2_NotifyPartnerTokenExpired,
+-    bag_Windows_Phone_System_UserProfile_GameServices_Core_GameService_statics_IGameService2_GetAuthenticationStatus,
+-};
+-
+ static HRESULT WINAPI bag_Windows_Phone_System_UserProfile_GameServices_Core_GameService_statics_IGameService_get_ServiceUri( void *iface, IInspectable * *value )
+ {
+     TRACE( "iface %p.\n", iface );
+@@ -3653,8 +3634,27 @@
+     bag_Windows_Phone_System_UserProfile_GameServices_Core_GameService_statics_IGameService_PostResult,
+ };
+ 
+-static const GUID *const bag_iids_Windows_Phone_System_UserProfile_GameServices_Core_GameService_statics[] = { &IID_bag_Windows_Phone_System_UserProfile_GameServices_Core_IGameService2, &IID_bag_Windows_Phone_System_UserProfile_GameServices_Core_IGameService };
+-static const void *const *const bag_vtbls_Windows_Phone_System_UserProfile_GameServices_Core_GameService_statics[] = { bag_vtbl_Windows_Phone_System_UserProfile_GameServices_Core_GameService_statics_Windows_Phone_System_UserProfile_GameServices_Core_IGameService2, bag_vtbl_Windows_Phone_System_UserProfile_GameServices_Core_GameService_statics_Windows_Phone_System_UserProfile_GameServices_Core_IGameService };
++static HRESULT WINAPI bag_Windows_Phone_System_UserProfile_GameServices_Core_GameService_statics_IGameService2_NotifyPartnerTokenExpired( void *iface, IInspectable * audienceUri )
++{
++    TRACE( "iface %p.\n", iface );
++    return S_OK;
++}
++static HRESULT WINAPI bag_Windows_Phone_System_UserProfile_GameServices_Core_GameService_statics_IGameService2_GetAuthenticationStatus( void *iface, UINT32 *value )
++{
++    TRACE( "iface %p.\n", iface );
++    memset( value, 0, sizeof(*value) );
++    return S_OK;
++}
++/* implements Windows.Phone.System.UserProfile.GameServices.Core.IGameService2 */
++static const void *const bag_vtbl_Windows_Phone_System_UserProfile_GameServices_Core_GameService_statics_Windows_Phone_System_UserProfile_GameServices_Core_IGameService2[] =
++{
++    BAG_HEAD,
++    bag_Windows_Phone_System_UserProfile_GameServices_Core_GameService_statics_IGameService2_NotifyPartnerTokenExpired,
++    bag_Windows_Phone_System_UserProfile_GameServices_Core_GameService_statics_IGameService2_GetAuthenticationStatus,
++};
++
++static const GUID *const bag_iids_Windows_Phone_System_UserProfile_GameServices_Core_GameService_statics[] = { &IID_bag_Windows_Phone_System_UserProfile_GameServices_Core_IGameService, &IID_bag_Windows_Phone_System_UserProfile_GameServices_Core_IGameService2 };
++static const void *const *const bag_vtbls_Windows_Phone_System_UserProfile_GameServices_Core_GameService_statics[] = { bag_vtbl_Windows_Phone_System_UserProfile_GameServices_Core_GameService_statics_Windows_Phone_System_UserProfile_GameServices_Core_IGameService, bag_vtbl_Windows_Phone_System_UserProfile_GameServices_Core_GameService_statics_Windows_Phone_System_UserProfile_GameServices_Core_IGameService2 };
+ static const WCHAR *const bag_names_Windows_Phone_System_UserProfile_GameServices_Core_GameService_statics[] = { L"ServiceUri", NULL };
+ static const BYTE bag_kinds_Windows_Phone_System_UserProfile_GameServices_Core_GameService_statics[] = { BAG_OBJECT };
+ static const struct bag_class *const bag_autos_Windows_Phone_System_UserProfile_GameServices_Core_GameService_statics[] = { NULL };
+@@ -3747,33 +3747,39 @@
+ 
+ static HRESULT WINAPI bag_Windows_Phone_UI_Input_HardwareButtons_statics_IHardwareButtonsStatics2_add_CameraHalfPressed( void *iface, IInspectable * handler, EventRegistrationToken *value )
+ {
++    extern HRESULT camera_half_add( void *iface, IInspectable * handler, EventRegistrationToken *value );
+     TRACE( "iface %p.\n", iface );
+-    return bag_add_event( iface, (IUnknown *)handler, value );
++    return camera_half_add( iface, handler, value );
+ }
+ static HRESULT WINAPI bag_Windows_Phone_UI_Input_HardwareButtons_statics_IHardwareButtonsStatics2_remove_CameraHalfPressed( void *iface, EventRegistrationToken token )
+ {
++    extern HRESULT camera_half_remove( void *iface, EventRegistrationToken token );
+     TRACE( "iface %p.\n", iface );
+-    return S_OK;
++    return camera_half_remove( iface, token );
+ }
+ static HRESULT WINAPI bag_Windows_Phone_UI_Input_HardwareButtons_statics_IHardwareButtonsStatics2_add_CameraPressed( void *iface, IInspectable * handler, EventRegistrationToken *value )
+ {
++    extern HRESULT camera_pressed_add( void *iface, IInspectable * handler, EventRegistrationToken *value );
+     TRACE( "iface %p.\n", iface );
+-    return bag_add_event( iface, (IUnknown *)handler, value );
++    return camera_pressed_add( iface, handler, value );
+ }
+ static HRESULT WINAPI bag_Windows_Phone_UI_Input_HardwareButtons_statics_IHardwareButtonsStatics2_remove_CameraPressed( void *iface, EventRegistrationToken token )
+ {
++    extern HRESULT camera_pressed_remove( void *iface, EventRegistrationToken token );
+     TRACE( "iface %p.\n", iface );
+-    return S_OK;
++    return camera_pressed_remove( iface, token );
+ }
+ static HRESULT WINAPI bag_Windows_Phone_UI_Input_HardwareButtons_statics_IHardwareButtonsStatics2_add_CameraReleased( void *iface, IInspectable * handler, EventRegistrationToken *value )
+ {
++    extern HRESULT camera_released_add( void *iface, IInspectable * handler, EventRegistrationToken *value );
+     TRACE( "iface %p.\n", iface );
+-    return bag_add_event( iface, (IUnknown *)handler, value );
++    return camera_released_add( iface, handler, value );
+ }
+ static HRESULT WINAPI bag_Windows_Phone_UI_Input_HardwareButtons_statics_IHardwareButtonsStatics2_remove_CameraReleased( void *iface, EventRegistrationToken token )
+ {
++    extern HRESULT camera_released_remove( void *iface, EventRegistrationToken token );
+     TRACE( "iface %p.\n", iface );
+-    return S_OK;
++    return camera_released_remove( iface, token );
+ }
+ /* implements Windows.Phone.UI.Input.IHardwareButtonsStatics2 */
+ static const void *const bag_vtbl_Windows_Phone_UI_Input_HardwareButtons_statics_Windows_Phone_UI_Input_IHardwareButtonsStatics2[] =
+@@ -6258,13 +6264,15 @@
+ 
+ static HRESULT WINAPI bag_Windows_UI_ViewManagement_StatusBar_IStatusBar_ShowAsync( void *iface, IInspectable * *value )
+ {
++    extern HRESULT status_bar_show( void *iface, IInspectable * *value );
+     TRACE( "iface %p.\n", iface );
+-    return bag_async_new( &IID_bag_IAsyncAction, BAG_RESULT_NONE, NULL, NULL, 0, (void **)value );
++    return status_bar_show( iface, value );
+ }
+ static HRESULT WINAPI bag_Windows_UI_ViewManagement_StatusBar_IStatusBar_HideAsync( void *iface, IInspectable * *value )
+ {
++    extern HRESULT status_bar_hide( void *iface, IInspectable * *value );
+     TRACE( "iface %p.\n", iface );
+-    return bag_async_new( &IID_bag_IAsyncAction, BAG_RESULT_NONE, NULL, NULL, 0, (void **)value );
++    return status_bar_hide( iface, value );
+ }
+ static HRESULT WINAPI bag_Windows_UI_ViewManagement_StatusBar_IStatusBar_get_BackgroundOpacity( void *iface, DOUBLE *value )
+ {
+@@ -6273,8 +6281,9 @@
+ }
+ static HRESULT WINAPI bag_Windows_UI_ViewManagement_StatusBar_IStatusBar_put_BackgroundOpacity( void *iface, DOUBLE value )
+ {
++    extern HRESULT status_bar_put_opacity( void *iface, DOUBLE value );
+     TRACE( "iface %p.\n", iface );
+-    return bag_put_value( iface, 0, &value, sizeof(value) );
++    return status_bar_put_opacity( iface, value );
+ }
+ static HRESULT WINAPI bag_Windows_UI_ViewManagement_StatusBar_IStatusBar_get_ForegroundColor( void *iface, IInspectable * *value )
+ {
+@@ -6283,8 +6292,9 @@
+ }
+ static HRESULT WINAPI bag_Windows_UI_ViewManagement_StatusBar_IStatusBar_put_ForegroundColor( void *iface, IInspectable * value )
+ {
++    extern HRESULT status_bar_put_foreground( void *iface, IInspectable * value );
+     TRACE( "iface %p.\n", iface );
+-    return bag_put_object( iface, 1, value );
++    return status_bar_put_foreground( iface, value );
+ }
+ static HRESULT WINAPI bag_Windows_UI_ViewManagement_StatusBar_IStatusBar_get_BackgroundColor( void *iface, IInspectable * *value )
+ {
+@@ -6293,8 +6303,9 @@
+ }
+ static HRESULT WINAPI bag_Windows_UI_ViewManagement_StatusBar_IStatusBar_put_BackgroundColor( void *iface, IInspectable * value )
+ {
++    extern HRESULT status_bar_put_background( void *iface, IInspectable * value );
+     TRACE( "iface %p.\n", iface );
+-    return bag_put_object( iface, 2, value );
++    return status_bar_put_background( iface, value );
+ }
+ static HRESULT WINAPI bag_Windows_UI_ViewManagement_StatusBar_IStatusBar_get_ProgressIndicator( void *iface, IInspectable * *value )
+ {
+@@ -6355,13 +6366,15 @@
+ 
+ static HRESULT WINAPI bag_Windows_UI_ViewManagement_StatusBarProgressIndicator_IStatusBarProgressIndicator_ShowAsync( void *iface, IInspectable * *value )
+ {
++    extern HRESULT progress_show( void *iface, IInspectable * *value );
+     TRACE( "iface %p.\n", iface );
+-    return bag_async_new( &IID_bag_IAsyncAction, BAG_RESULT_NONE, NULL, NULL, 0, (void **)value );
++    return progress_show( iface, value );
+ }
+ static HRESULT WINAPI bag_Windows_UI_ViewManagement_StatusBarProgressIndicator_IStatusBarProgressIndicator_HideAsync( void *iface, IInspectable * *value )
+ {
++    extern HRESULT progress_hide( void *iface, IInspectable * *value );
+     TRACE( "iface %p.\n", iface );
+-    return bag_async_new( &IID_bag_IAsyncAction, BAG_RESULT_NONE, NULL, NULL, 0, (void **)value );
++    return progress_hide( iface, value );
+ }
+ static HRESULT WINAPI bag_Windows_UI_ViewManagement_StatusBarProgressIndicator_IStatusBarProgressIndicator_get_Text( void *iface, HSTRING *value )
+ {
+@@ -6370,8 +6383,9 @@
+ }
+ static HRESULT WINAPI bag_Windows_UI_ViewManagement_StatusBarProgressIndicator_IStatusBarProgressIndicator_put_Text( void *iface, HSTRING value )
+ {
++    extern HRESULT progress_put_text( void *iface, HSTRING value );
+     TRACE( "iface %p.\n", iface );
+-    return bag_put_string( iface, 0, value );
++    return progress_put_text( iface, value );
+ }
+ static HRESULT WINAPI bag_Windows_UI_ViewManagement_StatusBarProgressIndicator_IStatusBarProgressIndicator_get_ProgressValue( void *iface, IInspectable * *value )
+ {
+@@ -6380,8 +6394,9 @@
+ }
+ static HRESULT WINAPI bag_Windows_UI_ViewManagement_StatusBarProgressIndicator_IStatusBarProgressIndicator_put_ProgressValue( void *iface, IInspectable * value )
+ {
++    extern HRESULT progress_put_value( void *iface, IInspectable * value );
+     TRACE( "iface %p.\n", iface );
+-    return bag_put_object( iface, 1, value );
++    return progress_put_value( iface, value );
+ }
+ /* implements Windows.UI.ViewManagement.IStatusBarProgressIndicator */
+ static const void *const bag_vtbl_Windows_UI_ViewManagement_StatusBarProgressIndicator_Windows_UI_ViewManagement_IStatusBarProgressIndicator[] =
+@@ -6874,6 +6889,13 @@
+     return bag_async_new( iid, BAG_RESULT_OBJECT, object, NULL, 0, out );
+ }
+ 
++/* an IAsyncAction complete at once */
++HRESULT phone_async_action( void **out )
++{
++    static const GUID iid = {0x5a648006,0x843a,0x4da9,{0x86,0x5b,0x9d,0x26,0xe5,0xdf,0xad,0x7b}};
++    return bag_async_new( &iid, BAG_RESULT_NONE, NULL, NULL, 0, out );
++}
++
+ BOOL phone_set_value( IInspectable *object, const WCHAR *name, const void *value, size_t size )
+ {
+     int i = phone_is_ours( object ) ? bag_slot( bag_from( object )->cls, name ) : -1;

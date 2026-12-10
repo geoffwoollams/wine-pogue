@@ -1,5 +1,6 @@
 // IL-only Windows Phone 8.1 test app (no UI): the Windows.Phone APIs (and the mobile-only StatusBar) from C#, as a
-// Windows Phone 8.1 Store app calls them, and the Phone 8.0 ones native and Silverlight apps use. Built by
+// Windows Phone 8.1 Store app or a Windows 10 Mobile app calls them, and the Phone 8.0 ones native and Silverlight apps
+// use. Built by
 // tests/clr/build.sh against the WinRT metadata players get and Wine's windows.phone.winmd, run by tests/clr/run.sh.
 // Prints one line per check; exit status 0 means every check passed.
 using System;
@@ -29,6 +30,7 @@ static class Program
     }
 
     static void OnBack(object sender, BackPressedEventArgs e) { e.Handled = true; }
+    static void OnCamera(object sender, CameraEventArgs e) { }
 
     static async Task<string> Gamertag()
     {
@@ -47,13 +49,52 @@ static class Program
             HardwareButtons.BackPressed -= OnBack;
             return true;
         });
+        // the camera button (F9 and the controllers' right trigger): handlers are taken and removed again
+        Check("HardwareButtons.Camera*", () =>
+        {
+            HardwareButtons.CameraHalfPressed += OnCamera;
+            HardwareButtons.CameraPressed += OnCamera;
+            HardwareButtons.CameraReleased += OnCamera;
+            HardwareButtons.CameraHalfPressed -= OnCamera;
+            HardwareButtons.CameraPressed -= OnCamera;
+            HardwareButtons.CameraReleased -= OnCamera;
+            return true;
+        });
         Check("StatusBar", () =>
         {
             var bar = Windows.UI.ViewManagement.StatusBar.GetForCurrentView();
             bar.BackgroundOpacity = 0.5;
+            bar.BackgroundColor = Windows.UI.Color.FromArgb(255, 0, 120, 215);
+            bar.ForegroundColor = Windows.UI.Color.FromArgb(255, 255, 255, 255);
             bar.HideAsync().AsTask().Wait();
-            return Windows.UI.ViewManagement.StatusBar.GetForCurrentView().BackgroundOpacity == 0.5 &&
-                   bar.OccludedRect.Height == 0 && bar.ProgressIndicator != null;
+            bar.ShowAsync().AsTask().Wait();
+            var indicator = bar.ProgressIndicator;
+            indicator.Text = "Loading";
+            indicator.ProgressValue = 0.25;
+            indicator.ShowAsync().AsTask().Wait();
+            indicator.HideAsync().AsTask().Wait();
+            var again = Windows.UI.ViewManagement.StatusBar.GetForCurrentView();
+            return again.BackgroundOpacity == 0.5 && again.BackgroundColor.Value.B == 215 &&
+                   again.ForegroundColor.Value.R == 255 && bar.OccludedRect.Height == 0 &&
+                   again.ProgressIndicator.Text == "Loading" && again.ProgressIndicator.ProgressValue == 0.25;
+        });
+        // phone apps (a Windows Phone 8.1 or a Windows.Mobile package) see a phone; anything else a PC
+        Check("AnalyticsInfo.VersionInfo.DeviceFamily", () =>
+        {
+            string family = Windows.System.Profile.AnalyticsInfo.VersionInfo.DeviceFamily;
+            string want = Environment.GetEnvironmentVariable("WINE_UWP_PHONE") == "1" ? "Windows.Mobile" : "Windows.Desktop";
+            Console.WriteLine("     device family " + family);
+            return family == want;
+        });
+        // and only phones have the phone's APIs: apps look for them to tell a phone from a PC
+        Check("ApiInformation (phone contract)", () =>
+        {
+            bool phone = Environment.GetEnvironmentVariable("WINE_UWP_PHONE") == "1";
+            return Windows.Foundation.Metadata.ApiInformation.IsApiContractPresent("Windows.Phone.PhoneContract", 1) == phone &&
+                   Windows.Foundation.Metadata.ApiInformation.IsTypePresent("Windows.Phone.UI.Input.HardwareButtons") == phone &&
+                   Windows.Foundation.Metadata.ApiInformation.IsTypePresent("Windows.UI.ViewManagement.StatusBar") == phone &&
+                   Windows.Foundation.Metadata.ApiInformation.IsEventPresent("Windows.Phone.UI.Input.HardwareButtons", "BackPressed") == phone &&
+                   Windows.Foundation.Metadata.ApiInformation.IsTypePresent("Windows.UI.ViewManagement.ApplicationView");
         });
         Check("Battery", () =>
         {

@@ -32,11 +32,13 @@ for t in winrtcore winrtcore32 phoneapp phoneapp32 xamlapp xamlapp32; do
     wineserver -w
 done
 # the same apps as a player's: packages (tests/clr/package81: the XAML app as a Windows 8.1 app; tests/clr/packagephone:
-# the Phone app as a Windows Phone 8.1 app) set up with setup-prefix.sh and started with run-app.sh, in a data folder of
-# their own (their own prefix, store and logs; nothing of the player's is touched)
+# the Phone app as a Windows Phone 8.1 app; tests/clr/packagemobile: as a Windows 10 Mobile app, both in phone mode)
+# set up with setup-prefix.sh and started with run-app.sh, in a data folder of their own (their own prefix, store and
+# logs; nothing of the player's is touched)
 export UWP_DATA_DIR="$TMP/data"
 mkdir -p "$UWP_DATA_DIR/frameworks" && cp -rl "$BUILD/clr/store/clr" "$UWP_DATA_DIR/frameworks/" 2>/dev/null   # no download again
-for pkg in package81:WinePogue.ClrTest81:xamlapp32.exe packagephone:WinePogue.ClrTestPhone:phoneapp32.exe; do
+for pkg in package81:WinePogue.ClrTest81:xamlapp32.exe packagephone:WinePogue.ClrTestPhone:phoneapp32.exe \
+           packagemobile:WinePogue.ClrTestMobile:phoneapp32.exe; do
     IFS=: read -r t name exe <<< "$pkg"
     info "$t (setup-prefix.sh and run-app.sh)"
     PKG="$TMP/$t" && mkdir -p "$PKG"
