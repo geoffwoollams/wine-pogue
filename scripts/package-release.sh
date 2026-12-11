@@ -1,11 +1,12 @@
 #!/bin/bash
 # Packs a built tree (build-wine.sh, build-dxvk.sh and GE-Proton, or an unpacked release) into dist/ for a GitHub release:
-#   dist/wine-pogue-x86_64.tar.xz         patched Wine, dxgi.dll and the other DLLs (for 64-bit and 32-bit apps), licences, source information
+#   dist/wine-pogue-x86_64.tar.xz         patched Wine, dxgi.dll and the other DLLs (for 64-bit, 32-bit and 32-bit ARM apps),
+#                                         licences, source information
 #   dist/wine-pogue-x86_64.tar.xz.sha256
 #   dist/wine-pogue-runner-x86_64.tar.xz         the same Wine as a runner for Lutris, Heroic and other launchers
 #                                                (scripts/make-runner.sh): the normal one, without Wine Gecko
 #   dist/wine-pogue-runner-gecko-x86_64.tar.xz   the runner with Wine Gecko (web views)
-#   dist/wine-pogue-runner-64only-x86_64.tar.xz  the runner for 64-bit apps only, without Wine Gecko
+#   dist/wine-pogue-runner-64only-x86_64.tar.xz  the runner for 64-bit apps only (no x86 or ARM DLLs), without Wine Gecko
 #   and a .sha256 next to each archive, and dist/NOTES.md for the release notes
 #   While OLD_ASSET_NAMES=1 (common.sh), each archive also as dist/wine-uwp-..., its name before the rename (a hard
 #   link of the same file, with its own .sha256), for wine-uwp's scripts and Pogue 0.4 and older to update from
@@ -146,9 +147,9 @@ Prebuilt Wine $WINE_TAG with UWP/WinRT support, a CoreWindow-capable DXVK (64-bi
 
 | Archive | Folder | For | Size |
 | --- | --- | --- | --- |
-| **\`$RUNNER_ASSET\`** (recommended) | \`wine-$VERSION\` | 64-bit and 32-bit apps; web views (WebView, WebView2, some games' ads) stay empty | $(size "$RUNNER_ASSET") |
+| **\`$RUNNER_ASSET\`** (recommended) | \`wine-$VERSION\` | 64-bit, 32-bit and ARM apps; web views (WebView, WebView2, some games' ads) stay empty | $(size "$RUNNER_ASSET") |
 | \`$RUNNER_GECKO_ASSET\` | \`wine-$VERSION-gecko\` | the same with Wine Gecko, for apps that show web pages | $(size "$RUNNER_GECKO_ASSET") |
-| \`$RUNNER_64_ASSET\` | \`wine-$VERSION-64only\` | 64-bit apps only, no web views: the smallest | $(size "$RUNNER_64_ASSET") |
+| \`$RUNNER_64_ASSET\` | \`wine-$VERSION-64only\` | 64-bit apps only (no 32-bit x86 or ARM apps), no web views: the smallest | $(size "$RUNNER_64_ASSET") |
 
 \`$RUNNER_ASSET\` is the one to choose unless an app needs web pages or you only play 64-bit games. \`$RELEASE_ASSET\` is the whole build, with its sources, for developers.$OLD_NOTE
 

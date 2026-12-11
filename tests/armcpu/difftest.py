@@ -434,6 +434,9 @@ def g_vfp_misc():
         if R.randrange(2):
             hw += t32(0xeef1, 0xfa10)                       # vmrs APSR_nzcv, fpscr
         return hw, {}, "vcmp"
+    if k == 3 and R.randrange(2):   # VCVTB/VCVTT half <-> single, single registers, opc3 bit 1 = top half
+        (vd, D), (vm, M) = sreg(), sreg()
+        return other(2 + R.randrange(2), 1 | R.randrange(2) << 1, vd=vd, D=D, vm=vm, M=M, sz=0), {}, "vcvtb/t half"
     if k == 3:   # VCVT double <-> single: the destination has the other size
         if sz:
             (vd, D) = sreg()
