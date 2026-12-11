@@ -742,6 +742,9 @@ CLR_DOWNLOADS = {
     "Microsoft.NETCore.App/x86": ("3.1.32", NUGET + "microsoft.netcore.app.runtime.win-x86/3.1.32/"
                                   "microsoft.netcore.app.runtime.win-x86.3.1.32.nupkg",
                                   "27001f8a7898ab737c3f68a19158a4399bfd692c4d4f3ba02cb6b2c5cd392227"),
+    "Microsoft.NETCore.App/arm": ("3.1.32", NUGET + "microsoft.netcore.app.runtime.win-arm/3.1.32/"
+                                  "microsoft.netcore.app.runtime.win-arm.3.1.32.nupkg",
+                                  "b75fd31753e29a58bbb7c1af652dea544bc9900adcd32911da47f39f622dc002"),
     "WinMetadata/any": ("10.0.26100.7705", NUGET + "microsoft.windows.sdk.contracts/10.0.26100.7705/"
                         "microsoft.windows.sdk.contracts.10.0.26100.7705.nupkg",
                         "00b4b6c7b8b78b176d9b03a0f03f82295d6c489c1174fdf787b9b681da1c243a"),
@@ -880,8 +883,9 @@ def pe_clr_info(path):
 
 
 def clr_app_arch(package_dir):
-    """x64 or x86 when the package's executable is an IL-only Windows Runtime app that Wine runs on CoreCLR (x86 for
-    one that must or prefers to run as 32-bit, as Windows runs it), None otherwise"""
+    """x64, x86 or arm when the package's executable is an IL-only Windows Runtime app that Wine runs on CoreCLR (x86
+    for one that must or prefers to run as 32-bit, as Windows runs it; arm for one marked for ARM, which runs in the ARM
+    interpreter with the ARM runtime), None otherwise"""
     try:
         manifest = open(os.path.join(package_dir, "AppxManifest.xml"), encoding="utf-8").read()
     except OSError:
@@ -891,6 +895,14 @@ def clr_app_arch(package_dir):
     info = path and pe_clr_info(path)
     if not info or not info[0] or not any(f in info[3] for f in CLR_WINRT_FRAMEWORKS):
         return None
+    with open(path, "rb") as f:
+        head = f.read(4096)
+    try:
+        machine = struct.unpack_from("<H", head, struct.unpack_from("<I", head, 0x3c)[0] + 4)[0]
+    except struct.error:
+        machine = 0
+    if machine == 0x1c4:
+        return "arm"   # ARM-marked (an ARM package with native ARM code too, such as a Unity game): ARM CoreCLR
     return "x86" if not info[2] and info[1] & (0x2 | 0x20000) else "x64"   # 32BITREQUIRED, 32BITPREFERRED
 
 
@@ -995,8 +1007,8 @@ def metadata_folder(metadata):
 
 def install_clr(drive_c, store, archs):
     r"""install CoreCLR for each architecture into the prefix (Program Files\dotnet\shared\Microsoft.NETCore.App\<ver>,
-    Program Files (x86) for x86) and the WinRT metadata into System32\WinMetaData, each SDK contract file in a folder
-    of its own named for it, under the name of a namespace prefix of all its types, which the CLR requires (Windows'
+    Program Files (x86) for x86, Program Files (Arm) for ARM) and the WinRT metadata into System32\WinMetaData, each
+    SDK contract file in a folder of its own named for it, under the name of a namespace prefix of all its types, which the CLR requires (Windows'
     own files are split that way: Windows.Foundation.winmd ...); RoResolveNamespace looks in those folders. Prints
     INSTALLED/HAVE/FAILED<TAB>what<TAB>version or error; returns False when something failed."""
     ok = True
@@ -1004,8 +1016,8 @@ def install_clr(drive_c, store, archs):
         key = "Microsoft.NETCore.App/" + arch
         try:
             version = clr_offers(key)[0][0]
-            dest = os.path.join(drive_c, "Program Files (x86)" if arch == "x86" else "Program Files", "dotnet", "shared",
-                                "Microsoft.NETCore.App", version)
+            folder = {"x86": "Program Files (x86)", "arm": "Program Files (Arm)"}.get(arch, "Program Files")
+            dest = os.path.join(drive_c, folder, "dotnet", "shared", "Microsoft.NETCore.App", version)
             if os.path.exists(os.path.join(dest, ".wine-pogue")):
                 print("HAVE\t%s\t%s" % (key, version), flush=True)
                 continue
