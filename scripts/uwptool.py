@@ -320,6 +320,10 @@ FRAMEWORK_DOWNLOADS = {
                 "64dd765b88d1983c09ebb33dc631bdfefb415f45f29177ab423bbc12c506e64f"),
         "x86": ("12.0.21005.1", LTSC_REPO + "Microsoft.VCLibs.120.00_12.0.21005.1_x86__8wekyb3d8bbwe.appx", None,
                 "f1302e899f015818b1b807f7a1dc44c221c184e3f34a19fe81b5874d4ab974bd"),
+        # ARM (Windows Phone 8.1 and Windows RT 8.1 apps; it also stands in for Microsoft.VCLibs.120.00.Phone): the
+        # open-rt.party Windows RT community's copy of Microsoft's signed package
+        "arm": ("12.0.21005.1", OPEN_RT + "Microsoft.VCLibs.120.00_12.0.21005.1_arm__8wekyb3d8bbwe.appx", None,
+                "3ab962f9e857f74ea533627d1b070a5a71fb423acedca45ecbff5c62719ea7e6"),
     },
     "Microsoft.VCLibs.140.00": {
         "x64": ("14.0.33519.0", WINGET_DEPS, "x64/Microsoft.VCLibs.140.00_14.0.33519.0_x64.appx",
