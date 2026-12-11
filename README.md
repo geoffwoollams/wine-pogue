@@ -71,7 +71,7 @@ UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplica
 | ✅ | Jetpack Joyride (`HalfbrickStudiosPtyLtd.JetpackJoyride`) | Playable (32-bit) |
 | ⚠️ | Grand Theft Auto: San Andreas (`RockstarGames.GrandTheftAutoSanAndreas`) | 32-bit .NET app. Goes past the Social Club page (Offline) to the main menu and into the game; walking with the keyboard works. Tested briefly, offline. The Social Club page's text overlaps. |
 | ✅ | Project Spark (`Microsoft.Dakota`) | Playable. |
-| ❌ | Toca Kitchen (`TocaBocaAB.TocaKitchen`, ARM) | A Unity game in C# with native ARM libraries: it runs as an ARM app, its C# on the ARM .NET Core runtime, all through the ARM JIT. It starts and plays its intro video (about 43 frames a second), then shows a white window and gets no further. Not playable. Needs `Microsoft.VCLibs.120.00` for ARM (`--vclibs`). |
+| ❌ | Toca Kitchen (`TocaBocaAB.TocaKitchen`, ARM) | A Unity game in C# with native ARM libraries: it runs as an ARM app, its C# on the ARM .NET Core runtime, all through the ARM JIT. It starts and plays its intro video (about 43 frames a second), then shows a white window and gets no further. Not playable. |
 | ⚠️ | Fruit Ninja (`HalfbrickStudiosPtyLtd.FruitNinja`, Windows 8, ARM) | Native ARM code through the ARM JIT, with Microsoft's ARM VCLibs 110 (downloaded in the first setup) and its C++/CX runtime loaded native. Reaches its main menu signed in to Xbox LIVE, and a round plays with the mouse (slicing fruit scores). Tested briefly, offline; touch, sound and the other modes are not tested yet. |
 
 ### WinUI 3 apps (Windows App SDK)
@@ -85,8 +85,8 @@ UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplica
 
 | | App | Status |
 |---|---|---|
-| ⚠️ | Candy Crush Saga (`king.com.CandyCrushSaga`, Windows Phone 8.1, ARM) | Native ARM code (OpenGL ES through ANGLE) run by the ARM JIT: reaches its title screen in about 20 seconds, then the saga map and level 1 play with the mouse (about 57 frames a second on the title screen and in level 1); offline, Facebook Connect says there is no connection. Needs `Microsoft.VCLibs.120.00` for ARM, which isn't downloaded yet: add it with `--vclibs` (some Windows 8.1 games carry it in their `Dependencies` folder). |
-| ⚠️ | Riptide GP2 (`VectorUnit.RiptideGP2`, Windows Phone 8.1, ARM) | Native ARM code (Direct3D 11, FMOD sound) run by the ARM JIT: the title screen (in about 30 seconds), menus and a career race work with the mouse, and races now run at about 45 to 60 frames a second (measured on the attract-mode race; steering during a race not yet checked). Needs `Microsoft.VCLibs.120.00` for ARM (`--vclibs`). |
+| ⚠️ | Candy Crush Saga (`king.com.CandyCrushSaga`, Windows Phone 8.1, ARM) | Native ARM code (OpenGL ES through ANGLE) run by the ARM JIT: reaches its title screen in about 20 seconds, then the saga map and level 1 play with the mouse (about 57 frames a second on the title screen and in level 1); offline, Facebook Connect says there is no connection. |
+| ⚠️ | Riptide GP2 (`VectorUnit.RiptideGP2`, Windows Phone 8.1, ARM) | Native ARM code (Direct3D 11, FMOD sound) run by the ARM JIT: the title screen (in about 30 seconds), menus and a career race work with the mouse, and races now run at about 45 to 60 frames a second (measured on the attract-mode race; steering during a race not yet checked). |
 
 See [Windows 10 Mobile apps](#windows-10-mobile-apps).
 
@@ -205,7 +205,7 @@ x86-64 Linux with a Vulkan GPU and driver that vkd3d-proton supports (recent Mes
 
 - **Downloaded automatically**, once, from Microsoft's own public copies, refusing any file whose SHA-256 doesn't match the known one:
   - the VC++ runtimes `Microsoft.VCLibs.140.00` 14.0.33519.0 and `.UWPDesktop` 14.0.33728.0 (x64 and x86), from the dependency bundle of Microsoft's winget release on GitHub;
-  - `Microsoft.VCLibs.120.00` 12.0.21005.1 (Windows 8.1 apps, x64 and x86), from the [Win10_LTSC_VP9_Installer](https://github.com/M1k3G0/Win10_LTSC_VP9_Installer) repository, which keeps Microsoft's own signed packages (pinned to a commit);
+  - `Microsoft.VCLibs.120.00` 12.0.21005.1 (Windows 8.1 and Windows Phone 8.1 apps, x64, x86 and ARM), from the [Win10_LTSC_VP9_Installer](https://github.com/M1k3G0/Win10_LTSC_VP9_Installer) repository, which keeps Microsoft's own signed packages (pinned to a commit), and for ARM from open-rt.party's copy ([ARM](https://files.open-rt.party/Software/Redistributables/VCLibs/)); Windows Phone 8.1 apps' `Microsoft.VCLibs.120.00.Phone` is the same runtime and uses it;
   - `Microsoft.VCLibs.110.00` 11.0.51106.1 (Windows 8 apps, x64, x86 and ARM), from archive.org's copies of Microsoft's packages ([x64](https://archive.org/details/microsoft.-vclibs.-110.00-11.0.51106.1-x-64-8wekyb-3d-8bbwe_202305), [x86](https://archive.org/details/VCLibs)) and, for ARM, the Windows RT community open-rt.party's ([ARM](https://files.open-rt.party/Software/Redistributables/VCLibs/));
   - .NET Native 2.2 (Framework 2.2.29512.0, Runtime 2.2.28604.0), and the older 1.6, 1.7, 2.0 and 2.1 that Store apps and Windows 10 Mobile apps built from 2017 to 2018 name (and Framework 1.2 with Runtime 1.1 for Visual Studio 2015 apps, x64, x86 and ARM, from a copy of Microsoft's signed packages kept in an app's published sources on GitHub, pinned to a commit), the Microsoft Advertising (`Microsoft.Advertising.Xaml` 10.1811.1.0; its ad service has closed, and `WINE_UWP_BLOCK_ADS=1` keeps it from asking) and Store Engagement (`Microsoft.Services.Store.Engagement` 10.0.23012.0) packages many free apps name, WinUI 2.8 (8.2501.31001.0) and the Windows App Runtime 1.8 (8000.994.2142.0) and 2 (2.7.2.0) that WinUI 3 apps (Windows App SDK) are built on, from Microsoft's NuGet packages on nuget.org.
 
