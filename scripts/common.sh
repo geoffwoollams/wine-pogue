@@ -45,11 +45,11 @@ PACKAGES="$DATA/packages"   # apps set up from .appx/.msix files, unpacked: one 
 VERSIONS="$DATA/versions"   # <package>/<version slot>/: versions kept apart (setup-prefix.sh --data-slot): source, data/
 APPLICATIONS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"   # where launchers go
 
-WINE_TAG="wine-12.0-rc1"                                     # the upstream tag the patches apply to
+WINE_TAG="wine-12.0-rc2"                                     # the upstream tag the patches apply to
 POGUE_VERSION="14"                                           # wine-pogue's own version, a whole number: raise it by one for each GitHub release
 RELEASE_VERSION="${WINE_TAG#wine-}-pogue$POGUE_VERSION"      # e.g. 12.0-rc1-pogue13: the release tag, and Wine's version as wine-12.0-rc1-pogue13
 WINE_GIT="https://gitlab.winehq.org/wine/wine.git"
-DXVK_COMMIT="1011dd97474a1c8c2608f3466429e4df45b36b7c"     # DXVK v3.2
+DXVK_COMMIT="83247ae03db742faee609d31619a86dcdbfe0a3e"     # DXVK v3.2.1
 DXVK_GIT="https://github.com/doitsujin/dxvk.git"
 # The ARM JIT in wowarmhw.dll (ARM apps): dynarmic, pristine in third_party/dynarmic (scripts/update-dynarmic.sh copies
 # it from these commits; never edited by hand), our changes in patches/dynarmic/, built by scripts/build-dynarmic.sh.
