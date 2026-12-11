@@ -7,7 +7,8 @@
 #        name: the folder made in OUTPUT_DIR, default RUNNER_NAME (wine-<version>).
 #        --no-gecko leaves out Wine Gecko and the web views' JavaScript (share/wine/gecko, share/wine/uwp-web): web views
 #        (WebView, WebView2, casual games' ads) stay empty, and the runner is about 210 MB smaller.
-#        --64only also leaves out the 32-bit Windows DLLs (lib/wine/i386-windows): 64-bit apps only, half the size again.
+#        --64only also leaves out the 32-bit Windows DLLs (lib/wine/i386-windows and the ARM ones, lib/wine/arm-windows):
+#        64-bit apps only, half the size again.
 # package-release.sh packs it three ways: dist/wine-pogue-runner-x86_64.tar.xz (--no-gecko, the normal one),
 # dist/wine-pogue-runner-gecko-x86_64.tar.xz (everything) and dist/wine-pogue-runner-64only-x86_64.tar.xz (both options).
 set -euo pipefail
@@ -42,8 +43,8 @@ if [ "$GECKO" = 0 ]; then
     rm -rf "$OUT/share/wine/gecko" "$OUT/share/wine/uwp-web"
 fi
 if [ "$WIN32" = 0 ]; then
-    info "Leaving out the 32-bit Windows DLLs"
-    rm -rf "$OUT/lib/wine/i386-windows"
+    info "Leaving out the 32-bit Windows DLLs (x86 and ARM)"
+    rm -rf "$OUT/lib/wine/i386-windows" "$OUT/lib/wine/arm-windows"
 fi
 
 # the graphics DLLs in place of Wine's own: Wine loads them as its builtin ones, and uwp.c keeps a launcher's DXVK
@@ -107,7 +108,7 @@ cat > "$OUT/share/wine/uwp/runner" <<EOT
 wine-pogue $RELEASE_VERSION runner: Wine uses its own dxgi, d3d11, d3d10core, d3d12, d3d12core and windows.storage for UWP apps
 EOT
 [ "$GECKO" = 1 ] && WHAT="with Wine Gecko (web views)" || WHAT="without Wine Gecko (web views stay empty)"
-[ "$WIN32" = 1 ] && WHAT="$WHAT, for 64-bit and 32-bit apps" || WHAT="$WHAT, for 64-bit apps only"
+[ "$WIN32" = 1 ] && WHAT="$WHAT, for 64-bit, 32-bit and ARM apps" || WHAT="$WHAT, for 64-bit apps only"
 [ -f "$BUILD/src/wine/COPYING.LIB" ] && cp "$BUILD/src/wine/COPYING.LIB" "$OUT/licenses/LGPL-2.1.txt"
 [ -f "$BUILD/src/wine/LICENSE" ] && cp "$BUILD/src/wine/LICENSE" "$OUT/licenses/Wine-LICENSE.txt"
 [ -f "$BUILD/src/dxvk/LICENSE" ] && cp "$BUILD/src/dxvk/LICENSE" "$OUT/licenses/DXVK-zlib.txt"

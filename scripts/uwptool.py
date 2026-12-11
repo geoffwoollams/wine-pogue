@@ -205,8 +205,8 @@ def import_one(source, store):
         except (zipfile.BadZipFile, KeyError, OSError):
             return None
     ident = manifest_identity(manifest)
-    if not ident or not ident[3] or ident[2] not in ("x64", "x86", "neutral"):
-        return None   # not a framework, or an ARM one
+    if not ident or not ident[3] or ident[2] not in ("x64", "x86", "arm", "neutral"):
+        return None   # not a framework, or an ARM64 one (32-bit ARM ones serve ARM apps, which wowarmhw runs)
     name, version, arch, _ = ident
     folder = "%s_%s_%s" % (name, version, arch)
     dest = os.path.join(store, folder)
@@ -268,7 +268,7 @@ def matched_frameworks(package_dir, store):
     """[(name, min version, store folder or None)] for the package's dependencies"""
     manifest = read_manifest(os.path.join(package_dir, "AppxManifest.xml"))
     app_arch = (manifest_identity(manifest) or (0, 0, "x64"))[2]
-    want = "x86" if app_arch == "x86" else "x64"
+    want = app_arch if app_arch in ("x86", "arm") else "x64"
     have = os.listdir(store) if os.path.isdir(store) else []
     result = []
     for dep in re.findall(r"<PackageDependency\b([^>]*)>", manifest):
@@ -299,6 +299,7 @@ def matched_frameworks(package_dir, store):
 # branch, see load_downloads) is tried first: it can add sources, replace a moved file or offer a newer version.
 WINGET_DEPS = "https://github.com/microsoft/winget-cli/releases/download/v1.29.380/DesktopAppInstaller_Dependencies.zip"
 NUGET = "https://api.nuget.org/v3-flatcontainer/"
+JNHUB = "https://raw.githubusercontent.com/adheus/jnhub/e990b329e7bb084e1b1a26566105db2150432a2c/JNHub/JNHub/AppPackages/JNHub_1.2.0.0_Test/Dependencies/"
 LTSC_REPO = "https://raw.githubusercontent.com/M1k3G0/Win10_LTSC_VP9_Installer/1e9dc2df28527df2de01786148690966e0596799/"
 ARCHIVE_ORG = "https://archive.org/download/"
 FRAMEWORK_DOWNLOADS = {
@@ -385,6 +386,26 @@ FRAMEWORK_DOWNLOADS = {
                 "microsoft.services.store.engagement.10.2307.3001.nupkg",
                 "SDK/Windows%20Kits/10/ExtensionSDKs/Microsoft.Services.Store.Engagement/10.0/Appx/x86/Microsoft.Services.Store.Engagement.x86.10.0.appx",
                 "06394f4dae46b7e110e919b671dc39400b4dc1fee5e0aead4ae07cd770ed69cd"),
+    },
+    # .NET Native Framework.1.2 (Visual Studio 2015 apps, 2015-2016): not on NuGet (it starts at 1.5); a copy of Microsoft's
+    # signed package kept in an app's published sources
+    "Microsoft.NET.Native.Framework.1.2": {
+        "x64": ("1.2.23231.0", JNHUB + "x64/Microsoft.NET.Native.Framework.1.2.appx", None,
+                "dc10859d1e40a5ca3ebc01e64a9e13c9a4a547243a342122f4d2a84224d73d1d"),
+        "x86": ("1.2.23231.0", JNHUB + "x86/Microsoft.NET.Native.Framework.1.2.appx", None,
+                "4570b19abe303a4c6bff0690ae3772a2d544cc4785c05c34c0d66ee99c040ca7"),
+        "arm": ("1.2.23231.0", JNHUB + "ARM/Microsoft.NET.Native.Framework.1.2.appx", None,
+                "feff5e77779937f91b6a70b9317c355d5242150f6448cc82d2096206486f1f8f"),
+    },
+    # .NET Native Runtime.1.1 (Visual Studio 2015 apps, 2015-2016): not on NuGet (it starts at 1.5); a copy of Microsoft's
+    # signed package kept in an app's published sources
+    "Microsoft.NET.Native.Runtime.1.1": {
+        "x64": ("1.1.23406.0", JNHUB + "x64/Microsoft.NET.Native.Runtime.1.1.appx", None,
+                "7c9c066a94156c094fb13fcb285448ec13489e28c782237af5e9453569e4286e"),
+        "x86": ("1.1.23406.0", JNHUB + "x86/Microsoft.NET.Native.Runtime.1.1.appx", None,
+                "c284cf5576915464a05b6f74a5a5d11a537d88f94c5f1b533a264306eaa17e27"),
+        "arm": ("1.1.23406.0", JNHUB + "ARM/Microsoft.NET.Native.Runtime.1.1.appx", None,
+                "4009f90efe734bc91c68c450e5d4f2d154e564421d2b8363b2b1825bfc110d60"),
     },
     "Microsoft.NET.Native.Framework.1.6": {
         "x64": ("1.6.27413.0",
@@ -1065,7 +1086,7 @@ def fetch_frameworks(store):
     (CLR_DOWNLOADS) and OpenH264 (CODEC_DOWNLOADS), so apps set up later need no download; True if all are there"""
     ok = True
     for name in sorted(framework_names()):
-        for arch in ("x64", "x86"):
+        for arch in ("x64", "x86", "arm"):
             offers = framework_offers(name, arch)
             if not offers:
                 continue
@@ -2424,6 +2445,20 @@ def is_framework(path):
     return bool(re.search(r"<(?:\w+:)?Framework>\s*true\s*</(?:\w+:)?Framework>", text, re.I))
 
 
+def arm_supported():
+    """Whether this Wine runs 32-bit ARM apps (wowarmhw.dll and the ARM DLLs, lib/wine/arm-windows): looked for beside
+    this script, in a runner or release (share/wine/uwp/uwptool.py) or a checkout's build (scripts/uwptool.py)"""
+    here = os.path.dirname(os.path.abspath(__file__))
+    roots = [os.environ.get("UWP_WINE_ROOT", ""), os.path.join(here, "..", "..", ".."),
+             os.path.join(here, "..", "build", "wine-root", "usr", "local")]
+    for root in roots:
+        lib = os.path.join(root, "lib", "wine")
+        if root and os.path.isfile(os.path.join(lib, "arm-windows", "ntdll.dll")) and \
+                os.path.isfile(os.path.join(lib, "x86_64-windows", "wowarmhw.dll")):
+            return True
+    return False
+
+
 def arm_only_message(source, archs, manifest):
     """One line for a front end (Pogue shows the last line of the error): an app built only for ARM processors"""
     phone = "Windows.Mobile" in manifest or "PhoneIdentity" in manifest
@@ -2598,11 +2633,18 @@ def extract_package(source, root):
                 if arch in ("arm", "arm64") and attrs.get("FileName"):
                     arm_files.append(attrs["FileName"])
         for name in arm_files if not chosen else ():
-            # an ARM-only bundle runs when its package is .NET code only
+            # an ARM-only bundle runs when its package is .NET code only, or when this Wine runs ARM code
             member = bundle_member(name, names)
             if member and arm_il_only(zipfile.ZipFile(open_member(source, z.getinfo(member), root))):
                 chosen = name
                 break
+        if not chosen and arm_supported():
+            for tag in re.findall(r"<(?:\w+:)?Package\b[^>]*>", bundle):
+                attrs = dict(re.findall(r'(\w+)="([^"]*)"', tag))
+                if attrs.get("Type", "application").lower() == "application" and \
+                        attrs.get("Architecture", "").lower() == "arm" and attrs.get("FileName"):
+                    chosen = attrs["FileName"]
+                    break
         if not chosen:
             if others and others <= {"arm", "arm64"}:
                 sys.exit(arm_only_message(source, others, bundle))
@@ -2622,9 +2664,10 @@ def extract_package(source, root):
         sys.exit("%s: no package identity in AppxManifest.xml" % source)
     name, version, arch, _ = ident
     convert = arch in ("arm", "arm64") and arm_il_only(z)
-    if arch in ("arm", "arm64") and not convert:
+    native_arm = arch == "arm" and not convert and arm_supported()
+    if arch in ("arm", "arm64") and not convert and not native_arm:
         sys.exit(arm_only_message(source, {arch}, z.read("AppxManifest.xml").decode("utf-8", "replace")))
-    if arch not in ("x64", "x86", "neutral") and not convert:
+    if arch not in ("x64", "x86", "neutral") and not convert and not native_arm:
         sys.exit("%s is a %s package; only x64, x86 and neutral ones run here" % (source, arch))
     dest = os.path.join(root, name)
     manifest = os.path.join(dest, "AppxManifest.xml")

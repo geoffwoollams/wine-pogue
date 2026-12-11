@@ -1054,6 +1054,9 @@ static uint32_t fp_to_int( struct arm_cpu *c, double v, int is_signed, int round
     return (uint32_t)v;
 }
 
+static uint32_t half_to_single( uint32_t h );
+static uint32_t single_to_half( uint32_t x, unsigned rmode );
+
 static int vfp_dp( struct exec *e, unsigned h1, unsigned h2 )
 {
     struct arm_cpu *c = e->cpu;
@@ -1148,6 +1151,25 @@ static int vfp_dp( struct exec *e, unsigned h1, unsigned h2 )
             }
             return 1;
         }
+    case 2: case 3:  /* VCVTB, VCVTT between half and single precision: N picks the top half of Sd/Sm */
+    {
+        unsigned top = N ? 16 : 0;
+        if (dbl) break;
+        if (vn == 2)
+        {
+            uint32_t h = (c->vfp.s[m] >> top) & 0xffff, x = half_to_single( h );
+            if ((h & 0x7c00) == 0x7c00 && (h & 0x3ff)) x = (c->fpscr & (1u << 25)) ? 0x7fc00000 : x | 0x400000;
+            c->vfp.s[d] = x;
+        }
+        else
+        {
+            uint32_t x = c->vfp.s[m], h;
+            if (is_nan_s( x )) h = (c->fpscr & (1u << 25)) ? 0x7e00 : ((x >> 16) & 0x8000) | 0x7e00 | ((x >> 13) & 0x3ff);
+            else h = single_to_half( x, (c->fpscr >> 22) & 3 );
+            c->vfp.s[d] = (c->vfp.s[d] & ~(0xffffu << top)) | (h << top);
+        }
+        return 1;
+    }
     case 4: case 5:  /* VCMP, VCMPE */
         if (dbl) vfp_compare( c, get_d( c, d ), vn == 5 ? 0.0 : get_d( c, m ) );
         else vfp_compare( c, get_s( c, d ), vn == 5 ? 0.0f : get_s( c, m ) );
@@ -2070,17 +2092,22 @@ static uint32_t half_to_single( uint32_t h )
     return sign | (e << 23) | ((m & 0x3ff) << 13);
 }
 
-static uint32_t single_to_half( uint32_t x )
+static uint32_t single_to_half( uint32_t x, unsigned rmode )   /* rmode: FPSCR.RMode (0 nearest, 1 +inf, 2 -inf, 3 zero) */
 {
     uint32_t sign = (x >> 16) & 0x8000, m = x & 0x7fffff, shift, rest, half;
-    int e = (x >> 23) & 0xff;
+    int e = (x >> 23) & 0xff, up;
 
     if (e == 0xff) return sign | 0x7c00 | (m ? 0x200 | (m >> 13) : 0);
     e -= 112;
-    if (e >= 0x1f) return sign | 0x7c00;
+    if (e >= 0x1f)   /* overflow: infinity, or the largest finite half when rounding toward zero */
+        return sign | ((rmode == 3 || rmode == (sign ? 1 : 2)) ? 0x7bff : 0x7c00);
     if (e <= 0)   /* a subnormal half, or zero */
     {
-        if (e < -10) return sign;
+        if (e < -10)
+        {
+            if (!m && e == -112) return sign;   /* zero */
+            return sign | (rmode == (sign ? 2 : 1));   /* below half the smallest subnormal */
+        }
         m |= 0x800000;
         shift = 14 - e;
     }
@@ -2088,7 +2115,14 @@ static uint32_t single_to_half( uint32_t x )
     rest = m & ((1u << shift) - 1);
     half = 1u << (shift - 1);
     m >>= shift;
-    if (rest > half || (rest == half && (m & 1))) m++;
+    switch (rmode)
+    {
+    case 0: up = rest > half || (rest == half && (m & 1)); break;
+    case 1: up = rest && !sign; break;
+    case 2: up = rest && sign; break;
+    default: up = 0; break;
+    }
+    m += up;
     if (e <= 0) return sign | m;   /* rounding up into the smallest normal carries into the exponent bits */
     return sign + (((uint32_t)e << 10) + m);   /* a carry out of the mantissa raises the exponent (to infinity at most) */
 }
@@ -2153,7 +2187,7 @@ static int neon_misc( struct arm_cpu *c, uint32_t a )
                     float f = nf( eget( &vm, i, 4 ) );
                     uint32_t x;
                     memcpy( &x, &f, 4 );
-                    eset( &r, i, 2, f != f ? 0x7e00 : single_to_half( x ) );
+                    eset( &r, i, 2, f != f ? 0x7e00 : single_to_half( x, 0 ) );
                 }
                 vstore( c, &r, d, 1 );
             }

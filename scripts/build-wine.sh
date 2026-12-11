@@ -77,17 +77,19 @@ info "Configuring and building Wine ($JOBS jobs; a first build takes a while)"
 docker run --rm -u "$(id -u):$(id -g)" -v "$BUILD:/build" -w /build/obj/wine wine-pogue-build bash -c "
     set -e
     # 64-bit Wine with WoW64 (i386 PE DLLs in syswow64): 32-bit programs, such as most game installers, run too,
-    # without any 32-bit libraries on the host. A build tree configured before (64-bit only) is configured again.
+    # without any 32-bit libraries on the host; 32-bit ARM PE DLLs (sysarm32) for ARM apps, which wowarmhw runs. A build tree configured before (64-bit only) is configured again.
     # Configured again too when configure is newer (a new Wine version), or the tree was configured another way.
     # Audio and video are decoded by winedmo with FFmpeg (built by build-ffmpeg.sh), linked into winedmo.so as static
     # libraries with their symbols hidden: players need no FFmpeg or GStreamer of their own. --with-ffmpeg fails the
     # configure instead of leaving the decoders out. libwinedmo_dl loads the H.264 encoders' libraries (libva,
     # libopenh264) at run time, when one is used.
-    if [ ! -f Makefile ] || ! grep -q -- '--enable-archs=i386,x86_64' config.status || [ /build/src/wine/configure -nt config.status ] ||
-       ! grep -q -- '--without-gstreamer --with-ffmpeg' config.status || ! grep -q -- '$FFMPEG_DIR/lib .*-lwinedmo_dl' config.status; then
+    if [ ! -f Makefile ] || ! grep -q -- '--enable-archs=i386,x86_64,arm' config.status || [ /build/src/wine/configure -nt config.status ] ||
+       ! grep -q -- '--without-gstreamer --with-ffmpeg' config.status || ! grep -q -- 'arm_CFLAGS=-O2 -mfpu=neon-fp16' config.status || ! grep -q -- '$FFMPEG_DIR/lib .*-lwinedmo_dl' config.status; then
+        # ARM PE DLLs without debug information (the host strip cannot take it out of ARM PE files), with NEON and half-float conversions as on
+        # every Windows ARM device (FFmpeg has ARM code that needs it)
         FFMPEG_CFLAGS='-I$FFMPEG_DIR/include' \
         FFMPEG_LIBS='-L$FFMPEG_DIR/lib -Wl,--exclude-libs,ALL -lavformat -lavcodec -lswscale -lswresample -lavutil -ldav1d -lwinedmo_dl -lz -lm -lpthread -ldl' \
-            /build/src/wine/configure --enable-archs=i386,x86_64 --without-oss --without-gstreamer --with-ffmpeg > configure.log
+            /build/src/wine/configure --enable-archs=i386,x86_64,arm arm_CFLAGS='-O2 -mfpu=neon-fp16' --without-oss --without-gstreamer --with-ffmpeg > configure.log
         # makedep expands uwpweb's UNIX_CFLAGS (\$(QUICKJS_CFLAGS)) when it writes the Makefile, and configure's run
         # doesn't have them: have make write it again, with the QuickJS variables below
         touch /build/src/wine/dlls/uwpweb/Makefile.in
