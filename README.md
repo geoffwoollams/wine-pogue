@@ -59,6 +59,7 @@ UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplica
 | ⚠️ | Windows Camera (`Microsoft.WindowsCamera`) | Shows the live preview, switches between photo and video, takes photos and records video. Not yet stable. |
 | ⚠️ | Media Player (`Microsoft.ZuneMusic`) | Plays a video or audio file it is opened with, with its transport controls; the seek bar and time don't follow the playback yet. Its library pages show, but aren't tested much. |
 | ⚠️ | Weather (`Microsoft.BingWeather`) | Shows its navigation pane, command bar and MSN forecast page. Not yet stable. |
+| ⚠️ | Microsoft News (`Microsoft.BingNews`) | Shows MSN's headlines with their pictures and sources, in Wine's WebView2 (on by default for News). msn.com's current page needs web components that Wine's HTML engine lacks, so News is given MSN's page for Internet Explorer, which has a banner suggesting Microsoft Edge at the top. A headline opens its article inside the app; articles from some sites are slow to load or don't show yet. |
 
 ### Windows 8 and 8.1 apps
 
@@ -321,7 +322,7 @@ Each line is `<name> <version> <sha256> <min-pogue> <source> [<source> ...]` (th
 | `WINE_UWP_WEB_DEBUG=1` | With `WINEDEBUG=warn+uwpweb`: web pages' script errors, unhandled promise rejections, console output and frames in the log |
 | `WINE_UWP_WEB_CONVERT=0` | Don't convert web pages' scripts for current browsers into ES5, and give pages no polyfills |
 | `WINE_UWP_WEB_USER_AGENT=...` | The user agent web views send and report (default: Windows' WebView's) |
-| `WINE_UWP_WEBVIEW2=wine` | Give apps WebView2 (`Microsoft.Web.WebView2.Core` and WinUI 2's WebView2 control) on Wine Gecko instead of their own WebView2 library, which finds no Edge. Experimental: Mahjong's ad page loads and renders its ad, but banners may still show only their "Ad" label |
+| `WINE_UWP_WEBVIEW2=wine` | Give apps WebView2 (`Microsoft.Web.WebView2.Core` and WinUI 2's WebView2 control) on Wine Gecko instead of their own WebView2 library, which finds no Edge. News has it by default. Experimental: Mahjong's ad page loads and renders its ad, but banners may still show only their "Ad" label |
 | `WINE_UWP_ADS=local` | Answer the Unity ad SDK of Microsoft's casual games in the process, as before: a rewarded video counts as watched at once and banners stay empty, with no ad shown |
 | `WINE_UWP_NO_MICROPHONE=1` | The app sees a computer without a microphone (its audio capture fails, as on Windows without one). Set for Forza Horizon 3 in its `apps/` file: its voice chat ends the game when the sign-in to its servers fails |
 | `WINE_REPORT_HOSTNAMES=1` | Report the PC's real IP addresses to the app (off by default) |
