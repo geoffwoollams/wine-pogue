@@ -51,6 +51,12 @@ RELEASE_VERSION="${WINE_TAG#wine-}-pogue$POGUE_VERSION"      # e.g. 12.0-rc1-pog
 WINE_GIT="https://gitlab.winehq.org/wine/wine.git"
 DXVK_COMMIT="1011dd97474a1c8c2608f3466429e4df45b36b7c"     # DXVK v3.2
 DXVK_GIT="https://github.com/doitsujin/dxvk.git"
+# The ARM JIT in wowarmhw.dll (ARM apps): dynarmic, pristine in third_party/dynarmic (scripts/update-dynarmic.sh copies
+# it from these commits; never edited by hand), our changes in patches/dynarmic/, built by scripts/build-dynarmic.sh.
+# The externals' commits are the ones dynarmic's own submodules name at DYNARMIC_COMMIT.
+DYNARMIC_GIT="https://github.com/azahar-emu/dynarmic.git"
+DYNARMIC_COMMIT="a46601580d5512d324104f985b5f0209dc980ddc"
+DYNARMIC_EXTERNALS="fmt:7b273fbb541c7c9058800bc613f4291274b2d26e mcl:5fc4beaf331037649b10625736b41365defb4f50 robin-map:054ec5ad67440fcd65e0497e5a27ef31f53fcc7f xbyak:8c0098b69f95d02dea47efcdd42ab5aa2d03c72d"
 GE_PROTON_VERSION="GE-Proton11-16"
 GECKO_VERSION="2.47.4"                                       # Wine Gecko (mshtml's HTML engine: WebView, WebView2), unpacked into share/wine/gecko
 GECKO_URL="https://dl.winehq.org/wine/wine-gecko/$GECKO_VERSION"
