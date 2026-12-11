@@ -2624,8 +2624,7 @@ def extract_resource_package(source, outer, member, rid, dest, folders, scratch)
 
 # Windows Phone 7/8.0 packages (.xap): a zip with WMAppManifest.xml instead of AppxManifest.xml. They are converted
 # into an unpacked package with an AppxManifest.xml written from it, so they install and start as the phone's later
-# packages do. A package made from a .xap carries XAP_MARKER: Wine keeps such apps offline (no sockets but loopback,
-# no HTTP), whatever they ask for.
+# packages do. A package made from a .xap carries XAP_MARKER, so it can be told from one that had an AppxManifest.xml.
 XAP_MARKER = "WinePogue.xap"
 
 
@@ -2774,7 +2773,7 @@ def xap_install(source, root):
     with open(os.path.join(tmp, "AppxManifest.xml"), "w", encoding="utf-8") as f:
         f.write(xap_appx_manifest(d, arch))
     with open(os.path.join(tmp, XAP_MARKER), "w") as f:
-        f.write("This app was installed from a Windows Phone .xap: wine-pogue keeps it offline.\n")
+        f.write("This package was made by wine-pogue from a Windows Phone .xap.\n")
     shutil.rmtree(dest, ignore_errors=True)
     os.makedirs(root, exist_ok=True)
     os.replace(tmp, dest)
