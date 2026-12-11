@@ -2434,7 +2434,12 @@ def open_package_file(source):
 
 def package_file_identity(source):
     """(name, version) of a package file without unpacking it; for a bundle, the bundle's own identity, which has
-    the same name as its application package."""
+    the same name as its application package; for a Windows Phone .xap, the package it becomes."""
+    if is_xap(source):
+        z = BundleFolder(source) if os.path.isdir(source) else zipfile.ZipFile(source)
+        d = xap_details(z.read(xap_manifest_name(z.namelist())).decode("utf-8-sig", "replace"),
+                        os.path.splitext(os.path.basename(os.path.normpath(source)))[0])
+        return d["name"], d["version"]
     z = open_package_file(source)
     names = set(z.namelist())
     for member in ("AppxMetadata/AppxBundleManifest.xml", "AppxManifest.xml"):
@@ -2617,8 +2622,169 @@ def extract_resource_package(source, outer, member, rid, dest, folders, scratch)
     print("Added %d files of resource package %s" % (count, rid), file=sys.stderr)
 
 
+# Windows Phone 7/8.0 packages (.xap): a zip with WMAppManifest.xml instead of AppxManifest.xml. They are converted
+# into an unpacked package with an AppxManifest.xml written from it, so they install and start as the phone's later
+# packages do. A package made from a .xap carries XAP_MARKER: Wine keeps such apps offline (no sockets but loopback,
+# no HTTP), whatever they ask for.
+XAP_MARKER = "WinePogue.xap"
+
+
+def xap_manifest_name(names):
+    for n in names:
+        if n.replace("\\", "/").lower() == "wmappmanifest.xml":
+            return n
+    return None
+
+
+def is_xap(source):
+    if os.path.isdir(source):
+        return (not os.path.isfile(os.path.join(source, "AppxManifest.xml"))
+                and xap_manifest_name(os.listdir(source)) is not None)
+    if not source.lower().endswith(".xap"):
+        try:
+            with zipfile.ZipFile(source) as z:
+                names = z.namelist()
+        except (zipfile.BadZipFile, OSError):
+            return False
+        return "AppxManifest.xml" not in names and xap_manifest_name(names) is not None
+    return True
+
+
+def xap_details(manifest, folder_name):
+    """what a WMAppManifest.xml says: (name, display name, version, publisher, runtime, executable, icon, product id,
+    in-process servers [(dll, [class ids])])"""
+    app = re.search(r"<App\b([^>]*)>", manifest)
+    attrs = dict(re.findall(r'(\w+)="([^"]*)"', app.group(1))) if app else {}
+    title = attrs.get("Title", "")
+    if not title or title.startswith("@"):   # a string in the app's resource DLL: the folder or file name will do
+        title = re.sub(r"\s+v?\d+(\.\d+)+$", "", folder_name)
+    version = ".".join((attrs.get("Version", "1.0.0.0").split(".") + ["0"] * 4)[:4])
+    version = ".".join(str(int(p)) if p.isdigit() else "0" for p in version.split("."))
+    product = attrs.get("ProductID", "").strip("{}")
+    # two apps may share a title (Angry Birds Space calls itself Angry Birds): the product id tells them apart
+    name = "WindowsPhone.%s.%s" % (re.sub(r"[^A-Za-z0-9]", "", title) or "App",
+                                   re.sub(r"[^A-Za-z0-9]", "", product)[:8].lower() or "0")
+    task = re.search(r"<DefaultTask\b([^>]*)>", manifest)
+    task = dict(re.findall(r'(\w+)="([^"]*)"', task.group(1))) if task else {}
+    icon = re.search(r"<IconPath\b[^>]*>([^<]*)<", manifest)
+    servers = []
+    for block in re.findall(r"<InProcessServer>(.*?)</InProcessServer>", manifest, re.S):
+        path = re.search(r"<Path>([^<]+)</Path>", block)
+        ids = re.findall(r'ActivatableClassId="([^"]+)"', block)
+        if path and ids:
+            servers.append((path.group(1).strip(), ids))
+    return dict(name=name, title=title, version=version,
+                publisher=attrs.get("Publisher") or attrs.get("Author") or "Unknown",
+                runtime=attrs.get("RuntimeType", "Silverlight"), exe=task.get("ImagePath", ""),
+                page=task.get("NavigationPage", ""), icon=icon.group(1).strip() if icon else "",
+                product=product or "00000000-0000-0000-0000-000000000000", servers=servers,
+                platform=(re.search(r'AppPlatformVersion="([^"]+)"', manifest) or re.search("()", "")).group(1))
+
+
+def xap_appx_manifest(d, arch):
+    esc = lambda s: s.replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;")
+    icon = esc(d["icon"] or "ApplicationIcon.png")
+    servers = "".join(
+        '    <Extension Category="windows.activatableClass.inProcessServer">\n      <InProcessServer>\n'
+        "        <Path>%s</Path>\n%s      </InProcessServer>\n    </Extension>\n"
+        % (esc(path), "".join('        <ActivatableClass ActivatableClassId="%s" ThreadingModel="both" />\n' % esc(i)
+                              for i in ids)) for path, ids in d["servers"])
+    return """﻿<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<!-- written by wine-pogue from the WMAppManifest.xml of a Windows Phone %(platform)s package (.xap, %(runtime)s) -->
+<Package xmlns="http://schemas.microsoft.com/appx/2010/manifest" xmlns:m2="http://schemas.microsoft.com/appx/2013/manifest" xmlns:m3="http://schemas.microsoft.com/appx/2014/manifest" xmlns:mp="http://schemas.microsoft.com/appx/2014/phone/manifest">
+  <Identity Name="%(name)s" Publisher="CN=%(publisher)s" Version="%(version)s" ProcessorArchitecture="%(arch)s" />
+  <mp:PhoneIdentity PhoneProductId="%(product)s" PhonePublisherId="00000000-0000-0000-0000-000000000000" />
+  <Properties>
+    <DisplayName>%(title)s</DisplayName>
+    <PublisherDisplayName>%(publisher)s</PublisherDisplayName>
+    <Logo>%(icon)s</Logo>
+  </Properties>
+  <Prerequisites>
+    <OSMinVersion>6.3.1</OSMinVersion>
+    <OSMaxVersionTested>6.3.1</OSMaxVersionTested>
+  </Prerequisites>
+  <Resources>
+    <Resource Language="EN-US" />
+  </Resources>
+  <Applications>
+    <Application Id="App" Executable="%(exe)s" EntryPoint="%(entry)s">
+      <m3:VisualElements DisplayName="%(title)s" Square150x150Logo="%(icon)s" Square44x44Logo="%(icon)s" Description="%(title)s" ForegroundText="light" BackgroundColor="transparent">
+        <m3:DefaultTile Square71x71Logo="%(icon)s" />
+        <m3:SplashScreen Image="%(icon)s" />
+      </m3:VisualElements>
+    </Application>
+  </Applications>
+  <Capabilities />
+%(ext)s</Package>
+""" % dict(platform=esc(d["platform"]), runtime=esc(d["runtime"]), name=esc(d["name"]), publisher=esc(d["publisher"]),
+           version=d["version"], arch=arch, product=esc(d["product"]), title=esc(d["title"]), icon=icon,
+           exe=esc(d["exe"]), entry=esc(os.path.splitext(d["exe"])[0] + ".App"),
+           ext=("  <Extensions>\n%s  </Extensions>\n" % servers) if servers else "")
+
+
+def xap_install(source, root):
+    """Unpack (or copy) a .xap into root/<name> as a package with an AppxManifest.xml; returns the folder."""
+    if os.path.isdir(source):
+        z = BundleFolder(source)
+    else:
+        z = zipfile.ZipFile(source)
+    names = z.namelist()
+    manifest = z.read(xap_manifest_name(names)).decode("utf-8-sig", "replace")
+    d = xap_details(manifest, os.path.splitext(os.path.basename(os.path.normpath(source)))[0])
+    if d["runtime"] != "Modern Native":
+        sys.exit("%s is a Windows Phone %s %s app (.xap): those don't run here yet; only native ones (Windows Phone "
+                 "8.0 games written in C++) do" % (source, d["platform"], d["runtime"]))
+    exe = next((n for n in names if n.replace("\\", "/").lower() == d["exe"].replace("\\", "/").lower()), None)
+    if not exe:
+        sys.exit("%s names %s, which isn't in the package" % (source, d["exe"]))
+    head = z.read(exe)[:4096]
+    machine = struct.unpack_from("<H", head, struct.unpack_from("<I", head, 0x3c)[0] + 4)[0]
+    arch = {0x1c4: "arm", 0x14c: "x86", 0x8664: "x64"}.get(machine, "arm")
+    if arch == "arm" and not arm_supported():
+        sys.exit(arm_only_message(source, {"arm"}, '<mp:PhoneIdentity/>'))
+    dest = os.path.join(root, d["name"])
+    old = os.path.join(dest, "AppxManifest.xml")
+    if os.path.exists(old) and os.path.exists(os.path.join(dest, XAP_MARKER)):
+        ident = manifest_identity(open(old, encoding="utf-8", errors="replace").read())
+        if ident and ident[1] == d["version"]:
+            print("%s %s is already unpacked in %s" % (d["name"], d["version"], dest), file=sys.stderr)
+            print(dest)
+            return
+    print("Unpacking Windows Phone %s package %s %s into %s" % (d["platform"], d["name"], d["version"], dest),
+          file=sys.stderr)
+    tmp = dest + ".tmp"
+    shutil.rmtree(tmp, ignore_errors=True)
+    base = os.path.normpath(tmp) + os.sep
+    folders = {}
+    for n in names:
+        if n.endswith("/"):
+            continue
+        parts = urllib.parse.unquote(n).replace("\\", "/").split("/")
+        for i in range(len(parts) - 1):
+            parts[i] = folders.setdefault(tuple(p.lower() for p in parts[:i + 1]), parts[i])
+        target = os.path.normpath(os.path.join(tmp, *parts))
+        if not target.startswith(base):
+            continue
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        if isinstance(z, BundleFolder):
+            shutil.copyfile(z.members[n], target)
+        else:
+            with z.open(n) as src, open(target, "wb") as out:
+                shutil.copyfileobj(src, out, 1 << 20)
+    with open(os.path.join(tmp, "AppxManifest.xml"), "w", encoding="utf-8") as f:
+        f.write(xap_appx_manifest(d, arch))
+    with open(os.path.join(tmp, XAP_MARKER), "w") as f:
+        f.write("This app was installed from a Windows Phone .xap: wine-pogue keeps it offline.\n")
+    shutil.rmtree(dest, ignore_errors=True)
+    os.makedirs(root, exist_ok=True)
+    os.replace(tmp, dest)
+    print(dest)
+
+
 def extract_package(source, root):
     """Unpack a package file into root/<package name>, replacing an older version there; returns the folder."""
+    if is_xap(source):
+        return xap_install(source, root)
     z = open_package_file(source)
     names = set(z.namelist())
     resource_packages = []
