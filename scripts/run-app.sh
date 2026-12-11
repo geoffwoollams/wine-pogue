@@ -131,11 +131,8 @@ if grep -qs '<Identity[^>]*ProcessorArchitecture="arm"' "$SRC_DIR/AppxManifest.x
         python3 -I "$REPO/scripts/uwptool.py" native-copy "$ours" "$installed"
     fi
 fi
-# an ARM app's C++/CX runtime (vccorlib) is Microsoft's own from its VCLibs framework, run by the JIT: Wine's stubs
-# most of it (Windows 8 games such as Fruit Ninja call into it from the start)
-VCCORLIB=""
-[ "$D3D" = "n,b" ] && VCCORLIB="vccorlib110=n,b;vccorlib120=n,b;"
-export WINEDLLOVERRIDES="${UWP_DLLOVERRIDES:-${MSCOREE}${VCCORLIB}dxgi=$D3D;d3d11=$D3D;d3d10core=$D3D;d3d12=$D3D;d3d12core=$D3D;windows.storage=$D3D;riched20=n,b}"
+# (an ARM app's C++/CX runtime, vccorlib, is Microsoft's own from its VCLibs framework: Wine sets that itself)
+export WINEDLLOVERRIDES="${UWP_DLLOVERRIDES:-${MSCOREE}dxgi=$D3D;d3d11=$D3D;d3d10core=$D3D;d3d12=$D3D;d3d12core=$D3D;windows.storage=$D3D;riched20=n,b}"
 # A build from source logs for development (fixmes and the CoreWindow's traces, which grow by megabytes a minute); a
 # release logs only errors. WINEDEBUG set by the user wins either way.
 if [ -f "$BUILD/obj/wine/Makefile" ]; then export WINEDEBUG="${WINEDEBUG:-err+all,fixme+all,+twinapi}"
