@@ -72,7 +72,7 @@ UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplica
 | ⚠️ | Grand Theft Auto: San Andreas (`RockstarGames.GrandTheftAutoSanAndreas`) | 32-bit .NET app. Goes past the Social Club page (Offline) to the main menu and into the game; walking with the keyboard works. Tested briefly, offline. The Social Club page's text overlaps. |
 | ✅ | Project Spark (`Microsoft.Dakota`) | Playable. |
 | ❌ | Toca Kitchen (`TocaBocaAB.TocaKitchen`, ARM) | A Unity game in C# with native ARM libraries: it runs as an ARM app, its C# on the ARM .NET Core runtime, all through the ARM JIT. It starts and plays its intro video (about 43 frames a second), then shows a white window and gets no further. Not playable. Needs `Microsoft.VCLibs.120.00` for ARM (`--vclibs`). |
-| ❌ | Fruit Ninja (`HalfbrickStudiosPtyLtd.FruitNinja`, Windows 8, ARM) | Native ARM code through the ARM JIT, with Microsoft's ARM VCLibs 110 (downloaded in the first setup) and its C++/CX runtime loaded native. It starts and creates its Direct3D 11 swap chain, then crashes on a null object in its own code. Not playable. |
+| ⚠️ | Fruit Ninja (`HalfbrickStudiosPtyLtd.FruitNinja`, Windows 8, ARM) | Native ARM code through the ARM JIT, with Microsoft's ARM VCLibs 110 (downloaded in the first setup) and its C++/CX runtime loaded native. Reaches its main menu signed in to Xbox LIVE, and a round plays with the mouse (slicing fruit scores). Tested briefly, offline; touch, sound and the other modes are not tested yet. |
 
 ### WinUI 3 apps (Windows App SDK)
 

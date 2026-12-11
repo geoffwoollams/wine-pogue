@@ -18,6 +18,8 @@
 #include <memory>
 #include <vector>
 #include <algorithm>
+#include <cstdio>
+#include <mutex>
 #include <dynarmic/interface/A32/a32.h>
 #include <dynarmic/interface/A32/config.h>
 #include <dynarmic/interface/A32/coprocessor.h>
@@ -39,6 +41,10 @@ using namespace Dynarmic;
 
 static std::atomic<uint32_t> memory_generation{1};
 extern "C" { int wowarmjit_safe; }
+
+/* debugging (WOWARMJIT_BREAK, see cpu.c): addresses where the guest's registers are logged the first time it gets there */
+static std::vector<uint32_t> breaks;
+static std::mutex breaks_lock;
 
 static inline void *host( uint32_t a ) { return reinterpret_cast<void *>( static_cast<uintptr_t>( a ) ); }
 
@@ -114,7 +120,35 @@ struct wowarmjit final : A32::UserCallbacks
             if (!allowed( a, 2, false )) return std::nullopt;   /* the JIT raises a prefetch abort there */
             return read<uint16_t>( a );
         }
-        return read<uint32_t>( a );
+        uint32_t word = read<uint32_t>( a );
+        if (!breaks.empty())
+        {
+            std::lock_guard<std::mutex> guard( breaks_lock );
+            for (uint32_t b : breaks)   /* an undefined instruction (udf #0xfd) in its place */
+                if (b == a) word = (word & 0xffff0000) | 0xdefd;
+                else if (b == a + 2) word = (word & 0xffff) | 0xdefd0000;
+        }
+        return word;
+    }
+    bool hit_break( uint32_t pc )
+    {
+        std::lock_guard<std::mutex> guard( breaks_lock );
+        auto it = std::find( breaks.begin(), breaks.end(), pc );
+        if (it == breaks.end()) return false;
+        breaks.erase( it );
+        auto &r = jit->Regs();
+        fprintf( stderr, "wowarmjit: break at %08x: r0 %08x r1 %08x r2 %08x r3 %08x r4 %08x r5 %08x r6 %08x r7 %08x\n",
+                 pc, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7] );
+        fprintf( stderr, "wowarmjit:   r8 %08x r9 %08x r10 %08x r11 %08x r12 %08x sp %08x lr %08x\n",
+                 r[8], r[9], r[10], r[11], r[12], r[13], r[14] );
+        if (allowed( r[13], 64, false ))
+        {
+            const uint32_t *st = static_cast<const uint32_t *>( host( r[13] ) );
+            fprintf( stderr, "wowarmjit:   stack %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                     st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7], st[8], st[9], st[10], st[11], st[12],
+                     st[13], st[14], st[15] );
+        }
+        return true;
     }
     uint8_t MemoryRead8( uint32_t a ) override { return read<uint8_t>( a ); }
     uint16_t MemoryRead16( uint32_t a ) override { return read<uint16_t>( a ); }
@@ -154,6 +188,11 @@ struct wowarmjit final : A32::UserCallbacks
     {
         if (e == A32::Exception::Breakpoint) stop( ARM_STOP_BKPT, pc, 0 );
         else if (e == A32::Exception::NoExecuteFault) { stop( ARM_STOP_FAULT, pc, pc ); cpu->fault_write = 8; }
+        else if (!breaks.empty() && hit_break( pc ))
+        {
+            jit->InvalidateCacheRange( pc, 4 );   /* compiled again with the real instruction */
+            stop( ARM_RUNNING, pc, 0 );
+        }
         else stop( ARM_STOP_UDF, pc, instruction( pc ) );   /* undefined, or one the JIT doesn't have */
     }
     void AddTicks( uint64_t ) override {}
@@ -282,4 +321,10 @@ extern "C" void wowarmjit_invalidate( uint32_t addr, uint32_t size )
 extern "C" void wowarmjit_memory_changed( void )
 {
     memory_generation.fetch_add( 1, std::memory_order_relaxed );
+}
+
+extern "C" void wowarmjit_set_breaks( const uint32_t *addrs, int count )
+{
+    std::lock_guard<std::mutex> guard( breaks_lock );
+    breaks.assign( addrs, addrs + count );
 }
