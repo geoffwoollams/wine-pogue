@@ -91,7 +91,7 @@ See [Windows 10 Mobile apps](#windows-10-mobile-apps).
 
 ### Windows Phone 7 and 8.0 apps (`.xap`)
 
-A `.xap` (or its unpacked folder) installs like any package, in Pogue or with `scripts/run-app.sh`: wine-pogue writes it an `AppxManifest.xml` from its `WMAppManifest.xml`. Apps installed from a `.xap` never get the network beyond this computer: names don't resolve and connections fail as with the cable out, whatever the app's settings say, so their ads and online features stay offline. Only native Windows Phone 8.0 games (written in C++, run by the ARM JIT) get as far as starting; Silverlight and XNA apps (C#) are refused at install for now, as their runtime isn't written yet.
+A `.xap` (or its unpacked folder) installs like any package, in Pogue or with `scripts/run-app.sh`: wine-pogue writes it an `AppxManifest.xml` from its `WMAppManifest.xml`. Only native Windows Phone 8.0 games (written in C++, run by the ARM JIT) get as far as starting; Silverlight and XNA apps (C#) are refused at install for now, as their runtime isn't written yet.
 
 | Status | App | Notes |
 |---|---|---|
