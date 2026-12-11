@@ -83,6 +83,7 @@ UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplica
 | | App | Status |
 |---|---|---|
 | ⚠️ | Candy Crush Saga (`king.com.CandyCrushSaga`, Windows Phone 8.1, ARM) | Native ARM code (OpenGL ES through ANGLE) run by the ARM interpreter: reaches its title screen in under two minutes, then the saga map and level 1 play with the mouse (about 57 frames a second on the title screen, 38 in level 1); offline, Facebook Connect says there is no connection. Needs `Microsoft.VCLibs.120.00` for ARM, which isn't downloaded yet: add it with `--vclibs` (some Windows 8.1 games carry it in their `Dependencies` folder). |
+| ⚠️ | Riptide GP2 (`VectorUnit.RiptideGP2`, Windows Phone 8.1, ARM) | Native ARM code (Direct3D 11, FMOD sound) run by the ARM interpreter: the title screen, menus and a career race work with the mouse, but the race runs at about 5 frames a second, too slow to play. Needs `Microsoft.VCLibs.120.00` for ARM (`--vclibs`). |
 
 See [Windows 10 Mobile apps](#windows-10-mobile-apps).
 
