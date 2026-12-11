@@ -95,9 +95,9 @@ A `.xap` (or its unpacked folder) installs like any package, in Pogue or with `s
 
 | Status | App | Notes |
 |---|---|---|
-| ❌ | Angry Birds (Windows Phone 8.0, native ARM) | Installs and starts: its window opens and it loads its game components, then stops with an exception during start-up, before its first frame. |
-| ❌ | Angry Birds Space (Windows Phone 8.0, native ARM) | Installs and starts; stops during start-up as Angry Birds does. |
-| ❌ | Halo: Spartan Strike (Windows Phone 8.0, native ARM) | Installs and starts; stops during start-up. |
+| ❌ | Angry Birds (Windows Phone 8.0, native ARM) | Installs and starts: its window opens, Direct3D starts and it runs its game scripts, then stops at Xbox Live sign-in, before its first frame: the phone's Xbox Live SDK isn't faked yet. |
+| ❌ | Angry Birds Space (Windows Phone 8.0, native ARM) | Installs and starts; stops at Xbox Live sign-in as Angry Birds does. |
+| ❌ | Halo: Spartan Strike (Windows Phone 8.0, native ARM) | Installs and starts, Direct3D starts; stops at Xbox Live sign-in. |
 | ❌ | AC Pirates, Bad Piggies, Mini Motor Racing (Windows Phone 8.0 Silverlight) | Not supported yet: Silverlight apps can't be installed. |
 | ❌ | Asphalt 5, Assassin's Creed, Descent, Earthworm Jim (Windows Phone 7 XNA) | Not supported yet: XNA apps can't be installed. |
 
