@@ -1,0 +1,92 @@
+Subject: opengl32: Look up the current context and GL object names without taking locks.
+
+Every GL call that names an object (glBindBuffer, glBindTexture, glBindBufferBase ...) found the thread's current
+context through the handle table's lock and then the object table's lock, often more than once: up to five lock
+and unlock pairs, each waking any waiter, for one glBindBuffer. For ARM apps, whose Direct3D runs through an
+emulated wined3d and opengl32, those locks took about two thirds of Direct3D's command thread. The current
+context can't be deleted while it is current (wglDeleteContext fails with ERROR_BUSY), so it is found without a
+lock; object tables only ever gain blocks while they live, so lookups read them without one too (blocks are
+published with release semantics), and only changes take the exclusive lock. Riptide GP2's races run at 45-57 fps
+instead of about 21.
+diff --git a/dlls/opengl32/wgl.c b/dlls/opengl32/wgl.c
+--- a/dlls/opengl32/wgl.c
++++ b/dlls/opengl32/wgl.c
+@@ -308,20 +308,35 @@
+     BOOL                implicit;               /* table allows implicit allocation */
+ };
+ 
++/* lookups don't take the table's lock: blocks are only added (published with release semantics) while the
++ * table lives, and entries are single words */
+ static GLuint *find_object_id( GLuint **ids[L1_COUNT], GLuint client_id )
+ {
+     GLuint i = client_id / L3_COUNT / L2_COUNT, j = (client_id / L3_COUNT) % L2_COUNT, k = client_id % L3_COUNT;
+-    return ids[i] ? ids[i][j] ? ids[i][j] + k : NULL : NULL;
++    GLuint **l1, *l2;
++
++    /* the loads depend on each other's address, which orders them on every architecture we run on */
++    if (!(l1 = *(GLuint ** volatile *)&ids[i])) return NULL;
++    if (!(l2 = *(GLuint * volatile *)&l1[j])) return NULL;
++    return l2 + k;
+ }
+ 
+ static GLuint *alloc_object_ids( GLuint **ids[L1_COUNT], GLuint client_id )
+ {
+     GLuint i = client_id / L3_COUNT / L2_COUNT, j = (client_id / L3_COUNT) % L2_COUNT;
+-    GLuint **ptr;
++    GLuint **ptr, *block;
+ 
+-    if (!(ptr = ids[i]) && !(ptr = ids[i] = calloc( L2_COUNT, sizeof(*ptr) ))) return NULL;
+-    if (!ptr[j] && !(ptr[j] = calloc( L3_COUNT, sizeof(*ptr[j]) ))) return NULL;
+-    return ptr[j];
++    if (!(ptr = ids[i]))
++    {
++        if (!(ptr = calloc( L2_COUNT, sizeof(*ptr) ))) return NULL;
++        WritePointerRelease( (void **)&ids[i], ptr );
++    }
++    if (!(block = ptr[j]))
++    {
++        if (!(block = calloc( L3_COUNT, sizeof(*block) ))) return NULL;
++        WritePointerRelease( (void **)&ptr[j], block );
++    }
++    return block;
+ }
+ 
+ static void free_object_ids( struct object_table *table, GLuint **ids[L1_COUNT],
+@@ -699,7 +714,15 @@
+ static struct context *get_current_context(void)
+ {
+     HGLRC current = NtCurrentTeb()->glCurrentRC;
+-    return current ? context_from_handle( current ) : NULL;
++    UINT index = ((UINT_PTR)current & 0xffff) - 1;
++    struct handle_entry *ptr;
++
++    /* No lock: the thread's current context can't be deleted while it is current (wglDeleteContext fails
++     * with ERROR_BUSY), and this runs for most GL calls. */
++    if (!current || index >= ARRAY_SIZE(contexts.handles)) return NULL;
++    ptr = contexts.handles + index;
++    if (ULongToHandle( *(volatile UINT *)&ptr->handle ) != current) return NULL;
++    return context_from_opengl_client_context( ptr->context );
+ }
+ 
+ static void *grow_string_entry( struct context *ctx, void *ptr, UINT len )
+@@ -850,10 +873,8 @@
+         break;
+     }
+ 
+-    AcquireSRWLockShared( &table->lock );
+     for (UINT i = 0; i < n && !needs_client; i++)
+         needs_client = handles[i] && !get_object( table, handles[i], TRUE );
+-    ReleaseSRWLockShared( &table->lock );
+     if (!needs_client) return TRUE;
+ 
+     if (alloc_client) alloc_client_objects( ctx, type, n, handles );
+@@ -885,9 +906,7 @@
+     if (!handles || !(ctx = get_current_context())) return handles;
+     if (!(table = get_object_table( ctx, type, FALSE ))) return handles;
+ 
+-    AcquireSRWLockShared( &table->lock );
+     while (n--) handles[n] = handles[n] ? get_object( table, handles[n], FALSE ) : 0;
+-    ReleaseSRWLockShared( &table->lock );
+ 
+     return handles;
+ }
