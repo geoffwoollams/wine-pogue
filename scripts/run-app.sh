@@ -120,7 +120,10 @@ MSCOREE="mscoree=d;"
 [ -n "$CLR_ARCH" ] && MSCOREE=""
 # riched20 native first: an app that ships Microsoft's RichEdit (Notepad's, with its msptls.dll) needs its text
 # services; anything else still gets Wine's, the only riched20 in system32
-export WINEDLLOVERRIDES="${UWP_DLLOVERRIDES:-${MSCOREE}dxgi=n;d3d11=n;d3d10core=n;d3d12=n;d3d12core=n;windows.storage=n;riched20=n,b}"
+# An ARM app (wowarmhw) has no ARM DXVK, vkd3d-proton or windows.storage of GE-Proton: Wine's own (sysarm32) serve it
+D3D="n"
+grep -qs '<Identity[^>]*ProcessorArchitecture="arm"' "$SRC_DIR/AppxManifest.xml" && D3D="n,b"
+export WINEDLLOVERRIDES="${UWP_DLLOVERRIDES:-${MSCOREE}dxgi=$D3D;d3d11=$D3D;d3d10core=$D3D;d3d12=$D3D;d3d12core=$D3D;windows.storage=$D3D;riched20=n,b}"
 # A build from source logs for development (fixmes and the CoreWindow's traces, which grow by megabytes a minute); a
 # release logs only errors. WINEDEBUG set by the user wins either way.
 if [ -f "$BUILD/obj/wine/Makefile" ]; then export WINEDEBUG="${WINEDEBUG:-err+all,fixme+all,+twinapi}"
