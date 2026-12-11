@@ -32,6 +32,8 @@ enum arm_stop wowarmjit_run( struct wowarmjit *jit, struct arm_cpu *cpu );
 void wowarmjit_invalidate( uint32_t addr, uint32_t size );
 /* memory was freed or its protection changed: the JITs check guest accesses against the new state */
 void wowarmjit_memory_changed( void );
+/* debugging: the guest addresses where the registers are logged (once each), replacing the list */
+void wowarmjit_set_breaks( const uint32_t *addrs, int count );
 
 #ifdef __cplusplus
 }
