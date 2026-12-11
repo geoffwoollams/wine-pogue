@@ -91,7 +91,15 @@ See [Windows 10 Mobile apps](#windows-10-mobile-apps).
 
 ### Windows Phone 7 and 8.0 apps (`.xap`)
 
-Not supported yet.
+A `.xap` (or its unpacked folder) installs like any package, in Pogue or with `scripts/run-app.sh`: wine-pogue writes it an `AppxManifest.xml` from its `WMAppManifest.xml`. Apps installed from a `.xap` never get the network beyond this computer: names don't resolve and connections fail as with the cable out, whatever the app's settings say, so their ads and online features stay offline. Only native Windows Phone 8.0 games (written in C++, run by the ARM JIT) get as far as starting; Silverlight and XNA apps (C#) are refused at install for now, as their runtime isn't written yet.
+
+| Status | App | Notes |
+|---|---|---|
+| ❌ | Angry Birds (Windows Phone 8.0, native ARM) | Installs and starts: its window opens and it loads its game components, then stops with an exception during start-up, before its first frame. |
+| ❌ | Angry Birds Space (Windows Phone 8.0, native ARM) | Installs and starts; stops during start-up as Angry Birds does. |
+| ❌ | Halo: Spartan Strike (Windows Phone 8.0, native ARM) | Installs and starts; stops during start-up. |
+| ❌ | AC Pirates, Bad Piggies, Mini Motor Racing (Windows Phone 8.0 Silverlight) | Not supported yet: Silverlight apps can't be installed. |
+| ❌ | Asphalt 5, Assassin's Creed, Descent, Earthworm Jim (Windows Phone 7 XNA) | Not supported yet: XNA apps can't be installed. |
 
 ### Windows 3.x and DOS games
 
@@ -367,7 +375,7 @@ Packages whose only device family is `Windows.Mobile` install and run when they 
 - tilting: a phone always has motion sensors, and phone games steer by tilting it. Without a controller that has one (DualSense, DualShock 4, Switch), the phone is tilted with any controller's left stick or the arrow keys, up to 40 degrees from lying face up (`WINE_UWP_TILT=0` turns it off; `=1` turns it on for other apps too);
 - the phone's package details (`IPackageWithMetadata`: install date, product id, author) and toasts for secondary tiles.
 
-Not supported: Windows Phone 8.0 Silverlight apps (`.xap`), and touch gestures beyond what your touchscreen or mouse sends. No Windows 10 Mobile app from the Store has been tested yet: `tests/clr` has a Windows 10 Mobile test package (`packagemobile`) that checks these APIs, and Calculator runs in phone mode with `WINE_UWP_PHONE=1`.
+Not supported: Windows Phone 7 and 8.0 Silverlight and XNA apps (`.xap`; native 8.0 games install, see [Windows Phone 7 and 8.0 apps](#windows-phone-7-and-80-apps-xap)), and touch gestures beyond what your touchscreen or mouse sends. No Windows 10 Mobile app from the Store has been tested yet: `tests/clr` has a Windows 10 Mobile test package (`packagemobile`) that checks these APIs, and Calculator runs in phone mode with `WINE_UWP_PHONE=1`.
 
 ## Example: Halo Wars 2
 
