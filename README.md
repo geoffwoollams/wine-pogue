@@ -95,9 +95,9 @@ A `.xap` (or its unpacked folder) installs like any package, in Pogue or with `s
 
 | Status | App | Notes |
 |---|---|---|
-| ⚠️ | Angry Birds (Windows Phone 8.0, native ARM) | Reaches its title screen (Direct3D 11, signed in to the fake Xbox Live), but the game draws in landscape inside the phone's portrait window, so the picture is sideways; play not tested yet. |
-| ⚠️ | Angry Birds Space (Windows Phone 8.0, native ARM) | Reaches its title screen, sideways as Angry Birds is; play not tested yet. |
-| ⚠️ | Halo: Spartan Strike (Windows Phone 8.0, native ARM) | Reaches its main menu, signed in to the fake Xbox Live, and keeps its save between starts; its Halo Waypoint online services are not answered, and play is not tested yet. |
+| ✅ | Angry Birds (Windows Phone 8.0, native ARM) | Plays: shown in landscape the right way up, signed in to the fake Xbox Live; menus, levels and the slingshot work with the mouse (tested: the first episode's first level). |
+| ⚠️ | Angry Birds Space (Windows Phone 8.0, native ARM) | Reaches its title screen, the right way up in landscape; play not tested yet. |
+| ⚠️ | Halo: Spartan Strike (Windows Phone 8.0, native ARM) | Menus, briefing and mission select work, signed in to the fake Xbox Live, and it keeps its save. A mission waits for two thumbs held on the screen at once, which a mouse can't give yet; its Halo Waypoint online services are not answered. |
 | ❌ | AC Pirates, Bad Piggies, Mini Motor Racing (Windows Phone 8.0 Silverlight) | Not supported yet: Silverlight apps can't be installed. |
 | ❌ | Asphalt 5, Assassin's Creed, Descent, Earthworm Jim (Windows Phone 7 XNA) | Not supported yet: XNA apps can't be installed. |
 
