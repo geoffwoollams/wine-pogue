@@ -20,7 +20,7 @@ source "$(dirname "$0")/common.sh"
 shopt -s nullglob
 NAME="${1:-}"
 # a package folder or file: set it up unless it already is, from that same folder
-if [ -n "$NAME" ] && { [ -f "$NAME" ] || [ -f "$NAME/AppxManifest.xml" ] || [ -f "$NAME/AppxMetadata/AppxBundleManifest.xml" ]; }; then
+if [ -n "$NAME" ] && { [ -f "$NAME" ] || [ -f "$NAME/AppxManifest.xml" ] || [ -f "$NAME/AppxMetadata/AppxBundleManifest.xml" ] || [ -f "$NAME/WMAppManifest.xml" ]; }; then
     PKG_DIR="$(cd "$(dirname "$NAME")" && pwd)/$(basename "$NAME")"
     if [ -f "$PKG_DIR" ] || [ ! -f "$PKG_DIR/AppxManifest.xml" ]; then   # a package file, or an unpacked bundle
         PKG_DIR="$(python3 -I "$REPO/scripts/uwptool.py" extract-package "$PKG_DIR" "$PACKAGES")" || die "could not unpack $NAME"
@@ -57,6 +57,8 @@ fi
 PREFIX="$(app_prefix "$NAME")"
 APP="$PREFIX/drive_c/$APPS_DIR_NAME/$NAME"
 [ -d "$APP" ] || die "app $NAME is not set up in $PREFIX"
+# an app installed from a Windows Phone .xap has no network beyond this computer (ws2_32 also refuses it by itself)
+[ -f "$APP/WinePogue.xap" ] && export WINE_UWP_BLOCK_NET=1
 IFS=$'\t' read -r _ EXE < <(python3 -I "$REPO/scripts/uwptool.py" info "$APP")
 
 # An app set up before this build, or with an older uwptool.py, may lack registrations or the description of its managed
