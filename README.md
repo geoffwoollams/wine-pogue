@@ -52,6 +52,7 @@ UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplica
 | ✅ | Microsoft Sudoku (`Microsoft.MicrosoftSudoku`) | Playable. |
 | ✅ | Microsoft Mahjong (`Microsoft.MicrosoftMahjong`) | Playable. |
 | ✅ | Microsoft Ultimate Word Games / Wordament (`Microsoft.Studios.Wordament`) | Playable. |
+| ⚠️ | LEGO Ninjago: Skybound (`TheLEGOGroup.LEGONinjagoSkybound`) | .NET Native (Framework 1.2) and Unity. Goes through its title screen and save select to the map and plays the first level with the mouse; not tested further. |
 | ⚠️ | Windows Calculator (`Microsoft.WindowsCalculator`) | Works, with Standard, Scientific, date calculation, currency converter, memory and history. Not yet stable. |
 | ⚠️ | Paint 3D (`Microsoft.MSPaint`) | Draws with its brushes, places 2D and 3D shapes and stickers, lists its textures and effect filters, and opens and saves images. The text tool places its box in the wrong spot. Not yet stable. |
 | ❌ | Microsoft Jigsaw (`Microsoft.MicrosoftJigsaw`) | Starts to its main page; Classic Jigsaw lists its puzzle packs, opens a pack, shows a puzzle's difficulty choice and makes custom puzzles from the camera or a photo. The game page opens to its loading screen, which doesn't finish yet. Not yet playable. |
