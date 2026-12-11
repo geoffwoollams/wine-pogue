@@ -28,7 +28,7 @@
   uwptool.py download-frameworks PACKAGE_DIR STORE
                                            download and import the frameworks the package needs that STORE lacks and
                                            Microsoft publishes (FRAMEWORK_DOWNLOADS); print DOWNLOADED/FAILED<TAB>name
-  uwptool.py fetch-frameworks STORE        download and import every framework of FRAMEWORK_DOWNLOADS, x64 and x86, that
+  uwptool.py fetch-frameworks STORE        download and import every framework of FRAMEWORK_DOWNLOADS, x64, x86 and ARM, that
                                            STORE has no copy of at that version or newer (a new installation's first
                                            setup); print DOWNLOADED/HAVE/FAILED<TAB>name<TAB>arch<TAB>version or error
   uwptool.py arch PACKAGE_DIR              print x86 for a 32-bit app (a .NET one preferring 32-bit too), otherwise x64
@@ -293,7 +293,7 @@ def matched_frameworks(package_dir, store):
 # Framework packages with public downloads from Microsoft: name -> {architecture: (version, URL, file inside it or None,
 # SHA-256 of the .appx)}. The VC++ runtimes 140 come from winget's dependency bundle on GitHub, VCLibs 120 (Windows 8.1
 # apps) from the Win10_LTSC_VP9_Installer repository, which keeps Microsoft's own signed packages (pinned to a commit),
-# VCLibs 110 (Windows 8 apps) from archive.org's copies of Microsoft's packages, the others from Microsoft's NuGet
+# VCLibs 110 (Windows 8 apps) from archive.org's copies of Microsoft's packages (ARM: open-rt.party's), the others from Microsoft's NuGet
 # packages on nuget.org; only the .appx is read out of the archives (HTTP range requests), not the whole archive.
 # x86 apps need the x86 packages. scripts/check-downloads.sh checks every one. wine-pogue's downloads.txt (its main
 # branch, see load_downloads) is tried first: it can add sources, replace a moved file or offer a newer version.
@@ -302,6 +302,7 @@ NUGET = "https://api.nuget.org/v3-flatcontainer/"
 JNHUB = "https://raw.githubusercontent.com/adheus/jnhub/e990b329e7bb084e1b1a26566105db2150432a2c/JNHub/JNHub/AppPackages/JNHub_1.2.0.0_Test/Dependencies/"
 LTSC_REPO = "https://raw.githubusercontent.com/M1k3G0/Win10_LTSC_VP9_Installer/1e9dc2df28527df2de01786148690966e0596799/"
 ARCHIVE_ORG = "https://archive.org/download/"
+OPEN_RT = "https://files.open-rt.party/Software/Redistributables/VCLibs/"
 FRAMEWORK_DOWNLOADS = {
     "Microsoft.VCLibs.110.00": {   # Windows 8 apps: Microsoft's signed packages kept on archive.org (the hash is checked)
         "x64": ("11.0.51106.1", ARCHIVE_ORG + "microsoft.-vclibs.-110.00-11.0.51106.1-x-64-8wekyb-3d-8bbwe_202305/"
@@ -310,6 +311,9 @@ FRAMEWORK_DOWNLOADS = {
                 "b3383e6543e9ad90968143347f2ec5cb7b1e24acdd1c797af4a1ba98df98ae85"),
         "x86": ("11.0.51106.1", ARCHIVE_ORG + "VCLibs/VCLibs.zip", "VClibs/Visual C++ 2012 VCLibs 110 x86.appx",
                 "22d49fa295486e0955a305bea65cfa4ff5d154d296878a1c577ec5507b602c9c"),
+        # ARM (Windows RT apps): the open-rt.party Windows RT community's copy of Microsoft's signed package
+        "arm": ("11.0.51106.1", OPEN_RT + "Microsoft.VCLibs.110.00_11.0.51106.1_arm__8wekyb3d8bbwe.Appx", None,
+                "a9b5ee9723b9d41a58e084312a132f7a28f32fb17cae6360d4a2643eae8aa0e9"),
     },
     "Microsoft.VCLibs.120.00": {
         "x64": ("12.0.21005.1", LTSC_REPO + "Microsoft.VCLibs.120.00_12.0.21005.1_x64__8wekyb3d8bbwe.appx", None,
