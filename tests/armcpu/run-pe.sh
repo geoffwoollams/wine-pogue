@@ -1,14 +1,14 @@
 #!/bin/bash
 # run-pe.sh: builds the ARM test package (tests/armcpu/package: armtest.exe from mkarmexe.py, an ARM Windows program
-# of our own) and runs it, as its manifest says, on the ARM interpreter (armpe.c + armcpu.c) with the ARM Visual C++
+# of our own) and runs it, as its manifest says, on the ARM JIT (armpe.c + jitrun.cpp) with the ARM Visual C++
 # 2013 runtime from its framework dependency, Microsoft.VCLibs.120.00 for ARM (ARM_VCLIBS: that framework's .appx).
-# Prints the program's line and the interpreter's speed; exit status 0 when every check passed.
+# Prints the program's line and the JIT's speed (JIT_CYCLES=1 counts instructions); exit status 0 when every check passed.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$HERE/../.." && pwd); OUT=$REPO/build/armcpu
 ARM_VCLIBS=${ARM_VCLIBS:-"$HOME/Games/UWP/Despicable Me Minion Rush/Dependencies/Microsoft.VCLibs.120.00_12.0.21005.1_arm__8wekyb3d8bbwe.Appx"}
 [ -f "$ARM_VCLIBS" ] || { echo "run-pe.sh: set ARM_VCLIBS to Microsoft.VCLibs.120.00 for ARM (.appx)" >&2; exit 2; }
 mkdir -p "$OUT/pkg" "$OUT/framework"
-gcc -O2 -frounding-math -Wall -o "$OUT/armpe" "$HERE/armpe.c" "$HERE/armcpu.c" -lm
+[ -x "$OUT/armpe" ] && [ "$OUT/armpe" -nt "$HERE/armpe.c" ] || "$HERE/run.sh" --runs 0 >/dev/null   # builds armpe on the JIT
 python3 -I "$HERE/mkarmexe.py" "$OUT/pkg/armtest.exe" >/dev/null
 cp "$HERE/package/AppxManifest.xml" "$OUT/pkg/"
 (cd "$OUT/pkg" && rm -f ../ArmCpuTest.appx && python3 -I -m zipfile -c ../ArmCpuTest.appx AppxManifest.xml armtest.exe)

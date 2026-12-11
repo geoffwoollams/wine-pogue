@@ -112,6 +112,7 @@ EOT
 [ -f "$BUILD/src/wine/COPYING.LIB" ] && cp "$BUILD/src/wine/COPYING.LIB" "$OUT/licenses/LGPL-2.1.txt"
 [ -f "$BUILD/src/wine/LICENSE" ] && cp "$BUILD/src/wine/LICENSE" "$OUT/licenses/Wine-LICENSE.txt"
 [ -f "$BUILD/src/dxvk/LICENSE" ] && cp "$BUILD/src/dxvk/LICENSE" "$OUT/licenses/DXVK-zlib.txt"
+cp "$REPO"/licences/*.txt "$OUT/licenses/"   # the ARM JIT in wowarmhw.dll: dynarmic, xbyak, mcl, fmt, robin-map, Boost
 cp "$REPO/NOTICE" "$OUT/licenses/wine-pogue-NOTICE.txt"
 cp "$REPO/LICENCE" "$OUT/licenses/LGPL-3.0.txt"
 cp "$REPO/COPYING" "$OUT/licenses/GPL-3.0.txt"
