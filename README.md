@@ -97,7 +97,7 @@ A `.xap` (or its unpacked folder) installs like any package, in Pogue or with `s
 |---|---|---|
 | ✅ | Angry Birds (Windows Phone 8.0, native ARM) | Plays: shown in landscape the right way up, signed in to the fake Xbox Live; menus, levels and the slingshot work with the mouse (tested: the first episode's first level). |
 | ⚠️ | Angry Birds Space (Windows Phone 8.0, native ARM) | Reaches its title screen, the right way up in landscape; play not tested yet. |
-| ⚠️ | Halo: Spartan Strike (Windows Phone 8.0, native ARM) | Menus, briefing and mission select work, signed in to the fake Xbox Live, and it keeps its save. A mission waits for two thumbs held on the screen at once, which a mouse can't give yet; its Halo Waypoint online services are not answered. |
+| ⚠️ | Halo: Spartan Strike (Windows Phone 8.0, native ARM) | Plays with a touch screen: menus, briefing and missions, signed in to the fake Xbox Live, and it keeps its save. Its on-screen sticks need two fingers, so a mouse alone can open the menus but not play (tested with simulated touches, not a real touch screen yet); its Halo Waypoint online services are not answered. |
 | ❌ | AC Pirates, Bad Piggies, Mini Motor Racing (Windows Phone 8.0 Silverlight) | Not supported yet: Silverlight apps can't be installed. |
 | ❌ | Asphalt 5, Assassin's Creed, Descent, Earthworm Jim (Windows Phone 7 XNA) | Not supported yet: XNA apps can't be installed. |
 
