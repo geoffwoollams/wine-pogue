@@ -27,7 +27,7 @@ UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplica
 - a partial `Windows.UI.Xaml`, so simple XAML apps start and draw; see [XAML apps](#xaml-apps)
 - 32-bit (x86) apps, such as Windows 8.1 games: they run in WoW64 with a 32-bit DXVK, and the managed WinRT components they ship (which Windows hosts with its own CLRHost.dll) are built from their `.winmd` files; see [32-bit apps](#32-bit-x86-apps)
 - .NET apps never compiled to native code (C# and VB apps for Windows 8.x and Windows Phone 8.1, and UWP apps built without .NET Native), which run on Microsoft's .NET Core 3.1 runtime with its WinRT interop, downloaded into the prefix when such an app is set up; see [.NET (IL) apps](#net-il-apps)
-- Windows 10 Mobile apps (x86, x64 and neutral packages, and ARM ones whose code is all .NET IL; other ARM-only ones can't run) in a phone mode: a portrait phone-sized window whose title bar is the phone's status bar, the Mobile device family, and the phone's back and camera buttons on keys and controllers; see [Windows 10 Mobile apps](#windows-10-mobile-apps)
+- Windows 10 Mobile and Windows Phone 8.1 apps (x86, x64 and neutral packages; ARM ones whose code is all .NET IL run on CoreCLR, and those with native 32-bit ARM code run through an ARM interpreter, slowly) in a phone mode: a portrait phone-sized window whose title bar is the phone's status bar, the Mobile device family, and the phone's back and camera buttons on keys and controllers; see [Windows 10 Mobile apps](#windows-10-mobile-apps)
 - motion sensors from a game controller: a Nintendo Switch Pro Controller or Joy-Con (USB or Bluetooth), a Sony DualSense or DualShock 4 (USB or Bluetooth; the Sony ones are written from the reports' documented layout and not yet tested on hardware) back `Windows.Devices.Sensors` (`Accelerometer`, `Gyrometer`, `Inclinometer`, `OrientationSensor`, `SimpleOrientationSensor`), so games that steer by tilt (Asphalt 7) can be played by tilting the controller; without one a PC has no sensors, as before. `WINE_UWP_IMU_AXES="x,y,z"` (in an app's `.env` file) chooses which controller axis is which of the game's (`"-y,x,z"`: a minus flips one); `WINE_UWP_IMU_FAKE=1` is a synthetic sensor for testing
 - a DXVK `dxgi.dll` with `CreateSwapChainForCoreWindow`, so D3D12 apps (through vkd3d-proton) and D3D11 apps (through DXVK's `d3d11.dll`) can draw into the CoreWindow
 
@@ -80,7 +80,11 @@ UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplica
 
 ### Windows Phone 8.1 and Windows 10 Mobile apps
 
-No Store app tested yet; see [Windows 10 Mobile apps](#windows-10-mobile-apps).
+| | App | Status |
+|---|---|---|
+| ⚠️ | Candy Crush Saga (`king.com.CandyCrushSaga`, Windows Phone 8.1, ARM) | Native ARM code (OpenGL ES through ANGLE) run by the ARM interpreter: loads in about five minutes to its title screen, then the saga map and level 1 play with the mouse, at about one frame every two seconds. Needs `Microsoft.VCLibs.120.00` for ARM, which isn't downloaded yet: add it with `--vclibs` (some Windows 8.1 games carry it in their `Dependencies` folder). |
+
+See [Windows 10 Mobile apps](#windows-10-mobile-apps).
 
 ### Windows Phone 7 and 8.0 apps (`.xap`)
 
@@ -351,7 +355,7 @@ Apps from that era often ship **managed WinRT components** (NotificationsExtensi
 
 ## Windows 10 Mobile apps
 
-Packages whose only device family is `Windows.Mobile` install and run when they carry x86, x64 or neutral (.NET IL) code; the framework packages they name for phones (`Microsoft.VCLibs.140.00.Phone` ...) are matched with the desktop ones. An ARM-only package or bundle runs when its code is all .NET IL, as most Windows Phone 8.1 apps written in C# or VB are: its assemblies, marked for ARM, are made x86 ones as it is unpacked (32-bit, as on the phone; the files changed are listed in `.wine-pogue-converted`, which `uwptool.py verify` skips) and it runs on CoreCLR like the others. ARM packages with native code (C++ apps, .NET Native ones, and C# apps carrying a native ARM library such as SQLite) can't run, since wine-pogue has no ARM translation, and `uwptool.py` and Pogue say so when you add one. These apps, and Windows Phone 8.1 apps, run in **phone mode** (Pogue's "Phone window" option, or `WINE_UWP_PHONE=1` for any app):
+Packages whose only device family is `Windows.Mobile` install and run when they carry x86, x64 or neutral (.NET IL) code; the framework packages they name for phones (`Microsoft.VCLibs.140.00.Phone` ...) are matched with the desktop ones. An ARM-only package or bundle runs when its code is all .NET IL, as most Windows Phone 8.1 apps written in C# or VB are: its assemblies, marked for ARM, are made x86 ones as it is unpacked (32-bit, as on the phone; the files changed are listed in `.wine-pogue-converted`, which `uwptool.py verify` skips) and it runs on CoreCLR like the others. ARM packages with native code (C++ apps, .NET Native ones, and C# apps carrying a native ARM library such as SQLite) run their 32-bit ARM (Thumb-2) code through `wowarmhw.dll`, an ARM interpreter, with Wine's own DLLs built for ARM and Wine's Direct3D 11 (there is no ARM DXVK): they work but run far slower than on a phone, so only light apps are usable. The 64-bit-only runner leaves the ARM DLLs out. These apps, and Windows Phone 8.1 apps, run in **phone mode** (Pogue's "Phone window" option, or `WINE_UWP_PHONE=1` for any app):
 
 - a portrait 9:16 window, or 16:9 for a game that only plays sideways (from its manifest, or when it sets `DisplayInformation.AutoRotationPreferences` while running, which turns the window), as tall as fits your screen; the window remembers where you leave it;
 - the title bar is the phone's status bar: signal, battery (your computer's), the clock, and what the app shows there (`StatusBar` colours, opacity, text and progress indicator); it stays above the app, since a phone has no title bar to extend into. The window's minimise, full screen and close buttons stay at its right;
