@@ -2671,6 +2671,18 @@ def xap_details(manifest, folder_name):
     # two apps may share a title (Angry Birds Space calls itself Angry Birds): the product id tells them apart
     name = "WindowsPhone.%s.%s" % (re.sub(r"[^A-Za-z0-9]", "", title) or "App",
                                    re.sub(r"[^A-Za-z0-9]", "", product)[:8].lower() or "0")
+    # the name shown: the title, or its Start tile's token name when that says more (Angry Birds Space's title is
+    # "Angry Birds", its token AngryBirdsSpaceToken); the package name above stays the title's
+    token = re.search(r'<PrimaryToken\b[^>]*\bTokenID="([^"]+)"', manifest)
+    if token:
+        words = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", re.sub(r"Token$", "", token.group(1))).strip()
+        squeeze = lambda t: re.sub(r"[^A-Za-z0-9]", "", t).lower()
+        if len(squeeze(words)) > len(squeeze(title)) and squeeze(words).startswith(squeeze(title)) and squeeze(title):
+            display = words
+        else:
+            display = title
+    else:
+        display = title
     task = re.search(r"<DefaultTask\b([^>]*)>", manifest)
     task = dict(re.findall(r'(\w+)="([^"]*)"', task.group(1))) if task else {}
     icon = re.search(r"<IconPath\b[^>]*>([^<]*)<", manifest)
@@ -2680,7 +2692,7 @@ def xap_details(manifest, folder_name):
         ids = re.findall(r'ActivatableClassId="([^"]+)"', block)
         if path and ids:
             servers.append((path.group(1).strip(), ids))
-    return dict(name=name, title=title, version=version,
+    return dict(name=name, title=display, version=version,
                 publisher=attrs.get("Publisher") or attrs.get("Author") or "Unknown",
                 runtime=attrs.get("RuntimeType", "Silverlight"), exe=task.get("ImagePath", ""),
                 page=task.get("NavigationPage", ""), icon=icon.group(1).strip() if icon else "",
@@ -2755,6 +2767,11 @@ def xap_install(source, root):
         ident = manifest_identity(open(old, encoding="utf-8", errors="replace").read())
         if ident and ident[1] == d["version"]:
             print("%s %s is already unpacked in %s" % (d["name"], d["version"], dest), file=sys.stderr)
+            # the manifest made here may have improved since (the name shown, its extensions): written again
+            manifest = xap_appx_manifest(d, arch)
+            if open(old, encoding="utf-8", errors="replace").read() != manifest:
+                with open(old, "w", encoding="utf-8") as f:
+                    f.write(manifest)
             print(dest)
             return
     print("Unpacking Windows Phone %s package %s %s into %s" % (d["platform"], d["name"], d["version"], dest),
