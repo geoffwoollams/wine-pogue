@@ -64,6 +64,12 @@ FFMPEG_DIR="/build/obj/$(basename "$FFMPEG_ROOT")"   # as the container sees it
 
 info "Building the build container"
 docker build -q -t wine-pogue-build -f "$REPO/docker/Dockerfile.wine" "$REPO/docker" >/dev/null
+
+info "Building the ARM JIT (dynarmic, for wowarmhw.dll)"
+"$REPO/scripts/build-dynarmic.sh" -j "$JOBS"
+# wowarmhw.dll links it as a static library, which make doesn't track
+wowarmhw_dll="$BUILD/obj/wine/dlls/wowarmhw/x86_64-windows/wowarmhw.dll"
+[ -e "$wowarmhw_dll" ] && [ "$BUILD/obj/dynarmic/libwowarmjit.a" -nt "$wowarmhw_dll" ] && rm -f "$wowarmhw_dll"
 # objects made in another build container (another distribution, glibc or headers) are not reused: they could need a
 # newer glibc than the container gives, or miss features its headers have
 BUILD_ENV=$(cat "$REPO/docker/Dockerfile.wine" "$REPO"/docker/include/linux/*.h | sha256sum | cut -c1-16)
