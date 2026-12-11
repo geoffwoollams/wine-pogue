@@ -58,10 +58,16 @@ cp "$BUILD/src/dxvk/LICENSE" "$STAGE/licenses/DXVK-zlib.txt"
 cp "$BUILD/src/ffmpeg/COPYING.LGPLv2.1" "$STAGE/licenses/FFmpeg-LGPL-2.1.txt"
 cp "$BUILD/src/ffmpeg/LICENSE.md" "$STAGE/licenses/FFmpeg-LICENSE.md"
 cp "$BUILD/src/dav1d/COPYING" "$STAGE/licenses/dav1d-BSD-2-Clause.txt"
+cp "$REPO/third_party/dynarmic/LICENSE.txt" "$STAGE/licenses/dynarmic-0BSD.txt"   # the ARM JIT in wowarmhw.dll
+cp "$REPO/third_party/dynarmic/externals/xbyak/COPYRIGHT" "$STAGE/licenses/xbyak-BSD-3-Clause.txt"
+cp "$REPO/third_party/dynarmic/externals/mcl/LICENSE" "$STAGE/licenses/mcl-MIT.txt"
+cp "$REPO/third_party/dynarmic/externals/fmt/LICENSE" "$STAGE/licenses/fmt-MIT.txt"
+cp "$REPO/third_party/dynarmic/externals/robin-map/LICENSE" "$STAGE/licenses/robin-map-MIT.txt"
+cp "$REPO/third_party/boost/LICENSE" "$STAGE/licenses/Boost-BSL-1.0.txt"
 cp "$REPO/NOTICE" "$STAGE/licenses/wine-pogue-NOTICE.txt"
 cp "$REPO/LICENCE" "$STAGE/licenses/LGPL-3.0.txt"
 cp "$REPO/COPYING" "$STAGE/licenses/GPL-3.0.txt"
-cp -r "$REPO/patches" "$REPO/docker" "$REPO/scripts" "$STAGE/source/"
+cp -r "$REPO/patches" "$REPO/docker" "$REPO/scripts" "$REPO/third_party" "$STAGE/source/"
 FFMPEG_VER="$(sed -n 's/^FFMPEG_COMMIT=.*# *FFmpeg \([^ ]*\).*/\1/p' "$REPO/scripts/common.sh")"
 cat > "$STAGE/SOURCE.txt" <<EOT
 wine-pogue release $VERSION
@@ -77,6 +83,11 @@ Everything in this archive is free software. The source for each part:
   (Wine, LGPL 2.1 or later) are unmodified copies from $GE_PROTON_VERSION by GloriousEggroll, https://github.com/GloriousEggroll/proton-ge-custom
   (tag $GE_PROTON_VERSION; its vkd3d-proton and wine sources are the submodules at that tag). Wine's own source is at
   https://gitlab.winehq.org/wine/wine and vkd3d-proton's at https://github.com/HansKristian-Work/vkd3d-proton.
+* wine-root/usr/local/lib/wine/x86_64-windows/wowarmhw.dll (ARM apps) contains the ARM JIT dynarmic (0BSD) with xbyak
+  (BSD 3-clause), mcl, fmt and robin-map (MIT) and Boost headers (Boost Software License 1.0), linked in statically:
+  source/third_party/ holds them as built (dynarmic $DYNARMIC_COMMIT of $DYNARMIC_GIT; source/third_party/dynarmic/UPSTREAM
+  names the rest) and patches/dynarmic/ our changes. Build recipe: source/scripts/build-dynarmic.sh and
+  source/docker/Dockerfile.dynarmic. Their licences are in licenses/.
 * wine-root/usr/local/lib/wine/x86_64-unix/winedmo.so (audio and video decoding) contains FFmpeg $FFMPEG_VER (LGPL 2.1 or later,
   configured without its GPL parts) and dav1d (BSD 2-clause), linked in statically: commit $FFMPEG_COMMIT of
   https://github.com/FFmpeg/FFmpeg and commit $DAV1D_COMMIT of https://code.videolan.org/videolan/dav1d, unmodified.

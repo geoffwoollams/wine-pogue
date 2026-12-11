@@ -122,7 +122,15 @@ MSCOREE="mscoree=d;"
 # services; anything else still gets Wine's, the only riched20 in system32
 # An ARM app (wowarmhw) has no ARM DXVK, vkd3d-proton or windows.storage of GE-Proton: Wine's own (sysarm32) serve it
 D3D="n"
-grep -qs '<Identity[^>]*ProcessorArchitecture="arm"' "$SRC_DIR/AppxManifest.xml" && D3D="n,b"
+if grep -qs '<Identity[^>]*ProcessorArchitecture="arm"' "$SRC_DIR/AppxManifest.xml"; then
+    D3D="n,b"
+    # the classes registered to uwp-storage.dll (uwptool.py WINE_CLASSES) load it from sysarm32 for an ARM app:
+    # Wine's own ARM windows.storage under that name
+    ours="$WINE_ROOT/lib/wine/arm-windows/windows.storage.dll" installed="$PREFIX/drive_c/windows/sysarm32/uwp-storage.dll"
+    if [ -f "$ours" ] && [ -d "${installed%/*}" ] && { [ ! -f "$installed" ] || [ "$ours" -nt "$installed" ]; }; then
+        python3 -I "$REPO/scripts/uwptool.py" native-copy "$ours" "$installed"
+    fi
+fi
 export WINEDLLOVERRIDES="${UWP_DLLOVERRIDES:-${MSCOREE}dxgi=$D3D;d3d11=$D3D;d3d10core=$D3D;d3d12=$D3D;d3d12core=$D3D;windows.storage=$D3D;riched20=n,b}"
 # A build from source logs for development (fixmes and the CoreWindow's traces, which grow by megabytes a minute); a
 # release logs only errors. WINEDEBUG set by the user wins either way.
