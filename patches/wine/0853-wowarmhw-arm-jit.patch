@@ -1,0 +1,966 @@
+Subject: wowarmhw: run 32-bit ARM code in WoW64 on x86-64 hosts through a JIT
+
+Windows Phone 8.x, Windows 10 Mobile and Windows RT apps are mostly native 32-bit ARM (Thumb-2) code. Wine's
+WoW64 layer already runs 32-bit ARM guests (on ARM64 hosts, with the hardware's AArch32 support through
+wowarmhw.dll): system calls, Unix calls, callbacks, APCs and exceptions all have their ARM paths. This adds a
+wowarmhw.dll for x86-64 hosts that compiles ARMv7-A user-mode code (Thumb-2, VFPv4 and NEON) to x86-64 with the
+ARM JIT dynarmic, which scripts/build-dynarmic.sh builds from third_party/dynarmic and patches/dynarmic into a
+static library (wowarmjit.h is its interface; scripts/wowarmjit has the original), one JIT per thread. The guest's
+system call and Unix call entries are two undefined instructions in the low 4 GB; accesses the guest may not make
+become access violations in the guest, other undefined instructions illegal instructions, and the guest's
+__debugbreak, __fastfail and division checks raise their exceptions. Code that changes (FlushInstructionCache2,
+NotifyMemoryFree, NotifyMemoryProtect, NotifyUnmapViewOfSection, NotifyReadFile) drops the JIT's translations of
+it; ThreadTerm frees a thread's JIT. WINEARMCPU=jit-safe leaves out the JIT's unsafe optimizations. Processors
+reported to ARM programs are capped at 4.
+
+x86-64 prefixes list 32-bit ARM as a supported machine (sysarm32); ntdll keeps an ARM thread's context in its
+CPU area (thread start, NtGet/SetContextThread through ThreadWow64Context), and wow64 passes ARM contexts at
+their own size.
+diff --git a/configure b/configure
+--- a/configure
++++ b/configure
+@@ -1698,6 +1698,7 @@
+ enable_wow32
+ enable_wow64
+ enable_wow64cpu
++enable_wowarmhw
+ enable_wow64win
+ enable_wpc
+ enable_wpcap
+@@ -22062,6 +22063,7 @@
+     enable_wow64=${enable_wow64:-no}
+     enable_wow64win=${enable_wow64win:-no}
+     enable_wow64cpu=${enable_wow64cpu:-no}
++    enable_wowarmhw=${enable_wowarmhw:-no}
+     enable_xtajit64=${enable_xtajit64:-no}
+     enable_compiler_rt=${enable_compiler_rt:-no}
+ fi
+@@ -23108,6 +23110,7 @@
+ wine_fn_config_makefile dlls/wow64 enable_wow64
+ wine_fn_config_makefile dlls/wow64cpu enable_wow64cpu
+ wine_fn_config_makefile dlls/wow64win enable_wow64win
++wine_fn_config_makefile dlls/wowarmhw enable_wowarmhw
+ wine_fn_config_makefile dlls/wpc enable_wpc
+ wine_fn_config_makefile dlls/wpc/tests enable_tests
+ wine_fn_config_makefile dlls/wpcap enable_wpcap
+diff --git a/configure.ac b/configure.ac
+--- a/configure.ac
++++ b/configure.ac
+@@ -2367,6 +2367,7 @@
+     enable_wow64=${enable_wow64:-no}
+     enable_wow64win=${enable_wow64win:-no}
+     enable_wow64cpu=${enable_wow64cpu:-no}
++    enable_wowarmhw=${enable_wowarmhw:-no}
+     enable_xtajit64=${enable_xtajit64:-no}
+     enable_compiler_rt=${enable_compiler_rt:-no}
+ fi
+@@ -3415,6 +3416,7 @@
+ WINE_CONFIG_MAKEFILE(dlls/wow64)
+ WINE_CONFIG_MAKEFILE(dlls/wow64cpu)
+ WINE_CONFIG_MAKEFILE(dlls/wow64win)
++WINE_CONFIG_MAKEFILE(dlls/wowarmhw)
+ WINE_CONFIG_MAKEFILE(dlls/wpc)
+ WINE_CONFIG_MAKEFILE(dlls/wpc/tests)
+ WINE_CONFIG_MAKEFILE(dlls/wpcap)
+diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
+--- a/dlls/ntdll/unix/signal_x86_64.c
++++ b/dlls/ntdll/unix/signal_x86_64.c
+@@ -1207,6 +1207,84 @@
+ 
+ 
+ /***********************************************************************
++ *              set_thread_wow64_arm_context
++ *
++ * A 32-bit ARM thread's context (WoW64 with a JIT as its CPU): kept in its CPU area.
++ */
++static NTSTATUS set_thread_wow64_arm_context( HANDLE handle, const ARM_CONTEXT *context )
++{
++    BOOL self = (handle == GetCurrentThread());
++    struct thread_data *data = get_thread_data();
++    WOW64_CPURESERVED *cpu;
++    ARM_CONTEXT *wow_frame;
++    DWORD flags = context->ContextFlags & ~CONTEXT_ARM;
++
++    if (!self)
++    {
++        NTSTATUS ret = set_thread_context( handle, context, &self, IMAGE_FILE_MACHINE_ARMNT );
++        if (ret || !self) return ret;
++    }
++    if (!(wow_frame = get_cpu_area( data, IMAGE_FILE_MACHINE_ARMNT ))) return STATUS_INVALID_PARAMETER;
++    if (flags & CONTEXT_ARM_INTEGER) memcpy( &wow_frame->R0, &context->R0, 13 * sizeof(DWORD) );
++    if (flags & CONTEXT_ARM_CONTROL)
++    {
++        wow_frame->Sp = context->Sp;
++        wow_frame->Lr = context->Lr;
++        wow_frame->Pc = context->Pc & ~1;
++        wow_frame->Cpsr = context->Cpsr;
++        if (context->Cpsr & 0x20) wow_frame->Pc |= 1; /* thumb */
++    }
++    if (flags & CONTEXT_ARM_FLOATING_POINT)
++    {
++        wow_frame->Fpscr = context->Fpscr;
++        memcpy( wow_frame->D, context->D, sizeof(context->D) );
++    }
++    cpu = data->teb->TlsSlots[WOW64_TLS_CPURESERVED];
++    if (cpu) cpu->Flags |= WOW64_CPURESERVED_FLAG_RESET_STATE;
++    return STATUS_SUCCESS;
++}
++
++
++/***********************************************************************
++ *              get_thread_wow64_arm_context
++ */
++static NTSTATUS get_thread_wow64_arm_context( HANDLE handle, ARM_CONTEXT *context )
++{
++    BOOL self = (handle == GetCurrentThread());
++    struct thread_data *data = get_thread_data();
++    ARM_CONTEXT *wow_frame;
++    DWORD needed_flags = context->ContextFlags & ~CONTEXT_ARM;
++
++    if (!self)
++    {
++        NTSTATUS ret = get_thread_context( handle, context, &self, IMAGE_FILE_MACHINE_ARMNT );
++        if (ret || !self) return ret;
++    }
++    if (!(wow_frame = get_cpu_area( data, IMAGE_FILE_MACHINE_ARMNT ))) return STATUS_INVALID_PARAMETER;
++    if (needed_flags & CONTEXT_ARM_INTEGER)
++    {
++        memcpy( &context->R0, &wow_frame->R0, 13 * sizeof(DWORD) );
++        context->ContextFlags |= CONTEXT_ARM_INTEGER;
++    }
++    if (needed_flags & CONTEXT_ARM_CONTROL)
++    {
++        context->Sp   = wow_frame->Sp;
++        context->Lr   = wow_frame->Lr;
++        context->Pc   = wow_frame->Pc;
++        context->Cpsr = wow_frame->Cpsr;
++        context->ContextFlags |= CONTEXT_ARM_CONTROL;
++    }
++    if (needed_flags & CONTEXT_ARM_FLOATING_POINT)
++    {
++        context->Fpscr = wow_frame->Fpscr;
++        memcpy( context->D, wow_frame->D, sizeof(context->D) );
++        context->ContextFlags |= CONTEXT_ARM_FLOATING_POINT;
++    }
++    return STATUS_SUCCESS;
++}
++
++
++/***********************************************************************
+  *              set_thread_wow64_context
+  */
+ NTSTATUS set_thread_wow64_context( HANDLE handle, const void *ctx, ULONG size )
+@@ -1219,6 +1297,7 @@
+     const I386_CONTEXT *context = ctx;
+     DWORD flags = context->ContextFlags & ~CONTEXT_i386;
+ 
++    if (size == sizeof(ARM_CONTEXT)) return set_thread_wow64_arm_context( handle, ctx );
+     if (size != sizeof(I386_CONTEXT)) return STATUS_INFO_LENGTH_MISMATCH;
+     if (self && !frame) return STATUS_ACCESS_DENIED;
+ 
+@@ -1326,6 +1405,7 @@
+     I386_CONTEXT *wow_frame, *context = ctx;
+     BOOL self = (handle == GetCurrentThread());
+ 
++    if (size == sizeof(ARM_CONTEXT)) return get_thread_wow64_arm_context( handle, ctx );
+     if (size != sizeof(I386_CONTEXT)) return STATUS_INFO_LENGTH_MISMATCH;
+     if (self && !frame) return STATUS_ACCESS_DENIED;
+ 
+@@ -2589,8 +2669,9 @@
+             context->c.ContextFlags &= ~0x40;
+             frame->restore_flags |= 0x40;
+         }
+-        if ((wow_context = get_cpu_area( data, IMAGE_FILE_MACHINE_I386 ))
++        if (((wow_context = get_cpu_area( data, IMAGE_FILE_MACHINE_I386 ))
+              && (wow_context->ContextFlags & CONTEXT_I386_CONTROL) == CONTEXT_I386_CONTROL)
++            || get_cpu_area( data, IMAGE_FILE_MACHINE_ARMNT ))
+         {
+             WOW64_CPURESERVED *cpu = data->teb->TlsSlots[WOW64_TLS_CPURESERVED];
+ 
+@@ -2876,6 +2957,7 @@
+     struct amd64_thread_data *thread_data = amd64_thread_data( data );
+     CONTEXT *ctx, context = { 0 };
+     I386_CONTEXT *wow_context;
++    ARM_CONTEXT *arm_context;
+     void *callback;
+ 
+     assert( thread_data->frame_size == frame_size );
+@@ -2935,6 +3017,17 @@
+         wow_context->FloatSave.ControlWord = context.FltSave.ControlWord;
+         *(XSAVE_FORMAT *)wow_context->ExtendedRegisters = context.FltSave;
+     }
++    else if ((arm_context = get_cpu_area( data, IMAGE_FILE_MACHINE_ARMNT )))
++    {
++        /* 32-bit ARM code: run by the JIT in wowarmhw, which starts from here */
++        arm_context->ContextFlags = CONTEXT_ARM_ALL;
++        arm_context->R0 = (ULONG_PTR)entry;
++        arm_context->R1 = (arg == peb ? (ULONG_PTR)wow_peb : (ULONG_PTR)arg);
++        arm_context->Sp = get_wow_teb( teb )->Tib.StackBase;
++        arm_context->Pc = pLdrSystemDllInitBlock->pRtlUserThreadStart;
++        arm_context->Cpsr = 0x10;
++        if (arm_context->Pc & 1) arm_context->Cpsr |= 0x20; /* thumb mode */
++    }
+ 
+     if (data->suspend) wait_suspend( &context );
+ 
+diff --git a/dlls/wow64/syscall.c b/dlls/wow64/syscall.c
+--- a/dlls/wow64/syscall.c
++++ b/dlls/wow64/syscall.c
+@@ -741,6 +741,8 @@
+     HANDLE handle = get_handle( &args );
+     WOW64_CONTEXT *context = get_ptr( &args );
+ 
++    if (current_machine == IMAGE_FILE_MACHINE_ARMNT)
++        return NtQueryInformationThread( handle, ThreadWow64Context, context, sizeof(ARM_CONTEXT), NULL );
+     return RtlWow64GetThreadContext( handle, context );
+ }
+ 
+@@ -827,6 +829,8 @@
+     HANDLE handle = get_handle( &args );
+     WOW64_CONTEXT *context = get_ptr( &args );
+ 
++    if (current_machine == IMAGE_FILE_MACHINE_ARMNT)
++        return NtSetInformationThread( handle, ThreadWow64Context, context, sizeof(ARM_CONTEXT) );
+     return RtlWow64SetThreadContext( handle, context );
+ }
+ 
+diff --git a/dlls/wowarmhw/armcpu.h b/dlls/wowarmhw/armcpu.h
+new file mode 100644
+--- /dev/null
++++ b/dlls/wowarmhw/armcpu.h
+@@ -0,0 +1,61 @@
++/*
++ * The state of a 32-bit ARM (ARMv7-A user mode) CPU, as wowarmhw.dll and its JIT (and tests/armcpu, the test bench)
++ * exchange it. Guest addresses are host addresses: under WoW64 the guest's address space is the low 4 GB of the
++ * host process.
++ *
++ * Copyright 2026 wine-pogue contributors
++ *
++ * This library is free software; you can redistribute it and/or modify it under the terms of the GNU Lesser
++ * General Public License as published by the Free Software Foundation; either version 2.1 of the License, or (at
++ * your option) any later version.
++ */
++
++#ifndef ARMCPU_H
++#define ARMCPU_H
++
++#include <stdint.h>
++
++enum arm_stop
++{
++    ARM_RUNNING = 0,
++    ARM_STOP_SVC,       /* svc #imm: cpu->stop_info = imm, pc is past the instruction */
++    ARM_STOP_UDF,       /* udf / an undefined instruction: pc at it */
++    ARM_STOP_BKPT,      /* bkpt #imm: pc at it */
++    ARM_STOP_FAULT,     /* an access the guest may not make: cpu->stop_info = address, pc at the instruction */
++};
++
++struct arm_cpu
++{
++    uint32_t r[16];      /* r15 = address of the next instruction to run */
++    uint32_t n, z, c, v, q;
++    uint32_t ge;         /* APSR.GE, 4 bits */
++    uint32_t it;         /* ITSTATE */
++    uint32_t thumb;
++    union { uint64_t d[32]; uint32_t s[64]; } vfp;
++    uint32_t fpscr;
++    enum arm_stop stop;
++    uint32_t stop_info;
++    uint64_t steps;      /* the test bench: instructions run (JIT_CYCLES=1) */
++    uint32_t tpidrurw;   /* CP15 c13 user thread ID registers: Windows keeps the TEB in TPIDRURW */
++    uint32_t tpidruro;
++    uint32_t fault_write;   /* ARM_STOP_FAULT: 1 for a write, 8 for an execution */
++};
++
++static inline uint32_t arm_get_apsr( const struct arm_cpu *c )
++{
++    return (c->n << 31) | (c->z << 30) | (c->c << 29) | (c->v << 28) | (c->q << 27) | (c->ge << 16);
++}
++
++static inline void arm_set_apsr( struct arm_cpu *c, uint32_t v, uint32_t mask )
++{
++    if (mask & 0xf8000000)
++    {
++        c->n = v >> 31; c->z = (v >> 30) & 1; c->c = (v >> 29) & 1; c->v = (v >> 28) & 1; c->q = (v >> 27) & 1;
++    }
++    if (mask & 0x000f0000) c->ge = (v >> 16) & 0xf;
++}
++
++/* the test bench's CPU (tests/armcpu, on the JIT): runs until a stop reason; returns it */
++enum arm_stop arm_run( struct arm_cpu *cpu, uint64_t max_steps );
++
++#endif
+diff --git a/dlls/wowarmhw/cpu.c b/dlls/wowarmhw/cpu.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/wowarmhw/cpu.c
+@@ -0,0 +1,569 @@
++/*
++ * WoW64 CPU support for 32-bit ARM (Thumb-2) code on x86-64 hosts
++ *
++ * A JIT (dynarmic, built into the DLL by scripts/build-dynarmic.sh) runs the guest's code: Windows on ARM's
++ * 32-bit apps (Windows Phone 8.x, Windows 10 Mobile, Windows RT) in a WoW64 process, with Wine's own 32-bit ARM
++ * DLLs, as 32-bit x86 code runs in wow64cpu.
++ *
++ * Copyright 2026 wine-pogue contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winnt.h"
++#include "winternl.h"
++#include "wine/unixlib.h"
++#include "wine/debug.h"
++#include "armcpu.h"
++#include "wowarmjit.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(wow);
++WINE_DECLARE_DEBUG_CHANNEL(armsys);
++
++/* the guest's system calls and Unix calls jump here: two undefined Thumb instructions in the low 4 GB */
++#define BOP_SYSCALL  0xdef0   /* udf #0xf0 */
++#define BOP_UNIXCALL 0xdef1   /* udf #0xf1 */
++
++static ULONG bop_code;   /* address of the two instructions */
++static NTSTATUS (WINAPI *p__wine_unix_call_dispatcher)( unixlib_handle_t, unsigned int, void * );
++static ULONG jit_slot = ~0u;   /* the thread's JIT */
++
++/* the guest's registers while BTCpuSimulate runs it; the guest's context lives in the CPU area otherwise */
++struct thread_state
++{
++    struct arm_cpu cpu;
++};
++
++static ARM_CONTEXT *cpu_area(void)
++{
++    USHORT machine;
++    void *context, *context_ex;
++
++    if (RtlWow64GetCurrentCpuArea( &machine, &context, &context_ex )) return NULL;
++    return context;
++}
++
++static WOW64_CPURESERVED *cpu_reserved(void)
++{
++    return NtCurrentTeb()->TlsSlots[WOW64_TLS_CPURESERVED];
++}
++
++static ULONG guest_teb(void)
++{
++    return PtrToUlong( (char *)NtCurrentTeb() + NtCurrentTeb()->WowTebOffset );
++}
++
++static void context_to_cpu( struct arm_cpu *cpu, const ARM_CONTEXT *ctx )
++{
++    ULONG psr = ctx->Cpsr, it;
++
++    memset( cpu, 0, offsetof( struct arm_cpu, vfp ));
++    cpu->r[0] = ctx->R0;   cpu->r[1] = ctx->R1;   cpu->r[2] = ctx->R2;   cpu->r[3] = ctx->R3;
++    cpu->r[4] = ctx->R4;   cpu->r[5] = ctx->R5;   cpu->r[6] = ctx->R6;   cpu->r[7] = ctx->R7;
++    cpu->r[8] = ctx->R8;   cpu->r[9] = ctx->R9;   cpu->r[10] = ctx->R10; cpu->r[11] = ctx->R11;
++    cpu->r[12] = ctx->R12; cpu->r[13] = ctx->Sp;  cpu->r[14] = ctx->Lr;
++    cpu->r[15] = ctx->Pc & ~1;
++    cpu->thumb = (ctx->Pc & 1) || (psr & 0x20);
++    arm_set_apsr( cpu, psr, 0xf80f0000 );   /* NZCVQ, GE */
++    it = ((psr >> 25) & 3) | ((psr >> 8) & 0xfc);
++    cpu->it = it;
++    memcpy( cpu->vfp.d, ctx->D, sizeof(ctx->D) );
++    cpu->fpscr = ctx->Fpscr;
++    cpu->tpidrurw = guest_teb();
++    cpu->stop = ARM_RUNNING;
++}
++
++static void cpu_to_context( ARM_CONTEXT *ctx, const struct arm_cpu *cpu )
++{
++    ULONG psr = arm_get_apsr( cpu ) & 0xf80f0000;
++
++    ctx->R0 = cpu->r[0];   ctx->R1 = cpu->r[1];   ctx->R2 = cpu->r[2];   ctx->R3 = cpu->r[3];
++    ctx->R4 = cpu->r[4];   ctx->R5 = cpu->r[5];   ctx->R6 = cpu->r[6];   ctx->R7 = cpu->r[7];
++    ctx->R8 = cpu->r[8];   ctx->R9 = cpu->r[9];   ctx->R10 = cpu->r[10]; ctx->R11 = cpu->r[11];
++    ctx->R12 = cpu->r[12]; ctx->Sp = cpu->r[13];  ctx->Lr = cpu->r[14];
++    psr |= ((cpu->it & 3) << 25) | ((cpu->it & 0xfc) << 8) | 0x10 /* user mode */;
++    if (cpu->thumb)
++    {
++        psr |= 0x20;
++        ctx->Pc = cpu->r[15] | 1;
++    }
++    else ctx->Pc = cpu->r[15];
++    ctx->Cpsr = psr;
++    ctx->Fpscr = cpu->fpscr;
++    memcpy( ctx->D, cpu->vfp.d, sizeof(ctx->D) );
++    ctx->ContextFlags = CONTEXT_ARM_FULL | CONTEXT_ARM_FLOATING_POINT;
++}
++
++static struct wowarmjit *get_jit(void)
++{
++    struct wowarmjit *jit = NtCurrentTeb()->TlsSlots[jit_slot];
++
++    if (!jit && (jit = wowarmjit_create())) NtCurrentTeb()->TlsSlots[jit_slot] = jit;
++    return jit;
++}
++
++/* a free TLS slot of the 64-bit TEB, from the top: WoW64 uses the low ones by number */
++static ULONG alloc_slot(void)
++{
++    ULONG slot;
++
++    RtlAcquirePebLock();
++    for (slot = ARRAY_SIZE(NtCurrentTeb()->TlsSlots) - 1; slot >= WOW64_TLS_MAX_NUMBER; slot--)
++    {
++        if (!RtlAreBitsClear( NtCurrentTeb()->Peb->TlsBitmap, slot, 1 )) continue;
++        RtlSetBits( NtCurrentTeb()->Peb->TlsBitmap, slot, 1 );
++        break;
++    }
++    RtlReleasePebLock();
++    return slot;
++}
++
++
++BOOL WINAPI DllMain( HINSTANCE inst, DWORD reason, void *reserved )
++{
++    if (reason == DLL_PROCESS_ATTACH) LdrDisableThreadCalloutsForDll( inst );
++    return TRUE;
++}
++
++
++/**********************************************************************
++ *           BTCpuProcessInit  (wowarmhw.@)
++ */
++NTSTATUS WINAPI BTCpuProcessInit(void)
++{
++    UNICODE_STRING str = RTL_CONSTANT_STRING( L"ntdll.dll" );
++    WOW64INFO *wow64info = NtCurrentTeb()->TlsSlots[WOW64_TLS_WOW64INFO];
++    void *addr = NULL, **pdispatcher;
++    SIZE_T size = 0x1000;
++    USHORT *code;
++    HMODULE module;
++    ULONG old;
++    UNICODE_STRING name = RTL_CONSTANT_STRING( L"WINEARMCPU" ), value;
++    WCHAR buffer[16];
++
++    jit_slot = alloc_slot();
++    if (jit_slot < WOW64_TLS_MAX_NUMBER)
++    {
++        ERR( "no TLS slot\n" );
++        return STATUS_NO_MEMORY;
++    }
++    value.Buffer = buffer;
++    value.MaximumLength = sizeof(buffer);
++    if (!RtlQueryEnvironmentVariable_U( NULL, &name, &value ))
++    {
++        if (value.Length == 16 && !memcmp( buffer, L"jit-safe", 16 )) wowarmjit_safe = 1;
++    }
++    TRACE( "ARM code runs in the JIT%s\n", wowarmjit_safe ? " (safe)" : "" );
++
++    if (NtAllocateVirtualMemory( GetCurrentProcess(), &addr, 0x7fffffff, &size, MEM_COMMIT | MEM_RESERVE,
++                                 PAGE_READWRITE ))
++        return STATUS_NO_MEMORY;
++    code = addr;
++    code[0] = BOP_SYSCALL;
++    code[1] = BOP_UNIXCALL;
++    NtProtectVirtualMemory( GetCurrentProcess(), &addr, &size, PAGE_EXECUTE_READ, &old );
++    bop_code = PtrToUlong( code );
++
++    LdrGetDllHandle( NULL, 0, &str, &module );
++    pdispatcher = RtlFindExportedRoutineByName( module, "__wine_unix_call_dispatcher" );
++    p__wine_unix_call_dispatcher = *pdispatcher;
++
++    wow64info->CpuFlags |= WOW64_CPUFLAGS_SOFTWARE;
++    TRACE( "syscall code at %08lx\n", bop_code );
++    return STATUS_SUCCESS;
++}
++
++
++/**********************************************************************
++ *           BTCpuThreadInit  (wowarmhw.@)
++ */
++NTSTATUS WINAPI BTCpuThreadInit(void)
++{
++    NtCurrentTeb()->TlsSlots[jit_slot] = NULL;
++    return STATUS_SUCCESS;
++}
++
++
++/**********************************************************************
++ *           BTCpuThreadTerm  (wowarmhw.@)
++ */
++void WINAPI BTCpuThreadTerm( HANDLE thread, LONG status )
++{
++    THREAD_BASIC_INFORMATION info;
++    struct wowarmjit *jit;
++
++    if (thread != GetCurrentThread() &&
++        (NtQueryInformationThread( thread, ThreadBasicInformation, &info, sizeof(info), NULL ) ||
++         HandleToULong( info.ClientId.UniqueThread ) != GetCurrentThreadId()))
++        return;   /* another thread's: its JIT stays (it can't be freed from here) */
++    if (!(jit = NtCurrentTeb()->TlsSlots[jit_slot])) return;
++    NtCurrentTeb()->TlsSlots[jit_slot] = NULL;
++    wowarmjit_destroy( jit );
++}
++
++
++/* the guest's code changed or went away: the JITs drop their translations of it */
++static void invalidate( const void *addr, SIZE_T size )
++{
++    ULONG_PTR start = (ULONG_PTR)addr;
++
++    if (start >= 0x100000000ull) return;
++    if (!size)
++    {
++        MEMORY_BASIC_INFORMATION info;
++        if (NtQueryVirtualMemory( GetCurrentProcess(), addr, MemoryBasicInformation, &info, sizeof(info), NULL ))
++            return;
++        start = (ULONG_PTR)info.AllocationBase;
++        size = (ULONG_PTR)info.BaseAddress + info.RegionSize - start;
++        /* the allocation's whole extent: its first region and the ones after it from the same allocation */
++        while (!NtQueryVirtualMemory( GetCurrentProcess(), (char *)start + size, MemoryBasicInformation, &info,
++                                      sizeof(info), NULL ) && info.AllocationBase == (void *)start && info.RegionSize)
++            size += info.RegionSize;
++    }
++    if (start + size > 0x100000000ull) size = 0x100000000ull - start;
++    wowarmjit_invalidate( start, size );
++}
++
++
++/**********************************************************************
++ *           BTCpuFlushInstructionCache2  (wowarmhw.@)
++ */
++void WINAPI BTCpuFlushInstructionCache2( const void *addr, SIZE_T size )
++{
++    invalidate( addr, size ? size : 1 );
++}
++
++
++/**********************************************************************
++ *           BTCpuNotifyMemoryFree  (wowarmhw.@)
++ */
++void WINAPI BTCpuNotifyMemoryFree( void *addr, SIZE_T size, ULONG type, BOOL is_post, NTSTATUS status )
++{
++    if (!is_post) invalidate( addr, size );
++    else wowarmjit_memory_changed();
++}
++
++
++/**********************************************************************
++ *           BTCpuNotifyMemoryProtect  (wowarmhw.@)
++ */
++void WINAPI BTCpuNotifyMemoryProtect( void *addr, SIZE_T size, ULONG protect, BOOL is_post, NTSTATUS status )
++{
++    if (is_post) wowarmjit_memory_changed();
++}
++
++
++/**********************************************************************
++ *           BTCpuNotifyUnmapViewOfSection  (wowarmhw.@)
++ */
++void WINAPI BTCpuNotifyUnmapViewOfSection( void *addr, BOOL is_post, NTSTATUS status )
++{
++    if (!is_post) invalidate( addr, 0 );
++    else wowarmjit_memory_changed();
++}
++
++
++/**********************************************************************
++ *           BTCpuNotifyReadFile  (wowarmhw.@)
++ */
++void WINAPI BTCpuNotifyReadFile( HANDLE handle, void *addr, SIZE_T size, BOOL is_post, NTSTATUS status )
++{
++    if (is_post) invalidate( addr, size ? size : 1 );
++}
++
++
++/**********************************************************************
++ *           BTCpuGetBopCode  (wowarmhw.@)
++ */
++void * WINAPI BTCpuGetBopCode(void)
++{
++    return ULongToPtr( bop_code | 1 );   /* Thumb */
++}
++
++
++/**********************************************************************
++ *           __wine_get_unix_opcode  (wowarmhw.@)
++ */
++void * WINAPI __wine_get_unix_opcode(void)
++{
++    return ULongToPtr( (bop_code + 2) | 1 );
++}
++
++
++/**********************************************************************
++ *           BTCpuIsProcessorFeaturePresent  (wowarmhw.@)
++ */
++BOOLEAN WINAPI BTCpuIsProcessorFeaturePresent( UINT feature )
++{
++    switch (feature)
++    {
++    case PF_COMPARE_EXCHANGE_DOUBLE:
++    case PF_NX_ENABLED:
++    case PF_ARM_VFP_32_REGISTERS_AVAILABLE:
++    case PF_ARM_NEON_INSTRUCTIONS_AVAILABLE:
++    case PF_ARM_DIVIDE_INSTRUCTION_AVAILABLE:
++    case PF_ARM_64BIT_LOADSTORE_ATOMIC:
++    case PF_ARM_FMAC_INSTRUCTIONS_AVAILABLE:
++        return TRUE;
++    default:
++        return FALSE;
++    }
++}
++
++
++/**********************************************************************
++ *           BTCpuUpdateProcessorInformation  (wowarmhw.@)
++ */
++void WINAPI BTCpuUpdateProcessorInformation( SYSTEM_CPU_INFORMATION *info )
++{
++    info->ProcessorArchitecture = PROCESSOR_ARCHITECTURE_ARM;
++    info->ProcessorLevel = 7;          /* ARMv7 */
++    info->ProcessorRevision = 0;
++    /* at most 4 processors, as the phones and tablets ARM apps were made for had (some size their worker threads
++     * by it); never 0: GetSystemInfo's dwNumberOfProcessors, which CoreCLR's GC divides by */
++    if (!info->MaximumProcessors || info->MaximumProcessors > 4) info->MaximumProcessors = 4;
++    info->ProcessorFeatureBits = 0;
++}
++
++
++/**********************************************************************
++ *           BTCpuGetContext  (wowarmhw.@)
++ */
++NTSTATUS WINAPI BTCpuGetContext( HANDLE thread, HANDLE process, void *unknown, ARM_CONTEXT *ctx )
++{
++    ARM_CONTEXT *area;
++    DWORD flags;
++
++    if (thread != GetCurrentThread())
++        return NtQueryInformationThread( thread, ThreadWow64Context, ctx, sizeof(*ctx), NULL );
++    if (!(area = cpu_area())) return STATUS_INVALID_PARAMETER;
++    flags = ctx->ContextFlags & ~CONTEXT_ARM;
++    if (flags & CONTEXT_ARM_INTEGER) memcpy( &ctx->R0, &area->R0, 13 * sizeof(ULONG) );
++    if (flags & CONTEXT_ARM_CONTROL)
++    {
++        ctx->Sp = area->Sp;
++        ctx->Lr = area->Lr;
++        ctx->Pc = area->Pc;
++        ctx->Cpsr = area->Cpsr;
++    }
++    if (flags & CONTEXT_ARM_FLOATING_POINT)
++    {
++        ctx->Fpscr = area->Fpscr;
++        memcpy( ctx->D, area->D, sizeof(ctx->D) );
++    }
++    return STATUS_SUCCESS;
++}
++
++
++/**********************************************************************
++ *           BTCpuSetContext  (wowarmhw.@)
++ */
++NTSTATUS WINAPI BTCpuSetContext( HANDLE thread, HANDLE process, void *unknown, ARM_CONTEXT *ctx )
++{
++    ARM_CONTEXT *area;
++    DWORD flags;
++
++    if (thread != GetCurrentThread())
++        return NtSetInformationThread( thread, ThreadWow64Context, ctx, sizeof(*ctx) );
++    if (!(area = cpu_area())) return STATUS_INVALID_PARAMETER;
++    flags = ctx->ContextFlags & ~CONTEXT_ARM;
++    if (flags & CONTEXT_ARM_INTEGER) memcpy( &area->R0, &ctx->R0, 13 * sizeof(ULONG) );
++    if (flags & CONTEXT_ARM_CONTROL)
++    {
++        area->Sp = ctx->Sp;
++        area->Lr = ctx->Lr;
++        area->Pc = ctx->Pc;
++        area->Cpsr = ctx->Cpsr;
++        if (ctx->Cpsr & 0x20) area->Pc |= 1;
++    }
++    if (flags & CONTEXT_ARM_FLOATING_POINT)
++    {
++        area->Fpscr = ctx->Fpscr;
++        memcpy( area->D, ctx->D, sizeof(ctx->D) );
++    }
++    area->ContextFlags = CONTEXT_ARM_FULL | CONTEXT_ARM_FLOATING_POINT;
++    cpu_reserved()->Flags |= WOW64_CPURESERVED_FLAG_RESET_STATE;
++    return STATUS_SUCCESS;
++}
++
++
++/**********************************************************************
++ *           BTCpuResetToConsistentState  (wowarmhw.@)
++ *
++ * An exception in 64-bit code: the JIT turns the guest's own faults into ARM_STOP_FAULT before they happen, so
++ * one here is not the guest's and the CPU area already holds its state.
++ */
++NTSTATUS WINAPI BTCpuResetToConsistentState( EXCEPTION_POINTERS *ptrs )
++{
++    return STATUS_SUCCESS;
++}
++
++
++static void raise_guest_exception( struct arm_cpu *cpu, ARM_CONTEXT *area, NTSTATUS code, ULONG params,
++                                   ULONG_PTR param0 )
++{
++    EXCEPTION_RECORD rec = { 0 };
++
++    cpu_to_context( area, cpu );
++    rec.ExceptionCode = code;
++    rec.ExceptionAddress = ULongToPtr( cpu->r[15] );
++    rec.NumberParameters = params;
++    rec.ExceptionInformation[0] = param0;
++    Wow64RaiseException( -1, &rec );
++}
++
++
++/* an undefined instruction: the system call and Unix call entries, or the guest's own (Windows' __debugbreak,
++ * __fastfail ...) */
++/* +armsys: a system call, its caller and the callers above it (the r11 frame chain of Windows ARM code) */
++static void trace_syscall( const struct arm_cpu *cpu )
++{
++    char buf[256] = "";
++    int len = 0, i;
++    ULONG fp = cpu->r[11];
++
++    for (i = 0; i < 10 && fp && !(fp & 3); i++)
++    {
++        MEMORY_BASIC_INFORMATION info;
++        ULONG *frame = ULongToPtr( fp );
++
++        if (NtQueryVirtualMemory( GetCurrentProcess(), frame, MemoryBasicInformation, &info, sizeof(info), NULL ) ||
++            info.State != MEM_COMMIT || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) ||
++            (char *)frame + 8 > (char *)info.BaseAddress + info.RegionSize) break;
++        len += snprintf( buf + len, sizeof(buf) - len, " %08lx", frame[1] );
++        if (frame[0] <= fp) break;
++        fp = frame[0];
++    }
++    TRACE_(armsys)( "system call %#lx from %08lx (r0-r2 %08lx %08lx %08lx) frames%s\n", (ULONG)cpu->r[12],
++                    (ULONG)cpu->r[3], (ULONG)cpu->r[0], (ULONG)cpu->r[1], (ULONG)cpu->r[2], buf );
++}
++
++static void undefined( struct thread_state *state, ARM_CONTEXT *area )
++{
++    struct arm_cpu *cpu = &state->cpu;
++    ULONG pc = cpu->r[15];
++    NTSTATUS status;
++
++    if (pc == bop_code || pc == bop_code + 2)
++    {
++        /* called with the return address in lr: the syscall thunk keeps its arguments on the stack and its
++         * caller's lr in r3, which the system call gives back in lr (the Unix call keeps lr) */
++        cpu->r[15] = cpu->r[14] & ~1;
++        cpu->thumb = cpu->r[14] & 1;
++        if (pc == bop_code) cpu->r[14] = cpu->r[3];
++        if (pc == bop_code && TRACE_ON(armsys)) trace_syscall( cpu );
++        cpu_to_context( area, cpu );
++        if (pc == bop_code)
++            status = Wow64SystemServiceEx( cpu->r[12], ULongToPtr( cpu->r[13] ));
++        else
++            status = p__wine_unix_call_dispatcher( ((ULONG64)cpu->r[1] << 32) | cpu->r[0], cpu->r[2],
++                                                   ULongToPtr( cpu->r[3] ));
++        /* a callback into the guest (a nested BTCpuSimulate) or a new context (NtContinue, an APC) has changed
++         * the state: take it from the CPU area again */
++        area->R0 = status;
++        if (cpu_reserved()->Flags & WOW64_CPURESERVED_FLAG_RESET_STATE)
++        {
++            cpu_reserved()->Flags &= ~WOW64_CPURESERVED_FLAG_RESET_STATE;
++            context_to_cpu( cpu, area );
++        }
++        else cpu->r[0] = status;
++        return;
++    }
++
++    switch (cpu->stop_info & 0xffff)
++    {
++    case 0xdefe:   /* __debugbreak */
++        raise_guest_exception( cpu, area, STATUS_BREAKPOINT, 1, 0 );
++        break;
++    case 0xdefb:   /* __fastfail: the code in r0 */
++        raise_guest_exception( cpu, area, STATUS_STACK_BUFFER_OVERRUN, 1, cpu->r[0] );
++        break;
++    case 0xdef9:   /* integer division by zero check */
++        raise_guest_exception( cpu, area, STATUS_INTEGER_DIVIDE_BY_ZERO, 0, 0 );
++        break;
++    case 0xdefc:   /* assertion */
++        cpu->r[15] += 2;
++        raise_guest_exception( cpu, area, STATUS_ASSERTION_FAILURE, 0, 0 );
++        break;
++    default:
++        WARN( "undefined instruction %08x at %08lx\n", cpu->stop_info, pc );
++        raise_guest_exception( cpu, area, STATUS_ILLEGAL_INSTRUCTION, 0, 0 );
++        break;
++    }
++    context_to_cpu( cpu, area );
++    cpu_reserved()->Flags &= ~WOW64_CPURESERVED_FLAG_RESET_STATE;
++}
++
++
++/**********************************************************************
++ *           BTCpuSimulate  (wowarmhw.@)
++ *
++ * Runs the guest from the context in the CPU area. It never returns: WoW64 leaves it by unwinding (a callback's
++ * return, an exception) and calls it again. A callback from a system call runs in a nested call, with its own
++ * state on this stack.
++ */
++void WINAPI BTCpuSimulate(void)
++{
++    struct thread_state state;
++    ARM_CONTEXT *area = cpu_area();
++
++    context_to_cpu( &state.cpu, area );
++    cpu_reserved()->Flags &= ~WOW64_CPURESERVED_FLAG_RESET_STATE;
++    TRACE( "starting at pc %08x sp %08x r0 %08x r1 %08x\n", state.cpu.r[15], state.cpu.r[13], state.cpu.r[0], state.cpu.r[1] );
++
++    for (;;)
++    {
++        enum arm_stop stop;
++
++        stop = wowarmjit_run( get_jit(), &state.cpu );
++        switch (stop)
++        {
++        case ARM_RUNNING:
++            TRACE( "still running: pc %08x lr %08x sp %08x\n", state.cpu.r[15], state.cpu.r[14], state.cpu.r[13] );
++            continue;
++        case ARM_STOP_UDF:
++            undefined( &state, area );
++            continue;
++        case ARM_STOP_BKPT:
++            raise_guest_exception( &state.cpu, area, STATUS_BREAKPOINT, 1, 0 );
++            break;
++        case ARM_STOP_FAULT:
++        {
++            EXCEPTION_RECORD rec = { 0 };
++
++            cpu_to_context( area, &state.cpu );
++            rec.ExceptionCode = STATUS_ACCESS_VIOLATION;
++            rec.ExceptionAddress = ULongToPtr( state.cpu.r[15] );
++            rec.NumberParameters = 2;
++            rec.ExceptionInformation[0] = state.cpu.fault_write == 8 ? EXCEPTION_EXECUTE_FAULT :
++                                          state.cpu.fault_write ? EXCEPTION_WRITE_FAULT : EXCEPTION_READ_FAULT;
++            rec.ExceptionInformation[1] = state.cpu.stop_info;
++            Wow64RaiseException( -1, &rec );
++            break;
++        }
++        case ARM_STOP_SVC:
++            state.cpu.r[15] -= 2;
++            raise_guest_exception( &state.cpu, area, STATUS_ILLEGAL_INSTRUCTION, 0, 0 );
++            break;
++        }
++        context_to_cpu( &state.cpu, area );
++        cpu_reserved()->Flags &= ~WOW64_CPURESERVED_FLAG_RESET_STATE;
++    }
++}
+diff --git a/dlls/wowarmhw/Makefile.in b/dlls/wowarmhw/Makefile.in
+new file mode 100644
+--- /dev/null
++++ b/dlls/wowarmhw/Makefile.in
+@@ -0,0 +1,9 @@
++MODULE    = wowarmhw.dll
++# the JIT: scripts/build-dynarmic.sh's static library (dynarmic and its C++ and C runtime needs, over ntdll)
++IMPORTS   = wow64 -L/build/obj/dynarmic -lwowarmjit -lstdc++ -lgcc_eh -lgcc -lwowarmjit ntdll
++ENABLE_ARCHS = x86_64
++
++EXTRADLLFLAGS = -nodefaultlibs
++
++SOURCES = \
++	cpu.c
+diff --git a/dlls/wowarmhw/wowarmhw.spec b/dlls/wowarmhw/wowarmhw.spec
+new file mode 100644
+--- /dev/null
++++ b/dlls/wowarmhw/wowarmhw.spec
+@@ -0,0 +1,16 @@
++@ stdcall BTCpuGetBopCode()
++@ stdcall BTCpuGetContext(long long ptr ptr)
++@ stdcall BTCpuIsProcessorFeaturePresent(long)
++@ stdcall BTCpuProcessInit()
++@ stdcall BTCpuThreadInit()
++@ stdcall BTCpuResetToConsistentState(ptr)
++@ stdcall BTCpuSetContext(long long ptr ptr)
++@ stdcall -norelay BTCpuSimulate()
++@ stdcall BTCpuUpdateProcessorInformation(ptr)
++@ stdcall __wine_get_unix_opcode()
++@ stdcall BTCpuFlushInstructionCache2(ptr long)
++@ stdcall BTCpuNotifyMemoryFree(ptr long long long long)
++@ stdcall BTCpuNotifyMemoryProtect(ptr long long long long)
++@ stdcall BTCpuNotifyReadFile(ptr ptr long long long)
++@ stdcall BTCpuNotifyUnmapViewOfSection(ptr long long)
++@ stdcall BTCpuThreadTerm(ptr long)
+diff --git a/dlls/wowarmhw/wowarmjit.h b/dlls/wowarmhw/wowarmjit.h
+new file mode 100644
+--- /dev/null
++++ b/dlls/wowarmhw/wowarmjit.h
+@@ -0,0 +1,40 @@
++/*
++ * wowarmhw.dll's ARM JIT (scripts/wowarmjit/jit.cpp on dynarmic): the C interface cpu.c calls.
++ *
++ * Copyright 2026 wine-pogue contributors
++ *
++ * This library is free software; you can redistribute it and/or modify it under the terms of the GNU Lesser
++ * General Public License as published by the Free Software Foundation; either version 2.1 of the License, or (at
++ * your option) any later version.
++ */
++#ifndef WOWARMJIT_H
++#define WOWARMJIT_H
++
++#include "armcpu.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct wowarmjit;
++
++/* set before the first JIT is made: nonzero keeps to dynarmic's safe optimisations (WINEARMCPU=jit-safe) */
++extern int wowarmjit_safe;
++
++/* the calling thread's JIT, made on first use (one per thread: its code cache and its registers) */
++struct wowarmjit *wowarmjit_create( void );
++void wowarmjit_destroy( struct wowarmjit *jit );
++/* runs the guest from cpu until a stop: ARM_STOP_UDF, ARM_STOP_BKPT, ARM_STOP_SVC as the CPU reports them,
++ * ARM_STOP_FAULT for an access to memory the guest may not touch (pc at the instruction), or ARM_RUNNING when it
++ * stopped to drop code another thread invalidated */
++enum arm_stop wowarmjit_run( struct wowarmjit *jit, struct arm_cpu *cpu );
++/* guest code changed or went away: every thread's JIT drops what it translated from that range */
++void wowarmjit_invalidate( uint32_t addr, uint32_t size );
++/* memory was freed or its protection changed: the JITs check guest accesses against the new state */
++void wowarmjit_memory_changed( void );
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/server/registry.c b/server/registry.c
+--- a/server/registry.c
++++ b/server/registry.c
+@@ -1806,8 +1806,14 @@
+ #ifdef __i386__
+     if (prefix_type == PREFIX_32BIT) supported_machines[count++] = IMAGE_FILE_MACHINE_I386;
+ #elif defined(__x86_64__)
+-    if (prefix_type == PREFIX_64BIT) supported_machines[count++] = IMAGE_FILE_MACHINE_AMD64;
+-    supported_machines[count++] = IMAGE_FILE_MACHINE_I386;
++    if (prefix_type == PREFIX_64BIT)
++    {
++        supported_machines[count++] = IMAGE_FILE_MACHINE_AMD64;
++        supported_machines[count++] = IMAGE_FILE_MACHINE_I386;
++        /* 32-bit ARM code runs in WoW64 with a JIT as its CPU (wowarmhw) */
++        supported_machines[count++] = IMAGE_FILE_MACHINE_ARMNT;
++    }
++    else supported_machines[count++] = IMAGE_FILE_MACHINE_I386;
+ #elif defined(__arm__)
+     if (prefix_type == PREFIX_32BIT) supported_machines[count++] = IMAGE_FILE_MACHINE_ARMNT;
+ #elif defined(__aarch64__)

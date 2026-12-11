@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Differential test of the ARM interpreter (armcpu.c).
+"""Differential test of the ARM CPU (the JIT, through jitrun.cpp).
 
 Generates a static 32-bit ARM Linux ELF program of random Thumb-2 and VFP test cases (encoded here; no assembler
-needed), runs it under a reference user-mode ARM emulator (--ref) and under armrun (our interpreter), and compares
+needed), runs it under a reference user-mode ARM emulator (--ref) and under armrun (the JIT wowarmhw.dll uses, tests/armcpu/jitrun.cpp), and compares
 registers r0-r12, d0-d15, the flags and all memory the cases touch.
 
 usage: difftest.py [--cases N] [--seed S] [--runs K] [--armrun PATH] [--ref COMMAND] [--keep DIR]

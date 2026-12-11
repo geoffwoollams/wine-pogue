@@ -58,12 +58,7 @@ cp "$BUILD/src/dxvk/LICENSE" "$STAGE/licenses/DXVK-zlib.txt"
 cp "$BUILD/src/ffmpeg/COPYING.LGPLv2.1" "$STAGE/licenses/FFmpeg-LGPL-2.1.txt"
 cp "$BUILD/src/ffmpeg/LICENSE.md" "$STAGE/licenses/FFmpeg-LICENSE.md"
 cp "$BUILD/src/dav1d/COPYING" "$STAGE/licenses/dav1d-BSD-2-Clause.txt"
-cp "$REPO/third_party/dynarmic/LICENSE.txt" "$STAGE/licenses/dynarmic-0BSD.txt"   # the ARM JIT in wowarmhw.dll
-cp "$REPO/third_party/dynarmic/externals/xbyak/COPYRIGHT" "$STAGE/licenses/xbyak-BSD-3-Clause.txt"
-cp "$REPO/third_party/dynarmic/externals/mcl/LICENSE" "$STAGE/licenses/mcl-MIT.txt"
-cp "$REPO/third_party/dynarmic/externals/fmt/LICENSE" "$STAGE/licenses/fmt-MIT.txt"
-cp "$REPO/third_party/dynarmic/externals/robin-map/LICENSE" "$STAGE/licenses/robin-map-MIT.txt"
-cp "$REPO/third_party/boost/LICENSE" "$STAGE/licenses/Boost-BSL-1.0.txt"
+cp "$REPO"/licences/*.txt "$STAGE/licenses/"   # the ARM JIT in wowarmhw.dll: dynarmic, xbyak, mcl, fmt, robin-map, Boost
 cp "$REPO/NOTICE" "$STAGE/licenses/wine-pogue-NOTICE.txt"
 cp "$REPO/LICENCE" "$STAGE/licenses/LGPL-3.0.txt"
 cp "$REPO/COPYING" "$STAGE/licenses/GPL-3.0.txt"

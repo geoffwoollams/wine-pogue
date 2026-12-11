@@ -1,5 +1,5 @@
 /*
- * Test runner for the ARM interpreter: loads a static 32-bit ARM Linux ELF program at its own (low) addresses and
+ * Test runner for the ARM CPU (the JIT, jitrun.cpp): loads a static 32-bit ARM Linux ELF program at its own (low) addresses and
  * runs it with armcpu, emulating the few Linux system calls the test programs use (write, exit). The same program
  * runs under a reference emulator, and run.sh compares the two outputs.
  *

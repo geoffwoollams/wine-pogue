@@ -2,11 +2,12 @@
 # Builds the ARM JIT for wowarmhw.dll: third_party/dynarmic (pristine, DYNARMIC_COMMIT) with patches/dynarmic/ applied,
 # and wowarmhw's side of it (scripts/wowarmjit), as static libraries for x86-64 Windows (MinGW g++, in
 # docker/Dockerfile.dynarmic), into build/obj/dynarmic/lib, which wowarmhw.dll links. scripts/build-wine.sh runs it.
-# Usage: scripts/build-dynarmic.sh [-j jobs]
+# Usage: scripts/build-dynarmic.sh [-j jobs] | --source-only (only build/src/dynarmic, for tests/armcpu/run.sh)
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
 JOBS="$(nproc)"
 [ "${1:-}" = "-j" ] && JOBS="$2"
+SOURCE_ONLY=; [ "${1:-}" = "--source-only" ] && SOURCE_ONLY=1
 SRC="$BUILD/src/dynarmic"
 OBJ="$BUILD/obj/dynarmic"
 
@@ -21,7 +22,9 @@ if [ "$(cat "$SRC/.wine-pogue-source" 2>/dev/null)" != "$want" ]; then
         patch -d "$SRC" -p1 -s -N --no-backup-if-mismatch < "$p" || die "patch failed: $p"
     done
     echo "$want" > "$SRC/.wine-pogue-source"
+    rm -rf "$BUILD/armcpu/dynarmic-linux"   # the test bench's build of it
 fi
+[ -n "$SOURCE_ONLY" ] && exit 0
 
 docker build -q -t wine-pogue-dynarmic -f "$REPO/docker/Dockerfile.dynarmic" "$REPO/docker" >/dev/null
 mkdir -p "$OBJ"

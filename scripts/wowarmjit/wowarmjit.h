@@ -24,7 +24,7 @@ extern int wowarmjit_safe;
 /* the calling thread's JIT, made on first use (one per thread: its code cache and its registers) */
 struct wowarmjit *wowarmjit_create( void );
 void wowarmjit_destroy( struct wowarmjit *jit );
-/* runs the guest from cpu until a stop: ARM_STOP_UDF, ARM_STOP_BKPT, ARM_STOP_SVC as the interpreter reports them,
+/* runs the guest from cpu until a stop: ARM_STOP_UDF, ARM_STOP_BKPT, ARM_STOP_SVC as the CPU reports them,
  * ARM_STOP_FAULT for an access to memory the guest may not touch (pc at the instruction), or ARM_RUNNING when it
  * stopped to drop code another thread invalidated */
 enum arm_stop wowarmjit_run( struct wowarmjit *jit, struct arm_cpu *cpu );
