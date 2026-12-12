@@ -123,9 +123,9 @@ OLD_RELEASE_ASSET="wine-uwp-x86_64.tar.xz"                   # its name before 1
 RUNNER_ASSET="wine-pogue-runner-x86_64.tar.xz"               # the normal one: 64-bit and 32-bit apps, no Wine Gecko
 RUNNER_GECKO_ASSET="wine-pogue-runner-gecko-x86_64.tar.xz"   # with Wine Gecko: web views (WebView, WebView2, ads)
 RUNNER_64_ASSET="wine-pogue-runner-64only-x86_64.tar.xz"     # 64-bit apps only, no Wine Gecko: the smallest
-# Releases also carry every archive under its name from before the rename (wine-uwp-...), the same file, so wine-uwp's
-# scripts and Pogue 0.4 and older still find their update. Set to 0 once those have had time to update.
-OLD_ASSET_NAMES=1
+# 1 makes every runner archive again under its name from before the rename (wine-uwp-...), for Pogue 0.4 and older.
+# Off since 12.0-rc2-pogue15: releases carry only the wine-pogue-runner archives.
+OLD_ASSET_NAMES=0
 RUNNER_NAME="wine-$RELEASE_VERSION"
 COMPONENT_DLLS="d3d12.dll d3d12core.dll wintypes.dll windows.storage.dll"
 
