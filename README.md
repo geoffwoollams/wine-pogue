@@ -414,7 +414,7 @@ In Pogue, a game's sidebar has **Last log**, **Crash backtrace** (after a crash)
 
 ## Build from source
 
-For developers. Needs Docker (the build runs in an Ubuntu 22.04 container, so you don't need Wine's build dependencies), about 10 GB of disk, and **GE-Proton 11-16** (for vkd3d-proton and two WinRT DLLs) installed where Steam or Lutris keeps compatibility tools, for example with ProtonUp-Qt, or anywhere if you set `GE_PROTON=/path/to/GE-Proton11-16`.
+For developers. Needs Docker (the build runs in an Ubuntu 22.04 container, so you don't need Wine's build dependencies), about 10 GB of disk, and **GE-Proton 11-17** (for vkd3d-proton and two WinRT DLLs) installed where Steam or Lutris keeps compatibility tools, for example with ProtonUp-Qt, or anywhere if you set `GE_PROTON=/path/to/GE-Proton11-17`.
 
 ```bash
 git clone https://github.com/geoffwoollams/wine-pogue.git
