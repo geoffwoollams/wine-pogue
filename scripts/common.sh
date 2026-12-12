@@ -46,7 +46,7 @@ VERSIONS="$DATA/versions"   # <package>/<version slot>/: versions kept apart (Po
 APPLICATIONS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"   # where launchers go
 
 WINE_TAG="wine-12.0-rc2"                                     # the upstream tag the patches apply to
-POGUE_VERSION="14"                                           # wine-pogue's own version, a whole number: raise it by one for each GitHub release
+POGUE_VERSION="15"                                           # wine-pogue's own version, a whole number: raise it by one for each GitHub release
 RELEASE_VERSION="${WINE_TAG#wine-}-pogue$POGUE_VERSION"      # e.g. 12.0-rc1-pogue13: the release tag, and Wine's version as wine-12.0-rc1-pogue13
 WINE_GIT="https://gitlab.winehq.org/wine/wine.git"
 DXVK_COMMIT="83247ae03db742faee609d31619a86dcdbfe0a3e"     # DXVK v3.2.1
