@@ -6,6 +6,23 @@
 
 <p align="center"><img src=".github/wine-pogue-vs-wine.svg" width="800" alt="wine-pogue: forty years of Windows on Linux. Runs: DOS, Windows 3.x, Windows 95/98, Windows 8 apps, Windows Phone 8.1 and 10 Mobile, UWP. In progress: Windows Phone 7/8, WinUI 3, GDK"></p>
 
+## Quick start: Pogue (recommended)
+
+**[Pogue](https://github.com/geoffwoollams/pogue)** is wine-pogue's own launcher, and the easiest way to play. It is one file: download `pogue-x86_64` from its [releases](https://github.com/geoffwoollams/pogue/releases) and run it.
+
+```bash
+chmod +x pogue-x86_64 && ./pogue-x86_64
+```
+
+It offers to add itself to your applications menu under Games, then downloads wine-pogue's runner and keeps it up to date. From there:
+
+- **Install apps** from `.appx`/`.msix` packages, bundles, unpacked folders or install discs (ISOs), or add the ones already on this PC. It imports their framework packages and downloads the public ones they need.
+- **Play** from a library with each game's artwork and play time.
+- Use the files and links an app registers for (file associations, and protocols such as `minecraft://`).
+- Manage **add-ons and DLC**, and keep **several versions** of a game side by side, each with its own saves.
+- Set **per-game options** (the runner, window or full screen, the options below), and see each game's **logs**.
+- Make **menu launchers and Steam shortcuts**, set your **Xbox Live player** (gamertag, gamer picture, parental controls), and **export a game** as a standalone folder.
+
 UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplication`, get a `CoreWindow`, and read their identity, storage, licence and sign-in from WinRT classes that Wine 12.0 mostly lacks. This project adds the missing pieces, without touching the app's files:
 
 - a `CoreApplication`/`CoreWindow` host (window with the app's own icon, fullscreen, lifecycle, keyboard, and mouse input including pointer events, raw mouse motion for mouse look and a hideable cursor)
@@ -87,7 +104,7 @@ UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplica
 | | App | Status |
 |---|---|---|
 | ⚠️ | Candy Crush Saga (`king.com.CandyCrushSaga`, Windows Phone 8.1, ARM) | Native ARM code (OpenGL ES through ANGLE) run by the ARM JIT: reaches its title screen in about 20 seconds, then the saga map and level 1 play with the mouse (about 57 frames a second on the title screen and in level 1); offline, Facebook Connect says there is no connection. |
-| ⚠️ | Riptide GP2 (`VectorUnit.RiptideGP2`, Windows Phone 8.1, ARM) | Native ARM code (Direct3D 11, FMOD sound) run by the ARM JIT: the title screen (in about 30 seconds), menus and a career race work with the mouse, and races run smoothly, at about 45 to 60 frames a second. With a DualSense plugged in by USB the game used to crash at start (its sound engine can't mix for the controller's 4-channel speaker); it now gets stereo and starts. Tilt steering comes from a controller's motion sensor, else its left stick or the arrow keys; not yet checked with a real controller in a race. |
+| ⚠️ | Riptide GP2 (`VectorUnit.RiptideGP2`, Windows Phone 8.1, ARM) | Native ARM code (Direct3D 11, FMOD sound) run by the ARM JIT: the title screen, menus and a career race work with the mouse, and races run smoothly, at about 45 to 60 frames a second. Tilt steering comes from a controller's motion sensor (tested with a DualSense), else its left stick or the arrow keys. |
 
 See [Windows 10 Mobile apps](#windows-10-mobile-apps).
 
@@ -108,23 +125,6 @@ A `.xap` (or its unpacked folder) installs like any package in Pogue, or starts 
 See [Windows 3.x and DOS games](#windows-3x-and-dos-games).
 
 Other native C++ UWP apps may work; many will need WinRT classes this project doesn't have yet. XAML apps (built with `Windows.UI.Xaml` pages and markup) have partial support: simple ones start and work, real Store apps will often still stop or look wrong; see [XAML apps](#xaml-apps). Reports and patches are welcome.
-
-## Quick start: Pogue (recommended)
-
-**[Pogue](https://github.com/geoffwoollams/pogue)** is wine-pogue's own launcher, and the easiest way to play. It is one file: download `pogue-x86_64` from its [releases](https://github.com/geoffwoollams/pogue/releases) and run it.
-
-```bash
-chmod +x pogue-x86_64 && ./pogue-x86_64
-```
-
-It offers to add itself to your applications menu under Games, then downloads wine-pogue's runner and keeps it up to date. From there:
-
-- **Install apps** from `.appx`/`.msix` packages, bundles, unpacked folders or install discs (ISOs), or add the ones already on this PC. It imports their framework packages and downloads the public ones they need.
-- **Play** from a library with each game's artwork and play time.
-- Use the files and links an app registers for (file associations, and protocols such as `minecraft://`).
-- Manage **add-ons and DLC**, and keep **several versions** of a game side by side, each with its own saves.
-- Set **per-game options** (the runner, window or full screen, the options below), and see each game's **logs**.
-- Make **menu launchers and Steam shortcuts**, set your **Xbox Live player** (gamertag, gamer picture, parental controls), and **export a game** as a standalone folder.
 
 ## Lutris, Heroic and other launchers
 
