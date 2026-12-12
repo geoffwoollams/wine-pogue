@@ -1269,7 +1269,7 @@ def link_frameworks(package_dir, store, app_dir):
 
 def runner_prepare(package_dir, store, drive_c):
     """What an app started straight from its folder (wine-pogue as a Lutris or Heroic runner) needs and Wine can't make
-    itself: run by Wine as the app starts, once for each version of the package (C:\\uwp-<package>.prepared), and again
+    itself: run by Wine as the app starts, once for each version of the package and each folder it starts from (C:\\uwp-<package>.prepared), and again
     when a framework it depends on isn't in the store. Imports the framework packages in the package's redist folder,
     downloads the public ones still missing, writes the managed components' description (C:\\uwp-<package>.components),
     links percent-encoded file names under their real ones, and warns about executables and DLLs that aren't the
@@ -1318,7 +1318,8 @@ def runner_prepare(package_dir, store, drive_c):
             print("         (the VC++ runtime comes from the Microsoft.VCLibs framework instead, so it isn't used)")
     if name and os.path.isdir(drive_c) and clr_ok:   # (a failed runtime download is tried again next start)
         with open(os.path.join(drive_c, "uwp-%s.prepared" % name), "w") as f:
-            f.write("".join("%s\t%s\n" % o for o in odd))
+            # the folder first: Wine prepares again when the app starts from another one (its names decoded there)
+            f.write("folder\t%s\n" % package_dir + "".join("%s\t%s\n" % o for o in odd))
 
 
 def decode_names(package_dir):
