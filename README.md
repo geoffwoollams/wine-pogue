@@ -69,7 +69,8 @@ UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplica
 | ✅ | Despicable Me: Minion Rush (`GAMELOFTSA.DespicableMeMinionRush`) | Playable (32-bit). |
 | ✅ | Hydro Thunder Hurricane (`Microsoft.Studios.HydroThunderHurricane`) | Playable (32-bit). |
 | ✅ | Jetpack Joyride (`HalfbrickStudiosPtyLtd.JetpackJoyride`) | Playable (32-bit) |
-| ⚠️ | Grand Theft Auto: San Andreas (`RockstarGames.GrandTheftAutoSanAndreas`) | 32-bit .NET app. Goes past the Social Club page (Offline) to the main menu and into the game; walking with the keyboard works. Tested briefly, offline. The Social Club page's text overlaps. |
+| ⚠️ | Grand Theft Auto: San Andreas (`RockstarGames.GrandTheftAutoSanAndreas`) | 32-bit .NET app, with Microsoft's vccorlib110 from its VCLibs framework. Goes past the Social Club page (Offline) to the main menu and into the game's opening. Tested briefly, offline. The Social Club page's text overlaps. |
+| ⚠️ | Sonic Dash (`SegaNetworksInc.56538047DFC80`) | 32-bit .NET app (Unity). Goes through its age question and menu into a run with the keyboard. Tested briefly; the age question came back at the next start. |
 | ✅ | Project Spark (`Microsoft.Dakota`) | Playable. |
 | ❌ | Toca Kitchen (`TocaBocaAB.TocaKitchen`, ARM) | A Unity game in C# with native ARM libraries: it runs as an ARM app, its C# on the ARM .NET Core runtime, all through the ARM JIT. It starts and plays its intro video (about 43 frames a second), then shows a white window and gets no further. Not playable. |
 | ⚠️ | Fruit Ninja (`HalfbrickStudiosPtyLtd.FruitNinja`, Windows 8, ARM) | Native ARM code through the ARM JIT, with Microsoft's ARM VCLibs 110 (downloaded in the first setup) and its C++/CX runtime loaded native. Reaches its main menu signed in to Xbox LIVE, and a round plays with the mouse (slicing fruit scores). Tested briefly, offline; touch, sound and the other modes are not tested yet. |
