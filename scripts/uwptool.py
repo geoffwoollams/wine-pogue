@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Helpers for the setup-prefix.sh and run-app.sh scripts.
+"""Helpers for Wine (the runner's share/wine/uwp/uwptool.py), Pogue and scripts/test-run.sh.
 
   uwptool.py verify PACKAGE_DIR           check every file against AppxBlockMap.xml (the package's SHA-256 list)
   uwptool.py vclibs SOURCE DEST           copy the VC++ UWP runtime (*_app.dll) from a VCLibs .appx or folder
@@ -37,13 +37,13 @@
                                            what Wine runs when an app is started straight from its folder (Lutris, Heroic):
                                            import redist/ frameworks, download missing public ones, describe the components
   uwptool.py appinfo-json PACKAGE_DIR      print the app's manifest details (names, version, images, family) as JSON
-  uwptool.py apps-json USER_DIR_NAME       turn list-apps.sh's lines on stdin into a JSON array (see list-apps.sh)
+  uwptool.py apps-json USER_DIR_NAME       turn the apps' lines on stdin into a JSON array (Pogue's list)
   uwptool.py family PACKAGE_DIR            print the package family name wine-pogue gives the app (its saves folder name)
   uwptool.py version PACKAGE_DIR           print the package version
   uwptool.py package-identity FILE         print the name and version of a package file (name<TAB>version)
   uwptool.py is-framework PATH             succeed if the package folder or file is a framework package, not an app
   uwptool.py unregister REG_FILE           print a REGEDIT4 file removing what a registry file made by "registry"
-                                           added for the app alone (its own WinRT classes, see remove-app.sh)
+                                           added for the app alone (its own WinRT classes, for removing it)
   uwptool.py list-dlc PACKAGE_DIR|STORE_ID [--json] [--market CC]
                                            list the app's add-ons (DLC) from the Microsoft Store's public catalogue: Store
                                            ID, in-app offer token, kind, price and title of every one, bundles with their
@@ -74,7 +74,7 @@ BLOCKMAP_NS = ("{http://schemas.microsoft.com/appx/2015/blockmap}", "{http://sch
 WINE_CLASSES = {
     # ours: GE-Proton's DataReader has CreateDataReader as a stub (Camera reads its photos with it)
     "wintypes.dll": ["Windows.Storage.Streams.DataReader"],
-    # ours (setup-prefix.sh): GE-Proton's windows.storage has CreateFromFile and CreateFromUri as stubs (Paint 3D), and
+    # ours (as the runner places them): GE-Proton's windows.storage has CreateFromFile and CreateFromUri as stubs (Paint 3D), and
     # its memory stream FlushAsync and GetInputStreamAt (Camera's photos)
     "uwp-storage.dll": ["Windows.Storage.Streams.RandomAccessStreamReference",
                         "Windows.Storage.Streams.InMemoryRandomAccessStream",
@@ -1604,7 +1604,7 @@ def registry(game_dir, app_dir, store=None):
     # The class is global, and apps built with the same library register the same one (Asphalt 7, Despicable Me and
     # Jetpack Joyride all carry Microsoft.Xbox.dll as {10EE0CAA-...}), so it is registered by its path in the package,
     # not in one app's folder: COM loads it with the DLL search, which finds each app's own copy next to its executable
-    # or in its folder (run-app.sh starts it there). A path naming one app's folder broke the others once that app was
+    # or in its folder (Pogue and the runners start it there). A path naming one app's folder broke the others once that app was
     # removed, or in a copy of the prefix without it.
     for proxy in re.findall(r"<ProxyStub\b(.*?)</ProxyStub>", manifest, re.S):
         clsid = re.search(r'ClassId="([^"]+)"', proxy)
@@ -2301,7 +2301,7 @@ def appinfo(package_dir):
 
 
 def apps_json(users_dir_name):
-    """Read the apps set up, one per line from list-apps.sh (name, prefix, package folder, version slot, app folder,
+    """Read the apps set up, one per line (name, prefix, package folder, version slot, app folder,
     launcher file, settings file), and print them as a JSON array with their manifest details, saves folder and versions."""
     import json
     versions_root = os.path.join(os.environ["UWP_VERSIONS"])

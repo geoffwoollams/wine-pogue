@@ -42,7 +42,7 @@ APPS_DIR_NAME="UWP"                                          # apps are linked i
 FRAMEWORKS="$DATA/frameworks"   # framework packages (VCLibs, .NET Native, WinUI ...), one copy for every app
 SOURCES="$DATA/apps"   # <package>.source: the package folder, its VCLibs package and its own prefix (empty: the shared one)
 PACKAGES="$DATA/packages"   # apps set up from .appx/.msix files, unpacked: one folder per package name
-VERSIONS="$DATA/versions"   # <package>/<version slot>/: versions kept apart (setup-prefix.sh --data-slot): source, data/
+VERSIONS="$DATA/versions"   # <package>/<version slot>/: versions kept apart (Pogue's version slots): source, data/
 APPLICATIONS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"   # where launchers go
 
 WINE_TAG="wine-12.0-rc2"                                     # the upstream tag the patches apply to
@@ -64,7 +64,7 @@ GECKO_SHA256_x86_64="fd88fc7e537d058d7a8abf0c1ebc90c574892a466de86706a26d254710a
 GECKO_SHA256_x86="2cfc8d5c948602e21eff8a78613e1826f2d033df9672cace87fed56e8310afb6"
 # DOS games: wine-pogue's own DOSBox-X (scripts/build-dosbox-x.sh), DOSBOX_X_ASSET, published in DOWNLOADS_REPO as
 # release DOSBOX_X_RELEASE (never as a wine-pogue release: it would become the repository's latest, which Pogue,
-# fetch-release.sh and the README's links take to be Wine). win16rt downloads it into ~/.local/share/wine-pogue/dosbox-x;
+# Pogue and the README's links take to be Wine). win16rt downloads it into ~/.local/share/wine-pogue/dosbox-x;
 # the build it knows is in its patch, and downloads.txt's dosbox-x line names the current one. A new build: raise
 # DOSBOX_X_RELEASE's -pogueN, build, publish it there, then change downloads.txt's line (players get it within a day).
 DOWNLOADS_REPO="geoffwoollams/wine-pogue-downloads"
@@ -115,9 +115,9 @@ WEB_PACKAGES="@babel/standalone@7.29.17@60d01d1fd6ee5cbb4dde9b27b9a3cc6c528d6f72
 core-js-bundle@3.51.0@58e1d3628b091c4cfac29f2d466838c65313c9d9e4498585fddafc41a65d9b58
 whatwg-fetch@3.6.20@a5c77df8df7e140794763c4558954d50f04b5ff7fa80b0a0eec6b95f15b021af
 abortcontroller-polyfill@1.7.8@c01bf67061e50dd968e578f3b63d11230e27fc727c89d64382819bd550380e2d"
-RELEASE_REPO="${UWP_RELEASE_REPO:-geoffwoollams/wine-pogue}"   # GitHub repository whose releases fetch-release.sh downloads
+RELEASE_REPO="${UWP_RELEASE_REPO:-geoffwoollams/wine-pogue}"   # GitHub repository whose releases Pogue downloads
 RELEASE_ASSET="wine-pogue-x86_64.tar.xz"
-OLD_RELEASE_ASSET="wine-uwp-x86_64.tar.xz"                   # its name before 12.0-rc1-pogue13: releases carry both for a while
+OLD_RELEASE_ASSET="wine-uwp-x86_64.tar.xz"                   # its name before 12.0-rc1-pogue13; neither is made since pogue15 (runners only)
 # the same Wine as runners for Lutris, Heroic and other launchers (make-runner.sh), three ways; each archive has one
 # folder, the name launchers list it under (wine-12.0-rc1-pogue13, wine-12.0-rc1-pogue13-gecko, wine-12.0-rc1-pogue13-64only)
 RUNNER_ASSET="wine-pogue-runner-x86_64.tar.xz"               # the normal one: 64-bit and 32-bit apps, no Wine Gecko
@@ -239,20 +239,20 @@ find_components32() {
     echo "$ge/files/lib/wine/vkd3d-proton/i386-windows $ge/files/lib/wine/i386-windows"
 }
 
-# The prefix an app was set up in: the one recorded for it with setup-prefix.sh --prefix, or the shared one.
+# The prefix an app was set up in: the one recorded for it by Pogue (its own prefix), or the shared one.
 app_prefix() {
     local p=""
     [ -f "$SOURCES/$1.source" ] && p="$(sed -n 3p "$SOURCES/$1.source")"
     echo "${p:-$PREFIX}"
 }
 
-# The version slot an app was set up in (setup-prefix.sh --data-slot), or nothing.
+# The version slot an app was set up in (Pogue's version slots), or nothing.
 app_slot() {
     [ -f "$SOURCES/$1.source" ] && sed -n 4p "$SOURCES/$1.source"
     return 0
 }
 
-# The per-user settings file run-app.sh reads for an app: one per version slot when it has them.
+# The per-user settings file Pogue and scripts/test-run.sh read for an app: one per version slot when it has them.
 app_settings_file() {
     local slot
     slot="$(app_slot "$1")"

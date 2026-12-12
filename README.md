@@ -92,7 +92,7 @@ See [Windows 10 Mobile apps](#windows-10-mobile-apps).
 
 ### Windows Phone 7 and 8.0 apps (`.xap`)
 
-A `.xap` (or its unpacked folder) installs like any package, in Pogue or with `scripts/run-app.sh`: wine-pogue writes it an `AppxManifest.xml` from its `WMAppManifest.xml`. Only native Windows Phone 8.0 games (written in C++, run by the ARM JIT) get as far as starting; Silverlight and XNA apps (C#) are refused at install for now, as their runtime isn't written yet.
+A `.xap` (or its unpacked folder) installs like any package in Pogue, or starts from its unpacked folder with a runner: wine-pogue writes it an `AppxManifest.xml` from its `WMAppManifest.xml`. Only native Windows Phone 8.0 games (written in C++, run by the ARM JIT) get as far as starting; Silverlight and XNA apps (C#) are refused at install for now, as their runtime isn't written yet.
 
 | Status | App | Notes |
 |---|---|---|
@@ -179,7 +179,13 @@ WINEPREFIX=~/Games/prefixes/my-game ~/path/to/wine-<version>/bin/wine /path/to/G
 
 Notes:
 
-- Apps must be unpacked folders. A packed `.appx`/`.msix` (or bundle) is a zip file: unpack it with Pogue or `unzip` (then use the folder with `AppxManifest.xml`). Encrypted Store downloads (`.eappx`, `.emsix`) can't be used, and you need to own the app: it is treated as licensed because Wine has no Store client to ask.
+- Apps must be unpacked folders. A packed `.appx`/`.msix` (or bundle) is a zip file: unpack it with Pogue, or with the runner's own helper, which picks the right package out of a bundle, keeps the real file names and prints the folder to use:
+
+  ```bash
+  python3 ~/path/to/wine-<version>/share/wine/uwp/uwptool.py extract-package Game.msixbundle ~/Games/UWP
+  ```
+
+  Encrypted Store downloads (`.eappx`, `.emsix`) can't be used, and you need to own the app: it is treated as licensed because Wine has no Store client to ask.
 - The [requirements](#requirements) are the same as for Pogue: Vulkan and `python3`.
 - **Framework packages** an app depends on (`Microsoft.VCLibs`, .NET Native, WinUI) are not in the archive. Wine looks for them in `~/.local/share/wine-pogue/frameworks` (shared with Pogue, so frameworks imported there once are ready) and the prefix's `C:\Program Files\WindowsApps`. The first time one is missing, Wine takes it from the game's `redist` folder or downloads Microsoft's public copy into that folder (with `python3`); the launcher's log says so. `mrt100.dll`, the system part of .NET Native that Windows keeps in `System32`, is built into wine-pogue's Wine.
 - The first time an app starts (and after it is updated), Wine also links any file names a plain `unzip` left percent-encoded (`edit%400.5x.png`) under their real names, and checks the app's executables and DLLs against the package's own list (`AppxBlockMap.xml`): ones changed or added after install are named in the launcher's log. The VC++ runtime always comes from the `Microsoft.VCLibs` framework, as with Pogue, so a replaced `vcruntime140_app.dll` in the game's folder isn't used.
