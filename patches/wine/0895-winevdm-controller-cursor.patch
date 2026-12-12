@@ -7,7 +7,15 @@ clicks go through, until the real mouse moves, the program goes to the back or t
 diff --git a/programs/winevdm/winevdm.c b/programs/winevdm/winevdm.c
 --- a/programs/winevdm/winevdm.c
 +++ b/programs/winevdm/winevdm.c
-@@ -1123,6 +1123,129 @@
+@@ -29,6 +29,7 @@
+ #include "windef.h"
+ #include "winbase.h"
+ #include "wine/winbase16.h"
++#include "wingdi.h"
+ #include "winuser.h"
+ #include "wincon.h"
+ #include "xinput.h"
+@@ -1123,6 +1124,281 @@
      *mouse_y -= (y < 0 ? -1 : 1) * ty * ty * 12;
  }
  
@@ -18,8 +26,139 @@ diff --git a/programs/winevdm/winevdm.c b/programs/winevdm/winevdm.c
 +#define PAD_CURSOR_TIMEOUT 8000
 +
 +static HWND pad_cursor_window;
-+static HCURSOR pad_cursor_shape;
++static DWORD *pad_cursor_bits;   /* the cursor's pixels, 0xAARRGGBB premultiplied, or NULL: Windows' arrow */
++static int pad_cursor_cx, pad_cursor_cy;
 +static POINT pad_cursor_hotspot, pad_cursor_pos;
++
++/* reads a whole Unix file (at most 8 MB); HeapFree the result */
++static char *read_unix_file( const char *path, DWORD *size )
++{
++    char name[MAX_PATH + 16];
++    HANDLE file;
++    char *data = NULL;
++    DWORD len, read;
++
++    if (strlen( path ) >= MAX_PATH) return NULL;
++    sprintf( name, "\\\\?\\unix%s", path );
++    file = CreateFileA( name, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, 0 );
++    if (file == INVALID_HANDLE_VALUE) return NULL;
++    len = GetFileSize( file, NULL );
++    if (len && len <= 8 << 20 && (data = HeapAlloc( GetProcessHeap(), 0, len + 1 )) &&
++        ReadFile( file, data, len, &read, NULL ) && read == len)
++    {
++        data[len] = 0;
++        *size = len;
++    }
++    else if (data)
++    {
++        HeapFree( GetProcessHeap(), 0, data );
++        data = NULL;
++    }
++    CloseHandle( file );
++    return data;
++}
++
++/* the value of "key=" in a Unix settings file, as KDE and GTK write them */
++static BOOL read_setting( const char *path, const char *key, char *value, int size )
++{
++    DWORD len;
++    char *data = read_unix_file( path, &len ), *p, *end;
++    BOOL ret = FALSE;
++
++    if (!data) return FALSE;
++    for (p = data; p && *p; p = strchr( p, '\n' ) ? strchr( p, '\n' ) + 1 : NULL)
++    {
++        if (strncmp( p, key, strlen( key ) )) continue;
++        p += strlen( key );
++        for (end = p; *end && *end != '\n' && *end != '\r'; end++) ;
++        if (end > p && end - p < size)
++        {
++            memcpy( value, p, end - p );
++            value[end - p] = 0;
++            ret = TRUE;
++        }
++        break;
++    }
++    HeapFree( GetProcessHeap(), 0, data );
++    return ret;
++}
++
++/* the desktop's own arrow: left_ptr of its cursor theme (XCURSOR_THEME, KDE's or the default), at its size */
++static void load_theme_cursor(void)
++{
++    char theme[128] = "", size_text[16] = "", home[MAX_PATH] = "", path[MAX_PATH * 2];
++    const char *dirs[] = { "%s/.local/share/icons/%s/cursors/left_ptr", "%s/.icons/%s/cursors/left_ptr",
++                           "%s/usr/share/icons/%s/cursors/left_ptr" };
++    const char *themes[3];
++    DWORD len = 0, toc, i, best = 0, best_diff = ~0u;
++    int want, t, d;
++    char *data = NULL;
++    const DWORD *u;
++
++    /* Wine gives the Unix home as WINEHOMEDIR, \??\unix/home/... */
++    if (GetEnvironmentVariableA( "WINEHOMEDIR", path, sizeof(path) ) && strstr( path, "unix/" ) &&
++        strlen( strstr( path, "unix/" ) + 4 ) < sizeof(home))
++        strcpy( home, strstr( path, "unix/" ) + 4 );
++    else GetEnvironmentVariableA( "HOME", home, sizeof(home) );
++    if (!GetEnvironmentVariableA( "XCURSOR_THEME", theme, sizeof(theme) ))
++    {
++        sprintf( path, "%s/.config/kcminputrc", home );
++        if (!read_setting( path, "cursorTheme=", theme, sizeof(theme) ))
++        {
++            sprintf( path, "%s/.icons/default/index.theme", home );
++            read_setting( path, "Inherits=", theme, sizeof(theme) );
++        }
++    }
++    if (!GetEnvironmentVariableA( "XCURSOR_SIZE", size_text, sizeof(size_text) ))
++    {
++        sprintf( path, "%s/.config/kcminputrc", home );
++        read_setting( path, "cursorSize=", size_text, sizeof(size_text) );
++    }
++    want = atoi( size_text );
++    if (want < 8 || want > 256) want = 24;
++    themes[0] = theme; themes[1] = "default"; themes[2] = "Adwaita";
++    for (t = 0; t < 3 && !data; t++)
++    {
++        if (!themes[t][0] || strchr( themes[t], '/' )) continue;
++        for (d = 0; d < 3 && !data; d++)
++        {
++            snprintf( path, sizeof(path), dirs[d], d == 2 ? "" : home, themes[t] );
++            data = read_unix_file( path, &len );
++        }
++    }
++    if (!data) return;
++    u = (const DWORD *)data;
++    /* Xcursor: "Xcur", header size, version, entries; each entry type, size, position */
++    if (len < 16 || memcmp( data, "Xcur", 4 ) || (toc = u[3]) > 1024 || 16 + toc * 12 > len) goto done;
++    for (i = 0; i < toc; i++)
++    {
++        DWORD type = u[4 + i * 3], nominal = u[5 + i * 3];
++        DWORD diff = nominal > (DWORD)want ? nominal - want : want - nominal;
++
++        if (type == 0xfffd0002 && diff < best_diff)
++        {
++            best_diff = diff;
++            best = u[6 + i * 3];
++        }
++    }
++    if (best_diff != ~0u && best + 36 <= len)
++    {
++        const DWORD *img = (const DWORD *)(data + best);
++        DWORD cx = img[4], cy = img[5];
++
++        if (cx && cy && cx <= 256 && cy <= 256 && best + 36 + cx * cy * 4 <= len &&
++            (pad_cursor_bits = HeapAlloc( GetProcessHeap(), 0, cx * cy * 4 )))
++        {
++            memcpy( pad_cursor_bits, img + 9, cx * cy * 4 );
++            pad_cursor_cx = cx;
++            pad_cursor_cy = cy;
++            pad_cursor_hotspot.x = img[6];
++            pad_cursor_hotspot.y = img[7];
++        }
++    }
++done:
++    HeapFree( GetProcessHeap(), 0, data );
++}
 +
 +static LRESULT CALLBACK pad_cursor_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
 +{
@@ -27,59 +166,89 @@ diff --git a/programs/winevdm/winevdm.c b/programs/winevdm/winevdm.c
 +    {
 +        PAINTSTRUCT ps;
 +        HDC hdc = BeginPaint( hwnd, &ps );
-+        RECT rect;
-+        HBRUSH brush = CreateSolidBrush( RGB(255, 0, 255) );
 +
-+        GetClientRect( hwnd, &rect );
-+        FillRect( hdc, &rect, brush );
-+        DeleteObject( brush );
-+        if (pad_cursor_shape) DrawIconEx( hdc, 0, 0, pad_cursor_shape, 0, 0, 0, NULL, DI_NORMAL | DI_DEFAULTSIZE );
++        if (pad_cursor_bits)
++        {
++            BITMAPINFO bmi = { { sizeof(bmi.bmiHeader), pad_cursor_cx, -pad_cursor_cy, 1, 32, BI_RGB } };
++            SetDIBitsToDevice( hdc, 0, 0, pad_cursor_cx, pad_cursor_cy, 0, 0, 0, pad_cursor_cy, pad_cursor_bits,
++                               &bmi, DIB_RGB_COLORS );
++        }
++        else DrawIconEx( hdc, 0, 0, LoadCursorW( NULL, (const WCHAR *)IDC_ARROW ), 0, 0, 0, NULL,
++                         DI_NORMAL | DI_DEFAULTSIZE );
 +        EndPaint( hwnd, &ps );
 +        return 0;
 +    }
++    if (msg == WM_ERASEBKGND) return 1;
 +    if (msg == WM_NCHITTEST) return HTTRANSPARENT;
 +    if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
 +    return DefWindowProcW( hwnd, msg, wparam, lparam );
 +}
 +
-+/* the window is cut to the cursor's own pixels (drawn on magenta, then every other pixel kept): no colour key or
-+ * alpha needed from the desktop */
++/* the window is cut to the cursor's own pixels (its opaque half), so no colour key or alpha is needed from the
++ * desktop or gamescope */
 +static void pad_cursor_set_shape(void)
 +{
-+    int cx = GetSystemMetrics( SM_CXCURSOR ), cy = GetSystemMetrics( SM_CYCURSOR ), x, y, start;
-+    BITMAPINFO bmi = { { sizeof(bmi.bmiHeader), cx, -cy, 1, 32, BI_RGB } };
-+    HDC hdc = CreateCompatibleDC( NULL );
 +    HRGN rgn = CreateRectRgn( 0, 0, 0, 0 );
-+    DWORD *bits;
-+    HBITMAP dib = CreateDIBSection( hdc, &bmi, DIB_RGB_COLORS, (void **)&bits, NULL, 0 );
++    int x, y, start;
 +
-+    if (!dib || !hdc)
++    if (!pad_cursor_bits)  /* Windows' arrow: drawn on magenta, every other pixel kept */
 +    {
-+        if (dib) DeleteObject( dib );
-+        if (hdc) DeleteDC( hdc );
-+        DeleteObject( rgn );
-+        return;
++        BITMAPINFO bmi = { { sizeof(bmi.bmiHeader), 32, -32, 1, 32, BI_RGB } };
++        HDC hdc = CreateCompatibleDC( NULL );
++        DWORD *bits;
++        HBITMAP dib = CreateDIBSection( hdc, &bmi, DIB_RGB_COLORS, (void **)&bits, NULL, 0 );
++
++        if (!dib) { DeleteDC( hdc ); DeleteObject( rgn ); return; }
++        SelectObject( hdc, dib );
++        for (x = 0; x < 32 * 32; x++) bits[x] = 0xff00ff;
++        DrawIconEx( hdc, 0, 0, LoadCursorW( NULL, (const WCHAR *)IDC_ARROW ), 32, 32, 0, NULL, DI_NORMAL );
++        GdiFlush();
++        for (x = 0; x < 32 * 32; x++) bits[x] = (bits[x] & 0xffffff) == 0xff00ff ? 0 : 0xff000000;
++        pad_cursor_bits = HeapAlloc( GetProcessHeap(), 0, 32 * 32 * 4 );
++        if (pad_cursor_bits) memcpy( pad_cursor_bits, bits, 32 * 32 * 4 );
++        DeleteDC( hdc );
++        DeleteObject( dib );
++        if (!pad_cursor_bits) { DeleteObject( rgn ); return; }
++        pad_cursor_cx = pad_cursor_cy = 32;
++        pad_cursor_hotspot.x = pad_cursor_hotspot.y = 0;
 +    }
-+    SelectObject( hdc, dib );
-+    for (x = 0; x < cx * cy; x++) bits[x] = 0xff00ff;
-+    if (pad_cursor_shape) DrawIconEx( hdc, 0, 0, pad_cursor_shape, cx, cy, 0, NULL, DI_NORMAL );
-+    GdiFlush();
-+    for (y = 0; y < cy; y++)
++    for (y = 0; y < pad_cursor_cy; y++)
 +    {
-+        for (x = 0; x < cx; x++)
++        for (x = 0; x < pad_cursor_cx; x++)
 +        {
 +            HRGN run;
 +
-+            if ((bits[y * cx + x] & 0xffffff) == 0xff00ff) continue;
-+            for (start = x; x < cx && (bits[y * cx + x] & 0xffffff) != 0xff00ff; x++) ;
++            if ((pad_cursor_bits[y * pad_cursor_cx + x] >> 24) < 0x80) continue;
++            for (start = x; x < pad_cursor_cx && (pad_cursor_bits[y * pad_cursor_cx + x] >> 24) >= 0x80; x++) ;
 +            run = CreateRectRgn( start, y, x, y + 1 );
 +            CombineRgn( rgn, rgn, run, RGN_OR );
 +            DeleteObject( run );
 +        }
 +    }
-+    DeleteDC( hdc );
-+    DeleteObject( dib );
 +    SetWindowRgn( pad_cursor_window, rgn, TRUE );  /* the window owns the region now */
++}
++
++/* the theme's cursor with its own transparency (UpdateLayeredWindow): gamescope ignores window shapes */
++static void pad_cursor_update_alpha(void)
++{
++    BITMAPINFO bmi = { { sizeof(bmi.bmiHeader), pad_cursor_cx, -pad_cursor_cy, 1, 32, BI_RGB } };
++    BLENDFUNCTION blend = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
++    SIZE size = { pad_cursor_cx, pad_cursor_cy };
++    POINT origin = { 0, 0 };
++    HDC hdc = CreateCompatibleDC( NULL );
++    void *bits;
++    HBITMAP dib = CreateDIBSection( hdc, &bmi, DIB_RGB_COLORS, &bits, NULL, 0 );
++
++    if (dib)
++    {
++        HGDIOBJ old = SelectObject( hdc, dib );
++
++        memcpy( bits, pad_cursor_bits, pad_cursor_cx * pad_cursor_cy * 4 );
++        UpdateLayeredWindow( pad_cursor_window, NULL, NULL, &size, hdc, &origin, 0, &blend, ULW_ALPHA );
++        SelectObject( hdc, old );
++        DeleteObject( dib );
++    }
++    DeleteDC( hdc );
 +}
 +
 +static void pad_cursor_hide(void)
@@ -89,46 +258,37 @@ diff --git a/programs/winevdm/winevdm.c b/programs/winevdm/winevdm.c
 +                      SWP_NOACTIVATE );
 +}
 +
-+/* shows our cursor where the pointer is now, in the shape the program gave it */
++/* shows our cursor where the pointer is now, above every other window (the slide-down title bar too) */
 +static void pad_cursor_show(void)
 +{
-+    CURSORINFO info = { sizeof(info) };
 +    POINT pos;
 +
 +    if (!pad_cursor_window)
 +    {
 +        WNDCLASSW cls = { 0 };
++        BOOL theme;
 +
++        load_theme_cursor();
++        theme = pad_cursor_bits != NULL;
 +        cls.lpfnWndProc = pad_cursor_proc;
 +        cls.hInstance = GetModuleHandleW( NULL );
 +        cls.lpszClassName = L"WinePadCursor";
 +        RegisterClassW( &cls );
 +        pad_cursor_window = CreateWindowExW( WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW |
 +                                             WS_EX_NOACTIVATE, L"WinePadCursor", L"", WS_POPUP, 0, 0,
-+                                             GetSystemMetrics( SM_CXCURSOR ), GetSystemMetrics( SM_CYCURSOR ),
++                                             theme ? pad_cursor_cx : 32, theme ? pad_cursor_cy : 32,
 +                                             NULL, NULL, cls.hInstance, NULL );
 +        if (!pad_cursor_window) return;
-+        SetLayeredWindowAttributes( pad_cursor_window, 0, 255, LWA_ALPHA );
++        if (!theme) SetLayeredWindowAttributes( pad_cursor_window, 0, 255, LWA_ALPHA );
++        if (!theme)
++        {
++            pad_cursor_set_shape();  /* makes the arrow's pixels, then paints it with DrawIconEx */
++            HeapFree( GetProcessHeap(), 0, pad_cursor_bits );
++            pad_cursor_bits = NULL;
++        }
++        else pad_cursor_update_alpha();  /* its own transparency; a cut-out shape would crop it */
 +    }
 +    if (!GetCursorPos( &pos )) return;
-+    if (GetCursorInfo( &info ) && !(info.flags & CURSOR_SHOWING)) info.hCursor = NULL;
-+    else if (!info.hCursor) info.hCursor = LoadCursorW( NULL, (const WCHAR *)IDC_ARROW );
-+    if (info.hCursor != pad_cursor_shape)
-+    {
-+        ICONINFO icon;
-+
-+        pad_cursor_shape = info.hCursor;
-+        pad_cursor_hotspot.x = pad_cursor_hotspot.y = 0;
-+        if (pad_cursor_shape && GetIconInfo( pad_cursor_shape, &icon ))
-+        {
-+            pad_cursor_hotspot.x = icon.xHotspot;
-+            pad_cursor_hotspot.y = icon.yHotspot;
-+            if (icon.hbmMask) DeleteObject( icon.hbmMask );
-+            if (icon.hbmColor) DeleteObject( icon.hbmColor );
-+        }
-+        pad_cursor_set_shape();
-+        InvalidateRect( pad_cursor_window, NULL, TRUE );
-+    }
 +    pad_cursor_pos = pos;
 +    SetWindowPos( pad_cursor_window, HWND_TOPMOST, pos.x - pad_cursor_hotspot.x, pos.y - pad_cursor_hotspot.y, 0, 0,
 +                  SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW );
@@ -137,22 +297,41 @@ diff --git a/programs/winevdm/winevdm.c b/programs/winevdm/winevdm.c
  static DWORD WINAPI controller_thread( void *arg )
  {
      static const DWORD mouse_down[3] = { MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_MIDDLEDOWN };
-@@ -1133,6 +1256,7 @@
+@@ -1133,10 +1409,17 @@
      DWORD next_repeat[256] = { 0 };
      float mouse_x = 0, mouse_y = 0;
      struct pad_map map;
 +    DWORD stick_moved = 0;
++    char cursor_setting[4] = "";
++    BOOL draw_cursor, warp_cursor;
  
      if (xinput) pXInputGetState = (void *)GetProcAddress( xinput, "XInputGetState" );
      if (!pXInputGetState) return 0;
-@@ -1220,8 +1344,28 @@
+     get_pad_map( &map, FALSE );
++    /* WINE_PAD_CURSOR=0: no cursor of our own */
++    GetEnvironmentVariableA( "WINE_PAD_CURSOR", cursor_setting, sizeof(cursor_setting) );
++    draw_cursor = cursor_setting[0] != '0' && cursor_setting[0] != 'w';
++    warp_cursor = cursor_setting[0] == 'w';  /* WINE_PAD_CURSOR=warp: move the real cursor instead */
+ 
+     for (;;)
+     {
+@@ -1220,8 +1503,37 @@
                  send_mouse( MOUSEEVENTF_MOVE, dx, dy );
                  mouse_x -= dx;
                  mouse_y -= dy;
-+                pad_cursor_show();
++                if (draw_cursor) pad_cursor_show();
++                if (warp_cursor)
++                {
++                    POINT pos;
++
++                    /* moves the desktop's (or gamescope's) own cursor too: an X pointer warp */
++                    if (GetCursorPos( &pos )) SetCursorPos( pos.x, pos.y );
++                }
 +                stick_moved = now;
-             }
-         }
++            }
++        }
++        if (stick_moved && pad_cursor_window && GetWindow( pad_cursor_window, GW_HWNDPREV ))
++            SetWindowPos( pad_cursor_window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE );
 +        if (stick_moved)
 +        {
 +            POINT pos;
@@ -163,8 +342,8 @@ diff --git a/programs/winevdm/winevdm.c b/programs/winevdm/winevdm.c
 +            {
 +                pad_cursor_hide();
 +                stick_moved = 0;
-+            }
-+        }
+             }
+         }
 +        if (pad_cursor_window)
 +        {
 +            MSG msg;
