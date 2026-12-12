@@ -3,7 +3,7 @@
 # set up as for a player's app: uwptool.py install-clr puts the .NET Core runtime (x64 and x86) and the WinRT metadata
 # in it. The XAML app runs in a headless gamescope (Xvfb when there is no gamescope). Each app runs as 64-bit and as
 # 32-bit (*32.exe: Any CPU preferring 32-bit), then once more as a Windows 8.1 and a Windows Phone 8.1 app package set
-# up by setup-prefix.sh.
+# started straight from its package folder by scripts/test-run.sh, with the build as a runner.
 # Removes its folder afterwards unless given: tests/clr/run.sh [folder]
 # Exit status 0 means every check passed.
 set -uo pipefail
@@ -47,7 +47,7 @@ done
 # the Phone app as a Windows Phone 8.1 app; tests/clr/packagemobile: as a Windows 10 Mobile app; tests/clr/packagearm:
 # built for ARM, as a Windows Phone 8.1 .appx for ARM phones; tests/clr/packagemobile10: a Windows 10 Mobile XAML app
 # with the status bar and the hardware buttons; all in phone mode)
-# set up with setup-prefix.sh and started with run-app.sh, in a data folder of their own (their own prefix, store and
+# started with scripts/test-run.sh (the build as a runner, nothing set up first), in a data folder of their own (their own prefix, store and
 # logs; nothing of the player's is touched)
 export UWP_DATA_DIR="$TMP/data"
 mkdir -p "$UWP_DATA_DIR/frameworks" && cp -rl "$BUILD/clr/store/clr" "$UWP_DATA_DIR/frameworks/" 2>/dev/null   # no download again
@@ -55,24 +55,20 @@ for pkg in package81:WinePogue.ClrTest81:xamlapp32.exe packagephone:WinePogue.Cl
            packagemobile:WinePogue.ClrTestMobile:phoneapp32.exe packagearm:WinePogue.ClrTestArm:phoneapparm.exe \
            packagemobile10:WinePogue.ClrTestMobile10:mobileapp32.exe; do
     IFS=: read -r t name exe <<< "$pkg"
-    info "$t (setup-prefix.sh and run-app.sh)"
+    info "$t (test-run.sh)"
     PKG="$TMP/$t" && mkdir -p "$PKG"
     cp "$REPO/tests/clr/$t/AppxManifest.xml" "$BUILD/tests/clr/$exe" "$PKG/"
     python3 -I -c 'import base64,sys; open(sys.argv[1],"wb").write(base64.b64decode(
 "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="))' "$PKG/Logo.png"
-    # packagearm: an ARM .appx file, unpacked by setup-prefix.sh as a player's would be
+    # packagearm: an ARM .appx file, unpacked by test-run.sh as a player's would be
     if [ $t = packagearm ]; then
         (cd "$PKG" && python3 -I -c 'import sys, zipfile; z = zipfile.ZipFile(sys.argv[1], "w")
 for f in sys.argv[2:]: z.write(f)' "$TMP/$t.appx" AppxManifest.xml "$exe" Logo.png) && PKG="$TMP/$t.appx"
     fi
-    if "$REPO/scripts/setup-prefix.sh" "$PKG" --no-shortcut > "$BUILD/clr/$t-setup.out" 2>&1; then
-        "${HEADLESS[@]}" timeout 60 "$REPO/scripts/run-app.sh" "$name" 40 > "$BUILD/clr/$t.out" 2>&1
-        log="$(ls -t "$UWP_DATA_DIR"/logs/run-"$name"-*.log 2>/dev/null | head -1)"
-        grep -E "^(ok|FAIL|runtime) |checks" "$log" 2>/dev/null | sed 's/^/  /'
-        grep -q "^all checks passed" "$log" 2>/dev/null || { RC=1; info "$t FAILED (log in ${log:-$BUILD/clr/$t.out})"; }
-    else
-        RC=1; info "$t: setup-prefix.sh FAILED (output in $BUILD/clr/$t-setup.out)"
-    fi
+    WINEPREFIX="$UWP_DATA_DIR/prefix" "${HEADLESS[@]}" timeout 120 "$REPO/scripts/test-run.sh" "$PKG" 40 > "$BUILD/clr/$t.out" 2>&1
+    log="$(ls -t "$UWP_DATA_DIR"/logs/run-"$name"-*.log 2>/dev/null | head -1)"
+    grep -E "^(ok|FAIL|runtime) |checks" "$log" 2>/dev/null | sed 's/^/  /'
+    grep -q "^all checks passed" "$log" 2>/dev/null || { RC=1; info "$t FAILED (log in ${log:-$BUILD/clr/$t.out})"; }
 done
 unset UWP_DATA_DIR
 

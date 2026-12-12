@@ -124,7 +124,9 @@ Lutris: unpack this folder into ~/.local/share/lutris/runners/wine/ and choose "
 Wine version. Heroic: unpack it into ~/.config/heroic/tools/wine/ (Flatpak:
 ~/.var/app/com.heroicgameslauncher.hgl/config/heroic/tools/wine/) and choose it as the game's Wine version.
 The game's executable is the one in the unpacked app package (the folder with AppxManifest.xml), for example
-GearGame/Binaries/UWP64/GearGame.exe. Leave the launcher's DXVK and VKD3D options as they are: this Wine uses its own
+GearGame/Binaries/UWP64/GearGame.exe. A packed .appx/.msix or bundle is unpacked with
+  python3 share/wine/uwp/uwptool.py extract-package Game.msixbundle ~/Games/UWP
+which prints the folder to use. Leave the launcher's DXVK and VKD3D options as they are: this Wine uses its own
 for UWP apps (theirs can't draw into a UWP window).
 
 Frameworks (Microsoft.VCLibs, .NET Native, WinUI) are not included: Wine looks for them in

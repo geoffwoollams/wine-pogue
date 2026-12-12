@@ -4,7 +4,7 @@
 // tell a phone from a PC, and uses the phone's own APIs (battery, vibration, the accelerometer, the visible bounds
 // under the status bar, full-screen mode, the phone's orientation).
 // Built by tests/clr/build.sh; packaged by tests/clr/packagemobile10 (an x86 package for the Windows.Mobile device
-// family only), set up and started by tests/clr/run.sh (setup-prefix.sh, run-app.sh) and tests/clr/pogue-mobile.sh
+// family only), set up and started by tests/clr/run.sh (scripts/test-run.sh) and tests/clr/pogue-mobile.sh
 // (through Pogue). Prints one line per check; "all checks passed" and exit status 0 when every check passed.
 using System;
 using System.Runtime.InteropServices;
