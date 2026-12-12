@@ -23,6 +23,8 @@ It offers to add itself to your applications menu under Games, then downloads wi
 - Set **per-game options** (the runner, window or full screen, the options below), and see each game's **logs**.
 - Make **menu launchers and Steam shortcuts**, set your **Xbox Live player** (gamertag, gamer picture, parental controls), and **export a game** as a standalone folder.
 
+## What wine-pogue adds to Wine
+
 UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplication`, get a `CoreWindow`, and read their identity, storage, licence and sign-in from WinRT classes that Wine 12.0 mostly lacks. This project adds the missing pieces, without touching the app's files:
 
 - a `CoreApplication`/`CoreWindow` host (window with the app's own icon, fullscreen, lifecycle, keyboard, and mouse input including pointer events, raw mouse motion for mouse look and a hideable cursor)
