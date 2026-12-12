@@ -86,7 +86,7 @@ UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplica
 | | App | Status |
 |---|---|---|
 | ⚠️ | Candy Crush Saga (`king.com.CandyCrushSaga`, Windows Phone 8.1, ARM) | Native ARM code (OpenGL ES through ANGLE) run by the ARM JIT: reaches its title screen in about 20 seconds, then the saga map and level 1 play with the mouse (about 57 frames a second on the title screen and in level 1); offline, Facebook Connect says there is no connection. |
-| ⚠️ | Riptide GP2 (`VectorUnit.RiptideGP2`, Windows Phone 8.1, ARM) | Native ARM code (Direct3D 11, FMOD sound) run by the ARM JIT: the title screen (in about 30 seconds), menus and a career race work with the mouse, and races now run at about 45 to 60 frames a second (measured on the attract-mode race; steering during a race not yet checked). |
+| ⚠️ | Riptide GP2 (`VectorUnit.RiptideGP2`, Windows Phone 8.1, ARM) | Native ARM code (Direct3D 11, FMOD sound) run by the ARM JIT: the title screen (in about 30 seconds), menus and a career race work with the mouse, and races run smoothly, at about 45 to 60 frames a second. With a DualSense plugged in by USB the game used to crash at start (its sound engine can't mix for the controller's 4-channel speaker); it now gets stereo and starts. Tilt steering comes from a controller's motion sensor, else its left stick or the arrow keys; not yet checked with a real controller in a race. |
 
 See [Windows 10 Mobile apps](#windows-10-mobile-apps).
 
