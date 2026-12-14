@@ -1,0 +1,354 @@
+Subject: user32, twinapi.appcore: InjectTouchInput; the wheel and triggers pinch in phone apps
+
+InjectTouchInput was missing: touch contacts a program makes now reach windows as a touch screen's fingers do
+(through wineserver's touch path, the first one also moving the mouse as on Windows).
+
+A phone has no mouse wheel, so phone apps zoom with two fingers. In phone mode (WINE_WHEEL_PINCH=1: every Store app,
+=0: none), a turn of the wheel that the app has no use for puts two fingers on the screen around the mouse pointer.
+"No use" means no CoreWindow PointerWheelChanged handler, and nothing in its XAML handled the wheel or scrolled. The
+fingers spread as the wheel turns up (zoom in) and come together as it turns down (zoom out), a few pixels a frame so
+the app sees them move, and lift once the wheel rests; at the window's edge, or when too close together, they lift and
+touch again. A controller's right trigger spreads them and its left trigger brings them together, around the middle
+of the window, faster the further they are pulled; the right trigger stays the camera button for apps listening to
+it. Since the fingers are real touch input, Direct3D, XAML, Silverlight and XNA apps all see them. The mouse pointer
+goes back where it was afterwards.
+diff --git a/dlls/twinapi.appcore/core_input_gen.c b/dlls/twinapi.appcore/core_input_gen.c
+--- a/dlls/twinapi.appcore/core_input_gen.c
++++ b/dlls/twinapi.appcore/core_input_gen.c
+@@ -1,4 +1,5 @@
+ /* CoreWindow keyboard/pointer events. */
++#include <math.h>
+ #include "private.h"
+ #include "windows.ui.core.h"
+ #include "xinput.h"
+@@ -1923,12 +1924,202 @@
+     }
+ }
+ 
++/* ---- the mouse wheel and a controller's triggers as two fingers ----
++ * A phone has no wheel, so its apps zoom with two fingers: in phone mode (WINE_WHEEL_PINCH=1: every app; =0: none)
++ * a wheel the app has no use for (no PointerWheelChanged handler, nothing in its XAML scrolled) puts two fingers on
++ * the screen around the mouse pointer, spreading them apart as the wheel turns up (zoom in) and bringing them
++ * together as it turns down (zoom out); they lift once the wheel rests. A controller's right trigger spreads them
++ * and its left trigger brings them together, around the middle of the window, faster the further they are pulled
++ * (the right trigger stays the camera button for an app listening to it). The fingers are real touch input
++ * (InjectTouchInput), so every kind of app sees them: Direct3D games, XAML, Silverlight and XNA. The mouse pointer,
++ * which the first finger moves as on Windows, goes back where it was. */
++#define PINCH_ID 0x7f00
++#define PINCH_NOTCH 1.15f       /* spread per wheel notch */
++#define PINCH_STEP 1.06f        /* the most the fingers move per frame, so the app sees them move */
++#define PINCH_REST 150          /* ms without a turn of the wheel before they lift */
++static SRWLOCK pinch_lock = SRWLOCK_INIT;
++static struct
++{
++    HWND hwnd;
++    HANDLE thread, event;
++    BOOL down, moved_cursor;
++    POINT centre, cursor;
++    float dist, pending;        /* the fingers' distance, and the spread still to make (1: none) */
++    DWORD last;
++} pinch = { .pending = 1.0f };
++
++static BOOL pinch_enabled(void)
++{
++    static int setting = -1;
++    WCHAR buffer[8];
++
++    if (setting < 0)
++    {
++        if (!GetEnvironmentVariableW( L"WINE_WHEEL_PINCH", buffer, ARRAY_SIZE(buffer) )) setting = 2;
++        else setting = buffer[0] != '0';
++    }
++    return setting == 1 || (setting == 2 && core_phone_mode());
++}
++
++static void pinch_inject( POINTER_FLAGS flags )
++{
++    POINTER_TOUCH_INFO contacts[2] = {{{ 0 }}};
++    float dx = pinch.dist * 0.4f, dy = pinch.dist * 0.3f;
++    int i;
++
++    for (i = 0; i < 2; i++)
++    {
++        contacts[i].pointerInfo.pointerType = PT_TOUCH;
++        contacts[i].pointerInfo.pointerId = PINCH_ID + i;
++        contacts[i].pointerInfo.pointerFlags = flags;
++        contacts[i].pointerInfo.ptPixelLocation.x = pinch.centre.x + (i ? dx : -dx);
++        contacts[i].pointerInfo.ptPixelLocation.y = pinch.centre.y + (i ? dy : -dy);
++    }
++    if (!InjectTouchInput( 2, contacts )) WARN( "InjectTouchInput failed, error %lu\n", GetLastError() );
++}
++
++/* the distances the fingers may be at: on the window, apart enough to be two fingers */
++static void pinch_limits( float *min_dist, float *max_dist )
++{
++    RECT rect;
++
++    GetWindowRect( pinch.hwnd, &rect );
++    *max_dist = 0.9f * min( (rect.right - rect.left) / 0.8f, (rect.bottom - rect.top) / 0.6f );
++    *min_dist = min( 40.0f, *max_dist / 2 );
++}
++
++static void pinch_lift(void)
++{
++    pinch_inject( POINTER_FLAG_UP );
++    pinch.down = FALSE;
++    if (pinch.moved_cursor) SetCursorPos( pinch.cursor.x, pinch.cursor.y );
++    TRACE( "fingers lifted\n" );
++}
++
++/* the right trigger spreads, the left brings together: the spread to make this frame */
++static float pinch_triggers(void)
++{
++    static DWORD (WINAPI *get_state)(DWORD, XINPUT_STATE *);
++    static BOOL loaded;
++    XINPUT_STATE state;
++    int i, pull = 0;
++
++    if (!loaded)
++    {
++        HMODULE module = LoadLibraryW( L"xinput1_4.dll" );
++        loaded = TRUE;
++        if (module) get_state = (void *)GetProcAddress( module, "XInputGetState" );
++    }
++    if (!get_state || GetForegroundWindow() != pinch.hwnd) return 1.0f;
++    for (i = 0; i < XUSER_MAX_COUNT; i++)
++    {
++        if (get_state( i, &state )) continue;
++        if (!phone_camera && state.Gamepad.bRightTrigger > XINPUT_GAMEPAD_TRIGGER_THRESHOLD) pull += state.Gamepad.bRightTrigger;
++        if (state.Gamepad.bLeftTrigger > XINPUT_GAMEPAD_TRIGGER_THRESHOLD) pull -= state.Gamepad.bLeftTrigger;
++    }
++    return 1.0f + 0.03f * max( -255, min( pull, 255 ) ) / 255.0f;
++}
++
++static DWORD WINAPI pinch_thread( void *arg )
++{
++    SetThreadDescription( GetCurrentThread(), L"wine_pinch" );
++    for (;;)
++    {
++        float trigger = pinch_triggers(), min_dist, max_dist, step;
++        DWORD now = GetTickCount();
++
++        AcquireSRWLockExclusive( &pinch_lock );
++        if (trigger != 1.0f)
++        {
++            RECT rect;
++
++            if (!pinch.down && pinch.pending == 1.0f)
++            {
++                GetWindowRect( pinch.hwnd, &rect );
++                pinch.centre.x = (rect.left + rect.right) / 2;
++                pinch.centre.y = (rect.top + rect.bottom) / 2;
++            }
++            pinch.pending *= trigger;
++            pinch.last = now;
++        }
++        pinch_limits( &min_dist, &max_dist );
++        if (fabsf( pinch.pending - 1.0f ) > 0.001f)
++        {
++            if (!pinch.down)
++            {
++                /* two fingers touch: close together to spread them, far apart to bring them together */
++                pinch.dist = pinch.pending > 1.0f ? min_dist * 2 : max_dist * 0.8f;
++                pinch.moved_cursor = GetCursorPos( &pinch.cursor );
++                pinch_inject( POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT );
++                pinch.down = TRUE;
++                TRACE( "fingers down around %s, %.0f apart\n", wine_dbgstr_point( &pinch.centre ), pinch.dist );
++            }
++            else
++            {
++                step = max( 1.0f / PINCH_STEP, min( pinch.pending, PINCH_STEP ) );
++                if (pinch.dist * step > max_dist || pinch.dist * step < min_dist)
++                    pinch_lift();   /* as far as they go: they lift and touch again */
++                else
++                {
++                    pinch.dist *= step;
++                    pinch.pending /= step;
++                    pinch_inject( POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT );
++                }
++            }
++        }
++        else
++        {
++            pinch.pending = 1.0f;
++            if (pinch.down && now - pinch.last > PINCH_REST) pinch_lift();
++        }
++        ReleaseSRWLockExclusive( &pinch_lock );
++        Sleep( 16 );
++    }
++    return 0;
++}
++
++static void pinch_start( HWND hwnd )
++{
++    if (pinch.thread || !pinch_enabled()) return;
++    pinch.hwnd = hwnd;
++    if (!(pinch.thread = CreateThread( NULL, 0, pinch_thread, NULL, 0, NULL ))) return;
++    TRACE( "wheel and triggers pinch in window %p\n", hwnd );
++}
++
++/* a turn of the wheel the app has no use for: the fingers spread or come together around the pointer */
++static BOOL core_wheel_pinch( HWND hwnd, WPARAM wparam, LPARAM lparam )
++{
++    float notches = (short)HIWORD(wparam) / (float)WHEEL_DELTA;
++    UINT_PTR xaml = (UINT_PTR)GetPropW( hwnd, L"__wine_xaml_wheel" );
++    IUnknown **list;
++    UINT32 count;
++
++    if (!pinch.thread || xaml == 1) return FALSE;
++    if (!xaml && (count = handler_list( EV_PWHEEL, &list )))
++    {
++        handler_list_free( list, count );
++        return FALSE;   /* the app reads the wheel itself */
++    }
++    AcquireSRWLockExclusive( &pinch_lock );
++    if (!pinch.down && pinch.pending == 1.0f)
++    {
++        pinch.centre.x = (short)LOWORD(lparam);
++        pinch.centre.y = (short)HIWORD(lparam);
++    }
++    pinch.pending *= powf( PINCH_NOTCH, notches );
++    pinch.last = GetTickCount();
++    ReleaseSRWLockExclusive( &pinch_lock );
++    TRACE( "wheel %.2f notches: pinch\n", notches );
++    return TRUE;
++}
++
+ BOOL core_input_message(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, ICoreWindow *sender)
+ {
+     IUnknown **list;
+     UINT32 i, count;
+ 
+     input_hwnd = hwnd;
++    pinch_start( hwnd );
+     if ((phone_back_pressed || phone_camera) && !phone_back_timer)
+         phone_back_timer = !!SetTimer( hwnd, PHONE_BACK_TIMER, 33, NULL );
+ 
+@@ -2100,6 +2291,8 @@
+         if (msg != WM_MOUSEWHEEL && msg != WM_MOUSEHWHEEL && (GetMessageExtraInfo() & 0xffffff80) == 0xff515780)
+             return TRUE;
+ 
++        if (msg == WM_MOUSEWHEEL && core_wheel_pinch( hwnd, wparam, lparam )) return TRUE;
++
+         /* the mouse's back button is a Windows Phone app's back key */
+         if (msg == WM_XBUTTONDOWN && phone_back_pressed && GET_XBUTTON_WPARAM(wparam) == XBUTTON1) raise_back(hwnd);
+ 
+diff --git a/dlls/user32/input.c b/dlls/user32/input.c
+--- a/dlls/user32/input.c
++++ b/dlls/user32/input.c
+@@ -887,6 +887,58 @@
+ }
+ 
+ /***********************************************************************
++ *           InjectTouchInput (USER32.@)
++ *
++ * Touch screen contacts made by the program: each one reaches the windows under it as a finger of a touch screen
++ * would (WM_POINTERDOWN, WM_POINTERUPDATE, WM_POINTERUP with the touch device; the first one down also moves the mouse,
++ * as on Windows). Wine's own phone apps use it to turn the mouse wheel and a controller's triggers into a pinch.
++ */
++BOOL WINAPI InjectTouchInput( UINT32 count, const POINTER_TOUCH_INFO *contacts )
++{
++    int left = GetSystemMetrics( SM_XVIRTUALSCREEN ), top = GetSystemMetrics( SM_YVIRTUALSCREEN );
++    int width = GetSystemMetrics( SM_CXVIRTUALSCREEN ), height = GetSystemMetrics( SM_CYVIRTUALSCREEN );
++    NTSTATUS status;
++    UINT32 i;
++
++    TRACE( "count %u, contacts %p\n", count, contacts );
++
++    if (!count || count > 256 || !contacts || width <= 1 || height <= 1)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    for (i = 0; i < count; i++)
++    {
++        const POINTER_INFO *info = &contacts[i].pointerInfo;
++        POINTER_FLAGS flags = info->pointerFlags;
++        INPUT input = { .type = INPUT_HARDWARE };
++        POINT pt = info->ptPixelLocation;
++        int x, y;
++
++        if ((info->pointerType && info->pointerType != PT_TOUCH) ||
++            !!(flags & POINTER_FLAG_DOWN) + !!(flags & POINTER_FLAG_UP) + !!(flags & POINTER_FLAG_UPDATE) != 1)
++        {
++            SetLastError( ERROR_INVALID_PARAMETER );
++            return FALSE;
++        }
++        input.hi.uMsg = flags & POINTER_FLAG_DOWN ? WM_POINTERDOWN : flags & POINTER_FLAG_UP ? WM_POINTERUP : WM_POINTERUPDATE;
++        input.hi.wParamL = info->pointerId;
++        input.hi.wParamH = (flags & (POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT)) |
++                           (flags & POINTER_FLAG_DOWN ? POINTER_MESSAGE_FLAG_NEW : 0);
++        x = min( max( pt.x - left, 0 ), width - 1 ) * 65535 / (width - 1);
++        y = min( max( pt.y - top, 0 ), height - 1 ) * 65535 / (height - 1);
++        TRACE( "contact %u: id %u msg %#x at %s\n", i, info->pointerId, input.hi.uMsg, wine_dbgstr_point( &pt ) );
++        /* gives a status, not a BOOL */
++        if ((status = NtUserSendHardwareInput( WindowFromPoint( pt ), 0, &input, MAKELPARAM( x, y ) )))
++        {
++            SetLastError( RtlNtStatusToDosError( status ) );
++            return FALSE;
++        }
++    }
++    return TRUE;
++}
++
++/***********************************************************************
+  *           DelegateInput (USER32.@)
+  *
+  * Undocumented. Function prototype might be wrong.
+diff --git a/dlls/user32/user32.spec b/dlls/user32/user32.spec
+--- a/dlls/user32/user32.spec
++++ b/dlls/user32/user32.spec
+@@ -756,7 +756,7 @@
+ # @ stub InjectMouseInput
+ # @ stub InjectPointerInput
+ # @ stub InjectSyntheticPointerInput
+-# @ stub InjectTouchInput
++@ stdcall InjectTouchInput(long ptr)
+ # @ stub InputSpaceRegionFromPoint
+ @ stdcall InsertMenuA(long long long long ptr)
+ @ stdcall InsertMenuItemA(long long long ptr)
+diff --git a/dlls/windows.ui.xaml/window.c b/dlls/windows.ui.xaml/window.c
+--- a/dlls/windows.ui.xaml/window.c
++++ b/dlls/windows.ui.xaml/window.c
+@@ -786,23 +786,26 @@
+     return FALSE;
+ }
+ 
+-/* the wheel scrolls the nearest element under the pointer that scrolls: a ScrollViewer */
+-static void window_wheel( struct xaml_window *window, WPARAM wparam, LPARAM lparam, BOOL horizontal )
++/* the wheel scrolls the nearest element under the pointer that scrolls: a ScrollViewer. Returns whether something
++ * used it: a phone app's wheel that nothing used becomes a pinch (twinapi.appcore's core_wheel_pinch) */
++static BOOL window_wheel( struct xaml_window *window, WPARAM wparam, LPARAM lparam, BOOL horizontal )
+ {
+     POINT pt = { (short)LOWORD( lparam ), (short)HIWORD( lparam ) };
+     struct xaml_element *element, *root = window_input_root();
+     float scale = view_scale();
+ 
+-    if (!root) return;
++    if (!root) return FALSE;
+     ScreenToClient( window->hwnd, &pt );
+     /* PointerWheelChanged first: a handler that handles it keeps the ScrollViewer from scrolling */
+     if (pointer_input( pointer_hit( window, pt.x / scale, pt.y / scale ), horizontal ? WM_MOUSEHWHEEL : WM_MOUSEWHEEL,
+                        wparam, pt.x / scale, pt.y / scale ))
+-        return;
++        return TRUE;
+     /* Shift turns the vertical wheel into a horizontal one, as on Windows */
+     if (!horizontal && (GET_KEYSTATE_WPARAM( wparam ) & MK_SHIFT)) horizontal = TRUE;
+     for (element = element_hit_test( root, pt.x / scale, pt.y / scale ); element; element = element->parent)
+-        if (element->ops->wheel && element->ops->wheel( element, GET_WHEEL_DELTA_WPARAM( wparam ), horizontal )) break;
++        if (element->ops->wheel && element->ops->wheel( element, GET_WHEEL_DELTA_WPARAM( wparam ), horizontal ))
++            return TRUE;
++    return FALSE;
+ }
+ 
+ /* Window.Activated: WindowActivatedEventArgs */
+@@ -1404,7 +1407,8 @@
+     case WM_MOUSEWHEEL:
+     case WM_MOUSEHWHEEL:
+         tooltip_hide();
+-        window_wheel( window, wparam, lparam, msg == WM_MOUSEHWHEEL );
++        /* the CoreWindow's handler, called next, pinches with a wheel nothing here used */
++        SetPropW( hwnd, L"__wine_xaml_wheel", (HANDLE)(window_wheel( window, wparam, lparam, msg == WM_MOUSEHWHEEL ) ? 1 : 2) );
+         break;
+     case WM_CHAR:
+         focus_char( wparam );

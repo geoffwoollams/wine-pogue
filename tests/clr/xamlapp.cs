@@ -57,6 +57,35 @@ class App : Application
 
     [DllImport("user32.dll")] static extern IntPtr GetActiveWindow();
     [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr hwnd, uint msg, IntPtr wparam, IntPtr lparam);
+    [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
+    [DllImport("user32.dll")] static extern void mouse_event(uint flags, int dx, int dy, int data, UIntPtr extra);
+    struct RECT { public int left, top, right, bottom; }
+
+    // the touch contacts the page saw: each finger's first and last place
+    System.Collections.Generic.Dictionary<uint, Windows.Foundation.Point> touchFirst = new System.Collections.Generic.Dictionary<uint, Windows.Foundation.Point>(),
+        touchLast = new System.Collections.Generic.Dictionary<uint, Windows.Foundation.Point>();
+
+    static double Distance(System.Collections.Generic.Dictionary<uint, Windows.Foundation.Point> d)
+    {
+        var p = new System.Collections.Generic.List<Windows.Foundation.Point>(d.Values);
+        return p.Count == 2 ? Math.Sqrt((p[0].X - p[1].X) * (p[0].X - p[1].X) + (p[0].Y - p[1].Y) * (p[0].Y - p[1].Y)) : 0;
+    }
+
+    void Wheel(int delta)
+    {
+        GetWindowRect(GetActiveWindow(), out var r);
+        SetCursorPos((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+        touchFirst.Clear(); touchLast.Clear();
+        mouse_event(0x0800 /* MOUSEEVENTF_WHEEL */, 0, 0, delta, UIntPtr.Zero);
+    }
+
+    void PinchCheck(string name, bool spread)
+    {
+        double first = Distance(touchFirst), last = Distance(touchLast);
+        Console.WriteLine("  fingers " + touchFirst.Count + ", " + first.ToString("0") + " -> " + last.ToString("0") + " apart");
+        Check(name, touchFirst.Count == 2 && last > 0 && (spread ? last > first * 1.2 : last < first / 1.2));
+    }
 
     static void Check(string name, bool ok)
     {
@@ -118,8 +147,42 @@ class App : Application
             goto case 5;
         case 5:
             if (Environment.GetEnvironmentVariable("WINE_UWP_PHONE") == "1")
+            {
                 Check("phone: AutoRotationPreferences turns it upright", Window.Current.Bounds.Height > Window.Current.Bounds.Width &&
                       Windows.Graphics.Display.DisplayInformation.GetForCurrentView().CurrentOrientation == Windows.Graphics.Display.DisplayOrientations.Portrait);
+                // a phone has no wheel: one nothing uses becomes two fingers, spreading as it turns up
+                Windows.UI.Xaml.Input.PointerEventHandler record = (s, e) =>
+                {
+                    if (e.Pointer.PointerDeviceType != Windows.Devices.Input.PointerDeviceType.Touch) return;
+                    var pt = e.GetCurrentPoint(null).Position;
+                    if (!touchFirst.ContainsKey(e.Pointer.PointerId)) touchFirst[e.Pointer.PointerId] = pt;
+                    touchLast[e.Pointer.PointerId] = pt;
+                };
+                page.PointerPressed += record;
+                page.PointerMoved += record;
+                Wheel(240);
+                break;
+            }
+            goto case 9;
+        case 7:
+            PinchCheck("phone: the wheel turned up spreads two fingers (zoom in)", true);
+            Wheel(-240);
+            break;
+        case 9:
+            if (Environment.GetEnvironmentVariable("WINE_UWP_PHONE") == "1")
+                PinchCheck("phone: the wheel turned down brings them together (zoom out)", false);
+            // with a (virtual) controller that pulls its right trigger once pull.txt appears (build/ptools/pinchpad.py)
+            if (Environment.GetEnvironmentVariable("WINE_UWP_PHONE") == "1" && Environment.GetEnvironmentVariable("XAMLAPP_PAD") == "1")
+            {
+                touchFirst.Clear(); touchLast.Clear();
+                System.IO.File.WriteAllText("pull.txt", "RT");
+                break;
+            }
+            goto case 20;
+        case 18:
+            PinchCheck("phone: the right trigger spreads two fingers", true);
+            goto case 20;
+        case 20:
             timer.Stop();
             Console.WriteLine(failed == 0 ? "all checks passed" : failed + " check(s) FAILED");
             Environment.ExitCode = failed == 0 ? 0 : 1;
