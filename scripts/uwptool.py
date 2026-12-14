@@ -2944,7 +2944,12 @@ if __name__ == "__main__":
     elif len(sys.argv) == 4 and sys.argv[1] == "vclibs":
         vclibs(sys.argv[2], sys.argv[3])
     elif len(sys.argv) == 4 and sys.argv[1] == "resolve":
-        path = find_case_insensitive(sys.argv[2], sys.argv[3].replace("\\", "/"))
+        rel = sys.argv[3].replace("\\", "/")
+        path = find_case_insensitive(sys.argv[2], rel)
+        if not path or not os.path.isfile(path):
+            # a folder unpacked with the names as the package's zip stores them ("Crossy%20Road.exe"): link-package
+            # links those under their real names
+            path = find_case_insensitive(sys.argv[2], urllib.parse.quote(rel, safe="/-._~!$&'()*+,;=:@"))
         if not path or not os.path.isfile(path):
             sys.exit(1)
         print(path)
