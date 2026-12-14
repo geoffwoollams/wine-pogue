@@ -1,0 +1,123 @@
+Subject: dwrite: Don't hand out a system or EUDC font collection that is being destroyed
+
+The factory caches its system and EUDC collections without holding a
+reference, and a collection leaves the cache only after its last
+reference is gone. A thread asking the factory for the collection in
+between got the dying one, AddRef'd it back from zero and used it after
+it was freed: collection_find_family then read a freed family list and
+faulted at address 8. Paint 3D enumerates the system fonts on one
+thread while its UI thread lays out text, and crashed this way on a
+player's machine (crash report 9). The factory now looks up and creates
+the cached collections under its lock, and takes a reference only while
+the collection is alive, building a new one in its place otherwise.
+
+diff --git a/dlls/dwrite/font.c b/dlls/dwrite/font.c
+--- a/dlls/dwrite/font.c
++++ b/dlls/dwrite/font.c
+@@ -3320,6 +3320,23 @@
+     return refcount;
+ }
+ 
++/* A reference for the factory's cache of system and EUDC collections, which it keeps without one: none once the last
++   reference is gone and the collection is being destroyed (it leaves the cache only after that), so that another
++   thread asking the factory for it then gets a new collection instead of the freed one. */
++BOOL fontcollection_try_addref(IDWriteFontCollection3 *iface)
++{
++    struct dwrite_fontcollection *collection = impl_from_IDWriteFontCollection3(iface);
++    LONG refcount = ReadNoFence(&collection->refcount), prev;
++
++    while (refcount > 0)
++    {
++        if ((prev = InterlockedCompareExchange(&collection->refcount, refcount + 1, refcount)) == refcount)
++            return TRUE;
++        refcount = prev;
++    }
++    return FALSE;
++}
++
+ static ULONG WINAPI dwritefontcollection_Release(IDWriteFontCollection3 *iface)
+ {
+     struct dwrite_fontcollection *collection = impl_from_IDWriteFontCollection3(iface);
+diff --git a/dlls/dwrite/main.c b/dlls/dwrite/main.c
+--- a/dlls/dwrite/main.c
++++ b/dlls/dwrite/main.c
+@@ -725,20 +725,25 @@
+         return E_INVALIDARG;
+     }
+ 
+-    if (factory->system_collections[family_model])
+-        return IDWriteFontCollection_QueryInterface(factory->system_collections[family_model], riid, out);
+-
+-    if (FAILED(hr = get_system_fontcollection(&factory->IDWriteFactory7_iface, family_model, &collection)))
++    /* The factory keeps its collection without a reference, and the last release of it on another thread can come at
++       any time: take one only while it lives, else make a new one (in its place: the old one leaves the cache only if
++       it is still there). Under the factory's lock, so threads asking at once build it once. */
++    EnterCriticalSection(&factory->cs);
++    if (!(collection = factory->system_collections[family_model])
++            || !fontcollection_try_addref((IDWriteFontCollection3 *)collection))
+     {
+-        WARN("Failed to create system font collection, hr %#lx.\n", hr);
+-        return hr;
++        if (FAILED(hr = get_system_fontcollection(&factory->IDWriteFactory7_iface, family_model, &collection)))
++        {
++            LeaveCriticalSection(&factory->cs);
++            WARN("Failed to create system font collection, hr %#lx.\n", hr);
++            return hr;
++        }
++        factory->system_collections[family_model] = collection;
+     }
++    LeaveCriticalSection(&factory->cs);
+ 
+-    if (InterlockedCompareExchangePointer((void **)&factory->system_collections[family_model], collection, NULL))
+-        IDWriteFontCollection_Release(collection);
+-
+-    hr = IDWriteFontCollection_QueryInterface(factory->system_collections[family_model], riid, out);
+-    IDWriteFontCollection_Release(factory->system_collections[family_model]);
++    hr = IDWriteFontCollection_QueryInterface(collection, riid, out);
++    IDWriteFontCollection_Release(collection);
+     return hr;
+ }
+ 
+@@ -1342,23 +1347,24 @@
+     if (check_for_updates)
+         FIXME("checking for eudc updates not implemented\n");
+ 
+-    if (factory->eudc_collection)
+-        IDWriteFontCollection1_AddRef(factory->eudc_collection);
+-    else {
++    /* kept without a reference, like the system collections (factory_get_system_collection) */
++    EnterCriticalSection(&factory->cs);
++    if (!factory->eudc_collection
++            || !fontcollection_try_addref((IDWriteFontCollection3 *)factory->eudc_collection))
++    {
+         IDWriteFontCollection3 *eudc_collection;
+ 
+         if (FAILED(hr = get_eudc_fontcollection(iface, &eudc_collection)))
+         {
++            LeaveCriticalSection(&factory->cs);
+             *collection = NULL;
+             WARN("Failed to get EUDC collection, hr %#lx.\n", hr);
+             return hr;
+         }
+-
+-        if (InterlockedCompareExchangePointer((void **)&factory->eudc_collection, eudc_collection, NULL))
+-            IDWriteFontCollection3_Release(eudc_collection);
++        factory->eudc_collection = (IDWriteFontCollection1 *)eudc_collection;
+     }
+-
+     *collection = (IDWriteFontCollection *)factory->eudc_collection;
++    LeaveCriticalSection(&factory->cs);
+ 
+     return hr;
+ }
+diff --git a/dlls/dwrite/dwrite_private.h b/dlls/dwrite/dwrite_private.h
+--- a/dlls/dwrite/dwrite_private.h
++++ b/dlls/dwrite/dwrite_private.h
+@@ -363,6 +363,7 @@
+ extern HRESULT factory_get_cached_fontface(IDWriteFactory7 *factory, IDWriteFontFile * const *files, UINT32 num_files,
+         DWRITE_FONT_SIMULATIONS simulations, struct list **cache, REFIID riid, void **obj);
+ extern void factory_detach_fontcollection(IDWriteFactory7 *factory, IDWriteFontCollection3 *collection);
++extern BOOL fontcollection_try_addref(IDWriteFontCollection3 *collection);
+ extern void factory_detach_gdiinterop(IDWriteFactory7 *factory, IDWriteGdiInterop1 *interop);
+ extern struct fontfacecached *factory_cache_fontface(IDWriteFactory7 *factory, struct list *fontfaces,
+         IDWriteFontFace5 *fontface);
