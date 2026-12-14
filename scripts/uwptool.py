@@ -1625,7 +1625,7 @@ def registry(game_dir, app_dir, store=None):
             out += [reg_key(cls), '"DllPath"="C:\\\\windows\\\\system32\\\\%s"' % dll, ""]
     # write crash dumps to C:\crash.txt so bug reports have a backtrace
     out += ["[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion\\AeDebug]",
-            '"Debugger"="C:\\\\windows\\\\system32\\\\cmd.exe /c winedbg --auto %ld %ld > C:\\\\crash.txt 2>&1"',
+            '"Debugger"="C:\\\\windows\\\\system32\\\\cmd.exe /c C:\\\\windows\\\\system32\\\\winedbg.exe --auto %ld %ld > C:\\\\crash.txt 2>&1"',
             '"Auto"="1"', ""]
     sys.stdout.write("\r\n".join(out) + "\r\n")
 
