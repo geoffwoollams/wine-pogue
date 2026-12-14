@@ -99,6 +99,17 @@ class Gen:
             align = max(align, a)
         return (size + align - 1) // align * align, align
 
+    def leaves(self, t):
+        """the primitive types of a struct's fields, nested structs' included, in order"""
+        k = self.kind(t)
+        if k == 'prim': return [t.name]
+        if k != 'struct': return ['other']
+        out = []
+        for flags, name, ft, _ in self.w.fields(self.w.types[t.name]):
+            if flags & 0x10: continue
+            out += self.leaves(ft)
+        return out
+
     def ctype(self, t):
         k = self.kind(t)
         if k == 'prim': return PRIM[t.name][0]
@@ -107,6 +118,13 @@ class Gen:
         if k == 'struct' and t.name == 'Windows.Foundation.EventRegistrationToken': return 'EventRegistrationToken'
         if k == 'struct':
             size, align = self.layout(t)
+            # a struct of one to four floats (or doubles) only, such as Size, Point and Rect, is a homogeneous
+            # floating-point aggregate: ARM and ARM64 pass it in floating-point registers, so it is typed as floats
+            leaves = self.leaves(t)
+            if 1 <= len(leaves) <= 4 and len(set(leaves)) == 1 and leaves[0] in ('FLOAT', 'DOUBLE'):
+                name = 'bag_struct%s%d' % ('f' if leaves[0] == 'FLOAT' else 'd', len(leaves))
+                self.structs.add(name)
+                return name
             name = 'bag_struct%d_%d' % (size, align)
             self.structs.add(name)
             return name
@@ -426,6 +444,10 @@ class Gen:
         head.append('\n' if self.query_hook or self.release_hook else '')
         head.append('#include "wine/winrt_bag.h"\n\nWINE_DEFAULT_DEBUG_CHANNEL(%s);\n\n' % (self.channel or self.prefix))
         for s in sorted(self.structs):
+            hfa = re.match(r'bag_struct([fd])(\d+)$', s)
+            if hfa:
+                head.append('typedef struct { %s v[%s]; } %s;\n' % ('FLOAT' if hfa.group(1) == 'f' else 'DOUBLE', hfa.group(2), s))
+                continue
             size, align = map(int, re.match(r'bag_struct(\d+)_(\d+)', s).groups())
             elem = {1: 'BYTE', 2: 'UINT16', 4: 'UINT32', 8: 'UINT64'}[align]
             head.append('typedef struct { %s v[%d]; } %s;\n' % (elem, size // align, s))

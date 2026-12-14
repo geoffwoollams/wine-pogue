@@ -1,0 +1,1707 @@
+Subject: windows.phone: the computer's camera is the phone's (Windows Phone 8.0 capture devices)
+
+Angry Birds Star Wars II asks AudioVideoCaptureDevice for the camera's
+resolutions as a level starts, and crashed on the NULL the generated stub
+gave. The camera is now real: the computer's first camera (Wine's DirectShow
+capture filter, V4L2) is both the back and the front sensor, as a laptop's
+one camera faces the player and phone games scan with the back one.
+AvailableSensorLocations, GetAvailablePreviewResolutions and
+GetAvailableCaptureResolutions (AudioVideoCaptureDevice and
+PhotoCaptureDevice) give the camera's own sizes, or nothing without a camera.
+
+AudioVideoCaptureDevice.OpenAsync and OpenForVideoOnlyAsync open it at the
+size asked for, or the nearest it has, and run it as a phone previews while
+the camera is open. Frames go to the preview sink (ICameraCaptureDeviceNative,
+B8G8R8A8 or R8G8B8A8, and GetPreviewBufferTexture), the PreviewFrameAvailable
+handlers and GetPreviewBufferArgb/Y/YCbCr, and while recording to a sink
+(StartRecordingToSinkAsync) to the video sample sink
+(IAudioVideoCaptureDeviceNative) as NV12. A webcam opens once, so the newest
+device takes it. Star Wars II's Telepods scanner opens and gets the frames.
+Not done: recording to a stream (an encoded MP4), audio samples, and
+PhotoCaptureDevice's capture sequences.
+diff --git a/dlls/windows.phone/camera.c b/dlls/windows.phone/camera.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.phone/camera.c
+@@ -0,0 +1,1498 @@
++/* Windows.Phone.Media.Capture: the phone's camera, the computer's (Windows Phone 8.0's AudioVideoCaptureDevice)
++ *
++ * Copyright 2026 wine-pogue contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stddef.h>
++#include "private.h"
++#include "dshow.h"
++#include "qedit.h"
++#include "d3d11.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(phone);
++
++/* The computer's first camera (Wine's DirectShow capture filter, V4L2) is the phone's: a laptop has one, facing the
++ * player, and a phone game looks for the back one (the side it scans codes with, Angry Birds Star Wars II's
++ * Telepods), so it is both the back and the front sensor. Its sizes are the camera's own.
++ *
++ * AudioVideoCaptureDevice opens it as a DirectShow graph (the camera, a sample grabber asking for RGB24, a null
++ * renderer) that runs while the device is open, as a phone's camera previews while it is open. Each frame goes to
++ * the preview sink (ICameraCaptureDeviceNative), the PreviewFrameAvailable handlers and the preview buffers, and
++ * while recording to a sink (StartRecordingToSinkAsync) to the video sample sink (IAudioVideoCaptureDeviceNative)
++ * as NV12, the phone's uncompressed video. */
++
++struct size { FLOAT width, height; };
++
++enum { SENSOR_BACK = 0, SENSOR_FRONT = 1 };
++
++static const GUID IID_IAudioVideoCaptureDevice = {0x0a76a14c,0xe189,0x42b3,{0xac,0xd7,0x72,0x5f,0x45,0x8f,0x3c,0x48}};
++static const GUID IID_ICameraCaptureDevice = {0x263a0ab5,0xaa2e,0x4acc,{0xa5,0x5f,0xed,0x2c,0x74,0xf9,0x58,0xba}};
++static const GUID IID_IAudioVideoCaptureDeviceNative = {0x3d6e0d5a,0x9ce0,0x466f,{0x83,0x10,0x77,0x4d,0x8a,0xd0,0x41,0x85}};
++static const GUID IID_ICameraCaptureDeviceNative = {0x35a05fbc,0xb7e7,0x4549,{0xba,0x12,0x83,0x52,0xb0,0xaa,0xa4,0x75}};
++static const GUID IID_IClosable_ = {0x30d5a829,0x7fa4,0x4026,{0x83,0xbb,0xd7,0x5b,0xae,0x4e,0xa9,0x9e}};
++/* IAsyncOperation<AudioVideoCaptureDevice> */
++static const GUID IID_IAsyncOperation_AudioVideoCaptureDevice = {0xab2e489f,0xcbc1,0x514b,{0x8c,0xbd,0xcd,0xa0,0xe6,0x47,0xdd,0x17}};
++/* IAsyncOperation<CameraFocusStatus> */
++static const GUID IID_IAsyncOperation_CameraFocusStatus = {0xe0386640,0x5b1b,0x5e7f,{0xad,0xd8,0xb5,0x81,0x12,0xb9,0xc9,0x85}};
++
++/* ---- the camera ---- */
++
++#define MAX_SIZES 32
++
++static INIT_ONCE camera_once = INIT_ONCE_STATIC_INIT;
++static BOOL camera_present;
++static struct size camera_sizes[MAX_SIZES];
++static UINT32 camera_size_count;
++
++static void delete_media_type( AM_MEDIA_TYPE *mt )
++{
++    CoTaskMemFree( mt->pbFormat );
++    if (mt->pUnk) IUnknown_Release( mt->pUnk );
++    CoTaskMemFree( mt );
++}
++
++/* the first camera's capture filter */
++static HRESULT create_camera_filter( IBaseFilter **filter )
++{
++    ICreateDevEnum *devenum;
++    IEnumMoniker *monikers;
++    IMoniker *moniker;
++    HRESULT hr;
++
++    *filter = NULL;
++    hr = CoCreateInstance( &CLSID_SystemDeviceEnum, NULL, CLSCTX_INPROC_SERVER, &IID_ICreateDevEnum, (void **)&devenum );
++    if (hr == CO_E_NOTINITIALIZED)
++    {
++        CoInitializeEx( NULL, COINIT_MULTITHREADED );
++        hr = CoCreateInstance( &CLSID_SystemDeviceEnum, NULL, CLSCTX_INPROC_SERVER, &IID_ICreateDevEnum, (void **)&devenum );
++    }
++    if (FAILED(hr)) return hr;
++    hr = ICreateDevEnum_CreateClassEnumerator( devenum, &CLSID_VideoInputDeviceCategory, &monikers, 0 );
++    ICreateDevEnum_Release( devenum );
++    if (hr != S_OK) return FAILED(hr) ? hr : HRESULT_FROM_WIN32( ERROR_DEVICE_NOT_CONNECTED );
++    hr = HRESULT_FROM_WIN32( ERROR_DEVICE_NOT_CONNECTED );
++    while (!*filter && IEnumMoniker_Next( monikers, 1, &moniker, NULL ) == S_OK)
++    {
++        hr = IMoniker_BindToObject( moniker, NULL, NULL, &IID_IBaseFilter, (void **)filter );
++        IMoniker_Release( moniker );
++    }
++    IEnumMoniker_Release( monikers );
++    return *filter ? S_OK : hr;
++}
++
++static IPin *filter_pin( IBaseFilter *filter, PIN_DIRECTION dir )
++{
++    IEnumPins *pins;
++    IPin *pin, *ret = NULL;
++    PIN_DIRECTION d;
++
++    if (FAILED(IBaseFilter_EnumPins( filter, &pins ))) return NULL;
++    while (!ret && IEnumPins_Next( pins, 1, &pin, NULL ) == S_OK)
++    {
++        if (SUCCEEDED(IPin_QueryDirection( pin, &d )) && d == dir) ret = pin;
++        else IPin_Release( pin );
++    }
++    IEnumPins_Release( pins );
++    return ret;
++}
++
++/* the camera's sizes, largest first; with want, sets the format nearest to it (the smallest at least as large, else
++ * the largest) and returns its size */
++static void camera_formats( IPin *pin, const struct size *want, struct size *chosen )
++{
++    VIDEO_STREAM_CONFIG_CAPS caps;
++    AM_MEDIA_TYPE *mt, *best = NULL;
++    IAMStreamConfig *config;
++    int count, size, i;
++    UINT32 j, k;
++
++    if (FAILED(IPin_QueryInterface( pin, &IID_IAMStreamConfig, (void **)&config ))) return;
++    if (SUCCEEDED(IAMStreamConfig_GetNumberOfCapabilities( config, &count, &size )) && size == sizeof(caps))
++    {
++        for (i = 0; i < count; i++)
++        {
++            VIDEOINFOHEADER *vih;
++            FLOAT w, h;
++
++            if (FAILED(IAMStreamConfig_GetStreamCaps( config, i, &mt, (BYTE *)&caps ))) continue;
++            if (!IsEqualGUID( &mt->formattype, &FORMAT_VideoInfo ) || !(vih = (VIDEOINFOHEADER *)mt->pbFormat))
++            {
++                delete_media_type( mt );
++                continue;
++            }
++            w = vih->bmiHeader.biWidth;
++            h = abs( vih->bmiHeader.biHeight );
++            if (!want)
++            {
++                for (j = 0; j < camera_size_count; j++)
++                    if (camera_sizes[j].width == w && camera_sizes[j].height == h) break;
++                if (j == camera_size_count && j < MAX_SIZES)
++                {
++                    /* largest first */
++                    for (j = 0; j < camera_size_count; j++)
++                        if (camera_sizes[j].width * camera_sizes[j].height < w * h) break;
++                    for (k = camera_size_count; k > j; k--) camera_sizes[k] = camera_sizes[k - 1];
++                    camera_sizes[j].width = w;
++                    camera_sizes[j].height = h;
++                    camera_size_count++;
++                }
++                delete_media_type( mt );
++                continue;
++            }
++            if (best)
++            {
++                VIDEOINFOHEADER *b = (VIDEOINFOHEADER *)best->pbFormat;
++                FLOAT bw = b->bmiHeader.biWidth, bh = abs( b->bmiHeader.biHeight );
++                BOOL fits = w >= want->width && h >= want->height, best_fits = bw >= want->width && bh >= want->height;
++                BOOL better;
++
++                if (fits != best_fits) better = fits;
++                else if (fits) better = w * h < bw * bh;
++                else better = w * h > bw * bh;
++                if (!better)
++                {
++                    delete_media_type( mt );
++                    continue;
++                }
++                delete_media_type( best );
++            }
++            best = mt;
++        }
++    }
++    if (best)
++    {
++        VIDEOINFOHEADER *vih = (VIDEOINFOHEADER *)best->pbFormat;
++        chosen->width = vih->bmiHeader.biWidth;
++        chosen->height = abs( vih->bmiHeader.biHeight );
++        IAMStreamConfig_SetFormat( config, best );
++        delete_media_type( best );
++    }
++    IAMStreamConfig_Release( config );
++}
++
++static BOOL WINAPI camera_find( INIT_ONCE *once, void *param, void **context )
++{
++    IBaseFilter *filter;
++    IPin *pin;
++    UINT32 i;
++
++    if (FAILED(create_camera_filter( &filter )))
++    {
++        TRACE( "no camera.\n" );
++        return TRUE;
++    }
++    if ((pin = filter_pin( filter, PINDIR_OUTPUT )))
++    {
++        camera_formats( pin, NULL, NULL );
++        IPin_Release( pin );
++    }
++    IBaseFilter_Release( filter );
++    camera_present = camera_size_count > 0;
++    for (i = 0; i < camera_size_count; i++) TRACE( "camera size %.0fx%.0f\n", camera_sizes[i].width, camera_sizes[i].height );
++    return TRUE;
++}
++
++static BOOL sensor_present( INT32 sensor )
++{
++    InitOnceExecuteOnce( &camera_once, camera_find, NULL, NULL );
++    return camera_present && (sensor == SENSOR_BACK || sensor == SENSOR_FRONT);
++}
++
++/* ---- IVectorView<T> of a few values: Size or CameraSensorLocation ---- */
++
++static const GUID IID_IVectorView_Size = {0xcb5037fd,0x660b,0x51f5,{0x9d,0x28,0x87,0xf4,0x08,0x78,0x26,0x8d}};
++static const GUID IID_IIterable_Size = {0xc9df55c3,0x4d41,0x5e90,{0xba,0x76,0xe8,0x9e,0xd5,0x64,0x44,0x6b}};
++static const GUID IID_IIterator_Size = {0xa3508ee0,0x3527,0x5144,{0x89,0x4d,0x42,0x2e,0xad,0xef,0x43,0xd7}};
++static const GUID IID_IVectorView_Location = {0xcccac558,0xce1f,0x56df,{0x99,0x06,0x92,0xf1,0x80,0x07,0xcd,0xa1}};
++static const GUID IID_IIterable_Location = {0x9001ef7c,0x8455,0x513a,{0x82,0xa0,0xd3,0x45,0xbe,0xac,0x2a,0x6e}};
++static const GUID IID_IIterator_Location = {0x2d79333b,0x118c,0x5929,{0x84,0xa1,0x1e,0xa3,0x36,0x37,0x93,0x02}};
++
++struct list_type
++{
++    const GUID *view_iid, *iterable_iid, *iterator_iid;
++    const WCHAR *name;
++    UINT32 item_size;
++    const void *const *view_vtbl, *const *iterable_vtbl, *const *iterator_vtbl;
++};
++
++struct value_list
++{
++    const void *const *view_vtbl;
++    const void *const *iterable_vtbl;
++    LONG ref;
++    const struct list_type *type;
++    UINT32 count;
++    BYTE items[];
++};
++
++struct value_iterator
++{
++    const void *const *vtbl;
++    LONG ref;
++    struct value_list *list;
++    UINT32 pos;
++};
++
++#define LIST_FROM(iface, field) ((struct value_list *)((char *)(iface) - offsetof(struct value_list, field)))
++
++static HRESULT list_query( struct value_list *list, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, list->type->view_iid ))
++        *out = &list->view_vtbl;
++    else if (IsEqualGUID( iid, list->type->iterable_iid )) *out = &list->iterable_vtbl;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    InterlockedIncrement( &list->ref );
++    return S_OK;
++}
++
++static ULONG list_release( struct value_list *list )
++{
++    ULONG ref = InterlockedDecrement( &list->ref );
++    if (!ref) free( list );
++    return ref;
++}
++
++static HRESULT WINAPI view_QueryInterface( void *iface, REFIID iid, void **out ) { return list_query( LIST_FROM(iface, view_vtbl), iid, out ); }
++static ULONG WINAPI view_AddRef( void *iface ) { return InterlockedIncrement( &LIST_FROM(iface, view_vtbl)->ref ); }
++static ULONG WINAPI view_Release( void *iface ) { return list_release( LIST_FROM(iface, view_vtbl) ); }
++static HRESULT WINAPI iterable_QueryInterface( void *iface, REFIID iid, void **out ) { return list_query( LIST_FROM(iface, iterable_vtbl), iid, out ); }
++static ULONG WINAPI iterable_AddRef( void *iface ) { return InterlockedIncrement( &LIST_FROM(iface, iterable_vtbl)->ref ); }
++static ULONG WINAPI iterable_Release( void *iface ) { return list_release( LIST_FROM(iface, iterable_vtbl) ); }
++static HRESULT WINAPI list_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI view_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    const WCHAR *n = LIST_FROM(iface, view_vtbl)->type->name;
++    return WindowsCreateString( n, wcslen( n ), name );
++}
++static HRESULT WINAPI iterable_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    const WCHAR *n = LIST_FROM(iface, iterable_vtbl)->type->name;
++    return WindowsCreateString( n, wcslen( n ), name );
++}
++static HRESULT WINAPI list_GetTrustLevel( void *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++static HRESULT WINAPI view_GetAt( void *iface, UINT32 index, void *value )
++{
++    struct value_list *list = LIST_FROM(iface, view_vtbl);
++    memset( value, 0, list->type->item_size );
++    if (index >= list->count) return E_BOUNDS;
++    memcpy( value, list->items + index * list->type->item_size, list->type->item_size );
++    return S_OK;
++}
++static HRESULT WINAPI view_get_Size( void *iface, UINT32 *value )
++{
++    *value = LIST_FROM(iface, view_vtbl)->count;
++    return S_OK;
++}
++static HRESULT list_index_of( struct value_list *list, const void *value, UINT32 *index, boolean *found )
++{
++    UINT32 i;
++    for (i = 0; i < list->count; i++)
++        if (!memcmp( list->items + i * list->type->item_size, value, list->type->item_size )) break;
++    *found = i < list->count;
++    *index = *found ? i : 0;
++    return S_OK;
++}
++/* the value is passed as the type it is (a Size in floating-point registers on ARM) */
++static HRESULT WINAPI view_IndexOf_size( void *iface, struct size value, UINT32 *index, boolean *found )
++{
++    return list_index_of( LIST_FROM(iface, view_vtbl), &value, index, found );
++}
++static HRESULT WINAPI view_IndexOf_int( void *iface, INT32 value, UINT32 *index, boolean *found )
++{
++    return list_index_of( LIST_FROM(iface, view_vtbl), &value, index, found );
++}
++static HRESULT WINAPI view_GetMany( void *iface, UINT32 start, UINT32 capacity, void *items, UINT32 *count )
++{
++    struct value_list *list = LIST_FROM(iface, view_vtbl);
++    *count = 0;
++    if (start > list->count) return E_BOUNDS;
++    *count = min( capacity, list->count - start );
++    memcpy( items, list->items + start * list->type->item_size, *count * list->type->item_size );
++    return S_OK;
++}
++
++static HRESULT WINAPI iterator_QueryInterface( void *iface, REFIID iid, void **out );
++static ULONG WINAPI iterator_AddRef( void *iface );
++static ULONG WINAPI iterator_Release( void *iface );
++
++static HRESULT WINAPI iterable_First( void *iface, void **out )
++{
++    struct value_list *list = LIST_FROM(iface, iterable_vtbl);
++    struct value_iterator *it;
++
++    if (!(it = calloc( 1, sizeof(*it) ))) return E_OUTOFMEMORY;
++    it->vtbl = list->type->iterator_vtbl;
++    it->ref = 1;
++    it->list = list;
++    InterlockedIncrement( &list->ref );
++    *out = &it->vtbl;
++    return S_OK;
++}
++
++#define ITER_FROM(iface) ((struct value_iterator *)((char *)(iface) - offsetof(struct value_iterator, vtbl)))
++
++static HRESULT WINAPI iterator_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    struct value_iterator *it = ITER_FROM(iface);
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, it->list->type->iterator_iid ))
++    {
++        *out = iface;
++        InterlockedIncrement( &it->ref );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++static ULONG WINAPI iterator_AddRef( void *iface ) { return InterlockedIncrement( &ITER_FROM(iface)->ref ); }
++static ULONG WINAPI iterator_Release( void *iface )
++{
++    struct value_iterator *it = ITER_FROM(iface);
++    ULONG ref = InterlockedDecrement( &it->ref );
++    if (!ref)
++    {
++        list_release( it->list );
++        free( it );
++    }
++    return ref;
++}
++static HRESULT WINAPI iterator_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    const WCHAR *n = ITER_FROM(iface)->list->type->name;
++    return WindowsCreateString( n, wcslen( n ), name );
++}
++static HRESULT WINAPI iterator_get_Current( void *iface, void *value )
++{
++    struct value_iterator *it = ITER_FROM(iface);
++    UINT32 size = it->list->type->item_size;
++    memset( value, 0, size );
++    if (it->pos >= it->list->count) return E_BOUNDS;
++    memcpy( value, it->list->items + it->pos * size, size );
++    return S_OK;
++}
++static HRESULT WINAPI iterator_get_HasCurrent( void *iface, boolean *value )
++{
++    struct value_iterator *it = ITER_FROM(iface);
++    *value = it->pos < it->list->count;
++    return S_OK;
++}
++static HRESULT WINAPI iterator_MoveNext( void *iface, boolean *value )
++{
++    struct value_iterator *it = ITER_FROM(iface);
++    if (it->pos < it->list->count) it->pos++;
++    *value = it->pos < it->list->count;
++    return S_OK;
++}
++static HRESULT WINAPI iterator_GetMany( void *iface, UINT32 capacity, void *items, UINT32 *count )
++{
++    struct value_iterator *it = ITER_FROM(iface);
++    UINT32 size = it->list->type->item_size;
++    *count = min( capacity, it->list->count - it->pos );
++    memcpy( items, it->list->items + it->pos * size, *count * size );
++    it->pos += *count;
++    return S_OK;
++}
++
++static const void *const size_view_vtbl[] = { view_QueryInterface, view_AddRef, view_Release, list_GetIids,
++    view_GetRuntimeClassName, list_GetTrustLevel, view_GetAt, view_get_Size, view_IndexOf_size, view_GetMany };
++static const void *const int_view_vtbl[] = { view_QueryInterface, view_AddRef, view_Release, list_GetIids,
++    view_GetRuntimeClassName, list_GetTrustLevel, view_GetAt, view_get_Size, view_IndexOf_int, view_GetMany };
++static const void *const list_iterable_vtbl[] = { iterable_QueryInterface, iterable_AddRef, iterable_Release,
++    list_GetIids, iterable_GetRuntimeClassName, list_GetTrustLevel, iterable_First };
++static const void *const list_iterator_vtbl[] = { iterator_QueryInterface, iterator_AddRef, iterator_Release,
++    list_GetIids, iterator_GetRuntimeClassName, list_GetTrustLevel, iterator_get_Current, iterator_get_HasCurrent,
++    iterator_MoveNext, iterator_GetMany };
++
++static const struct list_type size_list =
++{
++    &IID_IVectorView_Size, &IID_IIterable_Size, &IID_IIterator_Size,
++    L"Windows.Foundation.Collections.IVectorView`1<Windows.Foundation.Size>", sizeof(struct size),
++    size_view_vtbl, list_iterable_vtbl, list_iterator_vtbl,
++};
++static const struct list_type location_list =
++{
++    &IID_IVectorView_Location, &IID_IIterable_Location, &IID_IIterator_Location,
++    L"Windows.Foundation.Collections.IVectorView`1<Windows.Phone.Media.Capture.CameraSensorLocation>", sizeof(INT32),
++    int_view_vtbl, list_iterable_vtbl, list_iterator_vtbl,
++};
++
++static HRESULT list_new( const struct list_type *type, const void *items, UINT32 count, IInspectable **out )
++{
++    struct value_list *list;
++
++    *out = NULL;
++    if (!(list = calloc( 1, offsetof(struct value_list, items[count * type->item_size]) ))) return E_OUTOFMEMORY;
++    list->view_vtbl = type->view_vtbl;
++    list->iterable_vtbl = type->iterable_vtbl;
++    list->ref = 1;
++    list->type = type;
++    list->count = count;
++    memcpy( list->items, items, count * type->item_size );
++    *out = (IInspectable *)&list->view_vtbl;
++    return S_OK;
++}
++
++/* AudioVideoCaptureDevice and PhotoCaptureDevice: AvailableSensorLocations */
++HRESULT camera_sensor_locations( void *iface, IInspectable **value )
++{
++    static const INT32 both[] = { SENSOR_BACK, SENSOR_FRONT };
++    return list_new( &location_list, both, sensor_present( SENSOR_BACK ) ? ARRAY_SIZE(both) : 0, value );
++}
++
++/* GetAvailablePreviewResolutions and GetAvailableCaptureResolutions: the camera's sizes; none for a sensor the
++ * computer doesn't have, as on a phone without it */
++HRESULT camera_resolutions( void *iface, INT32 sensor, IInspectable **value )
++{
++    BOOL present = sensor_present( sensor );
++    TRACE( "sensor %d: %u sizes.\n", sensor, present ? camera_size_count : 0 );
++    return list_new( &size_list, camera_sizes, present ? camera_size_count : 0, value );
++}
++
++/* ---- IAsyncOperation<CameraFocusStatus>, complete at once ---- */
++
++struct focus_async
++{
++    const void *const *vtbl;
++    IAsyncInfo IAsyncInfo_iface;
++    LONG ref;
++    INT32 status;
++    IUnknown *handler;
++};
++
++#define FOCUS_FROM(iface) ((struct focus_async *)((char *)(iface) - offsetof(struct focus_async, vtbl)))
++
++static HRESULT WINAPI focus_QueryInterface( void *iface, REFIID iid, void **out )
++{
++    struct focus_async *impl = FOCUS_FROM(iface);
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IAsyncOperation_CameraFocusStatus ))
++        *out = &impl->vtbl;
++    else if (IsEqualGUID( iid, &IID_IAsyncInfo )) *out = &impl->IAsyncInfo_iface;
++    else
++    {
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    InterlockedIncrement( &impl->ref );
++    return S_OK;
++}
++static ULONG WINAPI focus_AddRef( void *iface ) { return InterlockedIncrement( &FOCUS_FROM(iface)->ref ); }
++static ULONG WINAPI focus_Release( void *iface )
++{
++    struct focus_async *impl = FOCUS_FROM(iface);
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    if (!ref)
++    {
++        if (impl->handler) IUnknown_Release( impl->handler );
++        free( impl );
++    }
++    return ref;
++}
++static HRESULT WINAPI focus_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI focus_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    static const WCHAR n[] = L"Windows.Foundation.IAsyncOperation`1<Windows.Phone.Media.Capture.CameraFocusStatus>";
++    return WindowsCreateString( n, ARRAY_SIZE(n) - 1, name );
++}
++static HRESULT WINAPI focus_GetTrustLevel( void *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++typedef HRESULT (WINAPI *completed_invoke)( IUnknown *handler, void *op, AsyncStatus status );
++
++static HRESULT WINAPI focus_put_Completed( void *iface, IUnknown *handler )
++{
++    struct focus_async *impl = FOCUS_FROM(iface);
++    if (!handler) return E_POINTER;
++    if (impl->handler) return E_ILLEGAL_DELEGATE_ASSIGNMENT;
++    impl->handler = handler;
++    IUnknown_AddRef( handler );
++    /* complete already: the handler is called at once */
++    return ((completed_invoke)((void **)handler->lpVtbl)[3])( handler, iface, Completed );
++}
++static HRESULT WINAPI focus_get_Completed( void *iface, IUnknown **handler )
++{
++    struct focus_async *impl = FOCUS_FROM(iface);
++    if ((*handler = impl->handler)) IUnknown_AddRef( *handler );
++    return S_OK;
++}
++static HRESULT WINAPI focus_GetResults( void *iface, INT32 *status )
++{
++    *status = FOCUS_FROM(iface)->status;
++    return S_OK;
++}
++static const void *const focus_vtbl[] = { focus_QueryInterface, focus_AddRef, focus_Release, focus_GetIids,
++    focus_GetRuntimeClassName, focus_GetTrustLevel, focus_put_Completed, focus_get_Completed, focus_GetResults };
++
++static inline struct focus_async *focus_from_info( IAsyncInfo *iface )
++{
++    return CONTAINING_RECORD( iface, struct focus_async, IAsyncInfo_iface );
++}
++static HRESULT WINAPI focus_info_QueryInterface( IAsyncInfo *iface, REFIID iid, void **out )
++{
++    return focus_QueryInterface( &focus_from_info( iface )->vtbl, iid, out );
++}
++static ULONG WINAPI focus_info_AddRef( IAsyncInfo *iface ) { return focus_AddRef( &focus_from_info( iface )->vtbl ); }
++static ULONG WINAPI focus_info_Release( IAsyncInfo *iface ) { return focus_Release( &focus_from_info( iface )->vtbl ); }
++static HRESULT WINAPI focus_info_GetIids( IAsyncInfo *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI focus_info_GetRuntimeClassName( IAsyncInfo *iface, HSTRING *name )
++{
++    return focus_GetRuntimeClassName( &focus_from_info( iface )->vtbl, name );
++}
++static HRESULT WINAPI focus_info_GetTrustLevel( IAsyncInfo *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++static HRESULT WINAPI focus_info_get_Id( IAsyncInfo *iface, UINT32 *id ) { *id = 1; return S_OK; }
++static HRESULT WINAPI focus_info_get_Status( IAsyncInfo *iface, AsyncStatus *status ) { *status = Completed; return S_OK; }
++static HRESULT WINAPI focus_info_get_ErrorCode( IAsyncInfo *iface, HRESULT *error ) { *error = S_OK; return S_OK; }
++static HRESULT WINAPI focus_info_Cancel( IAsyncInfo *iface ) { return S_OK; }
++static HRESULT WINAPI focus_info_Close( IAsyncInfo *iface ) { return S_OK; }
++static const IAsyncInfoVtbl focus_info_vtbl =
++{
++    focus_info_QueryInterface, focus_info_AddRef, focus_info_Release, focus_info_GetIids,
++    focus_info_GetRuntimeClassName, focus_info_GetTrustLevel, focus_info_get_Id, focus_info_get_Status,
++    focus_info_get_ErrorCode, focus_info_Cancel, focus_info_Close,
++};
++
++/* a webcam focuses by itself: CameraFocusStatus.Locked */
++static HRESULT focus_async_new( void **out )
++{
++    struct focus_async *impl;
++
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->vtbl = focus_vtbl;
++    impl->IAsyncInfo_iface.lpVtbl = &focus_info_vtbl;
++    impl->ref = 1;
++    impl->status = 0;
++    *out = &impl->vtbl;
++    return S_OK;
++}
++
++/* ---- the native sinks (Windows.Phone.Media.Capture.Native.h) ---- */
++
++typedef struct ICameraCapturePreviewSink ICameraCapturePreviewSink;
++struct ICameraCapturePreviewSinkVtbl
++{
++    HRESULT (WINAPI *QueryInterface)( ICameraCapturePreviewSink *, REFIID, void ** );
++    ULONG (WINAPI *AddRef)( ICameraCapturePreviewSink * );
++    ULONG (WINAPI *Release)( ICameraCapturePreviewSink * );
++    void (WINAPI *OnFrameAvailable)( ICameraCapturePreviewSink *, DXGI_FORMAT format, UINT width, UINT height, BYTE *pixels );
++};
++struct ICameraCapturePreviewSink { const struct ICameraCapturePreviewSinkVtbl *lpVtbl; };
++
++typedef struct ICameraCaptureSampleSink ICameraCaptureSampleSink;
++struct ICameraCaptureSampleSinkVtbl
++{
++    HRESULT (WINAPI *QueryInterface)( ICameraCaptureSampleSink *, REFIID, void ** );
++    ULONG (WINAPI *AddRef)( ICameraCaptureSampleSink * );
++    ULONG (WINAPI *Release)( ICameraCaptureSampleSink * );
++    void (WINAPI *OnSampleAvailable)( ICameraCaptureSampleSink *, ULONGLONG time, ULONGLONG duration, DWORD size, BYTE *sample );
++};
++struct ICameraCaptureSampleSink { const struct ICameraCaptureSampleSinkVtbl *lpVtbl; };
++
++/* ---- AudioVideoCaptureDevice ---- */
++
++#define MAX_HANDLERS 8
++#define MAX_PROPERTIES 32
++
++struct handler_list
++{
++    IUnknown *handler[MAX_HANDLERS];
++    INT64 token[MAX_HANDLERS];
++};
++
++struct phone_camera
++{
++    const void *const *device_vtbl;      /* IAudioVideoCaptureDevice */
++    const void *const *closable_vtbl;    /* IClosable */
++    const void *const *camera_vtbl;      /* ICameraCaptureDevice */
++    const void *const *av_native_vtbl;   /* IAudioVideoCaptureDeviceNative */
++    const void *const *native_vtbl;      /* ICameraCaptureDeviceNative */
++    ISampleGrabberCB ISampleGrabberCB_iface;
++    LONG ref;
++    CRITICAL_SECTION cs;
++
++    INT32 sensor;
++    INT32 audio_format, video_format;
++    struct size capture, preview;        /* what the app asked for, or the camera's size */
++    IInspectable *focus_region;
++    struct { GUID id; IInspectable *value; } properties[MAX_PROPERTIES];
++    UINT32 property_count;
++    struct handler_list frame_handlers, failed_handlers, vendor_handlers;
++
++    IGraphBuilder *graph;
++    IMediaControl *control;
++    UINT32 width, height;                /* the camera's frames */
++    BYTE *frame;                         /* the newest one, top-down BGRA */
++    UINT64 serial;
++
++    ICameraCapturePreviewSink *preview_sink;
++    DXGI_FORMAT preview_format;
++    ICameraCaptureSampleSink *video_sink, *audio_sink;
++    ID3D11Device *d3d_device;
++    ID3D11DeviceContext *d3d_context;
++    BOOL recording;
++    LARGE_INTEGER record_start;
++    LONGLONG last_time;
++};
++
++static LONG64 next_token;
++
++#define CAMERA_FROM(iface, field) ((struct phone_camera *)((char *)(iface) - offsetof(struct phone_camera, field)))
++
++static HRESULT handler_add( struct phone_camera *impl, struct handler_list *list, IUnknown *handler, EventRegistrationToken *token )
++{
++    UINT32 i;
++
++    if (!handler) return E_INVALIDARG;
++    EnterCriticalSection( &impl->cs );
++    for (i = 0; i < MAX_HANDLERS; i++) if (!list->handler[i]) break;
++    if (i < MAX_HANDLERS)
++    {
++        list->handler[i] = handler;
++        IUnknown_AddRef( handler );
++        token->value = list->token[i] = InterlockedIncrement64( &next_token );
++    }
++    LeaveCriticalSection( &impl->cs );
++    return i < MAX_HANDLERS ? S_OK : E_OUTOFMEMORY;
++}
++
++static HRESULT handler_remove( struct phone_camera *impl, struct handler_list *list, EventRegistrationToken token )
++{
++    IUnknown *handler = NULL;
++    UINT32 i;
++
++    EnterCriticalSection( &impl->cs );
++    for (i = 0; i < MAX_HANDLERS; i++)
++        if (list->handler[i] && list->token[i] == token.value)
++        {
++            handler = list->handler[i];
++            list->handler[i] = NULL;
++        }
++    LeaveCriticalSection( &impl->cs );
++    if (handler) IUnknown_Release( handler );
++    return S_OK;
++}
++
++static void handlers_clear( struct handler_list *list )
++{
++    UINT32 i;
++    for (i = 0; i < MAX_HANDLERS; i++)
++        if (list->handler[i])
++        {
++            IUnknown_Release( list->handler[i] );
++            list->handler[i] = NULL;
++        }
++}
++
++typedef HRESULT (WINAPI *typed_invoke)( IUnknown *handler, IInspectable *sender, IInspectable *args );
++
++static void handlers_invoke( struct phone_camera *impl, struct handler_list *list, IInspectable *sender )
++{
++    IUnknown *copy[MAX_HANDLERS];
++    UINT32 i, n = 0;
++
++    EnterCriticalSection( &impl->cs );
++    for (i = 0; i < MAX_HANDLERS; i++)
++        if (list->handler[i])
++        {
++            copy[n] = list->handler[i];
++            IUnknown_AddRef( copy[n] );
++            n++;
++        }
++    LeaveCriticalSection( &impl->cs );
++    for (i = 0; i < n; i++)
++    {
++        ((typed_invoke)((void **)copy[i]->lpVtbl)[3])( copy[i], sender, NULL );
++        IUnknown_Release( copy[i] );
++    }
++}
++
++/* nearest neighbour */
++static void scale_bgra( const BYTE *src, UINT32 sw, UINT32 sh, BYTE *dst, UINT32 dw, UINT32 dh )
++{
++    UINT32 x, y;
++
++    if (sw == dw && sh == dh)
++    {
++        memcpy( dst, src, dw * dh * 4 );
++        return;
++    }
++    for (y = 0; y < dh; y++)
++    {
++        const UINT32 *row = (const UINT32 *)(src + (UINT64)y * sh / dh * sw * 4);
++        UINT32 *out = (UINT32 *)(dst + y * dw * 4);
++        for (x = 0; x < dw; x++) out[x] = row[(UINT64)x * sw / dw];
++    }
++}
++
++static inline BYTE clamp_byte( int v ) { return v < 0 ? 0 : v > 255 ? 255 : v; }
++
++/* BT.601, video range: Y, then interleaved Cb Cr at half size (NV12); also gives the Y plane alone */
++static void bgra_to_nv12( const BYTE *src, UINT32 w, UINT32 h, BYTE *dst )
++{
++    BYTE *uv = dst + w * h;
++    UINT32 x, y;
++
++    for (y = 0; y < h; y++)
++    {
++        const BYTE *p = src + y * w * 4;
++        for (x = 0; x < w; x++, p += 4)
++            dst[y * w + x] = clamp_byte( ((66 * p[2] + 129 * p[1] + 25 * p[0] + 128) >> 8) + 16 );
++    }
++    for (y = 0; y + 1 < h; y += 2)
++    {
++        for (x = 0; x + 1 < w; x += 2)
++        {
++            const BYTE *a = src + (y * w + x) * 4, *b = a + w * 4;
++            int bl = (a[0] + a[4] + b[0] + b[4]) / 4, g = (a[1] + a[5] + b[1] + b[5]) / 4, r = (a[2] + a[6] + b[2] + b[6]) / 4;
++            uv[(y / 2) * w + x] = clamp_byte( ((-38 * r - 74 * g + 112 * bl + 128) >> 8) + 128 );
++            uv[(y / 2) * w + x + 1] = clamp_byte( ((112 * r - 94 * g - 18 * bl + 128) >> 8) + 128 );
++        }
++    }
++}
++
++static inline struct phone_camera *impl_from_ISampleGrabberCB( ISampleGrabberCB *iface )
++{
++    return CONTAINING_RECORD( iface, struct phone_camera, ISampleGrabberCB_iface );
++}
++
++static HRESULT WINAPI grabber_cb_QueryInterface( ISampleGrabberCB *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_ISampleGrabberCB ))
++    {
++        *out = iface;
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++/* the graph holds the callback while the device holds the graph: no reference, or neither would go */
++static ULONG WINAPI grabber_cb_AddRef( ISampleGrabberCB *iface ) { return 2; }
++static ULONG WINAPI grabber_cb_Release( ISampleGrabberCB *iface ) { return 1; }
++static HRESULT WINAPI grabber_cb_SampleCB( ISampleGrabberCB *iface, double time, IMediaSample *sample ) { return E_NOTIMPL; }
++
++/* each frame: RGB24 bottom-up (a DIB) */
++static HRESULT WINAPI grabber_cb_BufferCB( ISampleGrabberCB *iface, double time, BYTE *data, LONG size )
++{
++    struct phone_camera *impl = impl_from_ISampleGrabberCB( iface );
++    ICameraCapturePreviewSink *preview_sink;
++    ICameraCaptureSampleSink *video_sink;
++    UINT32 x, y, w, h, pw, ph, cw, ch, pitch;
++    BYTE *preview = NULL, *sample = NULL, *scaled = NULL;
++    DXGI_FORMAT preview_format;
++    ULONGLONG when = 0, duration = 0;
++    LARGE_INTEGER now, freq;
++
++    EnterCriticalSection( &impl->cs );
++    w = impl->width;
++    h = impl->height;
++    pitch = (w * 3 + 3) & ~3;
++    if (!impl->frame || size < pitch * h)
++    {
++        LeaveCriticalSection( &impl->cs );
++        return S_OK;
++    }
++    for (y = 0; y < h; y++)
++    {
++        const BYTE *src = data + (h - 1 - y) * pitch;
++        BYTE *dst = impl->frame + y * w * 4;
++        for (x = 0; x < w; x++, src += 3, dst += 4)
++        {
++            dst[0] = src[0];
++            dst[1] = src[1];
++            dst[2] = src[2];
++            dst[3] = 0xff;
++        }
++    }
++    impl->serial++;
++
++    if ((preview_sink = impl->preview_sink))
++    {
++        preview_sink->lpVtbl->AddRef( preview_sink );
++        preview_format = impl->preview_format;
++        pw = impl->preview.width;
++        ph = impl->preview.height;
++        if ((preview = malloc( pw * ph * 4 )))
++        {
++            scale_bgra( impl->frame, w, h, preview, pw, ph );
++            if (preview_format == DXGI_FORMAT_R8G8B8A8_UNORM)
++                for (x = 0; x < pw * ph; x++)
++                {
++                    BYTE t = preview[x * 4];
++                    preview[x * 4] = preview[x * 4 + 2];
++                    preview[x * 4 + 2] = t;
++                }
++        }
++    }
++    if ((video_sink = impl->recording ? impl->video_sink : NULL))
++    {
++        video_sink->lpVtbl->AddRef( video_sink );
++        cw = (UINT32)impl->capture.width & ~1;
++        ch = (UINT32)impl->capture.height & ~1;
++        QueryPerformanceCounter( &now );
++        QueryPerformanceFrequency( &freq );
++        when = (now.QuadPart - impl->record_start.QuadPart) * 10000000 / freq.QuadPart;
++        duration = impl->last_time && when > impl->last_time ? when - impl->last_time : 333333;
++        impl->last_time = when;
++        if ((scaled = malloc( cw * ch * 4 )) && (sample = malloc( cw * ch * 3 / 2 )))
++        {
++            scale_bgra( impl->frame, w, h, scaled, cw, ch );
++            bgra_to_nv12( scaled, cw, ch, sample );
++        }
++    }
++    LeaveCriticalSection( &impl->cs );
++
++    if (preview_sink)
++    {
++        if (preview) preview_sink->lpVtbl->OnFrameAvailable( preview_sink, preview_format, pw, ph, preview );
++        preview_sink->lpVtbl->Release( preview_sink );
++    }
++    if (video_sink)
++    {
++        if (sample && !(impl->serial % 100))
++            TRACE( "frame %I64u: %ux%u NV12 at %I64u to sink %p.\n", impl->serial, cw, ch, when, video_sink );
++        if (sample) video_sink->lpVtbl->OnSampleAvailable( video_sink, when, duration, cw * ch * 3 / 2, sample );
++        video_sink->lpVtbl->Release( video_sink );
++    }
++    free( preview );
++    free( scaled );
++    free( sample );
++    handlers_invoke( impl, &impl->frame_handlers, (IInspectable *)&impl->camera_vtbl );
++    return S_OK;
++}
++
++static const ISampleGrabberCBVtbl grabber_cb_vtbl =
++{
++    grabber_cb_QueryInterface,
++    grabber_cb_AddRef,
++    grabber_cb_Release,
++    grabber_cb_SampleCB,
++    grabber_cb_BufferCB,
++};
++
++/* the device whose graph has the camera: a webcam opens once, so the newest device to run takes it, as a phone's
++ * camera goes to the last app or page to open it */
++static struct phone_camera *camera_owner;
++static CRITICAL_SECTION owner_cs;
++static CRITICAL_SECTION_DEBUG owner_cs_debug =
++{
++    0, 0, &owner_cs,
++    { &owner_cs_debug.ProcessLocksList, &owner_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": owner_cs") }
++};
++static CRITICAL_SECTION owner_cs = { &owner_cs_debug, -1, 0, 0, 0, 0 };
++
++static void camera_close( struct phone_camera *impl )
++{
++    EnterCriticalSection( &owner_cs );
++    if (camera_owner == impl) camera_owner = NULL;
++    LeaveCriticalSection( &owner_cs );
++    if (impl->control)
++    {
++        IMediaControl_Stop( impl->control );
++        IMediaControl_Release( impl->control );
++        impl->control = NULL;
++    }
++    if (impl->graph)
++    {
++        IGraphBuilder_Release( impl->graph );
++        impl->graph = NULL;
++    }
++    EnterCriticalSection( &impl->cs );
++    free( impl->frame );
++    impl->frame = NULL;
++    impl->serial = 0;
++    LeaveCriticalSection( &impl->cs );
++}
++
++/* opens the camera at the size nearest to the capture resolution, and runs it */
++static HRESULT camera_run( struct phone_camera *impl )
++{
++    IBaseFilter *camera = NULL, *grabber_filter = NULL, *renderer = NULL;
++    IPin *out = NULL, *in = NULL, *grab_out = NULL, *render_in = NULL;
++    ISampleGrabber *grabber = NULL;
++    struct size chosen = impl->capture;
++    AM_MEDIA_TYPE mt = {0};
++    UINT32 w = 0, h = 0;
++    BYTE *frame;
++    HRESULT hr;
++
++    camera_close( impl );
++    EnterCriticalSection( &owner_cs );
++    if (camera_owner)
++    {
++        TRACE( "the camera passes from device %p.\n", camera_owner );
++        camera_close( camera_owner );
++    }
++    camera_owner = impl;
++    LeaveCriticalSection( &owner_cs );
++    if (FAILED(hr = create_camera_filter( &camera ))) goto done;
++    if (FAILED(hr = CoCreateInstance( &CLSID_FilterGraph, NULL, CLSCTX_INPROC_SERVER, &IID_IGraphBuilder, (void **)&impl->graph ))) goto done;
++    if (FAILED(hr = CoCreateInstance( &CLSID_SampleGrabber, NULL, CLSCTX_INPROC_SERVER, &IID_IBaseFilter, (void **)&grabber_filter ))) goto done;
++    if (FAILED(hr = CoCreateInstance( &CLSID_NullRenderer, NULL, CLSCTX_INPROC_SERVER, &IID_IBaseFilter, (void **)&renderer ))) goto done;
++    if (FAILED(hr = IBaseFilter_QueryInterface( grabber_filter, &IID_ISampleGrabber, (void **)&grabber ))) goto done;
++
++    mt.majortype = MEDIATYPE_Video;
++    mt.subtype = MEDIASUBTYPE_RGB24;
++    mt.formattype = FORMAT_VideoInfo;
++    ISampleGrabber_SetMediaType( grabber, &mt );
++    ISampleGrabber_SetBufferSamples( grabber, FALSE );
++    ISampleGrabber_SetOneShot( grabber, FALSE );
++
++    if (FAILED(hr = IGraphBuilder_AddFilter( impl->graph, camera, L"Camera" ))) goto done;
++    if (FAILED(hr = IGraphBuilder_AddFilter( impl->graph, grabber_filter, L"Grabber" ))) goto done;
++    if (FAILED(hr = IGraphBuilder_AddFilter( impl->graph, renderer, L"Renderer" ))) goto done;
++    out = filter_pin( camera, PINDIR_OUTPUT );
++    in = filter_pin( grabber_filter, PINDIR_INPUT );
++    grab_out = filter_pin( grabber_filter, PINDIR_OUTPUT );
++    render_in = filter_pin( renderer, PINDIR_INPUT );
++    if (!out || !in || !grab_out || !render_in)
++    {
++        hr = E_FAIL;
++        goto done;
++    }
++    camera_formats( out, &impl->capture, &chosen );
++    if (FAILED(hr = IGraphBuilder_Connect( impl->graph, out, in ))) goto done;
++    if (FAILED(hr = IGraphBuilder_Connect( impl->graph, grab_out, render_in ))) goto done;
++    if (SUCCEEDED(ISampleGrabber_GetConnectedMediaType( grabber, &mt )))
++    {
++        VIDEOINFOHEADER *vih = (VIDEOINFOHEADER *)mt.pbFormat;
++        if (IsEqualGUID( &mt.formattype, &FORMAT_VideoInfo ) && vih)
++        {
++            w = vih->bmiHeader.biWidth;
++            h = abs( vih->bmiHeader.biHeight );
++        }
++        CoTaskMemFree( mt.pbFormat );
++        if (mt.pUnk) IUnknown_Release( mt.pUnk );
++    }
++    if (!w || !h || !(frame = calloc( w * h, 4 )))
++    {
++        hr = E_FAIL;
++        goto done;
++    }
++    EnterCriticalSection( &impl->cs );
++    impl->width = w;
++    impl->height = h;
++    impl->frame = frame;
++    LeaveCriticalSection( &impl->cs );
++    ISampleGrabber_SetCallback( grabber, &impl->ISampleGrabberCB_iface, 1 );
++    if (SUCCEEDED(hr = IGraphBuilder_QueryInterface( impl->graph, &IID_IMediaControl, (void **)&impl->control )))
++        hr = IMediaControl_Run( impl->control );
++    if (SUCCEEDED(hr)) hr = S_OK;
++    TRACE( "camera running at %ux%u for %.0fx%.0f, %#lx.\n", w, h, impl->capture.width, impl->capture.height, hr );
++
++done:
++    if (render_in) IPin_Release( render_in );
++    if (grab_out) IPin_Release( grab_out );
++    if (in) IPin_Release( in );
++    if (out) IPin_Release( out );
++    if (grabber) ISampleGrabber_Release( grabber );
++    if (renderer) IBaseFilter_Release( renderer );
++    if (grabber_filter) IBaseFilter_Release( grabber_filter );
++    if (camera) IBaseFilter_Release( camera );
++    if (FAILED(hr))
++    {
++        ERR( "the camera failed to start: %#lx.\n", hr );
++        camera_close( impl );
++    }
++    return hr;
++}
++
++/* IUnknown and IInspectable, for every interface */
++static HRESULT camera_query( struct phone_camera *impl, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IAudioVideoCaptureDevice ))
++        *out = &impl->device_vtbl;
++    else if (IsEqualGUID( iid, &IID_IClosable_ )) *out = &impl->closable_vtbl;
++    else if (IsEqualGUID( iid, &IID_ICameraCaptureDevice )) *out = &impl->camera_vtbl;
++    else if (IsEqualGUID( iid, &IID_IAudioVideoCaptureDeviceNative )) *out = &impl->av_native_vtbl;
++    else if (IsEqualGUID( iid, &IID_ICameraCaptureDeviceNative )) *out = &impl->native_vtbl;
++    else
++    {
++        TRACE( "%s not supported.\n", debugstr_guid( iid ) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    InterlockedIncrement( &impl->ref );
++    return S_OK;
++}
++
++static ULONG camera_release( struct phone_camera *impl )
++{
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    UINT32 i;
++
++    if (!ref)
++    {
++        TRACE( "device %p gone.\n", impl );
++        camera_close( impl );
++        handlers_clear( &impl->frame_handlers );
++        handlers_clear( &impl->failed_handlers );
++        handlers_clear( &impl->vendor_handlers );
++        for (i = 0; i < impl->property_count; i++) if (impl->properties[i].value) IInspectable_Release( impl->properties[i].value );
++        if (impl->focus_region) IInspectable_Release( impl->focus_region );
++        if (impl->preview_sink) impl->preview_sink->lpVtbl->Release( impl->preview_sink );
++        if (impl->video_sink) impl->video_sink->lpVtbl->Release( impl->video_sink );
++        if (impl->audio_sink) impl->audio_sink->lpVtbl->Release( impl->audio_sink );
++        if (impl->d3d_context) ID3D11DeviceContext_Release( impl->d3d_context );
++        if (impl->d3d_device) ID3D11Device_Release( impl->d3d_device );
++        DeleteCriticalSection( &impl->cs );
++        free( impl );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI camera_GetIids( void *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI camera_GetRuntimeClassName( void *iface, HSTRING *name )
++{
++    static const WCHAR n[] = L"Windows.Phone.Media.Capture.AudioVideoCaptureDevice";
++    return WindowsCreateString( n, ARRAY_SIZE(n) - 1, name );
++}
++static HRESULT WINAPI camera_GetTrustLevel( void *iface, TrustLevel *level ) { *level = BaseTrust; return S_OK; }
++
++#define CAMERA_UNKNOWN(field) \
++    static HRESULT WINAPI field##_QueryInterface( void *iface, REFIID iid, void **out ) \
++    { return camera_query( CAMERA_FROM(iface, field##_vtbl), iid, out ); } \
++    static ULONG WINAPI field##_AddRef( void *iface ) { return InterlockedIncrement( &CAMERA_FROM(iface, field##_vtbl)->ref ); } \
++    static ULONG WINAPI field##_Release( void *iface ) { return camera_release( CAMERA_FROM(iface, field##_vtbl) ); }
++CAMERA_UNKNOWN(device)
++CAMERA_UNKNOWN(closable)
++CAMERA_UNKNOWN(camera)
++CAMERA_UNKNOWN(av_native)
++CAMERA_UNKNOWN(native)
++#undef CAMERA_UNKNOWN
++
++/* IAudioVideoCaptureDevice */
++
++static HRESULT WINAPI device_put_AudioEncodingFormat( void *iface, INT32 format )
++{
++    CAMERA_FROM(iface, device_vtbl)->audio_format = format;
++    return S_OK;
++}
++static HRESULT WINAPI device_get_AudioEncodingFormat( void *iface, INT32 *value )
++{
++    *value = CAMERA_FROM(iface, device_vtbl)->audio_format;
++    return S_OK;
++}
++static HRESULT WINAPI device_put_VideoEncodingFormat( void *iface, INT32 format )
++{
++    CAMERA_FROM(iface, device_vtbl)->video_format = format;
++    return S_OK;
++}
++static HRESULT WINAPI device_get_VideoEncodingFormat( void *iface, INT32 *value )
++{
++    *value = CAMERA_FROM(iface, device_vtbl)->video_format;
++    return S_OK;
++}
++static HRESULT WINAPI device_add_RecordingFailed( void *iface, IUnknown *handler, EventRegistrationToken *token )
++{
++    struct phone_camera *impl = CAMERA_FROM(iface, device_vtbl);
++    return handler_add( impl, &impl->failed_handlers, handler, token );
++}
++static HRESULT WINAPI device_remove_RecordingFailed( void *iface, EventRegistrationToken token )
++{
++    struct phone_camera *impl = CAMERA_FROM(iface, device_vtbl);
++    return handler_remove( impl, &impl->failed_handlers, token );
++}
++static HRESULT WINAPI device_StartRecordingToStreamAsync( void *iface, IInspectable *stream, void **value )
++{
++    /* an encoded MP4 (H.264 and AAC) written to the stream */
++    FIXME( "iface %p, stream %p: recording to a file is not supported.\n", iface, stream );
++    *value = NULL;
++    return E_NOTIMPL;
++}
++static HRESULT WINAPI device_StartRecordingToSinkAsync( void *iface, void **value )
++{
++    struct phone_camera *impl = CAMERA_FROM(iface, device_vtbl);
++
++    TRACE( "iface %p: video sink %p, audio sink %p.\n", iface, impl->video_sink, impl->audio_sink );
++    EnterCriticalSection( &impl->cs );
++    QueryPerformanceCounter( &impl->record_start );
++    impl->last_time = 0;
++    impl->recording = TRUE;
++    LeaveCriticalSection( &impl->cs );
++    if (impl->audio_sink) FIXME( "no audio samples: the microphone is not recorded.\n" );
++    return phone_async_action( value );
++}
++static HRESULT WINAPI device_StopRecordingAsync( void *iface, void **value )
++{
++    struct phone_camera *impl = CAMERA_FROM(iface, device_vtbl);
++
++    TRACE( "iface %p.\n", iface );
++    EnterCriticalSection( &impl->cs );
++    impl->recording = FALSE;
++    LeaveCriticalSection( &impl->cs );
++    return phone_async_action( value );
++}
++static const void *const device_vtbl[] =
++{
++    device_QueryInterface, device_AddRef, device_Release, camera_GetIids, camera_GetRuntimeClassName, camera_GetTrustLevel,
++    device_put_AudioEncodingFormat, device_get_AudioEncodingFormat, device_put_VideoEncodingFormat,
++    device_get_VideoEncodingFormat, device_add_RecordingFailed, device_remove_RecordingFailed,
++    device_StartRecordingToStreamAsync, device_StartRecordingToSinkAsync, device_StopRecordingAsync,
++};
++
++/* IClosable */
++
++static HRESULT WINAPI closable_Close( void *iface )
++{
++    struct phone_camera *impl = CAMERA_FROM(iface, closable_vtbl);
++    TRACE( "iface %p.\n", iface );
++    impl->recording = FALSE;
++    camera_close( impl );
++    return S_OK;
++}
++static const void *const closable_vtbl[] =
++{
++    closable_QueryInterface, closable_AddRef, closable_Release, camera_GetIids, camera_GetRuntimeClassName,
++    camera_GetTrustLevel, closable_Close,
++};
++
++/* ICameraCaptureDevice */
++
++static HRESULT WINAPI camera_get_SensorLocation( void *iface, INT32 *value )
++{
++    *value = CAMERA_FROM(iface, camera_vtbl)->sensor;
++    return S_OK;
++}
++/* the sensor's turn from the phone's portrait screen: a phone's back camera lies sideways, and the webcam's picture
++ * is upright with the phone held sideways (the screen turned to the left), as a phone's back camera is */
++static HRESULT WINAPI camera_get_SensorRotationInDegrees( void *iface, UINT32 *value )
++{
++    *value = CAMERA_FROM(iface, camera_vtbl)->sensor == SENSOR_FRONT ? 270 : 90;
++    return S_OK;
++}
++static HRESULT WINAPI camera_get_PreviewResolution( void *iface, struct size *value )
++{
++    *value = CAMERA_FROM(iface, camera_vtbl)->preview;
++    return S_OK;
++}
++static HRESULT WINAPI camera_SetPreviewResolutionAsync( void *iface, struct size value, void **out )
++{
++    struct phone_camera *impl = CAMERA_FROM(iface, camera_vtbl);
++
++    TRACE( "iface %p, %.0fx%.0f.\n", iface, value.width, value.height );
++    if (value.width < 2 || value.height < 2) return E_INVALIDARG;
++    EnterCriticalSection( &impl->cs );
++    impl->preview = value;
++    LeaveCriticalSection( &impl->cs );
++    return phone_async_action( out );
++}
++static HRESULT WINAPI camera_get_CaptureResolution( void *iface, struct size *value )
++{
++    *value = CAMERA_FROM(iface, camera_vtbl)->capture;
++    return S_OK;
++}
++static HRESULT WINAPI camera_SetCaptureResolutionAsync( void *iface, struct size value, void **out )
++{
++    struct phone_camera *impl = CAMERA_FROM(iface, camera_vtbl);
++    BOOL running = impl->control != NULL;
++
++    TRACE( "iface %p, %.0fx%.0f.\n", iface, value.width, value.height );
++    if (value.width < 2 || value.height < 2) return E_INVALIDARG;
++    impl->capture = value;
++    if (running) camera_run( impl );
++    return phone_async_action( out );
++}
++static HRESULT WINAPI camera_add_PreviewFrameAvailable( void *iface, IUnknown *handler, EventRegistrationToken *token )
++{
++    struct phone_camera *impl = CAMERA_FROM(iface, camera_vtbl);
++    return handler_add( impl, &impl->frame_handlers, handler, token );
++}
++static HRESULT WINAPI camera_remove_PreviewFrameAvailable( void *iface, EventRegistrationToken token )
++{
++    struct phone_camera *impl = CAMERA_FROM(iface, camera_vtbl);
++    return handler_remove( impl, &impl->frame_handlers, token );
++}
++static HRESULT WINAPI camera_add_VendorSpecificDataAvailable( void *iface, IUnknown *handler, EventRegistrationToken *token )
++{
++    struct phone_camera *impl = CAMERA_FROM(iface, camera_vtbl);
++    return handler_add( impl, &impl->vendor_handlers, handler, token );
++}
++static HRESULT WINAPI camera_remove_VendorSpecificDataAvailable( void *iface, EventRegistrationToken token )
++{
++    struct phone_camera *impl = CAMERA_FROM(iface, camera_vtbl);
++    return handler_remove( impl, &impl->vendor_handlers, token );
++}
++/* the properties the app set (KnownCameraGeneralProperties, KnownCameraAudioVideoProperties ...) */
++static HRESULT WINAPI camera_GetProperty( void *iface, GUID id, IInspectable **value )
++{
++    struct phone_camera *impl = CAMERA_FROM(iface, camera_vtbl);
++    UINT32 i;
++
++    *value = NULL;
++    EnterCriticalSection( &impl->cs );
++    for (i = 0; i < impl->property_count; i++)
++        if (IsEqualGUID( &impl->properties[i].id, &id ))
++        {
++            if ((*value = impl->properties[i].value)) IInspectable_AddRef( *value );
++            break;
++        }
++    LeaveCriticalSection( &impl->cs );
++    TRACE( "iface %p, %s: %p.\n", iface, debugstr_guid( &id ), *value );
++    return S_OK;
++}
++static HRESULT WINAPI camera_SetProperty( void *iface, GUID id, IInspectable *value )
++{
++    struct phone_camera *impl = CAMERA_FROM(iface, camera_vtbl);
++    IInspectable *old = NULL;
++    UINT32 i;
++
++    TRACE( "iface %p, %s, %p.\n", iface, debugstr_guid( &id ), value );
++    EnterCriticalSection( &impl->cs );
++    for (i = 0; i < impl->property_count; i++) if (IsEqualGUID( &impl->properties[i].id, &id )) break;
++    if (i < MAX_PROPERTIES)
++    {
++        if (i == impl->property_count) impl->property_count++;
++        old = impl->properties[i].value;
++        impl->properties[i].id = id;
++        if ((impl->properties[i].value = value)) IInspectable_AddRef( value );
++    }
++    LeaveCriticalSection( &impl->cs );
++    if (old) IInspectable_Release( old );
++    return S_OK;
++}
++static HRESULT WINAPI camera_get_FocusRegion( void *iface, IInspectable **value )
++{
++    struct phone_camera *impl = CAMERA_FROM(iface, camera_vtbl);
++    if ((*value = impl->focus_region)) IInspectable_AddRef( *value );
++    return S_OK;
++}
++static HRESULT WINAPI camera_put_FocusRegion( void *iface, IInspectable *value )
++{
++    struct phone_camera *impl = CAMERA_FROM(iface, camera_vtbl);
++    if (value) IInspectable_AddRef( value );
++    if (impl->focus_region) IInspectable_Release( impl->focus_region );
++    impl->focus_region = value;
++    return S_OK;
++}
++static HRESULT WINAPI camera_FocusAsync( void *iface, void **value ) { return focus_async_new( value ); }
++static HRESULT WINAPI camera_ResetFocusAsync( void *iface, void **value ) { return focus_async_new( value ); }
++
++/* the newest frame at the preview resolution, BGRA; FALSE before the first one */
++static BOOL preview_copy( struct phone_camera *impl, BYTE **bgra, UINT32 *w, UINT32 *h )
++{
++    BOOL ret = FALSE;
++
++    EnterCriticalSection( &impl->cs );
++    *w = (UINT32)impl->preview.width & ~1;
++    *h = (UINT32)impl->preview.height & ~1;
++    if (impl->frame && impl->serial && (*bgra = malloc( *w * *h * 4 )))
++    {
++        scale_bgra( impl->frame, impl->width, impl->height, *bgra, *w, *h );
++        ret = TRUE;
++    }
++    LeaveCriticalSection( &impl->cs );
++    return ret;
++}
++static HRESULT WINAPI camera_GetPreviewBufferArgb( void *iface, UINT32 count, INT32 *pixels )
++{
++    UINT32 w, h;
++    BYTE *bgra;
++
++    if (count) memset( pixels, 0, count * sizeof(*pixels) );
++    if (!preview_copy( CAMERA_FROM(iface, camera_vtbl), &bgra, &w, &h )) return S_OK;
++    memcpy( pixels, bgra, min( count, w * h ) * 4 );   /* BGRA in memory is ARGB as a little-endian integer */
++    free( bgra );
++    return S_OK;
++}
++static HRESULT WINAPI camera_GetPreviewBufferY( void *iface, UINT32 count, BYTE *pixels )
++{
++    UINT32 w, h;
++    BYTE *bgra, *nv12;
++
++    if (count) memset( pixels, 0, count );
++    if (!preview_copy( CAMERA_FROM(iface, camera_vtbl), &bgra, &w, &h )) return S_OK;
++    if ((nv12 = malloc( w * h * 3 / 2 )))
++    {
++        bgra_to_nv12( bgra, w, h, nv12 );
++        memcpy( pixels, nv12, min( count, w * h ) );
++        free( nv12 );
++    }
++    free( bgra );
++    return S_OK;
++}
++static HRESULT WINAPI camera_GetPreviewBufferYCbCr( void *iface, UINT32 count, BYTE *pixels )
++{
++    UINT32 w, h;
++    BYTE *bgra, *nv12;
++
++    if (count) memset( pixels, 0, count );
++    if (!preview_copy( CAMERA_FROM(iface, camera_vtbl), &bgra, &w, &h )) return S_OK;
++    if ((nv12 = malloc( w * h * 3 / 2 )))
++    {
++        bgra_to_nv12( bgra, w, h, nv12 );
++        memcpy( pixels, nv12, min( count, w * h * 3 / 2 ) );
++        free( nv12 );
++    }
++    free( bgra );
++    return S_OK;
++}
++static const void *const camera_vtbl[] =
++{
++    camera_QueryInterface, camera_AddRef, camera_Release, camera_GetIids, camera_GetRuntimeClassName, camera_GetTrustLevel,
++    camera_get_SensorLocation, camera_get_SensorRotationInDegrees, camera_get_PreviewResolution,
++    camera_SetPreviewResolutionAsync, camera_get_CaptureResolution, camera_SetCaptureResolutionAsync,
++    camera_add_PreviewFrameAvailable, camera_remove_PreviewFrameAvailable, camera_add_VendorSpecificDataAvailable,
++    camera_remove_VendorSpecificDataAvailable, camera_GetProperty, camera_SetProperty, camera_get_FocusRegion,
++    camera_put_FocusRegion, camera_FocusAsync, camera_ResetFocusAsync, camera_GetPreviewBufferArgb,
++    camera_GetPreviewBufferY, camera_GetPreviewBufferYCbCr,
++};
++
++/* IAudioVideoCaptureDeviceNative */
++
++static HRESULT WINAPI av_native_SetAudioSampleSink( void *iface, ICameraCaptureSampleSink *sink )
++{
++    struct phone_camera *impl = CAMERA_FROM(iface, av_native_vtbl);
++    ICameraCaptureSampleSink *old;
++
++    TRACE( "iface %p, sink %p.\n", iface, sink );
++    if (sink) sink->lpVtbl->AddRef( sink );
++    EnterCriticalSection( &impl->cs );
++    old = impl->audio_sink;
++    impl->audio_sink = sink;
++    LeaveCriticalSection( &impl->cs );
++    if (old) old->lpVtbl->Release( old );
++    return S_OK;
++}
++static HRESULT WINAPI av_native_SetVideoSampleSink( void *iface, ICameraCaptureSampleSink *sink )
++{
++    struct phone_camera *impl = CAMERA_FROM(iface, av_native_vtbl);
++    ICameraCaptureSampleSink *old;
++
++    TRACE( "iface %p, sink %p.\n", iface, sink );
++    if (sink) sink->lpVtbl->AddRef( sink );
++    EnterCriticalSection( &impl->cs );
++    old = impl->video_sink;
++    impl->video_sink = sink;
++    LeaveCriticalSection( &impl->cs );
++    if (old) old->lpVtbl->Release( old );
++    return S_OK;
++}
++static const void *const av_native_vtbl[] =
++{
++    av_native_QueryInterface, av_native_AddRef, av_native_Release, av_native_SetAudioSampleSink, av_native_SetVideoSampleSink,
++};
++
++/* ICameraCaptureDeviceNative */
++
++static HRESULT WINAPI native_SetPreviewSink( void *iface, ICameraCapturePreviewSink *sink )
++{
++    struct phone_camera *impl = CAMERA_FROM(iface, native_vtbl);
++    ICameraCapturePreviewSink *old;
++
++    TRACE( "iface %p, sink %p.\n", iface, sink );
++    if (sink) sink->lpVtbl->AddRef( sink );
++    EnterCriticalSection( &impl->cs );
++    old = impl->preview_sink;
++    impl->preview_sink = sink;
++    LeaveCriticalSection( &impl->cs );
++    if (old) old->lpVtbl->Release( old );
++    return S_OK;
++}
++static HRESULT WINAPI native_SetPreviewFormat( void *iface, DXGI_FORMAT format )
++{
++    struct phone_camera *impl = CAMERA_FROM(iface, native_vtbl);
++
++    TRACE( "iface %p, format %u.\n", iface, format );
++    if (format != DXGI_FORMAT_B8G8R8A8_UNORM && format != DXGI_FORMAT_R8G8B8A8_UNORM)
++    {
++        FIXME( "preview format %u not supported.\n", format );
++        return E_INVALIDARG;
++    }
++    impl->preview_format = format;
++    return S_OK;
++}
++static HRESULT WINAPI native_GetPreviewBufferTexture( void *iface, ID3D11Texture2D *texture )
++{
++    struct phone_camera *impl = CAMERA_FROM(iface, native_vtbl);
++    D3D11_TEXTURE2D_DESC desc;
++    UINT32 w, h, x;
++    BYTE *bgra;
++
++    TRACE( "iface %p, texture %p.\n", iface, texture );
++    if (!texture || !impl->d3d_context) return E_INVALIDARG;
++    if (!preview_copy( impl, &bgra, &w, &h )) return S_OK;
++    ID3D11Texture2D_GetDesc( texture, &desc );
++    if (desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM)
++        for (x = 0; x < w * h; x++)
++        {
++            BYTE t = bgra[x * 4];
++            bgra[x * 4] = bgra[x * 4 + 2];
++            bgra[x * 4 + 2] = t;
++        }
++    if (desc.Width >= w && desc.Height >= h)
++    {
++        D3D11_BOX box = { 0, 0, 0, w, h, 1 };
++        ID3D11DeviceContext_UpdateSubresource( impl->d3d_context, (ID3D11Resource *)texture, 0, &box, bgra, w * 4, 0 );
++    }
++    free( bgra );
++    return S_OK;
++}
++static HRESULT WINAPI native_SetDevice( void *iface, ID3D11Device *device, ID3D11DeviceContext *context )
++{
++    struct phone_camera *impl = CAMERA_FROM(iface, native_vtbl);
++
++    TRACE( "iface %p, device %p, context %p.\n", iface, device, context );
++    if (device) ID3D11Device_AddRef( device );
++    if (context) ID3D11DeviceContext_AddRef( context );
++    if (impl->d3d_device) ID3D11Device_Release( impl->d3d_device );
++    if (impl->d3d_context) ID3D11DeviceContext_Release( impl->d3d_context );
++    impl->d3d_device = device;
++    impl->d3d_context = context;
++    return S_OK;
++}
++static const void *const native_vtbl[] =
++{
++    native_QueryInterface, native_AddRef, native_Release, native_SetPreviewSink, native_SetPreviewFormat,
++    native_GetPreviewBufferTexture, native_SetDevice,
++};
++
++/* AudioVideoCaptureDevice.OpenAsync and OpenForVideoOnlyAsync: the camera, running at the size asked for (or the
++ * nearest it has); a sensor the computer doesn't have fails as on a phone */
++HRESULT camera_open( void *iface, INT32 sensor, struct size resolution, IInspectable **value )
++{
++    struct phone_camera *impl;
++    HRESULT hr;
++
++    TRACE( "sensor %d, %.0fx%.0f.\n", sensor, resolution.width, resolution.height );
++    *value = NULL;
++    if (!sensor_present( sensor )) return HRESULT_FROM_WIN32( ERROR_DEVICE_NOT_CONNECTED );
++    if (!(impl = calloc( 1, sizeof(*impl) ))) return E_OUTOFMEMORY;
++    impl->device_vtbl = device_vtbl;
++    impl->closable_vtbl = closable_vtbl;
++    impl->camera_vtbl = camera_vtbl;
++    impl->av_native_vtbl = av_native_vtbl;
++    impl->native_vtbl = native_vtbl;
++    impl->ISampleGrabberCB_iface.lpVtbl = &grabber_cb_vtbl;
++    impl->ref = 1;
++    InitializeCriticalSection( &impl->cs );
++    impl->sensor = sensor;
++    impl->preview_format = DXGI_FORMAT_B8G8R8A8_UNORM;
++    if (resolution.width < 2 || resolution.height < 2) resolution = camera_sizes[0];
++    impl->capture = impl->preview = resolution;
++    if (FAILED(hr = camera_run( impl )))
++    {
++        camera_release( impl );
++        return hr;
++    }
++    return phone_async_object( &IID_IAsyncOperation_AudioVideoCaptureDevice, (IInspectable *)&impl->device_vtbl, (void **)value );
++}
+diff --git a/dlls/windows.phone/Makefile.in b/dlls/windows.phone/Makefile.in
+--- a/dlls/windows.phone/Makefile.in
++++ b/dlls/windows.phone/Makefile.in
+@@ -1,8 +1,9 @@
+ MODULE    = windows.phone.dll
+-IMPORTS   = combase advapi32 user32 uuid
++IMPORTS   = combase ole32 oleaut32 strmiids advapi32 user32 uuid
+ PARENTSRC = ../twinapi.appcore
+ 
+ SOURCES = \
++	camera.c \
+ 	classes.idl \
+ 	main.c \
+ 	phone.c \
+diff --git a/dlls/windows.phone/phone_gen.c b/dlls/windows.phone/phone_gen.c
+--- a/dlls/windows.phone/phone_gen.c
++++ b/dlls/windows.phone/phone_gen.c
+@@ -1,5 +1,5 @@
+ /* Generated by scripts/winrt-bag-gen.py from Windows metadata: do not edit, run the script again.
+- * Windows.Phone.ApplicationModel.* Windows.Phone.Devices.Notification.* Windows.Phone.Devices.Power.* Windows.Phone.Management.Deployment.* Windows.Phone.Media.Devices.* Windows.Phone.Notification.Management.* Windows.Phone.PersonalInformation.* Windows.Phone.PersonalInformation.Provisioning.* Windows.Phone.StartScreen.* Windows.Phone.System.* Windows.Phone.System.Power.* Windows.Phone.System.Profile.* Windows.Phone.System.UserProfile.GameServices.Core.* Windows.Phone.UI.Input.* Windows.Phone.Media.Capture.* Windows.Phone.Networking.NetworkOperators.* Windows.Phone.Networking.Voip.* Windows.Phone.Speech.Recognition.* Windows.Phone.Speech.Synthesis.* Windows.Phone.Speech.VoiceCommands.* Windows.Phone.Storage.SharedAccess.* Windows.Phone.System.Analytics.* Windows.Phone.System.Memory.* Windows.Phone.System.UserProfile.* Windows.Phone.UI.Core.* Windows.UI.ViewManagement.StatusBar Windows.UI.ViewManagement.StatusBarProgressIndicator Windows.Media.SpeechRecognition.VoiceCommandManager Windows.Media.SpeechRecognition.VoiceCommandSet Windows.Media.Capture.ScreenCapture Windows.Media.Capture.SourceSuspensionChangedEventArgs Windows.ApplicationModel.CameraApplicationManager Windows.Media.Effects.SlowMotionEffectDefinition --hand=IHardwareButtonsStatics.add_BackPressed=hardware_buttons_add_back --hand=IHardwareButtonsStatics.remove_BackPressed=hardware_buttons_remove_back --hand=IVibrationDevice.Vibrate=vibration_vibrate --hand=IVibrationDevice.Cancel=vibration_cancel --hand=IBattery.get_RemainingChargePercent=battery_percent --hand=IBattery.get_RemainingDischargeTime=battery_discharge_time --hand=IPowerManagerStatics.get_PowerSavingMode=power_saving_mode --hand=IPowerManagerStatics2.get_PowerSavingModeEnabled=power_saving_enabled --hand=IGameServicePropertyCollection.GetPropertyAsync=game_property --hand=IStatusBarStatics.GetForCurrentView=status_bar_current --hand=IMemoryManagerStatics.get_ProcessCommittedBytes=memory_committed_bytes --hand=IMemoryManagerStatics.get_ProcessCommittedLimit=memory_committed_limit --hand=IHostInformationStatics.get_PublisherHostId=host_publisher_id --hand=IHardwareButtonsStatics2.add_CameraHalfPressed=camera_half_add --hand=IHardwareButtonsStatics2.remove_CameraHalfPressed=camera_half_remove --hand=IHardwareButtonsStatics2.add_CameraPressed=camera_pressed_add --hand=IHardwareButtonsStatics2.remove_CameraPressed=camera_pressed_remove --hand=IHardwareButtonsStatics2.add_CameraReleased=camera_released_add --hand=IHardwareButtonsStatics2.remove_CameraReleased=camera_released_remove --hand=IStatusBar.ShowAsync=status_bar_show --hand=IStatusBar.HideAsync=status_bar_hide --hand=IStatusBar.put_BackgroundOpacity=status_bar_put_opacity --hand=IStatusBar.put_ForegroundColor=status_bar_put_foreground --hand=IStatusBar.put_BackgroundColor=status_bar_put_background --hand=IStatusBarProgressIndicator.ShowAsync=progress_show --hand=IStatusBarProgressIndicator.HideAsync=progress_hide --hand=IStatusBarProgressIndicator.put_Text=progress_put_text --hand=IStatusBarProgressIndicator.put_ProgressValue=progress_put_value --channel=phone */
++ * Windows.Phone.ApplicationModel.* Windows.Phone.Devices.Notification.* Windows.Phone.Devices.Power.* Windows.Phone.Management.Deployment.* Windows.Phone.Media.Devices.* Windows.Phone.Notification.Management.* Windows.Phone.PersonalInformation.* Windows.Phone.PersonalInformation.Provisioning.* Windows.Phone.StartScreen.* Windows.Phone.System.* Windows.Phone.System.Power.* Windows.Phone.System.Profile.* Windows.Phone.System.UserProfile.GameServices.Core.* Windows.Phone.UI.Input.* Windows.Phone.Media.Capture.* Windows.Phone.Networking.NetworkOperators.* Windows.Phone.Networking.Voip.* Windows.Phone.Speech.Recognition.* Windows.Phone.Speech.Synthesis.* Windows.Phone.Speech.VoiceCommands.* Windows.Phone.Storage.SharedAccess.* Windows.Phone.System.Analytics.* Windows.Phone.System.Memory.* Windows.Phone.System.UserProfile.* Windows.Phone.UI.Core.* Windows.UI.ViewManagement.StatusBar Windows.UI.ViewManagement.StatusBarProgressIndicator Windows.Media.SpeechRecognition.VoiceCommandManager Windows.Media.SpeechRecognition.VoiceCommandSet Windows.Media.Capture.ScreenCapture Windows.Media.Capture.SourceSuspensionChangedEventArgs Windows.ApplicationModel.CameraApplicationManager Windows.Media.Effects.SlowMotionEffectDefinition --hand=IHardwareButtonsStatics.add_BackPressed=hardware_buttons_add_back --hand=IHardwareButtonsStatics.remove_BackPressed=hardware_buttons_remove_back --hand=IVibrationDevice.Vibrate=vibration_vibrate --hand=IVibrationDevice.Cancel=vibration_cancel --hand=IBattery.get_RemainingChargePercent=battery_percent --hand=IBattery.get_RemainingDischargeTime=battery_discharge_time --hand=IPowerManagerStatics.get_PowerSavingMode=power_saving_mode --hand=IPowerManagerStatics2.get_PowerSavingModeEnabled=power_saving_enabled --hand=IGameServicePropertyCollection.GetPropertyAsync=game_property --hand=IStatusBarStatics.GetForCurrentView=status_bar_current --hand=IMemoryManagerStatics.get_ProcessCommittedBytes=memory_committed_bytes --hand=IMemoryManagerStatics.get_ProcessCommittedLimit=memory_committed_limit --hand=IHostInformationStatics.get_PublisherHostId=host_publisher_id --hand=IHardwareButtonsStatics2.add_CameraHalfPressed=camera_half_add --hand=IHardwareButtonsStatics2.remove_CameraHalfPressed=camera_half_remove --hand=IHardwareButtonsStatics2.add_CameraPressed=camera_pressed_add --hand=IHardwareButtonsStatics2.remove_CameraPressed=camera_pressed_remove --hand=IHardwareButtonsStatics2.add_CameraReleased=camera_released_add --hand=IHardwareButtonsStatics2.remove_CameraReleased=camera_released_remove --hand=IStatusBar.ShowAsync=status_bar_show --hand=IStatusBar.HideAsync=status_bar_hide --hand=IStatusBar.put_BackgroundOpacity=status_bar_put_opacity --hand=IStatusBar.put_ForegroundColor=status_bar_put_foreground --hand=IStatusBar.put_BackgroundColor=status_bar_put_background --hand=IStatusBarProgressIndicator.ShowAsync=progress_show --hand=IStatusBarProgressIndicator.HideAsync=progress_hide --hand=IStatusBarProgressIndicator.put_Text=progress_put_text --hand=IStatusBarProgressIndicator.put_ProgressValue=progress_put_value --hand=IAudioVideoCaptureDeviceStatics.OpenAsync=camera_open --hand=IAudioVideoCaptureDeviceStatics.OpenForVideoOnlyAsync=camera_open --hand=IAudioVideoCaptureDeviceStatics.get_AvailableSensorLocations=camera_sensor_locations --hand=IPhotoCaptureDeviceStatics.get_AvailableSensorLocations=camera_sensor_locations --hand=IAudioVideoCaptureDeviceStatics.GetAvailablePreviewResolutions=camera_resolutions --hand=IAudioVideoCaptureDeviceStatics.GetAvailableCaptureResolutions=camera_resolutions --hand=IPhotoCaptureDeviceStatics.GetAvailablePreviewResolutions=camera_resolutions --hand=IPhotoCaptureDeviceStatics.GetAvailableCaptureResolutions=camera_resolutions --channel=phone */
+ 
+ #include <stdarg.h>
+ #include "windef.h"
+@@ -15,9 +15,9 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(phone);
+ 
+-typedef struct { UINT32 v[4]; } bag_struct16_4;
+-typedef struct { UINT32 v[2]; } bag_struct8_4;
+ typedef struct { UINT64 v[1]; } bag_struct8_8;
++typedef struct { FLOAT v[2]; } bag_structf2;
++typedef struct { FLOAT v[4]; } bag_structf4;
+ 
+ static const GUID IID_bag_IAsyncAction = {0x5a648006,0x843a,0x4da9,{0x86,0x5b,0x9d,0x26,0xe5,0xdf,0xad,0x7b}};
+ static const GUID IID_bag_Windows_ApplicationModel_ICameraApplicationManagerStatics = {0x9599ddce,0x9bd3,0x435c,{0x80,0x54,0xc1,0xad,0xd5,0x00,0x28,0xfe}};
+@@ -3807,15 +3807,17 @@
+ static const struct bag_class *const bag_autos_Windows_Phone_UI_Input_HardwareButtons[] = { NULL };
+ static const struct bag_class bag_class_Windows_Phone_UI_Input_HardwareButtons = { L"Windows.Phone.UI.Input.HardwareButtons", 0, bag_iids_Windows_Phone_UI_Input_HardwareButtons, bag_vtbls_Windows_Phone_UI_Input_HardwareButtons, 0, bag_names_Windows_Phone_UI_Input_HardwareButtons, bag_kinds_Windows_Phone_UI_Input_HardwareButtons, bag_autos_Windows_Phone_UI_Input_HardwareButtons, FALSE, NULL, &bag_class_Windows_Phone_UI_Input_HardwareButtons_statics, NULL };
+ 
+-static HRESULT WINAPI bag_Windows_Phone_Media_Capture_AudioVideoCaptureDevice_statics_IAudioVideoCaptureDeviceStatics_OpenAsync( void *iface, INT32 sensor, bag_struct8_4 initialResolution, IInspectable * *value )
++static HRESULT WINAPI bag_Windows_Phone_Media_Capture_AudioVideoCaptureDevice_statics_IAudioVideoCaptureDeviceStatics_OpenAsync( void *iface, INT32 sensor, bag_structf2 initialResolution, IInspectable * *value )
+ {
++    extern HRESULT camera_open( void *iface, INT32 sensor, bag_structf2 initialResolution, IInspectable * *value );
+     TRACE( "iface %p.\n", iface );
+-    return bag_async_new( &IID_bag_p_ab2e489f_cbc1_514b_8cbd_cda0e647dd17, BAG_RESULT_OBJECT, bag_new( &bag_class_Windows_Phone_Media_Capture_AudioVideoCaptureDevice ), NULL, 0, (void **)value );
++    return camera_open( iface, sensor, initialResolution, value );
+ }
+-static HRESULT WINAPI bag_Windows_Phone_Media_Capture_AudioVideoCaptureDevice_statics_IAudioVideoCaptureDeviceStatics_OpenForVideoOnlyAsync( void *iface, INT32 sensor, bag_struct8_4 initialResolution, IInspectable * *value )
++static HRESULT WINAPI bag_Windows_Phone_Media_Capture_AudioVideoCaptureDevice_statics_IAudioVideoCaptureDeviceStatics_OpenForVideoOnlyAsync( void *iface, INT32 sensor, bag_structf2 initialResolution, IInspectable * *value )
+ {
++    extern HRESULT camera_open( void *iface, INT32 sensor, bag_structf2 initialResolution, IInspectable * *value );
+     TRACE( "iface %p.\n", iface );
+-    return bag_async_new( &IID_bag_p_ab2e489f_cbc1_514b_8cbd_cda0e647dd17, BAG_RESULT_OBJECT, bag_new( &bag_class_Windows_Phone_Media_Capture_AudioVideoCaptureDevice ), NULL, 0, (void **)value );
++    return camera_open( iface, sensor, initialResolution, value );
+ }
+ static HRESULT WINAPI bag_Windows_Phone_Media_Capture_AudioVideoCaptureDevice_statics_IAudioVideoCaptureDeviceStatics_OpenForAudioOnlyAsync( void *iface, IInspectable * *value )
+ {
+@@ -3824,20 +3826,21 @@
+ }
+ static HRESULT WINAPI bag_Windows_Phone_Media_Capture_AudioVideoCaptureDevice_statics_IAudioVideoCaptureDeviceStatics_get_AvailableSensorLocations( void *iface, IInspectable * *value )
+ {
++    extern HRESULT camera_sensor_locations( void *iface, IInspectable * *value );
+     TRACE( "iface %p.\n", iface );
+-    return bag_get_object( iface, 0, (void **)value );
++    return camera_sensor_locations( iface, value );
+ }
+ static HRESULT WINAPI bag_Windows_Phone_Media_Capture_AudioVideoCaptureDevice_statics_IAudioVideoCaptureDeviceStatics_GetAvailablePreviewResolutions( void *iface, INT32 sensor, IInspectable * *value )
+ {
++    extern HRESULT camera_resolutions( void *iface, INT32 sensor, IInspectable * *value );
+     TRACE( "iface %p.\n", iface );
+-    *value = NULL;
+-    return S_OK;
++    return camera_resolutions( iface, sensor, value );
+ }
+ static HRESULT WINAPI bag_Windows_Phone_Media_Capture_AudioVideoCaptureDevice_statics_IAudioVideoCaptureDeviceStatics_GetAvailableCaptureResolutions( void *iface, INT32 sensor, IInspectable * *value )
+ {
++    extern HRESULT camera_resolutions( void *iface, INT32 sensor, IInspectable * *value );
+     TRACE( "iface %p.\n", iface );
+-    *value = NULL;
+-    return S_OK;
++    return camera_resolutions( iface, sensor, value );
+ }
+ static HRESULT WINAPI bag_Windows_Phone_Media_Capture_AudioVideoCaptureDevice_statics_IAudioVideoCaptureDeviceStatics_get_SupportedAudioEncodingFormats( void *iface, IInspectable * *value )
+ {
+@@ -3966,22 +3969,22 @@
+     TRACE( "iface %p.\n", iface );
+     return bag_get_value( iface, 3, value, sizeof(*value) );
+ }
+-static HRESULT WINAPI bag_Windows_Phone_Media_Capture_AudioVideoCaptureDevice_ICameraCaptureDevice_get_PreviewResolution( void *iface, bag_struct8_4 *value )
++static HRESULT WINAPI bag_Windows_Phone_Media_Capture_AudioVideoCaptureDevice_ICameraCaptureDevice_get_PreviewResolution( void *iface, bag_structf2 *value )
+ {
+     TRACE( "iface %p.\n", iface );
+     return bag_get_value( iface, 4, value, sizeof(*value) );
+ }
+-static HRESULT WINAPI bag_Windows_Phone_Media_Capture_AudioVideoCaptureDevice_ICameraCaptureDevice_SetPreviewResolutionAsync( void *iface, bag_struct8_4 value_in, IInspectable * *value )
++static HRESULT WINAPI bag_Windows_Phone_Media_Capture_AudioVideoCaptureDevice_ICameraCaptureDevice_SetPreviewResolutionAsync( void *iface, bag_structf2 value_in, IInspectable * *value )
+ {
+     TRACE( "iface %p.\n", iface );
+     return bag_async_new( &IID_bag_IAsyncAction, BAG_RESULT_NONE, NULL, NULL, 0, (void **)value );
+ }
+-static HRESULT WINAPI bag_Windows_Phone_Media_Capture_AudioVideoCaptureDevice_ICameraCaptureDevice_get_CaptureResolution( void *iface, bag_struct8_4 *value )
++static HRESULT WINAPI bag_Windows_Phone_Media_Capture_AudioVideoCaptureDevice_ICameraCaptureDevice_get_CaptureResolution( void *iface, bag_structf2 *value )
+ {
+     TRACE( "iface %p.\n", iface );
+     return bag_get_value( iface, 5, value, sizeof(*value) );
+ }
+-static HRESULT WINAPI bag_Windows_Phone_Media_Capture_AudioVideoCaptureDevice_ICameraCaptureDevice_SetCaptureResolutionAsync( void *iface, bag_struct8_4 value_in, IInspectable * *value )
++static HRESULT WINAPI bag_Windows_Phone_Media_Capture_AudioVideoCaptureDevice_ICameraCaptureDevice_SetCaptureResolutionAsync( void *iface, bag_structf2 value_in, IInspectable * *value )
+ {
+     TRACE( "iface %p.\n", iface );
+     return bag_async_new( &IID_bag_IAsyncAction, BAG_RESULT_NONE, NULL, NULL, 0, (void **)value );
+@@ -4475,27 +4478,28 @@
+ static const struct bag_class *const bag_autos_Windows_Phone_Media_Capture_KnownCameraPhotoProperties[] = { NULL };
+ static const struct bag_class bag_class_Windows_Phone_Media_Capture_KnownCameraPhotoProperties = { L"Windows.Phone.Media.Capture.KnownCameraPhotoProperties", 0, bag_iids_Windows_Phone_Media_Capture_KnownCameraPhotoProperties, bag_vtbls_Windows_Phone_Media_Capture_KnownCameraPhotoProperties, 0, bag_names_Windows_Phone_Media_Capture_KnownCameraPhotoProperties, bag_kinds_Windows_Phone_Media_Capture_KnownCameraPhotoProperties, bag_autos_Windows_Phone_Media_Capture_KnownCameraPhotoProperties, FALSE, NULL, &bag_class_Windows_Phone_Media_Capture_KnownCameraPhotoProperties_statics, NULL };
+ 
+-static HRESULT WINAPI bag_Windows_Phone_Media_Capture_PhotoCaptureDevice_statics_IPhotoCaptureDeviceStatics_OpenAsync( void *iface, INT32 sensor, bag_struct8_4 initialResolution, IInspectable * *value )
++static HRESULT WINAPI bag_Windows_Phone_Media_Capture_PhotoCaptureDevice_statics_IPhotoCaptureDeviceStatics_OpenAsync( void *iface, INT32 sensor, bag_structf2 initialResolution, IInspectable * *value )
+ {
+     TRACE( "iface %p.\n", iface );
+     return bag_async_new( &IID_bag_p_ce69bb4c_40fd_58df_a622_e9a8a660c1c8, BAG_RESULT_OBJECT, bag_new( &bag_class_Windows_Phone_Media_Capture_PhotoCaptureDevice ), NULL, 0, (void **)value );
+ }
+ static HRESULT WINAPI bag_Windows_Phone_Media_Capture_PhotoCaptureDevice_statics_IPhotoCaptureDeviceStatics_get_AvailableSensorLocations( void *iface, IInspectable * *value )
+ {
++    extern HRESULT camera_sensor_locations( void *iface, IInspectable * *value );
+     TRACE( "iface %p.\n", iface );
+-    return bag_get_object( iface, 0, (void **)value );
++    return camera_sensor_locations( iface, value );
+ }
+ static HRESULT WINAPI bag_Windows_Phone_Media_Capture_PhotoCaptureDevice_statics_IPhotoCaptureDeviceStatics_GetAvailablePreviewResolutions( void *iface, INT32 sensor, IInspectable * *value )
+ {
++    extern HRESULT camera_resolutions( void *iface, INT32 sensor, IInspectable * *value );
+     TRACE( "iface %p.\n", iface );
+-    *value = NULL;
+-    return S_OK;
++    return camera_resolutions( iface, sensor, value );
+ }
+ static HRESULT WINAPI bag_Windows_Phone_Media_Capture_PhotoCaptureDevice_statics_IPhotoCaptureDeviceStatics_GetAvailableCaptureResolutions( void *iface, INT32 sensor, IInspectable * *value )
+ {
++    extern HRESULT camera_resolutions( void *iface, INT32 sensor, IInspectable * *value );
+     TRACE( "iface %p.\n", iface );
+-    *value = NULL;
+-    return S_OK;
++    return camera_resolutions( iface, sensor, value );
+ }
+ static HRESULT WINAPI bag_Windows_Phone_Media_Capture_PhotoCaptureDevice_statics_IPhotoCaptureDeviceStatics_IsFocusSupported( void *iface, INT32 sensor, boolean *value )
+ {
+@@ -4583,22 +4587,22 @@
+     TRACE( "iface %p.\n", iface );
+     return bag_get_value( iface, 1, value, sizeof(*value) );
+ }
+-static HRESULT WINAPI bag_Windows_Phone_Media_Capture_PhotoCaptureDevice_ICameraCaptureDevice_get_PreviewResolution( void *iface, bag_struct8_4 *value )
++static HRESULT WINAPI bag_Windows_Phone_Media_Capture_PhotoCaptureDevice_ICameraCaptureDevice_get_PreviewResolution( void *iface, bag_structf2 *value )
+ {
+     TRACE( "iface %p.\n", iface );
+     return bag_get_value( iface, 2, value, sizeof(*value) );
+ }
+-static HRESULT WINAPI bag_Windows_Phone_Media_Capture_PhotoCaptureDevice_ICameraCaptureDevice_SetPreviewResolutionAsync( void *iface, bag_struct8_4 value_in, IInspectable * *value )
++static HRESULT WINAPI bag_Windows_Phone_Media_Capture_PhotoCaptureDevice_ICameraCaptureDevice_SetPreviewResolutionAsync( void *iface, bag_structf2 value_in, IInspectable * *value )
+ {
+     TRACE( "iface %p.\n", iface );
+     return bag_async_new( &IID_bag_IAsyncAction, BAG_RESULT_NONE, NULL, NULL, 0, (void **)value );
+ }
+-static HRESULT WINAPI bag_Windows_Phone_Media_Capture_PhotoCaptureDevice_ICameraCaptureDevice_get_CaptureResolution( void *iface, bag_struct8_4 *value )
++static HRESULT WINAPI bag_Windows_Phone_Media_Capture_PhotoCaptureDevice_ICameraCaptureDevice_get_CaptureResolution( void *iface, bag_structf2 *value )
+ {
+     TRACE( "iface %p.\n", iface );
+     return bag_get_value( iface, 3, value, sizeof(*value) );
+ }
+-static HRESULT WINAPI bag_Windows_Phone_Media_Capture_PhotoCaptureDevice_ICameraCaptureDevice_SetCaptureResolutionAsync( void *iface, bag_struct8_4 value_in, IInspectable * *value )
++static HRESULT WINAPI bag_Windows_Phone_Media_Capture_PhotoCaptureDevice_ICameraCaptureDevice_SetCaptureResolutionAsync( void *iface, bag_structf2 value_in, IInspectable * *value )
+ {
+     TRACE( "iface %p.\n", iface );
+     return bag_async_new( &IID_bag_IAsyncAction, BAG_RESULT_NONE, NULL, NULL, 0, (void **)value );
+@@ -6312,7 +6316,7 @@
+     TRACE( "iface %p.\n", iface );
+     return bag_get_object( iface, 3, (void **)value );
+ }
+-static HRESULT WINAPI bag_Windows_UI_ViewManagement_StatusBar_IStatusBar_get_OccludedRect( void *iface, bag_struct16_4 *value )
++static HRESULT WINAPI bag_Windows_UI_ViewManagement_StatusBar_IStatusBar_get_OccludedRect( void *iface, bag_structf4 *value )
+ {
+     TRACE( "iface %p.\n", iface );
+     return bag_get_value( iface, 4, value, sizeof(*value) );
