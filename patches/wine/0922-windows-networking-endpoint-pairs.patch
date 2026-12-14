@@ -1,0 +1,517 @@
+Subject: windows.networking: DatagramSocket and StreamSocket GetEndpointPairsAsync
+
+The static GetEndpointPairsAsync of both socket classes (IDatagramSocketStatics, IStreamSocketStatics) resolves a
+host name and gives one EndpointPair per address, with the service asked for. A name that doesn't resolve (offline)
+gives one pair with the name itself, so the app goes on to connect, which then fails as any connection does. FIFA
+Mobile looks up its servers this way in its start, and its start failed with E_NOINTERFACE without them.
+
+diff --git a/dlls/windows.networking/Makefile.in b/dlls/windows.networking/Makefile.in
+--- a/dlls/windows.networking/Makefile.in
++++ b/dlls/windows.networking/Makefile.in
+@@ -6,6 +6,7 @@
+ 	control.c \
+ 	main.c \
+ 	datagram.c \
++	endpointpairs.c \
+ 	socketerror.c \
+ 	sockets.c \
+ 	streamsocket.c \
+diff --git a/dlls/windows.networking/private.h b/dlls/windows.networking/private.h
+--- a/dlls/windows.networking/private.h
++++ b/dlls/windows.networking/private.h
+@@ -76,3 +76,4 @@
+ HRESULT buffer_create( const void *data, UINT32 size, IBuffer **out );
+ void *buffer_data( IBuffer *buffer );
+ HRESULT async_action_create( HRESULT error, IAsyncAction **out );
++BOOL socket_statics_query( IActivationFactory *factory, BOOL stream, REFIID iid, void **out );
+diff --git a/dlls/windows.networking/datagram.c b/dlls/windows.networking/datagram.c
+--- a/dlls/windows.networking/datagram.c
++++ b/dlls/windows.networking/datagram.c
+@@ -940,6 +940,7 @@
+         *out = iface;
+         return S_OK;
+     }
++    if (socket_statics_query( iface, FALSE, iid, out )) return S_OK;
+     if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+     *out = NULL;
+     return E_NOINTERFACE;
+diff --git a/dlls/windows.networking/streamsocket.c b/dlls/windows.networking/streamsocket.c
+--- a/dlls/windows.networking/streamsocket.c
++++ b/dlls/windows.networking/streamsocket.c
+@@ -670,6 +670,7 @@
+         *out = iface;
+         return S_OK;
+     }
++    if (socket_statics_query( iface, TRUE, iid, out )) return S_OK;
+ 
+     if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
+     *out = NULL;
+diff --git a/dlls/windows.networking/endpointpairs.c b/dlls/windows.networking/endpointpairs.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/windows.networking/endpointpairs.c
+@@ -0,0 +1,464 @@
++/*
++ * DatagramSocket.GetEndpointPairsAsync and StreamSocket.GetEndpointPairsAsync
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "private.h"
++#include "ws2tcpip.h"
++#include "wine/iid_once.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(winsock);
++
++/* The static GetEndpointPairsAsync of both socket classes resolves a host name and gives one EndpointPair per
++ * address, its remote host name the address and its remote service name the one asked for. A name that doesn't
++ * resolve (offline) gives a single pair with the name itself, so an app goes on to connect, which then fails as a
++ * connection does, rather than giving up on the network at once. */
++
++static const GUID IID_IStreamSocketStatics = {0xa420bc4a,0x6e2e,0x4af5,{0xb5,0x56,0x35,0x5a,0xe0,0xcd,0x4f,0x29}};
++
++/* ---- an IVectorView<EndpointPair>, also IIterable<EndpointPair> ---- */
++
++struct pair_list
++{
++    IVectorView_EndpointPair IVectorView_EndpointPair_iface;
++    IIterable_EndpointPair IIterable_EndpointPair_iface;
++    LONG ref;
++    UINT32 count;
++    IEndpointPair *items[];
++};
++
++struct pair_iterator
++{
++    IIterator_EndpointPair IIterator_EndpointPair_iface;
++    LONG ref;
++    struct pair_list *list;
++    UINT32 index;
++};
++
++static inline struct pair_list *list_from_view( IVectorView_EndpointPair *iface )
++{
++    return CONTAINING_RECORD( iface, struct pair_list, IVectorView_EndpointPair_iface );
++}
++
++static HRESULT WINAPI view_QueryInterface( IVectorView_EndpointPair *iface, REFIID iid, void **out )
++{
++    struct pair_list *list = list_from_view( iface );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IVectorView_EndpointPair ))
++        *out = &list->IVectorView_EndpointPair_iface;
++    else if (IsEqualGUID( iid, &IID_IIterable_EndpointPair ))
++        *out = &list->IIterable_EndpointPair_iface;
++    else
++    {
++        if (iid_first_time( iid )) FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++    InterlockedIncrement( &list->ref );
++    return S_OK;
++}
++
++static ULONG WINAPI view_AddRef( IVectorView_EndpointPair *iface )
++{
++    return InterlockedIncrement( &list_from_view( iface )->ref );
++}
++
++static ULONG WINAPI view_Release( IVectorView_EndpointPair *iface )
++{
++    struct pair_list *list = list_from_view( iface );
++    ULONG ref = InterlockedDecrement( &list->ref );
++    UINT32 i;
++
++    if (!ref)
++    {
++        for (i = 0; i < list->count; i++) IEndpointPair_Release( list->items[i] );
++        free( list );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI view_GetIids( IVectorView_EndpointPair *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++
++static HRESULT WINAPI view_GetRuntimeClassName( IVectorView_EndpointPair *iface, HSTRING *name )
++{
++    static const WCHAR class_name[] = L"Windows.Foundation.Collections.IVectorView`1<Windows.Networking.EndpointPair>";
++    return WindowsCreateString( class_name, ARRAY_SIZE(class_name) - 1, name );
++}
++
++static HRESULT WINAPI view_GetTrustLevel( IVectorView_EndpointPair *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI view_GetAt( IVectorView_EndpointPair *iface, UINT32 index, IEndpointPair **value )
++{
++    struct pair_list *list = list_from_view( iface );
++
++    if (!value) return E_POINTER;
++    *value = NULL;
++    if (index >= list->count) return E_BOUNDS;
++    IEndpointPair_AddRef( (*value = list->items[index]) );
++    return S_OK;
++}
++
++static HRESULT WINAPI view_get_Size( IVectorView_EndpointPair *iface, UINT32 *value )
++{
++    *value = list_from_view( iface )->count;
++    return S_OK;
++}
++
++static HRESULT WINAPI view_IndexOf( IVectorView_EndpointPair *iface, IEndpointPair *element, UINT32 *index, boolean *found )
++{
++    struct pair_list *list = list_from_view( iface );
++    UINT32 i;
++
++    for (i = 0; i < list->count; i++) if (list->items[i] == element) break;
++    *found = i < list->count;
++    *index = *found ? i : 0;
++    return S_OK;
++}
++
++static HRESULT WINAPI view_GetMany( IVectorView_EndpointPair *iface, UINT32 start, UINT32 size, IEndpointPair **items,
++                                    UINT32 *count )
++{
++    struct pair_list *list = list_from_view( iface );
++    UINT32 i;
++
++    for (i = 0; start + i < list->count && i < size; i++) IEndpointPair_AddRef( (items[i] = list->items[start + i]) );
++    *count = i;
++    return S_OK;
++}
++
++static const IVectorView_EndpointPairVtbl view_vtbl =
++{
++    view_QueryInterface, view_AddRef, view_Release, view_GetIids, view_GetRuntimeClassName, view_GetTrustLevel,
++    view_GetAt, view_get_Size, view_IndexOf, view_GetMany,
++};
++
++static inline struct pair_list *list_from_iterable( IIterable_EndpointPair *iface )
++{
++    return CONTAINING_RECORD( iface, struct pair_list, IIterable_EndpointPair_iface );
++}
++
++static HRESULT WINAPI iterable_QueryInterface( IIterable_EndpointPair *iface, REFIID iid, void **out )
++{
++    return view_QueryInterface( &list_from_iterable( iface )->IVectorView_EndpointPair_iface, iid, out );
++}
++static ULONG WINAPI iterable_AddRef( IIterable_EndpointPair *iface )
++{
++    return view_AddRef( &list_from_iterable( iface )->IVectorView_EndpointPair_iface );
++}
++static ULONG WINAPI iterable_Release( IIterable_EndpointPair *iface )
++{
++    return view_Release( &list_from_iterable( iface )->IVectorView_EndpointPair_iface );
++}
++static HRESULT WINAPI iterable_GetIids( IIterable_EndpointPair *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI iterable_GetRuntimeClassName( IIterable_EndpointPair *iface, HSTRING *name )
++{
++    return view_GetRuntimeClassName( &list_from_iterable( iface )->IVectorView_EndpointPair_iface, name );
++}
++static HRESULT WINAPI iterable_GetTrustLevel( IIterable_EndpointPair *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static const IIterator_EndpointPairVtbl iterator_vtbl;
++
++static HRESULT WINAPI iterable_First( IIterable_EndpointPair *iface, IIterator_EndpointPair **value )
++{
++    struct pair_list *list = list_from_iterable( iface );
++    struct pair_iterator *iter;
++
++    if (!(iter = calloc( 1, sizeof(*iter) ))) return E_OUTOFMEMORY;
++    iter->IIterator_EndpointPair_iface.lpVtbl = &iterator_vtbl;
++    iter->ref = 1;
++    iter->list = list;
++    view_AddRef( &list->IVectorView_EndpointPair_iface );
++    *value = &iter->IIterator_EndpointPair_iface;
++    return S_OK;
++}
++
++static const IIterable_EndpointPairVtbl iterable_vtbl =
++{
++    iterable_QueryInterface, iterable_AddRef, iterable_Release, iterable_GetIids, iterable_GetRuntimeClassName,
++    iterable_GetTrustLevel, iterable_First,
++};
++
++static inline struct pair_iterator *iterator_from_iface( IIterator_EndpointPair *iface )
++{
++    return CONTAINING_RECORD( iface, struct pair_iterator, IIterator_EndpointPair_iface );
++}
++
++static HRESULT WINAPI iterator_QueryInterface( IIterator_EndpointPair *iface, REFIID iid, void **out )
++{
++    if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IAgileObject ) || IsEqualGUID( iid, &IID_IIterator_EndpointPair ))
++    {
++        IIterator_EndpointPair_AddRef( (IIterator_EndpointPair *)(*out = iface) );
++        return S_OK;
++    }
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI iterator_AddRef( IIterator_EndpointPair *iface )
++{
++    return InterlockedIncrement( &iterator_from_iface( iface )->ref );
++}
++
++static ULONG WINAPI iterator_Release( IIterator_EndpointPair *iface )
++{
++    struct pair_iterator *iter = iterator_from_iface( iface );
++    ULONG ref = InterlockedDecrement( &iter->ref );
++
++    if (!ref)
++    {
++        view_Release( &iter->list->IVectorView_EndpointPair_iface );
++        free( iter );
++    }
++    return ref;
++}
++
++static HRESULT WINAPI iterator_GetIids( IIterator_EndpointPair *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI iterator_GetRuntimeClassName( IIterator_EndpointPair *iface, HSTRING *name )
++{
++    static const WCHAR class_name[] = L"Windows.Foundation.Collections.IIterator`1<Windows.Networking.EndpointPair>";
++    return WindowsCreateString( class_name, ARRAY_SIZE(class_name) - 1, name );
++}
++static HRESULT WINAPI iterator_GetTrustLevel( IIterator_EndpointPair *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI iterator_get_Current( IIterator_EndpointPair *iface, IEndpointPair **value )
++{
++    struct pair_iterator *iter = iterator_from_iface( iface );
++    return view_GetAt( &iter->list->IVectorView_EndpointPair_iface, iter->index, value );
++}
++
++static HRESULT WINAPI iterator_get_HasCurrent( IIterator_EndpointPair *iface, boolean *value )
++{
++    struct pair_iterator *iter = iterator_from_iface( iface );
++    *value = iter->index < iter->list->count;
++    return S_OK;
++}
++
++static HRESULT WINAPI iterator_MoveNext( IIterator_EndpointPair *iface, boolean *value )
++{
++    struct pair_iterator *iter = iterator_from_iface( iface );
++    if (iter->index < iter->list->count) iter->index++;
++    return iterator_get_HasCurrent( iface, value );
++}
++
++static HRESULT WINAPI iterator_GetMany( IIterator_EndpointPair *iface, UINT32 size, IEndpointPair **items, UINT32 *count )
++{
++    struct pair_iterator *iter = iterator_from_iface( iface );
++    HRESULT hr = view_GetMany( &iter->list->IVectorView_EndpointPair_iface, iter->index, size, items, count );
++    iter->index += *count;
++    return hr;
++}
++
++static const IIterator_EndpointPairVtbl iterator_vtbl =
++{
++    iterator_QueryInterface, iterator_AddRef, iterator_Release, iterator_GetIids, iterator_GetRuntimeClassName,
++    iterator_GetTrustLevel, iterator_get_Current, iterator_get_HasCurrent, iterator_MoveNext, iterator_GetMany,
++};
++
++/* ---- resolving ---- */
++
++struct pairs_context
++{
++    WCHAR host[256];
++    WCHAR service[64];
++};
++
++static HRESULT pair_create( IEndpointPairFactory *factory, const WCHAR *host, const WCHAR *service, IEndpointPair **out )
++{
++    HSTRING service_str = NULL, empty = NULL;
++    IHostName *remote;
++    HRESULT hr;
++
++    if (FAILED(hr = hostname_create( host, &remote ))) return hr;
++    WindowsCreateString( service, wcslen( service ), &service_str );
++    hr = IEndpointPairFactory_CreateEndpointPair( factory, NULL, empty, remote, service_str, out );
++    WindowsDeleteString( service_str );
++    IHostName_Release( remote );
++    return hr;
++}
++
++static HRESULT pairs_work( void *context, union async_result *result )
++{
++    struct pairs_context *ctx = context;
++    IEndpointPairFactory *factory = NULL;
++    ADDRINFOW hints = {0}, *list = NULL, *ai;
++    struct pair_list *pairs;
++    WCHAR address[INET6_ADDRSTRLEN];
++    HSTRING class_name;
++    UINT32 count = 0, max;
++    HRESULT hr;
++    int error;
++
++    WindowsCreateString( L"Windows.Networking.EndpointPair", 31, &class_name );
++    hr = RoGetActivationFactory( class_name, &IID_IEndpointPairFactory, (void **)&factory );
++    WindowsDeleteString( class_name );
++    if (FAILED(hr)) return hr;
++
++    hints.ai_family = AF_UNSPEC;
++    hints.ai_socktype = SOCK_STREAM;
++    error = GetAddrInfoW( ctx->host, ctx->service[0] ? ctx->service : NULL, &hints, &list );
++    if (error) TRACE( "%s doesn't resolve (error %d): giving the name itself.\n", debugstr_w( ctx->host ), error );
++    for (max = 1, ai = list; ai; ai = ai->ai_next) max++;
++    if (!(pairs = calloc( 1, offsetof( struct pair_list, items[max] ) )))
++    {
++        if (list) FreeAddrInfoW( list );
++        IEndpointPairFactory_Release( factory );
++        return E_OUTOFMEMORY;
++    }
++    pairs->IVectorView_EndpointPair_iface.lpVtbl = &view_vtbl;
++    pairs->IIterable_EndpointPair_iface.lpVtbl = &iterable_vtbl;
++    pairs->ref = 1;
++    for (ai = list; ai; ai = ai->ai_next)
++    {
++        UINT32 i;
++
++        if (ai->ai_family != AF_INET && ai->ai_family != AF_INET6) continue;
++        if (GetNameInfoW( ai->ai_addr, ai->ai_addrlen, address, ARRAY_SIZE(address), NULL, 0, NI_NUMERICHOST )) continue;
++        for (i = 0; i < count; i++)   /* one pair per address */
++        {
++            HSTRING raw;
++            IHostName *host;
++            BOOL same = FALSE;
++
++            if (SUCCEEDED(IEndpointPair_get_RemoteHostName( pairs->items[i], &host )))
++            {
++                if (SUCCEEDED(IHostName_get_RawName( host, &raw )))
++                {
++                    same = !wcscmp( WindowsGetStringRawBuffer( raw, NULL ), address );
++                    WindowsDeleteString( raw );
++                }
++                IHostName_Release( host );
++            }
++            if (same) break;
++        }
++        if (i < count) continue;
++        if (SUCCEEDED(pair_create( factory, address, ctx->service, &pairs->items[count] ))) count++;
++    }
++    if (list) FreeAddrInfoW( list );
++    if (!count && SUCCEEDED(hr = pair_create( factory, ctx->host, ctx->service, &pairs->items[0] ))) count = 1;
++    pairs->count = count;
++    IEndpointPairFactory_Release( factory );
++    TRACE( "%s:%s -> %u pairs.\n", debugstr_w( ctx->host ), debugstr_w( ctx->service ), count );
++    if (!count)
++    {
++        view_Release( &pairs->IVectorView_EndpointPair_iface );
++        return FAILED(hr) ? hr : HRESULT_FROM_WIN32( WSAHOST_NOT_FOUND );
++    }
++    result->object = (IUnknown *)&pairs->IVectorView_EndpointPair_iface;
++    return S_OK;
++}
++
++static HRESULT get_endpoint_pairs( IHostName *host, HSTRING service, IAsyncOperation_IVectorView_EndpointPair **value )
++{
++    struct pairs_context *ctx;
++    HRESULT hr;
++
++    if (!value) return E_POINTER;
++    *value = NULL;
++    if (!host) return E_INVALIDARG;
++    if (!(ctx = calloc( 1, sizeof(*ctx) ))) return E_OUTOFMEMORY;
++    if (FAILED(hr = host_to_string( host, ctx->host, ARRAY_SIZE(ctx->host) )))
++    {
++        free( ctx );
++        return hr;
++    }
++    lstrcpynW( ctx->service, service ? WindowsGetStringRawBuffer( service, NULL ) : L"", ARRAY_SIZE(ctx->service) );
++    TRACE( "host %s, service %s.\n", debugstr_w( ctx->host ), debugstr_w( ctx->service ) );
++    return async_start( &IID_IAsyncOperation_IVectorView_EndpointPair, ASYNC_OBJECT, FALSE, pairs_work, ctx, free,
++                        (void **)value );
++}
++
++/* ---- IDatagramSocketStatics, and IStreamSocketStatics (the same methods) ---- */
++
++struct socket_statics
++{
++    IDatagramSocketStatics IDatagramSocketStatics_iface;
++    IActivationFactory *factory;
++    const WCHAR *class_name;
++};
++
++static inline struct socket_statics *statics_from_iface( IDatagramSocketStatics *iface )
++{
++    return CONTAINING_RECORD( iface, struct socket_statics, IDatagramSocketStatics_iface );
++}
++
++static HRESULT WINAPI statics_QueryInterface( IDatagramSocketStatics *iface, REFIID iid, void **out )
++{
++    return IActivationFactory_QueryInterface( statics_from_iface( iface )->factory, iid, out );
++}
++static ULONG WINAPI statics_AddRef( IDatagramSocketStatics *iface ) { return 2; }
++static ULONG WINAPI statics_Release( IDatagramSocketStatics *iface ) { return 1; }
++static HRESULT WINAPI statics_GetIids( IDatagramSocketStatics *iface, ULONG *count, IID **iids ) { return E_NOTIMPL; }
++static HRESULT WINAPI statics_GetRuntimeClassName( IDatagramSocketStatics *iface, HSTRING *name )
++{
++    const WCHAR *class_name = statics_from_iface( iface )->class_name;
++    return WindowsCreateString( class_name, wcslen( class_name ), name );
++}
++static HRESULT WINAPI statics_GetTrustLevel( IDatagramSocketStatics *iface, TrustLevel *level )
++{
++    *level = BaseTrust;
++    return S_OK;
++}
++
++static HRESULT WINAPI statics_GetEndpointPairsAsync( IDatagramSocketStatics *iface, IHostName *host, HSTRING service,
++                                                     IAsyncOperation_IVectorView_EndpointPair **value )
++{
++    return get_endpoint_pairs( host, service, value );
++}
++
++static HRESULT WINAPI statics_GetEndpointPairsWithSortOptionsAsync( IDatagramSocketStatics *iface, IHostName *host,
++        HSTRING service, HostNameSortOptions options, IAsyncOperation_IVectorView_EndpointPair **value )
++{
++    return get_endpoint_pairs( host, service, value );
++}
++
++/* implements Windows.Networking.Sockets.IDatagramSocketStatics and IStreamSocketStatics */
++static const IDatagramSocketStaticsVtbl statics_vtbl =
++{
++    statics_QueryInterface, statics_AddRef, statics_Release, statics_GetIids, statics_GetRuntimeClassName,
++    statics_GetTrustLevel, statics_GetEndpointPairsAsync, statics_GetEndpointPairsWithSortOptionsAsync,
++};
++
++static struct socket_statics datagram_statics = { {&statics_vtbl}, NULL, L"Windows.Networking.Sockets.DatagramSocket" };
++static struct socket_statics stream_statics = { {&statics_vtbl}, NULL, L"Windows.Networking.Sockets.StreamSocket" };
++
++/* the factories' QueryInterface ask this for the statics interfaces */
++BOOL socket_statics_query( IActivationFactory *factory, BOOL stream, REFIID iid, void **out )
++{
++    struct socket_statics *statics;
++
++    if (!stream && IsEqualGUID( iid, &IID_IDatagramSocketStatics )) statics = &datagram_statics;
++    else if (stream && IsEqualGUID( iid, &IID_IStreamSocketStatics )) statics = &stream_statics;
++    else return FALSE;
++    statics->factory = factory;
++    *out = &statics->IDatagramSocketStatics_iface;
++    return TRUE;
++}
