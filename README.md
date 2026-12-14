@@ -452,6 +452,24 @@ Store apps written in C# or VB are usually compiled to native code: by .NET Nati
 
 `WINE_POGUE_CLR=mono` sends such an app to Wine Mono instead, and `WINE_POGUE_CORECLR_DIR` names another CoreCLR folder. `tests/clr` holds test apps (WinRT collections, events, async, XAML with bindings, events and the back key, the Windows Phone APIs, in 64 and 32 bits, and a Windows 8.1 and a Windows Phone 8.1 package): `tests/clr/build.sh` builds them (with the .NET SDK) and `tests/clr/run.sh` runs them in a throwaway prefix. These apps are new in wine-pogue: Grand Theft Auto: San Andreas is the first real game of this kind tested (see the table above).
 
+## Thanks
+
+Where each major part of wine-pogue comes from:
+
+- **Wine** ([winehq.org](https://www.winehq.org)): everything here is built on it.
+- **Our own work**: UWP and Windows 8 apps (CoreApplication, CoreWindow, packages, app identity, storage, licences), the Windows Runtime classes, XAML (UWP, WinUI 2 and WinUI 3), Windows Phone 7, 8.0, 8.1 and Windows 10 Mobile apps, the Xbox sign-in and fake Xbox Live, Windows 3.x programs, the .NET Core hosting of .NET apps, input (controllers, gyro, touch), the runners and Pogue.
+- **[GE-Proton](https://github.com/GloriousEggroll/proton-ge-custom)**: the FFmpeg media backend (ported from its video rework) and its later media fixes, controller and keyboard fixes, vkd3d-proton's D3D12 DLLs and the `wintypes.dll` and `windows.storage.dll` the runners ship.
+- **[xodus-gaming/wine](https://github.com/xodus-gaming/wine)**: the layout of the Microsoft Game Development Kit's runtime interfaces, which our GDK game support (`xgameruntime.dll`, for GDK builds of Minecraft) is written against.
+- **[DXVK](https://github.com/doitsujin/dxvk)** and **[vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton)**: Direct3D 10 and 11, and Direct3D 12, on Vulkan.
+- **[dynarmic](https://github.com/azahar-emu/dynarmic)**, with xbyak, mcl, fmt, robin-map and Boost: the ARM JIT that runs phone apps' 32-bit ARM code.
+- **[DOSBox-X](https://dosbox-x.com)**: DOS games, in our own build; the `crt-lottes-flat` shader gives them their CRT picture.
+- **[FFmpeg](https://ffmpeg.org)** and **[dav1d](https://code.videolan.org/videolan/dav1d)**: audio and video decoding.
+- **[Wine Gecko](https://gitlab.winehq.org/wine/wine/-/wikis/Gecko)**, **[QuickJS](https://bellard.org/quickjs/)**, Babel and core-js: web views and the conversion of modern scripts for them.
+- **[FluidSynth](https://www.fluidsynth.org)** (in Wine) and the **GeneralUser GS** SoundFont: MIDI music.
+- **[OpenH264](https://www.openh264.org)** (Cisco): software video recording.
+
+Their licences are listed below and their notices are in [`licences/`](licences/).
+
 ## Licences
 
 Everything in a release is free software, and a release contains no Microsoft software and no app files. Framework packages (the VC++ runtime, .NET Native, WinUI) and the .NET Core runtime come from your own copies or Microsoft's public downloads at setup time and are never redistributed here.
