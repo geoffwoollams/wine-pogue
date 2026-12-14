@@ -107,18 +107,19 @@ class App : Application
             Check("back key raises BackRequested", backRequested);
             if (Environment.GetEnvironmentVariable("WINE_UWP_PHONE") == "1")
             {
-                // a phone held upright, turned sideways by the app
+                // a phone app that asks for no size fills the (landscape) screen, still a portrait phone; asking for
+                // portrait only turns its window upright
                 var display = Windows.Graphics.Display.DisplayInformation.GetForCurrentView();
-                Check("phone: upright (portrait window, NativeOrientation)", Window.Current.Bounds.Height > Window.Current.Bounds.Width &&
+                Check("phone: no launch size fills the screen (NativeOrientation portrait)", Window.Current.Bounds.Width > Window.Current.Bounds.Height &&
                       display.NativeOrientation == Windows.Graphics.Display.DisplayOrientations.Portrait);
-                Windows.Graphics.Display.DisplayInformation.AutoRotationPreferences = Windows.Graphics.Display.DisplayOrientations.Landscape;
+                Windows.Graphics.Display.DisplayInformation.AutoRotationPreferences = Windows.Graphics.Display.DisplayOrientations.Portrait;
                 break;
             }
             goto case 5;
         case 5:
             if (Environment.GetEnvironmentVariable("WINE_UWP_PHONE") == "1")
-                Check("phone: AutoRotationPreferences turns it sideways", Window.Current.Bounds.Width > Window.Current.Bounds.Height &&
-                      Windows.Graphics.Display.DisplayInformation.GetForCurrentView().CurrentOrientation == Windows.Graphics.Display.DisplayOrientations.Landscape);
+                Check("phone: AutoRotationPreferences turns it upright", Window.Current.Bounds.Height > Window.Current.Bounds.Width &&
+                      Windows.Graphics.Display.DisplayInformation.GetForCurrentView().CurrentOrientation == Windows.Graphics.Display.DisplayOrientations.Portrait);
             timer.Stop();
             Console.WriteLine(failed == 0 ? "all checks passed" : failed + " check(s) FAILED");
             Environment.ExitCode = failed == 0 ? 0 : 1;

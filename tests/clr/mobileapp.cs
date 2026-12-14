@@ -137,12 +137,13 @@ class App : Application
                 return ReferenceEquals(again, bar) && again.BackgroundColor.Value.B == 215 && again.BackgroundOpacity == 1 &&
                        again.ProgressIndicator.Text == "Signing in to Xbox Live";
             });
-            Check("upright phone window (portrait bounds, NativeOrientation)", () =>
+            // no launch size: the window fills the (landscape) screen, the phone still portrait
+            Check("phone window fills the screen (NativeOrientation portrait)", () =>
             {
                 var b = Window.Current.Bounds;
                 var display = Windows.Graphics.Display.DisplayInformation.GetForCurrentView();
                 Info("window " + b.Width + "x" + b.Height + ", " + display.CurrentOrientation);
-                return b.Height > b.Width && display.NativeOrientation == Windows.Graphics.Display.DisplayOrientations.Portrait;
+                return b.Width > b.Height && display.NativeOrientation == Windows.Graphics.Display.DisplayOrientations.Portrait;
             });
             // Windows 10 Mobile's apps are dark unless the user chose light (a PC's default is light)
             Check("dark theme by default", () =>
