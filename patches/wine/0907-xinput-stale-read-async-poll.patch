@@ -1,0 +1,93 @@
+Subject: xinput: Never wait for a controller's read while holding the lock; opt-in asynchronous polling
+
+The update thread could take a read event that had gone stale (the slot reopened or re-enabled since it was
+signalled) and wait for the next input report with xinput_cs held, so every XInputGetState call stalled until the
+controller sent something: games froze after a controller was reconnected. read_controller_state now only takes a
+finished read, clearing a stale signal, and only for enabled controllers.
+
+WINE_XINPUT_ASYNC_POLL=1 (GE-Proton's PROTON_XINPUT_ASYNC_POLL=1 also works) is for games that stutter while
+controllers come and go: XInputGetState of an empty slot answers at once, leaving the search for new controllers to
+the update thread, which already does it on device notifications and every few seconds.
+
+Both follow GE-Proton11-18's xinput fixes.
+
+diff --git a/dlls/xinput1_3/main.c b/dlls/xinput1_3/main.c
+--- a/dlls/xinput1_3/main.c
++++ b/dlls/xinput1_3/main.c
+@@ -94,6 +94,7 @@
+ 
+ static struct xinput_controller controllers[XUSER_MAX_COUNT];
+ static HMODULE xinput_instance;
++static BOOL async_state_poll;
+ static HANDLE start_event;
+ static HANDLE update_event;
+ 
+@@ -620,15 +621,24 @@
+     ULONG i, button_length, value;
+     BOOL ret;
+ 
+-    if (!GetOverlappedResult(controller->device, &controller->hid.read_ovl, &read_len, TRUE))
++    /* The slot may have been reopened or re-enabled since the update thread saw its read event: never wait for a
++     * new read while holding xinput_cs, or every XInputGetState call stalls until the controller sends a report. */
++    ret = GetOverlappedResult(controller->device, &controller->hid.read_ovl, &read_len, FALSE);
++    if (!ret && GetLastError() == ERROR_IO_INCOMPLETE)
++    {
++        /* a stale signal: clear it, then look again so a read completing meanwhile isn't lost (a pending read must
++         * not be issued again) */
++        ResetEvent(controller->read_event);
++        ret = GetOverlappedResult(controller->device, &controller->hid.read_ovl, &read_len, FALSE);
++    }
++    if (!ret)
+     {
+-        if (GetLastError() == ERROR_OPERATION_ABORTED) return;
+-        if (GetLastError() == ERROR_ACCESS_DENIED || GetLastError() == ERROR_INVALID_HANDLE ||
+-            GetLastError() == ERROR_DEVICE_NOT_CONNECTED)
+-        {
++        DWORD error = GetLastError();
++
++        if (error == ERROR_OPERATION_ABORTED || error == ERROR_IO_INCOMPLETE) return;
++        if (error == ERROR_ACCESS_DENIED || error == ERROR_INVALID_HANDLE || error == ERROR_DEVICE_NOT_CONNECTED)
+             controller_destroy(controller, TRUE);
+-        }
+-        else ERR("Failed to read input report, GetOverlappedResult failed with error %lu\n", GetLastError());
++        else ERR("Failed to read input report, GetOverlappedResult failed with error %lu\n", error);
+         return;
+     }
+ 
+@@ -766,7 +776,7 @@
+         if (ret == WAIT_TIMEOUT) update_controller_list();
+ 
+         EnterCriticalSection(&xinput_cs);
+-        if (ret < count - 1 && devices[ret]->device) read_controller_state(devices[ret]);
++        if (ret < count - 1 && devices[ret]->device && devices[ret]->enabled) read_controller_state(devices[ret]);
+         for (count = 0, i = 0; i < XUSER_MAX_COUNT; ++i)
+         {
+             if (controllers[i].device && controllers[i].enabled)
+@@ -833,8 +843,19 @@
+     switch (reason)
+     {
+     case DLL_PROCESS_ATTACH:
++    {
++        char value[2];
++
+         xinput_instance = inst;
++        /* WINE_XINPUT_ASYNC_POLL=1 (or GE-Proton's PROTON_XINPUT_ASYNC_POLL=1), for games that stutter as controllers
++         * come and go: XInputGetState of an empty slot answers at once instead of looking for new controllers on the
++         * game's thread (the update thread finds them, from device notifications and every few seconds) */
++        async_state_poll = (GetEnvironmentVariableA("WINE_XINPUT_ASYNC_POLL", value, sizeof(value)) == 1 ||
++                            GetEnvironmentVariableA("PROTON_XINPUT_ASYNC_POLL", value, sizeof(value)) == 1) &&
++                           value[0] == '1';
++        if (async_state_poll) TRACE("Not looking for controllers in XInputGetState.\n");
+         DisableThreadLibraryCalls(inst);
++    }
+         break;
+     }
+     return TRUE;
+@@ -895,6 +916,7 @@
+ 
+     if (index >= XUSER_MAX_COUNT) return ERROR_BAD_ARGUMENTS;
+     if (get_current_state(index, state)) return ERROR_SUCCESS;
++    if (async_state_poll) return ERROR_DEVICE_NOT_CONNECTED;
+ 
+     EnterCriticalSection(&xinput_cs);
+     update_controller_list();
