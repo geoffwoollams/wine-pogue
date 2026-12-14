@@ -1283,6 +1283,9 @@ def runner_prepare(package_dir, store, drive_c):
     downloads the public ones still missing, writes the managed components' description (C:\\uwp-<package>.components),
     links percent-encoded file names under their real ones, and warns about executables and DLLs that aren't the
     package's own, and installs CoreCLR into the prefix for an IL-only .NET app."""
+    if xap_add_dependencies(package_dir):
+        print("the Windows Phone package now depends on Microsoft.VCLibs.110.00 (Visual C++ 2012's runtime)",
+              flush=True)
     name = (manifest_identity(read_manifest(os.path.join(package_dir, "AppxManifest.xml"))) or ("",))[0]
     if any(not folder for _, _, folder in matched_frameworks(package_dir, store)):
         redist = os.path.join(package_dir, "redist")
@@ -2644,6 +2647,13 @@ def extract_resource_package(source, outer, member, rid, dest, folders, scratch)
 # into an unpacked package with an AppxManifest.xml written from it, so they install and start as the phone's later
 # packages do. A package made from a .xap carries XAP_MARKER, so it can be told from one that had an AppxManifest.xml.
 XAP_MARKER = "WinePogue.xap"
+# On the phone, Visual C++ 2012's runtime (vccorlib110, msvcr110, msvcp110) came with the system, so a .xap names no
+# framework for it: its package depends on Microsoft.VCLibs.110.00, whose vccorlib110 is Microsoft's (Wine's builtin
+# is only part of it).
+XAP_DEPENDENCIES = """  <Dependencies>
+    <PackageDependency Name="Microsoft.VCLibs.110.00" MinVersion="11.0.50727.1" />
+  </Dependencies>
+"""
 
 
 def xap_manifest_name(names):
@@ -2744,11 +2754,30 @@ def xap_appx_manifest(d, arch):
     </Application>
   </Applications>
   <Capabilities />
-%(ext)s</Package>
+%(ext)s%(deps)s</Package>
 """ % dict(platform=esc(d["platform"]), runtime=esc(d["runtime"]), name=esc(d["name"]), publisher=esc(d["publisher"]),
            version=d["version"], arch=arch, product=esc(d["product"]), title=esc(d["title"]), icon=icon,
            exe=esc(d["exe"]), entry=esc(os.path.splitext(d["exe"])[0] + ".App"),
-           ext=("  <Extensions>\n%s  </Extensions>\n" % servers) if servers else "")
+           ext=("  <Extensions>\n%s  </Extensions>\n" % servers) if servers else "", deps=XAP_DEPENDENCIES)
+
+
+def xap_add_dependencies(package_dir):
+    """A package made from a .xap by an older wine-pogue, whose manifest names no framework: Microsoft.VCLibs.110.00
+    is added to it (its AppxManifest.xml, often a link into the package store, is changed where it lies). True if it
+    was changed."""
+    path = os.path.join(package_dir, "AppxManifest.xml")
+    if not os.path.isfile(os.path.join(package_dir, XAP_MARKER)) or not os.path.isfile(path):
+        return False
+    with open(path, encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    if "Microsoft.VCLibs.110.00" in strip_comments(text) or "</Package>" not in text:
+        return False
+    text = text.replace("</Package>", XAP_DEPENDENCIES + "</Package>", 1)
+    path = os.path.realpath(path)
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(path + ".tmp", path)
+    return True
 
 
 def xap_install(source, root):
