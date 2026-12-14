@@ -1,0 +1,231 @@
+Subject: winex11.drv: hide the pointer over a program's windows (WINE_POINTER)
+
+Pogue's per-game Mouse pointer option. WINE_POINTER=hidden gives the program's windows no visible cursor; =idle hides
+it until the real mouse moves (into or across a window to a new place, raw motion or a click) and again after it has
+rested three seconds, which a thread of its own sees to, as a program waiting for messages processes no events
+meanwhile. A game played with a controller isn't covered by a pointer left in the middle of the screen then, while the
+mouse still works when wanted; a pointer warp can't do that on Wayland, where the desktop's cursor doesn't follow it.
+The cursor the program asked for is kept and given back when the pointer shows; unset, nothing changes.
+diff --git a/dlls/winex11.drv/mouse.c b/dlls/winex11.drv/mouse.c
+--- a/dlls/winex11.drv/mouse.c
++++ b/dlls/winex11.drv/mouse.c
+@@ -27,6 +27,9 @@
+ 
+ #include <math.h>
+ #include <dlfcn.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
+ #include <X11/Xlib.h>
+ #include <X11/cursorfont.h>
+ #include <stdarg.h>
+@@ -241,6 +244,146 @@
+     XFlush( gdi_display );
+ }
+ 
++/* The pointer over the program's windows (WINE_POINTER, Pogue's per-game Mouse pointer option): "hidden" never shows
++ * it, "idle" hides it until the real mouse moves or clicks, and again once it has rested a few seconds, so it is there
++ * when wanted but not over the picture while a controller plays. Unset (or anything else): shown, as Wine does. The
++ * cursor the program asked for is kept and given back when the pointer shows again. A thread of its own hides a
++ * pointer that has rested, as a program waiting for messages processes no events meanwhile. */
++#define POINTER_IDLE_TIMEOUT 3000
++enum pointer_mode { POINTER_UNKNOWN, POINTER_SHOWN, POINTER_IDLE, POINTER_HIDDEN };
++static enum pointer_mode pointer_mode;
++static pthread_mutex_t pointer_mutex = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t pointer_cond = PTHREAD_COND_INITIALIZER;
++static BOOL pointer_hidden;
++static Window pointer_window, pointer_clip_window;  /* the windows whose cursor was last set, and the cursor */
++static HCURSOR pointer_handle;
++static ULONGLONG pointer_used_time;
++static POINT pointer_root;        /* where the X pointer was last seen, root coordinates */
++
++static ULONGLONG pointer_ticks(void)
++{
++    struct timespec ts;
++    clock_gettime( CLOCK_MONOTONIC, &ts );
++    return (ULONGLONG)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++}
++
++static int pointer_ignore_error( Display *display, XErrorEvent *event, void *arg )
++{
++    return 1;  /* the window has gone */
++}
++
++/* give the windows their cursor, or none; called with pointer_mutex held */
++static void pointer_apply(void)
++{
++    HCURSOR handle = pointer_hidden ? 0 : pointer_handle;
++
++    X11DRV_expect_error( gdi_display, pointer_ignore_error, NULL );
++    if (pointer_window) set_window_cursor( pointer_window, handle );
++    if (pointer_clip_window) set_window_cursor( pointer_clip_window, handle );
++    XSync( gdi_display, False );
++    X11DRV_check_error();
++}
++
++/* hides the pointer once it has rested: not a Wine thread (no TRACE here, nor Nt calls) */
++static void *pointer_timer( void *arg )
++{
++    pthread_mutex_lock( &pointer_mutex );
++    for (;;)
++    {
++        ULONGLONG due = pointer_used_time + POINTER_IDLE_TIMEOUT, now = pointer_ticks();
++
++        if (pointer_hidden) pthread_cond_wait( &pointer_cond, &pointer_mutex );
++        else if (now < due)
++        {
++            struct timespec until;
++            clock_gettime( CLOCK_REALTIME, &until );
++            until.tv_sec += (due - now) / 1000;
++            until.tv_nsec += ((due - now) % 1000) * 1000000;
++            if (until.tv_nsec >= 1000000000)
++            {
++                until.tv_sec++;
++                until.tv_nsec -= 1000000000;
++            }
++            pthread_cond_timedwait( &pointer_cond, &pointer_mutex, &until );
++        }
++        else
++        {
++            pointer_hidden = TRUE;
++            pointer_apply();
++        }
++    }
++    return NULL;
++}
++
++static enum pointer_mode get_pointer_mode(void)
++{
++    if (pointer_mode != POINTER_UNKNOWN) return pointer_mode;
++    pthread_mutex_lock( &pointer_mutex );
++    if (pointer_mode == POINTER_UNKNOWN)
++    {
++        const char *env = getenv( "WINE_POINTER" );
++        enum pointer_mode mode = POINTER_SHOWN;
++
++        if (env && !strcmp( env, "hidden" )) mode = POINTER_HIDDEN;
++        else if (env && !strcmp( env, "idle" ))
++        {
++            Window root, child;
++            int rx, ry, wx, wy;
++            unsigned int state;
++            pthread_t thread;
++
++            mode = POINTER_IDLE;
++            if (XQueryPointer( gdi_display, root_window, &root, &child, &rx, &ry, &wx, &wy, &state ))
++            {
++                pointer_root.x = rx;
++                pointer_root.y = ry;
++            }
++            if (!pthread_create( &thread, NULL, pointer_timer, NULL )) pthread_detach( thread );
++        }
++        pointer_hidden = mode != POINTER_SHOWN;
++        pointer_mode = mode;
++    }
++    pthread_mutex_unlock( &pointer_mutex );
++    return pointer_mode;
++}
++
++/* the cursor a window is given (the clip window's, while the pointer is confined): none while it is hidden */
++static void set_pointer_cursor( Window window, HCURSOR handle, BOOL clip )
++{
++    if (get_pointer_mode() == POINTER_SHOWN)
++    {
++        set_window_cursor( window, handle );
++        return;
++    }
++    pthread_mutex_lock( &pointer_mutex );
++    if (clip) pointer_clip_window = window;
++    else pointer_window = window;
++    pointer_handle = handle;
++    set_window_cursor( window, pointer_hidden ? 0 : handle );
++    pthread_mutex_unlock( &pointer_mutex );
++}
++
++/* the real mouse moved (to root, when known) or clicked: "idle" shows the pointer */
++static void pointer_used( const POINT *root )
++{
++    if (get_pointer_mode() != POINTER_IDLE) return;
++    pthread_mutex_lock( &pointer_mutex );
++    /* a window moving or mapping under a resting pointer reports it again: not a move */
++    if (!root || root->x != pointer_root.x || root->y != pointer_root.y)
++    {
++        if (root) pointer_root = *root;
++        pointer_used_time = pointer_ticks();
++        if (pointer_hidden)
++        {
++            TRACE( "showing the pointer\n" );
++            pointer_hidden = FALSE;
++            pointer_apply();
++        }
++        pthread_cond_signal( &pointer_cond );
++    }
++    pthread_mutex_unlock( &pointer_mutex );
++}
++
+ #ifdef HAVE_X11_EXTENSIONS_XINPUT2_H
+ 
+ struct mouse_button_mapping
+@@ -257,6 +400,8 @@
+ {
+     struct mouse_button_mapping *tmp;
+ 
++    get_pointer_mode();  /* where the pointer rests as the program starts: moving from there shows it */
++
+     if (!(tmp = malloc( sizeof(*tmp) )))
+     {
+         WARN("Unable to allocate device mapping.\n");
+@@ -425,6 +570,7 @@
+ 
+ void x11drv_init_mouse( Display *display )
+ {
++    get_pointer_mode();  /* where the pointer rests as the program starts: moving from there shows it */
+ }
+ 
+ void x11drv_xinput2_enable( Display *display, Window window )
+@@ -1451,11 +1597,11 @@
+ 
+     if ((data = get_win_data( hwnd )))
+     {
+-        set_window_cursor( data->whole_window, handle );
++        set_pointer_cursor( data->whole_window, handle, FALSE );
+         release_win_data( data );
+     }
+ 
+-    if (clipping_cursor) set_window_cursor( x11drv_thread_data()->clip_window, handle );
++    if (clipping_cursor) set_pointer_cursor( x11drv_thread_data()->clip_window, handle, TRUE );
+ }
+ 
+ /***********************************************************************
+@@ -1676,6 +1822,7 @@
+         release_win_data( data );
+     }
+ 
++    pointer_used( NULL );
+     pt = map_event_coords( hwnd, event->window, event->root, root, pt );
+     send_mouse_input( hwnd, pt, MOUSEEVENTF_ABSOLUTE | flags, button_down_data[button], time, NULL );
+     return TRUE;
+@@ -1728,6 +1875,7 @@
+         return FALSE;
+     }
+ 
++    pointer_used( &root );
+     pt = map_event_coords( hwnd, event->window, event->root, root, pt );
+     send_mouse_input( hwnd, pt, MOUSEEVENTF_ABSOLUTE, 0, time, NULL );
+     return TRUE;
+@@ -1759,6 +1907,7 @@
+      * controller moves the pointer, that isn't a move of it */
+     if (pad_cursor_shown) return FALSE;
+ 
++    pointer_used( &root );
+     pt = map_event_coords( hwnd, event->window, event->root, root, pt );
+     send_mouse_input( hwnd, pt, MOUSEEVENTF_ABSOLUTE, 0, time, NULL );
+     return TRUE;
+@@ -1866,6 +2015,7 @@
+     }
+ 
+     pt = map_raw_event_coords( event, raw.data );
++    if (pt.x || pt.y) pointer_used( NULL );
+     send_mouse_input( NULL, pt, 0, 0, time, &raw );
+     return TRUE;
+ }
