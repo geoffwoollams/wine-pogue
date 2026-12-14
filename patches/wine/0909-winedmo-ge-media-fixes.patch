@@ -1,0 +1,404 @@
+Subject: winedmo, mfmediaengine: GE-Proton11-17 and 11-18 media fixes
+
+Our FFmpeg media backend (0711) came from GE-Proton11-16's video rework, up to its patch 0141. This brings in the
+decoder fixes GE has made since:
+- the H.264 parser is flushed on drain, so the last frames of a clip come out (GE 0143);
+- the first H.264 video format is reported as a stream change, as Windows' decoder does (0144);
+- the media engine's D3D11 frame upload accepts RGBA output (0146);
+- H.264 YV12 and I420 output is padded to the 16-aligned coded size, the visible area in the aperture attributes, as
+  for NV12: Unity lays out the planes from the coded height, so its videos had a green band at the bottom and then
+  crashed reading past the buffer (Night Trap: 25th Anniversary Edition) (0148);
+- the media source drops packets and sample requests from before a seek, which played old frames after it (0149);
+- PCM is decoded by its sample size: 8, 24 and 32-bit PCM played as white noise when 16-bit was asked for
+  (Frosthaven's hero videos) (0150);
+- the video processor's D3D sample pool grows to 32 samples instead of falling back to system memory after 10,
+  which Unity's video player could not use (0152).
+
+diff --git a/dlls/winedmo/unix_transform.c b/dlls/winedmo/unix_transform.c
+--- a/dlls/winedmo/unix_transform.c
++++ b/dlls/winedmo/unix_transform.c
+@@ -528,6 +528,20 @@
+         tag = (WORD)ext->SubFormat.Data1;
+     }
+ 
++    /* Uncompressed audio gives its sample size in wBitsPerSample, the tag alone
++     * doesn't say whether WAVE_FORMAT_PCM is 8, 16, 24 or 32-bit. */
++    if (tag == WAVE_FORMAT_PCM)
++    {
++        switch (wfx->wBitsPerSample)
++        {
++        case 8:  return AV_CODEC_ID_PCM_U8;
++        case 24: return AV_CODEC_ID_PCM_S24LE;
++        case 32: return AV_CODEC_ID_PCM_S32LE;
++        }
++    }
++    else if (tag == WAVE_FORMAT_IEEE_FLOAT && wfx->wBitsPerSample == 64)
++        return AV_CODEC_ID_PCM_F64LE;
++
+     return codec_id_from_audio_tag( tag );
+ }
+ 
+@@ -685,11 +699,12 @@
+             && t->avctx->coded_height > height)
+         return false;
+ 
+-    /* H.264 NV12 and YUY2 output must announce the coded size even when the caller
++    /* H.264 NV12, YUY2 and YV12/I420 output must announce the coded size even when the caller
+      * selected a smaller placeholder before decoding the first frame. Both
+      * the format change and the copied planes must use the same padded size. */
+     if (t->avctx->codec_id == AV_CODEC_ID_H264
+-            && (t->out_pix_fmt == AV_PIX_FMT_NV12 || t->out_pix_fmt == AV_PIX_FMT_YUYV422))
++            && (t->out_pix_fmt == AV_PIX_FMT_NV12 || t->out_pix_fmt == AV_PIX_FMT_YUYV422
++                || t->out_pix_fmt == AV_PIX_FMT_YUV420P))
+         return true;
+ 
+     if (t->out_width > 0 && t->out_height > 0
+@@ -702,29 +717,46 @@
+ static int fill_output_image_arrays( struct unix_transform *t, uint8_t *data[4], int linesize[4],
+                                      BYTE *dst, enum AVPixelFormat fmt, int width, int height );
+ 
+-static NTSTATUS copy_yuv420_frame_to_yv12( const AVFrame *frame, BYTE *dst, UINT32 dst_size )
++/* Copy a decoded 4:2:0 frame into a contiguous YV12 (V before U) or I420/IYUV buffer laid
++ * out for out_width x out_height. H.264 output uses the 16-aligned coded size like the
++ * Windows decoder; the visible picture goes in the top-left corner and the padding is
++ * filled with black, so consumers that size the planes from the coded height (Unity's
++ * WindowsVideoMedia) neither read past the buffer nor show a green bottom band. */
++static NTSTATUS copy_yuv420_frame_to_planar( const AVFrame *frame, BYTE *dst, UINT32 dst_size,
++                                             int out_width, int out_height, int width, int height,
++                                             bool swap_uv )
+ {
+-    const int width = frame->width;
+-    const int height = frame->height;
+     const int chroma_width = AV_CEIL_RSHIFT( width, 1 );
+     const int chroma_height = AV_CEIL_RSHIFT( height, 1 );
+-    const UINT32 y_size = width * height;
+-    const UINT32 chroma_size = chroma_width * chroma_height;
++    const int out_chroma_width = AV_CEIL_RSHIFT( out_width, 1 );
++    const int out_chroma_height = AV_CEIL_RSHIFT( out_height, 1 );
++    const UINT32 y_size = out_width * out_height;
++    const UINT32 chroma_size = out_chroma_width * out_chroma_height;
+     BYTE *dst_y = dst;
+-    BYTE *dst_v = dst_y + y_size;
+-    BYTE *dst_u = dst_v + chroma_size;
++    BYTE *dst_1 = dst_y + y_size;
++    BYTE *dst_2 = dst_1 + chroma_size;
++    BYTE *dst_u = swap_uv ? dst_2 : dst_1;
++    BYTE *dst_v = swap_uv ? dst_1 : dst_2;
+     int y;
+ 
+     if (dst_size < y_size + chroma_size * 2) return STATUS_BUFFER_TOO_SMALL;
+     if (frame->format != AV_PIX_FMT_YUV420P && frame->format != AV_PIX_FMT_YUVJ420P)
+         return STATUS_NOT_SUPPORTED;
++    if (width > out_width || height > out_height || width > frame->width || height > frame->height)
++        return STATUS_NOT_SUPPORTED;
++
++    if (width != out_width || height != out_height)
++    {
++        memset( dst_y, 16, y_size );
++        memset( dst_1, 128, chroma_size * 2 );
++    }
+ 
+     for (y = 0; y < height; ++y)
+-        memcpy( dst_y + y * width, frame->data[0] + y * frame->linesize[0], width );
++        memcpy( dst_y + y * out_width, frame->data[0] + y * frame->linesize[0], width );
+     for (y = 0; y < chroma_height; ++y)
+     {
+-        memcpy( dst_v + y * chroma_width, frame->data[2] + y * frame->linesize[2], chroma_width );
+-        memcpy( dst_u + y * chroma_width, frame->data[1] + y * frame->linesize[1], chroma_width );
++        memcpy( dst_u + y * out_chroma_width, frame->data[1] + y * frame->linesize[1], chroma_width );
++        memcpy( dst_v + y * out_chroma_width, frame->data[2] + y * frame->linesize[2], chroma_width );
+     }
+ 
+     return STATUS_SUCCESS;
+@@ -1033,10 +1065,12 @@
+         src_height = out_height;
+     }
+ 
+-    if (t->out_video_fourcc == MAKEFOURCC('Y','V','1','2')
+-            && out_width == frame->width && out_height == frame->height)
++    if (out_fmt == AV_PIX_FMT_YUV420P
++            && out_width >= src_width && out_height >= src_height
++            && out_width - src_width < 16 && out_height - src_height < 16)
+     {
+-        NTSTATUS status = copy_yuv420_frame_to_yv12( frame, dst, dst_size );
++        NTSTATUS status = copy_yuv420_frame_to_planar( frame, dst, dst_size, out_width, out_height,
++                src_width, src_height, t->out_video_fourcc == MAKEFOURCC('Y','V','1','2') );
+         if (status != STATUS_NOT_SUPPORTED) return status;
+     }
+ 
+@@ -2119,6 +2153,31 @@
+             }
+             t->mpeg_es_size = 0;
+         }
++        if (t->parser)
++        {
++            uint8_t *parsed_data = NULL;
++            int parsed_size = 0;
++
++            /* The parser holds the last access unit until it sees the start of the next
++             * one: flush it, or the last frame of the stream is never decoded. */
++            av_parser_parse2( t->parser, t->avctx, &parsed_data, &parsed_size, NULL, 0,
++                              AV_NOPTS_VALUE, AV_NOPTS_VALUE, AV_NOPTS_VALUE );
++            if (parsed_size)
++            {
++                av_packet_unref( t->parsed_packet );
++                if ((ret = av_new_packet( t->parsed_packet, parsed_size )) < 0)
++                    return STATUS_NO_MEMORY;
++                memcpy( t->parsed_packet->data, parsed_data, parsed_size );
++                t->parsed_packet->pts = t->parser->pts;
++                t->parsed_packet->dts = t->parser->dts;
++                t->parsed_packet->duration = t->packet->duration;
++                if ((ret = avcodec_send_packet( t->avctx, t->parsed_packet )) < 0 && ret != AVERROR(EAGAIN))
++                {
++                    WARN( "avcodec_send_packet: %d\n", ret );
++                    return STATUS_UNSUCCESSFUL;
++                }
++            }
++        }
+         avcodec_send_packet( t->avctx, NULL );
+         t->draining = true;
+     }
+diff --git a/dlls/winedmo/video_decoder.c b/dlls/winedmo/video_decoder.c
+--- a/dlls/winedmo/video_decoder.c
++++ b/dlls/winedmo/video_decoder.c
+@@ -130,6 +130,8 @@
+     IMFMediaType *output_type;
+     MFT_OUTPUT_STREAM_INFO output_info;
+     IMFMediaType *stream_type;
++    /* report the first format of an H.264 stream as a stream change */
++    BOOL report_first_stream_change;
+ 
+     struct winedmo_transform winedmo_transform;
+ 
+@@ -589,6 +591,7 @@
+     union winedmo_format *input_fmt = NULL, *output_fmt = NULL;
+     UINT32 input_size, output_size;
+     UINT32 low_latency = FALSE;
++    GUID input_subtype;
+     NTSTATUS status;
+     HRESULT hr;
+ 
+@@ -608,6 +611,9 @@
+             input_fmt, input_size, output_fmt, output_size,
+             low_latency, &decoder->winedmo_transform);
+     if (status) WARN("winedmo_transform_create failed, status %#lx\n", status);
++    decoder->report_first_stream_change = !status
++            && SUCCEEDED(IMFMediaType_GetGUID(decoder->input_type, &MF_MT_SUBTYPE, &input_subtype))
++            && (IsEqualGUID(&input_subtype, &MFVideoFormat_H264) || IsEqualGUID(&input_subtype, &MFVideoFormat_H264_ES));
+     hr = status ? E_FAIL : S_OK;
+ 
+ done:
+@@ -1483,7 +1489,12 @@
+             IMFMediaType_SetUINT32(new_type, &MF_MT_SAMPLE_SIZE, sample_size);
+     }
+ 
+-    *changed = video_decoder_needs_stream_change(decoder, new_type);
++    /* The Windows H.264 decoder reports the first format of the stream as a stream change,
++     * even when it matches the output type: Max: The Curse of Brotherhood reads the frame
++     * rate of its videos on that MF_E_TRANSFORM_STREAM_CHANGE and divides by it. The WMV
++     * and MPEG-4 decoders return the first frame directly. */
++    *changed = decoder->report_first_stream_change || video_decoder_needs_stream_change(decoder, new_type);
++    decoder->report_first_stream_change = FALSE;
+ 
+     if (!*changed)
+     {
+diff --git a/dlls/winedmo/media_source.c b/dlls/winedmo/media_source.c
+--- a/dlls/winedmo/media_source.c
++++ b/dlls/winedmo/media_source.c
+@@ -283,6 +283,7 @@
+     UINT queued_packets;
+     UINT64 queued_bytes;
+     UINT64 queued_duration;
++    UINT seek_generation; /* Incremented when a seek flushes the packet queue. */
+ };
+ 
+ static void media_packet_queue_flush(struct media_stream *stream)
+@@ -323,6 +324,7 @@
+         {
+             struct media_stream *stream;
+             IUnknown *token;
++            UINT generation;
+         } request_sample;
+     } u;
+ };
+@@ -364,6 +366,7 @@
+     bool read_flushing;
+     bool flushing;
+     bool demux_eof;
++    UINT demux_generation; /* Incremented under demuxer_cs when the demuxer seeks. */
+     bool eop_queued;
+ 
+     IMFStreamDescriptor **descriptors;
+@@ -610,6 +613,7 @@
+                 struct source_async_command *command = impl_from_async_command_IUnknown(op);
+                 command->u.request_sample.stream = stream;
+                 command->u.request_sample.token = stream->token_queue[i];
++                command->u.request_sample.generation = stream->seek_generation;
+ 
+                 /* SOURCE_ASYNC_REQUEST_SAMPLE can block in wait_on_sample().
+                  * Do not serialize those waits on the private command queue used
+@@ -934,8 +938,9 @@
+             EnterCriticalSection(&stream->queue_cs);
+             media_packet_queue_flush(stream);
+             stream->eos = FALSE;
++            ++stream->seek_generation;
+             LeaveCriticalSection(&stream->queue_cs);
+-            WakeConditionVariable(&stream->queue_cv);
++            WakeAllConditionVariable(&stream->queue_cv);
+         }
+ 
+         WARN("MF media source seek to %s.\n", debugstr_time(position->hVal.QuadPart));
+@@ -947,6 +952,18 @@
+          * the middle of a packet, without the keyframe). */
+         source->read_flushing = FALSE;
+         winedmo_demuxer_seek(source->demuxer, position->hVal.QuadPart);
++        /* The demux thread may hold a packet it read before the seek: it is dropped when queued
++         * (demux_generation changed) or flushed here if it was queued before the increment. */
++        ++source->demux_generation;
++        for (i = 0; i < source->stream_count; i++)
++        {
++            struct media_stream *stream = source->streams[i];
++            EnterCriticalSection(&stream->queue_cs);
++            media_packet_queue_flush(stream);
++            ++stream->seek_generation;
++            LeaveCriticalSection(&stream->queue_cs);
++            WakeAllConditionVariable(&stream->queue_cv);
++        }
+         LeaveCriticalSection(&source->demuxer_cs);
+ 
+         source->flushing = FALSE;
+@@ -1123,15 +1140,16 @@
+     return hr;
+ }
+ 
+-static struct media_packet *stream_dequeue_packet(struct media_stream *stream)
++static struct media_packet *stream_dequeue_packet(struct media_stream *stream, UINT generation)
+ {
+     struct media_source *source = impl_from_IMFMediaSource(stream->media_source);
+     struct media_packet *pkt = NULL;
+ 
+     EnterCriticalSection(&stream->queue_cs);
+-    while (list_empty(&stream->packet_queue) && !stream->eos && !source->demux_thread_shutdown)
++    while (list_empty(&stream->packet_queue) && !stream->eos && !source->demux_thread_shutdown
++            && stream->seek_generation == generation)
+         SleepConditionVariableCS(&stream->queue_cv, &stream->queue_cs, INFINITE);
+-    if (!list_empty(&stream->packet_queue))
++    if (stream->seek_generation == generation && !list_empty(&stream->packet_queue))
+     {
+         pkt = LIST_ENTRY(list_head(&stream->packet_queue), struct media_packet, entry);
+         list_remove(&pkt->entry);
+@@ -1143,7 +1161,7 @@
+     return pkt;
+ }
+ 
+-static HRESULT wait_on_sample(struct media_stream *stream, IUnknown *token)
++static HRESULT wait_on_sample(struct media_stream *stream, IUnknown *token, UINT generation)
+ {
+     struct media_source *source = impl_from_IMFMediaSource(stream->media_source);
+     struct media_packet *pkt;
+@@ -1152,11 +1170,23 @@
+     TRACE("%p, %p\n", stream, token);
+ 
+     LeaveCriticalSection(&source->cs);
+-    pkt = stream_dequeue_packet(stream);
++    pkt = stream_dequeue_packet(stream, generation);
+     EnterCriticalSection(&source->cs);
+ 
+     if (source->state == SOURCE_SHUTDOWN)
++    {
++        if (pkt) media_packet_free(pkt);
+         return S_OK;
++    }
++
++    /* A seek while waiting cancels the request: a packet taken before it is from the old
++     * position and must not be sent after MEStreamSeeked. */
++    if (stream->seek_generation != generation)
++    {
++        TRACE("Dropping request for stream %p, seeked while waiting.\n", stream);
++        if (pkt) media_packet_free(pkt);
++        return S_OK;
++    }
+ 
+     if (!pkt)
+         return media_stream_send_eos(source, stream);
+@@ -1181,7 +1211,7 @@
+     {
+         struct simple_buffer *sbuf;
+         DMO_OUTPUT_DATA_BUFFER output = {0};
+-        UINT stream_idx = 0, needed_size;
++        UINT stream_idx = 0, needed_size, generation;
+         NTSTATUS status;
+         struct media_stream *stream;
+         struct media_packet *pkt;
+@@ -1217,6 +1247,7 @@
+ 
+         EnterCriticalSection(&source->demuxer_cs);
+         status = winedmo_demuxer_read(source->demuxer, &stream_idx, &output, &needed_size);
++        generation = source->demux_generation;
+         LeaveCriticalSection(&source->demuxer_cs);
+ 
+         if (status == STATUS_BUFFER_TOO_SMALL)
+@@ -1285,6 +1316,14 @@
+             list_init(&pkt->entry);
+ 
+             EnterCriticalSection(&stream->queue_cs);
++            if (generation != source->demux_generation)
++            {
++                /* Read before a seek, from the old position. */
++                LeaveCriticalSection(&stream->queue_cs);
++                media_packet_free(pkt);
++                IMediaBuffer_Release(&sbuf->IMediaBuffer_iface);
++                continue;
++            }
+             list_add_tail(&stream->packet_queue, &pkt->entry);
+             ++stream->queued_packets;
+             stream->queued_bytes += pkt->size;
+@@ -1348,10 +1387,12 @@
+         case SOURCE_ASYNC_REQUEST_SAMPLE:
+             if (source->state == SOURCE_PAUSED)
+                 enqueue_token(command->u.request_sample.stream, command->u.request_sample.token);
++            else if (command->u.request_sample.generation != command->u.request_sample.stream->seek_generation)
++                TRACE("Dropping sample request made before a seek.\n");
+             else if (source->state == SOURCE_RUNNING)
+             {
+                 if (FAILED(hr = wait_on_sample(command->u.request_sample.stream,
+-                        command->u.request_sample.token)))
++                        command->u.request_sample.token, command->u.request_sample.generation)))
+                     WARN("Failed to request sample, hr %#lx\n", hr);
+             }
+             break;
+@@ -1539,6 +1580,7 @@
+             if (token)
+                 IUnknown_AddRef(token);
+             command->u.request_sample.token = token;
++            command->u.request_sample.generation = stream->seek_generation;
+ 
+             /* SOURCE_ASYNC_REQUEST_SAMPLE may block waiting for demuxed packets.
+              * Use the standard MF queue so per-stream sample waits are not
+diff --git a/dlls/winedmo/video_processor.c b/dlls/winedmo/video_processor.c
+--- a/dlls/winedmo/video_processor.c
++++ b/dlls/winedmo/video_processor.c
+@@ -363,8 +363,11 @@
+         return hr;
+     if (FAILED(IMFAttributes_GetUINT32(processor->attributes, &MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT, &count)))
+         count = 2;
++    /* The pool grows on demand up to its maximum. Applications may hold many output samples (Unity's
++     * WindowsVideoMedia keeps a queue of frames): a pool that runs empty gives system memory samples
++     * instead, which callers asking for IMFDXGIBuffer reject. */
+     if (FAILED(hr = IMFVideoSampleAllocatorEx_SetDirectXManager(allocator, processor->device_manager))
+-            || FAILED(hr = IMFVideoSampleAllocatorEx_InitializeSampleAllocatorEx(allocator, count, max(count + 2, 10),
++            || FAILED(hr = IMFVideoSampleAllocatorEx_InitializeSampleAllocatorEx(allocator, count, max(count + 2, 32),
+             processor->output_attributes, processor->output_type)))
+     {
+         IMFVideoSampleAllocatorEx_Release(allocator);
+diff --git a/dlls/mfmediaengine/main.c b/dlls/mfmediaengine/main.c
+--- a/dlls/mfmediaengine/main.c
++++ b/dlls/mfmediaengine/main.c
+@@ -3208,6 +3208,7 @@
+     {
+     case DXGI_FORMAT_B8G8R8A8_UNORM:
+     case DXGI_FORMAT_B8G8R8X8_UNORM:
++    case DXGI_FORMAT_R8G8B8A8_UNORM:
+         surface_desc.Width *= 4;
+         break;
+     default:

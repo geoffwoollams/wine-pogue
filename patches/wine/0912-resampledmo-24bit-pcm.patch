@@ -1,0 +1,112 @@
+Subject: resampledmo: Take and give 24-bit PCM
+
+The resampler knew 8, 16 and 32-bit PCM only: a 24-bit stream (LPCM in an MP4 or MOV movie, a 24-bit WAV) failed in
+swr_init, so the source reader found no converter to the 16-bit PCM a game asked for and handed it the undecoded
+24-bit samples, which played as white noise. Like Windows' resampler, 24-bit PCM is taken in and given out: FFmpeg
+has no packed 24-bit format, so the samples are widened to 32 bits on the way in and narrowed on the way out. The
+same mistake GE-Proton11-18 fixed in winedmo's decoder (patch 0909), here in the resampler that converts PCM.
+
+diff --git a/dlls/resampledmo/resampler.c b/dlls/resampledmo/resampler.c
+--- a/dlls/resampledmo/resampler.c
++++ b/dlls/resampledmo/resampler.c
+@@ -51,7 +51,8 @@
+     switch (tag)
+     {
+     case WAVE_FORMAT_PCM:
+-        if (depth == 32) return AV_SAMPLE_FMT_S32;
++        /* FFmpeg has no packed 24-bit format: 24-bit samples are widened to 32 bits (see is_packed24) */
++        if (depth == 32 || depth == 24) return AV_SAMPLE_FMT_S32;
+         if (depth == 16) return AV_SAMPLE_FMT_S16;
+         if (depth == 8)  return AV_SAMPLE_FMT_U8;
+         break;
+@@ -81,6 +82,54 @@
+     frame->sample_rate = format->Format.nSamplesPerSec;
+ }
+ 
++/* 24-bit PCM, which FFmpeg resamples as 32-bit: Windows' resampler takes it in and gives it out (LPCM in MP4
++ * movies, 24-bit WAV), where ours failed to start and the source reader handed games the undecoded samples */
++static BOOL is_packed24(const WAVEFORMATEXTENSIBLE *format)
++{
++    UINT tag = format->Format.wFormatTag == WAVE_FORMAT_EXTENSIBLE ? format->SubFormat.Data1 : format->Format.wFormatTag;
++    return tag == WAVE_FORMAT_PCM && format->Format.wBitsPerSample == 24;
++}
++
++/* fills frame with the buffer's 24-bit samples widened to 32 bits; returns the bytes read */
++static int audio_frame_from_packed24(AVFrame *frame, const WAVEFORMATEXTENSIBLE *format, AVBufferRef *buffer)
++{
++    int i, count, channels = format->Format.nChannels;
++    const BYTE *src = buffer->data;
++    INT32 *dst;
++
++    av_frame_unref(frame);
++    audio_frame_init_from_format(frame, format);
++    if (!(frame->nb_samples = buffer->size / format->Format.nBlockAlign))
++        return 0;
++    if (av_frame_get_buffer(frame, 0) < 0)
++    {
++        frame->nb_samples = 0;
++        return -1;
++    }
++    dst = (INT32 *)frame->data[0];
++    count = frame->nb_samples * channels;
++    for (i = 0; i < count; ++i, src += 3)
++        dst[i] = (INT32)((UINT32)src[0] << 8 | (UINT32)src[1] << 16 | (UINT32)src[2] << 24);
++    return frame->nb_samples * format->Format.nBlockAlign;
++}
++
++/* writes the frame's 32-bit samples to the buffer as 24-bit ones; returns the bytes written */
++static int audio_frame_to_packed24(AVFrame *frame, const WAVEFORMATEXTENSIBLE *format, AVBufferRef *buffer)
++{
++    int i, count = frame->nb_samples * format->Format.nChannels;
++    const INT32 *src = (const INT32 *)frame->data[0];
++    BYTE *dst = buffer->data;
++
++    for (i = 0; i < count; ++i, dst += 3)
++    {
++        UINT32 v = (UINT32)src[i];
++        dst[0] = v >> 8;
++        dst[1] = v >> 16;
++        dst[2] = v >> 24;
++    }
++    return frame->nb_samples * format->Format.nBlockAlign;
++}
++
+ static const char *debugstr_time(INT64 time)
+ {
+     if (time == AV_NOPTS_VALUE) return "(none)";
+@@ -227,16 +276,21 @@
+ 
+     if (!(buffer = buffer_from_media_buffer(output->pBuffer, 0)))
+         return E_OUTOFMEMORY;
+-    if ((ret = audio_frame_wrap_buffer(&output_frame, &impl->output_format, buffer)) < 0)
++    if (is_packed24(&impl->output_format) || (ret = audio_frame_wrap_buffer(&output_frame, &impl->output_format, buffer)) < 0)
+         av_frame_move_ref(&output_frame, &impl->output_frame);
+ 
+     pts = swr_next_pts(impl->context, input_frame->pts);
+-    if ((ret = swr_convert(impl->context, output_frame.data, buffer->size / impl->output_format.Format.nBlockAlign,
++    if ((ret = swr_convert(impl->context, output_frame.data, is_packed24(&impl->output_format)
++            ? min(buffer->size / impl->output_format.Format.nBlockAlign,
++                  output_frame.linesize[0] / (4 * impl->output_format.Format.nChannels))
++            : buffer->size / impl->output_format.Format.nBlockAlign,
+             (const uint8_t **)input_frame->data, input_frame->nb_samples)) < 0)
+         ERR("error ret %d (%s)\n", -ret, av_err2str(ret));
+     else if ((output_frame.nb_samples = ret))
+     {
+-        if (!output_frame.opaque)
++        if (is_packed24(&impl->output_format))
++            ret = audio_frame_to_packed24(&output_frame, &impl->output_format, buffer);
++        else if (!output_frame.opaque)
+             ret = audio_frame_copy_to_buffer(&output_frame, &impl->output_format, buffer);
+         else
+             ret = output_frame.nb_samples * impl->output_format.Format.nBlockAlign;
+@@ -297,7 +351,9 @@
+ 
+     if (!(buffer = buffer_from_media_buffer(input->pBuffer, AV_BUFFER_FLAG_READONLY)))
+         return E_OUTOFMEMORY;
+-    if ((ret = audio_frame_wrap_buffer(&impl->current_frame, &impl->input_format, buffer)) < 0)
++    if (is_packed24(&impl->input_format))
++        ret = audio_frame_from_packed24(&impl->current_frame, &impl->input_format, buffer);
++    else if ((ret = audio_frame_wrap_buffer(&impl->current_frame, &impl->input_format, buffer)) < 0)
+     {
+         ret = audio_frame_copy_from_buffer(&impl->input_frame, &impl->input_format, buffer);
+         av_frame_move_ref(&impl->current_frame, &impl->input_frame);

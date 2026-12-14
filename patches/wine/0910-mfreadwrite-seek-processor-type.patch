@@ -1,0 +1,151 @@
+Subject: mfreadwrite: Drop samples from before a seek; keep the video processor for a new output type
+
+After SetCurrentPosition, samples asked for before the seek could still arrive ahead of the stream's MEStreamSeeked
+or MEStreamStarted, so a clip restarted with old frames. Streams are marked when the seek is made and their samples
+dropped until it completes; the media source now drops the requests it had from before a seek (winedmo), so the
+reader asks again once the stream has seeked.
+
+SetCurrentMediaType recreated the transforms for any output type change, losing the attributes an application had
+set on them: Unity's WindowsVideoMedia (Unity 2019.3 games such as Master Sniper) sets D3D11 output flags on the video
+processor, then reads MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT from it, and its video stayed black. Like Windows, a type
+the video processor accepts is set on it.
+
+Follows GE-Proton11-18's 0147 and 0151, adapted to upstream Wine's source reader, which never had GE's rework of it.
+
+diff --git a/dlls/mfreadwrite/reader.c b/dlls/mfreadwrite/reader.c
+--- a/dlls/mfreadwrite/reader.c
++++ b/dlls/mfreadwrite/reader.c
+@@ -71,6 +71,7 @@
+     STREAM_FLAG_SELECTED = 0x2,         /* Mirrors descriptor, used to simplify tests when starting the source. */
+     STREAM_FLAG_PRESENTED = 0x4,        /* Set if stream was selected last time Start() was called. */
+     STREAM_FLAG_STOPPED = 0x8,          /* Received MEStreamStopped */
++    STREAM_FLAG_SEEK_PENDING = 0x10,    /* Seek requested: samples are dropped until MEStreamSeeked/MEStreamStarted. */
+ };
+ 
+ enum transform_entry_state
+@@ -1072,6 +1073,14 @@
+     {
+         if (id == reader->streams[i].id)
+         {
++            /* a sample asked for before a seek can still come after it, ahead of the stream's MEStreamSeeked or
++             * MEStreamStarted: it belongs to the old position */
++            if (reader->streams[i].flags & STREAM_FLAG_SEEK_PENDING)
++            {
++                TRACE("Dropping a sample from before the seek for stream %u.\n", i);
++                break;
++            }
++
+             /* FIXME: propagate processing errors? */
+             reader->streams[i].flags &= ~STREAM_FLAG_SAMPLE_REQUESTED;
+             hr = source_reader_process_sample(reader, &reader->streams[i], sample);
+@@ -1148,6 +1157,8 @@
+                 case MEStreamSeeked:
+                 case MEStreamStarted:
+                     stream->state = STREAM_STATE_READY;
++                    /* the media source drops the requests it had from before a seek: ask again */
++                    stream->flags &= ~(STREAM_FLAG_SAMPLE_REQUESTED | STREAM_FLAG_SEEK_PENDING);
+ 
+                     if ((ptr = list_head(&stream->transforms)))
+                     {
+@@ -2086,6 +2097,47 @@
+     return hr;
+ }
+ 
++/* Like Windows, an output type change the stream's video processor accepts is set on it, keeping the transforms:
++ * an application may have set attributes on them, such as the D3D11 output texture flags (Unity's WindowsVideoMedia
++ * sets MF_SA_D3D11_SHARED_WITHOUT_MUTEX on the processor's output stream attributes, then reads
++ * MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT from it), which new transforms would not have: its video stayed black. */
++static HRESULT source_reader_set_video_processor_output_type(struct source_reader *reader, DWORD index,
++        IMFMediaType *type)
++{
++    struct media_stream *stream = &reader->streams[index];
++    struct transform_entry *entry;
++    IMFMediaType *media_type;
++    struct list *ptr;
++    DWORD flags;
++    HRESULT hr;
++
++    if (!(ptr = list_tail(&stream->transforms)))
++        return S_FALSE;
++    entry = LIST_ENTRY(ptr, struct transform_entry, entry);
++    if (!IsEqualGUID(&entry->category, &MFT_CATEGORY_VIDEO_PROCESSOR))
++        return S_FALSE;
++
++    if (FAILED(IMFMediaType_IsEqual(type, stream->current, &flags)) || !(flags & MF_MEDIATYPE_EQUAL_MAJOR_TYPES)
++            || (flags & MF_MEDIATYPE_EQUAL_FORMAT_DATA))
++        return S_FALSE;
++
++    if (FAILED(hr = IMFTransform_SetOutputType(entry->transform, 0, type, 0)))
++    {
++        TRACE("Video processor output type not accepted, hr %#lx, recreating the transforms.\n", hr);
++        return S_FALSE;
++    }
++
++    if (SUCCEEDED(IMFTransform_GetOutputCurrentType(entry->transform, 0, &media_type)))
++    {
++        IMFMediaType_CopyAllItems(media_type, (IMFAttributes *)stream->current);
++        IMFMediaType_Release(media_type);
++    }
++    else
++        IMFMediaType_CopyAllItems(type, (IMFAttributes *)stream->current);
++
++    return S_OK;
++}
++
+ static BOOL source_reader_allow_video_processor(struct source_reader *reader, BOOL *advanced)
+ {
+     UINT32 value;
+@@ -2433,7 +2485,9 @@
+ 
+     EnterCriticalSection(&reader->cs);
+ 
+-    hr = source_reader_set_compatible_media_type(reader, index, type);
++    hr = source_reader_set_video_processor_output_type(reader, index, type);
++    if (hr == S_FALSE)
++        hr = source_reader_set_compatible_media_type(reader, index, type);
+     if (hr == S_FALSE)
+         hr = source_reader_create_decoder_for_stream(reader, index, type);
+     if (SUCCEEDED(hr))
+@@ -2444,6 +2498,19 @@
+     return hr;
+ }
+ 
++static void source_reader_set_seek_pending(struct source_reader *reader, BOOL pending)
++{
++    unsigned int i;
++
++    for (i = 0; i < reader->stream_count; ++i)
++    {
++        if (pending && reader->streams[i].stream)
++            reader->streams[i].flags |= STREAM_FLAG_SEEK_PENDING;
++        else
++            reader->streams[i].flags &= ~STREAM_FLAG_SEEK_PENDING;
++    }
++}
++
+ static HRESULT WINAPI src_reader_SetCurrentPosition(IMFSourceReaderEx *iface, REFGUID format, REFPROPVARIANT position)
+ {
+     struct source_reader *reader = impl_from_IMFSourceReaderEx(iface);
+@@ -2493,7 +2560,9 @@
+                 command->u.seek.format = *format;
+                 PropVariantCopy(&command->u.seek.position, position);
+ 
+-                hr = MFPutWorkItem(reader->queue, &reader->async_commands_callback, &command->IUnknown_iface);
++                source_reader_set_seek_pending(reader, TRUE);
++                if (FAILED(hr = MFPutWorkItem(reader->queue, &reader->async_commands_callback, &command->IUnknown_iface)))
++                    source_reader_set_seek_pending(reader, FALSE);
+                 IUnknown_Release(&command->IUnknown_iface);
+             }
+         }
+@@ -2502,7 +2571,10 @@
+             /* as on Windows, samples read ahead are dropped and the decoders flushed: one drained at the end of
+              * the stream decodes again from the new position */
+             source_reader_flush(reader, MF_SOURCE_READER_ALL_STREAMS);
+-            if (SUCCEEDED(IMFMediaSource_Start(reader->source, reader->descriptor, format, position)))
++            source_reader_set_seek_pending(reader, TRUE);
++            if (FAILED(IMFMediaSource_Start(reader->source, reader->descriptor, format, position)))
++                source_reader_set_seek_pending(reader, FALSE);
++            else
+             {
+                 while (reader->flags & SOURCE_READER_SEEKING)
+                 {
