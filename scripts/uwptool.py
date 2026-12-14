@@ -295,8 +295,8 @@ def matched_frameworks(package_dir, store):
 # apps) from the Win10_LTSC_VP9_Installer repository, which keeps Microsoft's own signed packages (pinned to a commit),
 # VCLibs 110 (Windows 8 apps) from archive.org's copies of Microsoft's packages (ARM: open-rt.party's), the others from Microsoft's NuGet
 # packages on nuget.org; only the .appx is read out of the archives (HTTP range requests), not the whole archive.
-# x86 apps need the x86 packages. scripts/check-downloads.sh checks every one. wine-pogue's downloads.txt (its main
-# branch, see load_downloads) is tried first: it can add sources, replace a moved file or offer a newer version.
+# x86 apps need the x86 packages. scripts/check-downloads.sh checks every one. wine-pogue's downloads.txt (the main
+# branch of wine-pogue-downloads, else of wine-pogue: see load_downloads) is tried first: it can add sources, replace a moved file or offer a newer version.
 WINGET_DEPS = "https://github.com/microsoft/winget-cli/releases/download/v1.29.380/DesktopAppInstaller_Dependencies.zip"
 NUGET = "https://api.nuget.org/v3-flatcontainer/"
 JNHUB = "https://raw.githubusercontent.com/adheus/jnhub/e990b329e7bb084e1b1a26566105db2150432a2c/JNHub/JNHub/AppPackages/JNHub_1.2.0.0_Test/Dependencies/"
@@ -538,7 +538,9 @@ FRAMEWORK_DOWNLOADS = {
 }
 
 
-DOWNLOADS_URL = "https://raw.githubusercontent.com/geoffwoollams/wine-pogue/main/downloads.txt"
+# wine-pogue-downloads' copy first, then wine-pogue's own (kept the same for releases before pogue17)
+DOWNLOADS_URLS = ("https://raw.githubusercontent.com/geoffwoollams/wine-pogue-downloads/main/downloads.txt",
+                  "https://raw.githubusercontent.com/geoffwoollams/wine-pogue/main/downloads.txt")
 _downloads = None
 
 
@@ -588,12 +590,19 @@ def load_downloads():
         age = None
     offline = os.environ.get("WINE_NO_RUNTIME_DOWNLOADS", "0") not in ("", "0")
     if not offline and (age is None or age > 24 * 3600):
-        url = os.environ.get("WINE_POGUE_DOWNLOADS_URL") or DOWNLOADS_URL
+        own = os.environ.get("WINE_POGUE_DOWNLOADS_URL")
         try:
             os.makedirs(cache, exist_ok=True)
-            req = urllib.request.Request("%s?day=%d" % (url, time.time() // 86400), headers={"User-Agent": "wine-pogue"})
-            with urllib.request.urlopen(req, timeout=15) as f:
-                data = f.read()
+            data = None
+            for i, url in enumerate((own,) if own else DOWNLOADS_URLS):
+                req = urllib.request.Request("%s?day=%d" % (url, time.time() // 86400), headers={"User-Agent": "wine-pogue"})
+                try:
+                    with urllib.request.urlopen(req, timeout=15) as f:
+                        data = f.read()
+                    break
+                except OSError:
+                    if own or i == len(DOWNLOADS_URLS) - 1:
+                        raise
             with open(path + ".tmp", "wb") as o:
                 o.write(data)
             os.replace(path + ".tmp", path)
