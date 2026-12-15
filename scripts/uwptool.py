@@ -1249,9 +1249,12 @@ def link_package(package_dir, app_dir):
                     parent = os.path.dirname(parent)
 
     def link_folder(src, dest, rel):
-        for n in sorted(os.listdir(src)):
+        here = os.listdir(src)
+        for n in sorted(here):
             child_rel = (rel + "/" + n) if rel else n
-            target = os.path.join(dest, urllib.parse.unquote(n) if decoded(child_rel) else n)
+            # a folder that has the decoded name too (made by hand beside the encoded one) keeps both as they are
+            name = urllib.parse.unquote(n) if decoded(child_rel) else n
+            target = os.path.join(dest, name if name == n or name not in here else n)
             if child_rel in needs and os.path.isdir(os.path.join(src, n)):
                 os.mkdir(target)
                 link_folder(os.path.join(src, n), target, child_rel)
