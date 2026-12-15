@@ -82,9 +82,9 @@ ARM games fail about one start in five; start them again.
 | ✅ | Subway Surfers | Playable |
 | ✅ | PAC-MAN | Playable |
 | ✅ | Plants vs. Zombies | Playable |
-| ⚠️ | Angry Birds Space, Angry Birds Star Wars II | Menus and levels load; shooting not tested yet |
+| ✅ | Angry Birds Space, Angry Birds Star Wars II | Playable: levels load and birds fly from the slingshot |
 | ⚠️ | Halo: Spartan Strike | Playable with a touch screen; a mouse only reaches the menus |
-| ⚠️ | Cut the Rope: Experiments | The first level loads; not played through yet |
+| ✅ | Cut the Rope: Experiments | Playable: cutting ropes finishes levels |
 | ✅ | Mini Motor Racing | Races play, steered with the mouse or touch (its Wheel, Slider, Tank and Toggle controls; it has no tilt steering, so keys and controllers don't steer) |
 | ✅ | Hitman GO | Playable (tested: the first level); drag Agent 47 along the lines with the mouse |
 | ⚠️ | Bad Piggies | Menus and the first level's building screen (contraptions breaking apart no longer crash it); about one start in five draws parts of its picture black |
@@ -92,7 +92,7 @@ ARM games fail about one start in five; start them again.
 | ⚠️ | Assassin's Creed, Descent, Earthworm Jim | The first level plays; not tested further |
 | ⚠️ | MONOPOLY | A game starts; not played through yet |
 | ❌ | Angry Birds Go! | Needs its developer's servers, which are gone |
-| ⚠️ | AC Pirates | Story intro plays; sailing not reached yet |
+| ✅ | AC Pirates | Playable: the first mission sails |
 
 ## Windows 3.x and DOS games
 
