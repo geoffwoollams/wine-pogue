@@ -3006,8 +3006,8 @@ def gdk_content(source):
 GDK_ENCRYPTED_MESSAGE = ("%s: the game's files are still encrypted (%s or its DLLs aren't Windows programs). Windows keeps GDK "
                          "games encrypted on the drive and decrypts them only for the game itself, so a copy "
                          "made with Explorer or from outside Windows (a live Linux system, or the drive opened in Linux) can't run. "
-                         "Copy it on Windows with wine-pogue's scripts/gdk-export.ps1, which copies it from inside the game's package, "
-                         "where Windows decrypts it: https://github.com/geoffwoollams/wine-pogue/blob/main/scripts/gdk-export.ps1")
+                         "Copy it on Windows with Bedrock Downloader's gdk-export.ps1, which copies it from inside the game's package, "
+                         "where Windows decrypts it: https://github.com/geoffwoollams/bedrock-downloader/blob/main/scripts/gdk-export.ps1")
 
 
 def gdk_encrypted(source, exe):
@@ -3196,9 +3196,9 @@ def extract_package(source, root):
     if source.lower().endswith((".msixvc", ".xvc")):
         sys.exit("%s is an encrypted GDK package (.msixvc): only Windows can unpack it. Install it on Windows "
                  "(in PowerShell: Add-AppxPackage -Path <file>.msixvc), disconnect the network (online, the Xbox app updates it to "
-                 "the newest version), start it once, and copy it with wine-pogue's "
-                 "scripts/gdk-export.ps1, which writes a zip of the game to add here: "
-                 "https://github.com/geoffwoollams/wine-pogue/blob/main/scripts/gdk-export.ps1" % source)
+                 "the newest version), start it once, and copy it with Bedrock Downloader's "
+                 "gdk-export.ps1, which writes a zip of the game to add here: "
+                 "https://github.com/geoffwoollams/bedrock-downloader/blob/main/scripts/gdk-export.ps1" % source)
     source = gdk_content(source)
     if is_gdk(source):
         return gdk_install(source, root)
