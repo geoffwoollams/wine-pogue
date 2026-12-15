@@ -1,0 +1,271 @@
+Subject: ntdll, wowarmhw: Suspend 32-bit ARM threads with their registers, for another thread's GetThreadContext.
+
+While wowarmhw's JIT runs a thread's ARM code, the guest's registers are in the JIT, not in the WoW64 CPU area,
+and x86-64's suspension never sent an ARM context to the server at all: SuspendThread + GetThreadContext from
+another thread (CoreCLR's garbage collector, debuggers) got zeros, and SetThreadContext changed nothing.
+
+As on ARM64EC, the thread's CHPE CPU area info now has a suspension doorbell. While the guest runs in the JIT
+(InSimulation), the SIGUSR1 handler suspends cooperatively: it rings the doorbell and makes the JIT stop at its next
+block (the halt word and bit in EmulatorData[0] and [1]); wowarmhw then puts the registers in the CPU area and
+suspends in NtContinue. get_wow_context gives the ARM CPU area, so every suspension (in a system call, in 64-bit
+code) sends the ARM context and takes back a changed one, which the JIT reloads (WOW64_CPURESERVED_FLAG_RESET_STATE).
+diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
+--- a/dlls/ntdll/unix/signal_x86_64.c
++++ b/dlls/ntdll/unix/signal_x86_64.c
+@@ -476,6 +476,7 @@
+     DWORD                 fs;            /* 0338 WOW TEB selector */
+     DWORD                 mxcsr;         /* 033c Unix-side mxcsr register */
+     char                  syscall_dispatch; /* 0340 */
++    char                  suspend_pending;  /* 0341 a suspension waits for the CPU back end (ChpeV2CpuAreaInfo) */
+ };
+ 
+ C_ASSERT( sizeof(struct amd64_thread_data) <= sizeof(((struct teb_data *)0)->cpu_data) );
+@@ -928,12 +929,31 @@
+ }
+ 
+ 
++static void wait_suspend_wow( struct thread_data *data, CONTEXT *context );
++
+ /***********************************************************************
+  *           signal_set_full_context
+  */
+ NTSTATUS signal_set_full_context( CONTEXT *context )
+ {
+-    NTSTATUS status = NtSetContextThread( GetCurrentThread(), context );
++    struct thread_data *data = get_thread_data();
++    struct amd64_thread_data *amd64_data = amd64_thread_data( data );
++    CHPE_V2_CPU_AREA_INFO *cpu_area = data->teb->ChpeV2CpuAreaInfo;
++    NTSTATUS status;
++
++    /* a CPU back end (wowarmhw) continues here once the guest's registers are in its CPU area: the suspension
++     * the SIGUSR1 handler left to it is taken now */
++    if (amd64_data->suspend_pending && cpu_area && !cpu_area->InSimulation)
++    {
++        sigset_t old_set;
++
++        pthread_sigmask( SIG_BLOCK, &server_block_set, &old_set );
++        *cpu_area->SuspendDoorbell = 0;
++        amd64_data->suspend_pending = FALSE;
++        wait_suspend_wow( data, context );
++        pthread_sigmask( SIG_SETMASK, &old_set, NULL );
++    }
++    status = NtSetContextThread( GetCurrentThread(), context );
+ 
+     if (!status && (context->ContextFlags & CONTEXT_INTEGER) == CONTEXT_INTEGER)
+         get_syscall_frame(get_thread_data())->restore_flags |= CONTEXT_INTEGER;
+@@ -955,8 +975,35 @@
+  */
+ void *get_wow_context( CONTEXT *context )
+ {
++    struct thread_data *data = get_thread_data();
++    void *wow_context;
++
+     if (context->SegCs != cs64_sel) return NULL;
+-    return get_cpu_area( get_thread_data(), IMAGE_FILE_MACHINE_I386 );
++    if ((wow_context = get_cpu_area( data, IMAGE_FILE_MACHINE_I386 ))) return wow_context;
++    /* 32-bit ARM code run by a CPU back end (wowarmhw): its registers, whenever 64-bit code runs outside the JIT */
++    return get_cpu_area( data, IMAGE_FILE_MACHINE_ARMNT );
++}
++
++
++/***********************************************************************
++ *              wait_suspend_wow
++ *
++ * wait_suspend for a thread outside a system call. A CPU back end keeps the guest's registers apart from its CPU
++ * area while it runs (wowarmhw) and takes them from there again only when told to: a context set while the thread
++ * was suspended has to tell it.
++ */
++static void wait_suspend_wow( struct thread_data *data, CONTEXT *context )
++{
++    ARM_CONTEXT *arm = get_cpu_area( data, IMAGE_FILE_MACHINE_ARMNT ), saved;
++
++    if (arm) saved = *arm;
++    wait_suspend( context );
++    if (arm && memcmp( &saved, arm, sizeof(saved) ))
++    {
++        WOW64_CPURESERVED *cpu = data->teb->TlsSlots[WOW64_TLS_CPURESERVED];
++
++        cpu->Flags |= WOW64_CPURESERVED_FLAG_RESET_STATE;
++    }
+ }
+ 
+ 
+@@ -2630,11 +2677,30 @@
+ {
+     ucontext_t *sigcontext = _sigcontext;
+     struct thread_data *data = init_handler( sigcontext );
++    CHPE_V2_CPU_AREA_INFO *cpu_area;
+ 
+     if (!data->teb)
+     {
+         server_select( NULL, 0, SELECT_INTERRUPTIBLE, 0, NULL, NULL );
+     }
++    else if ((cpu_area = data->teb->ChpeV2CpuAreaInfo) && cpu_area->SuspendDoorbell && cpu_area->InSimulation &&
++             !is_inside_syscall( data, RSP_sig(sigcontext) ))
++    {
++        /* the guest's registers are in a CPU back end's JIT (wowarmhw), not in its CPU area: it is told to stop at
++         * its next block (the doorbell and its halt word, EmulatorData[0] and the bit in EmulatorData[1]), puts
++         * them in the CPU area and suspends there (signal_set_full_context); meanwhile the thread runs on, and a
++         * GetThreadContext waits for it */
++        NTSTATUS status = server_select( NULL, 0, SELECT_INTERRUPTIBLE | SELECT_COOPERATIVE_SUSPEND, 0, NULL, NULL );
++
++        if (status == STATUS_THREAD_WAS_SUSPENDED)
++        {
++            *cpu_area->SuspendDoorbell = ~0u;
++            if (cpu_area->EmulatorData[0])
++                __atomic_fetch_or( (volatile ULONG *)cpu_area->EmulatorData[0],
++                                   (ULONG)(ULONG_PTR)cpu_area->EmulatorData[1], __ATOMIC_SEQ_CST );
++            amd64_thread_data( data )->suspend_pending = TRUE;
++        }
++    }
+     else if (is_inside_syscall( data, RSP_sig(sigcontext) ))
+     {
+         struct syscall_frame *frame = get_syscall_frame( data );
+@@ -2673,7 +2739,9 @@
+         }
+         if (((wow_context = get_cpu_area( data, IMAGE_FILE_MACHINE_I386 ))
+              && (wow_context->ContextFlags & CONTEXT_I386_CONTROL) == CONTEXT_I386_CONTROL)
+-            || get_cpu_area( data, IMAGE_FILE_MACHINE_ARMNT ))
++            || (get_cpu_area( data, IMAGE_FILE_MACHINE_ARMNT ) &&
++                /* not in a system call the JIT made, while the guest's registers were in it */
++                !(data->teb->ChpeV2CpuAreaInfo && data->teb->ChpeV2CpuAreaInfo->InSimulation)))
+         {
+             WOW64_CPURESERVED *cpu = data->teb->TlsSlots[WOW64_TLS_CPURESERVED];
+ 
+@@ -2688,7 +2756,7 @@
+         save_context( data, &context, sigcontext );
+         context.c.ContextFlags |= CONTEXT_EXCEPTION_REPORTING;
+         if (is_wow64() && context.c.SegCs == cs64_sel) context.c.ContextFlags |= CONTEXT_EXCEPTION_ACTIVE;
+-        wait_suspend( &context.c );
++        wait_suspend_wow( data, &context.c );
+         restore_context( data, &context, sigcontext );
+     }
+ }
+diff --git a/dlls/wowarmhw/cpu.c b/dlls/wowarmhw/cpu.c
+--- a/dlls/wowarmhw/cpu.c
++++ b/dlls/wowarmhw/cpu.c
+@@ -145,14 +145,52 @@
+     wowarmjit_set_breaks( (const UINT32 *)addrs, count );
+ }
+ 
++/* the thread's suspension doorbell (cf. ARM64EC): while the guest runs in the JIT (InSimulation), its registers
++ * are there and not in the CPU area, so ntdll's SIGUSR1 handler doesn't suspend the thread: it rings the doorbell
++ * and makes the JIT stop at its next block (the halt word and bit, EmulatorData[0] and [1]); the thread then puts
++ * the registers in the CPU area and suspends with them (suspend_now), and a GetThreadContext from another thread
++ * gets them, a SetThreadContext changes them */
++struct suspend_info
++{
++    CHPE_V2_CPU_AREA_INFO info;
++    ULONG                 doorbell;
++};
++
+ static struct wowarmjit *get_jit(void)
+ {
+     struct wowarmjit *jit = NtCurrentTeb()->TlsSlots[jit_slot];
++    struct suspend_info *suspend;
+ 
+-    if (!jit && (jit = wowarmjit_create())) NtCurrentTeb()->TlsSlots[jit_slot] = jit;
++    if (jit || !(jit = wowarmjit_create())) return jit;
++    NtCurrentTeb()->TlsSlots[jit_slot] = jit;
++    if ((suspend = RtlAllocateHeap( GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*suspend) )))
++    {
++        suspend->info.SuspendDoorbell = &suspend->doorbell;
++        suspend->info.EmulatorData[0] = (void *)wowarmjit_halt_word( jit );
++        suspend->info.EmulatorData[1] = ULongToPtr( WOWARMJIT_HALT_SUSPEND );
++        NtCurrentTeb()->ChpeV2CpuAreaInfo = &suspend->info;
++    }
+     return jit;
+ }
+ 
++/* the guest's registers are in the CPU area and InSimulation is off: take a suspension that came meanwhile */
++static void suspend_now( struct arm_cpu *cpu, ARM_CONTEXT *area )
++{
++    CHPE_V2_CPU_AREA_INFO *info = NtCurrentTeb()->ChpeV2CpuAreaInfo;
++    CONTEXT ctx;
++
++    if (!info || !*(volatile ULONG *)info->SuspendDoorbell) return;
++    RtlCaptureContext( &ctx );
++    /* NtContinue suspends the thread (once: the doorbell is off when it returns here) */
++    if (*(volatile ULONG *)info->SuspendDoorbell) NtContinue( &ctx, FALSE );
++    if (cpu_reserved()->Flags & WOW64_CPURESERVED_FLAG_RESET_STATE)
++    {
++        /* a SetThreadContext from another thread */
++        cpu_reserved()->Flags &= ~WOW64_CPURESERVED_FLAG_RESET_STATE;
++        context_to_cpu( cpu, area );
++    }
++}
++
+ /* a free TLS slot of the 64-bit TEB, from the top: WoW64 uses the low ones by number */
+ static ULONG alloc_slot(void)
+ {
+@@ -234,6 +272,7 @@
+ NTSTATUS WINAPI BTCpuThreadInit(void)
+ {
+     NtCurrentTeb()->TlsSlots[jit_slot] = NULL;
++    NtCurrentTeb()->ChpeV2CpuAreaInfo = NULL;
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -251,6 +290,12 @@
+          HandleToULong( info.ClientId.UniqueThread ) != GetCurrentThreadId()))
+         return;   /* another thread's: its JIT stays (it can't be freed from here) */
+     if (!(jit = NtCurrentTeb()->TlsSlots[jit_slot])) return;
++    if (NtCurrentTeb()->ChpeV2CpuAreaInfo)
++    {
++        struct suspend_info *suspend = CONTAINING_RECORD( NtCurrentTeb()->ChpeV2CpuAreaInfo, struct suspend_info, info );
++        NtCurrentTeb()->ChpeV2CpuAreaInfo = NULL;
++        RtlFreeHeap( GetProcessHeap(), 0, suspend );
++    }
+     NtCurrentTeb()->TlsSlots[jit_slot] = NULL;
+     wowarmjit_destroy( jit );
+ }
+@@ -561,15 +606,34 @@
+     struct thread_state state;
+     ARM_CONTEXT *area = cpu_area();
+ 
++    if (NtCurrentTeb()->ChpeV2CpuAreaInfo) NtCurrentTeb()->ChpeV2CpuAreaInfo->InSimulation = FALSE;
+     context_to_cpu( &state.cpu, area );
+     cpu_reserved()->Flags &= ~WOW64_CPURESERVED_FLAG_RESET_STATE;
+     TRACE( "starting at pc %08x sp %08x r0 %08x r1 %08x\n", state.cpu.r[15], state.cpu.r[13], state.cpu.r[0], state.cpu.r[1] );
+ 
+     for (;;)
+     {
++        struct wowarmjit *jit = get_jit();
++        CHPE_V2_CPU_AREA_INFO *info = NtCurrentTeb()->ChpeV2CpuAreaInfo;
+         enum arm_stop stop;
+ 
+-        stop = wowarmjit_run( get_jit(), &state.cpu );
++        if (info) info->InSimulation = TRUE;
++        stop = wowarmjit_run( jit, &state.cpu );
++        if (info)
++        {
++            /* the CPU area has the guest's registers again before a suspension may take them from there */
++            cpu_to_context( area, &state.cpu );
++            info->InSimulation = FALSE;
++            if (*(volatile ULONG *)info->SuspendDoorbell)
++            {
++                ULONG pc = state.cpu.r[15];
++                BOOL thumb = state.cpu.thumb;
++
++                suspend_now( &state.cpu, area );
++                /* a new context: what stopped the JIT was the old one's */
++                if (state.cpu.r[15] != pc || state.cpu.thumb != thumb) continue;
++            }
++        }
+         switch (stop)
+         {
+         case ARM_RUNNING:
+diff --git a/dlls/wowarmhw/wowarmjit.h b/dlls/wowarmhw/wowarmjit.h
+--- a/dlls/wowarmhw/wowarmjit.h
++++ b/dlls/wowarmhw/wowarmjit.h
+@@ -28,6 +28,10 @@
+  * ARM_STOP_FAULT for an access to memory the guest may not touch (pc at the instruction), or ARM_RUNNING when it
+  * stopped to drop code another thread invalidated */
+ enum arm_stop wowarmjit_run( struct wowarmjit *jit, struct arm_cpu *cpu );
++/* the word an atomic OR of WOWARMJIT_HALT_SUSPEND into makes the thread's JIT stop at its next block, with
++ * ARM_RUNNING (the thread's SIGUSR1 handler, for a suspension); wowarmjit_run clears it */
++volatile uint32_t *wowarmjit_halt_word( struct wowarmjit *jit );
++#define WOWARMJIT_HALT_SUSPEND 0x80000000u   /* dynarmic's HaltReason::UserDefined8 */
+ /* guest code changed or went away: every thread's JIT drops what it translated from that range */
+ void wowarmjit_invalidate( uint32_t addr, uint32_t size );
+ /* memory was freed or its protection changed: the JITs check guest accesses against the new state */

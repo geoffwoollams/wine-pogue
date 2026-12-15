@@ -312,6 +312,12 @@ extern "C" enum arm_stop wowarmjit_run( struct wowarmjit *j, struct arm_cpu *c )
     return c->stop;
 }
 
+extern "C" volatile uint32_t *wowarmjit_halt_word( struct wowarmjit *j )
+{
+    static_assert( WOWARMJIT_HALT_SUSPEND == static_cast<uint32_t>( HaltReason::UserDefined8 ) );
+    return j->jit->HaltReasonWord();
+}
+
 extern "C" void wowarmjit_invalidate( uint32_t addr, uint32_t size )
 {
     std::lock_guard<std::mutex> lock( jits_lock );

@@ -28,6 +28,10 @@ void wowarmjit_destroy( struct wowarmjit *jit );
  * ARM_STOP_FAULT for an access to memory the guest may not touch (pc at the instruction), or ARM_RUNNING when it
  * stopped to drop code another thread invalidated */
 enum arm_stop wowarmjit_run( struct wowarmjit *jit, struct arm_cpu *cpu );
+/* the word an atomic OR of WOWARMJIT_HALT_SUSPEND into makes the thread's JIT stop at its next block, with
+ * ARM_RUNNING (the thread's SIGUSR1 handler, for a suspension); wowarmjit_run clears it */
+volatile uint32_t *wowarmjit_halt_word( struct wowarmjit *jit );
+#define WOWARMJIT_HALT_SUSPEND 0x80000000u   /* dynarmic's HaltReason::UserDefined8 */
 /* guest code changed or went away: every thread's JIT drops what it translated from that range */
 void wowarmjit_invalidate( uint32_t addr, uint32_t size );
 /* memory was freed or its protection changed: the JITs check guest accesses against the new state */
