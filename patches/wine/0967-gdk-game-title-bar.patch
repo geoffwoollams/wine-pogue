@@ -1,0 +1,377 @@
+Subject: twinapi.appcore, xgameruntime: The slide-down title bar over a GDK game's full screen window
+
+GDK games are desktop programs with a window of their own. Windowed, the desktop's frame moves and closes it, but
+full screen nothing did, unlike a Store app's full screen view, whose title bar slides down from the top of the
+screen. xgameruntime now starts the same bar for a GDK game when the game initialises the runtime: a thread of its
+own follows the process's main window, and while that window is full screen and in front, the pointer at the top of
+the screen brings the bar down (the app's name and icon, minimise, leave full screen, close; drawn as a Store app's).
+Leaving full screen presses the game's own key for it when WINE_GAME_FULLSCREEN_KEY names one (F11 or alt+enter;
+F11 in Minecraft's defaults), so the game puts back its own title bar; otherwise the window is restored.
+WINE_GAME_TITLE_BAR=0 leaves the bar out.
+
+A stopgap rides along: Minecraft 1.21, started full screen, gets the WM_SIZE of its switch to full screen but never
+resizes its swap chain for it, so its picture stays at the windowed size stretched over the screen and the pointer
+is off by as much (1.26 is fine). A size change once the window is full screen (one pixel less, then back) makes it
+resize; the bar's thread makes one 2, 5, 10 and 20 seconds after the window goes full screen. The cause isn't known
+yet; the nudge goes once it is.
+diff --git a/dlls/twinapi.appcore/core_gen.c b/dlls/twinapi.appcore/core_gen.c
+--- a/dlls/twinapi.appcore/core_gen.c
++++ b/dlls/twinapi.appcore/core_gen.c
+@@ -4892,6 +4892,318 @@
+     if (!overlay_open && !overlay_height) overlay_hide();
+ }
+ 
++/* ---- the title bar of a desktop game's window ----
++ * GDK games are desktop programs with a window of their own: windowed, the desktop's frame moves and closes it, but
++ * full screen nothing does, and a game with no exit of its own (or one that is stuck) can't be closed. Give such a
++ * window the same slide-down bar as a Store app's full screen view: the pointer at the top of the screen brings it
++ * down (minimise, leave full screen, close). The bar is a window of a thread of its own, which follows the game's
++ * main window by polling, as the game's window procedure is the game's. */
++#define GAME_BAR_TICK 15
++static HWND game_bar_owner, game_bar_hwnd;
++static BOOL game_bar_open;
++static int game_bar_height, game_bar_hot = BAR_NONE, game_bar_pressed = BAR_NONE;
++static ULONGLONG game_bar_active_time;
++/* A stopgap until the cause is found. Minecraft 1.21 keeps drawing at its first window's size when it goes full
++ * screen as it starts: it gets the WM_SIZE but never calls ResizeBuffers for it, so its picture is stretched to the
++ * screen and the pointer is off by as much. Why it misses that one size change only under Wine isn't known (the
++ * window, its messages and its size are as on Windows). A size change once it has gone full screen (one pixel less,
++ * then back) makes it size its picture again; as when its renderer is ready can't be seen from here, a few, spread
++ * over its first seconds full screen. */
++static const UINT game_bar_nudge_times[] = { 2000, 5000, 10000, 20000 };   /* after it went full screen */
++static ULONGLONG game_bar_fullscreen_time;   /* when the window last went full screen; 0 when not full screen */
++static UINT game_bar_nudge;                  /* nudges made (each two steps: one pixel less, then back) */
++
++/* the process's main window: its largest visible top-level window that isn't a tool window or ours */
++static BOOL CALLBACK game_bar_find(HWND hwnd, LPARAM param)
++{
++    HWND *best = (HWND *)param;
++    RECT rect, best_rect;
++    DWORD pid;
++
++    GetWindowThreadProcessId(hwnd, &pid);
++    if (pid != GetCurrentProcessId() || hwnd == game_bar_hwnd || !IsWindowVisible(hwnd)) return TRUE;
++    if (GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW || GetWindow(hwnd, GW_OWNER)) return TRUE;
++    GetWindowRect(hwnd, &rect);
++    if (rect.right - rect.left < 320 || rect.bottom - rect.top < 200) return TRUE;
++    if (*best)
++    {
++        GetWindowRect(*best, &best_rect);
++        if ((rect.right - rect.left) * (rect.bottom - rect.top) <=
++            (best_rect.right - best_rect.left) * (best_rect.bottom - best_rect.top)) return TRUE;
++    }
++    *best = hwnd;
++    return TRUE;
++}
++
++/* full screen: the client area covers the whole of its monitor, as a desktop game's full screen does */
++static BOOL game_bar_fullscreen(HWND hwnd, RECT *monitor)
++{
++    MONITORINFO info = { sizeof(info) };
++    POINT origin = { 0, 0 };
++    RECT client;
++
++    if (!hwnd || IsIconic(hwnd) || !IsWindowVisible(hwnd)) return FALSE;
++    if (!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &info)) return FALSE;
++    GetClientRect(hwnd, &client);
++    ClientToScreen(hwnd, &origin);
++    OffsetRect(&client, origin.x, origin.y);
++    if (monitor) *monitor = info.rcMonitor;
++    return client.left <= info.rcMonitor.left && client.top <= info.rcMonitor.top &&
++           client.right >= info.rcMonitor.right && client.bottom >= info.rcMonitor.bottom;
++}
++
++static void game_bar_place(void)
++{
++    RECT monitor;
++
++    if (!game_bar_fullscreen(game_bar_owner, &monitor)) game_bar_height = 0;
++    SetWindowPos(game_bar_hwnd, HWND_TOPMOST, monitor.left, monitor.top, monitor.right - monitor.left, game_bar_height,
++                 SWP_NOACTIVATE | (game_bar_height ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
++}
++
++static void game_bar_hide(void)
++{
++    game_bar_open = FALSE;
++    game_bar_height = 0;
++    game_bar_hot = game_bar_pressed = BAR_NONE;
++    ShowWindow(game_bar_hwnd, SW_HIDE);
++}
++
++/* presses the key WINE_GAME_FULLSCREEN_KEY names ("F11", "alt+enter") in the game, which is in front */
++static BOOL game_bar_fullscreen_key(void)
++{
++    const char *name = getenv("WINE_GAME_FULLSCREEN_KEY");
++    INPUT inputs[4] = { 0 };
++    UINT count = 0, vk = 0, i;
++    BOOL alt = FALSE;
++
++    if (!name || !*name) return FALSE;
++    if (!_strnicmp(name, "alt+", 4)) { alt = TRUE; name += 4; }
++    if (!_stricmp(name, "enter")) vk = VK_RETURN;
++    else if ((name[0] == 'F' || name[0] == 'f') && atoi(name + 1) >= 1 && atoi(name + 1) <= 24) vk = VK_F1 + atoi(name + 1) - 1;
++    if (!vk)
++    {
++        WARN("unknown full screen key %s.\n", debugstr_a(getenv("WINE_GAME_FULLSCREEN_KEY")));
++        return FALSE;
++    }
++    if (alt) inputs[count++].ki.wVk = VK_MENU;
++    inputs[count++].ki.wVk = vk;
++    inputs[count].ki.wVk = vk;
++    inputs[count++].ki.dwFlags = KEYEVENTF_KEYUP;
++    if (alt)
++    {
++        inputs[count].ki.wVk = VK_MENU;
++        inputs[count++].ki.dwFlags = KEYEVENTF_KEYUP;
++    }
++    for (i = 0; i < count; i++)
++    {
++        inputs[i].type = INPUT_KEYBOARD;
++        inputs[i].ki.wScan = MapVirtualKeyW(inputs[i].ki.wVk, MAPVK_VK_TO_VSC);
++    }
++    TRACE("pressing %s for the game's full screen.\n", debugstr_a(getenv("WINE_GAME_FULLSCREEN_KEY")));
++    /* key down and up a moment apart: a game that polls the keyboard sees it held */
++    SendInput(count / 2, inputs, sizeof(INPUT));
++    Sleep(60);
++    SendInput(count - count / 2, inputs + count / 2, sizeof(INPUT));
++    return TRUE;
++}
++
++static void game_bar_activate(int button)
++{
++    HWND owner = game_bar_owner;
++
++    game_bar_hide();
++    switch (button)
++    {
++    case BAR_MINIMIZE:
++        ShowWindowAsync(owner, SW_MINIMIZE);
++        break;
++    case BAR_FULLSCREEN:
++        /* the game's own key for full screen when it has one (WINE_GAME_FULLSCREEN_KEY: F11 for Minecraft, or
++         * alt+enter), so it leaves full screen its own way and puts back its title bar; else the window is restored,
++         * as the desktop restores a maximised window */
++        if (!game_bar_fullscreen_key()) ShowWindowAsync(owner, IsZoomed(owner) ? SW_RESTORE : SW_SHOWNORMAL);
++        break;
++    case BAR_CLOSE:
++        PostMessageW(owner, WM_CLOSE, 0, 0);
++        break;
++    }
++}
++
++static void game_bar_tick(void)
++{
++    HWND owner = NULL;
++    RECT monitor, rect;
++    BOOL fullscreen;
++    POINT pt;
++
++    /* a Store app's own window has its bar already */
++    if (!created_hwnd) EnumWindows(game_bar_find, (LPARAM)&owner);
++    if (owner != game_bar_owner)
++    {
++        if (game_bar_height) game_bar_hide();
++        game_bar_owner = owner;
++        if (owner) TRACE("game window %p.\n", owner);
++    }
++    if (!owner) return;
++    fullscreen = game_bar_fullscreen(owner, &monitor);
++    /* one pixel short of the screen for a moment, as it is nudged: still full screen */
++    if ((game_bar_nudge & 1) && IsZoomed(owner)) fullscreen = TRUE;
++    /* a window that is still maximised hasn't left full screen (the nudge's last size may not be there yet) */
++    if (!fullscreen) { if (!IsZoomed(owner)) game_bar_fullscreen_time = 0; }
++    else if (!game_bar_fullscreen_time)
++    {
++        game_bar_fullscreen_time = GetTickCount64();
++        game_bar_nudge = 0;
++    }
++    else if (game_bar_nudge < 2 * ARRAY_SIZE(game_bar_nudge_times) && IsZoomed(owner) &&
++             GetTickCount64() - game_bar_fullscreen_time > game_bar_nudge_times[game_bar_nudge / 2] + (game_bar_nudge & 1) * 200)
++    {
++        static SIZE size;   /* the full screen window's */
++        if (!(game_bar_nudge & 1))
++        {
++            GetWindowRect(owner, &rect);
++            size.cx = rect.right - rect.left;
++            size.cy = rect.bottom - rect.top;
++        }
++        TRACE("window %p full screen: size %s again.\n", owner, game_bar_nudge & 1 ? "back" : "one pixel less");
++        SetWindowPos(owner, NULL, 0, 0, size.cx, size.cy - (game_bar_nudge & 1 ? 0 : 1),
++                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
++        game_bar_nudge++;
++        return;
++    }
++    /* only over the game, full screen and in front */
++    if (!fullscreen || GetForegroundWindow() != owner)
++    {
++        if (game_bar_height || game_bar_open) game_bar_hide();
++        return;
++    }
++    GetCursorPos(&pt);
++    if (pt.x >= monitor.left && pt.x < monitor.right && pt.y >= monitor.top && pt.y < monitor.top + TITLE_BAR_ZONE)
++    {
++        if (!game_bar_open) TRACE("pointer at the top: the bar comes down.\n");
++        game_bar_open = TRUE;
++        game_bar_active_time = GetTickCount64();
++    }
++    else if (game_bar_open)
++    {
++        GetWindowRect(game_bar_hwnd, &rect);
++        if (game_bar_height && PtInRect(&rect, pt)) game_bar_active_time = GetTickCount64();
++        else if (GetTickCount64() - game_bar_active_time > OVERLAY_LINGER) game_bar_open = FALSE;
++    }
++    if (game_bar_open && game_bar_height < OVERLAY_HEIGHT) game_bar_height = min(OVERLAY_HEIGHT, game_bar_height + OVERLAY_STEP);
++    else if (!game_bar_open && game_bar_height > 0) game_bar_height = max(0, game_bar_height - OVERLAY_HIDE_STEP);
++    else return;
++    game_bar_place();
++    InvalidateRect(game_bar_hwnd, NULL, FALSE);
++}
++
++static LRESULT CALLBACK game_bar_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
++{
++    RECT client;
++    int button, y;
++
++    switch (msg)
++    {
++    case WM_MOUSEACTIVATE:
++        return MA_NOACTIVATE;
++    case WM_ERASEBKGND:
++        return 1;
++    case WM_TIMER:
++        game_bar_tick();
++        return 0;
++    case WM_PAINT:
++    {
++        PAINTSTRUCT ps;
++        HDC dc = BeginPaint(hwnd, &ps);
++        GetClientRect(hwnd, &client);
++        if (game_bar_height)
++            draw_bar(dc, game_bar_owner, client.right, game_bar_height, game_bar_hot, game_bar_pressed, TRUE, FALSE,
++                     FALSE, -1, NULL);
++        EndPaint(hwnd, &ps);
++        return 0;
++    }
++    case WM_MOUSEMOVE:
++    case WM_LBUTTONDOWN:
++    case WM_LBUTTONUP:
++        GetClientRect(hwnd, &client);
++        y = (short)HIWORD(lparam) + OVERLAY_HEIGHT - game_bar_height;
++        button = y >= 0 && y < OVERLAY_HEIGHT ? overlay_button_at((short)LOWORD(lparam), client.right) : BAR_NONE;
++        game_bar_active_time = GetTickCount64();
++        if (msg == WM_MOUSEMOVE)
++        {
++            TRACKMOUSEEVENT track = { sizeof(track), TME_LEAVE, hwnd, 0 };
++            TrackMouseEvent(&track);
++        }
++        else if (msg == WM_LBUTTONDOWN)
++        {
++            game_bar_pressed = button;
++            InvalidateRect(hwnd, NULL, FALSE);
++        }
++        else
++        {
++            int pressed = game_bar_pressed;
++            game_bar_pressed = BAR_NONE;
++            if (button != BAR_NONE && button == pressed && game_bar_height == OVERLAY_HEIGHT)
++            {
++                TRACE("button %d.\n", button);
++                game_bar_activate(button);
++                return 0;
++            }
++            InvalidateRect(hwnd, NULL, FALSE);
++        }
++        if (button != game_bar_hot) { game_bar_hot = button; InvalidateRect(hwnd, NULL, FALSE); }
++        return 0;
++    case WM_LBUTTONDBLCLK:
++        GetClientRect(hwnd, &client);
++        if (overlay_button_at((short)LOWORD(lparam), client.right) == BAR_NONE) game_bar_activate(BAR_FULLSCREEN);
++        return 0;
++    case WM_MOUSELEAVE:
++        game_bar_hot = BAR_NONE;
++        InvalidateRect(hwnd, NULL, FALSE);
++        return 0;
++    }
++    return DefWindowProcW(hwnd, msg, wparam, lparam);
++}
++
++static DWORD WINAPI game_bar_thread(void *arg)
++{
++    WNDCLASSW wc = { 0 };
++    MSG msg;
++
++    SetThreadDescription(GetCurrentThread(), L"wine_game_title_bar");
++    wc.lpfnWndProc = game_bar_proc;
++    wc.hInstance = GetModuleHandleW(NULL);
++    wc.hCursor = LoadCursorW(NULL, (const WCHAR *)IDC_ARROW);
++    wc.lpszClassName = L"WineGameTitleBar";
++    wc.style = CS_DBLCLKS;
++    RegisterClassW(&wc);
++    game_bar_hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST, wc.lpszClassName, L"",
++                                    WS_POPUP, 0, 0, 1, 1, NULL, NULL, wc.hInstance, NULL);
++    if (!game_bar_hwnd) return 1;
++    SetTimer(game_bar_hwnd, 1, GAME_BAR_TICK, NULL);
++    while (GetMessageW(&msg, NULL, 0, 0))
++    {
++        TranslateMessage(&msg);
++        DispatchMessageW(&msg);
++    }
++    return 0;
++}
++
++/* A desktop game (a GDK game) asks for the slide-down title bar over its full screen window: once per process.
++ * WINE_GAME_TITLE_BAR=0 leaves it out. */
++void CDECL __wine_game_title_bar(void)
++{
++    static LONG started;
++    const char *env = getenv("WINE_GAME_TITLE_BAR");
++    HANDLE thread;
++
++    if (env && *env == '0') return;
++    if (InterlockedExchange(&started, 1)) return;
++    TRACE("starting the game's title bar.\n");
++    if ((thread = CreateThread(NULL, 0, game_bar_thread, NULL, 0, NULL))) CloseHandle(thread);
++}
++
+ /* ---- the splash screen ----
+  * Windows shows an app's splash screen (the manifest's SplashScreen: its image on its background colour, the title bar
+  * in that colour too) from launch until the app activates its window and draws. The app's window is only shown when
+diff --git a/dlls/twinapi.appcore/twinapi.appcore.spec b/dlls/twinapi.appcore/twinapi.appcore.spec
+--- a/dlls/twinapi.appcore/twinapi.appcore.spec
++++ b/dlls/twinapi.appcore/twinapi.appcore.spec
+@@ -129,6 +129,7 @@
+ @ cdecl __wine_pointer_args_offset(ptr float float)
+ @ cdecl __wine_core_title_bar_paint(ptr long long)
+ @ cdecl __wine_core_title_bar_set_drag(ptr long)
++@ cdecl __wine_game_title_bar()
+ @ cdecl __wine_core_phone_back(ptr)
+ @ cdecl __wine_core_phone_camera(ptr)
+ @ cdecl __wine_core_phone_status_bar(ptr)
+diff --git a/dlls/xgameruntime/main.c b/dlls/xgameruntime/main.c
+--- a/dlls/xgameruntime/main.c
++++ b/dlls/xgameruntime/main.c
+@@ -114,6 +114,16 @@
+ 
+ static char *config_text;      /* given to InitializeApiImplEx2 */
+ 
++/* A GDK game is a desktop program: full screen, it gets the slide-down title bar a Store app's full screen view has,
++ * so it can be minimised or closed (twinapi.appcore draws it, as for Store apps). */
++static void start_title_bar(void)
++{
++    void (CDECL *title_bar)(void);
++    HMODULE module = LoadLibraryW( L"twinapi.appcore.dll" );
++
++    if (module && (title_bar = (void *)GetProcAddress( module, "__wine_game_title_bar" ))) title_bar();
++}
++
+ HRESULT WINAPI InitializeApiImplEx2( UINT64 gdk_version, UINT64 services_version, char mode, const struct initialize_options *options )
+ {
+     TRACE( "GDK %I64x, Gaming Services %I64x, mode %d, options %p.\n", gdk_version, services_version, mode, options );
+@@ -123,6 +133,7 @@
+         config_text = strdup_heap( options->game_config );
+     }
+     game_config();
++    start_title_bar();
+     return S_OK;
+ }
+ 
