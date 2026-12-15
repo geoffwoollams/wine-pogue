@@ -9,13 +9,14 @@ import sys, os
 FONT = "'Segoe UI','Inter','Helvetica Neue',Helvetica,Arial,sans-serif"
 # feature, Wine 12, wine-pogue: "yes", "plus" (yes, and much more), "partial" (partly), "no", "prog" (in progress)
 ROWS = [
+    ("Store licences, offline", "no", "yes"),
+    ("Xbox Live, offline", "no", "yes"),
     ("DOS games", "partial", "plus"),
     ("Windows 3.x programs", "yes", "plus"),
     ("Windows 8 apps", "no", "yes"),
     ("UWP apps", "no", "yes"),
     ("WinRT APIs", "partial", "yes"),
-    ("Store licences, no server", "no", "yes"),
-    ("Xbox Live, offline", "no", "yes"),
+    ("Live tiles", "no", "yes"),
     ("ARM apps on x86 PCs", "no", "yes"),
     ("Windows Phone 8.0", "no", "yes"),
     ("Phone 8.1 / 10 Mobile", "no", "yes"),
@@ -24,6 +25,7 @@ ROWS = [
     ("WinUI 2", "no", "yes"),
     ("WinUI 3", "no", "prog"),
     ("GDK games", "no", "yes"),
+    ("Controller support", "yes", "plus"),
 ]
 
 def defs(w, h):

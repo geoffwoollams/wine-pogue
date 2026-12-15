@@ -6,31 +6,9 @@
 
 <p align="center">Run Windows software from every era on Linux with a patched Wine 12: <b>DOS and Windows 3.x games</b>, Windows 95 and 98 programs, <b>Microsoft Store, UWP and Windows 8 apps</b>, <b>Windows Phone apps</b> (Silverlight and XNA included, ARM-only ones too) and <b>GDK games</b> such as Minecraft. WinUI 3 is in progress.</p>
 
-<p align="center"><img src=".github/wine-pogue-vs-wine.svg" width="640" alt="wine-pogue vs Wine 12, feature by feature. DOS games: Wine partly, wine-pogue yes, extended; Windows 3.x programs: Wine yes, wine-pogue yes, extended; Windows 8 apps: Wine no, wine-pogue yes; UWP apps: Wine no, wine-pogue yes; WinRT APIs: Wine partly, wine-pogue yes; Store licences, no server: Wine no, wine-pogue yes; Xbox Live, offline: Wine no, wine-pogue yes; ARM apps on x86 PCs: Wine no, wine-pogue yes; Windows Phone 8.0: Wine no, wine-pogue yes; Phone 8.1 / 10 Mobile: Wine no, wine-pogue yes; Silverlight (phone): Wine no, wine-pogue yes; XNA (phone): Wine no, wine-pogue yes; WinUI 2: Wine no, wine-pogue yes; WinUI 3: Wine no, wine-pogue in progress; GDK games: Wine no, wine-pogue yes"></p>
+<p align="center"><img src=".github/wine-pogue-vs-wine.svg" width="640" alt="wine-pogue vs Wine 12, feature by feature. Store licences, offline: Wine no, wine-pogue yes; Xbox Live, offline: Wine no, wine-pogue yes; DOS games: Wine partly, wine-pogue yes, extended; Windows 3.x programs: Wine yes, wine-pogue yes, extended; Windows 8 apps: Wine no, wine-pogue yes; UWP apps: Wine no, wine-pogue yes; WinRT APIs: Wine partly, wine-pogue yes; Live tiles: Wine no, wine-pogue yes; ARM apps on x86 PCs: Wine no, wine-pogue yes; Windows Phone 8.0: Wine no, wine-pogue yes; Phone 8.1 / 10 Mobile: Wine no, wine-pogue yes; Silverlight (phone): Wine no, wine-pogue yes; XNA (phone): Wine no, wine-pogue yes; WinUI 2: Wine no, wine-pogue yes; WinUI 3: Wine no, wine-pogue in progress; GDK games: Wine no, wine-pogue yes; Controller support: Wine yes, wine-pogue yes, extended"></p>
 
-## At a glance
-
-| Feature | Wine 12 | wine-pogue |
-|---|:---:|:---:|
-| DOS games | 🟡 | ✅ ➕ |
-| Windows 3.x programs | ✅ | ✅ ➕ |
-| Windows 8 apps | ❌ | ✅ |
-| UWP apps | ❌ | ✅ |
-| WinRT APIs | 🟡 | ✅ |
-| Store licences, no server | ❌ | ✅ |
-| Xbox Live, offline | ❌ | ✅ |
-| ARM apps on x86 PCs | ❌ | ✅ |
-| Windows Phone 8.0 | ❌ | ✅ |
-| Phone 8.1 / 10 Mobile | ❌ | ✅ |
-| Silverlight (phone) | ❌ | ✅ |
-| XNA (phone) | ❌ | ✅ |
-| WinUI 2 | ❌ | ✅ |
-| WinUI 3 | ❌ | 🚧 |
-| GDK games | ❌ | ✅ |
-
-✅ yes · ✅ ➕ yes, and much more · 🟡 partly · 🚧 in progress · ❌ no
-
-See the [tested apps](TESTED-APPS.md) for the games and apps tried so far.
+<p align="center">See the <a href="TESTED-APPS.md">tested apps</a> for the games and apps tried so far.</p>
 
 ## Quick start: Pogue (recommended)
 
@@ -51,31 +29,25 @@ It offers to add itself to your applications menu under Games, then downloads wi
 
 ## What wine-pogue adds to Wine
 
-UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplication`, get a `CoreWindow`, and read their identity, storage, licence and sign-in from WinRT classes that Wine 12.0 mostly lacks. This project adds the missing pieces, without touching the app's files:
+Everything here is built into wine-pogue; nothing in a game's own files is changed.
 
-- a `CoreApplication`/`CoreWindow` host (window with the app's own icon, fullscreen, lifecycle, keyboard, and mouse input including pointer events, raw mouse motion for mouse look and a hideable cursor)
-- package identity read from the app's `AppxManifest.xml`
-- `ApplicationData` (local files and settings), `GameSaveProvider` (Xbox connected storage kept on disk), `DisplayRequest`
-- an Xbox sign-in for your Linux user and a fake Xbox Live that answers games' requests in the process as for a signed-in, online player with an adult account's privileges, real-time activity included (nothing is sent to Microsoft), including the Windows 8 Xbox LIVE SDK that older games carry in their package (`Microsoft.Xbox.dll`: signed in at once, profile, friends, achievements, leaderboards and multiplayer sessions answered locally); an offline Store licence for the app itself and its free add-ons (`StoreContext`, the older `CurrentApp` and `CurrentAppSimulator`); a local Xbox Live device address lets games create their sessions
-- GDK games (built with Microsoft's Game Development Kit, such as Minecraft for Windows since 1.21.120): the game runtime they reach everything through (`xgameruntime.dll`: task queues, the signed-in Xbox user, the game's licence and package, saves, networking and more) answered in the process like the fake Xbox Live, and GameInput (its 0.x, 1.x and 2.x interfaces) for their keyboard, mouse, controllers and controller motion. Add the folder of a GDK game installed on Windows (the one with its `MicrosoftGame.config`); the store's `.msixvc` packages are encrypted for the buyer's account and can't be used
-- `MessageDialog` (shown as a small window of its own) and other everyday WinRT classes games ask for, including real network sockets and WebSockets (`Windows.Networking.Sockets`) for LAN, direct-connect and online play
-- audio and video decoding built in, with FFmpeg (Media Foundation, DirectShow and Windows Media decoders: H.264, HEVC, AV1, VP9, WMV, WMA, AAC, MP3, Ogg, WebM and more), so nothing else needs installing for game music and video
-- `MediaPlayer` that really plays sound and video: `MediaSource` (from a link, a file or a stream), `MediaPlaybackItem` (with its audio and video track lists), `MediaPlaybackList` (with shuffle) and `MediaPlaybackSession`, with sound through the default audio device, position, seeking, pause, volume, playback rate, looping and the `MediaOpened`, `MediaEnded` and `MediaFailed` events; video frames go to the app's own Direct3D 11 texture in frame server mode (`VideoFrameAvailable`, `CopyFrameToVideoSurface`), to XAML's `MediaPlayerElement` and `MediaElement`, whose transport controls work with mouse, touch, keyboard and controller, and to `MediaPlayer.GetSurface` drawn by a composition visual
-- A small `Windows.UI.Composition`: `Compositor`, `ContainerVisual` and `SpriteVisual` trees with colour and surface brushes (a `MediaPlayer`'s surface, stretched and aligned), shown over the app's window through `CreateTargetForCurrentView` or `ICompositorDesktopInterop`, above a game's swap chain; key frame animations move visuals over time (and XAML elements through their visuals' opacity, scale and translation), and property sets, easing functions and batches complete as apps expect
-- web views (XAML `WebView`, and WebView2 with `WINE_UWP_WEBVIEW2=wine`) drawn by Wine Gecko, with scripts written for current browsers converted as they load, so the casual games' ad pages run
-- toasts shown as desktop notifications, with their click and dismiss events
-- the player's location for apps that ask where you are (`Geolocator`: Weather, maps, local news), as Pogue finds it or you choose it in Pogue (`WINE_UWP_LOCATION`); without it, location is off as on Windows
-- live tiles and badges kept: what an app sends its Start tiles (`TileUpdateManager`, secondary tiles, the notification queue, scheduled and expiring updates, periodic update addresses) and its badges (`BadgeUpdateManager`) is saved in `%LOCALAPPDATA%\Packages\<family>\Settings\tiles.xml` (its format is described at the top of `dlls/wpnapps/tile_notification.c`) and read again when it starts, so apps see their tiles as they left them; Pogue draws them on the library's cards and fetches the periodic updates while it is open. There is no push channel (WNS), which only Microsoft's servers provide
-- the camera window apps open to take a photo (`CameraCaptureUI`): a live picture from your webcam, taken with a click, tap, Space, Enter or a controller's A
-- file and folder pickers (Wine's own file dialogs, which a game controller can drive too), the lists in which apps remember the files you picked (`AccessCache`), and `KnownFolders` (your Pictures, Music, Videos and Documents folders)
-- the app's splash screen (its manifest's image and colour, the title bar in that colour too) while it loads, as Windows shows it
-- our own title bar, drawn like Windows 11's, in its light or dark theme or in the colours the app sets (`ApplicationView.TitleBar`): above the app in a window (or just its caption buttons over an app that draws its own title bar, as Calculator does, with the app's title bar dragging the window), and sliding down from the top of the screen in full screen (minimise, full screen/restore, close, drag to move, drag down to leave full screen), window titles from `ms-resource:` names, the launch size an app asks for, and games' own full screen buttons
-- a partial `Windows.UI.Xaml`, so simple XAML apps start and draw
-- 32-bit (x86) apps, such as Windows 8.1 games: they run in WoW64 with a 32-bit DXVK, and the managed WinRT components they ship (which Windows hosts with its own CLRHost.dll) are built from their `.winmd` files
-- .NET apps never compiled to native code (C# and VB apps for Windows 8.x and Windows Phone 8.1, and UWP apps built without .NET Native), which run on Microsoft's .NET Core 3.1 runtime with its WinRT interop, downloaded into the prefix when such an app is set up
-- Windows 10 Mobile and Windows Phone 8.1 apps (x86, x64 and neutral packages; ARM ones whose code is all .NET IL run on CoreCLR, and those with native 32-bit ARM code run through an ARM JIT, dynarmic) in a phone mode: a portrait phone-sized window whose title bar is the phone's status bar, the Mobile device family, and the phone's back and camera buttons on keys and controllers
-- motion sensors from a game controller: a Nintendo Switch Pro Controller or Joy-Con (USB or Bluetooth), a Sony DualSense or DualShock 4 (USB or Bluetooth; the Sony ones are written from the reports' documented layout and not yet tested on hardware) back `Windows.Devices.Sensors` (`Accelerometer`, `Gyrometer`, `Inclinometer`, `OrientationSensor`, `SimpleOrientationSensor`), so games that steer by tilt (Asphalt 7) can be played by tilting the controller; without one a PC has no sensors, as before. `WINE_UWP_IMU_AXES="x,y,z"` (in an app's `.env` file) chooses which controller axis is which of the game's (`"-y,x,z"`: a minus flips one); `WINE_UWP_IMU_FAKE=1` is a synthetic sensor for testing
-- a DXVK `dxgi.dll` with `CreateSwapChainForCoreWindow`, so D3D12 apps (through vkd3d-proton) and D3D11 apps (through DXVK's `d3d11.dll`) can draw into the CoreWindow
+- **Store licences, offline.** The app's own licence and its free add-ons are answered on your PC (`StoreContext`, `CurrentApp`), so Store games start with no Store, account or network. Encrypted Store downloads (`.eappx`, `.emsix`) can't be used, and you need to own the app.
+- **Xbox Live, offline.** You're signed in at once as your own Xbox player, with the gamertag and gamer picture you choose in Pogue. Games get profiles, presence, friends, achievements, leaderboards and multiplayer sessions answered on your PC, as for a signed-in, online player, and nothing reaches Microsoft. Xbox saves are kept on disk, and LAN and direct-connect play use real network sockets.
+- **DOS games.** wine-pogue's own DOSBox-X, downloaded and checked for you, goes straight into the game, full screen with our title bar: a 4:3 CRT picture, Sound Blaster 16 and General MIDI music, a speed suited to the game's year, and IPX network games over the LAN or the internet.
+- **Windows 3.x programs.** Full screen and scaled up sharp, menus and dialogs too, on the 256-colour palette display they were written for, with MIDI music through a built-in synthesizer. The Visual Basic and Entertainment Pack runtimes they expect are downloaded, and bugs in Wine's 16-bit support that broke games are fixed.
+- **Windows 8 apps.** Windows 8 and 8.1 Store apps and games, 32-bit ones included, with the Xbox LIVE SDK older games carry answered like Xbox Live.
+- **UWP apps.** The app host Windows 10 and 11 apps expect: full screen or windowed with the app's icon and splash screen, keyboard, mouse, touch and pen input, saves and settings, file pickers, toasts as desktop notifications, the camera, location, web views, and sound and video built in (FFmpeg), with Direct3D 11 and 12 through DXVK and vkd3d-proton.
+- **WinRT APIs.** Thousands of Windows Runtime classes Wine lacks, from storage, networking and media to sensors, composition and XAML.
+- **Live tiles.** What apps send their Start tiles and badges is kept, read back when they start, and shown on the game's card in Pogue.
+- **ARM apps on x86 PCs.** Apps and games made only for ARM (Windows RT, phones) run through an ARM JIT, and their .NET code on the ARM .NET runtime.
+- **Windows Phone 8.0.** Native phone games (`.xap`) install like any package and run full screen, the right way up, with the phone's screen in the middle; the mouse, touch, the mouse wheel and a controller's triggers pinch and tap as fingers would.
+- **Phone 8.1 / 10 Mobile.** A phone mode: a phone-sized window whose title bar is the phone's status bar, and the phone's back and camera buttons on keys and controllers.
+- **Silverlight (phone).** wine-pogue's own Windows Phone runtime runs Silverlight apps and games, their pages, navigation and touch, Unity games included.
+- **XNA (phone).** XNA 4.0 games' graphics, sound, touch and content on the same runtime.
+- **WinUI 2.** The `Microsoft.UI.Xaml` library's styles and controls on wine-pogue's XAML, for the Store apps built on it.
+- **WinUI 3.** Windows App SDK apps start on the Windows App Runtime and draw; in progress.
+- **GDK games.** The game runtime GDK games reach everything through (`xgameruntime.dll`: the signed-in Xbox user, licence, saves, networking) and GameInput for keyboard, mouse and controllers. Minecraft for Windows' GDK builds play; see the [tested apps](TESTED-APPS.md#gdk-games-microsoft-game-development-kit) for adding one.
+- **Controller support.** Xbox, PlayStation and Switch controllers work in every kind of game: Store and phone games, DOS and Windows 3.x games, file dialogs, and old games that only know the keyboard and mouse (`WINE_PAD_INPUT=1`), with layouts per game in Pogue. A controller's gyro (DualSense, DualShock 4, Switch Pro and Joy-Con) becomes the motion sensors of games that steer by tilting.
 
 ## Our approach
 
@@ -229,6 +201,8 @@ Each line is `<name> <version> <sha256> <min-pogue> <source> [<source> ...]` (th
 | `WINE_UWP_PHONE=1` | Run the app as on a Windows 10 Mobile phone; `0` never. By default it is on for a package made for phones only and for Windows Phone 8.1 apps |
 | `WINE_WHEEL_PINCH=0` | No pinching with the mouse wheel and a controller's triggers in phone mode (two fingers spreading or coming together where the app has no use for the wheel); `1` gives it to any app |
 | `WINE_UWP_TILT=0` | No virtual tilt in phone mode (the left stick and arrow keys tilting the phone when no controller has a motion sensor); `1` gives it to any app |
+| `WINE_UWP_IMU_AXES="x,y,z"` | Which of a controller's motion axes is which of the game's (`"-y,x,z"`: a minus flips one), for games that steer by tilting. |
+| `WINE_UWP_IMU_FAKE=1` | A synthetic motion sensor, for testing tilt games without a controller that has one. |
 | `WINE_UWP_BLOCK_ADS=1` | No ads: the names of ad servers (Microsoft Advertising, AdMob, Unity Ads and other ad networks and exchanges) don't resolve, so an app's ad SDK and the ads in its web pages get none, as when offline, and the rest of the app's network works. A list instead of `1` (`name;name`, a name matching its subdomains) blocks those names too. Pogue's "Block ads" option sets it for one game |
 | `WINE_UWP_WEB_BLOCK=name;name` | More web addresses web views refuse (a name matches its subdomains), added to the built-in telemetry list; `0` refuses nothing |
 | `WINE_UWP_WEB_DEBUG=1` | With `WINEDEBUG=warn+uwpweb`: web pages' script errors, unhandled promise rejections, console output and frames in the log |
