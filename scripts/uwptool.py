@@ -3004,9 +3004,10 @@ def gdk_content(source):
 
 
 GDK_ENCRYPTED_MESSAGE = ("%s: the game's files are still encrypted (%s or its DLLs aren't Windows programs). Windows keeps GDK "
-                         "games encrypted on the drive and decrypts them only as Windows itself reads them, so a copy "
-                         "made from outside Windows (a live Linux system, or the drive opened in Linux) can't run. "
-                         "Copy the folder while Windows is running.")
+                         "games encrypted on the drive and decrypts them only for the game itself, so a copy "
+                         "made with Explorer or from outside Windows (a live Linux system, or the drive opened in Linux) can't run. "
+                         "Copy it on Windows with wine-pogue's scripts/gdk-export.ps1, which copies it from inside the game's package, "
+                         "where Windows decrypts it: https://github.com/geoffwoollams/wine-pogue/blob/main/scripts/gdk-export.ps1")
 
 
 def gdk_encrypted(source, exe):
@@ -3176,8 +3177,9 @@ def extract_package(source, root):
     """Unpack a package file into root/<package name>, replacing an older version there; returns the folder."""
     if source.lower().endswith((".msixvc", ".xvc")):
         sys.exit("%s is an encrypted GDK package (.msixvc): only Windows can unpack it. Install it on Windows "
-                 "(in PowerShell: Add-AppxPackage -Path <file>.msixvc) and add its installed folder, "
-                 "C:\\XboxGames\\<game>\\Content (the one with MicrosoftGame.config)" % source)
+                 "(in PowerShell: Add-AppxPackage -Path <file>.msixvc), start it once, and copy it with wine-pogue's "
+                 "scripts/gdk-export.ps1, which writes a zip of the game to add here: "
+                 "https://github.com/geoffwoollams/wine-pogue/blob/main/scripts/gdk-export.ps1" % source)
     source = gdk_content(source)
     if is_gdk(source):
         return gdk_install(source, root)
