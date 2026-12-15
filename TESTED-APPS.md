@@ -21,7 +21,7 @@ The apps and games tested with wine-pogue, by package type. Back to the [README]
 | ✅ | Microsoft Sudoku (`Microsoft.MicrosoftSudoku`) | Playable |
 | ✅ | Microsoft Mahjong (`Microsoft.MicrosoftMahjong`) | Playable |
 | ✅ | Microsoft Ultimate Word Games / Wordament (`Microsoft.Studios.Wordament`) | Playable |
-| ⚠️ | LEGO Ninjago: Skybound (`TheLEGOGroup.LEGONinjagoSkybound`) | The first level plays; not tested further |
+| ⚠️ | LEGO Ninjago: Skybound (`TheLEGOGroup.LEGONinjagoSkybound`) | The first level plays; starts every time (it crashed in about one start in four); not tested further |
 | ⚠️ | Windows Calculator (`Microsoft.WindowsCalculator`) | Works; not yet stable |
 | ⚠️ | Paint 3D (`Microsoft.MSPaint`) | Works; the text tool places its box in the wrong spot |
 | ⚠️ | Windows Camera (`Microsoft.WindowsCamera`) | Takes photos and records video; not yet stable |
