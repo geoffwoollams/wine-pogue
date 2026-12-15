@@ -104,6 +104,11 @@ namespace Microsoft.Xna.Framework
          * content turns itself for a landscape page, as on the phone); the page is drawn over it */
         static RenderTarget2D layer;
         static bool sizeLogged;
+        /* the depth-stencil view the content drew with: cleared before each of its frames, as the phones' tiled GPUs
+         * start each frame's depth. Unity never clears its own (its cameras clear nothing, the background covering
+         * the screen); kept from frame to frame, the depth of its first frames hid whatever the menu camera's later
+         * moves put behind it: Bad Piggies' menu lost its sky, ground and title in one start of four */
+        static IntPtr contentDepth;
         static int wantW, wantH;
         internal static RenderTarget2D Draw(GraphicsDevice device)
         {
@@ -118,6 +123,7 @@ namespace Microsoft.Xna.Framework
             var saved = device.GetRenderTargets();
             device.SetRenderTarget(layer);
             device.Clear(Color.Black);
+            if (contentDepth != IntPtr.Zero) D3D11.ClearDepthStencilView(context1, contentDepth, 3 /* depth, stencil */, 1f, 0);
             long t = clock.Elapsed.Ticks;
             var size = new DrawingSurfaceSizeF { width = w, height = h };
             int hr = ((delegate* unmanaged[Stdcall]<IntPtr, long*, DrawingSurfaceSizeF*, int>)Com.Vt(provider)[5])(provider, &t, &size);
@@ -132,6 +138,10 @@ namespace Microsoft.Xna.Framework
             {
                 hr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, IntPtr, int>)Com.Vt(provider)[6])(provider, device1, context1, layer.Rtv);
                 if (hr < 0) Log.Write($"native background Draw: 0x{hr:x8}");
+                IntPtr rtv, dsv;
+                ((delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr*, IntPtr*, void>)Com.Vt(context1)[89])(context1, 1, &rtv, &dsv);
+                Com.Release(rtv);
+                if (dsv != IntPtr.Zero) { Com.Release(contentDepth); contentDepth = dsv; }
             }
             device.ForgetState();
             device.SetRenderTargets(saved);
