@@ -7,7 +7,8 @@
 # this PC. It talks to no server itself.
 #
 # Before running it: install the game with the Xbox app (or Add-AppxPackage) and start it once, signed in to the
-# account that owns it.
+# account that owns it. For an older version (a Minecraft .msixvc from bedrock-downloader, say), disconnect the
+# network before starting it: online, the Xbox app updates it to the newest version first.
 #
 # Run it in Windows PowerShell (as administrator is safest):
 #   powershell -ExecutionPolicy Bypass -File gdk-export.ps1
@@ -165,7 +166,7 @@ if ($bad) {
     Write-Host ""
     Write-Warning "$(@($bad).Count) file(s) are still encrypted:"
     $bad | Select-Object -First 20 | ForEach-Object { Write-Host "    $($_.FullName.Substring($dest.Length))" }
-    Write-Host "Start the game once (signed in to the account that owns it), close it, and run this script again."
+    Write-Host "Start the game once (signed in to the account that owns it; offline, so it isn't updated), close it, and run this script again."
     exit 1
 }
 Write-Host "Done: $count files, every program and DLL readable."

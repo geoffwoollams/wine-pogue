@@ -3177,7 +3177,8 @@ def extract_package(source, root):
     """Unpack a package file into root/<package name>, replacing an older version there; returns the folder."""
     if source.lower().endswith((".msixvc", ".xvc")):
         sys.exit("%s is an encrypted GDK package (.msixvc): only Windows can unpack it. Install it on Windows "
-                 "(in PowerShell: Add-AppxPackage -Path <file>.msixvc), start it once, and copy it with wine-pogue's "
+                 "(in PowerShell: Add-AppxPackage -Path <file>.msixvc), disconnect the network (online, the Xbox app updates it to "
+                 "the newest version), start it once, and copy it with wine-pogue's "
                  "scripts/gdk-export.ps1, which writes a zip of the game to add here: "
                  "https://github.com/geoffwoollams/wine-pogue/blob/main/scripts/gdk-export.ps1" % source)
     source = gdk_content(source)
