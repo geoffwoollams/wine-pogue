@@ -2995,9 +2995,9 @@ def gdk_install(source, root):
 def extract_package(source, root):
     """Unpack a package file into root/<package name>, replacing an older version there; returns the folder."""
     if source.lower().endswith((".msixvc", ".xvc")):
-        sys.exit("%s is an encrypted GDK package (.msixvc): only the account that bought the game can open it. "
-                 "Install the game on Windows and add its installed folder (the one with MicrosoftGame.config)"
-                 % source)
+        sys.exit("%s is an encrypted GDK package (.msixvc): only Windows can unpack it. Install it on Windows "
+                 "(in PowerShell: Add-AppxPackage -Path <file>.msixvc) and add its installed folder, "
+                 "C:\\XboxGames\\<game>\\Content (the one with MicrosoftGame.config)" % source)
     if is_gdk(source):
         return gdk_install(source, root)
     if is_xap(source):
