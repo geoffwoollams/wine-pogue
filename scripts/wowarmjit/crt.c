@@ -26,12 +26,18 @@ __declspec(dllimport) long __stdcall NtYieldExecution( void );
  * compiles code between the program's queueing for a wake-up and its wait), it would swallow the wake-up. */
 static volatile long heap_lock;
 
+#ifdef __aarch64__
+#define cpu_pause() __asm__ __volatile__( "yield" )
+#else
+#define cpu_pause() __builtin_ia32_pause()
+#endif
+
 static void lock_heap( void )
 {
     unsigned int spins = 0;
     while (__atomic_exchange_n( &heap_lock, 1, __ATOMIC_ACQUIRE ))
         while (__atomic_load_n( &heap_lock, __ATOMIC_RELAXED ))
-            if (++spins > 64) NtYieldExecution(); else __builtin_ia32_pause();
+            if (++spins > 64) NtYieldExecution(); else cpu_pause();
 }
 static void unlock_heap( void ) { __atomic_store_n( &heap_lock, 0, __ATOMIC_RELEASE ); }
 
@@ -73,7 +79,7 @@ static void lock_arena( struct arena *a )
     unsigned int spins = 0;
     while (__atomic_exchange_n( &a->lock, 1, __ATOMIC_ACQUIRE ))
         while (__atomic_load_n( &a->lock, __ATOMIC_RELAXED ))
-            if (++spins > 64) NtYieldExecution(); else __builtin_ia32_pause();
+            if (++spins > 64) NtYieldExecution(); else cpu_pause();
 }
 static void unlock_arena( struct arena *a ) { __atomic_store_n( &a->lock, 0, __ATOMIC_RELEASE ); }
 
@@ -233,7 +239,11 @@ __declspec(dllimport) void __stdcall RtlClearBits( void *, unsigned long, unsign
 __declspec(dllimport) unsigned long __stdcall RtlRandomEx( unsigned long * );
 __declspec(dllimport) int __cdecl _vsnprintf( char *, size_t, const char *, __builtin_va_list );
 
+#ifdef __aarch64__
+static inline char *teb( void ) { char *t; __asm__( "mov %0, x18" : "=r" (t) ); return t; }
+#else
 static inline char *teb( void ) { char *t; __asm__( "movq %%gs:0x30,%0" : "=r" (t) ); return t; }
+#endif
 #define LAST_ERROR (*(unsigned long *)(teb() + 0x68))
 #define TLS_SLOTS ((void **)(teb() + 0x1480))
 #define TLS_BITMAP (*(void **)(*(char **)(teb() + 0x60) + 0x78))
@@ -249,13 +259,21 @@ static void __stdcall k32_GetSystemInfo( void *p )
     struct { unsigned short arch, reserved; unsigned long page; void *min, *max; uintptr_t mask; unsigned long count,
              type, granularity; unsigned short level, revision; } *info = p;
     memset( info, 0, sizeof(*info) );
+#ifdef __aarch64__
+    info->arch = 12;   /* ARM64 */
+#else
     info->arch = 9;   /* x64 */
+#endif
     info->page = 0x1000;
     info->min = (void *)0x10000;
     info->max = (void *)0x7ffffffeffff;
     info->mask = 1;
     info->count = 1;
+#ifdef __aarch64__
+    info->type = 0;
+#else
     info->type = 8664;
+#endif
     info->granularity = 0x10000;
 }
 
@@ -263,7 +281,7 @@ static void __stdcall k32_GetSystemInfo( void *p )
  * thread would use up */
 static void * __stdcall k32_VirtualAlloc( void *addr, size_t size, unsigned long type, unsigned long protect )
 {
-    if (!addr && (type & 0x2000 /* MEM_RESERVE */))
+    if (!addr && (type & (0x2000 /* MEM_RESERVE */ | 0x1000 /* MEM_COMMIT, which reserves too without an address */)))
     {
         struct { void *lowest, *highest; size_t alignment; } req = { (void *)0x100000000ull, NULL, 0 };
         struct { uint64_t type; void *ptr; } param = { 1 /* MemExtendedParameterAddressRequirements */, &req };
@@ -337,6 +355,119 @@ IMP( VirtualFree ); IMP( VirtualProtect ); IMP( RaiseException ); IMP( CreateSem
 IMP( WaitForSingleObject ); IMP( CloseHandle ); IMP( Sleep ); IMP( TlsAlloc ); IMP( TlsFree ); IMP( TlsGetValue );
 IMP( TlsSetValue ); IMP( WriteConsoleW );
 
+#ifdef __aarch64__
+/* libc++'s thread support (llvm-mingw, aarch64): kernel32's locks, condition variables and one-time initialization
+ * as spin locks that yield, never a wait on the thread's alert (see lock_heap) */
+__declspec(dllimport) NTSTATUS __stdcall NtQuerySystemTime( int64_t * );
+__declspec(dllimport) NTSTATUS __stdcall NtQueryPerformanceCounter( int64_t *, int64_t * );
+
+static void spin_lock( volatile long *l )
+{
+    unsigned int spins = 0;
+    while (__atomic_exchange_n( l, 1, __ATOMIC_ACQUIRE ))
+        while (__atomic_load_n( l, __ATOMIC_RELAXED ))
+            if (++spins > 64) NtYieldExecution(); else cpu_pause();
+}
+static void spin_unlock( volatile long *l ) { __atomic_store_n( l, 0, __ATOMIC_RELEASE ); }
+
+static void __stdcall k32_InitializeSRWLock( void **lock ) { *lock = 0; }
+static void __stdcall k32_AcquireSRWLockExclusive( void **lock ) { spin_lock( (volatile long *)lock ); }
+static void __stdcall k32_ReleaseSRWLockExclusive( void **lock ) { spin_unlock( (volatile long *)lock ); }
+static unsigned char __stdcall k32_TryAcquireSRWLockExclusive( void **lock )
+{
+    return !__atomic_exchange_n( (volatile long *)lock, 1, __ATOMIC_ACQUIRE );
+}
+/* a condition variable: a counter its waits wait to change */
+static int __stdcall k32_SleepConditionVariableSRW( void **cv, void **lock, unsigned long ms, unsigned long flags )
+{
+    long gen = __atomic_load_n( (volatile long *)cv, __ATOMIC_ACQUIRE );
+    unsigned int spins = 0;
+    int64_t start, now;
+    NtQuerySystemTime( &start );
+    spin_unlock( (volatile long *)lock );
+    while (__atomic_load_n( (volatile long *)cv, __ATOMIC_ACQUIRE ) == gen)
+    {
+        if (++spins > 64) NtYieldExecution(); else cpu_pause();
+        if (ms != ~0ul && !(spins & 255))
+        {
+            NtQuerySystemTime( &now );
+            if (now - start >= (int64_t)ms * 10000)
+            {
+                spin_lock( (volatile long *)lock );
+                LAST_ERROR = 1460;   /* ERROR_TIMEOUT */
+                return 0;
+            }
+        }
+    }
+    spin_lock( (volatile long *)lock );
+    return 1;
+}
+static void __stdcall k32_WakeConditionVariable( void **cv ) { __atomic_fetch_add( (volatile long *)cv, 1, __ATOMIC_RELEASE ); }
+static void __stdcall k32_WakeAllConditionVariable( void **cv ) { __atomic_fetch_add( (volatile long *)cv, 1, __ATOMIC_RELEASE ); }
+static int __stdcall k32_InitOnceExecuteOnce( void **once, int (__stdcall *fn)( void **, void *, void ** ), void *param, void **ctx )
+{
+    volatile long *state = (volatile long *)once;   /* 0 not run, 1 running, 2 done */
+    long expected = 0;
+    if (__atomic_load_n( state, __ATOMIC_ACQUIRE ) == 2) return 1;
+    if (__atomic_compare_exchange_n( state, &expected, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED ))
+    {
+        int ret = fn( once, param, ctx );
+        __atomic_store_n( state, ret ? 2 : 0, __ATOMIC_RELEASE );
+        return ret;
+    }
+    while (__atomic_load_n( state, __ATOMIC_ACQUIRE ) != 2) NtYieldExecution();
+    return 1;
+}
+/* critical sections: a recursive spin lock in the structure's fields */
+struct cs { void *debug; long lock; long count; uintptr_t owner; void *sem; uintptr_t spin; };
+static void __stdcall k32_InitializeCriticalSection( struct cs *cs ) { memset( cs, 0, sizeof(*cs) ); }
+static void __stdcall k32_DeleteCriticalSection( struct cs *cs ) { }
+static void __stdcall k32_EnterCriticalSection( struct cs *cs )
+{
+    uintptr_t self = *(uintptr_t *)(teb() + 0x48);
+    if (cs->owner == self) { cs->count++; return; }
+    spin_lock( &cs->lock );
+    cs->owner = self;
+    cs->count = 1;
+}
+static int __stdcall k32_TryEnterCriticalSection( struct cs *cs )
+{
+    uintptr_t self = *(uintptr_t *)(teb() + 0x48);
+    if (cs->owner == self) { cs->count++; return 1; }
+    if (__atomic_exchange_n( &cs->lock, 1, __ATOMIC_ACQUIRE )) return 0;
+    cs->owner = self;
+    cs->count = 1;
+    return 1;
+}
+static void __stdcall k32_LeaveCriticalSection( struct cs *cs )
+{
+    if (--cs->count) return;
+    cs->owner = 0;
+    spin_unlock( &cs->lock );
+}
+static unsigned long __stdcall k32_FlsAlloc( void *callback ) { return k32_TlsAlloc(); }
+static void * __stdcall k32_FlsGetValue( unsigned long i ) { return k32_TlsGetValue( i ); }
+static int __stdcall k32_FlsSetValue( unsigned long i, void *v ) { return k32_TlsSetValue( i, v ); }
+static unsigned long __stdcall k32_GetActiveProcessorCount( unsigned short group ) { return 1; }
+static void * __stdcall k32_GetModuleHandleW( const void *name ) { return NULL; }
+static void * __stdcall k32_GetProcAddress( void *module, const char *name ) { return NULL; }
+static void __stdcall k32_GetSystemTimeAsFileTime( int64_t *t ) { NtQuerySystemTime( t ); }
+static int __stdcall k32_QueryPerformanceCounter( int64_t *c ) { return !NtQueryPerformanceCounter( c, NULL ); }
+static int __stdcall k32_QueryPerformanceFrequency( int64_t *f ) { int64_t c; return !NtQueryPerformanceCounter( &c, f ); }
+static int __stdcall k32_SwitchToThread( void ) { return !NtYieldExecution(); }
+static unsigned long __stdcall k32_GetThreadId( void *h ) { return 0; }
+static unsigned long __stdcall k32_WaitForSingleObjectEx( void *h, unsigned long ms, int alertable ) { return k32_WaitForSingleObject( h, ms ); }
+/* no threads of the JIT's own */
+static uintptr_t __cdecl k32__beginthreadex( void *sec, unsigned stack, void *start, void *arg, unsigned flags, unsigned *id ) { return 0; }
+IMP( InitializeSRWLock ); IMP( AcquireSRWLockExclusive ); IMP( ReleaseSRWLockExclusive ); IMP( TryAcquireSRWLockExclusive );
+IMP( SleepConditionVariableSRW ); IMP( WakeConditionVariable ); IMP( WakeAllConditionVariable ); IMP( InitOnceExecuteOnce );
+IMP( InitializeCriticalSection ); IMP( DeleteCriticalSection ); IMP( EnterCriticalSection ); IMP( TryEnterCriticalSection );
+IMP( LeaveCriticalSection ); IMP( FlsAlloc ); IMP( FlsGetValue ); IMP( FlsSetValue ); IMP( GetActiveProcessorCount );
+IMP( GetModuleHandleW ); IMP( GetProcAddress ); IMP( GetSystemTimeAsFileTime ); IMP( QueryPerformanceCounter );
+IMP( QueryPerformanceFrequency ); IMP( SwitchToThread ); IMP( GetThreadId ); IMP( WaitForSingleObjectEx ); IMP( _beginthreadex );
+void *__imp_aux_GetSystemTimeAsFileTime = (void *)k32_GetSystemTimeAsFileTime;
+#endif
+
 /* the C runtime: no files (nothing is printed), no exit handlers (the process ends with the JIT in it) */
 static int crt_errno;
 static char iob[3][64];
@@ -384,3 +515,165 @@ int __mingw_vfprintf( void *f, const char *fmt, __builtin_va_list args )
     out( buf, strlen( buf ));
     return n;
 }
+
+#ifdef __aarch64__
+/* the rest of what libc++, compiler-rt and dynarmic's arm64 backend call (llvm-mingw, aarch64) */
+__declspec(dllimport) NTSTATUS __stdcall NtFlushInstructionCache( void *, const void *, size_t );
+
+void (*dynarmic_perf_map_hook)( const void *start, size_t size, const char *name, size_t name_len );
+
+void __stdcall AcquireSRWLockExclusive( void **lock ) { k32_AcquireSRWLockExclusive( lock ); }
+void __stdcall ReleaseSRWLockExclusive( void **lock ) { k32_ReleaseSRWLockExclusive( lock ); }
+void __stdcall GetSystemTimeAsFileTime( int64_t *t ) { NtQuerySystemTime( t ); }
+
+static void * __stdcall k32_GetCurrentProcess( void ) { return (void *)-1; }
+static int __stdcall k32_FlushInstructionCache( void *process, const void *addr, size_t size )
+{
+    return !NtFlushInstructionCache( process, addr, size );
+}
+static unsigned long __stdcall k32_FormatMessageA( unsigned long flags, const void *src, unsigned long id, unsigned long lang,
+                                                   char *buf, unsigned long size, void *args ) { return 0; }
+static void * __stdcall k32_LocalFree( void *mem ) { return NULL; }
+IMP( GetCurrentProcess ); IMP( FlushInstructionCache ); IMP( FormatMessageA ); IMP( LocalFree );
+
+static void crt__assert( const char *msg, const char *file, unsigned line )
+{
+    out( "wowarmhw: assertion failed: ", 28 );
+    out( msg, strlen( msg ));
+    out( " in ", 4 );
+    out( file, strlen( file ));
+    out( "\n", 1 );
+    abort();
+}
+static int crt_strerror_s( char *buf, size_t size, int e ) { if (size) { strncpy( buf, "error", size - 1 ); buf[size - 1] = 0; } return 0; }
+static int crt_sys_nerr = 0;
+CRTIMP( _assert ); CRTIMP( strerror_s );
+void *__imp___sys_nerr = &crt_sys_nerr;
+
+int vfprintf( void *f, const char *fmt, __builtin_va_list args ) { return __mingw_vfprintf( f, fmt, args ); }
+int fprintf( void *f, const char *fmt, ... )
+{
+    __builtin_va_list args;
+    int n;
+    __builtin_va_start( args, fmt );
+    n = __mingw_vfprintf( f, fmt, args );
+    __builtin_va_end( args );
+    return n;
+}
+int printf( const char *fmt, ... )
+{
+    __builtin_va_list args;
+    int n;
+    __builtin_va_start( args, fmt );
+    n = __mingw_vfprintf( NULL, fmt, args );
+    __builtin_va_end( args );
+    return n;
+}
+int snprintf( char *buf, size_t size, const char *fmt, ... )
+{
+    __builtin_va_list args;
+    int n;
+    __builtin_va_start( args, fmt );
+    n = _vsnprintf( buf, size, fmt, args );
+    __builtin_va_end( args );
+    if (size && (n < 0 || (size_t)n >= size)) buf[size - 1] = 0;
+    return n;
+}
+char *getenv( const char *name ) { return NULL; }
+/* number parsing (libc++'s stoll and friends; nothing in the JIT parses numbers): integers only */
+unsigned long long strtoull( const char *s, char **end, int base )
+{
+    unsigned long long v = 0;
+    int neg = 0, d;
+    while (*s == ' ' || *s == '\t') s++;
+    if (*s == '-' || *s == '+') neg = *s++ == '-';
+    if ((!base || base == 16) && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) { s += 2; base = 16; }
+    else if (!base) base = *s == '0' ? 8 : 10;
+    for (;; s++)
+    {
+        if (*s >= '0' && *s <= '9') d = *s - '0';
+        else if (*s >= 'a' && *s <= 'z') d = *s - 'a' + 10;
+        else if (*s >= 'A' && *s <= 'Z') d = *s - 'A' + 10;
+        else break;
+        if (d >= base) break;
+        v = v * base + d;
+    }
+    if (end) *end = (char *)s;
+    return neg ? -v : v;
+}
+long long strtoll( const char *s, char **end, int base ) { return (long long)strtoull( s, end, base ); }
+double strtod( const char *s, char **end ) { return (double)strtoll( s, end, 10 ); }
+float strtof( const char *s, char **end ) { return (float)strtoll( s, end, 10 ); }
+long double strtold( const char *s, char **end ) { return (long double)strtoll( s, end, 10 ); }
+static const unsigned short *wide_digits( const unsigned short *s, char *buf, size_t size )
+{
+    size_t i;
+    for (i = 0; i < size - 1 && s[i] && s[i] < 0x80; i++) buf[i] = s[i];
+    buf[i] = 0;
+    return s;
+}
+#define WIDE_PARSE( type, name, parse ) \
+type name( const unsigned short *s, unsigned short **end, int base ) \
+{ \
+    char buf[64], *e; \
+    type v; \
+    wide_digits( s, buf, sizeof(buf) ); \
+    v = parse; \
+    if (end) *end = (unsigned short *)s + (e - buf); \
+    return v; \
+}
+WIDE_PARSE( long long, wcstoll, strtoll( buf, &e, base ) )
+WIDE_PARSE( unsigned long long, wcstoull, strtoull( buf, &e, base ) )
+double wcstod( const unsigned short *s, unsigned short **end ) { char buf[64], *e; double v; wide_digits( s, buf, sizeof(buf) ); v = strtod( buf, &e ); if (end) *end = (unsigned short *)s + (e - buf); return v; }
+float wcstof( const unsigned short *s, unsigned short **end ) { return (float)wcstod( s, end ); }
+long double wcstold( const unsigned short *s, unsigned short **end ) { return wcstod( s, end ); }
+/* control flow guard's check (no guard here) */
+static void crt_guard_check( void *target ) { }
+void *__guard_check_icall_fptr = (void *)crt_guard_check;
+#endif
+
+#ifdef __aarch64__
+/* static constructors: llvm-mingw's objects list them in .ctors sections, which Wine's aarch64 link (MSVC style)
+ * leaves to the DLL; run them in GNU ld's order: .ctors.N by falling N, then .ctors, each list backwards */
+extern char __ImageBase[];
+void wowarmjit_run_ctors( void )
+{
+    static int done;
+    const char *nt = __ImageBase + *(int *)(__ImageBase + 0x3c);
+    unsigned short count = *(unsigned short *)(nt + 6), opt_size = *(unsigned short *)(nt + 20);
+    const char *sec = nt + 24 + opt_size;
+    int pass, best, prev = 0x7fffffff;
+
+    if (done) return;
+    done = 1;
+    for (pass = 0; pass < count; pass++)
+    {
+        int i, j, prio;
+        /* the next section by falling suffix (no suffix: -1, last) */
+        best = -2;
+        for (i = 0; i < count; i++)
+        {
+            const char *name = sec + i * 40;
+            if (memcmp( name, ".ctors", 6 )) continue;
+            prio = name[6] == '.' ? 0 : -1;
+            if (name[6] == '.') for (j = 7; j < 8 && name[j] >= '0' && name[j] <= '9'; j++) prio = prio * 10 + name[j] - '0';
+            if (prio < prev && prio > best) best = prio;
+        }
+        if (best == -2) break;
+        prev = best;
+        for (i = 0; i < count; i++)
+        {
+            const char *name = sec + i * 40;
+            unsigned int size = *(unsigned int *)(name + 8), rva = *(unsigned int *)(name + 12);
+            void (**list)(void) = (void (**)(void))(__ImageBase + rva);
+            size_t n;
+            if (memcmp( name, ".ctors", 6 )) continue;
+            prio = name[6] == '.' ? 0 : -1;
+            if (name[6] == '.') for (j = 7; j < 8 && name[j] >= '0' && name[j] <= '9'; j++) prio = prio * 10 + name[j] - '0';
+            if (prio != best) continue;
+            for (n = size / sizeof(*list); n--;)
+                if (list[n] && list[n] != (void (*)(void))-1) list[n]();
+        }
+    }
+}
+#endif

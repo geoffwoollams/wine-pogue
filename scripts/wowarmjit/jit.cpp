@@ -242,8 +242,15 @@ static size_t alloc_monitor_slot()
     return next++ % monitor_slots;
 }
 
+#ifdef __aarch64__
+extern "C" void wowarmjit_run_ctors( void );
+#endif
+
 extern "C" struct wowarmjit *wowarmjit_create( void )
 {
+#ifdef __aarch64__
+    wowarmjit_run_ctors();   /* before anything of dynarmic's is used (its opcode table is one) */
+#endif
     auto *j = new wowarmjit;
     A32::UserConfig cfg;
     std::lock_guard<std::mutex> lock( jits_lock );
@@ -255,6 +262,13 @@ extern "C" struct wowarmjit *wowarmjit_create( void )
     cfg.global_monitor = &monitor;
     cfg.processor_id = j->slot = alloc_monitor_slot();
     cfg.fastmem_exclusive_access = true;
+#ifdef __aarch64__
+    /* the arm64 backend has no fault handler on Windows (dynarmic's exception_handler_windows is x64's): every access
+     * through the callbacks, which check it */
+    cfg.fastmem_pointer = std::nullopt;
+    cfg.fastmem_exclusive_access = false;
+    cfg.recompile_on_fastmem_failure = false;
+#endif
     cfg.enable_cycle_counting = false;
     cfg.code_cache_size = 32 * 1024 * 1024;
     cfg.unsafe_optimizations = !wowarmjit_safe;

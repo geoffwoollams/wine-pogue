@@ -16,15 +16,16 @@
 #define FMT_USE_LOCALE 0    /* no std::locale (it pulls in most of the C runtime) */
 
 #ifdef __cplusplus
-#ifndef __cpuid_count       /* xbyak uses it with GCC (cpuid.h's would clash with intrin.h's __cpuid) */
+#if defined(__x86_64__) && !defined(__cpuid_count)   /* xbyak uses it with GCC (cpuid.h's would clash with intrin.h's __cpuid) */
 #define __cpuid_count( level, count, a, b, c, d ) \
     __asm__ __volatile__( "cpuid" : "=a" (a), "=b" (b), "=c" (c), "=d" (d) : "0" (level), "2" (count) )
 #endif
+#include <cstdlib>   /* fmt calls malloc without including it (libc++ does not bring it in) */
 #include <mutex>
 #include <atomic>
 #include <functional>
 
-#ifndef _GLIBCXX_HAS_GTHREADS
+#if defined(__GLIBCXX__) && !defined(_GLIBCXX_HAS_GTHREADS)   /* libc++ (llvm-mingw, aarch64) has its own, over kernel32's SRW locks, which crt.c gives */
 extern "C" {
 __declspec(dllimport) long __stdcall NtYieldExecution( void );
 }
@@ -45,7 +46,7 @@ public:
         for (unsigned int spins = 0; locked.exchange( true, std::memory_order_acquire ); spins++)
         {
             while (locked.load( std::memory_order_relaxed ))
-                if (++spins > 64) NtYieldExecution(); else __builtin_ia32_pause();
+                if (++spins > 64) NtYieldExecution(); else __builtin_ia32_pause();   /* (libstdc++ only: x86-64) */
         }
     }
     bool try_lock() { return !locked.exchange( true, std::memory_order_acquire ); }

@@ -234,7 +234,9 @@ Where the major parts of wine-pogue that aren't our own come from:
 - **[GE-Proton](https://github.com/GloriousEggroll/proton-ge-custom)**: the FFmpeg media backend (ported from its video rework) and its later media fixes, controller and keyboard fixes, game fixes (Max Payne, Return to Krondor, Assetto Corsa, Star Citizen, MapleStory, and the `WINE_DDRAW_MAXGAMETICKS` and `WINE_CURSOR_SCALE` options), vkd3d-proton's D3D12 DLLs and the `wintypes.dll` and `windows.storage.dll` the runners ship.
 - **[xodus-gaming/wine](https://github.com/xodus-gaming/wine)**: the layout of the Microsoft Game Development Kit's runtime interfaces, which our GDK game support (`xgameruntime.dll`, for GDK builds of Minecraft) is written against.
 - **[DXVK](https://github.com/doitsujin/dxvk)** and **[vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton)**: Direct3D 10 and 11, and Direct3D 12, on Vulkan.
-- **[dynarmic](https://github.com/azahar-emu/dynarmic)**, with xbyak, mcl, fmt, robin-map and Boost: the ARM JIT that runs phone apps' 32-bit ARM code.
+- **[dynarmic](https://github.com/azahar-emu/dynarmic)**, with xbyak, oaknut, mcl, fmt, robin-map and Boost: the ARM JIT that runs phone apps' 32-bit ARM code (oaknut is its ARM64 code generator, for ARM64 hosts).
+- **[FEX](https://github.com/FEX-Emu/FEX)**, as built in GE-Proton's ARM64 release: runs 32-bit and 64-bit x86 Windows programs on ARM64 Linux hosts.
+- **[LLVM](https://llvm.org)** and **[llvm-mingw](https://github.com/mstorsjo/llvm-mingw)**: the ARM64 build's Windows-side compiler, and the libc++, libunwind and compiler-rt libraries built into its ARM JIT.
 - **[DOSBox-X](https://dosbox-x.com)**: DOS games, in our own build; the `crt-lottes-flat` shader gives them their CRT picture.
 - **[FFmpeg](https://ffmpeg.org)** and **[dav1d](https://code.videolan.org/videolan/dav1d)**: audio and video decoding.
 - **[Wine Gecko](https://gitlab.winehq.org/wine/wine/-/wikis/Gecko)**, **[QuickJS](https://bellard.org/quickjs/)**, Babel and core-js: web views and the conversion of modern scripts for them.

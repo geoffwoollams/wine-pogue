@@ -1,0 +1,124 @@
+Subject: wowarmhw: run 32-bit ARM code on ARM64 hosts with the JIT
+
+wine-pogue's ARM JIT (wowarmhw.dll with dynarmic) builds for aarch64 too, with dynarmic's arm64 back end, so
+32-bit ARM apps run on ARM64 machines without AArch32 hardware (Apple M, Snapdragon X, newer Cortex cores):
+the server lists ARMNT as a WoW64 machine on every aarch64 host. Another thread's GetThreadContext and
+SetThreadContext work as on x86-64 hosts (patch 0965): the SIGUSR1 handler sets the JIT's halt word next to
+the ARM64EC suspend doorbell, and a context changed while the thread was suspended makes the JIT reload its
+registers (WOW64_CPURESERVED_FLAG_RESET_STATE). The JIT's suspend area gets pages of its own, as aarch64's
+ntdll frees a thread's ChpeV2CpuAreaInfo with NtFreeVirtualMemory.
+
+diff --git a/server/registry.c b/server/registry.c
+--- a/server/registry.c
++++ b/server/registry.c
+@@ -1821,7 +1821,8 @@
+     {
+         supported_machines[count++] = IMAGE_FILE_MACHINE_ARM64;
+         supported_machines[count++] = IMAGE_FILE_MACHINE_I386;
+-        if (supports_aarch32()) supported_machines[count++] = IMAGE_FILE_MACHINE_ARMNT;
++        /* 32-bit ARM code runs in WoW64 with a JIT as its CPU (wowarmhw), with or without AArch32 hardware */
++        supported_machines[count++] = IMAGE_FILE_MACHINE_ARMNT;
+         supported_machines[count++] = IMAGE_FILE_MACHINE_AMD64;
+     }
+ #else
+diff --git a/dlls/ntdll/unix/signal_arm64.c b/dlls/ntdll/unix/signal_arm64.c
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -403,6 +403,28 @@
+ 
+ 
+ /***********************************************************************
++ *              wait_suspend_wow
++ *
++ * wait_suspend for a thread running 32-bit ARM code. A CPU back end keeps the guest's registers apart from its CPU
++ * area while it runs (wowarmhw) and takes them from there again only when told to: a context set while the thread
++ * was suspended has to tell it.
++ */
++static void wait_suspend_wow( struct thread_data *data, CONTEXT *context )
++{
++    ARM_CONTEXT *arm = is_arm64ec() ? NULL : get_cpu_area( data, IMAGE_FILE_MACHINE_ARMNT ), saved;
++
++    if (arm) saved = *arm;
++    wait_suspend( context );
++    if (arm && memcmp( &saved, arm, sizeof(saved) ))
++    {
++        WOW64_CPURESERVED *cpu = data->teb->TlsSlots[WOW64_TLS_CPURESERVED];
++
++        cpu->Flags |= WOW64_CPURESERVED_FLAG_RESET_STATE;
++    }
++}
++
++
++/***********************************************************************
+  *           signal_set_full_context
+  */
+ NTSTATUS signal_set_full_context( CONTEXT *context )
+@@ -419,7 +441,7 @@
+         pthread_sigmask( SIG_BLOCK, &server_block_set, &old_set );
+         *cpu_area->SuspendDoorbell = 0;
+         arm64_data->suspend_pending = FALSE;
+-        wait_suspend( context );
++        wait_suspend_wow( data, context );
+         status = NtSetContextThread( GetCurrentThread(), context );
+         pthread_sigmask( SIG_SETMASK, &old_set, NULL );
+     }
+@@ -1577,6 +1599,10 @@
+         if (status == STATUS_THREAD_WAS_SUSPENDED)
+         {
+             *chpe->SuspendDoorbell = -1;
++            /* a CPU back end's JIT (wowarmhw): its halt word and bit, to stop at its next block */
++            if (chpe->EmulatorData[0] && !is_arm64ec())
++                __atomic_fetch_or( (volatile ULONG *)chpe->EmulatorData[0], (ULONG)(ULONG_PTR)chpe->EmulatorData[1],
++                                   __ATOMIC_SEQ_CST );
+             arm64_thread_data( data )->suspend_pending = TRUE;
+         }
+     }
+@@ -1584,14 +1610,14 @@
+     {
+         context.ContextFlags = CONTEXT_FULL | CONTEXT_ARM64_X18 | CONTEXT_EXCEPTION_REQUEST;
+         NtGetContextThread( GetCurrentThread(), &context );
+-        wait_suspend( &context );
++        wait_suspend_wow( data, &context );
+         NtSetContextThread( GetCurrentThread(), &context );
+     }
+     else
+     {
+         save_context( &context, sigcontext );
+         context.ContextFlags |= CONTEXT_EXCEPTION_REPORTING;
+-        wait_suspend( &context );
++        wait_suspend_wow( data, &context );
+         restore_context( data, &context, sigcontext );
+         return;
+     }
+diff --git a/dlls/wowarmhw/cpu.c b/dlls/wowarmhw/cpu.c
+--- a/dlls/wowarmhw/cpu.c
++++ b/dlls/wowarmhw/cpu.c
+@@ -159,11 +159,13 @@
+ static struct wowarmjit *get_jit(void)
+ {
+     struct wowarmjit *jit = NtCurrentTeb()->TlsSlots[jit_slot];
+-    struct suspend_info *suspend;
++    struct suspend_info *suspend = NULL;
++    SIZE_T size = sizeof(*suspend);
+ 
+     if (jit || !(jit = wowarmjit_create())) return jit;
+     NtCurrentTeb()->TlsSlots[jit_slot] = jit;
+-    if ((suspend = RtlAllocateHeap( GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*suspend) )))
++    /* pages of its own: on ARM64 hosts ntdll frees a thread's ChpeV2CpuAreaInfo with the thread's stack */
++    if (!NtAllocateVirtualMemory( GetCurrentProcess(), (void **)&suspend, 0, &size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE ))
+     {
+         suspend->info.SuspendDoorbell = &suspend->doorbell;
+         suspend->info.EmulatorData[0] = (void *)wowarmjit_halt_word( jit );
+@@ -292,9 +294,10 @@
+     if (!(jit = NtCurrentTeb()->TlsSlots[jit_slot])) return;
+     if (NtCurrentTeb()->ChpeV2CpuAreaInfo)
+     {
+-        struct suspend_info *suspend = CONTAINING_RECORD( NtCurrentTeb()->ChpeV2CpuAreaInfo, struct suspend_info, info );
++        void *suspend = CONTAINING_RECORD( NtCurrentTeb()->ChpeV2CpuAreaInfo, struct suspend_info, info );
++        SIZE_T size = 0;
+         NtCurrentTeb()->ChpeV2CpuAreaInfo = NULL;
+-        RtlFreeHeap( GetProcessHeap(), 0, suspend );
++        NtFreeVirtualMemory( GetCurrentProcess(), &suspend, &size, MEM_RELEASE );
+     }
+     NtCurrentTeb()->TlsSlots[jit_slot] = NULL;
+     wowarmjit_destroy( jit );
