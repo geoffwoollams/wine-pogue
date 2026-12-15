@@ -88,7 +88,7 @@ ARM games fail about one start in five; start them again.
 | ✅ | Mini Motor Racing | Races play, steered with the mouse or touch (its Wheel, Slider, Tank and Toggle controls; it has no tilt steering, so keys and controllers don't steer) |
 | ✅ | Hitman GO | Playable (tested: the first level); drag Agent 47 along the lines with the mouse |
 | ⚠️ | Bad Piggies | Menus and the first level's building screen (contraptions breaking apart no longer crash it); about one start in five draws parts of its picture black |
-| ⚠️ | Asphalt 5 | A race drives; tilt steering not tested yet |
+| ✅ | Asphalt 5 | Playable: races steer by tilting (the arrow keys or a controller's left stick) |
 | ⚠️ | Assassin's Creed, Descent, Earthworm Jim | The first level plays; not tested further |
 | ⚠️ | MONOPOLY | A game starts; not played through yet |
 | ❌ | Angry Birds Go! | Needs its developer's servers, which are gone |
