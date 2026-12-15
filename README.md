@@ -463,10 +463,9 @@ Store apps written in C# or VB are usually compiled to native code: by .NET Nati
 
 ## Thanks
 
-Where each major part of wine-pogue comes from:
+Where the major parts of wine-pogue that aren't our own come from:
 
 - **Wine** ([winehq.org](https://www.winehq.org)): everything here is built on it.
-- **Our own work**: UWP and Windows 8 apps (CoreApplication, CoreWindow, packages, app identity, storage, licences), the Windows Runtime classes, XAML (UWP, WinUI 2 and WinUI 3), Windows Phone 7, 8.0, 8.1 and Windows 10 Mobile apps, the Xbox sign-in and fake Xbox Live, Windows 3.x programs, the .NET Core hosting of .NET apps, input (controllers, gyro, touch), the runners and Pogue.
 - **[GE-Proton](https://github.com/GloriousEggroll/proton-ge-custom)**: the FFmpeg media backend (ported from its video rework) and its later media fixes, controller and keyboard fixes, game fixes (Max Payne, Return to Krondor, Assetto Corsa, Star Citizen, MapleStory, and the `WINE_DDRAW_MAXGAMETICKS` and `WINE_CURSOR_SCALE` options), vkd3d-proton's D3D12 DLLs and the `wintypes.dll` and `windows.storage.dll` the runners ship.
 - **[xodus-gaming/wine](https://github.com/xodus-gaming/wine)**: the layout of the Microsoft Game Development Kit's runtime interfaces, which our GDK game support (`xgameruntime.dll`, for GDK builds of Minecraft) is written against.
 - **[DXVK](https://github.com/doitsujin/dxvk)** and **[vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton)**: Direct3D 10 and 11, and Direct3D 12, on Vulkan.
