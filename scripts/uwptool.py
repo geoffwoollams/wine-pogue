@@ -3115,6 +3115,23 @@ def gdk_appx_manifest(d):
                                x(d["square150"]), x(d["square44"]), x(d["splash"]), protocols)
 
 
+def gdk_unflatten(folder):
+    """Files named "data\\x\\y.json" in folder (a zip Windows' own zip code wrote, whose folders are backslashes,
+    unpacked by a Linux tool, which keeps them in the names) go into the folders their names say."""
+    base = os.path.normpath(folder) + os.sep
+    for name in os.listdir(folder):
+        if "\\" not in name:
+            continue
+        parts = [p for p in name.split("\\") if p not in ("", ".", "..")]
+        if not parts:
+            continue
+        target = os.path.normpath(os.path.join(folder, *parts))
+        if not target.startswith(base):
+            continue
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        os.replace(os.path.join(folder, name), target)
+
+
 def gdk_install(source, root):
     """Copy an installed GDK game (its folder, or a zip of it) into root/<package name>, with an AppxManifest.xml:
     the lower-case appxmanifest.xml GDK games carry, else one made from MicrosoftGame.config. The packages Microsoft
@@ -3149,6 +3166,7 @@ def gdk_install(source, root):
                 os.makedirs(os.path.dirname(target), exist_ok=True)
                 with z.open(info) as src, open(target, "wb") as out:
                     shutil.copyfileobj(src, out, 1 << 20)
+    gdk_unflatten(tmp)
     present = {n.lower(): n for n in os.listdir(tmp)}
     if "appxmanifest.xml" in present:
         if present["appxmanifest.xml"] != "AppxManifest.xml":

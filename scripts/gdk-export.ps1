@@ -175,8 +175,17 @@ if ($Zip) {
     $zipPath = Join-Path $Destination "$name.zip"
     Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
     Write-Host "Making $zipPath..."
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    [System.IO.Compression.ZipFile]::CreateFromDirectory($dest, $zipPath, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+    # entry by entry, with "/" between folders: Windows PowerShell's ZipFile.CreateFromDirectory writes "\", which
+    # Linux unzip tools keep in the file names
+    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+    $zipFile = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($f in Get-ChildItem -LiteralPath $dest -Recurse -File) {
+            $entry = $f.FullName.Substring($dest.Length).TrimStart('\').Replace('\', '/')
+            [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zipFile, $f.FullName, $entry,
+                [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
+        }
+    } finally { $zipFile.Dispose() }
     Write-Host "Done: $zipPath"
 }
 Write-Host ""

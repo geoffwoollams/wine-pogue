@@ -50,7 +50,8 @@ mkdir -p "$WINEPREFIX" "$LOGS"
 export WINE_UWP_APPS_DIR="$REPO/apps" WINE_UWP_TOOL="$REPO/scripts/uwptool.py" WINE_UWP_FRAMEWORKS="$FRAMEWORKS"
 export DXVK_LOG_LEVEL="${DXVK_LOG_LEVEL:-warn}" DXVK_LOG_PATH="$LOGS"
 export WINEDEBUG="${WINEDEBUG:-err+all,fixme+all,+twinapi}"
-[ -f "$REPO/apps/$PKG_NAME.conf" ] && source "$REPO/apps/$PKG_NAME.conf"
+# the app's defaults see its prefix as $PREFIX, as Pogue gives it them (a test's prefix, not the player's)
+[ -f "$REPO/apps/$PKG_NAME.conf" ] && PREFIX="$WINEPREFIX" && source "$REPO/apps/$PKG_NAME.conf"
 SETTINGS="$(app_settings_file "$PKG_NAME")"
 [ -f "$SETTINGS" ] && source "$SETTINGS"
 WRAPPER=()
