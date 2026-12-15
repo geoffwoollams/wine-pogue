@@ -76,11 +76,12 @@ def cell(kind, cx, cy, r=11):
 
 def a():
     """the card: one table of features, Wine 12 against wine-pogue"""
-    top, rh = 146, 30
+    top, rh = 166, 30
     w, h = 640, top + len(ROWS) * rh + 52
     x0, wx, px = 64, 430, 520
     b = [f'<text x="{w/2}" y="56" font-size="30" font-weight="800" text-anchor="middle" fill="url(#ink)">What wine-pogue adds to Wine</text>',
-         f'<text x="{w/2}" y="86" font-size="15" text-anchor="middle" fill="#94a3b8">Forty years of Windows on Linux, from DOS to the Store, phones and Xbox</text>',
+         f'<text x="{w/2}" y="86" font-size="15" text-anchor="middle" fill="#94a3b8">Forty years of Windows on Linux, from DOS to the Store and phones</text>',
+         f'<text x="{w/2}" y="110" font-size="13" font-style="italic" text-anchor="middle" fill="#c4b5fd">Still playing when the servers shut down, the AIs take over or WW3 kicks off</text>',
          f'<text x="{wx}" y="{top - 18}" font-size="13" font-weight="700" fill="#94a3b8" text-anchor="middle">Wine 12</text>',
          f'<text x="{px}" y="{top - 18}" font-size="13" font-weight="800" fill="#f0abfc" text-anchor="middle">wine-pogue</text>']
     for i, (name, wine, pogue) in enumerate(ROWS):
