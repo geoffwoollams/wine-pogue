@@ -322,6 +322,8 @@ Each line is `<name> <version> <sha256> <min-pogue> <source> [<source> ...]` (th
 | `WINE_WIN16_ZOOM=2` | How much a resizable Windows 3.x main window is scaled up in full screen (0.25 to 5; 1 when unset) |
 | `WINE_POINTER=idle` | Hide the mouse pointer over the program's windows until the mouse moves or clicks, and again after it rests 3 seconds (out of the way while a controller plays); `=hidden` never shows it. Unset: shown. Pogue sets `idle` unless a game's Mouse pointer option says otherwise |
 | `WINE_PAD_CURSOR=0` | Don't draw the cursor the controller's right stick moves in Windows 3.x programs; `=window` draws it in a window of its own instead |
+| `WINE_DDRAW_MAXGAMETICKS=60` | At most this many DirectDraw flips a second (1 to 1000), for old games that run one game tick per flip and play too fast on a high refresh rate display. Unset: flips are not held back |
+| `WINE_CURSOR_SCALE=2` | Draw a program's own mouse cursors this many times bigger (0.25 to 8; `1.5` works too), for games whose cursors are tiny on a large screen. Unset: their own size |
 | `WINE_WIN16_FRAME=system` | Give Windows 3.x programs your desktop's window frame instead of our title bar, and DOS games DOSBox's own window |
 | `WINE_256COLORS=0` | Show Windows 3.x programs on a true-colour display instead of the 256-colour palette display they were written for; `=1` gives any program the palette display (256-colour Windows 95 games) |
 | `WINE_MIDI_SOUNDFONT=/path/to/font.sf2` | The SoundFont MIDI music is played with (a Linux or Windows path); `none` turns the synthesizer off, so MIDI goes to the ALSA MIDI ports |
@@ -458,7 +460,7 @@ Where each major part of wine-pogue comes from:
 
 - **Wine** ([winehq.org](https://www.winehq.org)): everything here is built on it.
 - **Our own work**: UWP and Windows 8 apps (CoreApplication, CoreWindow, packages, app identity, storage, licences), the Windows Runtime classes, XAML (UWP, WinUI 2 and WinUI 3), Windows Phone 7, 8.0, 8.1 and Windows 10 Mobile apps, the Xbox sign-in and fake Xbox Live, Windows 3.x programs, the .NET Core hosting of .NET apps, input (controllers, gyro, touch), the runners and Pogue.
-- **[GE-Proton](https://github.com/GloriousEggroll/proton-ge-custom)**: the FFmpeg media backend (ported from its video rework) and its later media fixes, controller and keyboard fixes, vkd3d-proton's D3D12 DLLs and the `wintypes.dll` and `windows.storage.dll` the runners ship.
+- **[GE-Proton](https://github.com/GloriousEggroll/proton-ge-custom)**: the FFmpeg media backend (ported from its video rework) and its later media fixes, controller and keyboard fixes, game fixes (Max Payne, Return to Krondor, Assetto Corsa, Star Citizen, MapleStory, and the `WINE_DDRAW_MAXGAMETICKS` and `WINE_CURSOR_SCALE` options), vkd3d-proton's D3D12 DLLs and the `wintypes.dll` and `windows.storage.dll` the runners ship.
 - **[xodus-gaming/wine](https://github.com/xodus-gaming/wine)**: the layout of the Microsoft Game Development Kit's runtime interfaces, which our GDK game support (`xgameruntime.dll`, for GDK builds of Minecraft) is written against.
 - **[DXVK](https://github.com/doitsujin/dxvk)** and **[vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton)**: Direct3D 10 and 11, and Direct3D 12, on Vulkan.
 - **[dynarmic](https://github.com/azahar-emu/dynarmic)**, with xbyak, mcl, fmt, robin-map and Boost: the ARM JIT that runs phone apps' 32-bit ARM code.
