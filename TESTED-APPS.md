@@ -49,6 +49,7 @@ The apps and games tested with wine-pogue, by package type. Back to the [README]
 | ✅ | Jetpack Joyride (`HalfbrickStudiosPtyLtd.JetpackJoyride`) | Playable |
 | ✅ | Project Spark (`Microsoft.Dakota`) | Playable |
 | ✅ | Toca Kitchen (`TocaBocaAB.TocaKitchen`, ARM) | Playable. About one start in five fails; start it again |
+| ✅ | Machinarium (`AmanitaDesign.Machinarium`, ARM) | The first scene plays; tested briefly |
 | ⚠️ | Grand Theft Auto: San Andreas (`RockstarGames.GrandTheftAutoSanAndreas`) | Reaches the game's opening; tested briefly |
 | ⚠️ | Sonic Dash (`SegaNetworksInc.56538047DFC80`) | A run plays; tested briefly |
 | ⚠️ | Fruit Ninja (`HalfbrickStudiosPtyLtd.FruitNinja`, ARM) | A round plays; tested briefly |
