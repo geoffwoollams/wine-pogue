@@ -87,12 +87,14 @@ namespace Microsoft.Xna.Framework
                 FitBackBuffer(device);
                 if (!Sharing)
                 {
-                    if (Layout.NeedsDrawing || GameTimer.Drew)
+                    bool native = NativeBackground.Active;
+                    if (native || Layout.NeedsDrawing || GameTimer.Drew)
                     {
                         lock (GraphicsDevice.Sync)
                         {
                             device.SetRenderTarget(null);
                             device.Clear(new XColor(0, 0, 0, 255));
+                            if (native) NativeBackground.Draw(device);
                             renderer ??= new D3DRenderer(device);
                             renderer.Begin(device.PresentationParameters.BackBufferWidth, device.PresentationParameters.BackBufferHeight, Layout.Screen);
                             renderer.DrawTree();
@@ -144,6 +146,13 @@ namespace Microsoft.Xna.Framework
         public void Pointer(int id, TouchLocationState state, Vector2 pos, bool contact)
         {
             var p = ToScreen(pos);
+            if (NativeBackground.Active && contact)
+            {
+                uint pid = (uint)id;
+                if (state == TouchLocationState.Pressed && down.Count == 0) PointerArgs.Primary = pid;
+                try { Manipulation.Raise(state == TouchLocationState.Pressed ? 1 : state == TouchLocationState.Released ? 2 : 0, pid, (float)p.X, (float)p.Y, state != TouchLocationState.Released); }
+                catch (Exception e) { Log.Write("native background pointer: " + e.Message); }
+            }
             try
             {
                 switch (state)

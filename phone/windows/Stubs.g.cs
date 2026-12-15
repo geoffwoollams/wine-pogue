@@ -1367,16 +1367,10 @@ public sealed partial class ControlTemplate : global::System.Windows.FrameworkTe
 }
 namespace System.Windows.Controls {
 public sealed partial class DrawingSurface : global::System.Windows.FrameworkElement {
-    [global::WinePogue.Phone.Stub] public DrawingSurface() { global::WinePogue.Phone.Stub.Missing("DrawingSurface..ctor"); }
-    [global::WinePogue.Phone.Stub] public void SetContentProvider(object contentProviderInspectable) { global::WinePogue.Phone.Stub.Missing("DrawingSurface.SetContentProvider"); }
-    [global::WinePogue.Phone.Stub] public void SetManipulationHandler(object manipulationHandlerInspectable) { global::WinePogue.Phone.Stub.Missing("DrawingSurface.SetManipulationHandler"); }
 }
 }
 namespace System.Windows.Controls {
 public sealed partial class DrawingSurfaceBackgroundGrid : global::System.Windows.Controls.Grid {
-    [global::WinePogue.Phone.Stub] public DrawingSurfaceBackgroundGrid() { global::WinePogue.Phone.Stub.Missing("DrawingSurfaceBackgroundGrid..ctor"); }
-    [global::WinePogue.Phone.Stub] public void SetBackgroundContentProvider(object backgroundContentProviderInspectable) { global::WinePogue.Phone.Stub.Missing("DrawingSurfaceBackgroundGrid.SetBackgroundContentProvider"); }
-    [global::WinePogue.Phone.Stub] public void SetBackgroundManipulationHandler(object backgroundManipulationHandlerInspectable) { global::WinePogue.Phone.Stub.Missing("DrawingSurfaceBackgroundGrid.SetBackgroundManipulationHandler"); }
 }
 }
 namespace System.Windows.Controls {

@@ -38,6 +38,7 @@ namespace WinePogue.Phone
                 }
                 finally { lock (resolving) resolving.Remove(name.Name); }
             };
+            if (Environment.GetEnvironmentVariable("POGUE_PHONE_TRACE") == "1") Console.Error.WriteLine("phone: trace: process " + System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName);
             var manifest = new XmlDocument();
             manifest.Load(Path.Combine(dir, "AppManifest.xaml"));
             var root = manifest.DocumentElement;

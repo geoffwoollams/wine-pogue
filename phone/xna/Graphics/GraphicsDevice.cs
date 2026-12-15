@@ -421,6 +421,14 @@ namespace Microsoft.Xna.Framework.Graphics
             Textures.Dirty(); SamplerStates.Dirty();
         } }
 
+        /* native code drew with the device (a page's DrawingSurface): everything is set again before the next draw */
+        internal void ForgetState()
+        { lock (GraphicsDevice.Sync) {
+            stateDirty = shadersDirty = vertexBuffersDirty = texturesDirty = viewportDirty = scissorDirty = true;
+            Textures.Dirty(); SamplerStates.Dirty(); VertexTextures.Dirty(); VertexSamplerStates.Dirty();
+            SetRenderTargets(GetRenderTargets());
+        } }
+
         unsafe bool EnsureSwapChain()
         {
             if (swap != IntPtr.Zero) return true;
