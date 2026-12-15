@@ -249,7 +249,7 @@ namespace Microsoft.Xna.Framework.Graphics
                 PSSetConstantBuffers(Context, 0, 1, &cb);
                 shadersDirty = false;
             }
-            IASetInputLayout(Context, Layout(decl, Program));
+            IASetInputLayout(Context, !user && vertexBufferCount > 1 ? MultiStreamLayout(Program) : Layout(decl, Program));
             IntPtr d = defaultsBuffer;
             uint zero = 0;
             IASetVertexBuffers(Context, 15, 1, &d, &zero, &zero);
@@ -275,9 +275,36 @@ namespace Microsoft.Xna.Framework.Graphics
             }
         }
 
-        unsafe IntPtr Layout(VertexDeclaration decl, ShaderProgram program)
+        IntPtr Layout(VertexDeclaration decl, ShaderProgram program)
         {
             if (layouts.TryGetValue((decl, program), out var layout)) return layout;
+            layout = BuildLayout(new[] { decl }, program);
+            layouts[(decl, program)] = layout;
+            return layout;
+        }
+
+        // vertices from several buffers at once (SetVertexBuffers), each of its own declaration: Angry Birds Rio's
+        // engine keeps positions, colours and texture coordinates apart
+        readonly List<(VertexDeclaration[] decls, ShaderProgram program, IntPtr layout)> multiLayouts = new List<(VertexDeclaration[], ShaderProgram, IntPtr)>();
+        IntPtr MultiStreamLayout(ShaderProgram program)
+        {
+            foreach (var (decls, p, l) in multiLayouts)
+            {
+                if (p != program || decls.Length != vertexBufferCount) continue;
+                int i = 0;
+                while (i < decls.Length && decls[i] == vertexBuffers[i].VertexBuffer.VertexDeclaration) i++;
+                if (i == decls.Length) return l;
+            }
+            var key = new VertexDeclaration[vertexBufferCount];
+            for (int i = 0; i < key.Length; i++) key[i] = vertexBuffers[i].VertexBuffer.VertexDeclaration;
+            var layout = BuildLayout(key, program);
+            multiLayouts.Add((key, program, layout));
+            return layout;
+        }
+
+        unsafe IntPtr BuildLayout(VertexDeclaration[] decls, ShaderProgram program)
+        {
+            IntPtr layout;
             var elems = new List<D3D11_INPUT_ELEMENT_DESC>();
             var names = new List<IntPtr>();
             var have = new HashSet<(string, int)>();
@@ -287,12 +314,13 @@ namespace Microsoft.Xna.Framework.Graphics
                 names.Add(n);
                 elems.Add(new D3D11_INPUT_ELEMENT_DESC { SemanticName = n, SemanticIndex = (uint)index, Format = format, InputSlot = slot, AlignedByteOffset = offset });
             }
-            foreach (var e in decl.GetVertexElements())
-            {
-                string sem = VertexDeclaration.Semantic(e.VertexElementUsage);
-                if (!have.Add((sem, e.UsageIndex))) continue;
-                Add(sem, e.UsageIndex, VertexDeclaration.Format(e.VertexElementFormat), 0, (uint)e.Offset);
-            }
+            for (int slot = 0; slot < decls.Length; slot++)
+                foreach (var e in decls[slot].GetVertexElements())
+                {
+                    string sem = VertexDeclaration.Semantic(e.VertexElementUsage);
+                    if (!have.Add((sem, e.UsageIndex))) continue;
+                    Add(sem, e.UsageIndex, VertexDeclaration.Format(e.VertexElementFormat), (uint)slot, (uint)e.Offset);
+                }
             // a semantic the shader reads that the vertices lack: from the buffer of defaults (white colour, zeros)
             foreach (var (sem, idx) in program.Inputs)
                 if (!have.Contains((sem, idx)))
@@ -303,11 +331,10 @@ namespace Microsoft.Xna.Framework.Graphics
             {
                 IntPtr l;
                 int hr = CreateInputLayout(Device, p, (uint)arr.Length, code, (IntPtr)program.VsCode.Length, &l);
-                if (hr < 0) Log.Write($"CreateInputLayout failed: 0x{hr:x8} for {decl}");
+                if (hr < 0) Log.Write($"CreateInputLayout failed: 0x{hr:x8} for {string.Join<VertexDeclaration>(", ", decls)}");
                 layout = hr < 0 ? IntPtr.Zero : l;
             }
             foreach (var n in names) Marshal.FreeHGlobal(n);
-            layouts[(decl, program)] = layout;
             return layout;
         }
 

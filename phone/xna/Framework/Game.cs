@@ -19,7 +19,7 @@ namespace Microsoft.Xna.Framework
         IGraphicsDeviceManager graphicsManager;
         IGraphicsDeviceService graphicsService;
         ContentManager content;
-        bool initialized, exiting, suppressDraw, disposed, active = true;
+        bool initialized, exiting, suppressDraw, disposed, active, windowActive = true;
         int updatesSinceDraw;
 
         internal static Game Instance;
@@ -102,6 +102,7 @@ namespace Microsoft.Xna.Framework
             Initialize();
             initialized = true;
             BeginRun();
+            SetActive(windowActive);   // as XNA does: games wait for Activated (Angry Birds Rio only draws after it)
             gameTime.Set(TimeSpan.Zero, TimeSpan.Zero, false);
             Update(gameTime);
             clock.Start();
@@ -220,6 +221,8 @@ namespace Microsoft.Xna.Framework
 
         internal void SetActive(bool value)
         {
+            windowActive = value;
+            if (!initialized) return;   // raised once the game has started
             if (active == value) return;
             active = value;
             if (value) OnActivated(this, EventArgs.Empty); else OnDeactivated(this, EventArgs.Empty);

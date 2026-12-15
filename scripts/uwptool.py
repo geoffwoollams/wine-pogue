@@ -2769,8 +2769,33 @@ def xap_update_host(package_dir):
     if 'Executable="%s"' % XAP_HOST not in text:
         return
     ident = re.search(r'ProcessorArchitecture="([^"]+)"', text)
-    if xap_copy_host(package_dir, ident.group(1) if ident else "x64"):
+    arch = ident.group(1) if ident else "x64"
+    if arch == "x64" and xap_native_arm(package_dir) and arm_supported():
+        # set up before wine-pogue ran Windows CE ARM libraries (Angry Birds Rio): an ARM app now
+        path = manifest_path(package_dir)
+        with open(path, encoding="utf-8") as f:
+            raw = f.read()
+        with open(path + ".tmp", "w", encoding="utf-8") as out:
+            out.write(raw.replace('ProcessorArchitecture="x64"', 'ProcessorArchitecture="arm"', 1))
+        os.replace(path + ".tmp", path)
+        arch = "arm"
+        print("the app's native ARM code now runs: it is an ARM app", flush=True)
+    if xap_copy_host(package_dir, arch):
         print("the Windows Phone runtime's host was updated", flush=True)
+
+
+def xap_native_arm(package_dir):
+    """whether a managed .xap's folder has native ARM DLLs (Windows Phone 8 ARM or Windows CE ARM libraries)"""
+    for root, _, files in os.walk(package_dir):
+        for name in files:
+            if name.lower().endswith(".dll"):
+                try:
+                    with open(os.path.join(root, name), "rb") as f:
+                        if pe_machine(f.read(4096)) in (0x1c4, 0x1c2):
+                            return True
+                except OSError:
+                    pass
+    return False
 
 
 def xap_managed(d):
@@ -2916,8 +2941,9 @@ def xap_install(source, root):
         if not phone_host():
             sys.exit("%s is a Windows Phone %s %s app (.xap), and this Wine has no Windows Phone runtime "
                      "(share/wine/phone)" % (source, d["platform"], d["runtime"]))
-        # IL only, unless it brings native ARM DLLs (Unity's player, a game engine): then it is an ARM app
-        arm = any(n.lower().endswith(".dll") and pe_machine(z.read(n)[:4096]) == 0x1c4 for n in names)
+        # IL only, unless it brings native ARM DLLs (Unity's player, a game engine; a Windows Phone 7 game's Windows CE
+        # ARM library, machine THUMB, which coredll.dll loads): then it is an ARM app
+        arm = any(n.lower().endswith(".dll") and pe_machine(z.read(n)[:4096]) in (0x1c4, 0x1c2) for n in names)
         arch = "arm" if arm else "x64"
     else:
         exe = next((n for n in names if n.replace("\\", "/").lower() == d["exe"].replace("\\", "/").lower()), None)

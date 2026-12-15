@@ -75,6 +75,7 @@ ARM games fail about one start in five; start them again.
 |---|---|---|
 | ✅ | Angry Birds | Playable |
 | ✅ | Angry Birds Seasons | Playable |
+| ✅ | Angry Birds Rio | Playable (tested: the menus and the first level, slinging birds with the mouse); its engine is Windows CE ARM code |
 | ✅ | Cut the Rope | Playable |
 | ✅ | Temple Run | Playable |
 | ✅ | Subway Surfers | Playable |
@@ -91,7 +92,6 @@ ARM games fail about one start in five; start them again.
 | ⚠️ | MONOPOLY | A game starts; not played through yet |
 | ❌ | Angry Birds Go! | Needs its developer's servers, which are gone |
 | ⚠️ | AC Pirates | Story intro plays; sailing not reached yet |
-| ❌ | Angry Birds Rio | Needs Windows CE ARM code, which doesn't run yet |
 
 ## Windows 3.x and DOS games
 

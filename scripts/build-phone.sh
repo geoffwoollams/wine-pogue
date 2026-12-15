@@ -97,6 +97,8 @@ build_asm Microsoft.Xna.Framework 4.0.0.0 xna "-r:$OUT/System.Windows.dll" $XNA_
 build_asm System.Device 2.0.5.0 device "" System.Device
 build_asm Microsoft.Phone 8.0.0.0 phone "-r:$OUT/System.Windows.dll -r:$OUT/Microsoft.Xna.Framework.dll -r:$OUT/System.Device.dll" Microsoft.Phone
 build_asm Microsoft.Devices.Sensors 8.0.0.0 sensors "-r:$OUT/System.Windows.dll -r:$OUT/Microsoft.Xna.Framework.dll -r:$OUT/Microsoft.Phone.dll -r:$OUT/System.Device.dll" Microsoft.Devices.Sensors
+# Windows Phone 7's ComBridge, for apps with Windows CE native code (coredll.dll loads it)
+build_asm Microsoft.Phone.InteropServices 7.0.0.0 interop ""
 # XNA's other assemblies: their types live in Microsoft.Xna.Framework.dll, forwarded there
 dotnet "$PHONEAPI" types "$OUT/Microsoft.Xna.Framework.dll" | sort > "$OUT/have.types"
 for n in $XNA_ALL; do
