@@ -1698,7 +1698,7 @@ def info(package_dir):
     exe = re.search(r"<Application\b[^>]*\bExecutable=\"([^\"]+)\"", manifest)
     if not name or not exe:
         sys.exit("no package name or application executable in %s" % path)
-    print("%s\t%s" % (name.group(1), gdk_launch_target(package_dir, exe.group(1))))
+    print("%s\t%s" % (canonical_package_name(name.group(1)), gdk_launch_target(package_dir, exe.group(1))))
 
 
 def msil_note(package_dir):
@@ -1755,6 +1755,27 @@ def find_case_insensitive(root, relative):
             return None
         path = os.path.join(path, match)
     return path
+
+
+# Package names as their games' other packages and wine-pogue's own settings spell them: a GDK game's
+# MicrosoftGame.config may write its name in capitals (Minecraft's MICROSOFT.MINECRAFTUWP), which Windows doesn't tell
+# apart, but folders and settings files on Linux do.
+KNOWN_PACKAGE_NAMES = ("Microsoft.MinecraftUWP",)
+
+
+def canonical_package_name(name):
+    """name as wine-pogue spells the package (KNOWN_PACKAGE_NAMES, the apps' defaults and settings), else as given"""
+    if not name:
+        return name
+    known = list(KNOWN_PACKAGE_NAMES)
+    here = os.path.dirname(os.path.abspath(__file__))
+    for folder in (os.environ.get("WINE_UWP_APPS_DIR") or "", os.path.join(here, "apps"),
+                   os.path.join(here, "..", "apps")):
+        try:
+            known += [os.path.splitext(f)[0] for f in os.listdir(folder) if f.endswith((".defaults", ".conf"))]
+        except OSError:
+            pass
+    return next((k for k in known if k.lower() == name.lower()), name)
 
 
 def gdk_launch_target(package_dir, exe):
@@ -2320,7 +2341,7 @@ def app_details(package_dir):
     exe = re.search(r"<Application\b[^>]*\bExecutable=\"([^\"]+)\"", manifest)
     description = attr(visual, "Description")
     return {
-        "name": name,
+        "name": canonical_package_name(name),
         "version": version,
         "architecture": arch,
         "display_name": manifest_display_name(manifest, visual, package_dir),
@@ -2922,7 +2943,7 @@ def gdk_details(config):
     deps = [dict(re.findall(r'(\w+)="([^"]*)"', m)) for m in re.findall(r"<Dependency\b([^>]*)>", config)]
     known = re.findall(r'<KnownDependency\b[^>]*Name="([^"]*)"', config)
     protocols = re.findall(r'<Protocol\b[^>]*Name="([^"]*)"', config)
-    return {"name": ident.get("Name", ""), "publisher": ident.get("Publisher", "CN=Unknown"),
+    return {"name": canonical_package_name(ident.get("Name", "")), "publisher": ident.get("Publisher", "CN=Unknown"),
             "version": ident.get("Version", "1.0.0.0"), "title_id": text("TitleId"), "store_id": text("StoreId"),
             "display_name": visuals.get("DefaultDisplayName", ident.get("Name", "")),
             "publisher_display_name": visuals.get("PublisherDisplayName", ""),
@@ -3011,6 +3032,8 @@ def gdk_install(source, root):
         text = open(path, encoding="utf-8-sig", errors="replace").read()
         fixed = re.sub(r'(<Application\b[^>]*\bExecutable=")gamelaunchhelper\.exe"',
                        lambda m: m.group(1) + d["executable"].replace('"', "&quot;") + '"', text, flags=re.I)
+        # the package's name as wine-pogue spells it (MICROSOFT.MINECRAFTUWP: Microsoft.MinecraftUWP)
+        fixed = re.sub(r'(<Identity\b[^>]*\bName=")([^"]*)"', lambda m: m.group(1) + d["name"] + '"', fixed, count=1)
         if fixed != text:
             with open(path, "w", encoding="utf-8") as f:
                 f.write(fixed)
