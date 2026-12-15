@@ -114,8 +114,8 @@ for n in $XNA_ALL; do
     compile "$OUT/$n.dll" "$n" 4.0.0.0 -target:library -r:"$OUT/Microsoft.Xna.Framework.dll" "$src" > "$OUT/$n.log" 2>&1 \
         || { cat "$OUT/$n.log" >&2; die "could not compile $n.dll"; }
 done
-info "Compiling the app host"
-compile "$OUT/WinePogue.XapHost.exe" "" "" -target:exe $(for a in System.Windows Microsoft.Xna.Framework Microsoft.Phone; do echo "-r:$OUT/$a.dll"; done) \
+info "Compiling the app host (a windowed program: a console one would open a console window beside the game)"
+compile "$OUT/WinePogue.XapHost.exe" "" "" -target:winexe $(for a in System.Windows Microsoft.Xna.Framework Microsoft.Phone; do echo "-r:$OUT/$a.dll"; done) \
     $(find "$P/host" -name '*.cs' | sort) > "$OUT/host.log" 2>&1 || { grep error "$OUT/host.log" >&2; die "could not compile the host"; }
 dotnet "$CLR/winrefs-tool/winrefs.dll" --windows "$OUT/WinePogue.XapHost.exe" >/dev/null
 # the game runs on the main thread, whose stack is the exe's: 1 MB, as on the phone, overflows in games that recurse

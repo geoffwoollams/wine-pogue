@@ -19,7 +19,7 @@ NAME="$1" SECS="${2:-}"
 
 RUNNER="$BUILD/runner/wine-dev"
 stale() {   # the staged runner is missing or older than the build, the helper or the apps' defaults
-    [ -x "$RUNNER/bin/wine" ] || return 0
+    [ -x "$RUNNER/bin/wine" ] && [ -f "$RUNNER/.staged" ] || return 0   # (staged elsewhere, by Pogue: no mark)
     [ -n "$(find "$WINE_ROOT" "$REPO/scripts/uwptool.py" "$REPO/apps" -newer "$RUNNER/.staged" -print -quit 2>/dev/null)" ]
 }
 if stale; then

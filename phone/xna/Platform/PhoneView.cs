@@ -118,6 +118,7 @@ namespace Microsoft.Xna.Framework
             var pos = new Vector2((float)p.Position.X * Scale, (float)p.Position.Y * Scale);
             bool mouse = p.PointerDevice?.PointerDeviceType == Windows.Devices.Input.PointerDeviceType.Mouse;
             var bb = Graphics.GraphicsDevice.WindowToBackBuffer(pos);
+            if (state != TouchLocationState.Moved) Log.Trace($"pointer {p.PointerId} {state} at {pos} -> {bb} (mouse {mouse}, left {p.Properties.IsLeftButtonPressed})");
             if (mouse)
             {
                 Mouse.Set((int)pos.X, (int)pos.Y, p.Properties.IsLeftButtonPressed, p.Properties.IsRightButtonPressed, p.Properties.IsMiddleButtonPressed);
