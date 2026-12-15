@@ -18,7 +18,7 @@ ROWS = [
     ("WinRT APIs", "partial", "yes"),
     ("Live tiles", "no", "yes"),
     ("ARM apps on x86 PCs", "no", "yes"),
-    ("Windows Phone 8.0", "no", "yes"),
+    ("Windows Phone 7 / 8.0", "no", "yes"),
     ("Phone 8.1 / 10 Mobile", "no", "yes"),
     ("Silverlight (phone)", "no", "yes"),
     ("XNA (phone)", "no", "yes"),
