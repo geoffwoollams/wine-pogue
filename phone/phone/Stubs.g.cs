@@ -352,13 +352,11 @@ public enum LongListSelectorLayoutMode : int {
 }
 namespace Microsoft.Phone.Controls {
 public partial class NavigatingEventArgs : global::System.ComponentModel.CancelEventArgs {
-    [global::WinePogue.Phone.Stub] public global::System.Uri Uri { get { global::WinePogue.Phone.Stub.Missing("NavigatingEventArgs.Uri"); return default; } }
     [global::WinePogue.Phone.Stub] public NavigatingEventArgs() { global::WinePogue.Phone.Stub.Missing("NavigatingEventArgs..ctor"); }
 }
 }
 namespace Microsoft.Phone.Controls {
 public partial class NotifyEventArgs : global::System.EventArgs {
-    [global::WinePogue.Phone.Stub] public string Value { get { global::WinePogue.Phone.Stub.Missing("NotifyEventArgs.Value"); return default; } }
     [global::WinePogue.Phone.Stub] public NotifyEventArgs() { global::WinePogue.Phone.Stub.Missing("NotifyEventArgs..ctor"); }
 }
 }
@@ -618,20 +616,6 @@ public sealed partial class WebBrowser : global::Microsoft.Phone.Controls.WebBro
     [global::WinePogue.Phone.Stub] public event global::System.Windows.Navigation.LoadCompletedEventHandler LoadCompleted { add { global::WinePogue.Phone.Events.Add(this, "LoadCompleted", value); } remove { global::WinePogue.Phone.Events.Remove(this, "LoadCompleted", value); } }
     [global::WinePogue.Phone.Stub] public event global::System.Windows.Navigation.NavigationFailedEventHandler NavigationFailed { add { global::WinePogue.Phone.Events.Add(this, "NavigationFailed", value); } remove { global::WinePogue.Phone.Events.Remove(this, "NavigationFailed", value); } }
     [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::Microsoft.Phone.Controls.NotifyEventArgs> ScriptNotify { add { global::WinePogue.Phone.Events.Add(this, "ScriptNotify", value); } remove { global::WinePogue.Phone.Events.Remove(this, "ScriptNotify", value); } }
-    [global::WinePogue.Phone.Stub] public WebBrowser() { global::WinePogue.Phone.Stub.Missing("WebBrowser..ctor"); }
-    [global::WinePogue.Phone.Stub] public override void OnApplyTemplate() { global::WinePogue.Phone.Stub.Missing("WebBrowser.OnApplyTemplate"); }
-    [global::WinePogue.Phone.Stub] void global::System.ComponentModel.ISupportInitialize.BeginInit() { global::WinePogue.Phone.Stub.Missing("WebBrowser.System.ComponentModel.ISupportInitialize.BeginInit"); }
-    [global::WinePogue.Phone.Stub] void global::System.ComponentModel.ISupportInitialize.EndInit() { global::WinePogue.Phone.Stub.Missing("WebBrowser.System.ComponentModel.ISupportInitialize.EndInit"); }
-    [global::WinePogue.Phone.Stub] public void Navigate(global::System.Uri uri) { global::WinePogue.Phone.Stub.Missing("WebBrowser.Navigate"); }
-    [global::WinePogue.Phone.Stub] public void Navigate(global::System.Uri uri, byte[] postData, string additionalHeaders) { global::WinePogue.Phone.Stub.Missing("WebBrowser.Navigate"); }
-    [global::WinePogue.Phone.Stub] public void NavigateToString(string html) { global::WinePogue.Phone.Stub.Missing("WebBrowser.NavigateToString"); }
-    [global::WinePogue.Phone.Stub] public void GoBack() { global::WinePogue.Phone.Stub.Missing("WebBrowser.GoBack"); }
-    [global::WinePogue.Phone.Stub] public void GoForward() { global::WinePogue.Phone.Stub.Missing("WebBrowser.GoForward"); }
-    [global::WinePogue.Phone.Stub] public object InvokeScript(string scriptName, params string[] args) { global::WinePogue.Phone.Stub.Missing("WebBrowser.InvokeScript"); return default; }
-    [global::WinePogue.Phone.Stub] public object InvokeScript(string scriptName) { global::WinePogue.Phone.Stub.Missing("WebBrowser.InvokeScript"); return default; }
-    [global::WinePogue.Phone.Stub] public string SaveToString() { global::WinePogue.Phone.Stub.Missing("WebBrowser.SaveToString"); return default; }
-    [global::WinePogue.Phone.Stub] protected override void OnGotFocus(global::System.Windows.RoutedEventArgs e) { global::WinePogue.Phone.Stub.Missing("WebBrowser.OnGotFocus"); }
-    [global::WinePogue.Phone.Stub] protected override void OnLostFocus(global::System.Windows.RoutedEventArgs e) { global::WinePogue.Phone.Stub.Missing("WebBrowser.OnLostFocus"); }
 }
 }
 namespace Microsoft.Phone.Controls {
