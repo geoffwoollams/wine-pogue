@@ -108,8 +108,10 @@ namespace Microsoft.Xna.Framework
         internal static RenderTarget2D Draw(GraphicsDevice device)
         {
             if (!Connect(device)) return null;
-            // until the content says what it wants: the page's own size (a landscape page offers a landscape surface)
-            int w = wantW > 0 ? wantW : (int)Layout.Screen.Width, h = wantH > 0 ? wantH : (int)Layout.Screen.Height;
+            // until the content says what it wants: the phone's own portrait screen, whatever the page's orientation, as
+            // on the phone (a game that doesn't ask, Assassin's Creed Pirates, draws for it and turns its picture itself)
+            int w = wantW > 0 ? wantW : (int)Math.Min(Layout.Screen.Width, Layout.Screen.Height);
+            int h = wantH > 0 ? wantH : (int)Math.Max(Layout.Screen.Width, Layout.Screen.Height);
             if (layer == null || layer.IsDisposed || layer.Width != w || layer.Height != h)
             {
                 layer?.Dispose();
@@ -139,8 +141,9 @@ namespace Microsoft.Xna.Framework
         }
 
         /* the layer (portrait, the phone's own) onto the page: a landscape page is the phone held with its top to the left */
-        /* the content is turned when it is portrait (the phone's own way up) on a landscape page */
-        static bool Turned => WinePogue.Phone.Screen.Landscape && (layer == null || layer.Height > layer.Width);
+        /* always, whatever the layer's shape: the content draws for the phone's portrait panel, turning its picture
+         * itself, even when it asks for a landscape-shaped surface (Assassin's Creed Pirates asks for 800x480) */
+        static bool Turned => WinePogue.Phone.Screen.Landscape;
         internal static System.Windows.Rect PageRect => Turned || !WinePogue.Phone.Screen.Landscape
             ? new System.Windows.Rect(0, 0, Math.Min(Layout.Screen.Width, Layout.Screen.Height), Math.Max(Layout.Screen.Width, Layout.Screen.Height))
             : new System.Windows.Rect(0, 0, Math.Max(Layout.Screen.Width, Layout.Screen.Height), Math.Min(Layout.Screen.Width, Layout.Screen.Height));

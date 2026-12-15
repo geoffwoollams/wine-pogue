@@ -90,7 +90,7 @@ ARM games fail about one start in five; start them again.
 | ⚠️ | Assassin's Creed, Descent, Earthworm Jim | The first level plays; not tested further |
 | ⚠️ | MONOPOLY | A game starts; not played through yet |
 | ❌ | Angry Birds Go! | Needs its developer's servers, which are gone |
-| ❌ | AC Pirates | Black screen |
+| ⚠️ | AC Pirates | Story intro plays; sailing not reached yet |
 | ❌ | Angry Birds Rio | Needs Windows CE ARM code, which doesn't run yet |
 
 ## Windows 3.x and DOS games
