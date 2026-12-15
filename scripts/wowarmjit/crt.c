@@ -47,37 +47,110 @@ static void *process_heap( void )
     return h;
 }
 
+/* Small blocks come from size classes (16 bytes apart, up to 2 KB) with a free list each, carved from 64 KB chunks
+ * of the heap and kept for reuse; the heap itself serves only big blocks. The JIT allocates and frees huge numbers
+ * of small objects while it compiles, and an unserialized Wine heap has no low-fragmentation front end: every
+ * allocation searched long free lists (a tenth of an ARM game's time, half of its loading thread's). Each block
+ * has a 16-byte header with its size class (0: a heap block). */
+#define SMALL_STEP 16
+#define SMALL_MAX 2048
+#define SMALL_CLASSES (SMALL_MAX / SMALL_STEP)
+#define CHUNK_SIZE 65536
+#define HEADER 16
+static void *free_lists[SMALL_CLASSES + 1];
+static char *chunk_pos, *chunk_end;
+
+static void *alloc_locked( size_t size )
+{
+    size_t cls = size ? (size + SMALL_STEP - 1) / SMALL_STEP : 1;
+    char *block;
+
+    if (cls > SMALL_CLASSES)
+    {
+        if (!(block = RtlAllocateHeap( process_heap(), 0, size + HEADER ))) return NULL;
+        *(size_t *)block = 0;
+        return block + HEADER;
+    }
+    if ((block = free_lists[cls]))
+    {
+        free_lists[cls] = *(void **)(block + HEADER);
+        return block + HEADER;
+    }
+    if (chunk_end - chunk_pos < (ptrdiff_t)(cls * SMALL_STEP + HEADER))
+    {
+        if (!(chunk_pos = RtlAllocateHeap( process_heap(), 0, CHUNK_SIZE ))) { chunk_end = NULL; return NULL; }
+        chunk_end = chunk_pos + CHUNK_SIZE;
+    }
+    block = chunk_pos;
+    chunk_pos += cls * SMALL_STEP + HEADER;
+    *(size_t *)block = cls;
+    return block + HEADER;
+}
+
+static void free_locked( void *ptr )
+{
+    char *block = (char *)ptr - HEADER;
+    size_t cls = *(size_t *)block;
+
+    if (!cls) { RtlFreeHeap( process_heap(), 0, block ); return; }
+    *(void **)ptr = free_lists[cls];
+    free_lists[cls] = block;
+}
+
+static size_t block_size( void *ptr )
+{
+    char *block = (char *)ptr - HEADER;
+    size_t cls = *(size_t *)block;
+    return cls ? cls * SMALL_STEP : (size_t)-1;   /* a heap block: unknown here, never reused in place */
+}
+
 void *malloc( size_t size )
 {
     void *p;
     lock_heap();
-    p = RtlAllocateHeap( process_heap(), 0, size ? size : 1 );
+    p = alloc_locked( size );
     unlock_heap();
     return p;
 }
 void *calloc( size_t n, size_t size )
 {
     void *p;
-    lock_heap();
-    p = RtlAllocateHeap( process_heap(), 8 /* zero */, n * size ? n * size : 1 );
-    unlock_heap();
+    if (size && n > (size_t)-1 / size) return NULL;
+    if ((p = malloc( n * size ))) memset( p, 0, n * size );
     return p;
 }
 void free( void *ptr )
 {
     if (!ptr) return;
     lock_heap();
-    RtlFreeHeap( process_heap(), 0, ptr );
+    free_locked( ptr );
     unlock_heap();
 }
 void *realloc( void *ptr, size_t size )
 {
+    char *block;
     void *p;
+    size_t old;
     if (!ptr) return malloc( size );
     if (!size) { free( ptr ); return NULL; }
-    lock_heap();
-    p = RtlReAllocateHeap( process_heap(), 0, ptr, size );
-    unlock_heap();
+    old = block_size( ptr );
+    if (old != (size_t)-1 && size <= old) return ptr;
+    block = (char *)ptr - HEADER;
+    if (old == (size_t)-1 && size > SMALL_MAX)
+    {
+        lock_heap();
+        p = RtlReAllocateHeap( process_heap(), 0, block, size + HEADER );
+        unlock_heap();
+        return p ? (char *)p + HEADER : NULL;
+    }
+    if (!(p = malloc( size ))) return NULL;
+    if (old == (size_t)-1)
+    {
+        /* a heap block shrinking into a small one: copy what fits */
+        memcpy( p, ptr, size );
+    }
+    else memcpy( p, ptr, old < size ? old : size );
+    free( ptr );
     return p;
 }
 
