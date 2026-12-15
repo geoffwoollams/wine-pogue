@@ -666,7 +666,27 @@ def http_range(url, start, end):
     with urllib.request.urlopen(req, timeout=60) as f:
         if f.status != 206:
             raise OSError("the server doesn't support range requests")
-        return f.read(), int(f.headers["Content-Range"].rsplit("/", 1)[1])
+        total = int(f.headers["Content-Range"].rsplit("/", 1)[1])
+        out = io.BytesIO()
+        copy_reporting(f, out, end - start + 1)
+        return out.getvalue(), total
+
+
+# called with (bytes done, bytes expected) as a download goes, when set (fetch-frameworks' progress)
+download_progress = None
+
+
+def copy_reporting(src, dst, size):
+    """copy src to dst in pieces, telling download_progress how far it is"""
+    done = 0
+    while True:
+        chunk = src.read(256 * 1024)
+        if not chunk:
+            return
+        dst.write(chunk)
+        done += len(chunk)
+        if download_progress and size:
+            download_progress(done, size)
 
 
 def fetch_zip_member(url, member, out):
@@ -716,7 +736,7 @@ def fetch_source(url, member, out):
     else:
         req = urllib.request.Request(url, headers={"User-Agent": "wine-pogue"})
         with urllib.request.urlopen(req, timeout=60) as f, open(out, "wb") as o:
-            shutil.copyfileobj(f, o)
+            copy_reporting(f, o, int(f.headers.get("Content-Length") or 0))
 
 
 def download_framework(name, store, arch="x64"):
@@ -1129,44 +1149,70 @@ def stored_version(store, name, arch):
 
 def fetch_frameworks(store):
     """every framework Microsoft publishes that the store lacks, the .NET Core runtime and WinRT metadata
-    (CLR_DOWNLOADS) and OpenH264 (CODEC_DOWNLOADS), so apps set up later need no download; True if all are there"""
-    ok = True
+    (CLR_DOWNLOADS) and OpenH264 (CODEC_DOWNLOADS), so apps set up later need no download; True if all are there.
+    Prints a "==> " step for each download ("n of N") and the whole run's progress as "  42.0%" lines, which Pogue
+    shows as its progress bar"""
+    global download_progress
+    work = []   # (label, kind, name, arch, version wanted)
     for name in sorted(framework_names()):
         for arch in ("x64", "x86", "arm"):
             offers = framework_offers(name, arch)
-            if not offers:
-                continue
-            version = offers[0][0]
+            if offers:
+                work.append(("%s (%s)" % (name, arch), "framework", name, arch, offers[0][0]))
+    for key in sorted(CLR_DOWNLOADS):
+        name, arch = key.split("/")
+        work.append(("%s (%s)" % ({"WinMetadata": "Windows Runtime metadata"}.get(name, ".NET runtime " + name), arch),
+                     "clr", key, arch, None))
+    for name in sorted(CODEC_DOWNLOADS):
+        work.append(("OpenH264 (%s)" % name, "codec", name, "x64", None))
+    ok = True
+    total = len(work)
+    shown = [-1]
+
+    def report(i, part):
+        pct = int((i + part) * 1000 / total)   # tenths of a percent: not more lines than the bar can show
+        if pct != shown[0]:
+            shown[0] = pct
+            print("  %.1f%%" % (pct / 10), flush=True)
+
+    for i, (label, kind, name, arch, version) in enumerate(work):
+        if kind == "framework":
             have = stored_version(store, name, arch)
             if have and version_key(have) >= version_key(version):
                 print("HAVE\t%s\t%s\t%s" % (name, arch, have), flush=True)
+                report(i + 1, 0)
                 continue
+        cached = []
+        if kind == "clr":
+            cached = [v for v, sha, _ in clr_offers(name)
+                      if os.path.exists(os.path.join(store, "clr", "%s-%s.nupkg" % (name.replace("/", "-"), v)))]
+        elif kind == "codec":
             try:
+                with open(os.path.join(store, "codecs", name + ".sha256")) as f:
+                    cached = f.read().split()[1:]
+            except (OSError, IndexError):
+                pass
+        if not cached:   # a check of what is there already needs no step of its own
+            print("==> Downloading %s, %d of %d" % (label, i + 1, total), flush=True)
+            report(i, 0)
+        download_progress = lambda done, size, i=i: report(i, min(done / size, 1.0))
+        try:
+            if kind == "framework":
                 print("DOWNLOADED\t%s\t%s\t%s" % (name, arch, download_framework(name, store, arch)), flush=True)
-            except Exception as e:
-                print("FAILED\t%s\t%s\t%s" % (name, arch, e), flush=True)
-                ok = False
-    # the .NET Core runtime and the WinRT metadata, which .NET apps not compiled to native code need (install-clr puts
-    # them into a prefix from here)
-    for key in sorted(CLR_DOWNLOADS):
-        name, arch = key.split("/")
-        name = "clr/" + name
-        cached = [v for v, sha, _ in clr_offers(key)
-                  if os.path.exists(os.path.join(store, "clr", "%s-%s.nupkg" % (key.replace("/", "-"), v)))]
-        try:
-            version, _ = fetch_clr(key, store)
-            print("%s\t%s\t%s\t%s" % ("HAVE" if version in cached else "DOWNLOADED", name, arch, version), flush=True)
+            elif kind == "clr":
+                version, _ = fetch_clr(name, store)
+                print("%s\tclr/%s\t%s\t%s" % ("HAVE" if version in cached else "DOWNLOADED", name.split("/")[0], arch,
+                                               version), flush=True)
+            else:
+                version, _, downloaded = fetch_codec(name, store)
+                print("%s\tcodec/%s\tx64\t%s" % ("DOWNLOADED" if downloaded else "HAVE", name, version), flush=True)
         except Exception as e:
-            print("FAILED\t%s\t%s\t%s" % (name, arch, e), flush=True)
+            print("FAILED\t%s\t%s\t%s" % (name if kind == "framework" else "%s/%s" % (kind, name.split("/")[0]), arch, e),
+                  flush=True)
             ok = False
-    # OpenH264, for recording video on computers without a GPU encoder (winedmo prefers the GPU's and the system's)
-    for name in sorted(CODEC_DOWNLOADS):
-        try:
-            version, _, downloaded = fetch_codec(name, store)
-            print("%s\tcodec/%s\tx64\t%s" % ("DOWNLOADED" if downloaded else "HAVE", name, version), flush=True)
-        except Exception as e:
-            print("FAILED\tcodec/%s\tx64\t%s" % (name, e), flush=True)
-            ok = False
+        finally:
+            download_progress = None
+        report(i + 1, 0)
     return ok
 
 
