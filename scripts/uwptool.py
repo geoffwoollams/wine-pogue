@@ -1303,6 +1303,7 @@ def runner_prepare(package_dir, store, drive_c):
     if xap_add_dependencies(package_dir):
         print("the Windows Phone package now depends on Microsoft.VCLibs.110.00 (Visual C++ 2012's runtime)",
               flush=True)
+    xap_update_host(package_dir)
     name = (manifest_identity(read_manifest(manifest_path(package_dir))) or ("",))[0]
     if any(not folder for _, _, folder in matched_frameworks(package_dir, store)):
         redist = os.path.join(package_dir, "redist")
@@ -2713,6 +2714,68 @@ XAP_DEPENDENCIES = """  <Dependencies>
 """
 
 
+# Silverlight and XNA apps (managed .xap) run on wine-pogue's Windows Phone runtime (share/wine/phone, on the .NET Core
+# runtime installed for IL-only apps): its host program is copied into the package and started as the app's own.
+XAP_HOST = "WinePogue.XapHost.exe"
+XAP_HOST_ENTRY = "WinePogue.Phone.XapHost"
+
+
+def phone_host():
+    """WinePogue.XapHost.exe of this Wine's phone runtime (share/wine/phone), looked for as arm_supported looks, or
+    None"""
+    here = os.path.dirname(os.path.abspath(__file__))
+    for root in (os.environ.get("UWP_WINE_ROOT", ""), os.path.join(here, "..", ".."),
+                 os.path.join(here, "..", "build", "wine-root", "usr", "local", "share")):
+        if root:
+            for path in (os.path.join(root, "wine", "phone", XAP_HOST), os.path.join(root, "share", "wine", "phone", XAP_HOST)):
+                if os.path.isfile(path):
+                    return os.path.normpath(path)
+    return None
+
+
+def pe_machine(head):
+    """The machine of a PE file's first bytes (0x1c4 ARM, 0x14c x86, 0x8664 x64), 0 when it isn't one"""
+    try:
+        o = struct.unpack_from("<I", head, 0x3c)[0]
+        return struct.unpack_from("<H", head, o + 4)[0] if head[o:o + 4] == b"PE\0\0" else 0
+    except struct.error:
+        return 0
+
+
+def xap_copy_host(package_dir, arch):
+    """Puts this Wine's phone host into a package made from a managed .xap, marked ARM when the app has native ARM
+    DLLs (Unity's player, ...: the ARM .NET runtime runs it then). True if it was added or changed."""
+    host = phone_host()
+    if not host:
+        return False
+    data = bytearray(open(host, "rb").read())
+    if arch == "arm":
+        struct.pack_into("<H", data, struct.unpack_from("<I", data, 0x3c)[0] + 4, 0x1c4)
+    target = os.path.join(package_dir, XAP_HOST)
+    if os.path.isfile(target) and open(target, "rb").read() == data:
+        return False
+    with open(target + ".tmp", "wb") as out:
+        out.write(data)
+    os.replace(target + ".tmp", target)
+    return True
+
+
+def xap_update_host(package_dir):
+    """A package made from a managed .xap gets this Wine's phone host again (it may have changed with wine-pogue)"""
+    if not os.path.isfile(os.path.join(package_dir, XAP_MARKER)):
+        return
+    text = read_manifest(manifest_path(package_dir)) or ""
+    if 'Executable="%s"' % XAP_HOST not in text:
+        return
+    ident = re.search(r'ProcessorArchitecture="([^"]+)"', text)
+    if xap_copy_host(package_dir, ident.group(1) if ident else "x64"):
+        print("the Windows Phone runtime's host was updated", flush=True)
+
+
+def xap_managed(d):
+    return d["runtime"] != "Modern Native"
+
+
 def xap_manifest_name(names):
     for n in names:
         if n.replace("\\", "/").lower() == "wmappmanifest.xml":
@@ -2814,8 +2877,10 @@ def xap_appx_manifest(d, arch):
 %(ext)s%(deps)s</Package>
 """ % dict(platform=esc(d["platform"]), runtime=esc(d["runtime"]), name=esc(d["name"]), publisher=esc(d["publisher"]),
            version=d["version"], arch=arch, product=esc(d["product"]), title=esc(d["title"]), icon=icon,
-           exe=esc(d["exe"]), entry=esc(os.path.splitext(d["exe"])[0] + ".App"),
-           ext=("  <Extensions>\n%s  </Extensions>\n" % servers) if servers else "", deps=XAP_DEPENDENCIES)
+           exe=XAP_HOST if xap_managed(d) else esc(d["exe"]),
+           entry=XAP_HOST_ENTRY if xap_managed(d) else esc(os.path.splitext(d["exe"])[0] + ".App"),
+           ext=("  <Extensions>\n%s  </Extensions>\n" % servers) if servers else "",
+           deps="" if xap_managed(d) else XAP_DEPENDENCIES)
 
 
 def xap_add_dependencies(package_dir):
@@ -2827,7 +2892,7 @@ def xap_add_dependencies(package_dir):
         return False
     with open(path, encoding="utf-8", errors="replace") as f:
         text = f.read()
-    if "Microsoft.VCLibs.110.00" in strip_comments(text) or "</Package>" not in text:
+    if "Microsoft.VCLibs.110.00" in strip_comments(text) or "</Package>" not in text or XAP_HOST in text:
         return False
     text = text.replace("</Package>", XAP_DEPENDENCIES + "</Package>", 1)
     path = os.path.realpath(path)
@@ -2846,15 +2911,18 @@ def xap_install(source, root):
     names = z.namelist()
     manifest = z.read(xap_manifest_name(names)).decode("utf-8-sig", "replace")
     d = xap_details(manifest, os.path.splitext(os.path.basename(os.path.normpath(source)))[0])
-    if d["runtime"] != "Modern Native":
-        sys.exit("%s is a Windows Phone %s %s app (.xap): those don't run here yet; only native ones (Windows Phone "
-                 "8.0 games written in C++) do" % (source, d["platform"], d["runtime"]))
-    exe = next((n for n in names if n.replace("\\", "/").lower() == d["exe"].replace("\\", "/").lower()), None)
-    if not exe:
-        sys.exit("%s names %s, which isn't in the package" % (source, d["exe"]))
-    head = z.read(exe)[:4096]
-    machine = struct.unpack_from("<H", head, struct.unpack_from("<I", head, 0x3c)[0] + 4)[0]
-    arch = {0x1c4: "arm", 0x14c: "x86", 0x8664: "x64"}.get(machine, "arm")
+    if xap_managed(d):
+        if not phone_host():
+            sys.exit("%s is a Windows Phone %s %s app (.xap), and this Wine has no Windows Phone runtime "
+                     "(share/wine/phone)" % (source, d["platform"], d["runtime"]))
+        # IL only, unless it brings native ARM DLLs (Unity's player, a game engine): then it is an ARM app
+        arm = any(n.lower().endswith(".dll") and pe_machine(z.read(n)[:4096]) == 0x1c4 for n in names)
+        arch = "arm" if arm else "x64"
+    else:
+        exe = next((n for n in names if n.replace("\\", "/").lower() == d["exe"].replace("\\", "/").lower()), None)
+        if not exe:
+            sys.exit("%s names %s, which isn't in the package" % (source, d["exe"]))
+        arch = {0x1c4: "arm", 0x14c: "x86", 0x8664: "x64"}.get(pe_machine(z.read(exe)[:4096]), "arm")
     if arch == "arm" and not arm_supported():
         sys.exit(arm_only_message(source, {"arm"}, '<mp:PhoneIdentity/>'))
     dest = os.path.join(root, d["name"])
@@ -2868,6 +2936,8 @@ def xap_install(source, root):
             if open(old, encoding="utf-8", errors="replace").read() != manifest:
                 with open(old, "w", encoding="utf-8") as f:
                     f.write(manifest)
+            if xap_managed(d):
+                xap_copy_host(dest, arch)
             print(dest)
             return
     print("Unpacking Windows Phone %s package %s %s into %s" % (d["platform"], d["name"], d["version"], dest),
@@ -2895,6 +2965,8 @@ def xap_install(source, root):
         f.write(xap_appx_manifest(d, arch))
     with open(os.path.join(tmp, XAP_MARKER), "w") as f:
         f.write("This package was made by wine-pogue from a Windows Phone .xap.\n")
+    if xap_managed(d):
+        xap_copy_host(tmp, arch)
     shutil.rmtree(dest, ignore_errors=True)
     os.makedirs(root, exist_ok=True)
     os.replace(tmp, dest)

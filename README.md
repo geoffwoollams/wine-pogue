@@ -120,7 +120,7 @@ See [Windows 10 Mobile apps](#windows-10-mobile-apps).
 
 ### Windows Phone 7 and 8.0 apps (`.xap`)
 
-A `.xap` (or its unpacked folder) installs like any package in Pogue, or starts from its unpacked folder with a runner: wine-pogue writes it an `AppxManifest.xml` from its `WMAppManifest.xml`, depending on `Microsoft.VCLibs.110.00` for Visual C++ 2012's runtime (on the phone it came with the system; a game installed by an older wine-pogue gets the dependency at its next start). Only native Windows Phone 8.0 games (written in C++, run by the ARM JIT) get as far as starting; Silverlight and XNA apps (C#) are refused at install for now, as their runtime isn't written yet.
+A `.xap` (or its unpacked folder) installs like any package in Pogue, or starts from its unpacked folder with a runner: wine-pogue writes it an `AppxManifest.xml` from its `WMAppManifest.xml`. Native Windows Phone 8.0 games (written in C++, run by the ARM JIT) depend on `Microsoft.VCLibs.110.00` for Visual C++ 2012's runtime (on the phone it came with the system; a game installed by an older wine-pogue gets the dependency at its next start). Silverlight and XNA apps (C#) run on wine-pogue's own Windows Phone runtime (`share/wine/phone`, on the .NET Core runtime), whose host program is put in the app's folder at install; one with native ARM libraries (a Unity game, for example) runs as an ARM app through the ARM JIT. About one start in five of an ARM one fails while .NET starts up; start it again.
 
 | Status | App | Notes |
 |---|---|---|
@@ -130,8 +130,13 @@ A `.xap` (or its unpacked folder) installs like any package in Pogue, or starts 
 | ⚠️ | Angry Birds Star Wars II (Windows Phone 8.0, native ARM) | Starts the right way up in landscape; menus, the episode map and the first level's comic and level work with the mouse (tested offline: it asks to go online for free characters); shooting not tested yet. Its Telepods scanner uses the computer's camera (it opens and gets the webcam's picture; not tried with a real Telepods toy). |
 | ❌ | Angry Birds Go! (Windows Phone 8.0, native ARM) | Starts the right way up in landscape and signs in to Rovio's account server, then stays at "Installing Update" (offline it stops at "Download Failed"). The game's own servers, run by its developer Exient, are gone, so it may never get further. |
 | ⚠️ | Halo: Spartan Strike (Windows Phone 8.0, native ARM) | Plays with a touch screen: menus, briefing and missions, signed in to the fake Xbox Live, and it keeps its save. Its on-screen sticks need two fingers, so a mouse alone can open the menus but not play (tested with simulated touches, not a real touch screen yet); its Halo Waypoint online services are not answered. |
-| ❌ | AC Pirates, Bad Piggies, Cut the Rope, Cut the Rope: Experiments, Hitman GO, Mini Motor Racing, Subway Surfers, Temple Run (Windows Phone 8.0 Silverlight) | Not supported yet: Silverlight apps can't be installed. |
-| ❌ | Angry Birds Rio, Asphalt 5, Assassin's Creed, Descent, Earthworm Jim, MONOPOLY, PAC-MAN, Plants vs. Zombies (Windows Phone 7 XNA) | Not supported yet: XNA apps can't be installed. |
+| ⚠️ | Cut the Rope, Cut the Rope: Experiments (Windows Phone 7 Silverlight) | Reach their menus; levels not tested yet. |
+| ✅ | Temple Run (Windows Phone 8.0 Silverlight, ARM) | Plays: tap Play, then swipe with the mouse to steer (tested offline: runs scoring over 1000). |
+| ✅ | Subway Surfers (Windows Phone 8.0 Silverlight, Unity, ARM) | Plays: after loading it waits for a tap, then a run starts (tested offline). |
+| ⚠️ | Bad Piggies, Hitman GO, Mini Motor Racing (Windows Phone 8.0 Silverlight, ARM) | Reach their menus in landscape the right way up; Mini Motor Racing's menus and Quick Race work with the mouse. Their levels and races were not tested yet. |
+| ❌ | AC Pirates (Windows Phone 8.0 Silverlight, ARM) | Starts, but the screen stays black: its intro video shows empty pictures. |
+| ⚠️ | Asphalt 5, Assassin's Creed, Descent, Earthworm Jim, MONOPOLY, PAC-MAN, Plants vs. Zombies (Windows Phone 7 XNA) | Reach their menus; playing them was not tested yet. |
+| ❌ | Angry Birds Rio (Windows Phone 7 XNA) | Not supported: it needs old Windows CE ARM code that doesn't run here. |
 
 ### Windows 3.x and DOS games
 
@@ -404,7 +409,7 @@ Packages whose only device family is `Windows.Mobile` install and run when they 
 - pinching: phone apps zoom with two fingers, so a turn of the mouse wheel that the app has no use for (nothing in it scrolls or reads the wheel) puts two fingers on the screen around the pointer, spreading them as it turns up (zoom in) and bringing them together as it turns down (zoom out); a controller's right trigger spreads them and its left trigger brings them together, around the middle of the window (the right trigger stays the camera button for an app using it). They are real touch input, which every kind of app sees (`WINE_WHEEL_PINCH=0` turns it off; `=1` turns it on for other apps too);
 - the phone's package details (`IPackageWithMetadata`: install date, product id, author) and toasts for secondary tiles.
 
-Not supported: Windows Phone 7 and 8.0 Silverlight and XNA apps (`.xap`; native 8.0 games install, see [Windows Phone 7 and 8.0 apps](#windows-phone-7-and-80-apps-xap)), and touch gestures beyond what your touchscreen, mouse (its wheel pinches) or controller sends. No Windows 10 Mobile app from the Store has been tested yet: `tests/clr` has a Windows 10 Mobile test package (`packagemobile`) that checks these APIs, and Calculator runs in phone mode with `WINE_UWP_PHONE=1`.
+Windows Phone 7 and 8.0 apps (`.xap`, native, Silverlight and XNA) install too, see [Windows Phone 7 and 8.0 apps](#windows-phone-7-and-80-apps-xap). Not supported: touch gestures beyond what your touchscreen, mouse (its wheel pinches) or controller sends. No Windows 10 Mobile app from the Store has been tested yet: `tests/clr` has a Windows 10 Mobile test package (`packagemobile`) that checks these APIs, and Calculator runs in phone mode with `WINE_UWP_PHONE=1`.
 
 ## Example: Halo Wars 2
 
@@ -436,7 +441,7 @@ In Pogue, a game's sidebar has **Last log**, **Crash backtrace** (after a crash)
 
 ## Build from source
 
-For developers. Needs Docker (the build runs in an Ubuntu 22.04 container, so you don't need Wine's build dependencies), about 10 GB of disk, and **GE-Proton 11-17** (for vkd3d-proton and two WinRT DLLs) installed where Steam or Lutris keeps compatibility tools, for example with ProtonUp-Qt, or anywhere if you set `GE_PROTON=/path/to/GE-Proton11-17`.
+For developers. Needs Docker (the build runs in an Ubuntu 22.04 container, so you don't need Wine's build dependencies), about 10 GB of disk, and **GE-Proton 11-17** (for vkd3d-proton and two WinRT DLLs) installed where Steam or Lutris keeps compatibility tools, for example with ProtonUp-Qt, or anywhere if you set `GE_PROTON=/path/to/GE-Proton11-17`. It also needs the .NET SDK (`dotnet`, any recent version), whose C# compiler builds the Windows Phone runtime for Silverlight and XNA apps (`scripts/build-phone.sh`, run by `build-wine.sh`).
 
 ```bash
 git clone https://github.com/geoffwoollams/wine-pogue.git
@@ -453,7 +458,7 @@ To play on your build, choose the checkout's folder in Pogue's Settings (wine-po
 
 Store apps written in C# or VB are usually compiled to native code: by .NET Native for UWP apps from the Store, which wine-pogue runs like any other. Windows 8.x and Windows Phone 8.1 apps, and UWP packages built without .NET Native (taken from outside the Store, or by developers), are .NET IL instead, which Windows starts on the .NET runtime it carries for them. wine-pogue starts them on Microsoft's .NET Core 3.1 (CoreCLR), the last .NET with WinRT interop built in:
 
-- an executable is one of these when it is IL only and its assembly's target framework is `.NETCore` (Windows 8.x and UWP) or `WindowsPhoneApp` (Windows Phone 8.1). Windows Phone 8.0 Silverlight apps (`WindowsPhone`) don't run;
+- an executable is one of these when it is IL only and its assembly's target framework is `.NETCore` (Windows 8.x and UWP) or `WindowsPhoneApp` (Windows Phone 8.1). Windows Phone 7 and 8.0 Silverlight and XNA apps (`WindowsPhone`) run on wine-pogue's own phone runtime instead (see [Windows Phone 7 and 8.0 apps](#windows-phone-7-and-80-apps-xap));
 - when such an app is set up (or first started by a launcher, or again when its prefix lacks them), `uwptool.py install-clr` installs the runtime into the prefix's `C:\Program Files\dotnet` (`Program Files (x86)` for a 32-bit app) and the WinRT metadata into `C:\windows\system32\WinMetaData`, as Windows has it. The packages are downloaded once into `~/.local/share/wine-pogue/frameworks/clr`, from nuget.org (`CLR_DOWNLOADS` in `scripts/uwptool.py`, and `clr/` lines in [`downloads.txt`](downloads.txt));
 - Wine's `mscoree.dll` starts CoreCLR for the app and stays on for it, while it is turned off for other apps (so Wine never offers to install Wine Mono);
 - an app built for Any CPU preferring 32-bit (Visual Studio's default for Windows 8.x apps) runs as 32-bit, as on Windows, so the `64only` runner can't run it.
