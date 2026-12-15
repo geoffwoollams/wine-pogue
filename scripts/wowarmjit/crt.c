@@ -50,67 +50,87 @@ static void *process_heap( void )
 /* Small blocks come from size classes (16 bytes apart, up to 2 KB) with a free list each, carved from 64 KB chunks
  * of the heap and kept for reuse; the heap itself serves only big blocks. The JIT allocates and frees huge numbers
  * of small objects while it compiles, and an unserialized Wine heap has no low-fragmentation front end: every
- * allocation searched long free lists (a tenth of an ARM game's time, half of its loading thread's). Each block
- * has a 16-byte header with its size class (0: a heap block). */
+ * allocation searched long free lists (a tenth of an ARM game's time, half of its loading thread's). There are 16
+ * arenas, each behind a spin lock of its own and picked by the thread's id, as every thread compiles code (a game
+ * has dozens) and one lock for all of them took a tenth of the time again. A block goes back to its own arena. Each
+ * block has a 16-byte header: its size class (0: a heap block) and its arena. */
 #define SMALL_STEP 16
 #define SMALL_MAX 2048
 #define SMALL_CLASSES (SMALL_MAX / SMALL_STEP)
 #define CHUNK_SIZE 65536
 #define HEADER 16
-static void *free_lists[SMALL_CLASSES + 1];
-static char *chunk_pos, *chunk_end;
-
-static void *alloc_locked( size_t size )
+#define ARENAS 16
+struct arena
 {
-    size_t cls = size ? (size + SMALL_STEP - 1) / SMALL_STEP : 1;
-    char *block;
+    volatile long lock;
+    char *chunk_pos, *chunk_end;
+    void *free_lists[SMALL_CLASSES + 1];
+} __attribute__((aligned(64)));
+static struct arena arenas[ARENAS];
 
-    if (cls > SMALL_CLASSES)
-    {
-        if (!(block = RtlAllocateHeap( process_heap(), 0, size + HEADER ))) return NULL;
-        *(size_t *)block = 0;
-        return block + HEADER;
-    }
-    if ((block = free_lists[cls]))
-    {
-        free_lists[cls] = *(void **)(block + HEADER);
-        return block + HEADER;
-    }
-    if (chunk_end - chunk_pos < (ptrdiff_t)(cls * SMALL_STEP + HEADER))
-    {
-        if (!(chunk_pos = RtlAllocateHeap( process_heap(), 0, CHUNK_SIZE ))) { chunk_end = NULL; return NULL; }
-        chunk_end = chunk_pos + CHUNK_SIZE;
-    }
-    block = chunk_pos;
-    chunk_pos += cls * SMALL_STEP + HEADER;
-    *(size_t *)block = cls;
-    return block + HEADER;
+static void lock_arena( struct arena *a )
+{
+    unsigned int spins = 0;
+    while (__atomic_exchange_n( &a->lock, 1, __ATOMIC_ACQUIRE ))
+        while (__atomic_load_n( &a->lock, __ATOMIC_RELAXED ))
+            if (++spins > 64) NtYieldExecution(); else __builtin_ia32_pause();
+}
+static void unlock_arena( struct arena *a ) { __atomic_store_n( &a->lock, 0, __ATOMIC_RELEASE ); }
+
+static unsigned int thread_arena( void )
+{
+    unsigned long long tid;   /* the TEB's ClientId.UniqueThread */
+#ifdef __aarch64__
+    void *teb;
+    __asm__( "mov %0, x18" : "=r"(teb) );
+    tid = *(unsigned long long *)((char *)teb + 0x48);
+#else
+    __asm__( "movq %%gs:0x48, %0" : "=r"(tid) );
+#endif
+    return (unsigned int)(tid >> 2) % ARENAS;
 }
 
-static void free_locked( void *ptr )
+static void *heap_alloc( size_t size )
 {
-    char *block = (char *)ptr - HEADER;
-    size_t cls = *(size_t *)block;
-
-    if (!cls) { RtlFreeHeap( process_heap(), 0, block ); return; }
-    *(void **)ptr = free_lists[cls];
-    free_lists[cls] = block;
-}
-
-static size_t block_size( void *ptr )
-{
-    char *block = (char *)ptr - HEADER;
-    size_t cls = *(size_t *)block;
-    return cls ? cls * SMALL_STEP : (size_t)-1;   /* a heap block: unknown here, never reused in place */
+    void *p;
+    lock_heap();
+    p = RtlAllocateHeap( process_heap(), 0, size );
+    unlock_heap();
+    return p;
 }
 
 void *malloc( size_t size )
 {
-    void *p;
-    lock_heap();
-    p = alloc_locked( size );
-    unlock_heap();
-    return p;
+    size_t cls = size ? (size + SMALL_STEP - 1) / SMALL_STEP : 1;
+    unsigned int n;
+    struct arena *a;
+    char *block;
+
+    if (cls > SMALL_CLASSES)
+    {
+        if (!(block = heap_alloc( size + HEADER ))) return NULL;
+        ((size_t *)block)[0] = 0;
+        return block + HEADER;
+    }
+    n = thread_arena();
+    a = &arenas[n];
+    lock_arena( a );
+    if ((block = a->free_lists[cls]))
+        a->free_lists[cls] = *(void **)(block + HEADER);
+    else
+    {
+        if (a->chunk_end - a->chunk_pos < (ptrdiff_t)(cls * SMALL_STEP + HEADER))
+        {
+            if (!(a->chunk_pos = heap_alloc( CHUNK_SIZE ))) { a->chunk_end = NULL; unlock_arena( a ); return NULL; }
+            a->chunk_end = a->chunk_pos + CHUNK_SIZE;
+        }
+        block = a->chunk_pos;
+        a->chunk_pos += cls * SMALL_STEP + HEADER;
+        ((size_t *)block)[0] = cls;
+        ((size_t *)block)[1] = n;
+    }
+    unlock_arena( a );
+    return block + HEADER;
 }
 void *calloc( size_t n, size_t size )
 {
@@ -121,22 +141,36 @@ void *calloc( size_t n, size_t size )
 }
 void free( void *ptr )
 {
+    char *block;
+    size_t cls;
+    struct arena *a;
+
     if (!ptr) return;
-    lock_heap();
-    free_locked( ptr );
-    unlock_heap();
+    block = (char *)ptr - HEADER;
+    if (!(cls = ((size_t *)block)[0]))
+    {
+        lock_heap();
+        RtlFreeHeap( process_heap(), 0, block );
+        unlock_heap();
+        return;
+    }
+    a = &arenas[((size_t *)block)[1]];
+    lock_arena( a );
+    *(void **)ptr = a->free_lists[cls];
+    a->free_lists[cls] = block;
+    unlock_arena( a );
 }
 void *realloc( void *ptr, size_t size )
 {
     char *block;
     void *p;
-    size_t old;
+    size_t cls;
     if (!ptr) return malloc( size );
     if (!size) { free( ptr ); return NULL; }
-    old = block_size( ptr );
-    if (old != (size_t)-1 && size <= old) return ptr;
     block = (char *)ptr - HEADER;
-    if (old == (size_t)-1 && size > SMALL_MAX)
+    cls = ((size_t *)block)[0];
+    if (cls && size <= cls * SMALL_STEP) return ptr;
+    if (!cls && size > SMALL_MAX)
     {
         lock_heap();
         p = RtlReAllocateHeap( process_heap(), 0, block, size + HEADER );
@@ -144,12 +178,8 @@ void *realloc( void *ptr, size_t size )
         return p ? (char *)p + HEADER : NULL;
     }
     if (!(p = malloc( size ))) return NULL;
-    if (old == (size_t)-1)
-    {
-        /* a heap block shrinking into a small one: copy what fits */
-        memcpy( p, ptr, size );
-    }
-    else memcpy( p, ptr, old < size ? old : size );
+    /* a heap block shrinking into a small one copies what fits */
+    memcpy( p, ptr, cls && cls * SMALL_STEP < size ? cls * SMALL_STEP : size );
     free( ptr );
     return p;
 }
