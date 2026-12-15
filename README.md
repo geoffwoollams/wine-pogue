@@ -260,6 +260,9 @@ This repository's own work is licensed under the **GNU LGPL 3 or later** (the Wi
 | vkd3d-proton `d3d12.dll`, `d3d12core.dll` and Wine's `wintypes.dll`, `windows.storage.dll` (from GE-Proton) | LGPL 2.1 or later |
 | FFmpeg (linked into `winedmo.so`, built without its GPL parts) | LGPL 2.1 or later |
 | dav1d (AV1 decoding, linked into `winedmo.so`) | BSD 2-clause |
+| dynarmic and its parts (xbyak, oaknut, mcl, fmt, robin-map), in `wowarmhw.dll` | 0BSD, BSD 3-clause, MIT and Boost |
+| ARM64 runner only (not yet released): FEX `libarm64ecfex.dll` and `libwow64fex.dll` (from GE-Proton) | MIT |
+| ARM64 runner only: LLVM's libc++, libc++abi, libunwind and compiler-rt in `wowarmhw.dll` | Apache 2.0 with LLVM Exceptions |
 
 A patched Wine build combines Wine (LGPL 2.1 or later) with the patches (LGPL 3 or later), so the build as a whole is under the LGPL 3 or later, which Wine's "or later" allows.
 

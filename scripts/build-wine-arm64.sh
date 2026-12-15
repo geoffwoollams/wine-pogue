@@ -61,4 +61,10 @@ cp -a "$A/wine-root/usr/local/." "$R/"
 # FEX: x64 code through ARM64EC, 32-bit x86 code through WoW64 (patch 0972 names them in wine.inf)
 cp "$GE_ARM64/files/lib/wine/aarch64-windows/libarm64ecfex.dll" "$GE_ARM64/files/lib/wine/aarch64-windows/libwow64fex.dll" \
     "$R/lib/wine/aarch64-windows/"
+# licences, as scripts/make-runner.sh adds them (licences/README.md)
+mkdir -p "$R/licenses"
+cp "$REPO"/licences/*.txt "$R/licenses/"
+cp "$REPO/NOTICE" "$R/licenses/wine-pogue-NOTICE.txt"
+cp "$REPO/LICENCE" "$R/licenses/LGPL-3.0.txt"
+cp "$REPO/COPYING" "$R/licenses/GPL-3.0.txt"
 info "aarch64 runner in $R"
