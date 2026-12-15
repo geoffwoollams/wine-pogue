@@ -85,7 +85,7 @@ ARM games fail about one start in five; start them again.
 | ⚠️ | Angry Birds Space, Angry Birds Star Wars II | Menus and levels load; shooting not tested yet |
 | ⚠️ | Halo: Spartan Strike | Playable with a touch screen; a mouse only reaches the menus |
 | ⚠️ | Cut the Rope: Experiments | The first level loads; not played through yet |
-| ⚠️ | Mini Motor Racing | A quick race runs; steering not tested yet |
+| ✅ | Mini Motor Racing | Races play, steered with the mouse or touch (its Wheel, Slider, Tank and Toggle controls; it has no tilt steering, so keys and controllers don't steer) |
 | ✅ | Hitman GO | Playable (tested: the first level); drag Agent 47 along the lines with the mouse |
 | ⚠️ | Bad Piggies | Menus and the first level's building screen (contraptions breaking apart no longer crash it); about one start in five draws parts of its picture black |
 | ⚠️ | Asphalt 5 | A race drives; tilt steering not tested yet |
