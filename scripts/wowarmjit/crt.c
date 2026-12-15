@@ -142,7 +142,9 @@ void *calloc( size_t n, size_t size )
 {
     void *p;
     if (size && n > (size_t)-1 / size) return NULL;
-    if ((p = malloc( n * size ))) memset( p, 0, n * size );
+    p = malloc( n * size );
+    __asm__( "" : "+r" (p) );   /* else GCC makes malloc + memset a call to calloc: this one, forever */
+    if (p) memset( p, 0, n * size );
     return p;
 }
 void free( void *ptr )

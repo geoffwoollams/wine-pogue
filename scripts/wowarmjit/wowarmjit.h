@@ -21,16 +21,18 @@ struct wowarmjit;
 /* set before the first JIT is made: nonzero keeps to dynarmic's safe optimisations (WINEARMCPU=jit-safe) */
 extern int wowarmjit_safe;
 
-/* the calling thread's JIT, made on first use (one per thread: its code cache and its registers) */
+/* the calling thread's side of the JIT, made on first use: each run borrows one of the process's JIT engines (their
+ * code caches are shared by the threads that take turns in them) */
 struct wowarmjit *wowarmjit_create( void );
 void wowarmjit_destroy( struct wowarmjit *jit );
 /* runs the guest from cpu until a stop: ARM_STOP_UDF, ARM_STOP_BKPT, ARM_STOP_SVC as the CPU reports them,
  * ARM_STOP_FAULT for an access to memory the guest may not touch (pc at the instruction), or ARM_RUNNING when it
  * stopped to drop code another thread invalidated */
 enum arm_stop wowarmjit_run( struct wowarmjit *jit, struct arm_cpu *cpu );
-/* the word an atomic OR of WOWARMJIT_HALT_SUSPEND into makes the thread's JIT stop at its next block, with
- * ARM_RUNNING (the thread's SIGUSR1 handler, for a suspension); wowarmjit_run clears it */
-volatile uint32_t *wowarmjit_halt_word( struct wowarmjit *jit );
+/* where the thread's SIGUSR1 handler finds the word an atomic OR of WOWARMJIT_HALT_SUSPEND into makes the engine the
+ * thread runs in stop at its next block, with ARM_RUNNING (EmulatorData[0]: wowarmjit_run puts its engine's word there
+ * while it runs, NULL otherwise), and the doorbell the handler rings first; wowarmjit_run clears the halt */
+void wowarmjit_set_suspend( struct wowarmjit *jit, void *volatile *halt_slot, volatile uint32_t *doorbell );
 #define WOWARMJIT_HALT_SUSPEND 0x80000000u   /* dynarmic's HaltReason::UserDefined8 */
 /* guest code changed or went away: every thread's JIT drops what it translated from that range */
 void wowarmjit_invalidate( uint32_t addr, uint32_t size );

@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <mutex>
+#include <atomic>
 #include <dynarmic/interface/A32/a32.h>
 #include <dynarmic/interface/A32/config.h>
 #include <dynarmic/interface/A32/coprocessor.h>
@@ -48,12 +49,13 @@ static std::mutex breaks_lock;
 
 static inline void *host( uint32_t a ) { return reinterpret_cast<void *>( static_cast<uintptr_t>( a ) ); }
 
-struct wowarmjit final : A32::UserCallbacks
+struct engine final : A32::UserCallbacks
 {
     struct arm_cpu *cpu = nullptr;
     std::unique_ptr<A32::Jit> jit;
-    uint32_t tpidrurw = 0, tpidruro = 0;
-    size_t slot = 0;   /* the exclusive monitor's processor */   /* CP15 c13, which translated code reads from here */
+    uint32_t tpidrurw = 0, tpidruro = 0;   /* CP15 c13, which translated code reads from here */
+    size_t slot = 0;   /* the exclusive monitor's processor */
+    bool shared = false;   /* runs the code cache all engines share */
     /* the last region checked: [start, end) and what the guest may do there */
     uint64_t region_start = 0, region_end = 0;
     bool region_read = false, region_write = false;
@@ -199,19 +201,55 @@ struct wowarmjit final : A32::UserCallbacks
     uint64_t GetTicksRemaining() override { return ~0ull; }
 };
 
+/* the engine running on this thread, for the callbacks of code the engines share */
+static thread_local engine *current_engine;
+
+/* the callbacks of shared code: the running engine's */
+struct router final : A32::UserCallbacks
+{
+    std::optional<uint32_t> MemoryReadCode( uint32_t a ) override { return current_engine->MemoryReadCode( a ); }
+    uint8_t MemoryRead8( uint32_t a ) override { return current_engine->MemoryRead8( a ); }
+    uint16_t MemoryRead16( uint32_t a ) override { return current_engine->MemoryRead16( a ); }
+    uint32_t MemoryRead32( uint32_t a ) override { return current_engine->MemoryRead32( a ); }
+    uint64_t MemoryRead64( uint32_t a ) override { return current_engine->MemoryRead64( a ); }
+    void MemoryWrite8( uint32_t a, uint8_t v ) override { current_engine->MemoryWrite8( a, v ); }
+    void MemoryWrite16( uint32_t a, uint16_t v ) override { current_engine->MemoryWrite16( a, v ); }
+    void MemoryWrite32( uint32_t a, uint32_t v ) override { current_engine->MemoryWrite32( a, v ); }
+    void MemoryWrite64( uint32_t a, uint64_t v ) override { current_engine->MemoryWrite64( a, v ); }
+    bool MemoryWriteExclusive8( uint32_t a, uint8_t v, uint8_t e ) override { return current_engine->MemoryWriteExclusive8( a, v, e ); }
+    bool MemoryWriteExclusive16( uint32_t a, uint16_t v, uint16_t e ) override { return current_engine->MemoryWriteExclusive16( a, v, e ); }
+    bool MemoryWriteExclusive32( uint32_t a, uint32_t v, uint32_t e ) override { return current_engine->MemoryWriteExclusive32( a, v, e ); }
+    bool MemoryWriteExclusive64( uint32_t a, uint64_t v, uint64_t e ) override { return current_engine->MemoryWriteExclusive64( a, v, e ); }
+    void InterpreterFallback( uint32_t pc, size_t n ) override { current_engine->InterpreterFallback( pc, n ); }
+    void CallSVC( uint32_t swi ) override { current_engine->CallSVC( swi ); }
+    void ExceptionRaised( uint32_t pc, A32::Exception e ) override { current_engine->ExceptionRaised( pc, e ); }
+    void AddTicks( uint64_t ) override {}
+    uint64_t GetTicksRemaining() override { return ~0ull; }
+};
+static router shared_callbacks;
+
+/* the TPIDR words the code reads and writes in the running engine's state (dynarmic's UserConfig::jit_state_words) */
+static uint32_t cp15_words[A32::UserConfig::jit_state_word_count];
+
 /* CP15 c13: TPIDRURW (opc2 2) and TPIDRURO (opc2 3): Windows keeps the TEB in TPIDRURW */
 struct cp15 final : A32::Coprocessor
 {
-    wowarmjit *owner;
-    explicit cp15( wowarmjit *o ) : owner( o ) {}
+    engine *owner;
+    explicit cp15( engine *o ) : owner( o ) {}
     std::optional<Callback> CompileInternalOperation( bool, unsigned, A32::CoprocReg, A32::CoprocReg, A32::CoprocReg,
                                                       unsigned ) override { return std::nullopt; }
     CallbackOrAccessOneWord reg( bool two, unsigned opc1, A32::CoprocReg n, A32::CoprocReg m, unsigned opc2 )
     {
         if (two || opc1 || n != A32::CoprocReg::C13 || m != A32::CoprocReg::C0) return std::monostate{};
+#ifdef __aarch64__
         /* the address of the JIT's own copy, which stays put (the CPU state is on BTCpuSimulate's stack) */
         if (opc2 == 2) return &owner->tpidrurw;
         if (opc2 == 3) return &owner->tpidruro;
+#else
+        /* the running engine's own copy, in its state (the engines share the code) */
+        if (opc2 == 2) return &cp15_words[0];
+        if (opc2 == 3) return &cp15_words[1];
+#endif
         return std::monostate{};
     }
     CallbackOrAccessOneWord CompileSendOneWord( bool t, unsigned o1, A32::CoprocReg n, A32::CoprocReg m, unsigned o2 ) override
@@ -224,43 +262,52 @@ struct cp15 final : A32::Coprocessor
     std::optional<Callback> CompileStoreWords( bool, bool, A32::CoprocReg, std::optional<uint8_t> ) override { return std::nullopt; }
 };
 
-/* every thread's JIT, for invalidation */
-static std::mutex jits_lock;
-static std::vector<wowarmjit *> jits;
+/* The JITs: a pool of engines, each a dynarmic JIT with its own state, which a thread borrows for each run
+ * (wowarmjit_run, between two system calls) and gives back: only threads running guest code at the same moment need
+ * engines of their own. On x86-64 the engines share one code cache (dynarmic patch 0015), so each piece of code is
+ * compiled once per process; otherwise (ARM64 hosts, WINEARMCPU=jit-safe, whose exclusive monitor knows each
+ * engine's processor in the code) each engine has its own, in which each thread runs mostly (its home engine). An
+ * engine keeps no thread's state between runs: the registers, TPIDRURW/TPIDRURO and the CPU state are loaded into it
+ * for each run. */
+static const size_t max_engines = 256;
+static engine *engines[max_engines];
+static std::atomic<bool> engine_busy[max_engines];
+static std::atomic<size_t> engine_count{0};
+static std::mutex engines_lock;   /* making an engine */
 
-/* LDREX/STREX: one monitor for the process, with a processor slot per thread's JIT (threads beyond that share
- * slots, which only makes a store-exclusive fail and be retried more often) */
-static const size_t monitor_slots = 256;
-static ExclusiveMonitor monitor( monitor_slots );
-static bool slot_used[monitor_slots];
+/* LDREX/STREX: one monitor for the process, with a processor slot per engine */
+static ExclusiveMonitor monitor( max_engines );
 
-static size_t alloc_monitor_slot()
+/* a thread: its home engine and the one it ran in last, and where ntdll's SIGUSR1 handler finds the halt word of the engine it runs
+ * in now (EmulatorData[0] of its CPU area), with the doorbell it rings for a suspension */
+struct wowarmjit
 {
-    static size_t next;
-    for (size_t i = 0; i < monitor_slots; i++)
-        if (!slot_used[i]) { slot_used[i] = true; return i; }
-    return next++ % monitor_slots;
-}
+    size_t last = ~size_t(0), home = ~size_t(0);
+    void *volatile *halt_slot = nullptr;
+    volatile uint32_t *doorbell = nullptr;
+};
 
 #ifdef __aarch64__
 extern "C" void wowarmjit_run_ctors( void );
 #endif
 
-extern "C" struct wowarmjit *wowarmjit_create( void )
+static engine *new_engine( size_t slot )
 {
-#ifdef __aarch64__
-    wowarmjit_run_ctors();   /* before anything of dynarmic's is used (its opcode table is one) */
-#endif
-    auto *j = new wowarmjit;
+    auto *j = new engine;
     A32::UserConfig cfg;
-    std::lock_guard<std::mutex> lock( jits_lock );
-    cfg.callbacks = j;
+#ifdef __aarch64__
+    const bool share = false;
+#else
+    const bool share = !wowarmjit_safe;
+    cfg.jit_state_words = cp15_words;
+#endif
+    cfg.callbacks = share ? static_cast<A32::UserCallbacks *>( &shared_callbacks ) : j;
     cfg.arch_version = A32::ArchVersion::v7;
     cfg.fastmem_pointer = 0;   /* guest addresses are host addresses */
     cfg.recompile_on_fastmem_failure = true;
     cfg.check_halt_on_memory_access = true;   /* a fault stops at its instruction */
     cfg.global_monitor = &monitor;
-    cfg.processor_id = j->slot = alloc_monitor_slot();
+    cfg.processor_id = j->slot = slot;
     cfg.fastmem_exclusive_access = true;
 #ifdef __aarch64__
     /* the arm64 backend has no fault handler on Windows (dynarmic's exception_handler_windows is x64's): every access
@@ -270,7 +317,12 @@ extern "C" struct wowarmjit *wowarmjit_create( void )
     cfg.recompile_on_fastmem_failure = false;
 #endif
     cfg.enable_cycle_counting = false;
-    cfg.code_cache_size = 32 * 1024 * 1024;
+    /* reserved, committed as it fills: a Unity game compiles 70 MB of code by its menu (a full cache is emptied and
+     * compiled again, which a 32 MB cache per thread did five times over) */
+    cfg.code_cache_size = 512 * 1024 * 1024;
+#ifdef __aarch64__
+    cfg.code_cache_size = 128 * 1024 * 1024;   /* the most the arm64 backend's branches reach */
+#endif
     cfg.unsafe_optimizations = !wowarmjit_safe;
     /* NEON's standard FPSCR value: honour FPSCR instead (switching MXCSR around every NEON operation is very slow
      * with zeros, which games are full of) */
@@ -280,38 +332,97 @@ extern "C" struct wowarmjit *wowarmjit_create( void )
     if (!wowarmjit_safe)
         cfg.optimizations |= OptimizationFlag::Unsafe_IgnoreStandardFPCRValue | OptimizationFlag::Unsafe_IgnoreGlobalMonitor;
     cfg.coprocessors[15] = std::make_shared<cp15>( j );
+    j->shared = share;
+#ifndef __aarch64__
+    if (share && slot) j->jit = std::make_unique<A32::Jit>( cfg, engines[0]->jit.get() );
+    else
+#endif
     j->jit = std::make_unique<A32::Jit>( cfg );
-    jits.push_back( j );
     return j;
 }
 
-extern "C" void wowarmjit_destroy( struct wowarmjit *j )
+static bool try_take( size_t i )
 {
-    {
-        std::lock_guard<std::mutex> lock( jits_lock );
-        jits.erase( std::remove( jits.begin(), jits.end(), j ), jits.end() );
-        monitor.ClearProcessor( j->slot );
-        if (std::none_of( jits.begin(), jits.end(), [j]( wowarmjit *o ) { return o->slot == j->slot; } ))
-            slot_used[j->slot] = false;
-    }
-    delete j;
+    bool free = false;
+    return !engine_busy[i].load( std::memory_order_relaxed ) &&
+           engine_busy[i].compare_exchange_strong( free, true, std::memory_order_acquire );
 }
 
-extern "C" enum arm_stop wowarmjit_run( struct wowarmjit *j, struct arm_cpu *c )
+/* a free engine: the thread's home engine (the one it first ran in), else the first free one (the busiest), else a
+ * new one */
+static size_t take_engine( wowarmjit *t )
 {
+    for (;;)
+    {
+        size_t count = engine_count.load( std::memory_order_acquire );
+        if (t->home < count && try_take( t->home )) return t->home;
+        for (size_t i = 0; i < count; i++) if (try_take( i )) return i;
+
+        std::lock_guard<std::mutex> lock( engines_lock );
+        count = engine_count.load( std::memory_order_relaxed );
+        if (count == max_engines) continue;   /* every one is running: one will be free soon */
+        engines[count] = new_engine( count );
+        engine_busy[count].store( true, std::memory_order_relaxed );
+        engine_count.store( count + 1, std::memory_order_release );
+        return count;
+    }
+}
+
+extern "C" struct wowarmjit *wowarmjit_create( void )
+{
+#ifdef __aarch64__
+    wowarmjit_run_ctors();   /* before anything of dynarmic's is used (its opcode table is one) */
+#endif
+    return new wowarmjit;
+}
+
+extern "C" void wowarmjit_destroy( struct wowarmjit *t )
+{
+    delete t;
+}
+
+extern "C" void wowarmjit_set_suspend( struct wowarmjit *t, void *volatile *halt_slot, volatile uint32_t *doorbell )
+{
+    static_assert( WOWARMJIT_HALT_SUSPEND == static_cast<uint32_t>( HaltReason::UserDefined8 ) );
+    t->halt_slot = halt_slot;
+    t->doorbell = doorbell;
+}
+
+extern "C" enum arm_stop wowarmjit_run( struct wowarmjit *t, struct arm_cpu *c )
+{
+    size_t e = take_engine( t );
+    engine *j = engines[e];
     A32::Jit &jit = *j->jit;
     auto &r = jit.Regs();
     uint32_t it = c->it & 0xff, cpsr;
 
+    /* another thread's exclusive access is not this one's (a context switch clears the monitor on ARM too) */
+    if (e != t->last) jit.ClearExclusiveState();
+    t->last = e;
+    if (t->home == ~size_t(0)) t->home = e;
     j->cpu = c;
     j->tpidrurw = c->tpidrurw;
     j->tpidruro = c->tpidruro;
+#ifndef __aarch64__
+    jit.UserWord( 0 ) = c->tpidrurw;
+    jit.UserWord( 1 ) = c->tpidruro;
+#endif
+    current_engine = j;
     for (int i = 0; i < 16; i++) r[i] = c->r[i];
     memcpy( jit.ExtRegs().data(), c->vfp.s, sizeof(c->vfp.s) );
     jit.SetCpsr( arm_get_apsr( c ) | ((it & 3) << 25) | ((it >> 2) << 10) | (c->thumb ? 0x20 : 0) | 0x10 );
     jit.SetFpscr( c->fpscr );
     c->stop = ARM_RUNNING;
+    /* a suspension now halts this engine; one that came before (the doorbell rang while the halt word was another's
+     * or none) halts it at once. The signal handler runs on this thread, so it never sees an engine this thread has
+     * given back. */
+    if (t->halt_slot)
+    {
+        __atomic_store_n( t->halt_slot, (void *)jit.HaltReasonWord(), __ATOMIC_SEQ_CST );
+        if (t->doorbell && *t->doorbell) jit.HaltExecution( HaltReason::UserDefined8 );
+    }
     jit.Run();
+    if (t->halt_slot) __atomic_store_n( t->halt_slot, nullptr, __ATOMIC_SEQ_CST );
     /* dynarmic keeps the reasons it stopped for (all but cache invalidation): the next run would stop at once */
     jit.ClearHalt( ~HaltReason::CacheInvalidation );
     for (int i = 0; i < 16; i++) c->r[i] = r[i];
@@ -321,21 +432,27 @@ extern "C" enum arm_stop wowarmjit_run( struct wowarmjit *j, struct arm_cpu *c )
     c->thumb = (cpsr >> 5) & 1;
     c->it = ((cpsr >> 25) & 3) | (((cpsr >> 10) & 0x3f) << 2);
     c->fpscr = jit.Fpscr();
+#ifdef __aarch64__
     c->tpidrurw = j->tpidrurw;
+#else
+    c->tpidrurw = jit.UserWord( 0 );
+#endif
     j->cpu = nullptr;
+    current_engine = nullptr;
+    engine_busy[e].store( false, std::memory_order_release );
     return c->stop;
-}
-
-extern "C" volatile uint32_t *wowarmjit_halt_word( struct wowarmjit *j )
-{
-    static_assert( WOWARMJIT_HALT_SUSPEND == static_cast<uint32_t>( HaltReason::UserDefined8 ) );
-    return j->jit->HaltReasonWord();
 }
 
 extern "C" void wowarmjit_invalidate( uint32_t addr, uint32_t size )
 {
-    std::lock_guard<std::mutex> lock( jits_lock );
-    for (auto *j : jits) j->jit->InvalidateCacheRange( addr, size );
+    /* shared code drops the blocks at once, and the engines what pointed at them before they go on; an engine with code
+     * of its own drops them at its next block if it runs, else at its next run */
+    size_t count = engine_count.load( std::memory_order_acquire );
+    for (size_t i = 0; i < count; i++)
+    {
+        engines[i]->jit->InvalidateCacheRange( addr, size );
+        if (engines[i]->shared) break;   /* their code is engine 0's */
+    }
 }
 
 extern "C" void wowarmjit_memory_changed( void )

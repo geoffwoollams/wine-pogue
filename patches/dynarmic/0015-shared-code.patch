@@ -1,0 +1,949 @@
+Subject: x64 A32: Jits sharing their code
+
+wowarmhw runs a pool of Jits, one per thread running ARM code at a time. Each compiled the same code again: a Unity
+game compiled 2.2 times as much code as it had by its menu, a fifth of its startup. Jit(UserConfig, Jit*) makes a Jit
+that runs another's code cache with its own state:
+- the code finds the running Jit's state through r15 only: its fast dispatch table and its coprocessor words
+  (UserConfig::jit_state_words, for CP15's thread ID registers) are in A32JitState, and the dispatcher's block
+  lookup is given the state;
+- compiling, looking up and invalidating blocks take the emitter's lock, and invalidation is done at once instead
+  of at the next Run;
+- a link between blocks is the same instructions linked or not, with its jump displacement (or the RSB's immediate)
+  aligned, so linking and unlinking are single atomic stores while other threads run the code. An invalidated block
+  stays in the cache, and each Jit drops its fast dispatch entries and return stack buffer before it runs again;
+- clearing the full cache waits until no Jit runs translated code (each is halted; one waiting in the block lookup
+  is safe), and is asked for when an eighth of the cache is left, so compiling goes on meanwhile.
+
+diff --git a/src/dynarmic/backend/x64/a32_emit_x64.cpp b/src/dynarmic/backend/x64/a32_emit_x64.cpp
+index d82ee5c..b2cb76d 100644
+--- a/src/dynarmic/backend/x64/a32_emit_x64.cpp
++++ b/src/dynarmic/backend/x64/a32_emit_x64.cpp
+@@ -84,9 +84,9 @@ A32EmitX64::A32EmitX64(BlockOfCode& code, A32::UserConfig conf, A32::Jit* jit_in
+     GenFastmemFallbacks();
+     GenTerminalHandlers();
+     code.PreludeComplete();
+-    ClearFastDispatchTable();
+ 
+     exception_handler.SetFastmemCallback([this](u64 rip_) {
++        std::lock_guard guard{lock};
+         return FastmemCallback(rip_);
+     });
+ }
+@@ -181,8 +181,8 @@ A32EmitX64::BlockDescriptor A32EmitX64::Emit(IR::Block& block) {
+ void A32EmitX64::ClearCache() {
+     EmitX64::ClearCache();
+     block_ranges.ClearCache();
+-    ClearFastDispatchTable();
+     fastmem_patch_info.clear();
++    code_generation.fetch_add(1, std::memory_order_release);
+ }
+ 
+ void A32EmitX64::InvalidateCacheRanges(const boost::icl::interval_set<u32>& ranges) {
+@@ -205,11 +205,6 @@ void A32EmitX64::EmitCondPrelude(const A32EmitContext& ctx) {
+     code.L(pass);
+ }
+ 
+-void A32EmitX64::ClearFastDispatchTable() {
+-    if (conf.HasOptimization(OptimizationFlag::FastDispatch)) {
+-        fast_dispatch_table.fill({});
+-    }
+-}
+ 
+ void A32EmitX64::GenTerminalHandlers() {
+     // PC ends up in ebp, location_descriptor ends up in rbx
+@@ -246,7 +241,7 @@ void A32EmitX64::GenTerminalHandlers() {
+         terminal_handler_fast_dispatch_hint = code.getCurr<const void*>();
+         calculate_location_descriptor();
+         code.L(rsb_cache_miss);
+-        code.mov(r12, reinterpret_cast<u64>(fast_dispatch_table.data()));
++        code.mov(r12, qword[r15 + offsetof(A32JitState, fast_dispatch_table)]);
+         code.mov(rbp, rbx);
+         if (code.HasHostFeature(HostFeature::SSE42)) {
+             code.crc32(rbp, r12);
+@@ -263,16 +258,6 @@ void A32EmitX64::GenTerminalHandlers() {
+         code.jmp(rax);
+         PerfMapRegister(terminal_handler_fast_dispatch_hint, code.getCurr(), "a32_terminal_handler_fast_dispatch_hint");
+ 
+-        code.align();
+-        fast_dispatch_table_lookup = code.getCurr<FastDispatchEntry& (*)(u64)>();
+-        code.mov(code.ABI_PARAM2, reinterpret_cast<u64>(fast_dispatch_table.data()));
+-        if (code.HasHostFeature(HostFeature::SSE42)) {
+-            code.crc32(code.ABI_PARAM1, code.ABI_PARAM2);
+-        }
+-        code.and_(code.ABI_PARAM1.cvt32(), fast_dispatch_table_mask);
+-        code.lea(code.ABI_RETURN, code.ptr[code.ABI_PARAM1 + code.ABI_PARAM2]);
+-        code.ret();
+-        PerfMapRegister(fast_dispatch_table_lookup, code.getCurr(), "a32_fast_dispatch_table_lookup");
+     }
+ }
+ 
+@@ -916,6 +901,10 @@ void A32EmitX64::EmitA32CoprocSendOneWord(A32EmitContext& ctx, IR::Inst* inst) {
+         const Xbyak::Reg32 reg_word = ctx.reg_alloc.UseGpr(args[1]).cvt32();
+         const Xbyak::Reg64 reg_destination_addr = ctx.reg_alloc.ScratchGpr();
+ 
++        if (const auto i = JitStateWord(*destination_ptr)) {
++            code.mov(code.dword[r15 + offsetof(A32JitState, user_words) + *i * sizeof(u32)], reg_word);
++            return;
++        }
+         code.mov(reg_destination_addr, reinterpret_cast<u64>(*destination_ptr));
+         code.mov(code.dword[reg_destination_addr], reg_word);
+ 
+@@ -925,6 +914,14 @@ void A32EmitX64::EmitA32CoprocSendOneWord(A32EmitContext& ctx, IR::Inst* inst) {
+     UNREACHABLE();
+ }
+ 
++// a coprocessor's word in the running Jit's own state (UserConfig::jit_state_words)
++std::optional<size_t> A32EmitX64::JitStateWord(const u32* p) const {
++    if (conf.jit_state_words && p >= conf.jit_state_words && p < conf.jit_state_words + A32::UserConfig::jit_state_word_count) {
++        return static_cast<size_t>(p - conf.jit_state_words);
++    }
++    return std::nullopt;
++}
++
+ void A32EmitX64::EmitA32CoprocSendTwoWords(A32EmitContext& ctx, IR::Inst* inst) {
+     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+ 
+@@ -1000,8 +997,12 @@ void A32EmitX64::EmitA32CoprocGetOneWord(A32EmitContext& ctx, IR::Inst* inst) {
+         const Xbyak::Reg32 reg_word = ctx.reg_alloc.ScratchGpr().cvt32();
+         const Xbyak::Reg64 reg_source_addr = ctx.reg_alloc.ScratchGpr();
+ 
+-        code.mov(reg_source_addr, reinterpret_cast<u64>(*source_ptr));
+-        code.mov(reg_word, code.dword[reg_source_addr]);
++        if (const auto i = JitStateWord(*source_ptr)) {
++            code.mov(reg_word, code.dword[r15 + offsetof(A32JitState, user_words) + *i * sizeof(u32)]);
++        } else {
++            code.mov(reg_source_addr, reinterpret_cast<u64>(*source_ptr));
++            code.mov(reg_word, code.dword[reg_source_addr]);
++        }
+ 
+         ctx.reg_alloc.DefineValue(inst, reg_word);
+ 
+@@ -1170,21 +1171,21 @@ void A32EmitX64::EmitTerminalImpl(IR::Term::LinkBlock terminal, IR::LocationDesc
+     if (conf.enable_cycle_counting) {
+         code.cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
+ 
+-        patch_information[terminal.next].jg.push_back(code.getCurr());
+         if (const auto next_bb = GetBasicBlock(terminal.next)) {
+             EmitPatchJg(terminal.next, next_bb->entrypoint);
+         } else {
+             EmitPatchJg(terminal.next);
+         }
++        patch_information[terminal.next].jg.push_back(patch_disp);
+     } else {
+         code.cmp(dword[r15 + offsetof(A32JitState, halt_reason)], 0);
+ 
+-        patch_information[terminal.next].jz.push_back(code.getCurr());
+         if (const auto next_bb = GetBasicBlock(terminal.next)) {
+             EmitPatchJz(terminal.next, next_bb->entrypoint);
+         } else {
+             EmitPatchJz(terminal.next);
+         }
++        patch_information[terminal.next].jz.push_back(patch_disp);
+     }
+ 
+     code.mov(MJitStateReg(A32::Reg::PC), A32::LocationDescriptor{terminal.next}.PC());
+@@ -1201,12 +1202,12 @@ void A32EmitX64::EmitTerminalImpl(IR::Term::LinkBlockFast terminal, IR::Location
+         return;
+     }
+ 
+-    patch_information[terminal.next].jmp.push_back(code.getCurr());
+     if (const auto next_bb = GetBasicBlock(terminal.next)) {
+         EmitPatchJmp(terminal.next, next_bb->entrypoint);
+     } else {
+         EmitPatchJmp(terminal.next);
+     }
++    patch_information[terminal.next].jmp.push_back(patch_disp);
+ }
+ 
+ void A32EmitX64::EmitTerminalImpl(IR::Term::PopRSBHint, IR::LocationDescriptor, bool is_single_step) {
+@@ -1249,55 +1250,56 @@ void A32EmitX64::EmitTerminalImpl(IR::Term::CheckHalt terminal, IR::LocationDesc
+     EmitTerminal(terminal.else_, initial_location, is_single_step);
+ }
+ 
+-void A32EmitX64::EmitPatchJg(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr) {
+-    const CodePtr patch_location = code.getCurr();
+-    if (target_code_ptr) {
+-        code.jg(target_code_ptr);
++// A patch site is the same instructions linked and unlinked: storing the next PC (which a linked block ignores) and a
++// jump whose 32-bit displacement is aligned, so that EmitX64::Patch links and unlinks it with one atomic store while
++// other threads may run the code (Jits sharing their code).
++void A32EmitX64::EmitPatchJcc(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr, u8 cc, size_t opcode_size) {
++    if (!target_code_ptr) {
++        target_code_ptr = code.GetReturnFromRunCodeAddress();
++    }
++    code.mov(MJitStateReg(A32::Reg::PC), A32::LocationDescriptor{target_desc}.PC());
++    while ((reinterpret_cast<uintptr_t>(code.getCurr()) + opcode_size) % 4 != 0) {
++        code.nop();
++    }
++    if (cc) {
++        code.db(0x0F);
++        code.db(cc);
+     } else {
+-        code.mov(MJitStateReg(A32::Reg::PC), A32::LocationDescriptor{target_desc}.PC());
+-        code.jg(code.GetReturnFromRunCodeAddress());
++        code.db(0xE9);
+     }
+-    code.EnsurePatchLocationSize(patch_location, 14);
++    patch_disp = code.getCurr();
++    code.dd(static_cast<u32>(reinterpret_cast<const u8*>(target_code_ptr) - (code.getCurr() + 4)));
++}
++
++void A32EmitX64::EmitPatchJg(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr) {
++    EmitPatchJcc(target_desc, target_code_ptr, 0x8F, 2);
+ }
+ 
+ void A32EmitX64::EmitPatchJz(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr) {
+-    const CodePtr patch_location = code.getCurr();
+-    if (target_code_ptr) {
+-        code.jz(target_code_ptr);
+-    } else {
+-        code.mov(MJitStateReg(A32::Reg::PC), A32::LocationDescriptor{target_desc}.PC());
+-        code.jz(code.GetReturnFromRunCodeAddress());
+-    }
+-    code.EnsurePatchLocationSize(patch_location, 14);
++    EmitPatchJcc(target_desc, target_code_ptr, 0x84, 2);
+ }
+ 
+ void A32EmitX64::EmitPatchJmp(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr) {
+-    const CodePtr patch_location = code.getCurr();
+-    if (target_code_ptr) {
+-        code.jmp(target_code_ptr);
+-    } else {
+-        code.mov(MJitStateReg(A32::Reg::PC), A32::LocationDescriptor{target_desc}.PC());
+-        code.jmp(code.GetReturnFromRunCodeAddress());
+-    }
+-    code.EnsurePatchLocationSize(patch_location, 13);
++    EmitPatchJcc(target_desc, target_code_ptr, 0, 1);
+ }
+ 
+ void A32EmitX64::EmitPatchMovRcx(CodePtr target_code_ptr) {
+     if (!target_code_ptr) {
+         target_code_ptr = code.GetReturnFromRunCodeAddress();
+     }
+-    const CodePtr patch_location = code.getCurr();
+-    code.mov(code.rcx, reinterpret_cast<u64>(target_code_ptr));
+-    code.EnsurePatchLocationSize(patch_location, 10);
++    while ((reinterpret_cast<uintptr_t>(code.getCurr()) + 2) % 8 != 0) {
++        code.nop();
++    }
++    code.db(0x48);  // mov rcx, imm64
++    code.db(0xB9);
++    patch_disp = code.getCurr();
++    code.dq(reinterpret_cast<u64>(target_code_ptr));
+ }
+ 
+ void A32EmitX64::Unpatch(const IR::LocationDescriptor& location) {
+     EmitX64::Unpatch(location);
+-    if (conf.HasOptimization(OptimizationFlag::FastDispatch)) {
+-        code.DisableWriting();
+-        (*fast_dispatch_table_lookup)(location.Value()) = {};
+-        code.EnableWriting();
+-    }
++    // each Jit drops its fast dispatch entries and return stack buffer when it sees the new generation
++    code_generation.fetch_add(1, std::memory_order_release);
+ }
+ 
+ }  // namespace Dynarmic::Backend::X64
+diff --git a/src/dynarmic/backend/x64/a32_emit_x64.h b/src/dynarmic/backend/x64/a32_emit_x64.h
+index 3706b30..02859a8 100644
+--- a/src/dynarmic/backend/x64/a32_emit_x64.h
++++ b/src/dynarmic/backend/x64/a32_emit_x64.h
+@@ -6,6 +6,8 @@
+ #pragma once
+ 
+ #include <array>
++#include <atomic>
++#include <mutex>
+ #include <optional>
+ #include <set>
+ #include <tuple>
+@@ -61,6 +63,8 @@ protected:
+ 
+     void EmitCondPrelude(const A32EmitContext& ctx);
+ 
++public:
++    // the fast dispatch table: each Jit's own (A32JitState::fast_dispatch_table), as Jits may share the code
+     struct FastDispatchEntry {
+         u64 location_descriptor = 0xFFFF'FFFF'FFFF'FFFFull;
+         const void* code_ptr = nullptr;
+@@ -68,8 +72,14 @@ protected:
+     static_assert(sizeof(FastDispatchEntry) == 0x10);
+     static constexpr u64 fast_dispatch_table_mask = 0xFFFF0;
+     static constexpr size_t fast_dispatch_table_size = 0x10000;
+-    std::array<FastDispatchEntry, fast_dispatch_table_size> fast_dispatch_table;
+-    void ClearFastDispatchTable();
++
++    // compiling, looking up, linking and invalidating blocks, for Jits sharing the code
++    std::mutex lock;
++    // goes up whenever blocks were invalidated or the cache cleared: a Jit then empties its fast dispatch table and
++    // return stack buffer, which may point at them
++    std::atomic<u64> code_generation{0};
++
++protected:
+ 
+     void (*memory_read_128)() = nullptr;   // Dummy
+     void (*memory_write_128)() = nullptr;  // Dummy
+@@ -81,7 +91,6 @@ protected:
+ 
+     const void* terminal_handler_pop_rsb_hint;
+     const void* terminal_handler_fast_dispatch_hint = nullptr;
+-    FastDispatchEntry& (*fast_dispatch_table_lookup)(u64) = nullptr;
+     void GenTerminalHandlers();
+ 
+     // Microinstruction emitters
+@@ -119,6 +128,7 @@ protected:
+     void EmitExclusiveReadMemory(A32EmitContext& ctx, IR::Inst* inst);
+     template<std::size_t bitsize, auto callback>
+     void EmitExclusiveWriteMemory(A32EmitContext& ctx, IR::Inst* inst);
++    void EmitExclusiveSlot(Xbyak::Reg64 pointer, bool value);
+     template<std::size_t bitsize, auto callback>
+     void EmitExclusiveReadMemoryInline(A32EmitContext& ctx, IR::Inst* inst);
+     template<std::size_t bitsize, auto callback>
+@@ -142,6 +152,8 @@ protected:
+     void EmitPatchJz(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) override;
+     void EmitPatchJmp(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) override;
+     void EmitPatchMovRcx(CodePtr target_code_ptr = nullptr) override;
++    std::optional<size_t> JitStateWord(const u32* p) const;
++    void EmitPatchJcc(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr, u8 cc, size_t opcode_size);
+ };
+ 
+ }  // namespace Dynarmic::Backend::X64
+diff --git a/src/dynarmic/backend/x64/a32_interface.cpp b/src/dynarmic/backend/x64/a32_interface.cpp
+index 20114d0..1171fdb 100644
+--- a/src/dynarmic/backend/x64/a32_interface.cpp
++++ b/src/dynarmic/backend/x64/a32_interface.cpp
+@@ -6,6 +6,9 @@
+ #include <functional>
+ #include <memory>
+ #include <mutex>
++#include <thread>
++#include <algorithm>
++#include <atomic>
+ 
+ #include <boost/icl/interval_set.hpp>
+ #include <fmt/format.h>
+@@ -32,9 +35,22 @@ namespace Dynarmic::A32 {
+ 
+ using namespace Backend::X64;
+ 
+-static RunCodeCallbacks GenRunCodeCallbacks(A32::UserCallbacks* cb, CodePtr (*LookupBlock)(void* lookup_block_arg), void* arg, const A32::UserConfig& conf) {
++static CodePtr GetCurrentBlockThunk(void* shared, void* jit_state);
++
++#if defined(_WIN32) && defined(__GLIBCXX__) && !defined(_GLIBCXX_HAS_GTHREADS)
++extern "C" __declspec(dllimport) long __stdcall NtYieldExecution(void);
++static void YieldThread() {
++    NtYieldExecution();  // MinGW's win32 thread model has no std::this_thread
++}
++#else
++static void YieldThread() {
++    std::this_thread::yield();
++}
++#endif
++
++static RunCodeCallbacks GenRunCodeCallbacks(A32::UserCallbacks* cb, void* arg, const A32::UserConfig& conf) {
+     return RunCodeCallbacks{
+-        std::make_unique<ArgCallback>(LookupBlock, reinterpret_cast<u64>(arg)),
++        std::make_unique<ArgCallback>(&GetCurrentBlockThunk, reinterpret_cast<u64>(arg)),
+         std::make_unique<ArgCallback>(Devirtualize<&A32::UserCallbacks::AddTicks>(cb)),
+         std::make_unique<ArgCallback>(Devirtualize<&A32::UserCallbacks::GetTicksRemaining>(cb)),
+         conf.enable_cycle_counting,
+@@ -59,23 +75,54 @@ static Optimization::PolyfillOptions GenPolyfillOptions(const BlockOfCode& code)
+     };
+ }
+ 
++/* The code: the code cache and its blocks, of one Jit or shared by several (Jit(UserConfig, Jit*)), each of which runs
++ * it on its own thread with its own state (r15). Compiling, looking up, linking and invalidating blocks take the
++ * emitter's lock; linking and unlinking are atomic stores (A32EmitX64::EmitPatch*), so other Jits run on meanwhile.
++ * Invalidated blocks stay in the cache until it is cleared, which waits until no Jit runs translated code. */
++struct SharedCode {
++    explicit SharedCode(const UserConfig& conf_)
++            : conf(conf_)
++            , block_of_code(GenRunCodeCallbacks(conf.callbacks, this, conf), JitStateInfo{A32JitState{}}, conf.code_cache_size, GenRCP(conf))
++            , emitter(block_of_code, conf, nullptr)
++            , polyfill_options(GenPolyfillOptions(block_of_code)) {}
++
++    const UserConfig conf;
++    BlockOfCode block_of_code;
++    A32EmitX64 emitter;
++    Optimization::PolyfillOptions polyfill_options;
++
++    std::vector<Jit::Impl*> users;         // under emitter.lock
++    std::atomic<bool> clear_pending{false};  // the cache is to be cleared once no Jit runs translated code
++};
++
+ struct Jit::Impl {
+-    Impl(Jit* jit, A32::UserConfig conf)
+-            : block_of_code(GenRunCodeCallbacks(conf.callbacks, &GetCurrentBlockThunk, this, conf), JitStateInfo{jit_state}, conf.code_cache_size, GenRCP(conf))
+-            , emitter(block_of_code, conf, jit)
+-            , polyfill_options(GenPolyfillOptions(block_of_code))
+-            , conf(std::move(conf))
+-            , jit_interface(jit) {}
++    Impl(Jit* jit, UserConfig conf_, Impl* share)
++            : shared(share ? share->shared : std::make_shared<SharedCode>(conf_))
++            , block_of_code(shared->block_of_code)
++            , emitter(shared->emitter)
++            , conf(shared->conf)
++            , jit_interface(jit)
++            , fast_dispatch_table(std::make_unique<A32EmitX64::FastDispatchEntry[]>(A32EmitX64::fast_dispatch_table_size)) {
++        jit_state.owner = this;
++        jit_state.fast_dispatch_table = fast_dispatch_table.get();
++        std::lock_guard guard{emitter.lock};
++        shared->users.push_back(this);
++        seen_generation = emitter.code_generation.load();
++    }
+ 
+-    ~Impl() = default;
++    ~Impl() {
++        std::lock_guard guard{emitter.lock};
++        std::erase(shared->users, this);
++    }
+ 
+     HaltReason Run() {
+         ASSERT(!jit_interface->is_executing);
+-        PerformRequestedCacheInvalidation(static_cast<HaltReason>(Atomic::Load(&jit_state.halt_reason)));
++        Enter();
+ 
+         jit_interface->is_executing = true;
+         SCOPE_EXIT {
+             jit_interface->is_executing = false;
++            state.store(Outside);
+         };
+ 
+         const CodePtr current_codeptr = [this] {
+@@ -86,47 +133,50 @@ struct Jit::Impl {
+                 return reinterpret_cast<CodePtr>(jit_state.rsb_codeptrs[new_rsb_ptr]);
+             }
+ 
+-            return GetCurrentBlock();
++            return LookUp(false);
+         }();
+ 
+-        const HaltReason hr = block_of_code.RunCode(&jit_state, current_codeptr);
+-
+-        PerformRequestedCacheInvalidation(hr);
+-
+-        return hr;
++        return block_of_code.RunCode(&jit_state, current_codeptr);
+     }
+ 
+     HaltReason Step() {
+         ASSERT(!jit_interface->is_executing);
+-        PerformRequestedCacheInvalidation(static_cast<HaltReason>(Atomic::Load(&jit_state.halt_reason)));
++        Enter();
+ 
+         jit_interface->is_executing = true;
+         SCOPE_EXIT {
+             jit_interface->is_executing = false;
++            state.store(Outside);
+         };
+ 
+-        const HaltReason hr = block_of_code.StepCode(&jit_state, GetCurrentSingleStep());
+-
+-        PerformRequestedCacheInvalidation(hr);
+-
+-        return hr;
++        return block_of_code.StepCode(&jit_state, LookUp(true));
+     }
+ 
+     void ClearCache() {
+-        std::unique_lock lock{invalidation_mutex};
+-        invalidate_entire_cache = true;
+-        HaltExecution(HaltReason::CacheInvalidation);
++        std::lock_guard guard{emitter.lock};
++        RequestClear();
+     }
+ 
+     void InvalidateCacheRange(std::uint32_t start_address, std::size_t length) {
+-        std::unique_lock lock{invalidation_mutex};
+-        invalid_cache_ranges.add(boost::icl::discrete_interval<u32>::closed(start_address, static_cast<u32>(start_address + length - 1)));
+-        HaltExecution(HaltReason::CacheInvalidation);
++        boost::icl::interval_set<u32> ranges;
++        ranges.add(boost::icl::discrete_interval<u32>::closed(start_address, static_cast<u32>(start_address + length - 1)));
++        std::lock_guard guard{emitter.lock};
++        const u64 generation = emitter.code_generation.load();
++        emitter.InvalidateCacheRanges(ranges);
++        if (emitter.code_generation.load() != generation) {
++            // each Jit drops what pointed at the blocks before it runs again
++            for (Impl* user : shared->users) {
++                user->HaltExecution(HaltReason::CacheInvalidation);
++            }
++        }
+     }
+ 
+     void Reset() {
+         ASSERT(!jit_interface->is_executing);
+         jit_state = {};
++        jit_state.owner = this;
++        jit_state.fast_dispatch_table = fast_dispatch_table.get();
++        seen_generation = ~u64(0);
+     }
+ 
+     void HaltExecution(HaltReason hr) {
+@@ -187,38 +237,117 @@ struct Jit::Impl {
+         return Common::DisassembleX64(block_of_code.GetCodeBegin(), size);
+     }
+ 
++    std::uint32_t& UserWord(std::size_t i) {
++        return jit_state.user_words[i];
++    }
++
++    // the dispatcher's lookup: the Jit is at a safe point (no translated code of its on the stack) while it waits
++    CodePtr LookUp(bool single_step) {
++        state.store(AtLookup);
++        std::lock_guard guard{emitter.lock};
++        FlushIfStale();
++        IR::LocationDescriptor location{jit_state.GetUniqueHash()};
++        if (single_step) {
++            location = A32::LocationDescriptor{location}.SetSingleStepping(true);
++        }
++        const CodePtr code_ptr = GetBasicBlock(location).entrypoint;
++        // running again before the lock goes, which a clear holds while it checks
++        state.store(Running);
++        return code_ptr;
++    }
++
+ private:
+-    static CodePtr GetCurrentBlockThunk(void* this_voidptr) {
+-        Jit::Impl& this_ = *static_cast<Jit::Impl*>(this_voidptr);
+-        return this_.GetCurrentBlock();
++    enum : int { Outside, Running, AtLookup };
++
++    // Running, unless a clear of the cache waits for every Jit to stop: then this one helps it or waits
++    void Enter() {
++        for (;;) {
++            state.store(Running);
++            if (!shared->clear_pending.load()) {
++                break;
++            }
++            state.store(Outside);
++            {
++                std::lock_guard guard{emitter.lock};
++                if (shared->clear_pending && AllOthersSafe()) {
++                    Clear();
++                }
++            }
++            while (shared->clear_pending.load()) {
++                YieldThread();
++            }
++        }
++        ClearHalt(HaltReason::CacheInvalidation);
++        FlushIfStale();
+     }
+ 
+-    IR::LocationDescriptor GetCurrentLocation() const {
+-        return IR::LocationDescriptor{jit_state.GetUniqueHash()};
++    // blocks were invalidated or the cache cleared: drop what may point at them
++    void FlushIfStale() {
++        const u64 generation = emitter.code_generation.load(std::memory_order_acquire);
++        if (generation == seen_generation) {
++            return;
++        }
++        seen_generation = generation;
++        jit_state.ResetRSB();
++        std::fill_n(fast_dispatch_table.get(), A32EmitX64::fast_dispatch_table_size, A32EmitX64::FastDispatchEntry{});
+     }
+ 
+-    CodePtr GetCurrentBlock() {
+-        return GetBasicBlock(GetCurrentLocation()).entrypoint;
++    // under the lock: no other Jit runs translated code
++    bool AllOthersSafe() const {
++        for (const Impl* user : shared->users) {
++            if (user != this && user->state.load() == Running) {
++                return false;
++            }
++        }
++        return true;
+     }
+ 
+-    CodePtr GetCurrentSingleStep() {
+-        return GetBasicBlock(A32::LocationDescriptor{GetCurrentLocation()}.SetSingleStepping(true)).entrypoint;
++    // under the lock
++    void RequestClear() {
++        shared->clear_pending = true;
++        for (Impl* user : shared->users) {
++            user->HaltExecution(HaltReason::CacheInvalidation);
++        }
+     }
+ 
++    // under the lock, with no other Jit in translated code
++    void Clear() {
++        block_of_code.ClearCache();
++        emitter.ClearCache();
++        shared->clear_pending = false;
++    }
++
++    // under the lock
+     A32EmitX64::BlockDescriptor GetBasicBlock(IR::LocationDescriptor descriptor) {
+         auto block = emitter.GetBasicBlock(descriptor);
+         if (block)
+             return *block;
+ 
++        // the others stop and the cache is cleared once they have; it is still free for compiling meanwhile
+         constexpr size_t MINIMUM_REMAINING_CODESIZE = 1 * 1024 * 1024;
+-        if (block_of_code.SpaceRemaining() < MINIMUM_REMAINING_CODESIZE) {
+-            invalidate_entire_cache = true;
+-            PerformRequestedCacheInvalidation(HaltReason::CacheInvalidation);
++        const size_t margin = shared->users.size() > 1 ? conf.code_cache_size / 8 : MINIMUM_REMAINING_CODESIZE;
++        if (block_of_code.SpaceRemaining() < margin && !shared->clear_pending) {
++            RequestClear();
++        }
++        if (shared->clear_pending && block_of_code.SpaceRemaining() < MINIMUM_REMAINING_CODESIZE) {
++            // full: wait for the others to stop (unlocked, as they may need the lock to get there)
++            while (shared->clear_pending && !AllOthersSafe()) {
++                emitter.lock.unlock();
++                YieldThread();
++                emitter.lock.lock();
++            }
++            if (shared->clear_pending) {
++                Clear();
++            }
++            FlushIfStale();
++        } else if (shared->clear_pending && AllOthersSafe()) {
++            Clear();
++            FlushIfStale();
+         }
+         block_of_code.EnsureMemoryCommitted(MINIMUM_REMAINING_CODESIZE);
+ 
+         IR::Block ir_block = A32::Translate(A32::LocationDescriptor{descriptor}, conf.callbacks, {conf.arch_version, conf.define_unpredictable_behaviour, conf.hook_hint_instructions});
+-        Optimization::PolyfillPass(ir_block, polyfill_options);
++        Optimization::PolyfillPass(ir_block, shared->polyfill_options);
+         Optimization::NamingPass(ir_block);
+         if (conf.HasOptimization(OptimizationFlag::GetSetElimination)) {
+             Optimization::A32GetSetElimination(ir_block, {.convert_nz_to_nzc = true, .precise_memory_aborts = conf.check_halt_on_memory_access});
+@@ -234,45 +363,28 @@ private:
+         return emitter.Emit(ir_block);
+     }
+ 
+-    void PerformRequestedCacheInvalidation(HaltReason hr) {
+-        if (Has(hr, HaltReason::CacheInvalidation)) {
+-            std::unique_lock lock{invalidation_mutex};
+-
+-            ClearHalt(HaltReason::CacheInvalidation);
+-
+-            if (!invalidate_entire_cache && invalid_cache_ranges.empty()) {
+-                return;
+-            }
+-
+-            jit_state.ResetRSB();
+-            if (invalidate_entire_cache) {
+-                block_of_code.ClearCache();
+-                emitter.ClearCache();
+-            } else {
+-                emitter.InvalidateCacheRanges(invalid_cache_ranges);
+-            }
+-            invalid_cache_ranges.clear();
+-            invalidate_entire_cache = false;
+-        }
+-    }
+-
+     A32JitState jit_state;
+-    BlockOfCode block_of_code;
+-    A32EmitX64 emitter;
+-    Optimization::PolyfillOptions polyfill_options;
+-
+-    const A32::UserConfig conf;
++    std::shared_ptr<SharedCode> shared;
++    BlockOfCode& block_of_code;
++    A32EmitX64& emitter;
++    const A32::UserConfig& conf;
+ 
+     Jit* jit_interface;
+ 
+-    // Requests made during execution to invalidate the cache are queued up here.
+-    bool invalidate_entire_cache = false;
+-    boost::icl::interval_set<u32> invalid_cache_ranges;
+-    std::mutex invalidation_mutex;
++    std::unique_ptr<A32EmitX64::FastDispatchEntry[]> fast_dispatch_table;
++    u64 seen_generation = 0;
++    std::atomic<int> state{Outside};
+ };
+ 
++static CodePtr GetCurrentBlockThunk(void*, void* jit_state) {
++    return static_cast<Jit::Impl*>(static_cast<A32JitState*>(jit_state)->owner)->LookUp(false);
++}
++
+ Jit::Jit(UserConfig conf)
+-        : impl(std::make_unique<Impl>(this, std::move(conf))) {}
++        : impl(std::make_unique<Impl>(this, std::move(conf), nullptr)) {}
++
++Jit::Jit(UserConfig conf, Jit* share_code_with)
++        : impl(std::make_unique<Impl>(this, std::move(conf), share_code_with ? share_code_with->impl.get() : nullptr)) {}
+ 
+ Jit::~Jit() = default;
+ 
+@@ -340,6 +452,10 @@ void Jit::SetFpscr(std::uint32_t value) {
+     impl->SetFpscr(value);
+ }
+ 
++std::uint32_t& Jit::UserWord(std::size_t i) {
++    return impl->UserWord(i);
++}
++
+ void Jit::ClearExclusiveState() {
+     impl->ClearExclusiveState();
+ }
+diff --git a/src/dynarmic/backend/x64/a32_jitstate.h b/src/dynarmic/backend/x64/a32_jitstate.h
+index cc13abf..144fcee 100644
+--- a/src/dynarmic/backend/x64/a32_jitstate.h
++++ b/src/dynarmic/backend/x64/a32_jitstate.h
+@@ -44,6 +44,9 @@ struct A32JitState {
+ 
+     // Exclusive state
+     u32 exclusive_state = 0;
++    // the exclusive address and value, without the global monitor (Unsafe_IgnoreGlobalMonitor)
++    u64 exclusive_address = 0;
++    alignas(16) std::array<u64, 2> exclusive_value{};
+ 
+     static constexpr size_t RSBSize = 8;  // MUST be a power of 2.
+     static constexpr size_t RSBPtrMask = RSBSize - 1;
+@@ -58,6 +61,12 @@ struct A32JitState {
+     u32 Fpscr() const;
+     void SetFpscr(u32 FPSCR);
+ 
++    // the Jit this is the state of, its fast dispatch table and its words a coprocessor may keep here
++    // (UserConfig::jit_state_words): the code of Jits sharing it finds them from the state (r15)
++    void* owner = nullptr;
++    void* fast_dispatch_table = nullptr;
++    std::array<u32, 2> user_words{};
++
+     u64 GetUniqueHash() const noexcept {
+         return (static_cast<u64>(upper_location_descriptor) << 32) | (static_cast<u64>(Reg[15]));
+     }
+diff --git a/src/dynarmic/backend/x64/a64_emit_x64.h b/src/dynarmic/backend/x64/a64_emit_x64.h
+index ed49315..2e37539 100644
+--- a/src/dynarmic/backend/x64/a64_emit_x64.h
++++ b/src/dynarmic/backend/x64/a64_emit_x64.h
+@@ -117,6 +117,7 @@ protected:
+     void EmitExclusiveReadMemory(A64EmitContext& ctx, IR::Inst* inst);
+     template<std::size_t bitsize, auto callback>
+     void EmitExclusiveWriteMemory(A64EmitContext& ctx, IR::Inst* inst);
++    void EmitExclusiveSlot(Xbyak::Reg64 pointer, bool value);
+     template<std::size_t bitsize, auto callback>
+     void EmitExclusiveReadMemoryInline(A64EmitContext& ctx, IR::Inst* inst);
+     template<std::size_t bitsize, auto callback>
+diff --git a/src/dynarmic/backend/x64/a64_jitstate.h b/src/dynarmic/backend/x64/a64_jitstate.h
+index 0929e81..0d5ea34 100644
+--- a/src/dynarmic/backend/x64/a64_jitstate.h
++++ b/src/dynarmic/backend/x64/a64_jitstate.h
+@@ -49,6 +49,9 @@ struct A64JitState {
+     // Exclusive state
+     static constexpr u64 RESERVATION_GRANULE_MASK = 0xFFFF'FFFF'FFFF'FFF0ull;
+     u8 exclusive_state = 0;
++    // the exclusive address and value, without the global monitor (Unsafe_IgnoreGlobalMonitor)
++    u64 exclusive_address = 0;
++    alignas(16) std::array<u64, 2> exclusive_value{};
+ 
+     static constexpr size_t RSBSize = 8;  // MUST be a power of 2.
+     static constexpr size_t RSBPtrMask = RSBSize - 1;
+diff --git a/src/dynarmic/backend/x64/block_of_code.cpp b/src/dynarmic/backend/x64/block_of_code.cpp
+index 22d9868..7cb125d 100644
+--- a/src/dynarmic/backend/x64/block_of_code.cpp
++++ b/src/dynarmic/backend/x64/block_of_code.cpp
+@@ -367,7 +367,7 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
+         cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
+         jng(return_to_caller);
+     }
+-    cb.LookupBlock->EmitCall(*this);
++    cb.LookupBlock->EmitCall(*this, [this](RegList param) { mov(param[0], r15); });  // and the state, for Jits sharing the code
+     jmp(ABI_RETURN);
+ 
+     align();
+@@ -380,7 +380,7 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
+         jng(return_to_caller_mxcsr_already_exited);
+     }
+     SwitchMxcsrOnEntry();
+-    cb.LookupBlock->EmitCall(*this);
++    cb.LookupBlock->EmitCall(*this, [this](RegList param) { mov(param[0], r15); });  // and the state, for Jits sharing the code
+     jmp(ABI_RETURN);
+ 
+     align();
+@@ -446,7 +446,7 @@ void BlockOfCode::UpdateTicks() {
+ }
+ 
+ void BlockOfCode::LookupBlock() {
+-    cb.LookupBlock->EmitCall(*this);
++    cb.LookupBlock->EmitCall(*this, [this](RegList param) { mov(param[0], r15); });  // and the state, for Jits sharing the code
+ }
+ 
+ void BlockOfCode::LoadRequiredFlagsForCondFromRax(IR::Cond cond) {
+diff --git a/src/dynarmic/backend/x64/emit_x64.cpp b/src/dynarmic/backend/x64/emit_x64.cpp
+index 902ddef..221dd46 100644
+--- a/src/dynarmic/backend/x64/emit_x64.cpp
++++ b/src/dynarmic/backend/x64/emit_x64.cpp
+@@ -88,8 +88,8 @@ void EmitX64::PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, I
+ 
+     code.mov(loc_desc_reg, target.Value());
+ 
+-    patch_information[target].mov_rcx.push_back(code.getCurr());
+     EmitPatchMovRcx(target_code_ptr);
++    patch_information[target].mov_rcx.push_back(patch_disp);
+ 
+     code.mov(qword[r15 + index_reg * 8 + code.GetJitStateInfo().offsetof_rsb_location_descriptors], loc_desc_reg);
+     code.mov(qword[r15 + index_reg * 8 + code.GetJitStateInfo().offsetof_rsb_codeptrs], rcx);
+@@ -355,30 +355,20 @@ void EmitX64::EmitTerminal(IR::Terminal terminal, IR::LocationDescriptor initial
+ }
+ 
+ void EmitX64::Patch(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr) {
+-    const CodePtr save_code_ptr = code.getCurr();
++    // each site's aligned displacement (EmitPatch*), stored atomically: other threads may be running the code
+     const PatchInformation& patch_info = patch_information[target_desc];
++    const u8* const target = static_cast<const u8*>(target_code_ptr ? target_code_ptr : code.GetReturnFromRunCodeAddress());
+ 
+-    for (CodePtr location : patch_info.jg) {
+-        code.SetCodePtr(location);
+-        EmitPatchJg(target_desc, target_code_ptr);
+-    }
+-
+-    for (CodePtr location : patch_info.jz) {
+-        code.SetCodePtr(location);
+-        EmitPatchJz(target_desc, target_code_ptr);
+-    }
+-
+-    for (CodePtr location : patch_info.jmp) {
+-        code.SetCodePtr(location);
+-        EmitPatchJmp(target_desc, target_code_ptr);
++    for (const auto* sites : {&patch_info.jg, &patch_info.jz, &patch_info.jmp}) {
++        for (CodePtr location : *sites) {
++            const u8* disp = static_cast<const u8*>(location);
++            __atomic_store_n(const_cast<u32*>(reinterpret_cast<const u32*>(disp)), static_cast<u32>(target - (disp + 4)), __ATOMIC_RELEASE);
++        }
+     }
+ 
+     for (CodePtr location : patch_info.mov_rcx) {
+-        code.SetCodePtr(location);
+-        EmitPatchMovRcx(target_code_ptr);
++        __atomic_store_n(const_cast<u64*>(static_cast<const u64*>(location)), reinterpret_cast<u64>(target), __ATOMIC_RELEASE);
+     }
+-
+-    code.SetCodePtr(save_code_ptr);
+ }
+ 
+ void EmitX64::Unpatch(const IR::LocationDescriptor& target_desc) {
+diff --git a/src/dynarmic/backend/x64/emit_x64.h b/src/dynarmic/backend/x64/emit_x64.h
+index 5a46f04..f97a5eb 100644
+--- a/src/dynarmic/backend/x64/emit_x64.h
++++ b/src/dynarmic/backend/x64/emit_x64.h
+@@ -134,6 +134,7 @@ protected:
+     virtual void EmitPatchJz(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) = 0;
+     virtual void EmitPatchJmp(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) = 0;
+     virtual void EmitPatchMovRcx(CodePtr target_code_ptr = nullptr) = 0;
++    CodePtr patch_disp = nullptr;  // the displacement (or immediate) the last EmitPatch* emitted, which Patch rewrites
+ 
+     // State
+     BlockOfCode& code;
+diff --git a/src/dynarmic/backend/x64/emit_x64_memory.cpp.inc b/src/dynarmic/backend/x64/emit_x64_memory.cpp.inc
+index 272b896..b63871d 100644
+--- a/src/dynarmic/backend/x64/emit_x64_memory.cpp.inc
++++ b/src/dynarmic/backend/x64/emit_x64_memory.cpp.inc
+@@ -330,6 +330,18 @@ void AxxEmitX64::EmitExclusiveWriteMemory(AxxEmitContext& ctx, IR::Inst* inst) {
+     EmitCheckMemoryAbort(ctx, inst);
+ }
+ 
++// where this processor's exclusive address or value is kept: without the global monitor nothing else looks at them,
++// so they are in the running Jit's state (Jits may share the code)
++void AxxEmitX64::EmitExclusiveSlot(Xbyak::Reg64 pointer, bool value) {
++    if (conf.HasOptimization(OptimizationFlag::Unsafe_IgnoreGlobalMonitor)) {
++        code.lea(pointer, ptr[r15 + (value ? offsetof(AxxJitState, exclusive_value) : offsetof(AxxJitState, exclusive_address))]);
++    } else if (value) {
++        code.mov(pointer, mcl::bit_cast<u64>(GetExclusiveMonitorValuePointer(conf.global_monitor, conf.processor_id)));
++    } else {
++        code.mov(pointer, mcl::bit_cast<u64>(GetExclusiveMonitorAddressPointer(conf.global_monitor, conf.processor_id)));
++    }
++}
++
+ template<std::size_t bitsize, auto callback>
+ void AxxEmitX64::EmitExclusiveReadMemoryInline(AxxEmitContext& ctx, IR::Inst* inst) {
+     ASSERT(conf.global_monitor && conf.fastmem_pointer);
+@@ -359,7 +371,7 @@ void AxxEmitX64::EmitExclusiveReadMemoryInline(AxxEmitContext& ctx, IR::Inst* in
+     EmitExclusiveLock(code, conf, tmp, tmp2.cvt32());
+ 
+     code.mov(code.byte[r15 + offsetof(AxxJitState, exclusive_state)], u8(1));
+-    code.mov(tmp, mcl::bit_cast<u64>(GetExclusiveMonitorAddressPointer(conf.global_monitor, conf.processor_id)));
++    EmitExclusiveSlot(tmp, false);
+     code.mov(qword[tmp], vaddr);
+ 
+     const auto fastmem_marker = ShouldFastmem(ctx, inst);
+@@ -393,7 +405,7 @@ void AxxEmitX64::EmitExclusiveReadMemoryInline(AxxEmitContext& ctx, IR::Inst* in
+         code.call(wrapped_fn);
+     }
+ 
+-    code.mov(tmp, mcl::bit_cast<u64>(GetExclusiveMonitorValuePointer(conf.global_monitor, conf.processor_id)));
++    EmitExclusiveSlot(tmp, true);
+     EmitWriteMemoryMov<bitsize>(code, tmp, value_idx, false);
+ 
+     EmitExclusiveUnlock(code, conf, tmp, tmp2.cvt32());
+@@ -440,7 +452,7 @@ void AxxEmitX64::EmitExclusiveWriteMemoryInline(AxxEmitContext& ctx, IR::Inst* i
+ 
+     SharedLabel end = GenSharedLabel();
+ 
+-    code.mov(tmp, mcl::bit_cast<u64>(GetExclusiveMonitorAddressPointer(conf.global_monitor, conf.processor_id)));
++    EmitExclusiveSlot(tmp, false);
+     code.mov(status, u32(1));
+     code.cmp(code.byte[r15 + offsetof(AxxJitState, exclusive_state)], u8(0));
+     code.je(*end, code.T_NEAR);
+@@ -450,7 +462,7 @@ void AxxEmitX64::EmitExclusiveWriteMemoryInline(AxxEmitContext& ctx, IR::Inst* i
+     EmitExclusiveTestAndClear(code, conf, vaddr, tmp, rax);
+ 
+     code.mov(code.byte[r15 + offsetof(AxxJitState, exclusive_state)], u8(0));
+-    code.mov(tmp, mcl::bit_cast<u64>(GetExclusiveMonitorValuePointer(conf.global_monitor, conf.processor_id)));
++    EmitExclusiveSlot(tmp, true);
+ 
+     if constexpr (bitsize == 128) {
+         code.mov(rax, qword[tmp + 0]);
+diff --git a/src/dynarmic/interface/A32/a32.h b/src/dynarmic/interface/A32/a32.h
+index b30b9b9..5824c26 100644
+--- a/src/dynarmic/interface/A32/a32.h
++++ b/src/dynarmic/interface/A32/a32.h
+@@ -20,6 +20,12 @@ namespace A32 {
+ class Jit final {
+ public:
+     explicit Jit(UserConfig conf);
++    /**
++     * A Jit sharing share_code_with's code (x64 backend): what one compiles, the others run, each on its own thread
++     * and with its own state. conf's callbacks, coprocessors and options are ignored: the code calls those of the
++     * first Jit's conf, which must find the running Jit themselves (coprocessor words through UserWord).
++     */
++    Jit(UserConfig conf, Jit* share_code_with);
+     ~Jit();
+ 
+     /**
+@@ -84,6 +90,9 @@ public:
+     std::uint32_t Fpscr() const;
+     void SetFpscr(std::uint32_t value);
+ 
++    /// The words of this Jit's state a coprocessor gives out through UserConfig::jit_state_words.
++    std::uint32_t& UserWord(std::size_t i);
++
+     /// Clears exclusive state for this core.
+     void ClearExclusiveState();
+ 
+@@ -104,10 +113,11 @@ public:
+      */
+     std::vector<std::string> Disassemble() const;
+ 
++    struct Impl;
++
+ private:
+     bool is_executing = false;
+ 
+-    struct Impl;
+     std::unique_ptr<Impl> impl;
+ };
+ 
+diff --git a/src/dynarmic/interface/A32/config.h b/src/dynarmic/interface/A32/config.h
+index 360df06..c8d9072 100644
+--- a/src/dynarmic/interface/A32/config.h
++++ b/src/dynarmic/interface/A32/config.h
+@@ -234,6 +234,12 @@ struct UserConfig {
+     ///       in unusual behavior.
+     bool always_little_endian = false;
+ 
++    /// Words a coprocessor may return pointers to (as CallbackOrAccessOneWord) that stand for the running Jit's own
++    /// Jit::UserWord(i), kept in its state: for Jits sharing their code (Jit(UserConfig, Jit*)), whose translated code
++    /// can't hold one Jit's address. x64 backend only.
++    static constexpr std::size_t jit_state_word_count = 2;
++    std::uint32_t* jit_state_words = nullptr;
++
+     // Minimum size is about 8MiB. Maximum size is about 128MiB (arm64 host) or 2GiB (x64 host).
+     // Maximum size is limited by the maximum length of a x86_64 / arm64 jump.
+     size_t code_cache_size = 128 * 1024 * 1024;  // bytes
