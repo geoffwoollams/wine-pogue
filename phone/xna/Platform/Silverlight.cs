@@ -37,6 +37,8 @@ namespace Microsoft.Xna.Framework
             UiThread.Claim();
             VideoCopier.Install();
             AppHost.Quit = () => { exiting = true; PhoneView.Quit(); };
+            // the phone turns with the page: Windows hears of it (full screen, the phone's screen in the middle turns)
+            WinePogue.Phone.Screen.Changed += Turned;
             try { app = start(); }
             catch (Exception e)
             {
@@ -44,6 +46,21 @@ namespace Microsoft.Xna.Framework
                 Log.Write("the app could not start: " + x);
                 if (!AppHost.Unhandled(x)) { exiting = true; }
             }
+        }
+
+        static bool? turnedLandscape;
+        static void Turned()
+        {
+            bool landscape = WinePogue.Phone.Screen.Landscape;
+            if (turnedLandscape == landscape) return;
+            turnedLandscape = landscape;
+            try
+            {
+                Windows.Graphics.Display.DisplayInformation.AutoRotationPreferences = landscape
+                    ? Windows.Graphics.Display.DisplayOrientations.Landscape | Windows.Graphics.Display.DisplayOrientations.LandscapeFlipped
+                    : Windows.Graphics.Display.DisplayOrientations.Portrait;
+            }
+            catch (Exception e) { Log.Write("AutoRotationPreferences: " + e.Message); }
         }
 
         GraphicsDevice Device
@@ -152,6 +169,7 @@ namespace Microsoft.Xna.Framework
                 uint pid = (uint)id;
                 if (state == TouchLocationState.Pressed && down.Count == 0) PointerArgs.Primary = pid;
                 var n = NativeBackground.FromPage(p);
+                if (state != TouchLocationState.Moved) Log.Trace($"native background pointer {state}: page {p.X:0},{p.Y:0} -> {n.X:0},{n.Y:0}");
                 try { Manipulation.Raise(state == TouchLocationState.Pressed ? 1 : state == TouchLocationState.Released ? 2 : 0, pid, (float)n.X, (float)n.Y, state != TouchLocationState.Released); }
                 catch (Exception e) { Log.Write("native background pointer: " + e.Message); }
             }
