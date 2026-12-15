@@ -2525,23 +2525,15 @@ namespace System.Windows.Navigation {
 }
 namespace System.Windows.Navigation {
 public sealed partial class UriMapper : global::System.Windows.Navigation.UriMapperBase {
-    [global::WinePogue.Phone.Stub] public global::System.Collections.ObjectModel.Collection<global::System.Windows.Navigation.UriMapping> UriMappings { get { global::WinePogue.Phone.Stub.Missing("UriMapper.UriMappings"); return default; } }
-    [global::WinePogue.Phone.Stub] public UriMapper() { global::WinePogue.Phone.Stub.Missing("UriMapper..ctor"); }
-    [global::WinePogue.Phone.Stub] public override global::System.Uri MapUri(global::System.Uri uri) { global::WinePogue.Phone.Stub.Missing("UriMapper.MapUri"); return default; }
 }
 }
 namespace System.Windows.Navigation {
 public abstract partial class UriMapperBase {
     [global::WinePogue.Phone.Stub] public abstract global::System.Uri MapUri(global::System.Uri uri);
-    [global::WinePogue.Phone.Stub] protected UriMapperBase() { global::WinePogue.Phone.Stub.Missing("UriMapperBase..ctor"); }
 }
 }
 namespace System.Windows.Navigation {
 public sealed partial class UriMapping {
-    [global::WinePogue.Phone.Stub] public global::System.Uri Uri { get { global::WinePogue.Phone.Stub.Missing("UriMapping.Uri"); return default; } set { global::WinePogue.Phone.Stub.Missing("UriMapping.Uri"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Uri MappedUri { get { global::WinePogue.Phone.Stub.Missing("UriMapping.MappedUri"); return default; } set { global::WinePogue.Phone.Stub.Missing("UriMapping.MappedUri"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Uri MapUri(global::System.Uri uri) { global::WinePogue.Phone.Stub.Missing("UriMapping.MapUri"); return default; }
-    [global::WinePogue.Phone.Stub] public UriMapping() { global::WinePogue.Phone.Stub.Missing("UriMapping..ctor"); }
 }
 }
 /* left out (types we cannot name):

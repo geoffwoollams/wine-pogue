@@ -100,24 +100,63 @@ namespace Microsoft.Xna.Framework
             Com.SafeRelease(ref provider);
         }
 
-        /* the native content into the back buffer (the device's current target), before the page is drawn over it */
-        internal static void Draw(GraphicsDevice device)
+        /* the native content into its layer: the phone's own portrait screen, whatever the page's orientation (the
+         * content turns itself for a landscape page, as on the phone); the page is drawn over it */
+        static RenderTarget2D layer;
+        static bool sizeLogged;
+        static int wantW, wantH;
+        internal static RenderTarget2D Draw(GraphicsDevice device)
         {
-            if (!Connect(device)) return;
-            var target = device.CurrentTarget ?? device.BackBufferTarget;
+            if (!Connect(device)) return null;
+            // until the content says what it wants: the page's own size (a landscape page offers a landscape surface)
+            int w = wantW > 0 ? wantW : (int)Layout.Screen.Width, h = wantH > 0 ? wantH : (int)Layout.Screen.Height;
+            if (layer == null || layer.IsDisposed || layer.Width != w || layer.Height != h)
+            {
+                layer?.Dispose();
+                layer = new RenderTarget2D(device, w, h, false, SurfaceFormat.Color, DepthFormat.Depth24Stencil8, 0, RenderTargetUsage.PreserveContents);
+            }
+            var saved = device.GetRenderTargets();
+            device.SetRenderTarget(layer);
+            device.Clear(Color.Black);
             long t = clock.Elapsed.Ticks;
-            var size = new DrawingSurfaceSizeF { width = target.Width, height = target.Height };
+            var size = new DrawingSurfaceSizeF { width = w, height = h };
             int hr = ((delegate* unmanaged[Stdcall]<IntPtr, long*, DrawingSurfaceSizeF*, int>)Com.Vt(provider)[5])(provider, &t, &size);
-            if (hr < 0) { Log.Write($"native background PrepareResources: 0x{hr:x8}"); return; }
-            if ((int)size.width != target.Width || (int)size.height != target.Height)
-                Wanted = new Point((int)size.width, (int)size.height);
-            hr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, IntPtr, int>)Com.Vt(provider)[6])(provider, device1, context1, target.Rtv);
+            if (hr < 0) Log.Write($"native background PrepareResources: 0x{hr:x8}");
+            else if (((int)size.width != w || (int)size.height != h) && size.width >= 1 && size.height >= 1 && size.width <= 4096 && size.height <= 4096)
+            {
+                // the content's own resolution (the phone's pixels), from the next frame on
+                if (!sizeLogged) { sizeLogged = true; Log.Write($"native background wants {size.width}x{size.height} (given {w}x{h})"); }
+                wantW = (int)size.width; wantH = (int)size.height;
+            }
+            if (hr >= 0)
+            {
+                hr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, IntPtr, int>)Com.Vt(provider)[6])(provider, device1, context1, layer.Rtv);
+                if (hr < 0) Log.Write($"native background Draw: 0x{hr:x8}");
+            }
             device.ForgetState();
-            if (hr < 0) Log.Write($"native background Draw: 0x{hr:x8}");
+            device.SetRenderTargets(saved);
+            return layer;
         }
 
-        /* the size the native content asked for (it draws at the back buffer's) */
-        internal static Point? Wanted;
+        /* the layer (portrait, the phone's own) onto the page: a landscape page is the phone held with its top to the left */
+        /* the content is turned when it is portrait (the phone's own way up) on a landscape page */
+        static bool Turned => WinePogue.Phone.Screen.Landscape && (layer == null || layer.Height > layer.Width);
+        internal static System.Windows.Rect PageRect => Turned || !WinePogue.Phone.Screen.Landscape
+            ? new System.Windows.Rect(0, 0, Math.Min(Layout.Screen.Width, Layout.Screen.Height), Math.Max(Layout.Screen.Width, Layout.Screen.Height))
+            : new System.Windows.Rect(0, 0, Math.Max(Layout.Screen.Width, Layout.Screen.Height), Math.Min(Layout.Screen.Width, Layout.Screen.Height));
+        internal static System.Windows.Media.Matrix ToPage()
+        {
+            if (!Turned) return System.Windows.Media.Matrix.Identity;
+            double w = Math.Min(Layout.Screen.Width, Layout.Screen.Height);
+            return new System.Windows.Media.Matrix(0, -1, 1, 0, 0, w);   // (x, y) -> (y, w - x)
+        }
+        /* a point of the page in the layer's (the phone's own) coordinates */
+        internal static System.Windows.Point FromPage(System.Windows.Point p)
+        {
+            if (!Turned) return p;
+            double w = Math.Min(Layout.Screen.Width, Layout.Screen.Height);
+            return new System.Windows.Point(w - p.Y, p.X);
+        }
 
         [StructLayout(LayoutKind.Sequential)] struct DrawingSurfaceSizeF { public float width, height; }
     }

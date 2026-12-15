@@ -156,10 +156,6 @@ public static partial class WebRequestCreator {
 }
 namespace System.Net {
 public static partial class HttpUtility {
-    [global::WinePogue.Phone.Stub] public static string HtmlDecode(string html) { global::WinePogue.Phone.Stub.Missing("HttpUtility.HtmlDecode"); return default; }
-    [global::WinePogue.Phone.Stub] public static string HtmlEncode(string html) { global::WinePogue.Phone.Stub.Missing("HttpUtility.HtmlEncode"); return default; }
-    [global::WinePogue.Phone.Stub] public static string UrlEncode(string url) { global::WinePogue.Phone.Stub.Missing("HttpUtility.UrlEncode"); return default; }
-    [global::WinePogue.Phone.Stub] public static string UrlDecode(string url) { global::WinePogue.Phone.Stub.Missing("HttpUtility.UrlDecode"); return default; }
 }
 }
 namespace System.Runtime.InteropServices.Automation {
@@ -3878,12 +3874,6 @@ public static partial class XamlReader {
 }
 namespace System.Windows.Markup {
 public sealed partial class XmlLanguage {
-    [global::WinePogue.Phone.Stub] public string IetfLanguageTag { get { global::WinePogue.Phone.Stub.Missing("XmlLanguage.IetfLanguageTag"); return default; } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.Markup.XmlLanguage GetLanguage(string ietfLanguageTag) { global::WinePogue.Phone.Stub.Missing("XmlLanguage.GetLanguage"); return default; }
-    [global::WinePogue.Phone.Stub] public static bool operator ==(global::System.Windows.Markup.XmlLanguage xmlLanguage1, global::System.Windows.Markup.XmlLanguage xmlLanguage2) { global::WinePogue.Phone.Stub.Missing("XmlLanguage.op_Equality"); return default; }
-    [global::WinePogue.Phone.Stub] public static bool operator !=(global::System.Windows.Markup.XmlLanguage xmlLanguage1, global::System.Windows.Markup.XmlLanguage xmlLanguage2) { global::WinePogue.Phone.Stub.Missing("XmlLanguage.op_Inequality"); return default; }
-    [global::WinePogue.Phone.Stub] public override bool Equals(object obj) { global::WinePogue.Phone.Stub.Missing("XmlLanguage.Equals"); return default; }
-    [global::WinePogue.Phone.Stub] public override int GetHashCode() { global::WinePogue.Phone.Stub.Missing("XmlLanguage.GetHashCode"); return default; }
     [global::WinePogue.Phone.Stub] internal XmlLanguage() { }
 }
 }

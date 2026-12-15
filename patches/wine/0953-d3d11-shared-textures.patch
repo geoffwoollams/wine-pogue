@@ -1,0 +1,586 @@
+Subject: d3d11: Shared textures between the devices of a process, with keyed mutexes
+
+Windows Phone 8.0 games with their own Direct3D engine (Assassin's Creed
+Pirates) draw with a device of their own at feature level 9_3 into a shared
+texture with a keyed mutex, and open it on the device Silverlight gives their
+DrawingSurfaceBackgroundGrid. Wine refused sharing below feature level 10_0
+(Direct3D 11.1 allows 2D textures there), had no IDXGIKeyedMutex and no shared
+handles (GetSharedHandle, CreateSharedHandle, OpenSharedResource,
+OpenSharedResource1 were stubs).
+
+A shared handle now names the texture within the process (a small section
+holding the texture). Opening it on another device makes a twin texture of the
+same size and format; releasing the keyed mutex on the texture that was created
+shared copies its picture out, and acquiring it on a twin copies the newest
+picture in. Acquiring a mutex the texture already holds succeeds. Sharing with
+other processes is not supported.
+diff --git a/dlls/d3d11/d3d11_private.h b/dlls/d3d11/d3d11_private.h
+--- a/dlls/d3d11/d3d11_private.h
++++ b/dlls/d3d11/d3d11_private.h
+@@ -143,8 +143,17 @@
+     struct wined3d_swapchain *swapchain;
+     D3D11_TEXTURE2D_DESC desc;
+     ID3D11Device5 *device;
++
++    /* sharing with another device of this process (OpenSharedResource) */
++    IDXGIKeyedMutex IDXGIKeyedMutex_iface;
++    struct d3d_shared_texture *shared;
++    LONG shared_seen;
++    BOOL shared_twin;
++    ID3D11Texture2D *staging;
+ };
+ 
++HRESULT d3d_texture2d_open_shared(struct d3d_device *device, HANDLE handle, REFIID iid, void **out);
++
+ static inline struct d3d_texture2d *impl_from_ID3D11Texture2D(ID3D11Texture2D *iface)
+ {
+     return CONTAINING_RECORD(iface, struct d3d_texture2d, ID3D11Texture2D_iface);
+diff --git a/dlls/d3d11/device.c b/dlls/d3d11/device.c
+--- a/dlls/d3d11/device.c
++++ b/dlls/d3d11/device.c
+@@ -4625,9 +4625,11 @@
+ static HRESULT STDMETHODCALLTYPE d3d11_device_OpenSharedResource(ID3D11Device5 *iface, HANDLE resource, REFIID iid,
+         void **out)
+ {
+-    FIXME("iface %p, resource %p, iid %s, out %p stub!\n", iface, resource, debugstr_guid(iid), out);
++    struct d3d_device *device = impl_from_ID3D11Device5(iface);
+ 
+-    return E_NOTIMPL;
++    TRACE("iface %p, resource %p, iid %s, out %p.\n", iface, resource, debugstr_guid(iid), out);
++
++    return d3d_texture2d_open_shared(device, resource, iid, out);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d3d11_device_CheckFormatSupport(ID3D11Device5 *iface, DXGI_FORMAT format,
+@@ -5270,9 +5272,11 @@
+ static HRESULT STDMETHODCALLTYPE d3d11_device_OpenSharedResource1(ID3D11Device5 *iface, HANDLE handle,
+         REFIID iid, void **resource)
+ {
+-    FIXME("iface %p, handle %p, iid %s, resource %p stub!\n", iface, handle, debugstr_guid(iid), resource);
++    struct d3d_device *device = impl_from_ID3D11Device5(iface);
+ 
+-    return E_NOTIMPL;
++    TRACE("iface %p, handle %p, iid %s, resource %p.\n", iface, handle, debugstr_guid(iid), resource);
++
++    return d3d_texture2d_open_shared(device, handle, iid, resource);
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE d3d11_device_OpenSharedResourceByName(ID3D11Device5 *iface, const WCHAR *name,
+diff --git a/dlls/d3d11/texture.c b/dlls/d3d11/texture.c
+--- a/dlls/d3d11/texture.c
++++ b/dlls/d3d11/texture.c
+@@ -509,6 +509,365 @@
+ 
+ /* ID3D11Texture2D methods */
+ 
++/* Shared textures, between the Direct3D devices of this process. The devices don't share their memory: a texture
++ * opened on another device is a twin of the same size and format, and the picture moves between them through the
++ * keyed mutex: releasing it on the texture that was created shared copies its picture out, and acquiring it on a
++ * twin copies the newest picture in (the creator draws, the twins read). Windows Phone apps hand their
++ * DrawingSurface content over this way. */
++struct d3d_shared_texture
++{
++    LONG refcount;
++    LONG members;
++    SRWLOCK lock;
++    CONDITION_VARIABLE released;
++    UINT64 key;
++    BOOL held;
++    struct d3d_texture2d *holder;
++    LONG serial;
++    BYTE *data;
++    UINT pitch, rows;
++};
++
++static struct d3d_shared_texture *d3d_shared_texture_create(void)
++{
++    struct d3d_shared_texture *shared;
++
++    if (!(shared = calloc(1, sizeof(*shared))))
++        return NULL;
++    shared->refcount = 1;
++    shared->members = 1;
++    InitializeSRWLock(&shared->lock);
++    InitializeConditionVariable(&shared->released);
++    return shared;
++}
++
++static void d3d_shared_texture_leave(struct d3d_shared_texture *shared)
++{
++    InterlockedDecrement(&shared->members);
++    if (!InterlockedDecrement(&shared->refcount))
++    {
++        free(shared->data);
++        free(shared);
++    }
++}
++
++static unsigned int d3d_shared_texture_rows(const D3D11_TEXTURE2D_DESC *desc)
++{
++    switch (desc->Format)
++    {
++        case DXGI_FORMAT_BC1_TYPELESS: case DXGI_FORMAT_BC1_UNORM: case DXGI_FORMAT_BC1_UNORM_SRGB:
++        case DXGI_FORMAT_BC2_TYPELESS: case DXGI_FORMAT_BC2_UNORM: case DXGI_FORMAT_BC2_UNORM_SRGB:
++        case DXGI_FORMAT_BC3_TYPELESS: case DXGI_FORMAT_BC3_UNORM: case DXGI_FORMAT_BC3_UNORM_SRGB:
++        case DXGI_FORMAT_BC4_TYPELESS: case DXGI_FORMAT_BC4_UNORM: case DXGI_FORMAT_BC4_SNORM:
++        case DXGI_FORMAT_BC5_TYPELESS: case DXGI_FORMAT_BC5_UNORM: case DXGI_FORMAT_BC5_SNORM:
++        case DXGI_FORMAT_BC6H_TYPELESS: case DXGI_FORMAT_BC6H_UF16: case DXGI_FORMAT_BC6H_SF16:
++        case DXGI_FORMAT_BC7_TYPELESS: case DXGI_FORMAT_BC7_UNORM: case DXGI_FORMAT_BC7_UNORM_SRGB:
++            return (desc->Height + 3) / 4;
++        default:
++            return desc->Height;
++    }
++}
++
++/* the texture's picture (its first subresource) into the shared copy, on the texture's own device */
++static void d3d_texture2d_shared_read(struct d3d_texture2d *texture)
++{
++    struct d3d_shared_texture *shared = texture->shared;
++    D3D11_MAPPED_SUBRESOURCE map;
++    ID3D11DeviceContext *context;
++    D3D11_TEXTURE2D_DESC desc;
++    unsigned int rows, y;
++    BYTE *data;
++
++    if (texture->desc.SampleDesc.Count > 1)
++        return;
++    if (!texture->staging)
++    {
++        desc = texture->desc;
++        desc.MipLevels = 1;
++        desc.ArraySize = 1;
++        desc.Usage = D3D11_USAGE_STAGING;
++        desc.BindFlags = 0;
++        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
++        desc.MiscFlags = 0;
++        if (FAILED(ID3D11Device5_CreateTexture2D(texture->device, &desc, NULL, &texture->staging)))
++        {
++            WARN("Failed to create the staging texture.\n");
++            return;
++        }
++    }
++    ID3D11Device5_GetImmediateContext(texture->device, &context);
++    ID3D11DeviceContext_CopySubresourceRegion(context, (ID3D11Resource *)texture->staging, 0, 0, 0, 0,
++            (ID3D11Resource *)&texture->ID3D11Texture2D_iface, 0, NULL);
++    if (SUCCEEDED(ID3D11DeviceContext_Map(context, (ID3D11Resource *)texture->staging, 0, D3D11_MAP_READ, 0, &map)))
++    {
++        rows = d3d_shared_texture_rows(&texture->desc);
++        if (shared->pitch != map.RowPitch || shared->rows != rows)
++        {
++            if ((data = realloc(shared->data, (size_t)map.RowPitch * rows)))
++            {
++                shared->data = data;
++                shared->pitch = map.RowPitch;
++                shared->rows = rows;
++            }
++        }
++        if (shared->pitch == map.RowPitch && shared->rows == rows)
++        {
++            for (y = 0; y < rows; ++y)
++                memcpy(shared->data + (size_t)y * shared->pitch, (BYTE *)map.pData + (size_t)y * map.RowPitch, map.RowPitch);
++            texture->shared_seen = InterlockedIncrement(&shared->serial);
++        }
++        ID3D11DeviceContext_Unmap(context, (ID3D11Resource *)texture->staging, 0);
++    }
++    ID3D11DeviceContext_Release(context);
++}
++
++/* the newest shared picture into the texture, on its own device */
++static void d3d_texture2d_shared_write(struct d3d_texture2d *texture)
++{
++    struct d3d_shared_texture *shared = texture->shared;
++    ID3D11DeviceContext *context;
++
++    if (!shared->data || texture->shared_seen == shared->serial || texture->desc.SampleDesc.Count > 1)
++        return;
++    ID3D11Device5_GetImmediateContext(texture->device, &context);
++    ID3D11DeviceContext_UpdateSubresource(context, (ID3D11Resource *)&texture->ID3D11Texture2D_iface, 0, NULL,
++            shared->data, shared->pitch, shared->pitch * shared->rows);
++    ID3D11DeviceContext_Release(context);
++    texture->shared_seen = shared->serial;
++}
++
++static inline struct d3d_texture2d *impl_from_IDXGIKeyedMutex(IDXGIKeyedMutex *iface)
++{
++    return CONTAINING_RECORD(iface, struct d3d_texture2d, IDXGIKeyedMutex_iface);
++}
++
++static HRESULT STDMETHODCALLTYPE d3d_keyed_mutex_QueryInterface(IDXGIKeyedMutex *iface, REFIID riid, void **object)
++{
++    struct d3d_texture2d *texture = impl_from_IDXGIKeyedMutex(iface);
++
++    return ID3D11Texture2D_QueryInterface(&texture->ID3D11Texture2D_iface, riid, object);
++}
++
++static ULONG STDMETHODCALLTYPE d3d_keyed_mutex_AddRef(IDXGIKeyedMutex *iface)
++{
++    struct d3d_texture2d *texture = impl_from_IDXGIKeyedMutex(iface);
++
++    return ID3D11Texture2D_AddRef(&texture->ID3D11Texture2D_iface);
++}
++
++static ULONG STDMETHODCALLTYPE d3d_keyed_mutex_Release(IDXGIKeyedMutex *iface)
++{
++    struct d3d_texture2d *texture = impl_from_IDXGIKeyedMutex(iface);
++
++    return ID3D11Texture2D_Release(&texture->ID3D11Texture2D_iface);
++}
++
++static HRESULT d3d_keyed_mutex_resource(struct d3d_texture2d *texture, IDXGIResource **resource)
++{
++    return IUnknown_QueryInterface(texture->dxgi_resource, &IID_IDXGIResource, (void **)resource);
++}
++
++static HRESULT STDMETHODCALLTYPE d3d_keyed_mutex_SetPrivateData(IDXGIKeyedMutex *iface,
++        REFGUID guid, UINT data_size, const void *data)
++{
++    struct d3d_texture2d *texture = impl_from_IDXGIKeyedMutex(iface);
++    IDXGIResource *resource;
++    HRESULT hr;
++
++    if (FAILED(hr = d3d_keyed_mutex_resource(texture, &resource)))
++        return hr;
++    hr = IDXGIResource_SetPrivateData(resource, guid, data_size, data);
++    IDXGIResource_Release(resource);
++    return hr;
++}
++
++static HRESULT STDMETHODCALLTYPE d3d_keyed_mutex_SetPrivateDataInterface(IDXGIKeyedMutex *iface,
++        REFGUID guid, const IUnknown *object)
++{
++    struct d3d_texture2d *texture = impl_from_IDXGIKeyedMutex(iface);
++    IDXGIResource *resource;
++    HRESULT hr;
++
++    if (FAILED(hr = d3d_keyed_mutex_resource(texture, &resource)))
++        return hr;
++    hr = IDXGIResource_SetPrivateDataInterface(resource, guid, object);
++    IDXGIResource_Release(resource);
++    return hr;
++}
++
++static HRESULT STDMETHODCALLTYPE d3d_keyed_mutex_GetPrivateData(IDXGIKeyedMutex *iface,
++        REFGUID guid, UINT *data_size, void *data)
++{
++    struct d3d_texture2d *texture = impl_from_IDXGIKeyedMutex(iface);
++    IDXGIResource *resource;
++    HRESULT hr;
++
++    if (FAILED(hr = d3d_keyed_mutex_resource(texture, &resource)))
++        return hr;
++    hr = IDXGIResource_GetPrivateData(resource, guid, data_size, data);
++    IDXGIResource_Release(resource);
++    return hr;
++}
++
++static HRESULT STDMETHODCALLTYPE d3d_keyed_mutex_GetParent(IDXGIKeyedMutex *iface, REFIID riid, void **parent)
++{
++    struct d3d_texture2d *texture = impl_from_IDXGIKeyedMutex(iface);
++    IDXGIResource *resource;
++    HRESULT hr;
++
++    if (FAILED(hr = d3d_keyed_mutex_resource(texture, &resource)))
++        return hr;
++    hr = IDXGIResource_GetParent(resource, riid, parent);
++    IDXGIResource_Release(resource);
++    return hr;
++}
++
++static HRESULT STDMETHODCALLTYPE d3d_keyed_mutex_GetDevice(IDXGIKeyedMutex *iface, REFIID riid, void **device)
++{
++    struct d3d_texture2d *texture = impl_from_IDXGIKeyedMutex(iface);
++    IDXGIResource *resource;
++    HRESULT hr;
++
++    if (FAILED(hr = d3d_keyed_mutex_resource(texture, &resource)))
++        return hr;
++    hr = IDXGIResource_GetDevice(resource, riid, device);
++    IDXGIResource_Release(resource);
++    return hr;
++}
++
++static HRESULT STDMETHODCALLTYPE d3d_keyed_mutex_AcquireSync(IDXGIKeyedMutex *iface, UINT64 key, DWORD timeout)
++{
++    struct d3d_texture2d *texture = impl_from_IDXGIKeyedMutex(iface);
++    struct d3d_shared_texture *shared = texture->shared;
++    ULONGLONG end = timeout == INFINITE ? 0 : GetTickCount64() + timeout;
++    DWORD left;
++
++    TRACE("iface %p, key %s, timeout %lu.\n", iface, wine_dbgstr_longlong(key), timeout);
++
++    AcquireSRWLockExclusive(&shared->lock);
++    if (shared->held && shared->holder == texture)
++    {
++        /* acquired again before it was released: it stays acquired */
++        WARN("Keyed mutex %p is already held.\n", iface);
++        ReleaseSRWLockExclusive(&shared->lock);
++        return S_OK;
++    }
++    while (shared->held || shared->key != key)
++    {
++        left = timeout == INFINITE ? INFINITE : (GetTickCount64() >= end ? 0 : (DWORD)(end - GetTickCount64()));
++        if (!left || !SleepConditionVariableSRW(&shared->released, &shared->lock, left, 0))
++        {
++            if (timeout == INFINITE) continue;
++            ReleaseSRWLockExclusive(&shared->lock);
++            return WAIT_TIMEOUT;
++        }
++    }
++    shared->held = TRUE;
++    shared->holder = texture;
++    ReleaseSRWLockExclusive(&shared->lock);
++
++    if (shared->members > 1 && texture->shared_twin)
++        d3d_texture2d_shared_write(texture);
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE d3d_keyed_mutex_ReleaseSync(IDXGIKeyedMutex *iface, UINT64 key)
++{
++    struct d3d_texture2d *texture = impl_from_IDXGIKeyedMutex(iface);
++    struct d3d_shared_texture *shared = texture->shared;
++
++    TRACE("iface %p, key %s.\n", iface, wine_dbgstr_longlong(key));
++
++    if (!shared->held || shared->holder != texture)
++        return DXGI_ERROR_INVALID_CALL;
++    if (shared->members > 1 && !texture->shared_twin)
++        d3d_texture2d_shared_read(texture);
++
++    AcquireSRWLockExclusive(&shared->lock);
++    shared->held = FALSE;
++    shared->holder = NULL;
++    shared->key = key;
++    ReleaseSRWLockExclusive(&shared->lock);
++    WakeAllConditionVariable(&shared->released);
++    return S_OK;
++}
++
++static const struct IDXGIKeyedMutexVtbl d3d_keyed_mutex_vtbl =
++{
++    d3d_keyed_mutex_QueryInterface,
++    d3d_keyed_mutex_AddRef,
++    d3d_keyed_mutex_Release,
++    d3d_keyed_mutex_SetPrivateData,
++    d3d_keyed_mutex_SetPrivateDataInterface,
++    d3d_keyed_mutex_GetPrivateData,
++    d3d_keyed_mutex_GetParent,
++    d3d_keyed_mutex_GetDevice,
++    d3d_keyed_mutex_AcquireSync,
++    d3d_keyed_mutex_ReleaseSync,
++};
++
++HRESULT d3d_texture2d_open_shared(struct d3d_device *device, HANDLE handle, REFIID iid, void **out)
++{
++    struct { DWORD magic; IUnknown *object; } *view;
++    struct d3d_texture2d *source, *twin;
++    ID3D11Texture2D *source_iface;
++    IUnknown *object;
++    HRESULT hr;
++
++    *out = NULL;
++    if (!handle || !(view = MapViewOfFile(handle, FILE_MAP_READ, 0, 0, sizeof(*view))))
++    {
++        WARN("Handle %p isn't a resource of this process.\n", handle);
++        return E_INVALIDARG;
++    }
++    object = view->magic == 0x48535057 ? view->object : NULL;
++    UnmapViewOfFile(view);
++    if (!object || FAILED(IUnknown_QueryInterface(object, &IID_ID3D11Texture2D, (void **)&source_iface)))
++    {
++        FIXME("Only 2D textures can be opened.\n");
++        return E_INVALIDARG;
++    }
++    source = unsafe_impl_from_ID3D11Texture2D(source_iface);
++
++    if (source->device == &device->ID3D11Device5_iface)
++    {
++        hr = ID3D11Texture2D_QueryInterface(source_iface, iid, out);
++        ID3D11Texture2D_Release(source_iface);
++        return hr;
++    }
++
++    if (FAILED(hr = d3d_texture2d_create(device, &source->desc, NULL, NULL, &twin)))
++    {
++        ID3D11Texture2D_Release(source_iface);
++        return hr;
++    }
++    if (twin->shared)
++        d3d_shared_texture_leave(twin->shared);
++    if (!source->shared && !(source->shared = d3d_shared_texture_create()))
++    {
++        ID3D11Texture2D_Release(&twin->ID3D11Texture2D_iface);
++        ID3D11Texture2D_Release(source_iface);
++        return E_OUTOFMEMORY;
++    }
++    twin->shared = source->shared;
++    twin->shared_twin = TRUE;
++    InterlockedIncrement(&twin->shared->refcount);
++    InterlockedIncrement(&twin->shared->members);
++    TRACE("Opened texture %p of device %p as %p.\n", source, source->device, twin);
++
++    /* without a keyed mutex the picture is copied once, now */
++    if (!(source->desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX))
++    {
++        d3d_texture2d_shared_read(source);
++        d3d_texture2d_shared_write(twin);
++    }
++
++    hr = ID3D11Texture2D_QueryInterface(&twin->ID3D11Texture2D_iface, iid, out);
++    ID3D11Texture2D_Release(&twin->ID3D11Texture2D_iface);
++    ID3D11Texture2D_Release(source_iface);
++    return hr;
++}
++
+ static HRESULT STDMETHODCALLTYPE d3d11_texture2d_QueryInterface(ID3D11Texture2D *iface, REFIID riid, void **object)
+ {
+     struct d3d_texture2d *texture = impl_from_ID3D11Texture2D(iface);
+@@ -533,6 +892,12 @@
+         IUnknown_AddRef((IUnknown *)*object);
+         return S_OK;
+     }
++    else if (IsEqualGUID(riid, &IID_IDXGIKeyedMutex) && (texture->desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX))
++    {
++        *object = &texture->IDXGIKeyedMutex_iface;
++        IUnknown_AddRef((IUnknown *)*object);
++        return S_OK;
++    }
+ 
+     TRACE("Forwarding to dxgi resource.\n");
+ 
+@@ -750,6 +1115,8 @@
+ {
+     struct d3d_texture2d *texture = parent;
+ 
++    if (texture->staging) ID3D11Texture2D_Release(texture->staging);
++    if (texture->shared) d3d_shared_texture_leave(texture->shared);
+     if (texture->dxgi_resource) IUnknown_Release(texture->dxgi_resource);
+     free(texture);
+ }
+@@ -978,7 +1345,10 @@
+ 
+     texture->ID3D11Texture2D_iface.lpVtbl = &d3d11_texture2d_vtbl;
+     texture->ID3D10Texture2D_iface.lpVtbl = &d3d10_texture2d_vtbl;
++    texture->IDXGIKeyedMutex_iface.lpVtbl = &d3d_keyed_mutex_vtbl;
+     texture->refcount = 1;
++    if (desc->MiscFlags & (D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX))
++        texture->shared = d3d_shared_texture_create();
+     wined3d_mutex_lock();
+     texture->desc = *desc;
+ 
+@@ -1020,6 +1390,8 @@
+                 texture, &d3d_texture2d_wined3d_parent_ops, &texture->wined3d_texture)))
+         {
+             WARN("Failed to create wined3d texture, hr %#lx.\n", hr);
++            if (texture->shared)
++                d3d_shared_texture_leave(texture->shared);
+             free(texture);
+             wined3d_mutex_unlock();
+             if (hr == WINED3DERR_NOTAVAILABLE || hr == WINED3DERR_INVALIDCALL)
+diff --git a/dlls/d3d11/utils.c b/dlls/d3d11/utils.c
+--- a/dlls/d3d11/utils.c
++++ b/dlls/d3d11/utils.c
+@@ -632,7 +632,9 @@
+             return FALSE;
+         }
+ 
+-        if (feature_level < D3D_FEATURE_LEVEL_10_0)
++        /* Direct3D 11.1 (Windows 8, Windows Phone 8) shares 2D textures at feature level 9.x too: a phone app's
++         * DrawingSurface content is drawn into one */
++        if (feature_level < D3D_FEATURE_LEVEL_10_0 && resource_dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D)
+         {
+             WARN("Resource sharing used with feature level %#x.\n", feature_level);
+             return FALSE;
+diff --git a/dlls/dxgi/dxgi_private.h b/dlls/dxgi/dxgi_private.h
+--- a/dlls/dxgi/dxgi_private.h
++++ b/dlls/dxgi/dxgi_private.h
+@@ -215,6 +215,7 @@
+     struct wined3d_resource *wined3d_resource;
+     unsigned int subresource_idx;
+     HDC dc;
++    HANDLE shared_handle;
+ };
+ 
+ HRESULT dxgi_resource_init(struct dxgi_resource *resource, IDXGIDevice *device,
+diff --git a/dlls/dxgi/resource.c b/dlls/dxgi/resource.c
+--- a/dlls/dxgi/resource.c
++++ b/dlls/dxgi/resource.c
+@@ -81,6 +81,8 @@
+     {
+         if (resource->parent_resource)
+             IDXGIResource1_Release(resource->parent_resource);
++        if (resource->shared_handle)
++            CloseHandle(resource->shared_handle);
+         wined3d_private_store_cleanup(&resource->private_store);
+         free(resource);
+     }
+@@ -383,11 +385,35 @@
+ }
+ 
+ /* IDXGIResource methods */
++/* A shared handle names the resource for d3d11's OpenSharedResource in this process: a small section holding
++ * a marker and the resource's outer object. Sharing between processes isn't supported. */
+ static HRESULT STDMETHODCALLTYPE dxgi_resource_GetSharedHandle(IDXGIResource1 *iface, HANDLE *shared_handle)
+ {
+-    FIXME("iface %p, shared_handle %p stub!\n", iface, shared_handle);
++    struct dxgi_resource *resource = impl_from_IDXGIResource1(iface);
++    struct { DWORD magic; IUnknown *object; } *view;
++    HANDLE section;
+ 
+-    return E_NOTIMPL;
++    TRACE("iface %p, shared_handle %p.\n", iface, shared_handle);
++
++    if (!shared_handle)
++        return E_INVALIDARG;
++    if (!resource->shared_handle)
++    {
++        if (!(section = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, sizeof(*view), NULL)))
++            return E_OUTOFMEMORY;
++        if (!(view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, sizeof(*view))))
++        {
++            CloseHandle(section);
++            return E_OUTOFMEMORY;
++        }
++        view->magic = 0x48535057; /* "WPSH" */
++        view->object = resource->outer_unknown;
++        UnmapViewOfFile(view);
++        if (InterlockedCompareExchangePointer(&resource->shared_handle, section, NULL))
++            CloseHandle(section);
++    }
++    *shared_handle = resource->shared_handle;
++    return S_OK;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE dxgi_resource_GetUsage(IDXGIResource1 *iface, DXGI_USAGE *usage)
+@@ -478,10 +504,29 @@
+ static HRESULT STDMETHODCALLTYPE dxgi_resource_CreateSharedHandle(IDXGIResource1 *iface,
+         const SECURITY_ATTRIBUTES *attributes, DWORD access, const WCHAR *name, HANDLE *handle)
+ {
+-    FIXME("iface %p, attributes %p, access %#lx, name %s, handle %p stub!\n", iface, attributes,
++    struct dxgi_resource *resource = impl_from_IDXGIResource1(iface);
++    struct { DWORD magic; IUnknown *object; } *view;
++    HANDLE section;
++
++    TRACE("iface %p, attributes %p, access %#lx, name %s, handle %p.\n", iface, attributes,
+             access, wine_dbgstr_w(name), handle);
+ 
+-    return E_NOTIMPL;
++    /* an NT handle of the caller's own, naming the resource in this process (see GetSharedHandle) */
++    if (!handle)
++        return E_INVALIDARG;
++    if (!(section = CreateFileMappingW(INVALID_HANDLE_VALUE, (SECURITY_ATTRIBUTES *)attributes, PAGE_READWRITE,
++            0, sizeof(*view), name)))
++        return HRESULT_FROM_WIN32(GetLastError());
++    if (!(view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, sizeof(*view))))
++    {
++        CloseHandle(section);
++        return E_OUTOFMEMORY;
++    }
++    view->magic = 0x48535057; /* "WPSH" */
++    view->object = resource->outer_unknown;
++    UnmapViewOfFile(view);
++    *handle = section;
++    return S_OK;
+ }
+ 
+ static const struct IDXGIResource1Vtbl dxgi_resource_vtbl =

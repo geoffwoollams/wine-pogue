@@ -219,8 +219,8 @@ namespace Microsoft.Phone.Controls
         {
             if (page == null) return;
             var want = page.SupportedOrientations;
-            bool landscape = want == SupportedPageOrientation.Landscape
-                || (want == SupportedPageOrientation.PortraitOrLandscape && ((int)page.Orientation & (int)PageOrientation.Landscape) != 0);
+            // a page that turns with the phone is landscape: a PC's screen is the phone held sideways
+            bool landscape = want == SupportedPageOrientation.Landscape || want == SupportedPageOrientation.PortraitOrLandscape;
             var o = landscape ? PageOrientation.LandscapeLeft : PageOrientation.PortraitUp;
             Screen.SetLandscape(landscape);
             if (Orientation != o)

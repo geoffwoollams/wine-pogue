@@ -94,9 +94,10 @@ namespace Microsoft.Xna.Framework
                         {
                             device.SetRenderTarget(null);
                             device.Clear(new XColor(0, 0, 0, 255));
-                            if (native) NativeBackground.Draw(device);
+                            var layer = native ? NativeBackground.Draw(device) : null;
                             renderer ??= new D3DRenderer(device);
                             renderer.Begin(device.PresentationParameters.BackBufferWidth, device.PresentationParameters.BackBufferHeight, Layout.Screen);
+                            if (layer != null) renderer.Texture(NativeBackground.ToPage(), NativeBackground.PageRect, layer);
                             renderer.DrawTree();
                             renderer.End();
                         }
@@ -150,7 +151,8 @@ namespace Microsoft.Xna.Framework
             {
                 uint pid = (uint)id;
                 if (state == TouchLocationState.Pressed && down.Count == 0) PointerArgs.Primary = pid;
-                try { Manipulation.Raise(state == TouchLocationState.Pressed ? 1 : state == TouchLocationState.Released ? 2 : 0, pid, (float)p.X, (float)p.Y, state != TouchLocationState.Released); }
+                var n = NativeBackground.FromPage(p);
+                try { Manipulation.Raise(state == TouchLocationState.Pressed ? 1 : state == TouchLocationState.Released ? 2 : 0, pid, (float)n.X, (float)n.Y, state != TouchLocationState.Released); }
                 catch (Exception e) { Log.Write("native background pointer: " + e.Message); }
             }
             try
@@ -270,6 +272,12 @@ namespace Microsoft.Xna.Framework
             int o = (int)Math.Round(Math.Clamp(opacity, 0, 1) * 255);
             var c = new XColor(o, o, o, o);
             Quad(m, dest, c, t, (float)(src.X / b.Width), (float)(src.Y / b.Height), (float)((src.X + src.Width) / b.Width), (float)((src.Y + src.Height) / b.Height));
+        }
+
+        /* a texture of ours (the native content's layer), placed by a matrix */
+        public void Texture(SW.Media.Matrix m, Rect dest, Texture2D t)
+        {
+            Quad(m, dest, new XColor(255, 255, 255, 255), t, 0, 0, 1, 1);
         }
 
         public override void Clip(Rect? screen)
