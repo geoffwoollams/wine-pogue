@@ -31,6 +31,7 @@ UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplica
 - package identity read from the app's `AppxManifest.xml`
 - `ApplicationData` (local files and settings), `GameSaveProvider` (Xbox connected storage kept on disk), `DisplayRequest`
 - an Xbox sign-in for your Linux user and a fake Xbox Live that answers games' requests in the process as for a signed-in, online player with an adult account's privileges, real-time activity included (nothing is sent to Microsoft), including the Windows 8 Xbox LIVE SDK that older games carry in their package (`Microsoft.Xbox.dll`: signed in at once, profile, friends, achievements, leaderboards and multiplayer sessions answered locally); an offline Store licence for the app itself and its free add-ons (`StoreContext`, the older `CurrentApp` and `CurrentAppSimulator`); a local Xbox Live device address lets games create their sessions
+- GDK games (built with Microsoft's Game Development Kit, such as Minecraft for Windows since 1.21.120): the game runtime they reach everything through (`xgameruntime.dll`: task queues, the signed-in Xbox user, the game's licence and package, saves, networking and more) answered in the process like the fake Xbox Live, and GameInput for their keyboard, mouse, controllers and controller motion. Add the folder of a GDK game installed on Windows (the one with its `MicrosoftGame.config`); the store's `.msixvc` packages are encrypted for the buyer's account and can't be used
 - `MessageDialog` (shown as a small window of its own) and other everyday WinRT classes games ask for, including real network sockets and WebSockets (`Windows.Networking.Sockets`) for LAN, direct-connect and online play
 - audio and video decoding built in, with FFmpeg (Media Foundation, DirectShow and Windows Media decoders: H.264, HEVC, AV1, VP9, WMV, WMA, AAC, MP3, Ogg, WebM and more), so nothing else needs installing for game music and video
 - `MediaPlayer` that really plays sound and video: `MediaSource` (from a link, a file or a stream), `MediaPlaybackItem` (with its audio and video track lists), `MediaPlaybackList` (with shuffle) and `MediaPlaybackSession`, with sound through the default audio device, position, seeking, pause, volume, playback rate, looping and the `MediaOpened`, `MediaEnded` and `MediaFailed` events; video frames go to the app's own Direct3D 11 texture in frame server mode (`VideoFrameAvailable`, `CopyFrameToVideoSurface`), to XAML's `MediaPlayerElement` and `MediaElement`, whose transport controls work with mouse, touch, keyboard and controller, and to `MediaPlayer.GetSurface` drawn by a composition visual
@@ -54,7 +55,7 @@ UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplica
 
 ## Tested apps
 
-<!-- Each tested app goes in the section for its package type (from its manifest): UWP for Windows 10 and 11 (TargetDeviceFamily Windows.Universal or Windows.Desktop), Windows 8 and 8.1 (OSMinVersion 6.2 or 6.3), WinUI 3 (Windows App SDK), Windows Phone 8.1 and Windows 10 Mobile (Windows.Mobile), Windows Phone 7 and 8.0 (.xap), Windows 3.x and DOS. -->
+<!-- Each tested app goes in the section for its package type (from its manifest): UWP for Windows 10 and 11 (TargetDeviceFamily Windows.Universal or Windows.Desktop), Windows 8 and 8.1 (OSMinVersion 6.2 or 6.3), WinUI 3 (Windows App SDK), GDK games (a MicrosoftGame.config), Windows Phone 8.1 and Windows 10 Mobile (Windows.Mobile), Windows Phone 7 and 8.0 (.xap), Windows 3.x and DOS. -->
 
 ### UWP apps (Windows 10 and 11)
 
@@ -80,6 +81,12 @@ UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplica
 | ⚠️ | Media Player (`Microsoft.ZuneMusic`) | Plays a video or audio file it is opened with, with its transport controls; the seek bar and time don't follow the playback yet. Its library pages show, but aren't tested much. |
 | ⚠️ | Weather (`Microsoft.BingWeather`) | Shows its navigation pane, command bar and MSN forecast page. Not yet stable. |
 | ⚠️ | Microsoft News (`Microsoft.BingNews`) | Shows MSN's headlines with their pictures and sources, in Wine's WebView2 (on by default for News). msn.com's current page needs web components that Wine's HTML engine lacks, so News is given MSN's page for Internet Explorer, which has a banner suggesting Microsoft Edge at the top. A headline opens its article inside the app; articles from some sites are slow to load or don't show yet. |
+
+### GDK games (Microsoft Game Development Kit)
+
+| | App | Status |
+|---|---|---|
+| ✅ | Minecraft for Windows, GDK builds (`Microsoft.MinecraftUWP`) | Starts signed in as your offline Xbox user, creates and loads worlds, and plays with keyboard and mouse. Minecraft's own online services (Marketplace, Realms, featured servers) don't accept the offline sign-in. Add the game folder of a Windows install: the `.msixvc` downloads are encrypted.<br><br>✅ 1.26.33.1<br>❔ 1.21.120.4 (the first GDK build) and 1.26.70.3: not tested, only their encrypted downloads were at hand |
 
 ### Windows 8 and 8.1 apps
 

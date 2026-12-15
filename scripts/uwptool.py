@@ -926,7 +926,9 @@ def clr_app_arch(package_dir):
 def app_kind(package_dir, manifest):
     """what a package is, for a front end: the Windows it was made for and its code, such as "Windows 8.1, .NET (IL-only)" """
     families = set(re.findall(r"<(?:\w+:)?TargetDeviceFamily\b[^>]*\bName=\"([^\"]+)\"", manifest))
-    if "schemas.microsoft.com/appx/manifest/foundation/windows10" in manifest and families == {"Windows.Mobile"}:
+    if gdk_names(package_dir):
+        made_for = "GDK"   # a Game Development Kit game: xgameruntime and GameInput
+    elif "schemas.microsoft.com/appx/manifest/foundation/windows10" in manifest and families == {"Windows.Mobile"}:
         made_for = "Windows 10 Mobile"   # runs in phone mode: a portrait window with the phone's status bar
     elif "schemas.microsoft.com/appx/manifest/foundation/windows10" in manifest:
         made_for = "Windows 10/11"
@@ -2456,6 +2458,9 @@ def open_package_file(source):
 def package_file_identity(source):
     """(name, version) of a package file without unpacking it; for a bundle, the bundle's own identity, which has
     the same name as its application package; for a Windows Phone .xap, the package it becomes."""
+    if is_gdk(source):
+        d = gdk_details(gdk_read(source, gdk_names(source)[GDK_CONFIG]))
+        return d["name"], d["version"]
     if is_xap(source):
         z = BundleFolder(source) if os.path.isdir(source) else zipfile.ZipFile(source)
         d = xap_details(z.read(xap_manifest_name(z.namelist())).decode("utf-8-sig", "replace"),
@@ -2844,8 +2849,148 @@ def xap_install(source, root):
     print(dest)
 
 
+GDK_CONFIG = "microsoftgame.config"
+
+
+def gdk_names(source):
+    """the member names of an installed GDK game (a folder, or a zip of one, with MicrosoftGame.config at its top),
+    as {lower-case name: name}; None when source isn't one"""
+    if os.path.isdir(source):
+        names = {n.lower(): n for n in os.listdir(source)}
+    elif zipfile.is_zipfile(source):
+        with zipfile.ZipFile(source) as z:
+            names = {n.lower(): n for n in z.namelist() if "/" not in n.rstrip("/")}
+    else:
+        return None
+    return names if GDK_CONFIG in names else None
+
+
+def is_gdk(source):
+    return gdk_names(source) is not None
+
+
+def gdk_read(source, name):
+    if os.path.isdir(source):
+        with open(os.path.join(source, name), "rb") as f:
+            return f.read().decode("utf-8-sig", "replace")
+    with zipfile.ZipFile(source) as z:
+        return z.read(name).decode("utf-8-sig", "replace")
+
+
+def gdk_details(config):
+    """what an AppxManifest.xml needs from a GDK game's MicrosoftGame.config"""
+    def attrs(tag):
+        m = re.search(r"<%s\b([^>]*)>" % tag, config)
+        return dict(re.findall(r'(\w+)="([^"]*)"', m.group(1))) if m else {}
+    def text(tag):
+        m = re.search(r"<%s>\s*([^<]*?)\s*</%s>" % (tag, tag), config)
+        return m.group(1) if m else ""
+    ident, visuals = attrs("Identity"), attrs("ShellVisuals")
+    exes = [dict(re.findall(r'(\w+)="([^"]*)"', m)) for m in re.findall(r"<Executable\b([^>]*)>", config)]
+    exe = next((e for e in exes if e.get("TargetDeviceFamily", "PC").lower() == "pc"), exes[0] if exes else {})
+    deps = [dict(re.findall(r'(\w+)="([^"]*)"', m)) for m in re.findall(r"<Dependency\b([^>]*)>", config)]
+    known = re.findall(r'<KnownDependency\b[^>]*Name="([^"]*)"', config)
+    protocols = re.findall(r'<Protocol\b[^>]*Name="([^"]*)"', config)
+    return {"name": ident.get("Name", ""), "publisher": ident.get("Publisher", "CN=Unknown"),
+            "version": ident.get("Version", "1.0.0.0"), "title_id": text("TitleId"), "store_id": text("StoreId"),
+            "display_name": visuals.get("DefaultDisplayName", ident.get("Name", "")),
+            "publisher_display_name": visuals.get("PublisherDisplayName", ""),
+            "description": visuals.get("Description", ""), "logo": visuals.get("StoreLogo", ""),
+            "square150": visuals.get("Square150x150Logo", ""), "square44": visuals.get("Square44x44Logo", ""),
+            "splash": visuals.get("SplashScreenImage", ""), "executable": exe.get("Name", ""),
+            "app_id": exe.get("Id", "Game"), "dependencies": deps, "known": known, "protocols": protocols}
+
+
+def gdk_appx_manifest(d):
+    """an AppxManifest.xml for a GDK game that has none: a full-trust desktop app, as Windows registers it"""
+    x = lambda v: (v or "").replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;")
+    deps = []
+    if any(k.upper() == "VC14" for k in d["known"]):
+        deps.append('<PackageDependency Name="Microsoft.VCLibs.140.00.UWPDesktop" MinVersion="14.0.24217.0" '
+                    'Publisher="CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US"/>')
+    for dep in d["dependencies"]:
+        if dep.get("Name"):
+            deps.append('<PackageDependency Name="%s" MinVersion="%s" Publisher="CN=Microsoft Corporation, '
+                        'O=Microsoft Corporation, L=Redmond, S=Washington, C=US"/>'
+                        % (x(dep["Name"]), x(dep.get("MinVersion", "0.0.0.0"))))
+    protocols = "".join('<uap:Extension Category="windows.protocol"><uap:Protocol Name="%s"/></uap:Extension>'
+                        % x(p) for p in d["protocols"])
+    return ('<?xml version="1.0" encoding="utf-8"?>\n'
+            '<!-- made by wine-pogue from MicrosoftGame.config -->\n'
+            '<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10" '
+            'xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10" '
+            'xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities" '
+            'IgnorableNamespaces="uap rescap">\n'
+            '  <Identity Name="%s" Publisher="%s" Version="%s" ProcessorArchitecture="x64"/>\n'
+            '  <Properties><DisplayName>%s</DisplayName><PublisherDisplayName>%s</PublisherDisplayName>'
+            '<Logo>%s</Logo></Properties>\n'
+            '  <Dependencies><TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" '
+            'MaxVersionTested="10.0.22621.0"/>%s</Dependencies>\n'
+            '  <Resources><Resource Language="en-us"/></Resources>\n'
+            '  <Applications><Application Id="%s" Executable="%s" EntryPoint="Windows.FullTrustApplication">'
+            '<uap:VisualElements DisplayName="%s" Description="%s" BackgroundColor="transparent" '
+            'Square150x150Logo="%s" Square44x44Logo="%s"><uap:SplashScreen Image="%s"/></uap:VisualElements>'
+            '<Extensions>%s</Extensions></Application></Applications>\n'
+            '  <Capabilities><rescap:Capability Name="runFullTrust"/></Capabilities>\n'
+            '</Package>\n') % (x(d["name"]), x(d["publisher"]), x(d["version"]), x(d["display_name"]),
+                               x(d["publisher_display_name"]), x(d["logo"]), "".join(deps), x(d["app_id"]),
+                               x(d["executable"]), x(d["display_name"]), x(d["description"] or d["display_name"]),
+                               x(d["square150"]), x(d["square44"]), x(d["splash"]), protocols)
+
+
+def gdk_install(source, root):
+    """Copy an installed GDK game (its folder, or a zip of it) into root/<package name>, with an AppxManifest.xml:
+    the lower-case appxmanifest.xml GDK games carry, else one made from MicrosoftGame.config. The packages Microsoft
+    serves (.msixvc) are encrypted for the buyer's account and can't be used: install the game on Windows and copy
+    its folder."""
+    names = gdk_names(source)
+    d = gdk_details(gdk_read(source, names[GDK_CONFIG]))
+    if not d["name"] or not d["executable"]:
+        sys.exit("%s: MicrosoftGame.config names no identity or executable" % source)
+    dest = os.path.join(root, d["name"])
+    manifest = os.path.join(dest, "AppxManifest.xml")
+    if os.path.exists(manifest):
+        old = manifest_identity(open(manifest, encoding="utf-8", errors="replace").read())
+        if old and old[1] == d["version"]:
+            print("%s %s is already installed in %s" % (d["name"], d["version"], dest), file=sys.stderr)
+            print(dest)
+            return
+    tmp = dest + ".tmp"
+    shutil.rmtree(tmp, ignore_errors=True)
+    print("Copying the GDK game %s %s into %s" % (d["name"], d["version"], dest), file=sys.stderr)
+    if os.path.isdir(source):
+        shutil.copytree(source, tmp, symlinks=False)
+    else:
+        base = os.path.normpath(tmp) + os.sep
+        with zipfile.ZipFile(source) as z:
+            for info in z.infolist():
+                target = os.path.normpath(os.path.join(tmp, info.filename.replace("\\", "/")))
+                if info.is_dir() or not target.startswith(base):
+                    continue   # nothing outside the folder
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                with z.open(info) as src, open(target, "wb") as out:
+                    shutil.copyfileobj(src, out, 1 << 20)
+    present = {n.lower(): n for n in os.listdir(tmp)}
+    if "appxmanifest.xml" in present:
+        if present["appxmanifest.xml"] != "AppxManifest.xml":
+            os.replace(os.path.join(tmp, present["appxmanifest.xml"]), os.path.join(tmp, "AppxManifest.xml"))
+    else:
+        with open(os.path.join(tmp, "AppxManifest.xml"), "w", encoding="utf-8") as f:
+            f.write(gdk_appx_manifest(d))
+    shutil.rmtree(dest, ignore_errors=True)
+    os.makedirs(root, exist_ok=True)
+    os.replace(tmp, dest)
+    print(dest)
+
+
 def extract_package(source, root):
     """Unpack a package file into root/<package name>, replacing an older version there; returns the folder."""
+    if source.lower().endswith((".msixvc", ".xvc")):
+        sys.exit("%s is an encrypted GDK package (.msixvc): only the account that bought the game can open it. "
+                 "Install the game on Windows and add its installed folder (the one with MicrosoftGame.config)"
+                 % source)
+    if is_gdk(source):
+        return gdk_install(source, root)
     if is_xap(source):
         return xap_install(source, root)
     z = open_package_file(source)
