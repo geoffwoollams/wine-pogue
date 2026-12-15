@@ -86,7 +86,7 @@ ARM games fail about one start in five; start them again.
 | ⚠️ | Cut the Rope: Experiments | The first level loads; not played through yet |
 | ⚠️ | Mini Motor Racing | A quick race runs; steering not tested yet |
 | ✅ | Hitman GO | Playable (tested: the first level); drag Agent 47 along the lines with the mouse |
-| ⚠️ | Bad Piggies | Menus and level select; crashes when a contraption breaks apart |
+| ⚠️ | Bad Piggies | Menus and the first level's building screen (contraptions breaking apart no longer crash it); about one start in five draws parts of its picture black |
 | ⚠️ | Asphalt 5 | A race drives; tilt steering not tested yet |
 | ⚠️ | Assassin's Creed, Descent, Earthworm Jim | The first level plays; not tested further |
 | ⚠️ | MONOPOLY | A game starts; not played through yet |

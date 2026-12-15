@@ -2754,6 +2754,7 @@ def xap_copy_host(package_dir, arch):
         struct.pack_into("<H", data, struct.unpack_from("<I", data, 0x3c)[0] + 4, 0x1c4)
     target = os.path.join(package_dir, XAP_HOST)
     if os.path.isfile(target) and open(target, "rb").read() == data:
+        os.utime(target)   # Wine prepares the app again while the runtime's host is newer than this copy
         return False
     with open(target + ".tmp", "wb") as out:
         out.write(data)
@@ -2782,6 +2783,8 @@ def xap_update_host(package_dir):
         print("the app's native ARM code now runs: it is an ARM app", flush=True)
     if xap_copy_host(package_dir, arch):
         print("the Windows Phone runtime's host was updated", flush=True)
+    if xap_patch_unity_bridge(package_dir):
+        print("Unity's WinRTBridge.dll now names the core types as the phone does (mscorlib.dll)", flush=True)
 
 
 def xap_native_arm(package_dir):
@@ -2796,6 +2799,138 @@ def xap_native_arm(package_dir):
                 except OSError:
                     pass
     return False
+
+
+def clr_tables(data):
+    """the metadata tables of a .NET PE file (bytes): {"strings": offset of #Strings, "str": its index size,
+    "rows": {table: count}, "at": {table: offset of its first row}, "size": {table: row size}, "col": size of a column
+    kind}, for the tables up to AssemblyRef (0x23)"""
+    pe = struct.unpack_from("<I", data, 0x3c)[0]
+    nsec, optsz = struct.unpack_from("<H", data, pe + 6)[0], struct.unpack_from("<H", data, pe + 20)[0]
+    magic = struct.unpack_from("<H", data, pe + 24)[0]
+    dirs = pe + 24 + (112 if magic == 0x20b else 96)
+    clr_rva = struct.unpack_from("<I", data, dirs + 14 * 8)[0]
+    secs = [struct.unpack_from("<IIII", data, pe + 24 + optsz + 40 * i + 8) for i in range(nsec)]
+
+    def offset(rva):
+        for vsize, va, rsize, raw in secs:
+            if va <= rva < va + max(vsize, rsize):
+                return rva - va + raw
+        raise ValueError("bad RVA")
+    md_rva = struct.unpack_from("<I", data, offset(clr_rva) + 8)[0]
+    root = offset(md_rva)
+    p = root + 16 + struct.unpack_from("<I", data, root + 12)[0]
+    streams = {}
+    for _ in range(struct.unpack_from("<H", data, p + 2)[0]):
+        off, size = struct.unpack_from("<II", data, p + 4)
+        end = data.index(b"\0", p + 12)
+        streams[data[p + 12:end].decode()] = (root + off, size)
+        p += 8 + ((end - (p + 12) + 4) & ~3)
+    tables = streams.get("#~", streams.get("#-"))[0]
+    heap = data[tables + 6]
+    valid = struct.unpack_from("<Q", data, tables + 8)[0]
+    rows, q = {}, tables + 24
+    for i in range(64):
+        if valid >> i & 1:
+            rows[i] = struct.unpack_from("<I", data, q)[0]
+            q += 4
+    if heap & 0x40:
+        q += 4
+    r = lambda *t: max(rows.get(x, 0) for x in t)
+    coded = lambda bits, *t: 2 if r(*t) < 1 << (16 - bits) else 4
+    col = {"u8": 1, "u16": 2, "u32": 4, "str": 4 if heap & 1 else 2, "guid": 4 if heap & 2 else 2,
+           "blob": 4 if heap & 4 else 2,
+           "tdor": coded(2, 0x02, 0x01, 0x1b), "const": coded(2, 0x04, 0x08, 0x17),
+           "hca": coded(5, 0x06, 0x04, 0x01, 0x02, 0x08, 0x09, 0x0a, 0x00, 0x0e, 0x17, 0x14, 0x11, 0x1a, 0x1b, 0x20,
+                        0x23, 0x26, 0x27, 0x28, 0x2a, 0x2c, 0x2b),
+           "hfm": coded(1, 0x04, 0x08), "hds": coded(2, 0x02, 0x06, 0x20), "mrp": coded(3, 0x02, 0x01, 0x1a, 0x06, 0x1b),
+           "hs": coded(1, 0x14, 0x17), "mdor": coded(1, 0x06, 0x0a), "mf": coded(1, 0x04, 0x06),
+           "cat": coded(3, 0x06, 0x0a), "scope": coded(2, 0x00, 0x1a, 0x23, 0x01)}
+    for t in range(0x2d):
+        col[t] = 2 if rows.get(t, 0) < 1 << 16 else 4
+    schema = {0x00: ("u16", "str", "guid", "guid", "guid"), 0x01: ("scope", "str", "str"),
+              0x02: ("u32", "str", "str", "tdor", 0x04, 0x06), 0x03: (0x04,), 0x04: ("u16", "str", "blob"),
+              0x05: (0x06,), 0x06: ("u32", "u16", "u16", "str", "blob", 0x08), 0x07: (0x08,),
+              0x08: ("u16", "u16", "str"), 0x09: (0x02, "tdor"), 0x0a: ("mrp", "str", "blob"),
+              0x0b: ("u16", "const", "blob"), 0x0c: ("hca", "cat", "blob"), 0x0d: ("hfm", "blob"),
+              0x0e: ("u16", "hds", "blob"), 0x0f: ("u16", "u32", 0x02), 0x10: ("u32", 0x04), 0x11: ("blob",),
+              0x12: (0x02, 0x14), 0x13: (0x14,), 0x14: ("u16", "str", "tdor"), 0x15: (0x02, 0x17), 0x16: (0x17,),
+              0x17: ("u16", "str", "blob"), 0x18: ("u16", 0x06, "hs"), 0x19: (0x02, "mdor", "mdor"), 0x1a: ("str",),
+              0x1b: ("blob",), 0x1c: ("u16", "mf", "str", 0x1a), 0x1d: ("u32", 0x04), 0x1e: ("u32", "u32"),
+              0x1f: ("u32",), 0x20: ("u32", "u16", "u16", "u16", "u16", "u32", "blob", "str", "str"), 0x21: ("u32",),
+              0x22: ("u32", "u32", "u32"), 0x23: ("u16", "u16", "u16", "u16", "u32", "blob", "str", "str", "blob")}
+    at, size = {}, {}
+    for t in range(0x24):
+        at[t], size[t] = q, sum(col[c] for c in schema[t])
+        q += rows.get(t, 0) * size[t]
+    return {"strings": streams["#Strings"][0], "str": col["str"], "rows": rows, "at": at, "size": size, "col": col}
+
+
+UNITY_BRIDGE_PATH = {"ChangeExtension", "GetFileNameWithoutExtension", "GetFileName", "GetExtension", "GetDirectoryName",
+                     "Combine"}
+
+
+def xap_patch_unity_bridge(package_dir):
+    """Unity 4.5 and later for Windows Phone 8 (Bad Piggies, Hitman GO): the app's WinRTBridge.dll names the assembly
+    of a value's type to Unity's player as Path.ChangeExtension(type.Module.Name, ".dll"), and the player knows the core
+    types (int, float, string) only as mscorlib.dll's. On .NET Core their module is System.Private.CoreLib.dll: the
+    player found no class and crashed (Bad Piggies, as soon as a coroutine yielded a number). Its reference to
+    System.IO.Path is pointed to the phone runtime's WinRTBridge.Path in Microsoft.Phone.dll (the same methods, and
+    mscorlib.dll for the core types): one row of its metadata changes. The file as it came is kept beside it
+    (.unpatched). True if it was changed now."""
+    path = find_case_insensitive(package_dir, "WinRTBridge.dll")
+    if not path:
+        return False
+    with open(path, "rb") as f:
+        data = bytearray(f.read())
+    try:
+        md = clr_tables(data)
+    except (ValueError, struct.error, KeyError, TypeError):
+        return False
+    rows, at, size, col, strings = md["rows"], md["at"], md["size"], md["col"], md["strings"]
+
+    def read(o, n):
+        return struct.unpack_from("<I" if n == 4 else "<H", data, o)[0]
+
+    def text(index):
+        return data[strings + index:data.index(b"\0", strings + index)].decode("utf-8", "replace")
+    phone = 0
+    for i in range(rows.get(0x23, 0)):
+        if text(read(at[0x23] + i * size[0x23] + 12 + col["blob"], col["str"])) == "Microsoft.Phone":
+            phone = i + 1
+    path_ref = 0
+    for i in range(rows.get(0x01, 0)):
+        o = at[0x01] + i * size[0x01]
+        scope = read(o, col["scope"])
+        name, ns = text(read(o + col["scope"], col["str"])), text(read(o + col["scope"] + col["str"], col["str"]))
+        if name == "Path" and ns == "System.IO" and scope & 3 == 2:
+            path_ref = i + 1
+        elif name == "Path" and ns == "WinRTBridge" and scope == (phone << 2 | 2):
+            return False   # done before
+    if not phone or not path_ref:
+        return False
+    used = set()
+    for i in range(rows.get(0x0a, 0)):
+        o = at[0x0a] + i * size[0x0a]
+        parent = read(o, col["mrp"])
+        if parent & 7 == 1 and parent >> 3 == path_ref:
+            used.add(text(read(o + col["mrp"], col["str"])))
+    if "ChangeExtension" not in used or not used <= UNITY_BRIDGE_PATH:
+        return False
+    ns = data.find(b"\0WinRTBridge\0", strings)
+    if ns < 0:
+        return False
+    ns += 1 - strings
+    o = at[0x01] + (path_ref - 1) * size[0x01]
+    data[o:o + col["scope"]] = (phone << 2 | 2).to_bytes(col["scope"], "little")
+    o += col["scope"] + col["str"]
+    data[o:o + col["str"]] = ns.to_bytes(col["str"], "little")
+    if not os.path.exists(path + ".unpatched"):
+        shutil.copy2(path, path + ".unpatched")
+    with open(path + ".tmp", "wb") as out:
+        out.write(data)
+    os.replace(path + ".tmp", path)
+    return True
 
 
 def xap_managed(d):
