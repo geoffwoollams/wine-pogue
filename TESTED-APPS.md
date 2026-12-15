@@ -84,7 +84,8 @@ ARM games fail about one start in five; start them again.
 | ⚠️ | Halo: Spartan Strike | Playable with a touch screen; a mouse only reaches the menus |
 | ⚠️ | Cut the Rope: Experiments | The first level loads; not played through yet |
 | ⚠️ | Mini Motor Racing | A race loads; about one start in two stays on "Loading" |
-| ⚠️ | Bad Piggies, Hitman GO | Reach their menus |
+| ✅ | Hitman GO | Playable (tested: the first level); drag Agent 47 along the lines with the mouse |
+| ⚠️ | Bad Piggies | Reaches its title; offline it stays on a spinner there |
 | ⚠️ | Asphalt 5 | A race drives; tilt steering not tested yet |
 | ⚠️ | Assassin's Creed, Descent, Earthworm Jim | The first level plays; not tested further |
 | ⚠️ | MONOPOLY | A game starts; not played through yet |
