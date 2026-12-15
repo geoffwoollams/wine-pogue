@@ -2511,6 +2511,7 @@ def open_package_file(source):
 def package_file_identity(source):
     """(name, version) of a package file without unpacking it; for a bundle, the bundle's own identity, which has
     the same name as its application package; for a Windows Phone .xap, the package it becomes."""
+    source = gdk_content(source)
     if is_gdk(source):
         d = gdk_details(gdk_read(source, gdk_names(source)[GDK_CONFIG]))
         return d["name"], d["version"]
@@ -2993,6 +2994,57 @@ def is_gdk(source):
     return gdk_names(source) is not None
 
 
+def gdk_content(source):
+    """source, or its Content folder when source is the folder Windows installed the game in (C:\\XboxGames\\<game>)"""
+    if os.path.isdir(source) and not is_gdk(source):
+        for n in os.listdir(source):
+            if n.lower() == "content" and is_gdk(os.path.join(source, n)):
+                return os.path.join(source, n)
+    return source
+
+
+GDK_ENCRYPTED_MESSAGE = ("%s: the game's files are still encrypted (%s or its DLLs aren't Windows programs). Windows keeps GDK "
+                         "games encrypted on the drive and decrypts them only as Windows itself reads them, so a copy "
+                         "made from outside Windows (a live Linux system, or the drive opened in Linux) can't run. "
+                         "Copy the folder while Windows is running.")
+
+
+def gdk_encrypted(source, exe):
+    """whether an installed GDK game's files are still encrypted as Windows stores them (copied from outside Windows):
+    its program, or a DLL beside it, that doesn't start as Windows programs do"""
+    want = exe.replace("\\", "/").lower()
+    try:
+        if os.path.isdir(source):
+            def find(path, parts):
+                for part in parts:
+                    path = next((os.path.join(path, n) for n in os.listdir(path) if n.lower() == part), None)
+                    if not path:
+                        return None
+                return path
+            program = find(source, want.split("/"))
+            if not program:
+                return False
+            here = os.path.dirname(program)
+            files = [program] + [os.path.join(here, n) for n in os.listdir(here) if n.lower().endswith(".dll")]
+            for path in files:
+                if os.path.isfile(path):
+                    with open(path, "rb") as f:
+                        if f.read(2) != b"MZ":
+                            return True
+            return False
+        with zipfile.ZipFile(source) as z:
+            here = want.rpartition("/")[0]
+            for n in z.namelist():
+                low = n.lower()
+                if low == want or (low.endswith(".dll") and low.rpartition("/")[0] == here):
+                    with z.open(n) as f:
+                        if f.read(2) != b"MZ":
+                            return True
+    except OSError:
+        pass
+    return False
+
+
 def gdk_read(source, name):
     if os.path.isdir(source):
         with open(os.path.join(source, name), "rb") as f:
@@ -3071,6 +3123,8 @@ def gdk_install(source, root):
     d = gdk_details(gdk_read(source, names[GDK_CONFIG]))
     if not d["name"] or not d["executable"]:
         sys.exit("%s: MicrosoftGame.config names no identity or executable" % source)
+    if gdk_encrypted(source, d["executable"]):
+        sys.exit(GDK_ENCRYPTED_MESSAGE % (source, d["executable"]))
     dest = os.path.join(root, d["name"])
     manifest = manifest_path(dest)
     if os.path.exists(manifest):
@@ -3124,6 +3178,7 @@ def extract_package(source, root):
         sys.exit("%s is an encrypted GDK package (.msixvc): only Windows can unpack it. Install it on Windows "
                  "(in PowerShell: Add-AppxPackage -Path <file>.msixvc) and add its installed folder, "
                  "C:\\XboxGames\\<game>\\Content (the one with MicrosoftGame.config)" % source)
+    source = gdk_content(source)
     if is_gdk(source):
         return gdk_install(source, root)
     if is_xap(source):
