@@ -108,10 +108,8 @@ namespace Microsoft.Xna.Framework
         internal static RenderTarget2D Draw(GraphicsDevice device)
         {
             if (!Connect(device)) return null;
-            // until the content says what it wants: the phone's own portrait screen, whatever the page's orientation, as
-            // on the phone (a game that doesn't ask, Assassin's Creed Pirates, draws for it and turns its picture itself)
-            int w = wantW > 0 ? wantW : (int)Math.Min(Layout.Screen.Width, Layout.Screen.Height);
-            int h = wantH > 0 ? wantH : (int)Math.Max(Layout.Screen.Width, Layout.Screen.Height);
+            // until the content says what it wants: the page's own size (a landscape page offers a landscape surface)
+            int w = wantW > 0 ? wantW : (int)Layout.Screen.Width, h = wantH > 0 ? wantH : (int)Layout.Screen.Height;
             if (layer == null || layer.IsDisposed || layer.Width != w || layer.Height != h)
             {
                 layer?.Dispose();
