@@ -86,7 +86,7 @@ UWP apps don't create a normal Win32 window. They ask Windows for a `CoreApplica
 
 | | App | Status |
 |---|---|---|
-| ✅ | Minecraft for Windows, GDK builds (`Microsoft.MinecraftUWP`) | Starts signed in as your offline Xbox user, creates and loads worlds, and plays with keyboard and mouse. Minecraft's own online services (Marketplace, Realms, featured servers) don't accept the offline sign-in. Add the game folder of a Windows install: the `.msixvc` downloads are encrypted.<br><br>✅ 1.26.33.1<br>❔ 1.21.120.4 (the first GDK build) and 1.26.70.3: not tested, only their encrypted downloads were at hand |
+| ✅ | Minecraft for Windows, GDK builds (`Microsoft.MinecraftUWP`) | Starts signed in as your offline Xbox user, creates and loads worlds, and plays with keyboard and mouse. Minecraft's own online services (Marketplace, Realms, featured servers) don't accept the offline sign-in. Add the game folder of a Windows install: the `.msixvc` downloads are encrypted.<br><br>✅ 1.21.124.2<br>✅ 1.26.33.1<br>❔ 1.21.120.4 (the first GDK build), 1.21.132.1 and 1.26.70.3: not tested, only their encrypted downloads were at hand |
 
 ### Windows 8 and 8.1 apps
 

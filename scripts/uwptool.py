@@ -2974,6 +2974,15 @@ def gdk_install(source, root):
     if "appxmanifest.xml" in present:
         if present["appxmanifest.xml"] != "AppxManifest.xml":
             os.replace(os.path.join(tmp, present["appxmanifest.xml"]), os.path.join(tmp, "AppxManifest.xml"))
+        # Windows registers its GameLaunchHelper.exe, which reads MicrosoftGame.config with Windows' own
+        # GameConfigHelper.dll and starts the game: start the game's program itself.
+        path = os.path.join(tmp, "AppxManifest.xml")
+        text = open(path, encoding="utf-8-sig", errors="replace").read()
+        fixed = re.sub(r'(<Application\b[^>]*\bExecutable=")gamelaunchhelper\.exe"',
+                       lambda m: m.group(1) + d["executable"].replace('"', "&quot;") + '"', text, flags=re.I)
+        if fixed != text:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(fixed)
     else:
         with open(os.path.join(tmp, "AppxManifest.xml"), "w", encoding="utf-8") as f:
             f.write(gdk_appx_manifest(d))
