@@ -32,7 +32,8 @@ fi
 # the package folder: given, unpacked from a file, or the one Pogue set the app up from
 if [ -f "$NAME" ] || [ -f "$NAME/AppxMetadata/AppxBundleManifest.xml" ]; then
     PKG_DIR="$(python3 -I "$REPO/scripts/uwptool.py" extract-package "$(realpath "$NAME")" "$PACKAGES")" || die "could not unpack $NAME"
-elif [ -f "$NAME/AppxManifest.xml" ] || [ -f "$NAME/WMAppManifest.xml" ]; then
+elif [ -f "$NAME/AppxManifest.xml" ] || [ -f "$NAME/WMAppManifest.xml" ] ||
+     { [ -d "$NAME" ] && ls -A "$NAME" | grep -qix 'appxmanifest\.xml'; }; then   # appxmanifest.xml: a GDK game copied from Windows
     PKG_DIR="$NAME"
 elif [ -f "$SOURCES/$NAME.source" ]; then
     PKG_DIR="$(sed -n 1p "$SOURCES/$NAME.source")"

@@ -98,6 +98,21 @@ WINE_CLASSES = {
 }
 
 
+
+def manifest_path(folder):
+    """a package folder's AppxManifest.xml: the same name in another case when that's what it has (a GDK game copied
+    from Windows has appxmanifest.xml; Windows doesn't tell them apart), else the usual name"""
+    path = os.path.join(folder, "AppxManifest.xml")
+    if os.path.exists(path):
+        return path
+    try:
+        for name in os.listdir(folder):
+            if name.lower() == "appxmanifest.xml":
+                return os.path.join(folder, name)
+    except OSError:
+        pass
+    return path
+
 def verify(game_dir):
     path = os.path.join(game_dir, "AppxBlockMap.xml")
     if not os.path.exists(path):
@@ -194,7 +209,7 @@ def version_key(version):
 def import_one(source, store):
     """Import one framework package (folder or .appx/.msix); returns its store folder name, or None."""
     if os.path.isdir(source):
-        path = os.path.join(source, "AppxManifest.xml")
+        path = manifest_path(source)
         if not os.path.exists(path):
             return None
         manifest = open(path, encoding="utf-8", errors="replace").read()
@@ -210,7 +225,7 @@ def import_one(source, store):
     name, version, arch, _ = ident
     folder = "%s_%s_%s" % (name, version, arch)
     dest = os.path.join(store, folder)
-    if os.path.exists(os.path.join(dest, "AppxManifest.xml")):
+    if os.path.exists(manifest_path(dest)):
         return folder
     tmp = dest + ".tmp"
     shutil.rmtree(tmp, ignore_errors=True)
@@ -232,7 +247,7 @@ def import_one(source, store):
 def import_frameworks(source, store):
     os.makedirs(store, exist_ok=True)
     candidates = [source]
-    if os.path.isdir(source) and not os.path.exists(os.path.join(source, "AppxManifest.xml")):
+    if os.path.isdir(source) and not os.path.exists(manifest_path(source)):
         candidates = [os.path.join(source, n) for n in sorted(os.listdir(source))]
     imported = []
     for path in candidates:
@@ -266,7 +281,7 @@ def framework_lookup(name, minimum):
 
 def matched_frameworks(package_dir, store):
     """[(name, min version, store folder or None)] for the package's dependencies"""
-    manifest = read_manifest(os.path.join(package_dir, "AppxManifest.xml"))
+    manifest = read_manifest(manifest_path(package_dir))
     app_arch = (manifest_identity(manifest) or (0, 0, "x64"))[2]
     want = app_arch if app_arch in ("x86", "arm") else "x64"
     have = os.listdir(store) if os.path.isdir(store) else []
@@ -734,7 +749,7 @@ def download_framework(name, store, arch="x64"):
 
 
 def download_frameworks(package_dir, store):
-    manifest = read_manifest(os.path.join(package_dir, "AppxManifest.xml"))
+    manifest = read_manifest(manifest_path(package_dir))
     arch = "x86" if (manifest_identity(manifest) or (0, 0, "x64"))[2] == "x86" else "x64"
     for name, minimum, folder in matched_frameworks(package_dir, store):
         name, minimum = framework_lookup(name, minimum)
@@ -904,7 +919,7 @@ def clr_app_arch(package_dir):
     for one that must or prefers to run as 32-bit, as Windows runs it; arm for one marked for ARM, which runs in the ARM
     interpreter with the ARM runtime), None otherwise"""
     try:
-        manifest = open(os.path.join(package_dir, "AppxManifest.xml"), encoding="utf-8").read()
+        manifest = open(manifest_path(package_dir), encoding="utf-8").read()
     except OSError:
         return None
     exe = re.search(r"<Application\b[^>]*\bExecutable=\"([^\"]+)\"", manifest)
@@ -1288,7 +1303,7 @@ def runner_prepare(package_dir, store, drive_c):
     if xap_add_dependencies(package_dir):
         print("the Windows Phone package now depends on Microsoft.VCLibs.110.00 (Visual C++ 2012's runtime)",
               flush=True)
-    name = (manifest_identity(read_manifest(os.path.join(package_dir, "AppxManifest.xml"))) or ("",))[0]
+    name = (manifest_identity(read_manifest(manifest_path(package_dir))) or ("",))[0]
     if any(not folder for _, _, folder in matched_frameworks(package_dir, store)):
         redist = os.path.join(package_dir, "redist")
         if os.path.isdir(redist):
@@ -1451,7 +1466,7 @@ def components(game_dir):
       m NAME KIND RET ARG...                a method; KIND g(et) p(ut) a(dd) r(emove) m
     and types: b c y i2 u2 i4 u4 i8 u8 f4 f8 s(tring) o(bject) g(uid) e(num) S:32:64 (struct by value) I:NAME D:NAME
     (interface, class, delegate) G:NAME (generic: not supported) A (array), prefixed with * for an out parameter."""
-    manifest = read_manifest(os.path.join(game_dir, "AppxManifest.xml"))
+    manifest = read_manifest(manifest_path(game_dir))
     wanted = []
     for server in re.findall(r"<InProcessServer>(.*?)</InProcessServer>", manifest, re.S):
         if re.search(r"<Path>([^<]+)</Path>", server).group(1).lower() == "clrhost.dll":
@@ -1594,13 +1609,13 @@ def components(game_dir):
 
 def registry(game_dir, app_dir, store=None):
     out = ["REGEDIT4", ""]
-    manifest = read_manifest(os.path.join(game_dir, "AppxManifest.xml"))
+    manifest = read_manifest(manifest_path(game_dir))
     package = re.search(r"<Identity\b[^>]*\bName=\"([^\"]+)\"", manifest).group(1)
     # the frameworks' own classes too: their DLLs are linked into the app's folder
     if store:
         for _, _, folder in matched_frameworks(game_dir, store):
             if folder:
-                manifest += read_manifest(os.path.join(store, folder, "AppxManifest.xml"), errors="replace")
+                manifest += read_manifest(manifest_path(os.path.join(store, folder)), errors="replace")
     for server in re.findall(r"<InProcessServer>(.*?)</InProcessServer>", manifest, re.S):
         dll = re.search(r"<Path>([^<]+)</Path>", server).group(1)
         for cls in re.findall(r'ActivatableClassId="([^"]+)"', server):
@@ -1675,7 +1690,7 @@ def timezone_mui(exported):
 
 
 def info(package_dir):
-    path = os.path.join(package_dir, "AppxManifest.xml")
+    path = manifest_path(package_dir)
     if not os.path.exists(path):
         sys.exit("AppxManifest.xml not found in %s: is this an unpacked UWP package folder?" % package_dir)
     manifest = open(path, encoding="utf-8").read()
@@ -1683,7 +1698,7 @@ def info(package_dir):
     exe = re.search(r"<Application\b[^>]*\bExecutable=\"([^\"]+)\"", manifest)
     if not name or not exe:
         sys.exit("no package name or application executable in %s" % path)
-    print("%s\t%s" % (name.group(1), exe.group(1)))
+    print("%s\t%s" % (name.group(1), gdk_launch_target(package_dir, exe.group(1))))
 
 
 def msil_note(package_dir):
@@ -1691,7 +1706,7 @@ def msil_note(package_dir):
     from outside the Store, which the Store compiles with .NET Native before installing it): those need the .NET
     runtime with WinRT support, which Wine doesn't have; None otherwise"""
     try:
-        manifest = open(os.path.join(package_dir, "AppxManifest.xml"), encoding="utf-8").read()
+        manifest = open(manifest_path(package_dir), encoding="utf-8").read()
     except OSError:
         return None
     exe = re.search(r"<Application\b[^>]*\bExecutable=\"([^\"]+)\"", manifest)
@@ -1740,6 +1755,22 @@ def find_case_insensitive(root, relative):
             return None
         path = os.path.join(path, match)
     return path
+
+
+def gdk_launch_target(package_dir, exe):
+    """the program a GDK game copied from Windows really starts: Windows registers its GameLaunchHelper.exe, which
+    reads MicrosoftGame.config with Windows' own GameConfigHelper.dll and starts the game named there"""
+    if not exe or exe.lower() != "gamelaunchhelper.exe":
+        return exe
+    try:
+        for name in os.listdir(package_dir):
+            if name.lower() == "microsoftgame.config":
+                with open(os.path.join(package_dir, name), encoding="utf-8-sig", errors="replace") as f:
+                    found = re.search(r'<Executable\b[^>]*\bName="([^"]+)"', f.read())
+                return found.group(1) if found else exe
+    except OSError:
+        pass
+    return exe
 
 
 # a folder named for a resource qualifier ("scale-180", "targetsize-48", "contrast-high", a language such as "en-us")
@@ -2154,7 +2185,7 @@ def store_json(url):
 def store_id_for(target, market):
     """The Store ID of a package folder (looked up by its package family name), or TARGET when it is one already."""
     if STORE_ID_RE.match(target): return target
-    family = package_family(open(os.path.join(target, "AppxManifest.xml"), encoding="utf-8", errors="replace").read())
+    family = package_family(open(manifest_path(target), encoding="utf-8", errors="replace").read())
     q = urllib.parse.urlencode({"alternateId": "PackageFamilyName", "value": family, "market": market,
                                 "languages": "en-US"})
     products = store_json("%s/products/lookup?%s" % (DISPLAY_CATALOG, q)).get("Products") or []
@@ -2255,7 +2286,7 @@ def package_family(manifest):
 
 def app_details(package_dir):
     """Everything a front end shows about a package folder, as a dict."""
-    manifest = read_manifest(os.path.join(package_dir, "AppxManifest.xml"))
+    manifest = read_manifest(manifest_path(package_dir))
     visual = re.search(r"<(?:\w+:)?VisualElements\b[^>]*>", manifest)
     visual = visual.group(0) if visual else ""
     tile = re.search(r"<(?:\w+:)?DefaultTile\b[^>]*>", manifest)
@@ -2296,7 +2327,7 @@ def app_details(package_dir):
         "publisher": element("PublisherDisplayName"),
         "description": (resource_string(package_dir, description) if description else None) or element("Description"),
         "background_color": attr(visual, "BackgroundColor"),
-        "executable": exe.group(1) if exe else None,
+        "executable": gdk_launch_target(package_dir, exe.group(1)) if exe else None,
         "kind": app_kind(package_dir, manifest),
         "family": package_family(manifest),
         "icon": os.path.abspath(icon) if icon else guess_image(package_dir, "icon"),
@@ -2340,7 +2371,7 @@ def apps_json(users_dir_name):
                     continue
                 vsrc = open(src_file, encoding="utf-8").read().strip()
                 try:
-                    vver = manifest_identity(open(os.path.join(vsrc, "AppxManifest.xml"), encoding="utf-8",
+                    vver = manifest_identity(open(manifest_path(vsrc), encoding="utf-8",
                                                   errors="replace").read())[1]
                 except (OSError, TypeError):
                     vver = None
@@ -2414,7 +2445,7 @@ class BundleFolder:
 
 def is_bundle_folder(path):
     return (os.path.isdir(path) and os.path.isfile(os.path.join(path, "AppxMetadata", "AppxBundleManifest.xml"))
-            and not os.path.isfile(os.path.join(path, "AppxManifest.xml")))
+            and not os.path.isfile(manifest_path(path)))
 
 
 def bundle_member(name, names):
@@ -2480,7 +2511,7 @@ def package_file_identity(source):
 def is_framework(path):
     """Is a package folder or file a framework package (VCLibs, .NET Native, WinUI ...) rather than an app?"""
     if os.path.isdir(path):
-        manifest = os.path.join(path, "AppxManifest.xml")
+        manifest = manifest_path(path)
         text = open(manifest, encoding="utf-8", errors="replace").read() if os.path.exists(manifest) else ""
     else:
         z = open_package_file(path)
@@ -2567,7 +2598,7 @@ def convert_arm_il(folder):
                             f.write(struct.pack("<I", clr[1] | 0x2))
                             break
             changed.append(os.path.relpath(path, folder).replace(os.sep, "/"))
-    manifest = os.path.join(folder, "AppxManifest.xml")
+    manifest = manifest_path(folder)
     text = open(manifest, encoding="utf-8").read()
     text, n = re.subn(r'(<(?:\w+:)?Identity\b[^>]*\bProcessorArchitecture=")(arm64|arm)(")',
                       lambda m: m.group(1) + ("x64" if m.group(2) == "arm64" else "x86") + m.group(3), text, count=1)
@@ -2670,7 +2701,7 @@ def xap_manifest_name(names):
 
 def is_xap(source):
     if os.path.isdir(source):
-        return (not os.path.isfile(os.path.join(source, "AppxManifest.xml"))
+        return (not os.path.isfile(manifest_path(source))
                 and xap_manifest_name(os.listdir(source)) is not None)
     if not source.lower().endswith(".xap"):
         try:
@@ -2770,7 +2801,7 @@ def xap_add_dependencies(package_dir):
     """A package made from a .xap by an older wine-pogue, whose manifest names no framework: Microsoft.VCLibs.110.00
     is added to it (its AppxManifest.xml, often a link into the package store, is changed where it lies). True if it
     was changed."""
-    path = os.path.join(package_dir, "AppxManifest.xml")
+    path = manifest_path(package_dir)
     if not os.path.isfile(os.path.join(package_dir, XAP_MARKER)) or not os.path.isfile(path):
         return False
     with open(path, encoding="utf-8", errors="replace") as f:
@@ -2806,7 +2837,7 @@ def xap_install(source, root):
     if arch == "arm" and not arm_supported():
         sys.exit(arm_only_message(source, {"arm"}, '<mp:PhoneIdentity/>'))
     dest = os.path.join(root, d["name"])
-    old = os.path.join(dest, "AppxManifest.xml")
+    old = manifest_path(dest)
     if os.path.exists(old) and os.path.exists(os.path.join(dest, XAP_MARKER)):
         ident = manifest_identity(open(old, encoding="utf-8", errors="replace").read())
         if ident and ident[1] == d["version"]:
@@ -2948,7 +2979,7 @@ def gdk_install(source, root):
     if not d["name"] or not d["executable"]:
         sys.exit("%s: MicrosoftGame.config names no identity or executable" % source)
     dest = os.path.join(root, d["name"])
-    manifest = os.path.join(dest, "AppxManifest.xml")
+    manifest = manifest_path(dest)
     if os.path.exists(manifest):
         old = manifest_identity(open(manifest, encoding="utf-8", errors="replace").read())
         if old and old[1] == d["version"]:
@@ -3065,7 +3096,7 @@ def extract_package(source, root):
     if arch not in ("x64", "x86", "neutral") and not convert and not native_arm:
         sys.exit("%s is a %s package; only x64, x86 and neutral ones run here" % (source, arch))
     dest = os.path.join(root, name)
-    manifest = os.path.join(dest, "AppxManifest.xml")
+    manifest = manifest_path(dest)
     if os.path.exists(manifest):
         old = manifest_identity(open(manifest, encoding="utf-8", errors="replace").read())
         if old and old[1] == version:
@@ -3145,9 +3176,9 @@ if __name__ == "__main__":
     elif len(sys.argv) == 3 and sys.argv[1] == "apps-json":
         apps_json(sys.argv[2])
     elif len(sys.argv) == 3 and sys.argv[1] == "family":
-        print(package_family(open(os.path.join(sys.argv[2], "AppxManifest.xml"), encoding="utf-8").read()))
+        print(package_family(open(manifest_path(sys.argv[2]), encoding="utf-8").read()))
     elif len(sys.argv) == 3 and sys.argv[1] == "version":
-        print(manifest_identity(open(os.path.join(sys.argv[2], "AppxManifest.xml"), encoding="utf-8",
+        print(manifest_identity(open(manifest_path(sys.argv[2]), encoding="utf-8",
                                      errors="replace").read())[1])
     elif len(sys.argv) == 3 and sys.argv[1] == "package-identity":
         print("%s\t%s" % package_file_identity(sys.argv[2]))
@@ -3158,7 +3189,7 @@ if __name__ == "__main__":
     elif len(sys.argv) == 4 and sys.argv[1] == "native-copy":
         native_copy(sys.argv[2], sys.argv[3])
     elif len(sys.argv) == 3 and sys.argv[1] == "arch":
-        ident = manifest_identity(read_manifest(os.path.join(sys.argv[2], "AppxManifest.xml")))
+        ident = manifest_identity(read_manifest(manifest_path(sys.argv[2])))
         # a neutral package of a .NET app that runs as 32-bit (Any CPU preferring 32-bit) needs the 32-bit DLLs too
         print("x86" if ident and ident[2] == "x86" or clr_app_arch(sys.argv[2]) == "x86" else "x64")
     elif len(sys.argv) == 3 and sys.argv[1] == "components":
