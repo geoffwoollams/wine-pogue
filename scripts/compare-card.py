@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The README's top card: the Windows platforms wine-pogue runs, as a timeline, with those in progress.
+"""The README's top card: what wine-pogue adds to Wine 12, feature by feature, ticks and crosses.
 
     python3 -I scripts/compare-card.py .github/wine-pogue-vs-wine.svg
 
@@ -7,16 +7,23 @@ Edit ROWS (and the README's alt text with it) when what wine-pogue runs changes.
 """
 import sys, os
 FONT = "'Segoe UI','Inter','Helvetica Neue',Helvetica,Arial,sans-serif"
-ROWS = [  # year, platform, state: "yes" runs, "prog" in progress
-    ("1981", "DOS", "yes"),
-    ("1990", "Windows 3.x", "yes"),
-    ("1995", "Windows 95/98", "yes"),
-    ("2010", "Windows Phone 7/8", "prog"),
-    ("2012", "Windows 8 apps", "yes"),
-    ("2014", "Phone 8.1 / 10 Mobile", "yes"),
-    ("2015", "UWP", "yes"),
-    ("2021", "WinUI 3", "prog"),
-    ("2022", "GDK", "prog"),
+# feature, Wine 12, wine-pogue: "yes", "plus" (yes, and much more), "partial" (partly), "no", "prog" (in progress)
+ROWS = [
+    ("DOS games", "partial", "plus"),
+    ("Windows 3.x programs", "yes", "plus"),
+    ("Windows 8 apps", "no", "yes"),
+    ("UWP apps", "no", "yes"),
+    ("WinRT APIs", "partial", "yes"),
+    ("Store licences, no server", "no", "yes"),
+    ("Xbox Live, offline", "no", "yes"),
+    ("ARM apps on x86 PCs", "no", "yes"),
+    ("Windows Phone 8.0", "no", "yes"),
+    ("Phone 8.1 / 10 Mobile", "no", "yes"),
+    ("Silverlight (phone)", "no", "prog"),
+    ("XNA (phone)", "no", "prog"),
+    ("WinUI 2", "no", "prog"),
+    ("WinUI 3", "no", "prog"),
+    ("GDK games", "no", "prog"),
 ]
 
 def defs(w, h):
@@ -53,27 +60,46 @@ def svg(w, h, body, label):
 </svg>
 '''
 
-LABEL = ("wine-pogue: forty years of Windows on Linux. Runs: DOS, Windows 3.x, Windows 95/98, Windows 8 apps, "
-         "Windows Phone 8.1 and 10 Mobile, UWP. In progress: Windows Phone 7/8, WinUI 3, GDK")
+def _alt():
+    words = {"yes": "yes", "plus": "yes, extended", "partial": "partly", "no": "no", "prog": "in progress"}
+    return ("wine-pogue vs Wine 12, feature by feature. "
+            + "; ".join(f"{n}: Wine {words[w]}, wine-pogue {words[p]}" for n, w, p in ROWS))
+LABEL = _alt()
 
 def progress(cx, cy, r=13):
     """in progress: a dashed violet ring with three dots"""
     return (f'<circle cx="{cx}" cy="{cy}" r="{r}" fill="#a78bfa" fill-opacity=".12" stroke="#a78bfa" stroke-opacity=".7" stroke-dasharray="3 3"/>'
             + "".join(f'<circle cx="{cx+d}" cy="{cy}" r="1.9" fill="#c4b5fd"/>' for d in (-5, 0, 5)))
 
+def cell(kind, cx, cy, r=11):
+    return progress(cx, cy, r) if kind == "prog" else mark(kind, cx, cy, r)
+
 def a():
-    """the card: a timeline of the Windows platforms wine-pogue runs, with the ones in progress"""
-    w, h, n = 800, 300, len(ROWS)
-    b = ['<text x="400" y="62" font-size="30" font-weight="800" text-anchor="middle" fill="url(#ink)">Forty years of Windows, on Linux</text>',
-         '<text x="400" y="92" font-size="15" text-anchor="middle" fill="#94a3b8">wine-pogue: Wine 12 with what it lacks for DOS, Windows 3.x, the Store, phones and more</text>',
-         '<line x1="70" y1="178" x2="730" y2="178" stroke="#a5b4fc" stroke-opacity=".35" stroke-width="3"/>']
-    for i, (year, name, state) in enumerate(ROWS):
-        x = round(70 + i * 660 / (n - 1), 1)
-        b.append(mark("yes", x, 178, 12) if state == "yes" else progress(x, 178, 12))
-        b.append(f'<text x="{x}" y="146" font-size="12" font-weight="700" fill="#64748b" text-anchor="middle">{year}</text>')
-        b.append(f'<text x="{x}" y="{216 if i % 2 == 0 else 236}" font-size="13" font-weight="700" fill="#f8fafc" text-anchor="middle">{name}</text>')
-    b.append(f'<g font-size="12" fill="#94a3b8">{mark("yes", 300, 276, 7)}<text x="313" y="280">runs</text>'
-             f'{progress(380, 276, 7)}<text x="393" y="280">in progress</text></g>')
+    """the card: a two-column table of features, Wine 12 against wine-pogue"""
+    half = (len(ROWS) + 1) // 2
+    top, rh = 150, 34
+    w, h = 800, top + half * rh + 56
+    b = ['<text x="400" y="56" font-size="30" font-weight="800" text-anchor="middle" fill="url(#ink)">What wine-pogue adds to Wine</text>',
+         '<text x="400" y="86" font-size="15" text-anchor="middle" fill="#94a3b8">Forty years of Windows on Linux, from DOS to the Store, phones and Xbox</text>']
+    for col, x0 in enumerate((36, 418)):
+        lx, wx, px = x0, x0 + 224, x0 + 300
+        b.append(f'<text x="{wx}" y="{top - 22}" font-size="12" font-weight="700" fill="#94a3b8" text-anchor="middle">Wine 12</text>')
+        b.append(f'<text x="{px}" y="{top - 22}" font-size="12" font-weight="800" fill="#f0abfc" text-anchor="middle">wine-pogue</text>')
+        for i, (name, wine, pogue) in enumerate(ROWS[col * half:(col + 1) * half]):
+            y = top + i * rh
+            if i % 2 == 0:
+                b.append(f'<rect x="{x0 - 12}" y="{y - 2}" width="370" height="{rh - 2}" rx="8" fill="#ffffff" fill-opacity=".04"/>')
+            cy = y + rh / 2 - 3
+            b.append(f'<text x="{lx}" y="{cy + 5}" font-size="14" font-weight="700" fill="#f8fafc">{name}</text>')
+            b.append(cell(wine, wx, cy))
+            b.append(cell(pogue, px, cy))
+    ly = h - 26
+    b.append(f'<g font-size="12" fill="#94a3b8">'
+             f'{mark("yes", 196, ly, 7)}<text x="209" y="{ly + 4}">yes</text>'
+             f'{mark("plus", 256, ly, 7)}<text x="291" y="{ly + 4}">yes, and much more</text>'
+             f'{mark("partial", 424, ly, 7)}<text x="437" y="{ly + 4}">partly</text>'
+             f'{progress(500, ly, 7)}<text x="513" y="{ly + 4}">in progress</text>'
+             f'{mark("no", 600, ly, 7)}<text x="613" y="{ly + 4}">no</text></g>')
     return svg(w, h, "\n".join("    " + x for x in b), LABEL)
 
 if __name__ == "__main__":
