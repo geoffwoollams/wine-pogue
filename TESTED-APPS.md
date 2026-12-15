@@ -83,7 +83,7 @@ ARM games fail about one start in five; start them again.
 | ✅ | PAC-MAN | Playable |
 | ✅ | Plants vs. Zombies | Playable |
 | ✅ | Angry Birds Space, Angry Birds Star Wars II | Playable: levels load and birds fly from the slingshot |
-| ⚠️ | Halo: Spartan Strike | Playable with a touch screen; a mouse only reaches the menus |
+| ⚠️ | Halo: Spartan Strike | Plays with a touch screen, or a controller or the keyboard as its two thumbs (moving tested, firing not yet); the mouse only reaches the menus |
 | ✅ | Cut the Rope: Experiments | Playable: cutting ropes finishes levels |
 | ✅ | Mini Motor Racing | Races play, steered with the mouse or touch (its Wheel, Slider, Tank and Toggle controls; it has no tilt steering, so keys and controllers don't steer) |
 | ✅ | Hitman GO | Playable (tested: the first level); drag Agent 47 along the lines with the mouse |
