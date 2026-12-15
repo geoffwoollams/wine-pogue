@@ -242,27 +242,10 @@ public static partial class FrameworkDispatcher {
 }
 namespace Microsoft.Xna.Framework {
 public sealed partial class GameTimer : global::System.IDisposable {
-    [global::WinePogue.Phone.Stub] public int DrawOrder { get { global::WinePogue.Phone.Stub.Missing("GameTimer.DrawOrder"); return default; } set { global::WinePogue.Phone.Stub.Missing("GameTimer.DrawOrder"); } }
-    [global::WinePogue.Phone.Stub] public int FrameActionOrder { get { global::WinePogue.Phone.Stub.Missing("GameTimer.FrameActionOrder"); return default; } set { global::WinePogue.Phone.Stub.Missing("GameTimer.FrameActionOrder"); } }
-    [global::WinePogue.Phone.Stub] public int UpdateOrder { get { global::WinePogue.Phone.Stub.Missing("GameTimer.UpdateOrder"); return default; } set { global::WinePogue.Phone.Stub.Missing("GameTimer.UpdateOrder"); } }
-    [global::WinePogue.Phone.Stub] public global::System.TimeSpan UpdateInterval { get { global::WinePogue.Phone.Stub.Missing("GameTimer.UpdateInterval"); return default; } set { global::WinePogue.Phone.Stub.Missing("GameTimer.UpdateInterval"); } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::Microsoft.Xna.Framework.GameTimerEventArgs> Draw { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.EventArgs> FrameAction { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::Microsoft.Xna.Framework.GameTimerEventArgs> Update { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public GameTimer() { global::WinePogue.Phone.Stub.Missing("GameTimer..ctor"); }
-    [global::WinePogue.Phone.Stub] public static void SuppressFrame() { global::WinePogue.Phone.Stub.Missing("GameTimer.SuppressFrame"); }
-    [global::WinePogue.Phone.Stub] public static void ResetElapsedTime() { global::WinePogue.Phone.Stub.Missing("GameTimer.ResetElapsedTime"); }
-    [global::WinePogue.Phone.Stub] public void Start() { global::WinePogue.Phone.Stub.Missing("GameTimer.Start"); }
-    [global::WinePogue.Phone.Stub] public void Stop() { global::WinePogue.Phone.Stub.Missing("GameTimer.Stop"); }
-    [global::WinePogue.Phone.Stub] public void Dispose() { global::WinePogue.Phone.Stub.Missing("GameTimer.Dispose"); }
 }
 }
 namespace Microsoft.Xna.Framework {
 public sealed partial class GameTimerEventArgs : global::System.EventArgs {
-    [global::WinePogue.Phone.Stub] public global::System.TimeSpan ElapsedTime { get { global::WinePogue.Phone.Stub.Missing("GameTimerEventArgs.ElapsedTime"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.TimeSpan TotalTime { get { global::WinePogue.Phone.Stub.Missing("GameTimerEventArgs.TotalTime"); return default; } }
-    [global::WinePogue.Phone.Stub] public GameTimerEventArgs() { global::WinePogue.Phone.Stub.Missing("GameTimerEventArgs..ctor"); }
-    [global::WinePogue.Phone.Stub] public GameTimerEventArgs(global::System.TimeSpan totalTime, global::System.TimeSpan elapsedTime) { global::WinePogue.Phone.Stub.Missing("GameTimerEventArgs..ctor"); }
 }
 }
 namespace Microsoft.Xna.Framework.Graphics.PackedVector {
@@ -1586,7 +1569,7 @@ public partial class RenderTargetCube : global::Microsoft.Xna.Framework.Graphics
     [global::WinePogue.Phone.Stub] public int MultiSampleCount { get { global::WinePogue.Phone.Stub.Missing("RenderTargetCube.MultiSampleCount"); return default; } }
     [global::WinePogue.Phone.Stub] public global::Microsoft.Xna.Framework.Graphics.RenderTargetUsage RenderTargetUsage { get { global::WinePogue.Phone.Stub.Missing("RenderTargetCube.RenderTargetUsage"); return default; } }
     [global::WinePogue.Phone.Stub] public bool IsContentLost { get { global::WinePogue.Phone.Stub.Missing("RenderTargetCube.IsContentLost"); return default; } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.EventArgs> ContentLost { add { } remove { } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.EventArgs> ContentLost { add { global::WinePogue.Phone.Events.Add(this, "ContentLost", value); } remove { global::WinePogue.Phone.Events.Remove(this, "ContentLost", value); } }
     [global::WinePogue.Phone.Stub] public RenderTargetCube(global::Microsoft.Xna.Framework.Graphics.GraphicsDevice graphicsDevice, int size, bool mipMap, global::Microsoft.Xna.Framework.Graphics.SurfaceFormat preferredFormat, global::Microsoft.Xna.Framework.Graphics.DepthFormat preferredDepthFormat) : base(default(global::Microsoft.Xna.Framework.Graphics.GraphicsDevice), default(int), default(bool), default(global::Microsoft.Xna.Framework.Graphics.SurfaceFormat)) { global::WinePogue.Phone.Stub.Missing("RenderTargetCube..ctor"); }
     [global::WinePogue.Phone.Stub] public RenderTargetCube(global::Microsoft.Xna.Framework.Graphics.GraphicsDevice graphicsDevice, int size, bool mipMap, global::Microsoft.Xna.Framework.Graphics.SurfaceFormat preferredFormat, global::Microsoft.Xna.Framework.Graphics.DepthFormat preferredDepthFormat, int preferredMultiSampleCount, global::Microsoft.Xna.Framework.Graphics.RenderTargetUsage usage) : base(default(global::Microsoft.Xna.Framework.Graphics.GraphicsDevice), default(int), default(bool), default(global::Microsoft.Xna.Framework.Graphics.SurfaceFormat)) { global::WinePogue.Phone.Stub.Missing("RenderTargetCube..ctor"); }
     [global::WinePogue.Phone.Stub] protected override void Dispose(bool disposing) { global::WinePogue.Phone.Stub.Missing("RenderTargetCube.Dispose"); }
@@ -2277,7 +2260,7 @@ public partial class AvatarDescription {
     [global::WinePogue.Phone.Stub] public byte[] Description { get { global::WinePogue.Phone.Stub.Missing("AvatarDescription.Description"); return default; } }
     [global::WinePogue.Phone.Stub] public float Height { get { global::WinePogue.Phone.Stub.Missing("AvatarDescription.Height"); return default; } }
     [global::WinePogue.Phone.Stub] public global::Microsoft.Xna.Framework.GamerServices.AvatarBodyType BodyType { get { global::WinePogue.Phone.Stub.Missing("AvatarDescription.BodyType"); return default; } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.EventArgs> Changed { add { } remove { } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.EventArgs> Changed { add { global::WinePogue.Phone.Events.Add(this, "Changed", value); } remove { global::WinePogue.Phone.Events.Remove(this, "Changed", value); } }
     [global::WinePogue.Phone.Stub] public static global::System.IAsyncResult BeginGetFromGamer(global::Microsoft.Xna.Framework.GamerServices.Gamer gamer, global::System.AsyncCallback callback, object state) { global::WinePogue.Phone.Stub.Missing("AvatarDescription.BeginGetFromGamer"); return default; }
     [global::WinePogue.Phone.Stub] public static global::Microsoft.Xna.Framework.GamerServices.AvatarDescription EndGetFromGamer(global::System.IAsyncResult result) { global::WinePogue.Phone.Stub.Missing("AvatarDescription.EndGetFromGamer"); return default; }
     [global::WinePogue.Phone.Stub] public AvatarDescription(byte[] data) { global::WinePogue.Phone.Stub.Missing("AvatarDescription..ctor"); }
@@ -2382,49 +2365,14 @@ public partial interface IAvatarAnimation {
 }
 namespace Microsoft.Xna.Framework.Graphics {
 public static partial class GraphicsDeviceExtensions {
-    [global::WinePogue.Phone.Stub] public static void SetSharingMode(global::Microsoft.Xna.Framework.Graphics.GraphicsDevice device, bool enabled) { global::WinePogue.Phone.Stub.Missing("GraphicsDeviceExtensions.SetSharingMode"); }
 }
 }
 namespace Microsoft.Xna.Framework.Graphics {
 public partial class UIElementRenderer : global::System.IDisposable {
-    [global::WinePogue.Phone.Stub] public global::System.Windows.UIElement Element { get { global::WinePogue.Phone.Stub.Missing("UIElementRenderer.Element"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::Microsoft.Xna.Framework.Graphics.Texture2D Texture { get { global::WinePogue.Phone.Stub.Missing("UIElementRenderer.Texture"); return default; } }
-    [global::WinePogue.Phone.Stub] public UIElementRenderer(global::System.Windows.UIElement rootElement, int textureWidth, int textureHeight) { global::WinePogue.Phone.Stub.Missing("UIElementRenderer..ctor"); }
-    [global::WinePogue.Phone.Stub] public void Render() { global::WinePogue.Phone.Stub.Missing("UIElementRenderer.Render"); }
-    [global::WinePogue.Phone.Stub] protected virtual void Dispose(bool disposing) { global::WinePogue.Phone.Stub.Missing("UIElementRenderer.Dispose"); }
-    [global::WinePogue.Phone.Stub] public void Dispose() { global::WinePogue.Phone.Stub.Missing("UIElementRenderer.Dispose"); }
 }
 }
 namespace Microsoft.Xna.Framework {
 public partial class SharedGraphicsDeviceManager : global::Microsoft.Xna.Framework.Graphics.IGraphicsDeviceService, global::System.IDisposable, global::System.Windows.IApplicationService, global::System.Windows.IApplicationLifetimeAware {
-    [global::WinePogue.Phone.Stub] public static readonly int DefaultBackBufferWidth;
-    [global::WinePogue.Phone.Stub] public static readonly int DefaultBackBufferHeight;
-    [global::WinePogue.Phone.Stub] public global::Microsoft.Xna.Framework.Graphics.GraphicsProfile GraphicsProfile { get { global::WinePogue.Phone.Stub.Missing("SharedGraphicsDeviceManager.GraphicsProfile"); return default; } set { global::WinePogue.Phone.Stub.Missing("SharedGraphicsDeviceManager.GraphicsProfile"); } }
-    [global::WinePogue.Phone.Stub] public global::Microsoft.Xna.Framework.Graphics.DepthFormat PreferredDepthStencilFormat { get { global::WinePogue.Phone.Stub.Missing("SharedGraphicsDeviceManager.PreferredDepthStencilFormat"); return default; } set { global::WinePogue.Phone.Stub.Missing("SharedGraphicsDeviceManager.PreferredDepthStencilFormat"); } }
-    [global::WinePogue.Phone.Stub] public global::Microsoft.Xna.Framework.Graphics.SurfaceFormat PreferredBackBufferFormat { get { global::WinePogue.Phone.Stub.Missing("SharedGraphicsDeviceManager.PreferredBackBufferFormat"); return default; } set { global::WinePogue.Phone.Stub.Missing("SharedGraphicsDeviceManager.PreferredBackBufferFormat"); } }
-    [global::WinePogue.Phone.Stub] public int PreferredBackBufferWidth { get { global::WinePogue.Phone.Stub.Missing("SharedGraphicsDeviceManager.PreferredBackBufferWidth"); return default; } set { global::WinePogue.Phone.Stub.Missing("SharedGraphicsDeviceManager.PreferredBackBufferWidth"); } }
-    [global::WinePogue.Phone.Stub] public int PreferredBackBufferHeight { get { global::WinePogue.Phone.Stub.Missing("SharedGraphicsDeviceManager.PreferredBackBufferHeight"); return default; } set { global::WinePogue.Phone.Stub.Missing("SharedGraphicsDeviceManager.PreferredBackBufferHeight"); } }
-    [global::WinePogue.Phone.Stub] public bool SynchronizeWithVerticalRetrace { get { global::WinePogue.Phone.Stub.Missing("SharedGraphicsDeviceManager.SynchronizeWithVerticalRetrace"); return default; } set { global::WinePogue.Phone.Stub.Missing("SharedGraphicsDeviceManager.SynchronizeWithVerticalRetrace"); } }
-    [global::WinePogue.Phone.Stub] public global::Microsoft.Xna.Framework.Graphics.PresentInterval PresentationInterval { get { global::WinePogue.Phone.Stub.Missing("SharedGraphicsDeviceManager.PresentationInterval"); return default; } set { global::WinePogue.Phone.Stub.Missing("SharedGraphicsDeviceManager.PresentationInterval"); } }
-    [global::WinePogue.Phone.Stub] public int MultiSampleCount { get { global::WinePogue.Phone.Stub.Missing("SharedGraphicsDeviceManager.MultiSampleCount"); return default; } set { global::WinePogue.Phone.Stub.Missing("SharedGraphicsDeviceManager.MultiSampleCount"); } }
-    [global::WinePogue.Phone.Stub] public global::Microsoft.Xna.Framework.Graphics.RenderTargetUsage RenderTargetUsage { get { global::WinePogue.Phone.Stub.Missing("SharedGraphicsDeviceManager.RenderTargetUsage"); return default; } set { global::WinePogue.Phone.Stub.Missing("SharedGraphicsDeviceManager.RenderTargetUsage"); } }
-    [global::WinePogue.Phone.Stub] public global::Microsoft.Xna.Framework.Graphics.GraphicsDevice GraphicsDevice { get { global::WinePogue.Phone.Stub.Missing("SharedGraphicsDeviceManager.GraphicsDevice"); return default; } }
-    [global::WinePogue.Phone.Stub] public static global::Microsoft.Xna.Framework.SharedGraphicsDeviceManager Current { get { global::WinePogue.Phone.Stub.Missing("SharedGraphicsDeviceManager.Current"); return default; } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.EventArgs> DeviceCreated { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.EventArgs> DeviceResetting { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.EventArgs> DeviceReset { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.EventArgs> DeviceDisposing { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.EventArgs> Disposed { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public SharedGraphicsDeviceManager() { global::WinePogue.Phone.Stub.Missing("SharedGraphicsDeviceManager..ctor"); }
-    [global::WinePogue.Phone.Stub] public void ApplyChanges() { global::WinePogue.Phone.Stub.Missing("SharedGraphicsDeviceManager.ApplyChanges"); }
-    [global::WinePogue.Phone.Stub] protected virtual void Dispose(bool disposing) { global::WinePogue.Phone.Stub.Missing("SharedGraphicsDeviceManager.Dispose"); }
-    [global::WinePogue.Phone.Stub] void global::System.IDisposable.Dispose() { global::WinePogue.Phone.Stub.Missing("SharedGraphicsDeviceManager.System.IDisposable.Dispose"); }
-    [global::WinePogue.Phone.Stub] void global::System.Windows.IApplicationService.StartService(global::System.Windows.ApplicationServiceContext context) { global::WinePogue.Phone.Stub.Missing("SharedGraphicsDeviceManager.System.Windows.IApplicationService.StartService"); }
-    [global::WinePogue.Phone.Stub] void global::System.Windows.IApplicationService.StopService() { global::WinePogue.Phone.Stub.Missing("SharedGraphicsDeviceManager.System.Windows.IApplicationService.StopService"); }
-    [global::WinePogue.Phone.Stub] void global::System.Windows.IApplicationLifetimeAware.Starting() { global::WinePogue.Phone.Stub.Missing("SharedGraphicsDeviceManager.System.Windows.IApplicationLifetimeAware.Starting"); }
-    [global::WinePogue.Phone.Stub] void global::System.Windows.IApplicationLifetimeAware.Started() { global::WinePogue.Phone.Stub.Missing("SharedGraphicsDeviceManager.System.Windows.IApplicationLifetimeAware.Started"); }
-    [global::WinePogue.Phone.Stub] void global::System.Windows.IApplicationLifetimeAware.Exiting() { global::WinePogue.Phone.Stub.Missing("SharedGraphicsDeviceManager.System.Windows.IApplicationLifetimeAware.Exiting"); }
-    [global::WinePogue.Phone.Stub] void global::System.Windows.IApplicationLifetimeAware.Exited() { global::WinePogue.Phone.Stub.Missing("SharedGraphicsDeviceManager.System.Windows.IApplicationLifetimeAware.Exited"); }
 }
 }
 namespace Microsoft.Xna.Framework.GamerServices {

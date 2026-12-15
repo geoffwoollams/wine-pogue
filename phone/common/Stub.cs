@@ -28,6 +28,9 @@ namespace WinePogue.Phone
             if (!on) return;
             try { Console.Error.WriteLine("phone: " + s); } catch { }
         }
+        /* POGUE_PHONE_TRACE=1: where the runtime is, step by step (a hang's last step) */
+        public static readonly bool Tracing = Environment.GetEnvironmentVariable("POGUE_PHONE_TRACE") == "1";
+        public static void Trace(string s) { if (Tracing) Write("trace: " + s); }
     }
 }
 
@@ -51,6 +54,47 @@ namespace WinePogue.Phone
                     Log.Write("stack almost used up:\n" + string.Join("\n", lines, 0, System.Math.Min(60, lines.Length)));
                 }
                 throw;
+            }
+        }
+    }
+}
+
+namespace WinePogue.Phone
+{
+    /* the handlers of the generated stubs' events (and of the runtime's own), by object and event name */
+    internal static class Events
+    {
+        static readonly System.Runtime.CompilerServices.ConditionalWeakTable<object, System.Collections.Generic.Dictionary<string, System.Delegate>> table
+            = new System.Runtime.CompilerServices.ConditionalWeakTable<object, System.Collections.Generic.Dictionary<string, System.Delegate>>();
+
+        public static void Add(object on, string name, System.Delegate handler)
+        {
+            if (handler == null) return;
+            var d = table.GetOrCreateValue(on);
+            lock (d) d[name] = System.Delegate.Combine(d.TryGetValue(name, out var old) ? old : null, handler);
+        }
+        public static void Remove(object on, string name, System.Delegate handler)
+        {
+            if (handler == null || !table.TryGetValue(on, out var d)) return;
+            lock (d) if (d.TryGetValue(name, out var old)) { var n = System.Delegate.Remove(old, handler); if (n == null) d.Remove(name); else d[name] = n; }
+        }
+        public static T Get<T>(object on, string name) where T : System.Delegate
+        {
+            if (on == null || !table.TryGetValue(on, out var d)) return null;
+            lock (d) return d.TryGetValue(name, out var h) ? h as T : null;
+        }
+        public static bool Has(object on, string name) => on != null && table.TryGetValue(on, out var d) && d.ContainsKey(name);
+        /* raises it with (sender, args), whatever its delegate type */
+        public static void Raise(object on, string name, object sender, object args)
+        {
+            System.Delegate h;
+            if (on == null || !table.TryGetValue(on, out var d)) return;
+            lock (d) if (!d.TryGetValue(name, out h)) return;
+            foreach (var one in h.GetInvocationList())
+            {
+                try { one.DynamicInvoke(sender, args); }
+                catch (System.Reflection.TargetInvocationException e) when (e.InnerException != null)
+                { System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(e.InnerException).Throw(); }
             }
         }
     }

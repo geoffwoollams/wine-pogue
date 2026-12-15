@@ -10,11 +10,46 @@ using WinePogue.Phone;
 
 namespace Microsoft.Xna.Framework
 {
+    /* what runs in the phone's window: an XNA game, or a Silverlight app's pages */
+    internal interface IPhoneLoop
+    {
+        string Name { get; }
+        void SetActive(bool active);
+        void Start();
+        void Tick();
+        bool Exiting { get; }
+        void End();
+        /* a contact or the mouse, in back buffer pixels (contact: touching, or the left button down) */
+        void Pointer(int id, TouchLocationState state, Vector2 pos, bool contact);
+        void Key(Windows.System.VirtualKey key, bool down);
+        void Character(char c);
+        void Back();
+        void Wheel(Vector2 pos, int delta);
+    }
+
+    /* an XNA game's loop */
+    internal sealed class GameLoop : IPhoneLoop
+    {
+        readonly Game game;
+        public GameLoop(Game g) { game = g; }
+        public string Name => "XNA game " + game.GetType().FullName;
+        public void SetActive(bool active) => game.SetActive(active);
+        public void Start() => game.StartUp();
+        public void Tick() => game.Tick();
+        public bool Exiting => game.IsExiting;
+        public void End() => game.Shutdown();
+        public void Pointer(int id, TouchLocationState state, Vector2 pos, bool contact) { }
+        public void Key(Windows.System.VirtualKey key, bool down) { if (PhoneView.IsBack(key)) GamePad.BackKey(down); }
+        public void Character(char c) { }
+        public void Back() => GamePad.BackPressedOnce();
+        public void Wheel(Vector2 pos, int delta) { }
+    }
+
     internal sealed class PhoneView : IFrameworkViewSource, IFrameworkView
     {
         static PhoneView current;
         static bool quit;
-        readonly Game game;
+        readonly IPhoneLoop game;
         CoreWindow window;
         bool visible = true;
 
@@ -22,11 +57,12 @@ namespace Microsoft.Xna.Framework
         public static float Scale { get; private set; } = 1f;      // pixels per view pixel
         public static event Action SizeChanged;
 
-        PhoneView(Game game) { this.game = game; }
+        PhoneView(IPhoneLoop loop) { game = loop; }
 
-        public static void Run(Game game)
+        public static void Run(Game game) => Run(new GameLoop(game));
+        public static void Run(IPhoneLoop loop)
         {
-            current = new PhoneView(game);
+            current = new PhoneView(loop);
             CoreApplication.Run(current);
         }
         public static void Quit()
@@ -57,17 +93,23 @@ namespace Microsoft.Xna.Framework
             w.PointerMoved += (s, e) => Pointer(e, TouchLocationState.Moved);
             w.PointerReleased += (s, e) => Pointer(e, TouchLocationState.Released);
             w.PointerCaptureLost += (s, e) => Pointer(e, TouchLocationState.Released);
-            w.PointerWheelChanged += (s, e) => Mouse.Wheel(e.CurrentPoint.Properties.MouseWheelDelta);
-            w.KeyDown += (s, e) => { Keyboard.Set((Keys)(int)e.VirtualKey, true); if (IsBack(e.VirtualKey)) GamePad.BackKey(true); };
-            w.KeyUp += (s, e) => { Keyboard.Set((Keys)(int)e.VirtualKey, false); if (IsBack(e.VirtualKey)) GamePad.BackKey(false); };
+            w.PointerWheelChanged += (s, e) =>
+            {
+                Mouse.Wheel(e.CurrentPoint.Properties.MouseWheelDelta);
+                var p = e.CurrentPoint.Position;
+                game.Wheel(Graphics.GraphicsDevice.WindowToBackBuffer(new Vector2((float)p.X * Scale, (float)p.Y * Scale)), e.CurrentPoint.Properties.MouseWheelDelta);
+            };
+            w.KeyDown += (s, e) => { Keyboard.Set((Keys)(int)e.VirtualKey, true); game.Key(e.VirtualKey, true); };
+            w.KeyUp += (s, e) => { Keyboard.Set((Keys)(int)e.VirtualKey, false); game.Key(e.VirtualKey, false); };
+            w.CharacterReceived += (s, e) => { if (e.KeyCode >= 32 && e.KeyCode < 0xFFFF) game.Character((char)e.KeyCode); };
             try
             {
-                Windows.UI.Core.SystemNavigationManager.GetForCurrentView().BackRequested += (s, e) => { e.Handled = true; GamePad.BackPressedOnce(); };
+                Windows.UI.Core.SystemNavigationManager.GetForCurrentView().BackRequested += (s, e) => { e.Handled = true; game.Back(); };
             }
             catch (Exception e) { Log.Write("no back button events: " + e.Message); }
         }
 
-        static bool IsBack(Windows.System.VirtualKey k)
+        internal static bool IsBack(Windows.System.VirtualKey k)
             => k == Windows.System.VirtualKey.Escape || k == Windows.System.VirtualKey.Back || k == Windows.System.VirtualKey.GoBack;
 
         void Pointer(PointerEventArgs e, TouchLocationState state)
@@ -75,32 +117,34 @@ namespace Microsoft.Xna.Framework
             var p = e.CurrentPoint;
             var pos = new Vector2((float)p.Position.X * Scale, (float)p.Position.Y * Scale);
             bool mouse = p.PointerDevice?.PointerDeviceType == Windows.Devices.Input.PointerDeviceType.Mouse;
+            var bb = Graphics.GraphicsDevice.WindowToBackBuffer(pos);
             if (mouse)
             {
                 Mouse.Set((int)pos.X, (int)pos.Y, p.Properties.IsLeftButtonPressed, p.Properties.IsRightButtonPressed, p.Properties.IsMiddleButtonPressed);
                 // the mouse touches the screen while its left button is down
-                if (state == TouchLocationState.Moved && !p.IsInContact) return;
+                if (state == TouchLocationState.Moved && !p.IsInContact) { game.Pointer((int)p.PointerId + 1, state, bb, false); return; }
                 if (state == TouchLocationState.Pressed && !p.Properties.IsLeftButtonPressed) return;
             }
             e.Handled = true;
-            TouchPanel.AddEvent((int)p.PointerId + 1, state, Graphics.GraphicsDevice.WindowToBackBuffer(pos));
+            TouchPanel.AddEvent((int)p.PointerId + 1, state, bb);
+            game.Pointer((int)p.PointerId + 1, state, bb, true);
         }
 
         public void Load(string entryPoint) { }
 
         public void Run()
         {
-            Log.Write("XNA game started: " + game.GetType().FullName);
+            Log.Write(game.Name + " started");
             window.Activate();
-            game.StartUp();
-            while (!quit && !game.IsExiting)
+            game.Start();
+            while (!quit && !game.Exiting)
             {
                 window.Dispatcher.ProcessEvents(visible ? CoreProcessEventsOption.ProcessAllIfPresent : CoreProcessEventsOption.ProcessOneAndAllPending);
                 if (quit) break;
                 game.Tick();
             }
-            game.Shutdown();
-            Log.Write("XNA game ended");
+            game.End();
+            Log.Write(game.Name + " ended");
         }
 
         public void Uninitialize() { }

@@ -270,11 +270,14 @@ static class Stubs
             {
                 if (f.HasConstant)
                     inner.Append(mind).Append(S).Append(Access(f)).Append(" const ").Append(Cs(f.FieldType)).Append(' ').Append(Ident(f.Name)).Append(" = ").Append(Lit(f.Constant, f.FieldType)).AppendLine(";");
-                else if (f.IsStatic && f.FieldType.FullName == "System.Windows.DependencyProperty" && !t.HasGenericParameters)
-                    // a dependency property not written yet is still one: of type object, so XAML and SetValue work
+                else if (f.IsStatic && f.FieldType.FullName == "System.Windows.DependencyProperty" && !t.HasGenericParameters && f.Name.EndsWith("Property"))
+                {
+                    // a dependency property not written by hand is still one: it keeps its value (and its default)
+                    string pn = f.Name.Substring(0, f.Name.Length - 8);
+                    var (ptype, attached) = DpType(t, pn);
                     inner.Append(mind).Append(S).Append(Access(f)).Append(" static").Append(f.IsInitOnly ? " readonly" : "").Append(' ').Append(Cs(f.FieldType)).Append(' ').Append(Ident(f.Name))
-                        .Append(" = global::WinePogue.Phone.Properties.Missing(\"").Append(f.Name.EndsWith("Property") ? f.Name.Substring(0, f.Name.Length - 8) : f.Name)
-                        .Append("\", typeof(").Append(Cs(t)).AppendLine("));");
+                        .Append(" = global::WinePogue.Phone.Properties.Register(typeof(").Append(Cs(t)).Append("), \"").Append(pn).Append("\", typeof(").Append(ptype).Append("), ").Append(attached ? "true" : "false").AppendLine(");");
+                }
                 else
                     inner.Append(mind).Append(S).Append(Access(f)).Append(f.IsStatic ? " static" : "").Append(f.IsInitOnly ? " readonly" : "").Append(' ').Append(Cs(f.FieldType)).Append(' ').Append(Ident(f.Name)).AppendLine(";");
                 members++;
@@ -303,8 +306,17 @@ static class Stubs
                 string what = t.Name + "." + p.Name;
                 bool abs = any.IsAbstract;
                 bool getVis = p.GetMethod != null && (explicitImpl || Vis(p.GetMethod)), setVis = p.SetMethod != null && (explicitImpl || Vis(p.SetMethod));
+                bool dp = !isIface && !abs && !p.HasParameters && !explicitImpl && !any.IsStatic && IsDependencyObject(t) && HasDpField(t, p.Name);
+                if (dp)
+                {
+                    if (getVis) inner.Append("get { return global::WinePogue.Phone.Properties.As<").Append(type).Append(">(GetValue(").Append(Ident(p.Name + "Property")).Append(")); } ");
+                    if (setVis) inner.Append("set { SetValue(").Append(Ident(p.Name + "Property")).Append(", value); } ");
+                }
+                else
+                {
                 if (getVis) inner.Append(isIface || abs ? "get; " : "get " + Body(p.PropertyType, what) + " ");
                 if (setVis) inner.Append(isIface || abs ? "set; " : "set { global::WinePogue.Phone.Stub.Missing(\"" + what + "\"); } ");
+                }
                 inner.AppendLine("}");
                 members++;
             }
@@ -332,7 +344,13 @@ static class Stubs
             {
                 if (isIface) inner.Append(mind).Append("event ").Append(Cs(e.EventType)).Append(' ').Append(Ident(e.Name)).AppendLine(";");
                 else if (e.AddMethod.IsAbstract) inner.Append(mind).Append(S).Append(Access(e.AddMethod)).Append(Mods(e.AddMethod, t)).Append(" event ").Append(Cs(e.EventType)).Append(' ').Append(Ident(e.Name)).AppendLine(";");
-                else inner.Append(mind).Append(S).Append(Access(e.AddMethod)).Append(Mods(e.AddMethod, t)).Append(" event ").Append(Cs(e.EventType)).Append(' ').Append(Ident(e.Name)).AppendLine(" { add { } remove { } }");
+                else
+                {
+                    string who = e.AddMethod.IsStatic ? "typeof(" + Cs(t) + ")" : "this";
+                    inner.Append(mind).Append(S).Append(Access(e.AddMethod)).Append(Mods(e.AddMethod, t)).Append(" event ").Append(Cs(e.EventType)).Append(' ').Append(Ident(e.Name))
+                        .Append(" { add { global::WinePogue.Phone.Events.Add(").Append(who).Append(", \"").Append(e.Name).Append("\", value); } remove { global::WinePogue.Phone.Events.Remove(")
+                        .Append(who).Append(", \"").Append(e.Name).AppendLine("\", value); } }");
+                }
                 members++;
             }
             catch (Unnamable u) { inner.Length = mark; skipped.AppendLine($"{t.FullName}::{e.Name}: {u.Message}"); }
@@ -362,6 +380,16 @@ static class Stubs
                 }
                 string pars = Params(m);
                 string head;
+                string attachedBody = null;
+                if (m.IsStatic && !isIface && !t.HasGenericParameters && m.Name.Length > 3 && HasDpField(t, m.Name.Substring(3)) && m.Parameters.Count >= 1
+                    && IsDependencyObjectRef(m.Parameters[0].ParameterType))
+                {
+                    string fld = Ident(m.Name.Substring(3) + "Property"), on = Ident(m.Parameters[0].Name);
+                    if (m.Name.StartsWith("Get") && m.Parameters.Count == 1 && m.ReturnType.FullName != "System.Void")
+                        attachedBody = "{ return global::WinePogue.Phone.Properties.As<" + Cs(m.ReturnType) + ">(" + on + ".GetValue(" + fld + ")); }";
+                    else if (m.Name.StartsWith("Set") && m.Parameters.Count == 2 && m.ReturnType.FullName == "System.Void")
+                        attachedBody = "{ " + on + ".SetValue(" + fld + ", " + Ident(m.Parameters[1].Name) + "); }";
+                }
                 if (ops.TryGetValue(m.Name, out var op) && m.IsStatic)
                     head = "public static " + Cs(m.ReturnType) + " operator " + op + "(" + pars + ")";
                 else if ((m.Name == "op_Implicit" || m.Name == "op_Explicit") && m.IsStatic)
@@ -374,7 +402,7 @@ static class Stubs
                     head = Access(m) + Mods(m, t) + " " + Cs(m.ReturnType) + " " + Ident(m.Name) + GenParams(m) + "(" + pars + ")" + (m.IsVirtual && !m.IsNewSlot ? "" : Constraints(m));
                 inner.Append(mind).Append(isIface ? "" : S).Append(head);
                 if (isIface || m.IsAbstract) inner.AppendLine(";");
-                else inner.Append(' ').AppendLine(Body(m.ReturnType, what, m));
+                else inner.Append(' ').AppendLine(attachedBody ?? Body(m.ReturnType, what, m));
                 members++;
             }
             catch (Unnamable u) { inner.Length = mark; skipped.AppendLine($"{t.FullName}::{m.Name}: {u.Message}"); }
@@ -465,6 +493,49 @@ static class Stubs
                 : p.ParameterType.ContainsGenericParameter ? "default" : "default(" + Cs(p.ParameterType) + ")")) + ")";
         }
         catch (Unnamable) { return ""; }
+    }
+
+    static bool IsDependencyObjectRef(TypeReference r)
+    {
+        try { var d = r.Resolve(); return d != null && (d.FullName == "System.Windows.DependencyObject" || IsDependencyObject(d)); }
+        catch (AssemblyResolutionException) { return false; }
+    }
+    static bool IsDependencyObject(TypeDefinition t)
+    {
+        try
+        {
+            for (var b = t.BaseType; b != null; )
+            {
+                if (b.FullName == "System.Windows.DependencyObject") return true;
+                var d = b.Resolve(); if (d == null) return false; b = d.BaseType;
+            }
+        }
+        catch (AssemblyResolutionException) { }
+        return false;
+    }
+    static bool HasDpField(TypeDefinition t, string name)
+        => t.Fields.Any(f => f.IsStatic && f.Name == name + "Property" && f.FieldType.FullName == "System.Windows.DependencyProperty" && (f.IsPublic || f.IsFamily || f.IsFamilyOrAssembly));
+    // the value type of dependency property NAME of T: its property's, or its attached Get method's
+    static (string, bool) DpType(TypeDefinition t, string name)
+    {
+        var p = t.Properties.FirstOrDefault(x => x.Name == name && !x.HasParameters);
+        try
+        {
+            if (p != null) return (Cs(p.PropertyType), false);
+            var g = t.Methods.FirstOrDefault(m => m.IsStatic && m.Name == "Get" + name && m.Parameters.Count == 1);
+            if (g != null) return (Cs(g.ReturnType), true);
+            var st = t.Methods.FirstOrDefault(m => m.IsStatic && m.Name == "Set" + name && m.Parameters.Count == 2);
+            if (st != null) return (Cs(st.Parameters[1].ParameterType), true);
+            // a base type's property of that name (Control.FontSize ...)
+            for (var b = t.BaseType?.Resolve(); b != null; b = b.BaseType?.Resolve())
+            {
+                var bp = b.Properties.FirstOrDefault(x => x.Name == name && !x.HasParameters);
+                if (bp != null) return (Cs(bp.PropertyType), false);
+            }
+        }
+        catch (Unnamable) { }
+        catch (AssemblyResolutionException) { }
+        return ("object", false);
     }
 
     static string Mods(MethodDefinition m, TypeDefinition t)

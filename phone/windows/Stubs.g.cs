@@ -37,18 +37,18 @@ namespace System.ComponentModel {
 }
 namespace System.ComponentModel {
 public static partial class DesignerProperties {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsInDesignModeProperty;
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsInDesignModeProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.ComponentModel.DesignerProperties), "IsInDesignMode", typeof(bool), true);
     [global::WinePogue.Phone.Stub] public static bool IsInDesignTool { get { global::WinePogue.Phone.Stub.Missing("DesignerProperties.IsInDesignTool"); return default; } set { global::WinePogue.Phone.Stub.Missing("DesignerProperties.IsInDesignTool"); } }
     [global::WinePogue.Phone.Stub] public static bool RefreshOnlyXmlnsDefinitionsOnAssemblyReplace { get { global::WinePogue.Phone.Stub.Missing("DesignerProperties.RefreshOnlyXmlnsDefinitionsOnAssemblyReplace"); return default; } set { global::WinePogue.Phone.Stub.Missing("DesignerProperties.RefreshOnlyXmlnsDefinitionsOnAssemblyReplace"); } }
-    [global::WinePogue.Phone.Stub] public static bool GetIsInDesignMode(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("DesignerProperties.GetIsInDesignMode"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetIsInDesignMode(global::System.Windows.DependencyObject element, bool @value) { global::WinePogue.Phone.Stub.Missing("DesignerProperties.SetIsInDesignMode"); }
+    [global::WinePogue.Phone.Stub] public static bool GetIsInDesignMode(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<bool>(element.GetValue(IsInDesignModeProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetIsInDesignMode(global::System.Windows.DependencyObject element, bool @value) { element.SetValue(IsInDesignModeProperty, @value); }
 }
 }
 namespace System.ComponentModel {
 public abstract partial class GroupDescription : global::System.ComponentModel.INotifyPropertyChanged {
     [global::WinePogue.Phone.Stub] public global::System.Collections.ObjectModel.ObservableCollection<object> GroupNames { get { global::WinePogue.Phone.Stub.Missing("GroupDescription.GroupNames"); return default; } }
     [global::WinePogue.Phone.Stub] event global::System.ComponentModel.PropertyChangedEventHandler global::System.ComponentModel.INotifyPropertyChanged.PropertyChanged { add { } remove { } }
-    [global::WinePogue.Phone.Stub] protected virtual event global::System.ComponentModel.PropertyChangedEventHandler PropertyChanged { add { } remove { } }
+    [global::WinePogue.Phone.Stub] protected virtual event global::System.ComponentModel.PropertyChangedEventHandler PropertyChanged { add { global::WinePogue.Phone.Events.Add(this, "PropertyChanged", value); } remove { global::WinePogue.Phone.Events.Remove(this, "PropertyChanged", value); } }
     [global::WinePogue.Phone.Stub] protected GroupDescription() { global::WinePogue.Phone.Stub.Missing("GroupDescription..ctor"); }
     [global::WinePogue.Phone.Stub] protected virtual void OnPropertyChanged(global::System.ComponentModel.PropertyChangedEventArgs e) { global::WinePogue.Phone.Stub.Missing("GroupDescription.OnPropertyChanged"); }
     [global::WinePogue.Phone.Stub] public bool ShouldSerializeGroupNames() { global::WinePogue.Phone.Stub.Missing("GroupDescription.ShouldSerializeGroupNames"); return default; }
@@ -133,7 +133,7 @@ namespace System.ComponentModel {
 public partial class SortDescriptionCollection : global::System.Collections.ObjectModel.Collection<global::System.ComponentModel.SortDescription>, global::System.Collections.Specialized.INotifyCollectionChanged {
     [global::WinePogue.Phone.Stub] public static readonly global::System.ComponentModel.SortDescriptionCollection Empty;
     [global::WinePogue.Phone.Stub] event global::System.Collections.Specialized.NotifyCollectionChangedEventHandler global::System.Collections.Specialized.INotifyCollectionChanged.CollectionChanged { add { } remove { } }
-    [global::WinePogue.Phone.Stub] protected event global::System.Collections.Specialized.NotifyCollectionChangedEventHandler CollectionChanged { add { } remove { } }
+    [global::WinePogue.Phone.Stub] protected event global::System.Collections.Specialized.NotifyCollectionChangedEventHandler CollectionChanged { add { global::WinePogue.Phone.Events.Add(this, "CollectionChanged", value); } remove { global::WinePogue.Phone.Events.Remove(this, "CollectionChanged", value); } }
     [global::WinePogue.Phone.Stub] protected override void ClearItems() { global::WinePogue.Phone.Stub.Missing("SortDescriptionCollection.ClearItems"); }
     [global::WinePogue.Phone.Stub] protected override void RemoveItem(int index) { global::WinePogue.Phone.Stub.Missing("SortDescriptionCollection.RemoveItem"); }
     [global::WinePogue.Phone.Stub] protected override void InsertItem(int index, global::System.ComponentModel.SortDescription item) { global::WinePogue.Phone.Stub.Missing("SortDescriptionCollection.InsertItem"); }
@@ -164,7 +164,7 @@ public static partial class HttpUtility {
 }
 namespace System.Runtime.InteropServices.Automation {
 public sealed partial class AutomationEvent {
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Runtime.InteropServices.Automation.AutomationEventArgs> EventRaised { add { } remove { } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Runtime.InteropServices.Automation.AutomationEventArgs> EventRaised { add { global::WinePogue.Phone.Events.Add(this, "EventRaised", value); } remove { global::WinePogue.Phone.Events.Remove(this, "EventRaised", value); } }
     [global::WinePogue.Phone.Stub] public void AddEventHandler(global::System.Delegate handler) { global::WinePogue.Phone.Stub.Missing("AutomationEvent.AddEventHandler"); }
     [global::WinePogue.Phone.Stub] public void RemoveEventHandler(global::System.Delegate handler) { global::WinePogue.Phone.Stub.Missing("AutomationEvent.RemoveEventHandler"); }
     [global::WinePogue.Phone.Stub] internal AutomationEvent() { }
@@ -187,47 +187,22 @@ public partial class Analytics {
 }
 namespace System.Windows {
 public partial class Application {
-    [global::WinePogue.Phone.Stub] public global::System.Windows.ResourceDictionary Resources { get { global::WinePogue.Phone.Stub.Missing("Application.Resources"); return default; } set { global::WinePogue.Phone.Stub.Missing("Application.Resources"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.UIElement RootVisual { get { global::WinePogue.Phone.Stub.Missing("Application.RootVisual"); return default; } set { global::WinePogue.Phone.Stub.Missing("Application.RootVisual"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Window MainWindow { get { global::WinePogue.Phone.Stub.Missing("Application.MainWindow"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Collections.IList ApplicationLifetimeObjects { get { global::WinePogue.Phone.Stub.Missing("Application.ApplicationLifetimeObjects"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Interop.SilverlightHost Host { get { global::WinePogue.Phone.Stub.Missing("Application.Host"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.InstallState InstallState { get { global::WinePogue.Phone.Stub.Missing("Application.InstallState"); return default; } }
-    [global::WinePogue.Phone.Stub] public bool IsRunningOutOfBrowser { get { global::WinePogue.Phone.Stub.Missing("Application.IsRunningOutOfBrowser"); return default; } }
-    [global::WinePogue.Phone.Stub] public bool HasElevatedPermissions { get { global::WinePogue.Phone.Stub.Missing("Application.HasElevatedPermissions"); return default; } set { global::WinePogue.Phone.Stub.Missing("Application.HasElevatedPermissions"); } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.Application Current { get { global::WinePogue.Phone.Stub.Missing("Application.Current"); return default; } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.StartupEventHandler Startup { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler Exit { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.ApplicationUnhandledExceptionEventArgs> UnhandledException { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler InstallStateChanged { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.CheckAndDownloadUpdateCompletedEventHandler CheckAndDownloadUpdateCompleted { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public Application() { global::WinePogue.Phone.Stub.Missing("Application..ctor"); }
-    [global::WinePogue.Phone.Stub] public bool Install() { global::WinePogue.Phone.Stub.Missing("Application.Install"); return default; }
-    [global::WinePogue.Phone.Stub] public void CheckAndDownloadUpdateAsync() { global::WinePogue.Phone.Stub.Missing("Application.CheckAndDownloadUpdateAsync"); }
-    [global::WinePogue.Phone.Stub] public static void OnPlatformAssemblyUnhandledException(global::System.Exception e, bool recoverable) { global::WinePogue.Phone.Stub.Missing("Application.OnPlatformAssemblyUnhandledException"); }
-    [global::WinePogue.Phone.Stub] public void Terminate() { global::WinePogue.Phone.Stub.Missing("Application.Terminate"); }
-    [global::WinePogue.Phone.Stub] public static void LoadComponent(object component, global::System.Uri resourceLocator) { global::WinePogue.Phone.Stub.Missing("Application.LoadComponent"); }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.Resources.StreamResourceInfo GetResourceStream(global::System.Windows.Resources.StreamResourceInfo zipPackageStreamResourceInfo, global::System.Uri uriResource) { global::WinePogue.Phone.Stub.Missing("Application.GetResourceStream"); return default; }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.Resources.StreamResourceInfo GetResourceStream(global::System.Uri uriResource) { global::WinePogue.Phone.Stub.Missing("Application.GetResourceStream"); return default; }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler InstallStateChanged { add { global::WinePogue.Phone.Events.Add(this, "InstallStateChanged", value); } remove { global::WinePogue.Phone.Events.Remove(this, "InstallStateChanged", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.CheckAndDownloadUpdateCompletedEventHandler CheckAndDownloadUpdateCompleted { add { global::WinePogue.Phone.Events.Add(this, "CheckAndDownloadUpdateCompleted", value); } remove { global::WinePogue.Phone.Events.Remove(this, "CheckAndDownloadUpdateCompleted", value); } }
 }
 }
 namespace System.Windows {
 public partial class ApplicationServiceContext {
-    [global::WinePogue.Phone.Stub] public global::System.Collections.Generic.Dictionary<string, string> ApplicationInitParams { get { global::WinePogue.Phone.Stub.Missing("ApplicationServiceContext.ApplicationInitParams"); return default; } }
-    [global::WinePogue.Phone.Stub] internal ApplicationServiceContext() { }
 }
 }
 namespace System.Windows {
 public partial class ApplicationUnhandledExceptionEventArgs : global::System.EventArgs {
-    [global::WinePogue.Phone.Stub] public global::System.Exception ExceptionObject { get { global::WinePogue.Phone.Stub.Missing("ApplicationUnhandledExceptionEventArgs.ExceptionObject"); return default; } set { global::WinePogue.Phone.Stub.Missing("ApplicationUnhandledExceptionEventArgs.ExceptionObject"); } }
-    [global::WinePogue.Phone.Stub] public bool Handled { get { global::WinePogue.Phone.Stub.Missing("ApplicationUnhandledExceptionEventArgs.Handled"); return default; } set { global::WinePogue.Phone.Stub.Missing("ApplicationUnhandledExceptionEventArgs.Handled"); } }
-    [global::WinePogue.Phone.Stub] public ApplicationUnhandledExceptionEventArgs(global::System.Exception ex, bool handled) { global::WinePogue.Phone.Stub.Missing("ApplicationUnhandledExceptionEventArgs..ctor"); }
 }
 }
 namespace System.Windows {
 public sealed partial class AssemblyPart : global::System.Windows.DependencyObject {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SourceProperty;
-    [global::WinePogue.Phone.Stub] public string Source { get { global::WinePogue.Phone.Stub.Missing("AssemblyPart.Source"); return default; } set { global::WinePogue.Phone.Stub.Missing("AssemblyPart.Source"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SourceProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.AssemblyPart), "Source", typeof(string), false);
+    [global::WinePogue.Phone.Stub] public string Source { get { return global::WinePogue.Phone.Properties.As<string>(GetValue(SourceProperty)); } set { SetValue(SourceProperty, value); } }
     [global::WinePogue.Phone.Stub] public AssemblyPart() { global::WinePogue.Phone.Stub.Missing("AssemblyPart..ctor"); }
 }
 }
@@ -264,33 +239,33 @@ public static partial class AutomationElementIdentifiers {
 }
 namespace System.Windows.Automation {
 public static partial class AutomationProperties {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AcceleratorKeyProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AccessKeyProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AutomationIdProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty HelpTextProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsRequiredForFormProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ItemStatusProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ItemTypeProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty LabeledByProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty NameProperty;
-    [global::WinePogue.Phone.Stub] public static string GetAcceleratorKey(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("AutomationProperties.GetAcceleratorKey"); return default; }
-    [global::WinePogue.Phone.Stub] public static string GetAccessKey(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("AutomationProperties.GetAccessKey"); return default; }
-    [global::WinePogue.Phone.Stub] public static string GetAutomationId(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("AutomationProperties.GetAutomationId"); return default; }
-    [global::WinePogue.Phone.Stub] public static string GetHelpText(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("AutomationProperties.GetHelpText"); return default; }
-    [global::WinePogue.Phone.Stub] public static bool GetIsRequiredForForm(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("AutomationProperties.GetIsRequiredForForm"); return default; }
-    [global::WinePogue.Phone.Stub] public static string GetItemStatus(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("AutomationProperties.GetItemStatus"); return default; }
-    [global::WinePogue.Phone.Stub] public static string GetItemType(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("AutomationProperties.GetItemType"); return default; }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.UIElement GetLabeledBy(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("AutomationProperties.GetLabeledBy"); return default; }
-    [global::WinePogue.Phone.Stub] public static string GetName(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("AutomationProperties.GetName"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetAcceleratorKey(global::System.Windows.DependencyObject element, string @value) { global::WinePogue.Phone.Stub.Missing("AutomationProperties.SetAcceleratorKey"); }
-    [global::WinePogue.Phone.Stub] public static void SetAccessKey(global::System.Windows.DependencyObject element, string @value) { global::WinePogue.Phone.Stub.Missing("AutomationProperties.SetAccessKey"); }
-    [global::WinePogue.Phone.Stub] public static void SetAutomationId(global::System.Windows.DependencyObject element, string @value) { global::WinePogue.Phone.Stub.Missing("AutomationProperties.SetAutomationId"); }
-    [global::WinePogue.Phone.Stub] public static void SetHelpText(global::System.Windows.DependencyObject element, string @value) { global::WinePogue.Phone.Stub.Missing("AutomationProperties.SetHelpText"); }
-    [global::WinePogue.Phone.Stub] public static void SetIsRequiredForForm(global::System.Windows.DependencyObject element, bool @value) { global::WinePogue.Phone.Stub.Missing("AutomationProperties.SetIsRequiredForForm"); }
-    [global::WinePogue.Phone.Stub] public static void SetItemStatus(global::System.Windows.DependencyObject element, string @value) { global::WinePogue.Phone.Stub.Missing("AutomationProperties.SetItemStatus"); }
-    [global::WinePogue.Phone.Stub] public static void SetItemType(global::System.Windows.DependencyObject element, string @value) { global::WinePogue.Phone.Stub.Missing("AutomationProperties.SetItemType"); }
-    [global::WinePogue.Phone.Stub] public static void SetLabeledBy(global::System.Windows.DependencyObject element, global::System.Windows.UIElement @value) { global::WinePogue.Phone.Stub.Missing("AutomationProperties.SetLabeledBy"); }
-    [global::WinePogue.Phone.Stub] public static void SetName(global::System.Windows.DependencyObject element, string @value) { global::WinePogue.Phone.Stub.Missing("AutomationProperties.SetName"); }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AcceleratorKeyProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Automation.AutomationProperties), "AcceleratorKey", typeof(string), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AccessKeyProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Automation.AutomationProperties), "AccessKey", typeof(string), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AutomationIdProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Automation.AutomationProperties), "AutomationId", typeof(string), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty HelpTextProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Automation.AutomationProperties), "HelpText", typeof(string), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsRequiredForFormProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Automation.AutomationProperties), "IsRequiredForForm", typeof(bool), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ItemStatusProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Automation.AutomationProperties), "ItemStatus", typeof(string), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ItemTypeProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Automation.AutomationProperties), "ItemType", typeof(string), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty LabeledByProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Automation.AutomationProperties), "LabeledBy", typeof(global::System.Windows.UIElement), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty NameProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Automation.AutomationProperties), "Name", typeof(string), true);
+    [global::WinePogue.Phone.Stub] public static string GetAcceleratorKey(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<string>(element.GetValue(AcceleratorKeyProperty)); }
+    [global::WinePogue.Phone.Stub] public static string GetAccessKey(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<string>(element.GetValue(AccessKeyProperty)); }
+    [global::WinePogue.Phone.Stub] public static string GetAutomationId(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<string>(element.GetValue(AutomationIdProperty)); }
+    [global::WinePogue.Phone.Stub] public static string GetHelpText(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<string>(element.GetValue(HelpTextProperty)); }
+    [global::WinePogue.Phone.Stub] public static bool GetIsRequiredForForm(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<bool>(element.GetValue(IsRequiredForFormProperty)); }
+    [global::WinePogue.Phone.Stub] public static string GetItemStatus(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<string>(element.GetValue(ItemStatusProperty)); }
+    [global::WinePogue.Phone.Stub] public static string GetItemType(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<string>(element.GetValue(ItemTypeProperty)); }
+    [global::WinePogue.Phone.Stub] public static global::System.Windows.UIElement GetLabeledBy(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<global::System.Windows.UIElement>(element.GetValue(LabeledByProperty)); }
+    [global::WinePogue.Phone.Stub] public static string GetName(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<string>(element.GetValue(NameProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetAcceleratorKey(global::System.Windows.DependencyObject element, string @value) { element.SetValue(AcceleratorKeyProperty, @value); }
+    [global::WinePogue.Phone.Stub] public static void SetAccessKey(global::System.Windows.DependencyObject element, string @value) { element.SetValue(AccessKeyProperty, @value); }
+    [global::WinePogue.Phone.Stub] public static void SetAutomationId(global::System.Windows.DependencyObject element, string @value) { element.SetValue(AutomationIdProperty, @value); }
+    [global::WinePogue.Phone.Stub] public static void SetHelpText(global::System.Windows.DependencyObject element, string @value) { element.SetValue(HelpTextProperty, @value); }
+    [global::WinePogue.Phone.Stub] public static void SetIsRequiredForForm(global::System.Windows.DependencyObject element, bool @value) { element.SetValue(IsRequiredForFormProperty, @value); }
+    [global::WinePogue.Phone.Stub] public static void SetItemStatus(global::System.Windows.DependencyObject element, string @value) { element.SetValue(ItemStatusProperty, @value); }
+    [global::WinePogue.Phone.Stub] public static void SetItemType(global::System.Windows.DependencyObject element, string @value) { element.SetValue(ItemTypeProperty, @value); }
+    [global::WinePogue.Phone.Stub] public static void SetLabeledBy(global::System.Windows.DependencyObject element, global::System.Windows.UIElement @value) { element.SetValue(LabeledByProperty, @value); }
+    [global::WinePogue.Phone.Stub] public static void SetName(global::System.Windows.DependencyObject element, string @value) { element.SetValue(NameProperty, @value); }
 }
 }
 namespace System.Windows.Automation {
@@ -1209,42 +1184,33 @@ public static partial class Clipboard {
 }
 namespace System.Windows.Controls {
 public sealed partial class Border : global::System.Windows.FrameworkElement {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty BorderBrushProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty BorderThicknessProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty BackgroundProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CornerRadiusProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PaddingProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Brush BorderBrush { get { global::WinePogue.Phone.Stub.Missing("Border.BorderBrush"); return default; } set { global::WinePogue.Phone.Stub.Missing("Border.BorderBrush"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Thickness BorderThickness { get { global::WinePogue.Phone.Stub.Missing("Border.BorderThickness"); return default; } set { global::WinePogue.Phone.Stub.Missing("Border.BorderThickness"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Brush Background { get { global::WinePogue.Phone.Stub.Missing("Border.Background"); return default; } set { global::WinePogue.Phone.Stub.Missing("Border.Background"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.CornerRadius CornerRadius { get { global::WinePogue.Phone.Stub.Missing("Border.CornerRadius"); return default; } set { global::WinePogue.Phone.Stub.Missing("Border.CornerRadius"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Thickness Padding { get { global::WinePogue.Phone.Stub.Missing("Border.Padding"); return default; } set { global::WinePogue.Phone.Stub.Missing("Border.Padding"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.UIElement Child { get { global::WinePogue.Phone.Stub.Missing("Border.Child"); return default; } set { global::WinePogue.Phone.Stub.Missing("Border.Child"); } }
-    [global::WinePogue.Phone.Stub] public Border() { global::WinePogue.Phone.Stub.Missing("Border..ctor"); }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty BorderBrushProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Border), "BorderBrush", typeof(global::System.Windows.Media.Brush), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty BorderThicknessProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Border), "BorderThickness", typeof(global::System.Windows.Thickness), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty BackgroundProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Border), "Background", typeof(global::System.Windows.Media.Brush), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CornerRadiusProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Border), "CornerRadius", typeof(global::System.Windows.CornerRadius), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PaddingProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Border), "Padding", typeof(global::System.Windows.Thickness), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Brush BorderBrush { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Brush>(GetValue(BorderBrushProperty)); } set { SetValue(BorderBrushProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Thickness BorderThickness { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Thickness>(GetValue(BorderThicknessProperty)); } set { SetValue(BorderThicknessProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Brush Background { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Brush>(GetValue(BackgroundProperty)); } set { SetValue(BackgroundProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.CornerRadius CornerRadius { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.CornerRadius>(GetValue(CornerRadiusProperty)); } set { SetValue(CornerRadiusProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Thickness Padding { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Thickness>(GetValue(PaddingProperty)); } set { SetValue(PaddingProperty, value); } }
 }
 }
 namespace System.Windows.Controls {
 public partial class Button : global::System.Windows.Controls.Primitives.ButtonBase {
-    [global::WinePogue.Phone.Stub] public Button() { global::WinePogue.Phone.Stub.Missing("Button..ctor"); }
-    [global::WinePogue.Phone.Stub] protected override global::System.Windows.Automation.Peers.AutomationPeer OnCreateAutomationPeer() { global::WinePogue.Phone.Stub.Missing("Button.OnCreateAutomationPeer"); return default; }
-    [global::WinePogue.Phone.Stub] public override void OnApplyTemplate() { global::WinePogue.Phone.Stub.Missing("Button.OnApplyTemplate"); }
-    [global::WinePogue.Phone.Stub] protected override void OnClick() { global::WinePogue.Phone.Stub.Missing("Button.OnClick"); }
 }
 }
 namespace System.Windows.Controls {
 public partial class Canvas : global::System.Windows.Controls.Panel {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty LeftProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TopProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ZIndexProperty;
-    [global::WinePogue.Phone.Stub] public Canvas() { global::WinePogue.Phone.Stub.Missing("Canvas..ctor"); }
-    [global::WinePogue.Phone.Stub] public static double GetLeft(global::System.Windows.UIElement element) { global::WinePogue.Phone.Stub.Missing("Canvas.GetLeft"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetLeft(global::System.Windows.UIElement element, double length) { global::WinePogue.Phone.Stub.Missing("Canvas.SetLeft"); }
-    [global::WinePogue.Phone.Stub] public static double GetTop(global::System.Windows.UIElement element) { global::WinePogue.Phone.Stub.Missing("Canvas.GetTop"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetTop(global::System.Windows.UIElement element, double length) { global::WinePogue.Phone.Stub.Missing("Canvas.SetTop"); }
-    [global::WinePogue.Phone.Stub] public static int GetZIndex(global::System.Windows.UIElement element) { global::WinePogue.Phone.Stub.Missing("Canvas.GetZIndex"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetZIndex(global::System.Windows.UIElement element, int @value) { global::WinePogue.Phone.Stub.Missing("Canvas.SetZIndex"); }
-    [global::WinePogue.Phone.Stub] protected sealed override global::System.Windows.Size MeasureOverride(global::System.Windows.Size constraint) { global::WinePogue.Phone.Stub.Missing("Canvas.MeasureOverride"); return default; }
-    [global::WinePogue.Phone.Stub] protected sealed override global::System.Windows.Size ArrangeOverride(global::System.Windows.Size arrangeSize) { global::WinePogue.Phone.Stub.Missing("Canvas.ArrangeOverride"); return default; }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty LeftProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Canvas), "Left", typeof(double), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TopProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Canvas), "Top", typeof(double), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ZIndexProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Canvas), "ZIndex", typeof(int), true);
+    [global::WinePogue.Phone.Stub] public static double GetLeft(global::System.Windows.UIElement element) { return global::WinePogue.Phone.Properties.As<double>(element.GetValue(LeftProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetLeft(global::System.Windows.UIElement element, double length) { element.SetValue(LeftProperty, length); }
+    [global::WinePogue.Phone.Stub] public static double GetTop(global::System.Windows.UIElement element) { return global::WinePogue.Phone.Properties.As<double>(element.GetValue(TopProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetTop(global::System.Windows.UIElement element, double length) { element.SetValue(TopProperty, length); }
+    [global::WinePogue.Phone.Stub] public static int GetZIndex(global::System.Windows.UIElement element) { return global::WinePogue.Phone.Properties.As<int>(element.GetValue(ZIndexProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetZIndex(global::System.Windows.UIElement element, int @value) { element.SetValue(ZIndexProperty, @value); }
 }
 }
 namespace System.Windows.Controls {
@@ -1274,36 +1240,33 @@ public enum ClickMode : int {
 }
 namespace System.Windows.Controls {
 public sealed partial class ColumnDefinition : global::System.Windows.DependencyObject {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty WidthProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty MaxWidthProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty MinWidthProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.GridLength Width { get { global::WinePogue.Phone.Stub.Missing("ColumnDefinition.Width"); return default; } set { global::WinePogue.Phone.Stub.Missing("ColumnDefinition.Width"); } }
-    [global::WinePogue.Phone.Stub] public double MaxWidth { get { global::WinePogue.Phone.Stub.Missing("ColumnDefinition.MaxWidth"); return default; } set { global::WinePogue.Phone.Stub.Missing("ColumnDefinition.MaxWidth"); } }
-    [global::WinePogue.Phone.Stub] public double MinWidth { get { global::WinePogue.Phone.Stub.Missing("ColumnDefinition.MinWidth"); return default; } set { global::WinePogue.Phone.Stub.Missing("ColumnDefinition.MinWidth"); } }
-    [global::WinePogue.Phone.Stub] public double ActualWidth { get { global::WinePogue.Phone.Stub.Missing("ColumnDefinition.ActualWidth"); return default; } }
-    [global::WinePogue.Phone.Stub] public ColumnDefinition() { global::WinePogue.Phone.Stub.Missing("ColumnDefinition..ctor"); }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty WidthProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.ColumnDefinition), "Width", typeof(global::System.Windows.GridLength), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty MaxWidthProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.ColumnDefinition), "MaxWidth", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty MinWidthProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.ColumnDefinition), "MinWidth", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.GridLength Width { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.GridLength>(GetValue(WidthProperty)); } set { SetValue(WidthProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double MaxWidth { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(MaxWidthProperty)); } set { SetValue(MaxWidthProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double MinWidth { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(MinWidthProperty)); } set { SetValue(MinWidthProperty, value); } }
 }
 }
 namespace System.Windows.Controls {
 public sealed partial class ColumnDefinitionCollection : global::System.Windows.PresentationFrameworkCollection<global::System.Windows.Controls.ColumnDefinition> {
-    [global::WinePogue.Phone.Stub] internal ColumnDefinitionCollection() { }
 }
 }
 namespace System.Windows.Controls {
 public partial class ComboBox : global::System.Windows.Controls.Primitives.Selector {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsDropDownOpenProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsSelectionActiveProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ItemContainerStyleProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty MaxDropDownHeightProperty;
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsDropDownOpenProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.ComboBox), "IsDropDownOpen", typeof(bool), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsSelectionActiveProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.ComboBox), "IsSelectionActive", typeof(object), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ItemContainerStyleProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.ComboBox), "ItemContainerStyle", typeof(global::System.Windows.Style), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty MaxDropDownHeightProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.ComboBox), "MaxDropDownHeight", typeof(double), false);
     [global::WinePogue.Phone.Stub] public bool IsEditable { get { global::WinePogue.Phone.Stub.Missing("ComboBox.IsEditable"); return default; } }
-    [global::WinePogue.Phone.Stub] public bool IsDropDownOpen { get { global::WinePogue.Phone.Stub.Missing("ComboBox.IsDropDownOpen"); return default; } set { global::WinePogue.Phone.Stub.Missing("ComboBox.IsDropDownOpen"); } }
+    [global::WinePogue.Phone.Stub] public bool IsDropDownOpen { get { return global::WinePogue.Phone.Properties.As<bool>(GetValue(IsDropDownOpenProperty)); } set { SetValue(IsDropDownOpenProperty, value); } }
     [global::WinePogue.Phone.Stub] public bool IsSelectionBoxHighlighted { get { global::WinePogue.Phone.Stub.Missing("ComboBox.IsSelectionBoxHighlighted"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Style ItemContainerStyle { get { global::WinePogue.Phone.Stub.Missing("ComboBox.ItemContainerStyle"); return default; } set { global::WinePogue.Phone.Stub.Missing("ComboBox.ItemContainerStyle"); } }
-    [global::WinePogue.Phone.Stub] public double MaxDropDownHeight { get { global::WinePogue.Phone.Stub.Missing("ComboBox.MaxDropDownHeight"); return default; } set { global::WinePogue.Phone.Stub.Missing("ComboBox.MaxDropDownHeight"); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Style ItemContainerStyle { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Style>(GetValue(ItemContainerStyleProperty)); } set { SetValue(ItemContainerStyleProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double MaxDropDownHeight { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(MaxDropDownHeightProperty)); } set { SetValue(MaxDropDownHeightProperty, value); } }
     [global::WinePogue.Phone.Stub] public object SelectionBoxItem { get { global::WinePogue.Phone.Stub.Missing("ComboBox.SelectionBoxItem"); return default; } }
     [global::WinePogue.Phone.Stub] public global::System.Windows.DataTemplate SelectionBoxItemTemplate { get { global::WinePogue.Phone.Stub.Missing("ComboBox.SelectionBoxItemTemplate"); return default; } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler DropDownClosed { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler DropDownOpened { add { } remove { } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler DropDownClosed { add { global::WinePogue.Phone.Events.Add(this, "DropDownClosed", value); } remove { global::WinePogue.Phone.Events.Remove(this, "DropDownClosed", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler DropDownOpened { add { global::WinePogue.Phone.Events.Add(this, "DropDownOpened", value); } remove { global::WinePogue.Phone.Events.Remove(this, "DropDownOpened", value); } }
     [global::WinePogue.Phone.Stub] protected virtual void OnDropDownClosed(global::System.EventArgs e) { global::WinePogue.Phone.Stub.Missing("ComboBox.OnDropDownClosed"); }
     [global::WinePogue.Phone.Stub] protected virtual void OnDropDownOpened(global::System.EventArgs e) { global::WinePogue.Phone.Stub.Missing("ComboBox.OnDropDownOpened"); }
     [global::WinePogue.Phone.Stub] public ComboBox() { global::WinePogue.Phone.Stub.Missing("ComboBox..ctor"); }
@@ -1340,100 +1303,66 @@ namespace System.Windows.Controls {
 }
 namespace System.Windows.Controls {
 public partial class ContentControl : global::System.Windows.Controls.Control {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ContentProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ContentTemplateProperty;
-    [global::WinePogue.Phone.Stub] public object Content { get { global::WinePogue.Phone.Stub.Missing("ContentControl.Content"); return default; } set { global::WinePogue.Phone.Stub.Missing("ContentControl.Content"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.DataTemplate ContentTemplate { get { global::WinePogue.Phone.Stub.Missing("ContentControl.ContentTemplate"); return default; } set { global::WinePogue.Phone.Stub.Missing("ContentControl.ContentTemplate"); } }
-    [global::WinePogue.Phone.Stub] protected virtual void OnContentChanged(object oldContent, object newContent) { global::WinePogue.Phone.Stub.Missing("ContentControl.OnContentChanged"); }
-    [global::WinePogue.Phone.Stub] public ContentControl() { global::WinePogue.Phone.Stub.Missing("ContentControl..ctor"); }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ContentProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.ContentControl), "Content", typeof(object), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ContentTemplateProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.ContentControl), "ContentTemplate", typeof(global::System.Windows.DataTemplate), false);
+    [global::WinePogue.Phone.Stub] public object Content { get { return global::WinePogue.Phone.Properties.As<object>(GetValue(ContentProperty)); } set { SetValue(ContentProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.DataTemplate ContentTemplate { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.DataTemplate>(GetValue(ContentTemplateProperty)); } set { SetValue(ContentTemplateProperty, value); } }
 }
 }
 namespace System.Windows.Controls {
 public partial class ContentPresenter : global::System.Windows.FrameworkElement {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ContentProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ContentTemplateProperty;
-    [global::WinePogue.Phone.Stub] public object Content { get { global::WinePogue.Phone.Stub.Missing("ContentPresenter.Content"); return default; } set { global::WinePogue.Phone.Stub.Missing("ContentPresenter.Content"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.DataTemplate ContentTemplate { get { global::WinePogue.Phone.Stub.Missing("ContentPresenter.ContentTemplate"); return default; } set { global::WinePogue.Phone.Stub.Missing("ContentPresenter.ContentTemplate"); } }
-    [global::WinePogue.Phone.Stub] public ContentPresenter() { global::WinePogue.Phone.Stub.Missing("ContentPresenter..ctor"); }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ContentProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.ContentPresenter), "Content", typeof(object), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ContentTemplateProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.ContentPresenter), "ContentTemplate", typeof(global::System.Windows.DataTemplate), false);
+    [global::WinePogue.Phone.Stub] public object Content { get { return global::WinePogue.Phone.Properties.As<object>(GetValue(ContentProperty)); } set { SetValue(ContentProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.DataTemplate ContentTemplate { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.DataTemplate>(GetValue(ContentTemplateProperty)); } set { SetValue(ContentTemplateProperty, value); } }
 }
 }
 namespace System.Windows.Controls {
 public abstract partial class Control : global::System.Windows.FrameworkElement {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsTabStopProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TabIndexProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TemplateProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TabNavigationProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PaddingProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty HorizontalContentAlignmentProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty VerticalContentAlignmentProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty BackgroundProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty BorderBrushProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty BorderThicknessProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontSizeProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontFamilyProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontWeightProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontStyleProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontStretchProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CharacterSpacingProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ForegroundProperty;
-    [global::WinePogue.Phone.Stub] protected static readonly global::System.Windows.DependencyProperty DefaultStyleKeyProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsEnabledProperty;
-    [global::WinePogue.Phone.Stub] protected object DefaultStyleKey { get { global::WinePogue.Phone.Stub.Missing("Control.DefaultStyleKey"); return default; } set { global::WinePogue.Phone.Stub.Missing("Control.DefaultStyleKey"); } }
-    [global::WinePogue.Phone.Stub] public bool IsTabStop { get { global::WinePogue.Phone.Stub.Missing("Control.IsTabStop"); return default; } set { global::WinePogue.Phone.Stub.Missing("Control.IsTabStop"); } }
-    [global::WinePogue.Phone.Stub] public bool IsEnabled { get { global::WinePogue.Phone.Stub.Missing("Control.IsEnabled"); return default; } set { global::WinePogue.Phone.Stub.Missing("Control.IsEnabled"); } }
-    [global::WinePogue.Phone.Stub] public int TabIndex { get { global::WinePogue.Phone.Stub.Missing("Control.TabIndex"); return default; } set { global::WinePogue.Phone.Stub.Missing("Control.TabIndex"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Input.KeyboardNavigationMode TabNavigation { get { global::WinePogue.Phone.Stub.Missing("Control.TabNavigation"); return default; } set { global::WinePogue.Phone.Stub.Missing("Control.TabNavigation"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Controls.ControlTemplate Template { get { global::WinePogue.Phone.Stub.Missing("Control.Template"); return default; } set { global::WinePogue.Phone.Stub.Missing("Control.Template"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Thickness Padding { get { global::WinePogue.Phone.Stub.Missing("Control.Padding"); return default; } set { global::WinePogue.Phone.Stub.Missing("Control.Padding"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Thickness BorderThickness { get { global::WinePogue.Phone.Stub.Missing("Control.BorderThickness"); return default; } set { global::WinePogue.Phone.Stub.Missing("Control.BorderThickness"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.HorizontalAlignment HorizontalContentAlignment { get { global::WinePogue.Phone.Stub.Missing("Control.HorizontalContentAlignment"); return default; } set { global::WinePogue.Phone.Stub.Missing("Control.HorizontalContentAlignment"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.VerticalAlignment VerticalContentAlignment { get { global::WinePogue.Phone.Stub.Missing("Control.VerticalContentAlignment"); return default; } set { global::WinePogue.Phone.Stub.Missing("Control.VerticalContentAlignment"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Brush Background { get { global::WinePogue.Phone.Stub.Missing("Control.Background"); return default; } set { global::WinePogue.Phone.Stub.Missing("Control.Background"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Brush BorderBrush { get { global::WinePogue.Phone.Stub.Missing("Control.BorderBrush"); return default; } set { global::WinePogue.Phone.Stub.Missing("Control.BorderBrush"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.FontFamily FontFamily { get { global::WinePogue.Phone.Stub.Missing("Control.FontFamily"); return default; } set { global::WinePogue.Phone.Stub.Missing("Control.FontFamily"); } }
-    [global::WinePogue.Phone.Stub] public double FontSize { get { global::WinePogue.Phone.Stub.Missing("Control.FontSize"); return default; } set { global::WinePogue.Phone.Stub.Missing("Control.FontSize"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.FontStretch FontStretch { get { global::WinePogue.Phone.Stub.Missing("Control.FontStretch"); return default; } set { global::WinePogue.Phone.Stub.Missing("Control.FontStretch"); } }
-    [global::WinePogue.Phone.Stub] public int CharacterSpacing { get { global::WinePogue.Phone.Stub.Missing("Control.CharacterSpacing"); return default; } set { global::WinePogue.Phone.Stub.Missing("Control.CharacterSpacing"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.FontStyle FontStyle { get { global::WinePogue.Phone.Stub.Missing("Control.FontStyle"); return default; } set { global::WinePogue.Phone.Stub.Missing("Control.FontStyle"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.FontWeight FontWeight { get { global::WinePogue.Phone.Stub.Missing("Control.FontWeight"); return default; } set { global::WinePogue.Phone.Stub.Missing("Control.FontWeight"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Brush Foreground { get { global::WinePogue.Phone.Stub.Missing("Control.Foreground"); return default; } set { global::WinePogue.Phone.Stub.Missing("Control.Foreground"); } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.DependencyPropertyChangedEventHandler IsEnabledChanged { add { } remove { } }
-    [global::WinePogue.Phone.Stub] protected Control() { global::WinePogue.Phone.Stub.Missing("Control..ctor"); }
-    [global::WinePogue.Phone.Stub] public bool Focus() { global::WinePogue.Phone.Stub.Missing("Control.Focus"); return default; }
-    [global::WinePogue.Phone.Stub] protected global::System.Windows.DependencyObject GetTemplateChild(string childName) { global::WinePogue.Phone.Stub.Missing("Control.GetTemplateChild"); return default; }
-    [global::WinePogue.Phone.Stub] public bool ApplyTemplate() { global::WinePogue.Phone.Stub.Missing("Control.ApplyTemplate"); return default; }
-    [global::WinePogue.Phone.Stub] protected virtual void OnMouseMove(global::System.Windows.Input.MouseEventArgs e) { global::WinePogue.Phone.Stub.Missing("Control.OnMouseMove"); }
-    [global::WinePogue.Phone.Stub] protected virtual void OnMouseEnter(global::System.Windows.Input.MouseEventArgs e) { global::WinePogue.Phone.Stub.Missing("Control.OnMouseEnter"); }
-    [global::WinePogue.Phone.Stub] protected virtual void OnMouseLeave(global::System.Windows.Input.MouseEventArgs e) { global::WinePogue.Phone.Stub.Missing("Control.OnMouseLeave"); }
-    [global::WinePogue.Phone.Stub] protected virtual void OnMouseLeftButtonDown(global::System.Windows.Input.MouseButtonEventArgs e) { global::WinePogue.Phone.Stub.Missing("Control.OnMouseLeftButtonDown"); }
-    [global::WinePogue.Phone.Stub] protected virtual void OnMouseLeftButtonUp(global::System.Windows.Input.MouseButtonEventArgs e) { global::WinePogue.Phone.Stub.Missing("Control.OnMouseLeftButtonUp"); }
-    [global::WinePogue.Phone.Stub] protected virtual void OnMouseRightButtonDown(global::System.Windows.Input.MouseButtonEventArgs e) { global::WinePogue.Phone.Stub.Missing("Control.OnMouseRightButtonDown"); }
-    [global::WinePogue.Phone.Stub] protected virtual void OnMouseRightButtonUp(global::System.Windows.Input.MouseButtonEventArgs e) { global::WinePogue.Phone.Stub.Missing("Control.OnMouseRightButtonUp"); }
-    [global::WinePogue.Phone.Stub] protected virtual void OnMouseWheel(global::System.Windows.Input.MouseWheelEventArgs e) { global::WinePogue.Phone.Stub.Missing("Control.OnMouseWheel"); }
-    [global::WinePogue.Phone.Stub] protected virtual void OnKeyUp(global::System.Windows.Input.KeyEventArgs e) { global::WinePogue.Phone.Stub.Missing("Control.OnKeyUp"); }
-    [global::WinePogue.Phone.Stub] protected virtual void OnKeyDown(global::System.Windows.Input.KeyEventArgs e) { global::WinePogue.Phone.Stub.Missing("Control.OnKeyDown"); }
-    [global::WinePogue.Phone.Stub] protected virtual void OnGotFocus(global::System.Windows.RoutedEventArgs e) { global::WinePogue.Phone.Stub.Missing("Control.OnGotFocus"); }
-    [global::WinePogue.Phone.Stub] protected virtual void OnLostFocus(global::System.Windows.RoutedEventArgs e) { global::WinePogue.Phone.Stub.Missing("Control.OnLostFocus"); }
-    [global::WinePogue.Phone.Stub] protected virtual void OnLostMouseCapture(global::System.Windows.Input.MouseEventArgs e) { global::WinePogue.Phone.Stub.Missing("Control.OnLostMouseCapture"); }
-    [global::WinePogue.Phone.Stub] protected virtual void OnTextInput(global::System.Windows.Input.TextCompositionEventArgs e) { global::WinePogue.Phone.Stub.Missing("Control.OnTextInput"); }
-    [global::WinePogue.Phone.Stub] protected virtual void OnTextInputStart(global::System.Windows.Input.TextCompositionEventArgs e) { global::WinePogue.Phone.Stub.Missing("Control.OnTextInputStart"); }
-    [global::WinePogue.Phone.Stub] protected virtual void OnTextInputUpdate(global::System.Windows.Input.TextCompositionEventArgs e) { global::WinePogue.Phone.Stub.Missing("Control.OnTextInputUpdate"); }
-    [global::WinePogue.Phone.Stub] protected virtual void OnDragEnter(global::System.Windows.DragEventArgs e) { global::WinePogue.Phone.Stub.Missing("Control.OnDragEnter"); }
-    [global::WinePogue.Phone.Stub] protected virtual void OnDragLeave(global::System.Windows.DragEventArgs e) { global::WinePogue.Phone.Stub.Missing("Control.OnDragLeave"); }
-    [global::WinePogue.Phone.Stub] protected virtual void OnDragOver(global::System.Windows.DragEventArgs e) { global::WinePogue.Phone.Stub.Missing("Control.OnDragOver"); }
-    [global::WinePogue.Phone.Stub] protected virtual void OnDrop(global::System.Windows.DragEventArgs e) { global::WinePogue.Phone.Stub.Missing("Control.OnDrop"); }
-    [global::WinePogue.Phone.Stub] protected virtual void OnManipulationStarted(global::System.Windows.Input.ManipulationStartedEventArgs e) { global::WinePogue.Phone.Stub.Missing("Control.OnManipulationStarted"); }
-    [global::WinePogue.Phone.Stub] protected virtual void OnManipulationDelta(global::System.Windows.Input.ManipulationDeltaEventArgs e) { global::WinePogue.Phone.Stub.Missing("Control.OnManipulationDelta"); }
-    [global::WinePogue.Phone.Stub] protected virtual void OnManipulationCompleted(global::System.Windows.Input.ManipulationCompletedEventArgs e) { global::WinePogue.Phone.Stub.Missing("Control.OnManipulationCompleted"); }
-    [global::WinePogue.Phone.Stub] protected virtual void OnTap(global::System.Windows.Input.GestureEventArgs e) { global::WinePogue.Phone.Stub.Missing("Control.OnTap"); }
-    [global::WinePogue.Phone.Stub] protected virtual void OnDoubleTap(global::System.Windows.Input.GestureEventArgs e) { global::WinePogue.Phone.Stub.Missing("Control.OnDoubleTap"); }
-    [global::WinePogue.Phone.Stub] protected virtual void OnHold(global::System.Windows.Input.GestureEventArgs e) { global::WinePogue.Phone.Stub.Missing("Control.OnHold"); }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsTabStopProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Control), "IsTabStop", typeof(bool), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TabIndexProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Control), "TabIndex", typeof(int), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TemplateProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Control), "Template", typeof(global::System.Windows.Controls.ControlTemplate), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TabNavigationProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Control), "TabNavigation", typeof(global::System.Windows.Input.KeyboardNavigationMode), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PaddingProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Control), "Padding", typeof(global::System.Windows.Thickness), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty HorizontalContentAlignmentProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Control), "HorizontalContentAlignment", typeof(global::System.Windows.HorizontalAlignment), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty VerticalContentAlignmentProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Control), "VerticalContentAlignment", typeof(global::System.Windows.VerticalAlignment), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty BackgroundProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Control), "Background", typeof(global::System.Windows.Media.Brush), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty BorderBrushProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Control), "BorderBrush", typeof(global::System.Windows.Media.Brush), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty BorderThicknessProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Control), "BorderThickness", typeof(global::System.Windows.Thickness), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontSizeProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Control), "FontSize", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontFamilyProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Control), "FontFamily", typeof(global::System.Windows.Media.FontFamily), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontWeightProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Control), "FontWeight", typeof(global::System.Windows.FontWeight), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontStyleProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Control), "FontStyle", typeof(global::System.Windows.FontStyle), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontStretchProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Control), "FontStretch", typeof(global::System.Windows.FontStretch), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CharacterSpacingProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Control), "CharacterSpacing", typeof(int), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ForegroundProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Control), "Foreground", typeof(global::System.Windows.Media.Brush), false);
+    [global::WinePogue.Phone.Stub] protected static readonly global::System.Windows.DependencyProperty DefaultStyleKeyProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Control), "DefaultStyleKey", typeof(object), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsEnabledProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Control), "IsEnabled", typeof(bool), false);
+    [global::WinePogue.Phone.Stub] protected object DefaultStyleKey { get { return global::WinePogue.Phone.Properties.As<object>(GetValue(DefaultStyleKeyProperty)); } set { SetValue(DefaultStyleKeyProperty, value); } }
+    [global::WinePogue.Phone.Stub] public bool IsTabStop { get { return global::WinePogue.Phone.Properties.As<bool>(GetValue(IsTabStopProperty)); } set { SetValue(IsTabStopProperty, value); } }
+    [global::WinePogue.Phone.Stub] public bool IsEnabled { get { return global::WinePogue.Phone.Properties.As<bool>(GetValue(IsEnabledProperty)); } set { SetValue(IsEnabledProperty, value); } }
+    [global::WinePogue.Phone.Stub] public int TabIndex { get { return global::WinePogue.Phone.Properties.As<int>(GetValue(TabIndexProperty)); } set { SetValue(TabIndexProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Input.KeyboardNavigationMode TabNavigation { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Input.KeyboardNavigationMode>(GetValue(TabNavigationProperty)); } set { SetValue(TabNavigationProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Controls.ControlTemplate Template { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Controls.ControlTemplate>(GetValue(TemplateProperty)); } set { SetValue(TemplateProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Thickness Padding { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Thickness>(GetValue(PaddingProperty)); } set { SetValue(PaddingProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Thickness BorderThickness { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Thickness>(GetValue(BorderThicknessProperty)); } set { SetValue(BorderThicknessProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.HorizontalAlignment HorizontalContentAlignment { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.HorizontalAlignment>(GetValue(HorizontalContentAlignmentProperty)); } set { SetValue(HorizontalContentAlignmentProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.VerticalAlignment VerticalContentAlignment { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.VerticalAlignment>(GetValue(VerticalContentAlignmentProperty)); } set { SetValue(VerticalContentAlignmentProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Brush Background { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Brush>(GetValue(BackgroundProperty)); } set { SetValue(BackgroundProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Brush BorderBrush { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Brush>(GetValue(BorderBrushProperty)); } set { SetValue(BorderBrushProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.FontFamily FontFamily { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.FontFamily>(GetValue(FontFamilyProperty)); } set { SetValue(FontFamilyProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double FontSize { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(FontSizeProperty)); } set { SetValue(FontSizeProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.FontStretch FontStretch { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.FontStretch>(GetValue(FontStretchProperty)); } set { SetValue(FontStretchProperty, value); } }
+    [global::WinePogue.Phone.Stub] public int CharacterSpacing { get { return global::WinePogue.Phone.Properties.As<int>(GetValue(CharacterSpacingProperty)); } set { SetValue(CharacterSpacingProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.FontStyle FontStyle { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.FontStyle>(GetValue(FontStyleProperty)); } set { SetValue(FontStyleProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.FontWeight FontWeight { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.FontWeight>(GetValue(FontWeightProperty)); } set { SetValue(FontWeightProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Brush Foreground { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Brush>(GetValue(ForegroundProperty)); } set { SetValue(ForegroundProperty, value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.DependencyPropertyChangedEventHandler IsEnabledChanged { add { global::WinePogue.Phone.Events.Add(this, "IsEnabledChanged", value); } remove { global::WinePogue.Phone.Events.Remove(this, "IsEnabledChanged", value); } }
 }
 }
 namespace System.Windows.Controls {
 public sealed partial class ControlTemplate : global::System.Windows.FrameworkTemplate {
     [global::WinePogue.Phone.Stub] public global::System.Type TargetType { get { global::WinePogue.Phone.Stub.Missing("ControlTemplate.TargetType"); return default; } set { global::WinePogue.Phone.Stub.Missing("ControlTemplate.TargetType"); } }
-    [global::WinePogue.Phone.Stub] public ControlTemplate() { global::WinePogue.Phone.Stub.Missing("ControlTemplate..ctor"); }
 }
 }
 namespace System.Windows.Controls {
@@ -1452,33 +1381,28 @@ public sealed partial class DrawingSurfaceBackgroundGrid : global::System.Window
 }
 namespace System.Windows.Controls {
 public partial class Grid : global::System.Windows.Controls.Panel {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RowProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ColumnProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RowSpanProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ColumnSpanProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ShowGridLinesProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Controls.RowDefinitionCollection RowDefinitions { get { global::WinePogue.Phone.Stub.Missing("Grid.RowDefinitions"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Controls.ColumnDefinitionCollection ColumnDefinitions { get { global::WinePogue.Phone.Stub.Missing("Grid.ColumnDefinitions"); return default; } }
-    [global::WinePogue.Phone.Stub] public bool ShowGridLines { get { global::WinePogue.Phone.Stub.Missing("Grid.ShowGridLines"); return default; } set { global::WinePogue.Phone.Stub.Missing("Grid.ShowGridLines"); } }
-    [global::WinePogue.Phone.Stub] public Grid() { global::WinePogue.Phone.Stub.Missing("Grid..ctor"); }
-    [global::WinePogue.Phone.Stub] public static int GetRow(global::System.Windows.FrameworkElement element) { global::WinePogue.Phone.Stub.Missing("Grid.GetRow"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetRow(global::System.Windows.FrameworkElement element, int @value) { global::WinePogue.Phone.Stub.Missing("Grid.SetRow"); }
-    [global::WinePogue.Phone.Stub] public static int GetColumn(global::System.Windows.FrameworkElement element) { global::WinePogue.Phone.Stub.Missing("Grid.GetColumn"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetColumn(global::System.Windows.FrameworkElement element, int @value) { global::WinePogue.Phone.Stub.Missing("Grid.SetColumn"); }
-    [global::WinePogue.Phone.Stub] public static int GetRowSpan(global::System.Windows.FrameworkElement element) { global::WinePogue.Phone.Stub.Missing("Grid.GetRowSpan"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetRowSpan(global::System.Windows.FrameworkElement element, int @value) { global::WinePogue.Phone.Stub.Missing("Grid.SetRowSpan"); }
-    [global::WinePogue.Phone.Stub] public static int GetColumnSpan(global::System.Windows.FrameworkElement element) { global::WinePogue.Phone.Stub.Missing("Grid.GetColumnSpan"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetColumnSpan(global::System.Windows.FrameworkElement element, int @value) { global::WinePogue.Phone.Stub.Missing("Grid.SetColumnSpan"); }
-    [global::WinePogue.Phone.Stub] protected sealed override global::System.Windows.Size MeasureOverride(global::System.Windows.Size constraint) { global::WinePogue.Phone.Stub.Missing("Grid.MeasureOverride"); return default; }
-    [global::WinePogue.Phone.Stub] protected sealed override global::System.Windows.Size ArrangeOverride(global::System.Windows.Size arrangeSize) { global::WinePogue.Phone.Stub.Missing("Grid.ArrangeOverride"); return default; }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RowProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Grid), "Row", typeof(int), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ColumnProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Grid), "Column", typeof(int), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RowSpanProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Grid), "RowSpan", typeof(int), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ColumnSpanProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Grid), "ColumnSpan", typeof(int), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ShowGridLinesProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Grid), "ShowGridLines", typeof(bool), false);
+    [global::WinePogue.Phone.Stub] public bool ShowGridLines { get { return global::WinePogue.Phone.Properties.As<bool>(GetValue(ShowGridLinesProperty)); } set { SetValue(ShowGridLinesProperty, value); } }
+    [global::WinePogue.Phone.Stub] public static int GetRow(global::System.Windows.FrameworkElement element) { return global::WinePogue.Phone.Properties.As<int>(element.GetValue(RowProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetRow(global::System.Windows.FrameworkElement element, int @value) { element.SetValue(RowProperty, @value); }
+    [global::WinePogue.Phone.Stub] public static int GetColumn(global::System.Windows.FrameworkElement element) { return global::WinePogue.Phone.Properties.As<int>(element.GetValue(ColumnProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetColumn(global::System.Windows.FrameworkElement element, int @value) { element.SetValue(ColumnProperty, @value); }
+    [global::WinePogue.Phone.Stub] public static int GetRowSpan(global::System.Windows.FrameworkElement element) { return global::WinePogue.Phone.Properties.As<int>(element.GetValue(RowSpanProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetRowSpan(global::System.Windows.FrameworkElement element, int @value) { element.SetValue(RowSpanProperty, @value); }
+    [global::WinePogue.Phone.Stub] public static int GetColumnSpan(global::System.Windows.FrameworkElement element) { return global::WinePogue.Phone.Properties.As<int>(element.GetValue(ColumnSpanProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetColumnSpan(global::System.Windows.FrameworkElement element, int @value) { element.SetValue(ColumnSpanProperty, @value); }
 }
 }
 namespace System.Windows.Controls {
 public partial class HyperlinkButton : global::System.Windows.Controls.Primitives.ButtonBase {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty NavigateUriProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TargetNameProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Uri NavigateUri { get { global::WinePogue.Phone.Stub.Missing("HyperlinkButton.NavigateUri"); return default; } set { global::WinePogue.Phone.Stub.Missing("HyperlinkButton.NavigateUri"); } }
-    [global::WinePogue.Phone.Stub] public string TargetName { get { global::WinePogue.Phone.Stub.Missing("HyperlinkButton.TargetName"); return default; } set { global::WinePogue.Phone.Stub.Missing("HyperlinkButton.TargetName"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty NavigateUriProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.HyperlinkButton), "NavigateUri", typeof(global::System.Uri), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TargetNameProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.HyperlinkButton), "TargetName", typeof(string), false);
+    [global::WinePogue.Phone.Stub] public global::System.Uri NavigateUri { get { return global::WinePogue.Phone.Properties.As<global::System.Uri>(GetValue(NavigateUriProperty)); } set { SetValue(NavigateUriProperty, value); } }
+    [global::WinePogue.Phone.Stub] public string TargetName { get { return global::WinePogue.Phone.Properties.As<string>(GetValue(TargetNameProperty)); } set { SetValue(TargetNameProperty, value); } }
     [global::WinePogue.Phone.Stub] public HyperlinkButton() { global::WinePogue.Phone.Stub.Missing("HyperlinkButton..ctor"); }
     [global::WinePogue.Phone.Stub] public override void OnApplyTemplate() { global::WinePogue.Phone.Stub.Missing("HyperlinkButton.OnApplyTemplate"); }
     [global::WinePogue.Phone.Stub] protected override void OnClick() { global::WinePogue.Phone.Stub.Missing("HyperlinkButton.OnClick"); }
@@ -1487,14 +1411,12 @@ public partial class HyperlinkButton : global::System.Windows.Controls.Primitive
 }
 namespace System.Windows.Controls {
 public sealed partial class Image : global::System.Windows.FrameworkElement {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SourceProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StretchProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.ImageSource Source { get { global::WinePogue.Phone.Stub.Missing("Image.Source"); return default; } set { global::WinePogue.Phone.Stub.Missing("Image.Source"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Stretch Stretch { get { global::WinePogue.Phone.Stub.Missing("Image.Stretch"); return default; } set { global::WinePogue.Phone.Stub.Missing("Image.Stretch"); } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.ExceptionRoutedEventArgs> ImageFailed { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.RoutedEventArgs> ImageOpened { add { } remove { } }
-    [global::WinePogue.Phone.Stub] protected override global::System.Windows.Automation.Peers.AutomationPeer OnCreateAutomationPeer() { global::WinePogue.Phone.Stub.Missing("Image.OnCreateAutomationPeer"); return default; }
-    [global::WinePogue.Phone.Stub] public Image() { global::WinePogue.Phone.Stub.Missing("Image..ctor"); }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SourceProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Image), "Source", typeof(global::System.Windows.Media.ImageSource), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StretchProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Image), "Stretch", typeof(global::System.Windows.Media.Stretch), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.ImageSource Source { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.ImageSource>(GetValue(SourceProperty)); } set { SetValue(SourceProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Stretch Stretch { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Stretch>(GetValue(StretchProperty)); } set { SetValue(StretchProperty, value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.ExceptionRoutedEventArgs> ImageFailed { add { global::WinePogue.Phone.Events.Add(this, "ImageFailed", value); } remove { global::WinePogue.Phone.Events.Remove(this, "ImageFailed", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.RoutedEventArgs> ImageOpened { add { global::WinePogue.Phone.Events.Add(this, "ImageOpened", value); } remove { global::WinePogue.Phone.Events.Remove(this, "ImageOpened", value); } }
 }
 }
 namespace System.Windows.Controls {
@@ -1504,8 +1426,8 @@ public partial interface INavigate {
 }
 namespace System.Windows.Controls {
 public sealed partial class InkPresenter : global::System.Windows.Controls.Canvas {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StrokesProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Ink.StrokeCollection Strokes { get { global::WinePogue.Phone.Stub.Missing("InkPresenter.Strokes"); return default; } set { global::WinePogue.Phone.Stub.Missing("InkPresenter.Strokes"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StrokesProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.InkPresenter), "Strokes", typeof(global::System.Windows.Ink.StrokeCollection), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Ink.StrokeCollection Strokes { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Ink.StrokeCollection>(GetValue(StrokesProperty)); } set { SetValue(StrokesProperty, value); } }
     [global::WinePogue.Phone.Stub] public InkPresenter() { global::WinePogue.Phone.Stub.Missing("InkPresenter..ctor"); }
 }
 }
@@ -1517,7 +1439,7 @@ public sealed partial class ItemCollection : global::System.Windows.Presentation
 }
 namespace System.Windows.Controls {
 public sealed partial class ItemContainerGenerator : global::System.Windows.Controls.Primitives.IRecyclingItemContainerGenerator, global::System.Windows.Controls.Primitives.IItemContainerGenerator {
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.Controls.Primitives.ItemsChangedEventHandler ItemsChanged { add { } remove { } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.Controls.Primitives.ItemsChangedEventHandler ItemsChanged { add { global::WinePogue.Phone.Events.Add(this, "ItemsChanged", value); } remove { global::WinePogue.Phone.Events.Remove(this, "ItemsChanged", value); } }
     [global::WinePogue.Phone.Stub] global::System.Windows.Controls.ItemContainerGenerator global::System.Windows.Controls.Primitives.IItemContainerGenerator.GetItemContainerGeneratorForPanel(global::System.Windows.Controls.Panel panel) { global::WinePogue.Phone.Stub.Missing("ItemContainerGenerator.System.Windows.Controls.Primitives.IItemContainerGenerator.GetItemContainerGeneratorForPanel"); return default; }
     [global::WinePogue.Phone.Stub] global::System.IDisposable global::System.Windows.Controls.Primitives.IItemContainerGenerator.StartAt(global::System.Windows.Controls.Primitives.GeneratorPosition position, global::System.Windows.Controls.Primitives.GeneratorDirection direction, bool allowStartAtRealizedItem) { global::WinePogue.Phone.Stub.Missing("ItemContainerGenerator.System.Windows.Controls.Primitives.IItemContainerGenerator.StartAt"); return default; }
     [global::WinePogue.Phone.Stub] global::System.Windows.DependencyObject global::System.Windows.Controls.Primitives.IItemContainerGenerator.GenerateNext(out bool isNewlyRealized) { isNewlyRealized = default; global::WinePogue.Phone.Stub.Missing("ItemContainerGenerator.System.Windows.Controls.Primitives.IItemContainerGenerator.GenerateNext"); return default; }
@@ -1536,16 +1458,16 @@ public sealed partial class ItemContainerGenerator : global::System.Windows.Cont
 }
 namespace System.Windows.Controls {
 public partial class ItemsControl : global::System.Windows.Controls.Control {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ItemsSourceProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ItemTemplateProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ItemsPanelProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty DisplayMemberPathProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Collections.IEnumerable ItemsSource { get { global::WinePogue.Phone.Stub.Missing("ItemsControl.ItemsSource"); return default; } set { global::WinePogue.Phone.Stub.Missing("ItemsControl.ItemsSource"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ItemsSourceProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.ItemsControl), "ItemsSource", typeof(global::System.Collections.IEnumerable), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ItemTemplateProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.ItemsControl), "ItemTemplate", typeof(global::System.Windows.DataTemplate), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ItemsPanelProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.ItemsControl), "ItemsPanel", typeof(global::System.Windows.Controls.ItemsPanelTemplate), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty DisplayMemberPathProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.ItemsControl), "DisplayMemberPath", typeof(string), false);
+    [global::WinePogue.Phone.Stub] public global::System.Collections.IEnumerable ItemsSource { get { return global::WinePogue.Phone.Properties.As<global::System.Collections.IEnumerable>(GetValue(ItemsSourceProperty)); } set { SetValue(ItemsSourceProperty, value); } }
     [global::WinePogue.Phone.Stub] public global::System.Windows.Controls.ItemContainerGenerator ItemContainerGenerator { get { global::WinePogue.Phone.Stub.Missing("ItemsControl.ItemContainerGenerator"); return default; } }
     [global::WinePogue.Phone.Stub] public global::System.Windows.Controls.ItemCollection Items { get { global::WinePogue.Phone.Stub.Missing("ItemsControl.Items"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.DataTemplate ItemTemplate { get { global::WinePogue.Phone.Stub.Missing("ItemsControl.ItemTemplate"); return default; } set { global::WinePogue.Phone.Stub.Missing("ItemsControl.ItemTemplate"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Controls.ItemsPanelTemplate ItemsPanel { get { global::WinePogue.Phone.Stub.Missing("ItemsControl.ItemsPanel"); return default; } set { global::WinePogue.Phone.Stub.Missing("ItemsControl.ItemsPanel"); } }
-    [global::WinePogue.Phone.Stub] public string DisplayMemberPath { get { global::WinePogue.Phone.Stub.Missing("ItemsControl.DisplayMemberPath"); return default; } set { global::WinePogue.Phone.Stub.Missing("ItemsControl.DisplayMemberPath"); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.DataTemplate ItemTemplate { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.DataTemplate>(GetValue(ItemTemplateProperty)); } set { SetValue(ItemTemplateProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Controls.ItemsPanelTemplate ItemsPanel { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Controls.ItemsPanelTemplate>(GetValue(ItemsPanelProperty)); } set { SetValue(ItemsPanelProperty, value); } }
+    [global::WinePogue.Phone.Stub] public string DisplayMemberPath { get { return global::WinePogue.Phone.Properties.As<string>(GetValue(DisplayMemberPathProperty)); } set { SetValue(DisplayMemberPathProperty, value); } }
     [global::WinePogue.Phone.Stub] protected virtual bool IsItemItsOwnContainerOverride(object item) { global::WinePogue.Phone.Stub.Missing("ItemsControl.IsItemItsOwnContainerOverride"); return default; }
     [global::WinePogue.Phone.Stub] protected virtual global::System.Windows.DependencyObject GetContainerForItemOverride() { global::WinePogue.Phone.Stub.Missing("ItemsControl.GetContainerForItemOverride"); return default; }
     [global::WinePogue.Phone.Stub] protected virtual void ClearContainerForItemOverride(global::System.Windows.DependencyObject element, object item) { global::WinePogue.Phone.Stub.Missing("ItemsControl.ClearContainerForItemOverride"); }
@@ -1558,7 +1480,6 @@ public partial class ItemsControl : global::System.Windows.Controls.Control {
 }
 namespace System.Windows.Controls {
 public sealed partial class ItemsPanelTemplate : global::System.Windows.FrameworkTemplate {
-    [global::WinePogue.Phone.Stub] public ItemsPanelTemplate() { global::WinePogue.Phone.Stub.Missing("ItemsPanelTemplate..ctor"); }
 }
 }
 namespace System.Windows.Controls {
@@ -1568,11 +1489,11 @@ public sealed partial class ItemsPresenter : global::System.Windows.FrameworkEle
 }
 namespace System.Windows.Controls {
 public partial class ListBox : global::System.Windows.Controls.Primitives.Selector {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsSelectionActiveProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ItemContainerStyleProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SelectionModeProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Style ItemContainerStyle { get { global::WinePogue.Phone.Stub.Missing("ListBox.ItemContainerStyle"); return default; } set { global::WinePogue.Phone.Stub.Missing("ListBox.ItemContainerStyle"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Controls.SelectionMode SelectionMode { get { global::WinePogue.Phone.Stub.Missing("ListBox.SelectionMode"); return default; } set { global::WinePogue.Phone.Stub.Missing("ListBox.SelectionMode"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsSelectionActiveProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.ListBox), "IsSelectionActive", typeof(object), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ItemContainerStyleProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.ListBox), "ItemContainerStyle", typeof(global::System.Windows.Style), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SelectionModeProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.ListBox), "SelectionMode", typeof(global::System.Windows.Controls.SelectionMode), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Style ItemContainerStyle { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Style>(GetValue(ItemContainerStyleProperty)); } set { SetValue(ItemContainerStyleProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Controls.SelectionMode SelectionMode { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Controls.SelectionMode>(GetValue(SelectionModeProperty)); } set { SetValue(SelectionModeProperty, value); } }
     [global::WinePogue.Phone.Stub] public global::System.Collections.IList SelectedItems { get { global::WinePogue.Phone.Stub.Missing("ListBox.SelectedItems"); return default; } }
     [global::WinePogue.Phone.Stub] public ListBox() { global::WinePogue.Phone.Stub.Missing("ListBox..ctor"); }
     [global::WinePogue.Phone.Stub] public override void OnApplyTemplate() { global::WinePogue.Phone.Stub.Missing("ListBox.OnApplyTemplate"); }
@@ -1589,8 +1510,8 @@ public partial class ListBox : global::System.Windows.Controls.Primitives.Select
 }
 namespace System.Windows.Controls {
 public partial class ListBoxItem : global::System.Windows.Controls.ContentControl {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsSelectedProperty;
-    [global::WinePogue.Phone.Stub] public bool IsSelected { get { global::WinePogue.Phone.Stub.Missing("ListBoxItem.IsSelected"); return default; } set { global::WinePogue.Phone.Stub.Missing("ListBoxItem.IsSelected"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsSelectedProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.ListBoxItem), "IsSelected", typeof(bool), false);
+    [global::WinePogue.Phone.Stub] public bool IsSelected { get { return global::WinePogue.Phone.Properties.As<bool>(GetValue(IsSelectedProperty)); } set { SetValue(IsSelectedProperty, value); } }
     [global::WinePogue.Phone.Stub] public ListBoxItem() { global::WinePogue.Phone.Stub.Missing("ListBoxItem..ctor"); }
     [global::WinePogue.Phone.Stub] public override void OnApplyTemplate() { global::WinePogue.Phone.Stub.Missing("ListBoxItem.OnApplyTemplate"); }
     [global::WinePogue.Phone.Stub] protected override void OnMouseLeftButtonDown(global::System.Windows.Input.MouseButtonEventArgs e) { global::WinePogue.Phone.Stub.Missing("ListBoxItem.OnMouseLeftButtonDown"); }
@@ -1612,99 +1533,89 @@ public enum ManipulationMode : int {
 }
 namespace System.Windows.Controls {
 public sealed partial class MediaElement : global::System.Windows.FrameworkElement {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AttributesProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SourceProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StretchProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsMutedProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AutoPlayProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty VolumeProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty BalanceProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty NaturalVideoHeightProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty NaturalVideoWidthProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty NaturalDurationProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PositionProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty DownloadProgressProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty BufferingProgressProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty DownloadProgressOffsetProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CurrentStateProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty BufferingTimeProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CanSeekProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CanPauseProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AudioStreamCountProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AudioStreamIndexProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RenderedFramesPerSecondProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty DroppedFramesPerSecondProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Collections.Generic.Dictionary<string, string> Attributes { get { global::WinePogue.Phone.Stub.Missing("MediaElement.Attributes"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.LicenseAcquirer LicenseAcquirer { get { global::WinePogue.Phone.Stub.Missing("MediaElement.LicenseAcquirer"); return default; } set { global::WinePogue.Phone.Stub.Missing("MediaElement.LicenseAcquirer"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Uri Source { get { global::WinePogue.Phone.Stub.Missing("MediaElement.Source"); return default; } set { global::WinePogue.Phone.Stub.Missing("MediaElement.Source"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Stretch Stretch { get { global::WinePogue.Phone.Stub.Missing("MediaElement.Stretch"); return default; } set { global::WinePogue.Phone.Stub.Missing("MediaElement.Stretch"); } }
-    [global::WinePogue.Phone.Stub] public bool IsMuted { get { global::WinePogue.Phone.Stub.Missing("MediaElement.IsMuted"); return default; } set { global::WinePogue.Phone.Stub.Missing("MediaElement.IsMuted"); } }
-    [global::WinePogue.Phone.Stub] public bool AutoPlay { get { global::WinePogue.Phone.Stub.Missing("MediaElement.AutoPlay"); return default; } set { global::WinePogue.Phone.Stub.Missing("MediaElement.AutoPlay"); } }
-    [global::WinePogue.Phone.Stub] public double Volume { get { global::WinePogue.Phone.Stub.Missing("MediaElement.Volume"); return default; } set { global::WinePogue.Phone.Stub.Missing("MediaElement.Volume"); } }
-    [global::WinePogue.Phone.Stub] public double Balance { get { global::WinePogue.Phone.Stub.Missing("MediaElement.Balance"); return default; } set { global::WinePogue.Phone.Stub.Missing("MediaElement.Balance"); } }
-    [global::WinePogue.Phone.Stub] public int NaturalVideoHeight { get { global::WinePogue.Phone.Stub.Missing("MediaElement.NaturalVideoHeight"); return default; } }
-    [global::WinePogue.Phone.Stub] public int NaturalVideoWidth { get { global::WinePogue.Phone.Stub.Missing("MediaElement.NaturalVideoWidth"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Duration NaturalDuration { get { global::WinePogue.Phone.Stub.Missing("MediaElement.NaturalDuration"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.TimeSpan Position { get { global::WinePogue.Phone.Stub.Missing("MediaElement.Position"); return default; } set { global::WinePogue.Phone.Stub.Missing("MediaElement.Position"); } }
-    [global::WinePogue.Phone.Stub] public double DownloadProgress { get { global::WinePogue.Phone.Stub.Missing("MediaElement.DownloadProgress"); return default; } }
-    [global::WinePogue.Phone.Stub] public double BufferingProgress { get { global::WinePogue.Phone.Stub.Missing("MediaElement.BufferingProgress"); return default; } }
-    [global::WinePogue.Phone.Stub] public double DownloadProgressOffset { get { global::WinePogue.Phone.Stub.Missing("MediaElement.DownloadProgressOffset"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.MediaElementState CurrentState { get { global::WinePogue.Phone.Stub.Missing("MediaElement.CurrentState"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.TimeSpan BufferingTime { get { global::WinePogue.Phone.Stub.Missing("MediaElement.BufferingTime"); return default; } set { global::WinePogue.Phone.Stub.Missing("MediaElement.BufferingTime"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.TimelineMarkerCollection Markers { get { global::WinePogue.Phone.Stub.Missing("MediaElement.Markers"); return default; } }
-    [global::WinePogue.Phone.Stub] public bool CanSeek { get { global::WinePogue.Phone.Stub.Missing("MediaElement.CanSeek"); return default; } }
-    [global::WinePogue.Phone.Stub] public bool CanPause { get { global::WinePogue.Phone.Stub.Missing("MediaElement.CanPause"); return default; } }
-    [global::WinePogue.Phone.Stub] public int AudioStreamCount { get { global::WinePogue.Phone.Stub.Missing("MediaElement.AudioStreamCount"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Nullable<int> AudioStreamIndex { get { global::WinePogue.Phone.Stub.Missing("MediaElement.AudioStreamIndex"); return default; } set { global::WinePogue.Phone.Stub.Missing("MediaElement.AudioStreamIndex"); } }
-    [global::WinePogue.Phone.Stub] public double RenderedFramesPerSecond { get { global::WinePogue.Phone.Stub.Missing("MediaElement.RenderedFramesPerSecond"); return default; } }
-    [global::WinePogue.Phone.Stub] public double DroppedFramesPerSecond { get { global::WinePogue.Phone.Stub.Missing("MediaElement.DroppedFramesPerSecond"); return default; } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.ExceptionRoutedEventArgs> MediaFailed { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.Media.TimelineMarkerRoutedEventHandler MarkerReached { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler MediaOpened { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler MediaEnded { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler DownloadProgressChanged { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler BufferingProgressChanged { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler CurrentStateChanged { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.Media.LogReadyRoutedEventHandler LogReady { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public MediaElement() { global::WinePogue.Phone.Stub.Missing("MediaElement..ctor"); }
-    [global::WinePogue.Phone.Stub] public void SetSource(global::System.IO.Stream stream) { global::WinePogue.Phone.Stub.Missing("MediaElement.SetSource"); }
-    [global::WinePogue.Phone.Stub] public void SetSource(global::System.Windows.Media.MediaStreamSource mediaStreamSource) { global::WinePogue.Phone.Stub.Missing("MediaElement.SetSource"); }
-    [global::WinePogue.Phone.Stub] public void RequestLog() { global::WinePogue.Phone.Stub.Missing("MediaElement.RequestLog"); }
-    [global::WinePogue.Phone.Stub] protected override global::System.Windows.Automation.Peers.AutomationPeer OnCreateAutomationPeer() { global::WinePogue.Phone.Stub.Missing("MediaElement.OnCreateAutomationPeer"); return default; }
-    [global::WinePogue.Phone.Stub] public void Stop() { global::WinePogue.Phone.Stub.Missing("MediaElement.Stop"); }
-    [global::WinePogue.Phone.Stub] public void Play() { global::WinePogue.Phone.Stub.Missing("MediaElement.Play"); }
-    [global::WinePogue.Phone.Stub] public void Pause() { global::WinePogue.Phone.Stub.Missing("MediaElement.Pause"); }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AttributesProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.MediaElement), "Attributes", typeof(global::System.Collections.Generic.Dictionary<string, string>), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SourceProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.MediaElement), "Source", typeof(global::System.Uri), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StretchProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.MediaElement), "Stretch", typeof(global::System.Windows.Media.Stretch), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsMutedProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.MediaElement), "IsMuted", typeof(bool), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AutoPlayProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.MediaElement), "AutoPlay", typeof(bool), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty VolumeProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.MediaElement), "Volume", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty BalanceProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.MediaElement), "Balance", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty NaturalVideoHeightProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.MediaElement), "NaturalVideoHeight", typeof(int), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty NaturalVideoWidthProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.MediaElement), "NaturalVideoWidth", typeof(int), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty NaturalDurationProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.MediaElement), "NaturalDuration", typeof(global::System.Windows.Duration), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PositionProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.MediaElement), "Position", typeof(global::System.TimeSpan), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty DownloadProgressProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.MediaElement), "DownloadProgress", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty BufferingProgressProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.MediaElement), "BufferingProgress", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty DownloadProgressOffsetProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.MediaElement), "DownloadProgressOffset", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CurrentStateProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.MediaElement), "CurrentState", typeof(global::System.Windows.Media.MediaElementState), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty BufferingTimeProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.MediaElement), "BufferingTime", typeof(global::System.TimeSpan), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CanSeekProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.MediaElement), "CanSeek", typeof(bool), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CanPauseProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.MediaElement), "CanPause", typeof(bool), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AudioStreamCountProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.MediaElement), "AudioStreamCount", typeof(int), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AudioStreamIndexProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.MediaElement), "AudioStreamIndex", typeof(global::System.Nullable<int>), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RenderedFramesPerSecondProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.MediaElement), "RenderedFramesPerSecond", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty DroppedFramesPerSecondProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.MediaElement), "DroppedFramesPerSecond", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public global::System.Collections.Generic.Dictionary<string, string> Attributes { get { return global::WinePogue.Phone.Properties.As<global::System.Collections.Generic.Dictionary<string, string>>(GetValue(AttributesProperty)); } }
+    [global::WinePogue.Phone.Stub] public global::System.Uri Source { get { return global::WinePogue.Phone.Properties.As<global::System.Uri>(GetValue(SourceProperty)); } set { SetValue(SourceProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Stretch Stretch { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Stretch>(GetValue(StretchProperty)); } set { SetValue(StretchProperty, value); } }
+    [global::WinePogue.Phone.Stub] public bool IsMuted { get { return global::WinePogue.Phone.Properties.As<bool>(GetValue(IsMutedProperty)); } set { SetValue(IsMutedProperty, value); } }
+    [global::WinePogue.Phone.Stub] public bool AutoPlay { get { return global::WinePogue.Phone.Properties.As<bool>(GetValue(AutoPlayProperty)); } set { SetValue(AutoPlayProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double Volume { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(VolumeProperty)); } set { SetValue(VolumeProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double Balance { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(BalanceProperty)); } set { SetValue(BalanceProperty, value); } }
+    [global::WinePogue.Phone.Stub] public int NaturalVideoHeight { get { return global::WinePogue.Phone.Properties.As<int>(GetValue(NaturalVideoHeightProperty)); } }
+    [global::WinePogue.Phone.Stub] public int NaturalVideoWidth { get { return global::WinePogue.Phone.Properties.As<int>(GetValue(NaturalVideoWidthProperty)); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Duration NaturalDuration { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Duration>(GetValue(NaturalDurationProperty)); } }
+    [global::WinePogue.Phone.Stub] public global::System.TimeSpan Position { get { return global::WinePogue.Phone.Properties.As<global::System.TimeSpan>(GetValue(PositionProperty)); } set { SetValue(PositionProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double DownloadProgress { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(DownloadProgressProperty)); } }
+    [global::WinePogue.Phone.Stub] public double BufferingProgress { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(BufferingProgressProperty)); } }
+    [global::WinePogue.Phone.Stub] public double DownloadProgressOffset { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(DownloadProgressOffsetProperty)); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.MediaElementState CurrentState { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.MediaElementState>(GetValue(CurrentStateProperty)); } }
+    [global::WinePogue.Phone.Stub] public global::System.TimeSpan BufferingTime { get { return global::WinePogue.Phone.Properties.As<global::System.TimeSpan>(GetValue(BufferingTimeProperty)); } set { SetValue(BufferingTimeProperty, value); } }
+    [global::WinePogue.Phone.Stub] public bool CanSeek { get { return global::WinePogue.Phone.Properties.As<bool>(GetValue(CanSeekProperty)); } }
+    [global::WinePogue.Phone.Stub] public bool CanPause { get { return global::WinePogue.Phone.Properties.As<bool>(GetValue(CanPauseProperty)); } }
+    [global::WinePogue.Phone.Stub] public int AudioStreamCount { get { return global::WinePogue.Phone.Properties.As<int>(GetValue(AudioStreamCountProperty)); } }
+    [global::WinePogue.Phone.Stub] public global::System.Nullable<int> AudioStreamIndex { get { return global::WinePogue.Phone.Properties.As<global::System.Nullable<int>>(GetValue(AudioStreamIndexProperty)); } set { SetValue(AudioStreamIndexProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double RenderedFramesPerSecond { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(RenderedFramesPerSecondProperty)); } }
+    [global::WinePogue.Phone.Stub] public double DroppedFramesPerSecond { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(DroppedFramesPerSecondProperty)); } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.ExceptionRoutedEventArgs> MediaFailed { add { global::WinePogue.Phone.Events.Add(this, "MediaFailed", value); } remove { global::WinePogue.Phone.Events.Remove(this, "MediaFailed", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.Media.TimelineMarkerRoutedEventHandler MarkerReached { add { global::WinePogue.Phone.Events.Add(this, "MarkerReached", value); } remove { global::WinePogue.Phone.Events.Remove(this, "MarkerReached", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler MediaOpened { add { global::WinePogue.Phone.Events.Add(this, "MediaOpened", value); } remove { global::WinePogue.Phone.Events.Remove(this, "MediaOpened", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler MediaEnded { add { global::WinePogue.Phone.Events.Add(this, "MediaEnded", value); } remove { global::WinePogue.Phone.Events.Remove(this, "MediaEnded", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler DownloadProgressChanged { add { global::WinePogue.Phone.Events.Add(this, "DownloadProgressChanged", value); } remove { global::WinePogue.Phone.Events.Remove(this, "DownloadProgressChanged", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler BufferingProgressChanged { add { global::WinePogue.Phone.Events.Add(this, "BufferingProgressChanged", value); } remove { global::WinePogue.Phone.Events.Remove(this, "BufferingProgressChanged", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler CurrentStateChanged { add { global::WinePogue.Phone.Events.Add(this, "CurrentStateChanged", value); } remove { global::WinePogue.Phone.Events.Remove(this, "CurrentStateChanged", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.Media.LogReadyRoutedEventHandler LogReady { add { global::WinePogue.Phone.Events.Add(this, "LogReady", value); } remove { global::WinePogue.Phone.Events.Remove(this, "LogReady", value); } }
 }
 }
 namespace System.Windows.Controls {
 public sealed partial class MultiScaleImage : global::System.Windows.FrameworkElement {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SubImagesProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SourceProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ViewportOriginProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ViewportWidthProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AspectRatioProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty UseSpringsProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsDownloadingProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AllowDownloadingProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty BlurFactorProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsIdleProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SkipLevelsProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Collections.ObjectModel.ReadOnlyCollection<global::System.Windows.Controls.MultiScaleSubImage> SubImages { get { global::WinePogue.Phone.Stub.Missing("MultiScaleImage.SubImages"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.MultiScaleTileSource Source { get { global::WinePogue.Phone.Stub.Missing("MultiScaleImage.Source"); return default; } set { global::WinePogue.Phone.Stub.Missing("MultiScaleImage.Source"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Point ViewportOrigin { get { global::WinePogue.Phone.Stub.Missing("MultiScaleImage.ViewportOrigin"); return default; } set { global::WinePogue.Phone.Stub.Missing("MultiScaleImage.ViewportOrigin"); } }
-    [global::WinePogue.Phone.Stub] public double ViewportWidth { get { global::WinePogue.Phone.Stub.Missing("MultiScaleImage.ViewportWidth"); return default; } set { global::WinePogue.Phone.Stub.Missing("MultiScaleImage.ViewportWidth"); } }
-    [global::WinePogue.Phone.Stub] public double AspectRatio { get { global::WinePogue.Phone.Stub.Missing("MultiScaleImage.AspectRatio"); return default; } }
-    [global::WinePogue.Phone.Stub] public bool UseSprings { get { global::WinePogue.Phone.Stub.Missing("MultiScaleImage.UseSprings"); return default; } set { global::WinePogue.Phone.Stub.Missing("MultiScaleImage.UseSprings"); } }
-    [global::WinePogue.Phone.Stub] public bool IsDownloading { get { global::WinePogue.Phone.Stub.Missing("MultiScaleImage.IsDownloading"); return default; } }
-    [global::WinePogue.Phone.Stub] public bool AllowDownloading { get { global::WinePogue.Phone.Stub.Missing("MultiScaleImage.AllowDownloading"); return default; } set { global::WinePogue.Phone.Stub.Missing("MultiScaleImage.AllowDownloading"); } }
-    [global::WinePogue.Phone.Stub] public double BlurFactor { get { global::WinePogue.Phone.Stub.Missing("MultiScaleImage.BlurFactor"); return default; } set { global::WinePogue.Phone.Stub.Missing("MultiScaleImage.BlurFactor"); } }
-    [global::WinePogue.Phone.Stub] public bool IsIdle { get { global::WinePogue.Phone.Stub.Missing("MultiScaleImage.IsIdle"); return default; } }
-    [global::WinePogue.Phone.Stub] public int SkipLevels { get { global::WinePogue.Phone.Stub.Missing("MultiScaleImage.SkipLevels"); return default; } set { global::WinePogue.Phone.Stub.Missing("MultiScaleImage.SkipLevels"); } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.ExceptionRoutedEventArgs> ImageOpenFailed { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler MotionFinished { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler ImageOpenSucceeded { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler ViewportChanged { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler ImageFailed { add { } remove { } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SubImagesProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.MultiScaleImage), "SubImages", typeof(global::System.Collections.ObjectModel.ReadOnlyCollection<global::System.Windows.Controls.MultiScaleSubImage>), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SourceProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.MultiScaleImage), "Source", typeof(global::System.Windows.Media.MultiScaleTileSource), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ViewportOriginProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.MultiScaleImage), "ViewportOrigin", typeof(global::System.Windows.Point), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ViewportWidthProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.MultiScaleImage), "ViewportWidth", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AspectRatioProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.MultiScaleImage), "AspectRatio", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty UseSpringsProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.MultiScaleImage), "UseSprings", typeof(bool), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsDownloadingProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.MultiScaleImage), "IsDownloading", typeof(bool), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AllowDownloadingProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.MultiScaleImage), "AllowDownloading", typeof(bool), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty BlurFactorProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.MultiScaleImage), "BlurFactor", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsIdleProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.MultiScaleImage), "IsIdle", typeof(bool), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SkipLevelsProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.MultiScaleImage), "SkipLevels", typeof(int), false);
+    [global::WinePogue.Phone.Stub] public global::System.Collections.ObjectModel.ReadOnlyCollection<global::System.Windows.Controls.MultiScaleSubImage> SubImages { get { return global::WinePogue.Phone.Properties.As<global::System.Collections.ObjectModel.ReadOnlyCollection<global::System.Windows.Controls.MultiScaleSubImage>>(GetValue(SubImagesProperty)); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.MultiScaleTileSource Source { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.MultiScaleTileSource>(GetValue(SourceProperty)); } set { SetValue(SourceProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Point ViewportOrigin { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Point>(GetValue(ViewportOriginProperty)); } set { SetValue(ViewportOriginProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double ViewportWidth { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(ViewportWidthProperty)); } set { SetValue(ViewportWidthProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double AspectRatio { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(AspectRatioProperty)); } }
+    [global::WinePogue.Phone.Stub] public bool UseSprings { get { return global::WinePogue.Phone.Properties.As<bool>(GetValue(UseSpringsProperty)); } set { SetValue(UseSpringsProperty, value); } }
+    [global::WinePogue.Phone.Stub] public bool IsDownloading { get { return global::WinePogue.Phone.Properties.As<bool>(GetValue(IsDownloadingProperty)); } }
+    [global::WinePogue.Phone.Stub] public bool AllowDownloading { get { return global::WinePogue.Phone.Properties.As<bool>(GetValue(AllowDownloadingProperty)); } set { SetValue(AllowDownloadingProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double BlurFactor { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(BlurFactorProperty)); } set { SetValue(BlurFactorProperty, value); } }
+    [global::WinePogue.Phone.Stub] public bool IsIdle { get { return global::WinePogue.Phone.Properties.As<bool>(GetValue(IsIdleProperty)); } }
+    [global::WinePogue.Phone.Stub] public int SkipLevels { get { return global::WinePogue.Phone.Properties.As<int>(GetValue(SkipLevelsProperty)); } set { SetValue(SkipLevelsProperty, value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.ExceptionRoutedEventArgs> ImageOpenFailed { add { global::WinePogue.Phone.Events.Add(this, "ImageOpenFailed", value); } remove { global::WinePogue.Phone.Events.Remove(this, "ImageOpenFailed", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler MotionFinished { add { global::WinePogue.Phone.Events.Add(this, "MotionFinished", value); } remove { global::WinePogue.Phone.Events.Remove(this, "MotionFinished", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler ImageOpenSucceeded { add { global::WinePogue.Phone.Events.Add(this, "ImageOpenSucceeded", value); } remove { global::WinePogue.Phone.Events.Remove(this, "ImageOpenSucceeded", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler ViewportChanged { add { global::WinePogue.Phone.Events.Add(this, "ViewportChanged", value); } remove { global::WinePogue.Phone.Events.Remove(this, "ViewportChanged", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler ImageFailed { add { global::WinePogue.Phone.Events.Add(this, "ImageFailed", value); } remove { global::WinePogue.Phone.Events.Remove(this, "ImageFailed", value); } }
     [global::WinePogue.Phone.Stub] public void ZoomAboutLogicalPoint(double zoomIncrementFactor, double zoomCenterLogicalX, double zoomCenterLogicalY) { global::WinePogue.Phone.Stub.Missing("MultiScaleImage.ZoomAboutLogicalPoint"); }
     [global::WinePogue.Phone.Stub] public global::System.Windows.Point ElementToLogicalPoint(global::System.Windows.Point elementPoint) { global::WinePogue.Phone.Stub.Missing("MultiScaleImage.ElementToLogicalPoint"); return default; }
     [global::WinePogue.Phone.Stub] public global::System.Windows.Point LogicalToElementPoint(global::System.Windows.Point logicalPoint) { global::WinePogue.Phone.Stub.Missing("MultiScaleImage.LogicalToElementPoint"); return default; }
@@ -1714,16 +1625,16 @@ public sealed partial class MultiScaleImage : global::System.Windows.FrameworkEl
 }
 namespace System.Windows.Controls {
 public sealed partial class MultiScaleSubImage : global::System.Windows.DependencyObject {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ViewportOriginProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ViewportWidthProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AspectRatioProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ZIndexProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty OpacityProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Point ViewportOrigin { get { global::WinePogue.Phone.Stub.Missing("MultiScaleSubImage.ViewportOrigin"); return default; } set { global::WinePogue.Phone.Stub.Missing("MultiScaleSubImage.ViewportOrigin"); } }
-    [global::WinePogue.Phone.Stub] public double ViewportWidth { get { global::WinePogue.Phone.Stub.Missing("MultiScaleSubImage.ViewportWidth"); return default; } set { global::WinePogue.Phone.Stub.Missing("MultiScaleSubImage.ViewportWidth"); } }
-    [global::WinePogue.Phone.Stub] public double AspectRatio { get { global::WinePogue.Phone.Stub.Missing("MultiScaleSubImage.AspectRatio"); return default; } }
-    [global::WinePogue.Phone.Stub] public int ZIndex { get { global::WinePogue.Phone.Stub.Missing("MultiScaleSubImage.ZIndex"); return default; } set { global::WinePogue.Phone.Stub.Missing("MultiScaleSubImage.ZIndex"); } }
-    [global::WinePogue.Phone.Stub] public double Opacity { get { global::WinePogue.Phone.Stub.Missing("MultiScaleSubImage.Opacity"); return default; } set { global::WinePogue.Phone.Stub.Missing("MultiScaleSubImage.Opacity"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ViewportOriginProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.MultiScaleSubImage), "ViewportOrigin", typeof(global::System.Windows.Point), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ViewportWidthProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.MultiScaleSubImage), "ViewportWidth", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AspectRatioProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.MultiScaleSubImage), "AspectRatio", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ZIndexProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.MultiScaleSubImage), "ZIndex", typeof(int), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty OpacityProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.MultiScaleSubImage), "Opacity", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Point ViewportOrigin { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Point>(GetValue(ViewportOriginProperty)); } set { SetValue(ViewportOriginProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double ViewportWidth { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(ViewportWidthProperty)); } set { SetValue(ViewportWidthProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double AspectRatio { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(AspectRatioProperty)); } }
+    [global::WinePogue.Phone.Stub] public int ZIndex { get { return global::WinePogue.Phone.Properties.As<int>(GetValue(ZIndexProperty)); } set { SetValue(ZIndexProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double Opacity { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(OpacityProperty)); } set { SetValue(OpacityProperty, value); } }
     [global::WinePogue.Phone.Stub] public MultiScaleSubImage() { global::WinePogue.Phone.Stub.Missing("MultiScaleSubImage..ctor"); }
 }
 }
@@ -1753,76 +1664,43 @@ public enum Orientation : int {
 }
 namespace System.Windows.Controls {
 public abstract partial class Panel : global::System.Windows.FrameworkElement {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty BackgroundProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsItemsHostProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Controls.UIElementCollection Children { get { global::WinePogue.Phone.Stub.Missing("Panel.Children"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Brush Background { get { global::WinePogue.Phone.Stub.Missing("Panel.Background"); return default; } set { global::WinePogue.Phone.Stub.Missing("Panel.Background"); } }
-    [global::WinePogue.Phone.Stub] public bool IsItemsHost { get { global::WinePogue.Phone.Stub.Missing("Panel.IsItemsHost"); return default; } }
-    [global::WinePogue.Phone.Stub] protected Panel() { global::WinePogue.Phone.Stub.Missing("Panel..ctor"); }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty BackgroundProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Panel), "Background", typeof(global::System.Windows.Media.Brush), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsItemsHostProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Panel), "IsItemsHost", typeof(bool), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Brush Background { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Brush>(GetValue(BackgroundProperty)); } set { SetValue(BackgroundProperty, value); } }
+    [global::WinePogue.Phone.Stub] public bool IsItemsHost { get { return global::WinePogue.Phone.Properties.As<bool>(GetValue(IsItemsHostProperty)); } }
 }
 }
 namespace System.Windows.Controls {
 public sealed partial class PasswordBox : global::System.Windows.Controls.Control {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PasswordCharProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PasswordProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty MaxLengthProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SelectionBackgroundProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SelectionForegroundProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CaretBrushProperty;
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PasswordCharProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.PasswordBox), "PasswordChar", typeof(char), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PasswordProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.PasswordBox), "Password", typeof(string), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty MaxLengthProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.PasswordBox), "MaxLength", typeof(int), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SelectionBackgroundProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.PasswordBox), "SelectionBackground", typeof(global::System.Windows.Media.Brush), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SelectionForegroundProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.PasswordBox), "SelectionForeground", typeof(global::System.Windows.Media.Brush), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CaretBrushProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.PasswordBox), "CaretBrush", typeof(global::System.Windows.Media.Brush), false);
     [global::WinePogue.Phone.Stub] public global::System.Windows.Documents.FontSource FontSource { get { global::WinePogue.Phone.Stub.Missing("PasswordBox.FontSource"); return default; } set { global::WinePogue.Phone.Stub.Missing("PasswordBox.FontSource"); } }
-    [global::WinePogue.Phone.Stub] public string Password { get { global::WinePogue.Phone.Stub.Missing("PasswordBox.Password"); return default; } set { global::WinePogue.Phone.Stub.Missing("PasswordBox.Password"); } }
-    [global::WinePogue.Phone.Stub] public char PasswordChar { get { global::WinePogue.Phone.Stub.Missing("PasswordBox.PasswordChar"); return default; } set { global::WinePogue.Phone.Stub.Missing("PasswordBox.PasswordChar"); } }
-    [global::WinePogue.Phone.Stub] public int MaxLength { get { global::WinePogue.Phone.Stub.Missing("PasswordBox.MaxLength"); return default; } set { global::WinePogue.Phone.Stub.Missing("PasswordBox.MaxLength"); } }
-    [global::WinePogue.Phone.Stub] public double BaselineOffset { get { global::WinePogue.Phone.Stub.Missing("PasswordBox.BaselineOffset"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Brush SelectionBackground { get { global::WinePogue.Phone.Stub.Missing("PasswordBox.SelectionBackground"); return default; } set { global::WinePogue.Phone.Stub.Missing("PasswordBox.SelectionBackground"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Brush SelectionForeground { get { global::WinePogue.Phone.Stub.Missing("PasswordBox.SelectionForeground"); return default; } set { global::WinePogue.Phone.Stub.Missing("PasswordBox.SelectionForeground"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Brush CaretBrush { get { global::WinePogue.Phone.Stub.Missing("PasswordBox.CaretBrush"); return default; } set { global::WinePogue.Phone.Stub.Missing("PasswordBox.CaretBrush"); } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler PasswordChanged { add { } remove { } }
-    [global::WinePogue.Phone.Stub] protected override void OnMouseMove(global::System.Windows.Input.MouseEventArgs e) { global::WinePogue.Phone.Stub.Missing("PasswordBox.OnMouseMove"); }
-    [global::WinePogue.Phone.Stub] protected override void OnMouseEnter(global::System.Windows.Input.MouseEventArgs e) { global::WinePogue.Phone.Stub.Missing("PasswordBox.OnMouseEnter"); }
-    [global::WinePogue.Phone.Stub] protected override void OnMouseLeave(global::System.Windows.Input.MouseEventArgs e) { global::WinePogue.Phone.Stub.Missing("PasswordBox.OnMouseLeave"); }
-    [global::WinePogue.Phone.Stub] protected override void OnMouseLeftButtonDown(global::System.Windows.Input.MouseButtonEventArgs e) { global::WinePogue.Phone.Stub.Missing("PasswordBox.OnMouseLeftButtonDown"); }
-    [global::WinePogue.Phone.Stub] protected override void OnMouseLeftButtonUp(global::System.Windows.Input.MouseButtonEventArgs e) { global::WinePogue.Phone.Stub.Missing("PasswordBox.OnMouseLeftButtonUp"); }
-    [global::WinePogue.Phone.Stub] protected override void OnKeyUp(global::System.Windows.Input.KeyEventArgs e) { global::WinePogue.Phone.Stub.Missing("PasswordBox.OnKeyUp"); }
-    [global::WinePogue.Phone.Stub] protected override void OnKeyDown(global::System.Windows.Input.KeyEventArgs e) { global::WinePogue.Phone.Stub.Missing("PasswordBox.OnKeyDown"); }
-    [global::WinePogue.Phone.Stub] protected override void OnGotFocus(global::System.Windows.RoutedEventArgs e) { global::WinePogue.Phone.Stub.Missing("PasswordBox.OnGotFocus"); }
-    [global::WinePogue.Phone.Stub] protected override void OnLostFocus(global::System.Windows.RoutedEventArgs e) { global::WinePogue.Phone.Stub.Missing("PasswordBox.OnLostFocus"); }
-    [global::WinePogue.Phone.Stub] protected override void OnTextInputStart(global::System.Windows.Input.TextCompositionEventArgs e) { global::WinePogue.Phone.Stub.Missing("PasswordBox.OnTextInputStart"); }
-    [global::WinePogue.Phone.Stub] protected override void OnTextInputUpdate(global::System.Windows.Input.TextCompositionEventArgs e) { global::WinePogue.Phone.Stub.Missing("PasswordBox.OnTextInputUpdate"); }
-    [global::WinePogue.Phone.Stub] protected override void OnTextInput(global::System.Windows.Input.TextCompositionEventArgs e) { global::WinePogue.Phone.Stub.Missing("PasswordBox.OnTextInput"); }
-    [global::WinePogue.Phone.Stub] protected override void OnLostMouseCapture(global::System.Windows.Input.MouseEventArgs e) { global::WinePogue.Phone.Stub.Missing("PasswordBox.OnLostMouseCapture"); }
-    [global::WinePogue.Phone.Stub] public PasswordBox() { global::WinePogue.Phone.Stub.Missing("PasswordBox..ctor"); }
-    [global::WinePogue.Phone.Stub] public void SelectAll() { global::WinePogue.Phone.Stub.Missing("PasswordBox.SelectAll"); }
+    [global::WinePogue.Phone.Stub] public string Password { get { return global::WinePogue.Phone.Properties.As<string>(GetValue(PasswordProperty)); } set { SetValue(PasswordProperty, value); } }
+    [global::WinePogue.Phone.Stub] public char PasswordChar { get { return global::WinePogue.Phone.Properties.As<char>(GetValue(PasswordCharProperty)); } set { SetValue(PasswordCharProperty, value); } }
+    [global::WinePogue.Phone.Stub] public int MaxLength { get { return global::WinePogue.Phone.Properties.As<int>(GetValue(MaxLengthProperty)); } set { SetValue(MaxLengthProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Brush SelectionBackground { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Brush>(GetValue(SelectionBackgroundProperty)); } set { SetValue(SelectionBackgroundProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Brush SelectionForeground { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Brush>(GetValue(SelectionForegroundProperty)); } set { SetValue(SelectionForegroundProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Brush CaretBrush { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Brush>(GetValue(CaretBrushProperty)); } set { SetValue(CaretBrushProperty, value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler PasswordChanged { add { global::WinePogue.Phone.Events.Add(this, "PasswordChanged", value); } remove { global::WinePogue.Phone.Events.Remove(this, "PasswordChanged", value); } }
 }
 }
 namespace System.Windows.Controls.Primitives {
 public abstract partial class ButtonBase : global::System.Windows.Controls.ContentControl {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ClickModeProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsFocusedProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsMouseOverProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsPressedProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CommandProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CommandParameterProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Controls.ClickMode ClickMode { get { global::WinePogue.Phone.Stub.Missing("ButtonBase.ClickMode"); return default; } set { global::WinePogue.Phone.Stub.Missing("ButtonBase.ClickMode"); } }
-    [global::WinePogue.Phone.Stub] public bool IsFocused { get { global::WinePogue.Phone.Stub.Missing("ButtonBase.IsFocused"); return default; } }
-    [global::WinePogue.Phone.Stub] public bool IsMouseOver { get { global::WinePogue.Phone.Stub.Missing("ButtonBase.IsMouseOver"); return default; } }
-    [global::WinePogue.Phone.Stub] public bool IsPressed { get { global::WinePogue.Phone.Stub.Missing("ButtonBase.IsPressed"); return default; } set { global::WinePogue.Phone.Stub.Missing("ButtonBase.IsPressed"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Input.ICommand Command { get { global::WinePogue.Phone.Stub.Missing("ButtonBase.Command"); return default; } set { global::WinePogue.Phone.Stub.Missing("ButtonBase.Command"); } }
-    [global::WinePogue.Phone.Stub] public object CommandParameter { get { global::WinePogue.Phone.Stub.Missing("ButtonBase.CommandParameter"); return default; } set { global::WinePogue.Phone.Stub.Missing("ButtonBase.CommandParameter"); } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler Click { add { } remove { } }
-    [global::WinePogue.Phone.Stub] protected ButtonBase() { global::WinePogue.Phone.Stub.Missing("ButtonBase..ctor"); }
-    [global::WinePogue.Phone.Stub] protected virtual void OnClick() { global::WinePogue.Phone.Stub.Missing("ButtonBase.OnClick"); }
-    [global::WinePogue.Phone.Stub] protected virtual void OnIsPressedChanged(global::System.Windows.DependencyPropertyChangedEventArgs e) { global::WinePogue.Phone.Stub.Missing("ButtonBase.OnIsPressedChanged"); }
-    [global::WinePogue.Phone.Stub] protected override void OnGotFocus(global::System.Windows.RoutedEventArgs e) { global::WinePogue.Phone.Stub.Missing("ButtonBase.OnGotFocus"); }
-    [global::WinePogue.Phone.Stub] protected override void OnLostFocus(global::System.Windows.RoutedEventArgs e) { global::WinePogue.Phone.Stub.Missing("ButtonBase.OnLostFocus"); }
-    [global::WinePogue.Phone.Stub] protected override void OnKeyDown(global::System.Windows.Input.KeyEventArgs e) { global::WinePogue.Phone.Stub.Missing("ButtonBase.OnKeyDown"); }
-    [global::WinePogue.Phone.Stub] protected override void OnKeyUp(global::System.Windows.Input.KeyEventArgs e) { global::WinePogue.Phone.Stub.Missing("ButtonBase.OnKeyUp"); }
-    [global::WinePogue.Phone.Stub] protected override void OnMouseEnter(global::System.Windows.Input.MouseEventArgs e) { global::WinePogue.Phone.Stub.Missing("ButtonBase.OnMouseEnter"); }
-    [global::WinePogue.Phone.Stub] protected override void OnMouseLeave(global::System.Windows.Input.MouseEventArgs e) { global::WinePogue.Phone.Stub.Missing("ButtonBase.OnMouseLeave"); }
-    [global::WinePogue.Phone.Stub] protected override void OnMouseLeftButtonDown(global::System.Windows.Input.MouseButtonEventArgs e) { global::WinePogue.Phone.Stub.Missing("ButtonBase.OnMouseLeftButtonDown"); }
-    [global::WinePogue.Phone.Stub] protected override void OnMouseLeftButtonUp(global::System.Windows.Input.MouseButtonEventArgs e) { global::WinePogue.Phone.Stub.Missing("ButtonBase.OnMouseLeftButtonUp"); }
-    [global::WinePogue.Phone.Stub] protected override void OnLostMouseCapture(global::System.Windows.Input.MouseEventArgs e) { global::WinePogue.Phone.Stub.Missing("ButtonBase.OnLostMouseCapture"); }
-    [global::WinePogue.Phone.Stub] protected override void OnMouseMove(global::System.Windows.Input.MouseEventArgs e) { global::WinePogue.Phone.Stub.Missing("ButtonBase.OnMouseMove"); }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ClickModeProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Primitives.ButtonBase), "ClickMode", typeof(global::System.Windows.Controls.ClickMode), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsFocusedProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Primitives.ButtonBase), "IsFocused", typeof(bool), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsMouseOverProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Primitives.ButtonBase), "IsMouseOver", typeof(bool), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsPressedProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Primitives.ButtonBase), "IsPressed", typeof(bool), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CommandProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Primitives.ButtonBase), "Command", typeof(global::System.Windows.Input.ICommand), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CommandParameterProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Primitives.ButtonBase), "CommandParameter", typeof(object), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Controls.ClickMode ClickMode { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Controls.ClickMode>(GetValue(ClickModeProperty)); } set { SetValue(ClickModeProperty, value); } }
+    [global::WinePogue.Phone.Stub] public bool IsPressed { get { return global::WinePogue.Phone.Properties.As<bool>(GetValue(IsPressedProperty)); } set { SetValue(IsPressedProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Input.ICommand Command { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Input.ICommand>(GetValue(CommandProperty)); } set { SetValue(CommandProperty, value); } }
+    [global::WinePogue.Phone.Stub] public object CommandParameter { get { return global::WinePogue.Phone.Properties.As<object>(GetValue(CommandParameterProperty)); } set { SetValue(CommandParameterProperty, value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler Click { add { global::WinePogue.Phone.Events.Add(this, "Click", value); } remove { global::WinePogue.Phone.Events.Remove(this, "Click", value); } }
 }
 }
 namespace System.Windows.Controls.Primitives {
@@ -1975,46 +1853,39 @@ public enum PlacementMode : int {
 }
 namespace System.Windows.Controls.Primitives {
 public sealed partial class Popup : global::System.Windows.FrameworkElement {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ChildProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsOpenProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty HorizontalOffsetProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty VerticalOffsetProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.UIElement Child { get { global::WinePogue.Phone.Stub.Missing("Popup.Child"); return default; } set { global::WinePogue.Phone.Stub.Missing("Popup.Child"); } }
-    [global::WinePogue.Phone.Stub] public bool IsOpen { get { global::WinePogue.Phone.Stub.Missing("Popup.IsOpen"); return default; } set { global::WinePogue.Phone.Stub.Missing("Popup.IsOpen"); } }
-    [global::WinePogue.Phone.Stub] public double HorizontalOffset { get { global::WinePogue.Phone.Stub.Missing("Popup.HorizontalOffset"); return default; } set { global::WinePogue.Phone.Stub.Missing("Popup.HorizontalOffset"); } }
-    [global::WinePogue.Phone.Stub] public double VerticalOffset { get { global::WinePogue.Phone.Stub.Missing("Popup.VerticalOffset"); return default; } set { global::WinePogue.Phone.Stub.Missing("Popup.VerticalOffset"); } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler Opened { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler Closed { add { } remove { } }
-    [global::WinePogue.Phone.Stub] protected override global::System.Windows.Automation.Peers.AutomationPeer OnCreateAutomationPeer() { global::WinePogue.Phone.Stub.Missing("Popup.OnCreateAutomationPeer"); return default; }
-    [global::WinePogue.Phone.Stub] public Popup() { global::WinePogue.Phone.Stub.Missing("Popup..ctor"); }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ChildProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Primitives.Popup), "Child", typeof(global::System.Windows.UIElement), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsOpenProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Primitives.Popup), "IsOpen", typeof(bool), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty HorizontalOffsetProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Primitives.Popup), "HorizontalOffset", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty VerticalOffsetProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Primitives.Popup), "VerticalOffset", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.UIElement Child { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.UIElement>(GetValue(ChildProperty)); } set { SetValue(ChildProperty, value); } }
+    [global::WinePogue.Phone.Stub] public bool IsOpen { get { return global::WinePogue.Phone.Properties.As<bool>(GetValue(IsOpenProperty)); } set { SetValue(IsOpenProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double HorizontalOffset { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(HorizontalOffsetProperty)); } set { SetValue(HorizontalOffsetProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double VerticalOffset { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(VerticalOffsetProperty)); } set { SetValue(VerticalOffsetProperty, value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler Opened { add { global::WinePogue.Phone.Events.Add(this, "Opened", value); } remove { global::WinePogue.Phone.Events.Remove(this, "Opened", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler Closed { add { global::WinePogue.Phone.Events.Add(this, "Closed", value); } remove { global::WinePogue.Phone.Events.Remove(this, "Closed", value); } }
 }
 }
 namespace System.Windows.Controls.Primitives {
 public abstract partial class RangeBase : global::System.Windows.Controls.Control {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty MinimumProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty MaximumProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty LargeChangeProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SmallChangeProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ValueProperty;
-    [global::WinePogue.Phone.Stub] public double Minimum { get { global::WinePogue.Phone.Stub.Missing("RangeBase.Minimum"); return default; } set { global::WinePogue.Phone.Stub.Missing("RangeBase.Minimum"); } }
-    [global::WinePogue.Phone.Stub] public double Maximum { get { global::WinePogue.Phone.Stub.Missing("RangeBase.Maximum"); return default; } set { global::WinePogue.Phone.Stub.Missing("RangeBase.Maximum"); } }
-    [global::WinePogue.Phone.Stub] public double LargeChange { get { global::WinePogue.Phone.Stub.Missing("RangeBase.LargeChange"); return default; } set { global::WinePogue.Phone.Stub.Missing("RangeBase.LargeChange"); } }
-    [global::WinePogue.Phone.Stub] public double SmallChange { get { global::WinePogue.Phone.Stub.Missing("RangeBase.SmallChange"); return default; } set { global::WinePogue.Phone.Stub.Missing("RangeBase.SmallChange"); } }
-    [global::WinePogue.Phone.Stub] public double Value { get { global::WinePogue.Phone.Stub.Missing("RangeBase.Value"); return default; } set { global::WinePogue.Phone.Stub.Missing("RangeBase.Value"); } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedPropertyChangedEventHandler<double> ValueChanged { add { } remove { } }
-    [global::WinePogue.Phone.Stub] protected RangeBase() { global::WinePogue.Phone.Stub.Missing("RangeBase..ctor"); }
-    [global::WinePogue.Phone.Stub] protected virtual void OnMaximumChanged(double oldMaximum, double newMaximum) { global::WinePogue.Phone.Stub.Missing("RangeBase.OnMaximumChanged"); }
-    [global::WinePogue.Phone.Stub] protected virtual void OnMinimumChanged(double oldMinimum, double newMinimum) { global::WinePogue.Phone.Stub.Missing("RangeBase.OnMinimumChanged"); }
-    [global::WinePogue.Phone.Stub] protected virtual void OnValueChanged(double oldValue, double newValue) { global::WinePogue.Phone.Stub.Missing("RangeBase.OnValueChanged"); }
-    [global::WinePogue.Phone.Stub] public override string ToString() { global::WinePogue.Phone.Stub.Missing("RangeBase.ToString"); return default; }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty MinimumProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Primitives.RangeBase), "Minimum", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty MaximumProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Primitives.RangeBase), "Maximum", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty LargeChangeProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Primitives.RangeBase), "LargeChange", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SmallChangeProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Primitives.RangeBase), "SmallChange", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ValueProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Primitives.RangeBase), "Value", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public double Minimum { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(MinimumProperty)); } set { SetValue(MinimumProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double Maximum { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(MaximumProperty)); } set { SetValue(MaximumProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double LargeChange { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(LargeChangeProperty)); } set { SetValue(LargeChangeProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double SmallChange { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(SmallChangeProperty)); } set { SetValue(SmallChangeProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double Value { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(ValueProperty)); } set { SetValue(ValueProperty, value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedPropertyChangedEventHandler<double> ValueChanged { add { global::WinePogue.Phone.Events.Add(this, "ValueChanged", value); } remove { global::WinePogue.Phone.Events.Remove(this, "ValueChanged", value); } }
 }
 }
 namespace System.Windows.Controls.Primitives {
 public sealed partial class RepeatButton : global::System.Windows.Controls.Primitives.ButtonBase {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty DelayProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IntervalProperty;
-    [global::WinePogue.Phone.Stub] public int Delay { get { global::WinePogue.Phone.Stub.Missing("RepeatButton.Delay"); return default; } set { global::WinePogue.Phone.Stub.Missing("RepeatButton.Delay"); } }
-    [global::WinePogue.Phone.Stub] public int Interval { get { global::WinePogue.Phone.Stub.Missing("RepeatButton.Interval"); return default; } set { global::WinePogue.Phone.Stub.Missing("RepeatButton.Interval"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty DelayProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Primitives.RepeatButton), "Delay", typeof(int), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IntervalProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Primitives.RepeatButton), "Interval", typeof(int), false);
+    [global::WinePogue.Phone.Stub] public int Delay { get { return global::WinePogue.Phone.Properties.As<int>(GetValue(DelayProperty)); } set { SetValue(DelayProperty, value); } }
+    [global::WinePogue.Phone.Stub] public int Interval { get { return global::WinePogue.Phone.Properties.As<int>(GetValue(IntervalProperty)); } set { SetValue(IntervalProperty, value); } }
     [global::WinePogue.Phone.Stub] protected override void OnLostFocus(global::System.Windows.RoutedEventArgs e) { global::WinePogue.Phone.Stub.Missing("RepeatButton.OnLostFocus"); }
     [global::WinePogue.Phone.Stub] public RepeatButton() { global::WinePogue.Phone.Stub.Missing("RepeatButton..ctor"); }
     [global::WinePogue.Phone.Stub] public override void OnApplyTemplate() { global::WinePogue.Phone.Stub.Missing("RepeatButton.OnApplyTemplate"); }
@@ -2031,11 +1902,11 @@ public sealed partial class RepeatButton : global::System.Windows.Controls.Primi
 }
 namespace System.Windows.Controls.Primitives {
 public sealed partial class ScrollBar : global::System.Windows.Controls.Primitives.RangeBase {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty OrientationProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ViewportSizeProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Controls.Orientation Orientation { get { global::WinePogue.Phone.Stub.Missing("ScrollBar.Orientation"); return default; } set { global::WinePogue.Phone.Stub.Missing("ScrollBar.Orientation"); } }
-    [global::WinePogue.Phone.Stub] public double ViewportSize { get { global::WinePogue.Phone.Stub.Missing("ScrollBar.ViewportSize"); return default; } set { global::WinePogue.Phone.Stub.Missing("ScrollBar.ViewportSize"); } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.Controls.Primitives.ScrollEventHandler Scroll { add { } remove { } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty OrientationProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Primitives.ScrollBar), "Orientation", typeof(global::System.Windows.Controls.Orientation), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ViewportSizeProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Primitives.ScrollBar), "ViewportSize", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Controls.Orientation Orientation { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Controls.Orientation>(GetValue(OrientationProperty)); } set { SetValue(OrientationProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double ViewportSize { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(ViewportSizeProperty)); } set { SetValue(ViewportSizeProperty, value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.Controls.Primitives.ScrollEventHandler Scroll { add { global::WinePogue.Phone.Events.Add(this, "Scroll", value); } remove { global::WinePogue.Phone.Events.Remove(this, "Scroll", value); } }
     [global::WinePogue.Phone.Stub] public ScrollBar() { global::WinePogue.Phone.Stub.Missing("ScrollBar..ctor"); }
     [global::WinePogue.Phone.Stub] public override void OnApplyTemplate() { global::WinePogue.Phone.Stub.Missing("ScrollBar.OnApplyTemplate"); }
     [global::WinePogue.Phone.Stub] protected override void OnValueChanged(double oldValue, double newValue) { global::WinePogue.Phone.Stub.Missing("ScrollBar.OnValueChanged"); }
@@ -2075,17 +1946,17 @@ public enum ScrollEventType : int {
 }
 namespace System.Windows.Controls.Primitives {
 public abstract partial class Selector : global::System.Windows.Controls.ItemsControl, global::System.ComponentModel.ISupportInitialize {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SelectedIndexProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SelectedValueProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SelectedValuePathProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SelectedItemProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsSynchronizedWithCurrentItemProperty;
-    [global::WinePogue.Phone.Stub] public int SelectedIndex { get { global::WinePogue.Phone.Stub.Missing("Selector.SelectedIndex"); return default; } set { global::WinePogue.Phone.Stub.Missing("Selector.SelectedIndex"); } }
-    [global::WinePogue.Phone.Stub] public object SelectedValue { get { global::WinePogue.Phone.Stub.Missing("Selector.SelectedValue"); return default; } set { global::WinePogue.Phone.Stub.Missing("Selector.SelectedValue"); } }
-    [global::WinePogue.Phone.Stub] public string SelectedValuePath { get { global::WinePogue.Phone.Stub.Missing("Selector.SelectedValuePath"); return default; } set { global::WinePogue.Phone.Stub.Missing("Selector.SelectedValuePath"); } }
-    [global::WinePogue.Phone.Stub] public object SelectedItem { get { global::WinePogue.Phone.Stub.Missing("Selector.SelectedItem"); return default; } set { global::WinePogue.Phone.Stub.Missing("Selector.SelectedItem"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Nullable<bool> IsSynchronizedWithCurrentItem { get { global::WinePogue.Phone.Stub.Missing("Selector.IsSynchronizedWithCurrentItem"); return default; } set { global::WinePogue.Phone.Stub.Missing("Selector.IsSynchronizedWithCurrentItem"); } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.Controls.SelectionChangedEventHandler SelectionChanged { add { } remove { } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SelectedIndexProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Primitives.Selector), "SelectedIndex", typeof(int), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SelectedValueProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Primitives.Selector), "SelectedValue", typeof(object), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SelectedValuePathProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Primitives.Selector), "SelectedValuePath", typeof(string), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SelectedItemProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Primitives.Selector), "SelectedItem", typeof(object), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsSynchronizedWithCurrentItemProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Primitives.Selector), "IsSynchronizedWithCurrentItem", typeof(global::System.Nullable<bool>), false);
+    [global::WinePogue.Phone.Stub] public int SelectedIndex { get { return global::WinePogue.Phone.Properties.As<int>(GetValue(SelectedIndexProperty)); } set { SetValue(SelectedIndexProperty, value); } }
+    [global::WinePogue.Phone.Stub] public object SelectedValue { get { return global::WinePogue.Phone.Properties.As<object>(GetValue(SelectedValueProperty)); } set { SetValue(SelectedValueProperty, value); } }
+    [global::WinePogue.Phone.Stub] public string SelectedValuePath { get { return global::WinePogue.Phone.Properties.As<string>(GetValue(SelectedValuePathProperty)); } set { SetValue(SelectedValuePathProperty, value); } }
+    [global::WinePogue.Phone.Stub] public object SelectedItem { get { return global::WinePogue.Phone.Properties.As<object>(GetValue(SelectedItemProperty)); } set { SetValue(SelectedItemProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Nullable<bool> IsSynchronizedWithCurrentItem { get { return global::WinePogue.Phone.Properties.As<global::System.Nullable<bool>>(GetValue(IsSynchronizedWithCurrentItemProperty)); } set { SetValue(IsSynchronizedWithCurrentItemProperty, value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.Controls.SelectionChangedEventHandler SelectionChanged { add { global::WinePogue.Phone.Events.Add(this, "SelectionChanged", value); } remove { global::WinePogue.Phone.Events.Remove(this, "SelectionChanged", value); } }
     [global::WinePogue.Phone.Stub] public override void OnApplyTemplate() { global::WinePogue.Phone.Stub.Missing("Selector.OnApplyTemplate"); }
     [global::WinePogue.Phone.Stub] public static bool GetIsSelectionActive(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Selector.GetIsSelectionActive"); return default; }
     [global::WinePogue.Phone.Stub] protected override void OnItemsChanged(global::System.Collections.Specialized.NotifyCollectionChangedEventArgs e) { global::WinePogue.Phone.Stub.Missing("Selector.OnItemsChanged"); }
@@ -2098,13 +1969,13 @@ public abstract partial class Selector : global::System.Windows.Controls.ItemsCo
 }
 namespace System.Windows.Controls.Primitives {
 public sealed partial class Thumb : global::System.Windows.Controls.Control {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsDraggingProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsFocusedProperty;
-    [global::WinePogue.Phone.Stub] public bool IsDragging { get { global::WinePogue.Phone.Stub.Missing("Thumb.IsDragging"); return default; } }
-    [global::WinePogue.Phone.Stub] public bool IsFocused { get { global::WinePogue.Phone.Stub.Missing("Thumb.IsFocused"); return default; } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.Controls.Primitives.DragStartedEventHandler DragStarted { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.Controls.Primitives.DragDeltaEventHandler DragDelta { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.Controls.Primitives.DragCompletedEventHandler DragCompleted { add { } remove { } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsDraggingProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Primitives.Thumb), "IsDragging", typeof(bool), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsFocusedProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Primitives.Thumb), "IsFocused", typeof(bool), false);
+    [global::WinePogue.Phone.Stub] public bool IsDragging { get { return global::WinePogue.Phone.Properties.As<bool>(GetValue(IsDraggingProperty)); } }
+    [global::WinePogue.Phone.Stub] public bool IsFocused { get { return global::WinePogue.Phone.Properties.As<bool>(GetValue(IsFocusedProperty)); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.Controls.Primitives.DragStartedEventHandler DragStarted { add { global::WinePogue.Phone.Events.Add(this, "DragStarted", value); } remove { global::WinePogue.Phone.Events.Remove(this, "DragStarted", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.Controls.Primitives.DragDeltaEventHandler DragDelta { add { global::WinePogue.Phone.Events.Add(this, "DragDelta", value); } remove { global::WinePogue.Phone.Events.Remove(this, "DragDelta", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.Controls.Primitives.DragCompletedEventHandler DragCompleted { add { global::WinePogue.Phone.Events.Add(this, "DragCompleted", value); } remove { global::WinePogue.Phone.Events.Remove(this, "DragCompleted", value); } }
     [global::WinePogue.Phone.Stub] public Thumb() { global::WinePogue.Phone.Stub.Missing("Thumb..ctor"); }
     [global::WinePogue.Phone.Stub] public override void OnApplyTemplate() { global::WinePogue.Phone.Stub.Missing("Thumb.OnApplyTemplate"); }
     [global::WinePogue.Phone.Stub] protected override void OnMouseLeftButtonDown(global::System.Windows.Input.MouseButtonEventArgs e) { global::WinePogue.Phone.Stub.Missing("Thumb.OnMouseLeftButtonDown"); }
@@ -2121,13 +1992,13 @@ public sealed partial class Thumb : global::System.Windows.Controls.Control {
 }
 namespace System.Windows.Controls.Primitives {
 public partial class ToggleButton : global::System.Windows.Controls.Primitives.ButtonBase {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsCheckedProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsThreeStateProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Nullable<bool> IsChecked { get { global::WinePogue.Phone.Stub.Missing("ToggleButton.IsChecked"); return default; } set { global::WinePogue.Phone.Stub.Missing("ToggleButton.IsChecked"); } }
-    [global::WinePogue.Phone.Stub] public bool IsThreeState { get { global::WinePogue.Phone.Stub.Missing("ToggleButton.IsThreeState"); return default; } set { global::WinePogue.Phone.Stub.Missing("ToggleButton.IsThreeState"); } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler Checked { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler Indeterminate { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler Unchecked { add { } remove { } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsCheckedProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Primitives.ToggleButton), "IsChecked", typeof(global::System.Nullable<bool>), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsThreeStateProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Primitives.ToggleButton), "IsThreeState", typeof(bool), false);
+    [global::WinePogue.Phone.Stub] public global::System.Nullable<bool> IsChecked { get { return global::WinePogue.Phone.Properties.As<global::System.Nullable<bool>>(GetValue(IsCheckedProperty)); } set { SetValue(IsCheckedProperty, value); } }
+    [global::WinePogue.Phone.Stub] public bool IsThreeState { get { return global::WinePogue.Phone.Properties.As<bool>(GetValue(IsThreeStateProperty)); } set { SetValue(IsThreeStateProperty, value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler Checked { add { global::WinePogue.Phone.Events.Add(this, "Checked", value); } remove { global::WinePogue.Phone.Events.Remove(this, "Checked", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler Indeterminate { add { global::WinePogue.Phone.Events.Add(this, "Indeterminate", value); } remove { global::WinePogue.Phone.Events.Remove(this, "Indeterminate", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler Unchecked { add { global::WinePogue.Phone.Events.Add(this, "Unchecked", value); } remove { global::WinePogue.Phone.Events.Remove(this, "Unchecked", value); } }
     [global::WinePogue.Phone.Stub] public ToggleButton() { global::WinePogue.Phone.Stub.Missing("ToggleButton..ctor"); }
     [global::WinePogue.Phone.Stub] public override void OnApplyTemplate() { global::WinePogue.Phone.Stub.Missing("ToggleButton.OnApplyTemplate"); }
     [global::WinePogue.Phone.Stub] protected internal virtual void OnToggle() { global::WinePogue.Phone.Stub.Missing("ToggleButton.OnToggle"); }
@@ -2144,16 +2015,16 @@ public sealed partial class ViewportChangedEventArgs : global::System.EventArgs 
 }
 namespace System.Windows.Controls.Primitives {
 public sealed partial class ViewportControl : global::System.Windows.Controls.ContentControl {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty BoundsProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ViewportProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ManipulationLockModeProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ManipulationStateProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Rect Bounds { get { global::WinePogue.Phone.Stub.Missing("ViewportControl.Bounds"); return default; } set { global::WinePogue.Phone.Stub.Missing("ViewportControl.Bounds"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Rect Viewport { get { global::WinePogue.Phone.Stub.Missing("ViewportControl.Viewport"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Controls.Primitives.ManipulationLockMode ManipulationLockMode { get { global::WinePogue.Phone.Stub.Missing("ViewportControl.ManipulationLockMode"); return default; } set { global::WinePogue.Phone.Stub.Missing("ViewportControl.ManipulationLockMode"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Controls.Primitives.ManipulationState ManipulationState { get { global::WinePogue.Phone.Stub.Missing("ViewportControl.ManipulationState"); return default; } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.Controls.Primitives.ViewportChangedEventArgs> ViewportChanged { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.Controls.Primitives.ManipulationStateChangedEventArgs> ManipulationStateChanged { add { } remove { } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty BoundsProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Primitives.ViewportControl), "Bounds", typeof(global::System.Windows.Rect), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ViewportProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Primitives.ViewportControl), "Viewport", typeof(global::System.Windows.Rect), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ManipulationLockModeProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Primitives.ViewportControl), "ManipulationLockMode", typeof(global::System.Windows.Controls.Primitives.ManipulationLockMode), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ManipulationStateProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Primitives.ViewportControl), "ManipulationState", typeof(global::System.Windows.Controls.Primitives.ManipulationState), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Rect Bounds { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Rect>(GetValue(BoundsProperty)); } set { SetValue(BoundsProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Rect Viewport { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Rect>(GetValue(ViewportProperty)); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Controls.Primitives.ManipulationLockMode ManipulationLockMode { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Controls.Primitives.ManipulationLockMode>(GetValue(ManipulationLockModeProperty)); } set { SetValue(ManipulationLockModeProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Controls.Primitives.ManipulationState ManipulationState { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Controls.Primitives.ManipulationState>(GetValue(ManipulationStateProperty)); } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.Controls.Primitives.ViewportChangedEventArgs> ViewportChanged { add { global::WinePogue.Phone.Events.Add(this, "ViewportChanged", value); } remove { global::WinePogue.Phone.Events.Remove(this, "ViewportChanged", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.Controls.Primitives.ManipulationStateChangedEventArgs> ManipulationStateChanged { add { global::WinePogue.Phone.Events.Add(this, "ManipulationStateChanged", value); } remove { global::WinePogue.Phone.Events.Remove(this, "ManipulationStateChanged", value); } }
     [global::WinePogue.Phone.Stub] public ViewportControl() { global::WinePogue.Phone.Stub.Missing("ViewportControl..ctor"); }
     [global::WinePogue.Phone.Stub] public override void OnApplyTemplate() { global::WinePogue.Phone.Stub.Missing("ViewportControl.OnApplyTemplate"); }
     [global::WinePogue.Phone.Stub] public void SetViewportOrigin(global::System.Windows.Point location) { global::WinePogue.Phone.Stub.Missing("ViewportControl.SetViewportOrigin"); }
@@ -2164,18 +2035,14 @@ public sealed partial class ViewportControl : global::System.Windows.Controls.Co
 }
 namespace System.Windows.Controls {
 public partial class ProgressBar : global::System.Windows.Controls.Primitives.RangeBase {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsIndeterminateProperty;
-    [global::WinePogue.Phone.Stub] public bool IsIndeterminate { get { global::WinePogue.Phone.Stub.Missing("ProgressBar.IsIndeterminate"); return default; } set { global::WinePogue.Phone.Stub.Missing("ProgressBar.IsIndeterminate"); } }
-    [global::WinePogue.Phone.Stub] public ProgressBar() { global::WinePogue.Phone.Stub.Missing("ProgressBar..ctor"); }
-    [global::WinePogue.Phone.Stub] protected override void OnValueChanged(double oldValue, double newValue) { global::WinePogue.Phone.Stub.Missing("ProgressBar.OnValueChanged"); }
-    [global::WinePogue.Phone.Stub] public override void OnApplyTemplate() { global::WinePogue.Phone.Stub.Missing("ProgressBar.OnApplyTemplate"); }
-    [global::WinePogue.Phone.Stub] protected override global::System.Windows.Automation.Peers.AutomationPeer OnCreateAutomationPeer() { global::WinePogue.Phone.Stub.Missing("ProgressBar.OnCreateAutomationPeer"); return default; }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsIndeterminateProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.ProgressBar), "IsIndeterminate", typeof(bool), false);
+    [global::WinePogue.Phone.Stub] public bool IsIndeterminate { get { return global::WinePogue.Phone.Properties.As<bool>(GetValue(IsIndeterminateProperty)); } set { SetValue(IsIndeterminateProperty, value); } }
 }
 }
 namespace System.Windows.Controls {
 public partial class RadioButton : global::System.Windows.Controls.Primitives.ToggleButton {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty GroupNameProperty;
-    [global::WinePogue.Phone.Stub] public string GroupName { get { global::WinePogue.Phone.Stub.Missing("RadioButton.GroupName"); return default; } set { global::WinePogue.Phone.Stub.Missing("RadioButton.GroupName"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty GroupNameProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.RadioButton), "GroupName", typeof(string), false);
+    [global::WinePogue.Phone.Stub] public string GroupName { get { return global::WinePogue.Phone.Properties.As<string>(GetValue(GroupNameProperty)); } set { SetValue(GroupNameProperty, value); } }
     [global::WinePogue.Phone.Stub] public RadioButton() { global::WinePogue.Phone.Stub.Missing("RadioButton..ctor"); }
     [global::WinePogue.Phone.Stub] protected internal override void OnToggle() { global::WinePogue.Phone.Stub.Missing("RadioButton.OnToggle"); }
     [global::WinePogue.Phone.Stub] protected override global::System.Windows.Automation.Peers.AutomationPeer OnCreateAutomationPeer() { global::WinePogue.Phone.Stub.Missing("RadioButton.OnCreateAutomationPeer"); return default; }
@@ -2183,13 +2050,13 @@ public partial class RadioButton : global::System.Windows.Controls.Primitives.To
 }
 namespace System.Windows.Controls {
 public partial class RichTextBox : global::System.Windows.Controls.Control {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsReadOnlyProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TextWrappingProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CaretBrushProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TextAlignmentProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty LineHeightProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty LineStackingStrategyProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AcceptsReturnProperty;
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsReadOnlyProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.RichTextBox), "IsReadOnly", typeof(bool), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TextWrappingProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.RichTextBox), "TextWrapping", typeof(global::System.Windows.TextWrapping), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CaretBrushProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.RichTextBox), "CaretBrush", typeof(global::System.Windows.Media.Brush), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TextAlignmentProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.RichTextBox), "TextAlignment", typeof(global::System.Windows.TextAlignment), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty LineHeightProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.RichTextBox), "LineHeight", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty LineStackingStrategyProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.RichTextBox), "LineStackingStrategy", typeof(global::System.Windows.LineStackingStrategy), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AcceptsReturnProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.RichTextBox), "AcceptsReturn", typeof(bool), false);
     [global::WinePogue.Phone.Stub] public global::System.Windows.Documents.TextSelection Selection { get { global::WinePogue.Phone.Stub.Missing("RichTextBox.Selection"); return default; } }
     [global::WinePogue.Phone.Stub] public global::System.Windows.Documents.BlockCollection Blocks { get { global::WinePogue.Phone.Stub.Missing("RichTextBox.Blocks"); return default; } }
     [global::WinePogue.Phone.Stub] public string Xaml { get { global::WinePogue.Phone.Stub.Missing("RichTextBox.Xaml"); return default; } set { global::WinePogue.Phone.Stub.Missing("RichTextBox.Xaml"); } }
@@ -2198,15 +2065,15 @@ public partial class RichTextBox : global::System.Windows.Controls.Control {
     [global::WinePogue.Phone.Stub] public double BaselineOffset { get { global::WinePogue.Phone.Stub.Missing("RichTextBox.BaselineOffset"); return default; } }
     [global::WinePogue.Phone.Stub] public global::System.Windows.Documents.TextPointer ContentStart { get { global::WinePogue.Phone.Stub.Missing("RichTextBox.ContentStart"); return default; } }
     [global::WinePogue.Phone.Stub] public global::System.Windows.Documents.TextPointer ContentEnd { get { global::WinePogue.Phone.Stub.Missing("RichTextBox.ContentEnd"); return default; } }
-    [global::WinePogue.Phone.Stub] public bool IsReadOnly { get { global::WinePogue.Phone.Stub.Missing("RichTextBox.IsReadOnly"); return default; } set { global::WinePogue.Phone.Stub.Missing("RichTextBox.IsReadOnly"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.TextWrapping TextWrapping { get { global::WinePogue.Phone.Stub.Missing("RichTextBox.TextWrapping"); return default; } set { global::WinePogue.Phone.Stub.Missing("RichTextBox.TextWrapping"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Brush CaretBrush { get { global::WinePogue.Phone.Stub.Missing("RichTextBox.CaretBrush"); return default; } set { global::WinePogue.Phone.Stub.Missing("RichTextBox.CaretBrush"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.TextAlignment TextAlignment { get { global::WinePogue.Phone.Stub.Missing("RichTextBox.TextAlignment"); return default; } set { global::WinePogue.Phone.Stub.Missing("RichTextBox.TextAlignment"); } }
-    [global::WinePogue.Phone.Stub] public double LineHeight { get { global::WinePogue.Phone.Stub.Missing("RichTextBox.LineHeight"); return default; } set { global::WinePogue.Phone.Stub.Missing("RichTextBox.LineHeight"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.LineStackingStrategy LineStackingStrategy { get { global::WinePogue.Phone.Stub.Missing("RichTextBox.LineStackingStrategy"); return default; } set { global::WinePogue.Phone.Stub.Missing("RichTextBox.LineStackingStrategy"); } }
-    [global::WinePogue.Phone.Stub] public bool AcceptsReturn { get { global::WinePogue.Phone.Stub.Missing("RichTextBox.AcceptsReturn"); return default; } set { global::WinePogue.Phone.Stub.Missing("RichTextBox.AcceptsReturn"); } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler SelectionChanged { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.Controls.ContentChangedEventHandler ContentChanged { add { } remove { } }
+    [global::WinePogue.Phone.Stub] public bool IsReadOnly { get { return global::WinePogue.Phone.Properties.As<bool>(GetValue(IsReadOnlyProperty)); } set { SetValue(IsReadOnlyProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.TextWrapping TextWrapping { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.TextWrapping>(GetValue(TextWrappingProperty)); } set { SetValue(TextWrappingProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Brush CaretBrush { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Brush>(GetValue(CaretBrushProperty)); } set { SetValue(CaretBrushProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.TextAlignment TextAlignment { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.TextAlignment>(GetValue(TextAlignmentProperty)); } set { SetValue(TextAlignmentProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double LineHeight { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(LineHeightProperty)); } set { SetValue(LineHeightProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.LineStackingStrategy LineStackingStrategy { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.LineStackingStrategy>(GetValue(LineStackingStrategyProperty)); } set { SetValue(LineStackingStrategyProperty, value); } }
+    [global::WinePogue.Phone.Stub] public bool AcceptsReturn { get { return global::WinePogue.Phone.Properties.As<bool>(GetValue(AcceptsReturnProperty)); } set { SetValue(AcceptsReturnProperty, value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler SelectionChanged { add { global::WinePogue.Phone.Events.Add(this, "SelectionChanged", value); } remove { global::WinePogue.Phone.Events.Remove(this, "SelectionChanged", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.Controls.ContentChangedEventHandler ContentChanged { add { global::WinePogue.Phone.Events.Add(this, "ContentChanged", value); } remove { global::WinePogue.Phone.Events.Remove(this, "ContentChanged", value); } }
     [global::WinePogue.Phone.Stub] public global::System.Windows.Documents.TextPointer GetPositionFromPoint(global::System.Windows.Point point) { global::WinePogue.Phone.Stub.Missing("RichTextBox.GetPositionFromPoint"); return default; }
     [global::WinePogue.Phone.Stub] protected override void OnMouseMove(global::System.Windows.Input.MouseEventArgs e) { global::WinePogue.Phone.Stub.Missing("RichTextBox.OnMouseMove"); }
     [global::WinePogue.Phone.Stub] protected override void OnMouseEnter(global::System.Windows.Input.MouseEventArgs e) { global::WinePogue.Phone.Stub.Missing("RichTextBox.OnMouseEnter"); }
@@ -2228,19 +2095,16 @@ public partial class RichTextBox : global::System.Windows.Controls.Control {
 }
 namespace System.Windows.Controls {
 public sealed partial class RowDefinition : global::System.Windows.DependencyObject {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty HeightProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty MaxHeightProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty MinHeightProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.GridLength Height { get { global::WinePogue.Phone.Stub.Missing("RowDefinition.Height"); return default; } set { global::WinePogue.Phone.Stub.Missing("RowDefinition.Height"); } }
-    [global::WinePogue.Phone.Stub] public double MaxHeight { get { global::WinePogue.Phone.Stub.Missing("RowDefinition.MaxHeight"); return default; } set { global::WinePogue.Phone.Stub.Missing("RowDefinition.MaxHeight"); } }
-    [global::WinePogue.Phone.Stub] public double MinHeight { get { global::WinePogue.Phone.Stub.Missing("RowDefinition.MinHeight"); return default; } set { global::WinePogue.Phone.Stub.Missing("RowDefinition.MinHeight"); } }
-    [global::WinePogue.Phone.Stub] public double ActualHeight { get { global::WinePogue.Phone.Stub.Missing("RowDefinition.ActualHeight"); return default; } }
-    [global::WinePogue.Phone.Stub] public RowDefinition() { global::WinePogue.Phone.Stub.Missing("RowDefinition..ctor"); }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty HeightProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.RowDefinition), "Height", typeof(global::System.Windows.GridLength), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty MaxHeightProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.RowDefinition), "MaxHeight", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty MinHeightProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.RowDefinition), "MinHeight", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.GridLength Height { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.GridLength>(GetValue(HeightProperty)); } set { SetValue(HeightProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double MaxHeight { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(MaxHeightProperty)); } set { SetValue(MaxHeightProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double MinHeight { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(MinHeightProperty)); } set { SetValue(MinHeightProperty, value); } }
 }
 }
 namespace System.Windows.Controls {
 public sealed partial class RowDefinitionCollection : global::System.Windows.PresentationFrameworkCollection<global::System.Windows.Controls.RowDefinition> {
-    [global::WinePogue.Phone.Stub] internal RowDefinitionCollection() { }
 }
 }
 namespace System.Windows.Controls {
@@ -2297,38 +2161,38 @@ public sealed partial class ScrollContentPresenter : global::System.Windows.Cont
 }
 namespace System.Windows.Controls {
 public sealed partial class ScrollViewer : global::System.Windows.Controls.ContentControl {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ManipulationModeProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty HorizontalScrollBarVisibilityProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty VerticalScrollBarVisibilityProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty HorizontalOffsetProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ViewportWidthProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ScrollableWidthProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ComputedHorizontalScrollBarVisibilityProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty VerticalOffsetProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ViewportHeightProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ScrollableHeightProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ComputedVerticalScrollBarVisibilityProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ExtentHeightProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ExtentWidthProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Controls.ManipulationMode ManipulationMode { get { global::WinePogue.Phone.Stub.Missing("ScrollViewer.ManipulationMode"); return default; } set { global::WinePogue.Phone.Stub.Missing("ScrollViewer.ManipulationMode"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Controls.ScrollBarVisibility HorizontalScrollBarVisibility { get { global::WinePogue.Phone.Stub.Missing("ScrollViewer.HorizontalScrollBarVisibility"); return default; } set { global::WinePogue.Phone.Stub.Missing("ScrollViewer.HorizontalScrollBarVisibility"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Controls.ScrollBarVisibility VerticalScrollBarVisibility { get { global::WinePogue.Phone.Stub.Missing("ScrollViewer.VerticalScrollBarVisibility"); return default; } set { global::WinePogue.Phone.Stub.Missing("ScrollViewer.VerticalScrollBarVisibility"); } }
-    [global::WinePogue.Phone.Stub] public double HorizontalOffset { get { global::WinePogue.Phone.Stub.Missing("ScrollViewer.HorizontalOffset"); return default; } }
-    [global::WinePogue.Phone.Stub] public double ViewportWidth { get { global::WinePogue.Phone.Stub.Missing("ScrollViewer.ViewportWidth"); return default; } }
-    [global::WinePogue.Phone.Stub] public double ScrollableWidth { get { global::WinePogue.Phone.Stub.Missing("ScrollViewer.ScrollableWidth"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Visibility ComputedHorizontalScrollBarVisibility { get { global::WinePogue.Phone.Stub.Missing("ScrollViewer.ComputedHorizontalScrollBarVisibility"); return default; } }
-    [global::WinePogue.Phone.Stub] public double VerticalOffset { get { global::WinePogue.Phone.Stub.Missing("ScrollViewer.VerticalOffset"); return default; } }
-    [global::WinePogue.Phone.Stub] public double ViewportHeight { get { global::WinePogue.Phone.Stub.Missing("ScrollViewer.ViewportHeight"); return default; } }
-    [global::WinePogue.Phone.Stub] public double ScrollableHeight { get { global::WinePogue.Phone.Stub.Missing("ScrollViewer.ScrollableHeight"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Visibility ComputedVerticalScrollBarVisibility { get { global::WinePogue.Phone.Stub.Missing("ScrollViewer.ComputedVerticalScrollBarVisibility"); return default; } }
-    [global::WinePogue.Phone.Stub] public double ExtentHeight { get { global::WinePogue.Phone.Stub.Missing("ScrollViewer.ExtentHeight"); return default; } }
-    [global::WinePogue.Phone.Stub] public double ExtentWidth { get { global::WinePogue.Phone.Stub.Missing("ScrollViewer.ExtentWidth"); return default; } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.Controls.ManipulationMode GetManipulationMode(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("ScrollViewer.GetManipulationMode"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetManipulationMode(global::System.Windows.DependencyObject element, global::System.Windows.Controls.ManipulationMode manipulationMode) { global::WinePogue.Phone.Stub.Missing("ScrollViewer.SetManipulationMode"); }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.Controls.ScrollBarVisibility GetHorizontalScrollBarVisibility(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("ScrollViewer.GetHorizontalScrollBarVisibility"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetHorizontalScrollBarVisibility(global::System.Windows.DependencyObject element, global::System.Windows.Controls.ScrollBarVisibility horizontalScrollBarVisibility) { global::WinePogue.Phone.Stub.Missing("ScrollViewer.SetHorizontalScrollBarVisibility"); }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.Controls.ScrollBarVisibility GetVerticalScrollBarVisibility(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("ScrollViewer.GetVerticalScrollBarVisibility"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetVerticalScrollBarVisibility(global::System.Windows.DependencyObject element, global::System.Windows.Controls.ScrollBarVisibility verticalScrollBarVisibility) { global::WinePogue.Phone.Stub.Missing("ScrollViewer.SetVerticalScrollBarVisibility"); }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ManipulationModeProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.ScrollViewer), "ManipulationMode", typeof(global::System.Windows.Controls.ManipulationMode), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty HorizontalScrollBarVisibilityProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.ScrollViewer), "HorizontalScrollBarVisibility", typeof(global::System.Windows.Controls.ScrollBarVisibility), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty VerticalScrollBarVisibilityProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.ScrollViewer), "VerticalScrollBarVisibility", typeof(global::System.Windows.Controls.ScrollBarVisibility), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty HorizontalOffsetProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.ScrollViewer), "HorizontalOffset", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ViewportWidthProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.ScrollViewer), "ViewportWidth", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ScrollableWidthProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.ScrollViewer), "ScrollableWidth", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ComputedHorizontalScrollBarVisibilityProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.ScrollViewer), "ComputedHorizontalScrollBarVisibility", typeof(global::System.Windows.Visibility), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty VerticalOffsetProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.ScrollViewer), "VerticalOffset", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ViewportHeightProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.ScrollViewer), "ViewportHeight", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ScrollableHeightProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.ScrollViewer), "ScrollableHeight", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ComputedVerticalScrollBarVisibilityProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.ScrollViewer), "ComputedVerticalScrollBarVisibility", typeof(global::System.Windows.Visibility), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ExtentHeightProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.ScrollViewer), "ExtentHeight", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ExtentWidthProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.ScrollViewer), "ExtentWidth", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Controls.ManipulationMode ManipulationMode { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Controls.ManipulationMode>(GetValue(ManipulationModeProperty)); } set { SetValue(ManipulationModeProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Controls.ScrollBarVisibility HorizontalScrollBarVisibility { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Controls.ScrollBarVisibility>(GetValue(HorizontalScrollBarVisibilityProperty)); } set { SetValue(HorizontalScrollBarVisibilityProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Controls.ScrollBarVisibility VerticalScrollBarVisibility { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Controls.ScrollBarVisibility>(GetValue(VerticalScrollBarVisibilityProperty)); } set { SetValue(VerticalScrollBarVisibilityProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double HorizontalOffset { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(HorizontalOffsetProperty)); } }
+    [global::WinePogue.Phone.Stub] public double ViewportWidth { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(ViewportWidthProperty)); } }
+    [global::WinePogue.Phone.Stub] public double ScrollableWidth { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(ScrollableWidthProperty)); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Visibility ComputedHorizontalScrollBarVisibility { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Visibility>(GetValue(ComputedHorizontalScrollBarVisibilityProperty)); } }
+    [global::WinePogue.Phone.Stub] public double VerticalOffset { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(VerticalOffsetProperty)); } }
+    [global::WinePogue.Phone.Stub] public double ViewportHeight { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(ViewportHeightProperty)); } }
+    [global::WinePogue.Phone.Stub] public double ScrollableHeight { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(ScrollableHeightProperty)); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Visibility ComputedVerticalScrollBarVisibility { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Visibility>(GetValue(ComputedVerticalScrollBarVisibilityProperty)); } }
+    [global::WinePogue.Phone.Stub] public double ExtentHeight { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(ExtentHeightProperty)); } }
+    [global::WinePogue.Phone.Stub] public double ExtentWidth { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(ExtentWidthProperty)); } }
+    [global::WinePogue.Phone.Stub] public static global::System.Windows.Controls.ManipulationMode GetManipulationMode(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<global::System.Windows.Controls.ManipulationMode>(element.GetValue(ManipulationModeProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetManipulationMode(global::System.Windows.DependencyObject element, global::System.Windows.Controls.ManipulationMode manipulationMode) { element.SetValue(ManipulationModeProperty, manipulationMode); }
+    [global::WinePogue.Phone.Stub] public static global::System.Windows.Controls.ScrollBarVisibility GetHorizontalScrollBarVisibility(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<global::System.Windows.Controls.ScrollBarVisibility>(element.GetValue(HorizontalScrollBarVisibilityProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetHorizontalScrollBarVisibility(global::System.Windows.DependencyObject element, global::System.Windows.Controls.ScrollBarVisibility horizontalScrollBarVisibility) { element.SetValue(HorizontalScrollBarVisibilityProperty, horizontalScrollBarVisibility); }
+    [global::WinePogue.Phone.Stub] public static global::System.Windows.Controls.ScrollBarVisibility GetVerticalScrollBarVisibility(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<global::System.Windows.Controls.ScrollBarVisibility>(element.GetValue(VerticalScrollBarVisibilityProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetVerticalScrollBarVisibility(global::System.Windows.DependencyObject element, global::System.Windows.Controls.ScrollBarVisibility verticalScrollBarVisibility) { element.SetValue(VerticalScrollBarVisibilityProperty, verticalScrollBarVisibility); }
     [global::WinePogue.Phone.Stub] public ScrollViewer() { global::WinePogue.Phone.Stub.Missing("ScrollViewer..ctor"); }
     [global::WinePogue.Phone.Stub] public override void OnApplyTemplate() { global::WinePogue.Phone.Stub.Missing("ScrollViewer.OnApplyTemplate"); }
     [global::WinePogue.Phone.Stub] protected override global::System.Windows.Automation.Peers.AutomationPeer OnCreateAutomationPeer() { global::WinePogue.Phone.Stub.Missing("ScrollViewer.OnCreateAutomationPeer"); return default; }
@@ -2364,12 +2228,12 @@ public enum SelectionMode : int {
 }
 namespace System.Windows.Controls {
 public partial class Slider : global::System.Windows.Controls.Primitives.RangeBase {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty OrientationProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsFocusedProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsDirectionReversedProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Controls.Orientation Orientation { get { global::WinePogue.Phone.Stub.Missing("Slider.Orientation"); return default; } set { global::WinePogue.Phone.Stub.Missing("Slider.Orientation"); } }
-    [global::WinePogue.Phone.Stub] public bool IsFocused { get { global::WinePogue.Phone.Stub.Missing("Slider.IsFocused"); return default; } }
-    [global::WinePogue.Phone.Stub] public bool IsDirectionReversed { get { global::WinePogue.Phone.Stub.Missing("Slider.IsDirectionReversed"); return default; } set { global::WinePogue.Phone.Stub.Missing("Slider.IsDirectionReversed"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty OrientationProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Slider), "Orientation", typeof(global::System.Windows.Controls.Orientation), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsFocusedProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Slider), "IsFocused", typeof(bool), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsDirectionReversedProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Slider), "IsDirectionReversed", typeof(bool), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Controls.Orientation Orientation { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Controls.Orientation>(GetValue(OrientationProperty)); } set { SetValue(OrientationProperty, value); } }
+    [global::WinePogue.Phone.Stub] public bool IsFocused { get { return global::WinePogue.Phone.Properties.As<bool>(GetValue(IsFocusedProperty)); } }
+    [global::WinePogue.Phone.Stub] public bool IsDirectionReversed { get { return global::WinePogue.Phone.Properties.As<bool>(GetValue(IsDirectionReversedProperty)); } set { SetValue(IsDirectionReversedProperty, value); } }
     [global::WinePogue.Phone.Stub] public Slider() { global::WinePogue.Phone.Stub.Missing("Slider..ctor"); }
     [global::WinePogue.Phone.Stub] public override void OnApplyTemplate() { global::WinePogue.Phone.Stub.Missing("Slider.OnApplyTemplate"); }
     [global::WinePogue.Phone.Stub] protected override void OnValueChanged(double oldValue, double newValue) { global::WinePogue.Phone.Stub.Missing("Slider.OnValueChanged"); }
@@ -2387,11 +2251,8 @@ public partial class Slider : global::System.Windows.Controls.Primitives.RangeBa
 }
 namespace System.Windows.Controls {
 public partial class StackPanel : global::System.Windows.Controls.Panel {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty OrientationProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Controls.Orientation Orientation { get { global::WinePogue.Phone.Stub.Missing("StackPanel.Orientation"); return default; } set { global::WinePogue.Phone.Stub.Missing("StackPanel.Orientation"); } }
-    [global::WinePogue.Phone.Stub] public StackPanel() { global::WinePogue.Phone.Stub.Missing("StackPanel..ctor"); }
-    [global::WinePogue.Phone.Stub] protected sealed override global::System.Windows.Size MeasureOverride(global::System.Windows.Size constraint) { global::WinePogue.Phone.Stub.Missing("StackPanel.MeasureOverride"); return default; }
-    [global::WinePogue.Phone.Stub] protected sealed override global::System.Windows.Size ArrangeOverride(global::System.Windows.Size arrangeSize) { global::WinePogue.Phone.Stub.Missing("StackPanel.ArrangeOverride"); return default; }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty OrientationProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.StackPanel), "Orientation", typeof(global::System.Windows.Controls.Orientation), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Controls.Orientation Orientation { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Controls.Orientation>(GetValue(OrientationProperty)); } set { SetValue(OrientationProperty, value); } }
 }
 }
 namespace System.Windows.Controls {
@@ -2404,102 +2265,74 @@ public enum StretchDirection : int {
 }
 namespace System.Windows.Controls {
 public sealed partial class TextBlock : global::System.Windows.FrameworkElement {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontSizeProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontFamilyProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontWeightProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontStyleProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontStretchProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CharacterSpacingProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ForegroundProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TextDecorationsProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TextWrappingProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TextTrimmingProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TextAlignmentProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TextProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PaddingProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty LineHeightProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty LineStackingStrategyProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.TextDecorationCollection TextDecorations { get { global::WinePogue.Phone.Stub.Missing("TextBlock.TextDecorations"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextBlock.TextDecorations"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Documents.InlineCollection Inlines { get { global::WinePogue.Phone.Stub.Missing("TextBlock.Inlines"); return default; } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontSizeProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.TextBlock), "FontSize", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontFamilyProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.TextBlock), "FontFamily", typeof(global::System.Windows.Media.FontFamily), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontWeightProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.TextBlock), "FontWeight", typeof(global::System.Windows.FontWeight), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontStyleProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.TextBlock), "FontStyle", typeof(global::System.Windows.FontStyle), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontStretchProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.TextBlock), "FontStretch", typeof(global::System.Windows.FontStretch), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CharacterSpacingProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.TextBlock), "CharacterSpacing", typeof(int), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ForegroundProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.TextBlock), "Foreground", typeof(global::System.Windows.Media.Brush), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TextDecorationsProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.TextBlock), "TextDecorations", typeof(global::System.Windows.TextDecorationCollection), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TextWrappingProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.TextBlock), "TextWrapping", typeof(global::System.Windows.TextWrapping), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TextTrimmingProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.TextBlock), "TextTrimming", typeof(global::System.Windows.TextTrimming), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TextAlignmentProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.TextBlock), "TextAlignment", typeof(global::System.Windows.TextAlignment), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TextProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.TextBlock), "Text", typeof(string), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PaddingProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.TextBlock), "Padding", typeof(global::System.Windows.Thickness), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty LineHeightProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.TextBlock), "LineHeight", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty LineStackingStrategyProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.TextBlock), "LineStackingStrategy", typeof(global::System.Windows.LineStackingStrategy), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.TextDecorationCollection TextDecorations { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.TextDecorationCollection>(GetValue(TextDecorationsProperty)); } set { SetValue(TextDecorationsProperty, value); } }
     [global::WinePogue.Phone.Stub] public global::System.Windows.Documents.FontSource FontSource { get { global::WinePogue.Phone.Stub.Missing("TextBlock.FontSource"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextBlock.FontSource"); } }
-    [global::WinePogue.Phone.Stub] public double BaselineOffset { get { global::WinePogue.Phone.Stub.Missing("TextBlock.BaselineOffset"); return default; } }
-    [global::WinePogue.Phone.Stub] public double FontSize { get { global::WinePogue.Phone.Stub.Missing("TextBlock.FontSize"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextBlock.FontSize"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.FontFamily FontFamily { get { global::WinePogue.Phone.Stub.Missing("TextBlock.FontFamily"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextBlock.FontFamily"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.FontWeight FontWeight { get { global::WinePogue.Phone.Stub.Missing("TextBlock.FontWeight"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextBlock.FontWeight"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.FontStyle FontStyle { get { global::WinePogue.Phone.Stub.Missing("TextBlock.FontStyle"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextBlock.FontStyle"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.FontStretch FontStretch { get { global::WinePogue.Phone.Stub.Missing("TextBlock.FontStretch"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextBlock.FontStretch"); } }
-    [global::WinePogue.Phone.Stub] public int CharacterSpacing { get { global::WinePogue.Phone.Stub.Missing("TextBlock.CharacterSpacing"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextBlock.CharacterSpacing"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Brush Foreground { get { global::WinePogue.Phone.Stub.Missing("TextBlock.Foreground"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextBlock.Foreground"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.TextWrapping TextWrapping { get { global::WinePogue.Phone.Stub.Missing("TextBlock.TextWrapping"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextBlock.TextWrapping"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.TextTrimming TextTrimming { get { global::WinePogue.Phone.Stub.Missing("TextBlock.TextTrimming"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextBlock.TextTrimming"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.TextAlignment TextAlignment { get { global::WinePogue.Phone.Stub.Missing("TextBlock.TextAlignment"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextBlock.TextAlignment"); } }
-    [global::WinePogue.Phone.Stub] public string Text { get { global::WinePogue.Phone.Stub.Missing("TextBlock.Text"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextBlock.Text"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Thickness Padding { get { global::WinePogue.Phone.Stub.Missing("TextBlock.Padding"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextBlock.Padding"); } }
-    [global::WinePogue.Phone.Stub] public double LineHeight { get { global::WinePogue.Phone.Stub.Missing("TextBlock.LineHeight"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextBlock.LineHeight"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.LineStackingStrategy LineStackingStrategy { get { global::WinePogue.Phone.Stub.Missing("TextBlock.LineStackingStrategy"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextBlock.LineStackingStrategy"); } }
-    [global::WinePogue.Phone.Stub] protected override global::System.Windows.Automation.Peers.AutomationPeer OnCreateAutomationPeer() { global::WinePogue.Phone.Stub.Missing("TextBlock.OnCreateAutomationPeer"); return default; }
-    [global::WinePogue.Phone.Stub] public TextBlock() { global::WinePogue.Phone.Stub.Missing("TextBlock..ctor"); }
+    [global::WinePogue.Phone.Stub] public double FontSize { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(FontSizeProperty)); } set { SetValue(FontSizeProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.FontFamily FontFamily { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.FontFamily>(GetValue(FontFamilyProperty)); } set { SetValue(FontFamilyProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.FontWeight FontWeight { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.FontWeight>(GetValue(FontWeightProperty)); } set { SetValue(FontWeightProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.FontStyle FontStyle { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.FontStyle>(GetValue(FontStyleProperty)); } set { SetValue(FontStyleProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.FontStretch FontStretch { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.FontStretch>(GetValue(FontStretchProperty)); } set { SetValue(FontStretchProperty, value); } }
+    [global::WinePogue.Phone.Stub] public int CharacterSpacing { get { return global::WinePogue.Phone.Properties.As<int>(GetValue(CharacterSpacingProperty)); } set { SetValue(CharacterSpacingProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Brush Foreground { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Brush>(GetValue(ForegroundProperty)); } set { SetValue(ForegroundProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.TextWrapping TextWrapping { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.TextWrapping>(GetValue(TextWrappingProperty)); } set { SetValue(TextWrappingProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.TextTrimming TextTrimming { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.TextTrimming>(GetValue(TextTrimmingProperty)); } set { SetValue(TextTrimmingProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.TextAlignment TextAlignment { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.TextAlignment>(GetValue(TextAlignmentProperty)); } set { SetValue(TextAlignmentProperty, value); } }
+    [global::WinePogue.Phone.Stub] public string Text { get { return global::WinePogue.Phone.Properties.As<string>(GetValue(TextProperty)); } set { SetValue(TextProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Thickness Padding { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Thickness>(GetValue(PaddingProperty)); } set { SetValue(PaddingProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double LineHeight { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(LineHeightProperty)); } set { SetValue(LineHeightProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.LineStackingStrategy LineStackingStrategy { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.LineStackingStrategy>(GetValue(LineStackingStrategyProperty)); } set { SetValue(LineStackingStrategyProperty, value); } }
 }
 }
 namespace System.Windows.Controls {
 public partial class TextBox : global::System.Windows.Controls.Control {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TextProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty MaxLengthProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsReadOnlyProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AcceptsReturnProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SelectionBackgroundProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SelectionForegroundProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TextAlignmentProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty LineHeightProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty LineStackingStrategyProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TextWrappingProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CaretBrushProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty InputScopeProperty;
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TextProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.TextBox), "Text", typeof(string), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty MaxLengthProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.TextBox), "MaxLength", typeof(int), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsReadOnlyProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.TextBox), "IsReadOnly", typeof(bool), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AcceptsReturnProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.TextBox), "AcceptsReturn", typeof(bool), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SelectionBackgroundProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.TextBox), "SelectionBackground", typeof(global::System.Windows.Media.Brush), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SelectionForegroundProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.TextBox), "SelectionForeground", typeof(global::System.Windows.Media.Brush), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TextAlignmentProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.TextBox), "TextAlignment", typeof(global::System.Windows.TextAlignment), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty LineHeightProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.TextBox), "LineHeight", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty LineStackingStrategyProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.TextBox), "LineStackingStrategy", typeof(global::System.Windows.LineStackingStrategy), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TextWrappingProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.TextBox), "TextWrapping", typeof(global::System.Windows.TextWrapping), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CaretBrushProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.TextBox), "CaretBrush", typeof(global::System.Windows.Media.Brush), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty InputScopeProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.TextBox), "InputScope", typeof(global::System.Windows.Input.InputScope), false);
     [global::WinePogue.Phone.Stub] public global::System.Windows.Documents.FontSource FontSource { get { global::WinePogue.Phone.Stub.Missing("TextBox.FontSource"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextBox.FontSource"); } }
-    [global::WinePogue.Phone.Stub] public string Text { get { global::WinePogue.Phone.Stub.Missing("TextBox.Text"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextBox.Text"); } }
-    [global::WinePogue.Phone.Stub] public string SelectedText { get { global::WinePogue.Phone.Stub.Missing("TextBox.SelectedText"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextBox.SelectedText"); } }
-    [global::WinePogue.Phone.Stub] public int SelectionLength { get { global::WinePogue.Phone.Stub.Missing("TextBox.SelectionLength"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextBox.SelectionLength"); } }
-    [global::WinePogue.Phone.Stub] public int SelectionStart { get { global::WinePogue.Phone.Stub.Missing("TextBox.SelectionStart"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextBox.SelectionStart"); } }
-    [global::WinePogue.Phone.Stub] public int MaxLength { get { global::WinePogue.Phone.Stub.Missing("TextBox.MaxLength"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextBox.MaxLength"); } }
+    [global::WinePogue.Phone.Stub] public string Text { get { return global::WinePogue.Phone.Properties.As<string>(GetValue(TextProperty)); } set { SetValue(TextProperty, value); } }
+    [global::WinePogue.Phone.Stub] public int MaxLength { get { return global::WinePogue.Phone.Properties.As<int>(GetValue(MaxLengthProperty)); } set { SetValue(MaxLengthProperty, value); } }
     [global::WinePogue.Phone.Stub] public global::System.Windows.Controls.ScrollBarVisibility HorizontalScrollBarVisibility { get { global::WinePogue.Phone.Stub.Missing("TextBox.HorizontalScrollBarVisibility"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextBox.HorizontalScrollBarVisibility"); } }
     [global::WinePogue.Phone.Stub] public global::System.Windows.Controls.ScrollBarVisibility VerticalScrollBarVisibility { get { global::WinePogue.Phone.Stub.Missing("TextBox.VerticalScrollBarVisibility"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextBox.VerticalScrollBarVisibility"); } }
-    [global::WinePogue.Phone.Stub] public double BaselineOffset { get { global::WinePogue.Phone.Stub.Missing("TextBox.BaselineOffset"); return default; } }
-    [global::WinePogue.Phone.Stub] public bool IsReadOnly { get { global::WinePogue.Phone.Stub.Missing("TextBox.IsReadOnly"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextBox.IsReadOnly"); } }
-    [global::WinePogue.Phone.Stub] public bool AcceptsReturn { get { global::WinePogue.Phone.Stub.Missing("TextBox.AcceptsReturn"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextBox.AcceptsReturn"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Brush SelectionBackground { get { global::WinePogue.Phone.Stub.Missing("TextBox.SelectionBackground"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextBox.SelectionBackground"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Brush SelectionForeground { get { global::WinePogue.Phone.Stub.Missing("TextBox.SelectionForeground"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextBox.SelectionForeground"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.TextAlignment TextAlignment { get { global::WinePogue.Phone.Stub.Missing("TextBox.TextAlignment"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextBox.TextAlignment"); } }
-    [global::WinePogue.Phone.Stub] public double LineHeight { get { global::WinePogue.Phone.Stub.Missing("TextBox.LineHeight"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextBox.LineHeight"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.LineStackingStrategy LineStackingStrategy { get { global::WinePogue.Phone.Stub.Missing("TextBox.LineStackingStrategy"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextBox.LineStackingStrategy"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.TextWrapping TextWrapping { get { global::WinePogue.Phone.Stub.Missing("TextBox.TextWrapping"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextBox.TextWrapping"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Brush CaretBrush { get { global::WinePogue.Phone.Stub.Missing("TextBox.CaretBrush"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextBox.CaretBrush"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Input.InputScope InputScope { get { global::WinePogue.Phone.Stub.Missing("TextBox.InputScope"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextBox.InputScope"); } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.Controls.TextChangedEventHandler TextChanged { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler SelectionChanged { add { } remove { } }
-    [global::WinePogue.Phone.Stub] protected override global::System.Windows.Automation.Peers.AutomationPeer OnCreateAutomationPeer() { global::WinePogue.Phone.Stub.Missing("TextBox.OnCreateAutomationPeer"); return default; }
-    [global::WinePogue.Phone.Stub] public void Select(int start, int length) { global::WinePogue.Phone.Stub.Missing("TextBox.Select"); }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Rect GetRectFromCharacterIndex(int charIndex) { global::WinePogue.Phone.Stub.Missing("TextBox.GetRectFromCharacterIndex"); return default; }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Rect GetRectFromCharacterIndex(int charIndex, bool trailingEdge) { global::WinePogue.Phone.Stub.Missing("TextBox.GetRectFromCharacterIndex"); return default; }
-    [global::WinePogue.Phone.Stub] protected override void OnMouseMove(global::System.Windows.Input.MouseEventArgs e) { global::WinePogue.Phone.Stub.Missing("TextBox.OnMouseMove"); }
-    [global::WinePogue.Phone.Stub] protected override void OnMouseEnter(global::System.Windows.Input.MouseEventArgs e) { global::WinePogue.Phone.Stub.Missing("TextBox.OnMouseEnter"); }
-    [global::WinePogue.Phone.Stub] protected override void OnMouseLeave(global::System.Windows.Input.MouseEventArgs e) { global::WinePogue.Phone.Stub.Missing("TextBox.OnMouseLeave"); }
-    [global::WinePogue.Phone.Stub] protected override void OnMouseLeftButtonDown(global::System.Windows.Input.MouseButtonEventArgs e) { global::WinePogue.Phone.Stub.Missing("TextBox.OnMouseLeftButtonDown"); }
-    [global::WinePogue.Phone.Stub] protected override void OnMouseLeftButtonUp(global::System.Windows.Input.MouseButtonEventArgs e) { global::WinePogue.Phone.Stub.Missing("TextBox.OnMouseLeftButtonUp"); }
-    [global::WinePogue.Phone.Stub] protected override void OnKeyUp(global::System.Windows.Input.KeyEventArgs e) { global::WinePogue.Phone.Stub.Missing("TextBox.OnKeyUp"); }
-    [global::WinePogue.Phone.Stub] protected override void OnKeyDown(global::System.Windows.Input.KeyEventArgs e) { global::WinePogue.Phone.Stub.Missing("TextBox.OnKeyDown"); }
-    [global::WinePogue.Phone.Stub] protected override void OnGotFocus(global::System.Windows.RoutedEventArgs e) { global::WinePogue.Phone.Stub.Missing("TextBox.OnGotFocus"); }
-    [global::WinePogue.Phone.Stub] protected override void OnLostFocus(global::System.Windows.RoutedEventArgs e) { global::WinePogue.Phone.Stub.Missing("TextBox.OnLostFocus"); }
-    [global::WinePogue.Phone.Stub] protected override void OnTextInputStart(global::System.Windows.Input.TextCompositionEventArgs e) { global::WinePogue.Phone.Stub.Missing("TextBox.OnTextInputStart"); }
-    [global::WinePogue.Phone.Stub] protected override void OnTextInputUpdate(global::System.Windows.Input.TextCompositionEventArgs e) { global::WinePogue.Phone.Stub.Missing("TextBox.OnTextInputUpdate"); }
-    [global::WinePogue.Phone.Stub] protected override void OnTextInput(global::System.Windows.Input.TextCompositionEventArgs e) { global::WinePogue.Phone.Stub.Missing("TextBox.OnTextInput"); }
-    [global::WinePogue.Phone.Stub] protected override void OnLostMouseCapture(global::System.Windows.Input.MouseEventArgs e) { global::WinePogue.Phone.Stub.Missing("TextBox.OnLostMouseCapture"); }
-    [global::WinePogue.Phone.Stub] public TextBox() { global::WinePogue.Phone.Stub.Missing("TextBox..ctor"); }
-    [global::WinePogue.Phone.Stub] public void SelectAll() { global::WinePogue.Phone.Stub.Missing("TextBox.SelectAll"); }
+    [global::WinePogue.Phone.Stub] public bool IsReadOnly { get { return global::WinePogue.Phone.Properties.As<bool>(GetValue(IsReadOnlyProperty)); } set { SetValue(IsReadOnlyProperty, value); } }
+    [global::WinePogue.Phone.Stub] public bool AcceptsReturn { get { return global::WinePogue.Phone.Properties.As<bool>(GetValue(AcceptsReturnProperty)); } set { SetValue(AcceptsReturnProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Brush SelectionBackground { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Brush>(GetValue(SelectionBackgroundProperty)); } set { SetValue(SelectionBackgroundProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Brush SelectionForeground { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Brush>(GetValue(SelectionForegroundProperty)); } set { SetValue(SelectionForegroundProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.TextAlignment TextAlignment { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.TextAlignment>(GetValue(TextAlignmentProperty)); } set { SetValue(TextAlignmentProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double LineHeight { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(LineHeightProperty)); } set { SetValue(LineHeightProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.LineStackingStrategy LineStackingStrategy { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.LineStackingStrategy>(GetValue(LineStackingStrategyProperty)); } set { SetValue(LineStackingStrategyProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.TextWrapping TextWrapping { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.TextWrapping>(GetValue(TextWrappingProperty)); } set { SetValue(TextWrappingProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Brush CaretBrush { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Brush>(GetValue(CaretBrushProperty)); } set { SetValue(CaretBrushProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Input.InputScope InputScope { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Input.InputScope>(GetValue(InputScopeProperty)); } set { SetValue(InputScopeProperty, value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.Controls.TextChangedEventHandler TextChanged { add { global::WinePogue.Phone.Events.Add(this, "TextChanged", value); } remove { global::WinePogue.Phone.Events.Remove(this, "TextChanged", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler SelectionChanged { add { global::WinePogue.Phone.Events.Add(this, "SelectionChanged", value); } remove { global::WinePogue.Phone.Events.Remove(this, "SelectionChanged", value); } }
 }
 }
 namespace System.Windows.Controls {
 public sealed partial class TextChangedEventArgs : global::System.Windows.RoutedEventArgs {
-    [global::WinePogue.Phone.Stub] internal TextChangedEventArgs() { }
 }
 }
 namespace System.Windows.Controls {
@@ -2507,18 +2340,18 @@ namespace System.Windows.Controls {
 }
 namespace System.Windows.Controls {
 public partial class ToolTip : global::System.Windows.Controls.ContentControl {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty HorizontalOffsetProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsOpenProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty VerticalOffsetProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PlacementProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PlacementTargetProperty;
-    [global::WinePogue.Phone.Stub] public double HorizontalOffset { get { global::WinePogue.Phone.Stub.Missing("ToolTip.HorizontalOffset"); return default; } set { global::WinePogue.Phone.Stub.Missing("ToolTip.HorizontalOffset"); } }
-    [global::WinePogue.Phone.Stub] public bool IsOpen { get { global::WinePogue.Phone.Stub.Missing("ToolTip.IsOpen"); return default; } set { global::WinePogue.Phone.Stub.Missing("ToolTip.IsOpen"); } }
-    [global::WinePogue.Phone.Stub] public double VerticalOffset { get { global::WinePogue.Phone.Stub.Missing("ToolTip.VerticalOffset"); return default; } set { global::WinePogue.Phone.Stub.Missing("ToolTip.VerticalOffset"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Controls.Primitives.PlacementMode Placement { get { global::WinePogue.Phone.Stub.Missing("ToolTip.Placement"); return default; } set { global::WinePogue.Phone.Stub.Missing("ToolTip.Placement"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.UIElement PlacementTarget { get { global::WinePogue.Phone.Stub.Missing("ToolTip.PlacementTarget"); return default; } set { global::WinePogue.Phone.Stub.Missing("ToolTip.PlacementTarget"); } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler Closed { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler Opened { add { } remove { } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty HorizontalOffsetProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.ToolTip), "HorizontalOffset", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsOpenProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.ToolTip), "IsOpen", typeof(bool), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty VerticalOffsetProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.ToolTip), "VerticalOffset", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PlacementProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.ToolTip), "Placement", typeof(global::System.Windows.Controls.Primitives.PlacementMode), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PlacementTargetProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.ToolTip), "PlacementTarget", typeof(global::System.Windows.UIElement), false);
+    [global::WinePogue.Phone.Stub] public double HorizontalOffset { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(HorizontalOffsetProperty)); } set { SetValue(HorizontalOffsetProperty, value); } }
+    [global::WinePogue.Phone.Stub] public bool IsOpen { get { return global::WinePogue.Phone.Properties.As<bool>(GetValue(IsOpenProperty)); } set { SetValue(IsOpenProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double VerticalOffset { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(VerticalOffsetProperty)); } set { SetValue(VerticalOffsetProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Controls.Primitives.PlacementMode Placement { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Controls.Primitives.PlacementMode>(GetValue(PlacementProperty)); } set { SetValue(PlacementProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.UIElement PlacementTarget { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.UIElement>(GetValue(PlacementTargetProperty)); } set { SetValue(PlacementTargetProperty, value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler Closed { add { global::WinePogue.Phone.Events.Add(this, "Closed", value); } remove { global::WinePogue.Phone.Events.Remove(this, "Closed", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler Opened { add { global::WinePogue.Phone.Events.Add(this, "Opened", value); } remove { global::WinePogue.Phone.Events.Remove(this, "Opened", value); } }
     [global::WinePogue.Phone.Stub] public ToolTip() { global::WinePogue.Phone.Stub.Missing("ToolTip..ctor"); }
     [global::WinePogue.Phone.Stub] public override void OnApplyTemplate() { global::WinePogue.Phone.Stub.Missing("ToolTip.OnApplyTemplate"); }
     [global::WinePogue.Phone.Stub] protected override global::System.Windows.Automation.Peers.AutomationPeer OnCreateAutomationPeer() { global::WinePogue.Phone.Stub.Missing("ToolTip.OnCreateAutomationPeer"); return default; }
@@ -2526,15 +2359,15 @@ public partial class ToolTip : global::System.Windows.Controls.ContentControl {
 }
 namespace System.Windows.Controls {
 public static partial class ToolTipService {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ToolTipProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PlacementTargetProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PlacementProperty;
-    [global::WinePogue.Phone.Stub] public static object GetToolTip(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("ToolTipService.GetToolTip"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetToolTip(global::System.Windows.DependencyObject element, object @value) { global::WinePogue.Phone.Stub.Missing("ToolTipService.SetToolTip"); }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.UIElement GetPlacementTarget(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("ToolTipService.GetPlacementTarget"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetPlacementTarget(global::System.Windows.DependencyObject element, global::System.Windows.UIElement @value) { global::WinePogue.Phone.Stub.Missing("ToolTipService.SetPlacementTarget"); }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.Controls.Primitives.PlacementMode GetPlacement(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("ToolTipService.GetPlacement"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetPlacement(global::System.Windows.DependencyObject element, global::System.Windows.Controls.Primitives.PlacementMode @value) { global::WinePogue.Phone.Stub.Missing("ToolTipService.SetPlacement"); }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ToolTipProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.ToolTipService), "ToolTip", typeof(object), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PlacementTargetProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.ToolTipService), "PlacementTarget", typeof(global::System.Windows.UIElement), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PlacementProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.ToolTipService), "Placement", typeof(global::System.Windows.Controls.Primitives.PlacementMode), true);
+    [global::WinePogue.Phone.Stub] public static object GetToolTip(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<object>(element.GetValue(ToolTipProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetToolTip(global::System.Windows.DependencyObject element, object @value) { element.SetValue(ToolTipProperty, @value); }
+    [global::WinePogue.Phone.Stub] public static global::System.Windows.UIElement GetPlacementTarget(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<global::System.Windows.UIElement>(element.GetValue(PlacementTargetProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetPlacementTarget(global::System.Windows.DependencyObject element, global::System.Windows.UIElement @value) { element.SetValue(PlacementTargetProperty, @value); }
+    [global::WinePogue.Phone.Stub] public static global::System.Windows.Controls.Primitives.PlacementMode GetPlacement(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<global::System.Windows.Controls.Primitives.PlacementMode>(element.GetValue(PlacementProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetPlacement(global::System.Windows.DependencyObject element, global::System.Windows.Controls.Primitives.PlacementMode @value) { element.SetValue(PlacementProperty, @value); }
 }
 }
 namespace System.Windows.Controls {
@@ -2544,17 +2377,16 @@ public sealed partial class UIElementCollection : global::System.Windows.Present
 }
 namespace System.Windows.Controls {
 public partial class UserControl : global::System.Windows.Controls.Control {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ContentProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.UIElement Content { get { global::WinePogue.Phone.Stub.Missing("UserControl.Content"); return default; } set { global::WinePogue.Phone.Stub.Missing("UserControl.Content"); } }
-    [global::WinePogue.Phone.Stub] public UserControl() { global::WinePogue.Phone.Stub.Missing("UserControl..ctor"); }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ContentProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.UserControl), "Content", typeof(global::System.Windows.UIElement), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.UIElement Content { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.UIElement>(GetValue(ContentProperty)); } set { SetValue(ContentProperty, value); } }
 }
 }
 namespace System.Windows.Controls {
 public static partial class Validation {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ErrorsProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty HasErrorProperty;
-    [global::WinePogue.Phone.Stub] public static global::System.Collections.ObjectModel.ReadOnlyObservableCollection<global::System.Windows.Controls.ValidationError> GetErrors(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Validation.GetErrors"); return default; }
-    [global::WinePogue.Phone.Stub] public static bool GetHasError(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Validation.GetHasError"); return default; }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ErrorsProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Validation), "Errors", typeof(global::System.Collections.ObjectModel.ReadOnlyObservableCollection<global::System.Windows.Controls.ValidationError>), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty HasErrorProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Validation), "HasError", typeof(bool), true);
+    [global::WinePogue.Phone.Stub] public static global::System.Collections.ObjectModel.ReadOnlyObservableCollection<global::System.Windows.Controls.ValidationError> GetErrors(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<global::System.Collections.ObjectModel.ReadOnlyObservableCollection<global::System.Windows.Controls.ValidationError>>(element.GetValue(ErrorsProperty)); }
+    [global::WinePogue.Phone.Stub] public static bool GetHasError(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<bool>(element.GetValue(HasErrorProperty)); }
 }
 }
 namespace System.Windows.Controls {
@@ -2581,11 +2413,11 @@ public partial class ValidationErrorEventArgs : global::System.Windows.RoutedEve
 }
 namespace System.Windows.Controls {
 public sealed partial class Viewbox : global::System.Windows.FrameworkElement {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StretchProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StretchDirectionProperty;
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StretchProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Viewbox), "Stretch", typeof(global::System.Windows.Media.Stretch), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StretchDirectionProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.Viewbox), "StretchDirection", typeof(global::System.Windows.Controls.StretchDirection), false);
     [global::WinePogue.Phone.Stub] public global::System.Windows.UIElement Child { get { global::WinePogue.Phone.Stub.Missing("Viewbox.Child"); return default; } set { global::WinePogue.Phone.Stub.Missing("Viewbox.Child"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Stretch Stretch { get { global::WinePogue.Phone.Stub.Missing("Viewbox.Stretch"); return default; } set { global::WinePogue.Phone.Stub.Missing("Viewbox.Stretch"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Controls.StretchDirection StretchDirection { get { global::WinePogue.Phone.Stub.Missing("Viewbox.StretchDirection"); return default; } set { global::WinePogue.Phone.Stub.Missing("Viewbox.StretchDirection"); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Stretch Stretch { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Stretch>(GetValue(StretchProperty)); } set { SetValue(StretchProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Controls.StretchDirection StretchDirection { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Controls.StretchDirection>(GetValue(StretchDirectionProperty)); } set { SetValue(StretchDirectionProperty, value); } }
     [global::WinePogue.Phone.Stub] public Viewbox() { global::WinePogue.Phone.Stub.Missing("Viewbox..ctor"); }
 }
 }
@@ -2610,10 +2442,10 @@ public abstract partial class VirtualizingPanel : global::System.Windows.Control
 }
 namespace System.Windows.Controls {
 public partial class VirtualizingStackPanel : global::System.Windows.Controls.VirtualizingPanel, global::System.Windows.Controls.Primitives.IScrollInfo {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty OrientationProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsVirtualizingProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty VirtualizationModeProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Controls.Orientation Orientation { get { global::WinePogue.Phone.Stub.Missing("VirtualizingStackPanel.Orientation"); return default; } set { global::WinePogue.Phone.Stub.Missing("VirtualizingStackPanel.Orientation"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty OrientationProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.VirtualizingStackPanel), "Orientation", typeof(global::System.Windows.Controls.Orientation), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsVirtualizingProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.VirtualizingStackPanel), "IsVirtualizing", typeof(bool), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty VirtualizationModeProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.VirtualizingStackPanel), "VirtualizationMode", typeof(global::System.Windows.Controls.VirtualizationMode), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Controls.Orientation Orientation { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Controls.Orientation>(GetValue(OrientationProperty)); } set { SetValue(OrientationProperty, value); } }
     [global::WinePogue.Phone.Stub] public bool CanHorizontallyScroll { get { global::WinePogue.Phone.Stub.Missing("VirtualizingStackPanel.CanHorizontallyScroll"); return default; } set { global::WinePogue.Phone.Stub.Missing("VirtualizingStackPanel.CanHorizontallyScroll"); } }
     [global::WinePogue.Phone.Stub] public bool CanVerticallyScroll { get { global::WinePogue.Phone.Stub.Missing("VirtualizingStackPanel.CanVerticallyScroll"); return default; } set { global::WinePogue.Phone.Stub.Missing("VirtualizingStackPanel.CanVerticallyScroll"); } }
     [global::WinePogue.Phone.Stub] public double ExtentWidth { get { global::WinePogue.Phone.Stub.Missing("VirtualizingStackPanel.ExtentWidth"); return default; } }
@@ -2623,7 +2455,7 @@ public partial class VirtualizingStackPanel : global::System.Windows.Controls.Vi
     [global::WinePogue.Phone.Stub] public double HorizontalOffset { get { global::WinePogue.Phone.Stub.Missing("VirtualizingStackPanel.HorizontalOffset"); return default; } }
     [global::WinePogue.Phone.Stub] public double VerticalOffset { get { global::WinePogue.Phone.Stub.Missing("VirtualizingStackPanel.VerticalOffset"); return default; } }
     [global::WinePogue.Phone.Stub] public global::System.Windows.Controls.ScrollViewer ScrollOwner { get { global::WinePogue.Phone.Stub.Missing("VirtualizingStackPanel.ScrollOwner"); return default; } set { global::WinePogue.Phone.Stub.Missing("VirtualizingStackPanel.ScrollOwner"); } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.Controls.CleanUpVirtualizedItemEventHandler CleanUpVirtualizedItemEvent { add { } remove { } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.Controls.CleanUpVirtualizedItemEventHandler CleanUpVirtualizedItemEvent { add { global::WinePogue.Phone.Events.Add(this, "CleanUpVirtualizedItemEvent", value); } remove { global::WinePogue.Phone.Events.Remove(this, "CleanUpVirtualizedItemEvent", value); } }
     [global::WinePogue.Phone.Stub] public VirtualizingStackPanel() { global::WinePogue.Phone.Stub.Missing("VirtualizingStackPanel..ctor"); }
     [global::WinePogue.Phone.Stub] public virtual void LineUp() { global::WinePogue.Phone.Stub.Missing("VirtualizingStackPanel.LineUp"); }
     [global::WinePogue.Phone.Stub] public virtual void LineDown() { global::WinePogue.Phone.Stub.Missing("VirtualizingStackPanel.LineDown"); }
@@ -2640,9 +2472,9 @@ public partial class VirtualizingStackPanel : global::System.Windows.Controls.Vi
     [global::WinePogue.Phone.Stub] public void SetHorizontalOffset(double offset) { global::WinePogue.Phone.Stub.Missing("VirtualizingStackPanel.SetHorizontalOffset"); }
     [global::WinePogue.Phone.Stub] public void SetVerticalOffset(double offset) { global::WinePogue.Phone.Stub.Missing("VirtualizingStackPanel.SetVerticalOffset"); }
     [global::WinePogue.Phone.Stub] public global::System.Windows.Rect MakeVisible(global::System.Windows.UIElement visual, global::System.Windows.Rect rectangle) { global::WinePogue.Phone.Stub.Missing("VirtualizingStackPanel.MakeVisible"); return default; }
-    [global::WinePogue.Phone.Stub] public static bool GetIsVirtualizing(global::System.Windows.DependencyObject o) { global::WinePogue.Phone.Stub.Missing("VirtualizingStackPanel.GetIsVirtualizing"); return default; }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.Controls.VirtualizationMode GetVirtualizationMode(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("VirtualizingStackPanel.GetVirtualizationMode"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetVirtualizationMode(global::System.Windows.DependencyObject element, global::System.Windows.Controls.VirtualizationMode @value) { global::WinePogue.Phone.Stub.Missing("VirtualizingStackPanel.SetVirtualizationMode"); }
+    [global::WinePogue.Phone.Stub] public static bool GetIsVirtualizing(global::System.Windows.DependencyObject o) { return global::WinePogue.Phone.Properties.As<bool>(o.GetValue(IsVirtualizingProperty)); }
+    [global::WinePogue.Phone.Stub] public static global::System.Windows.Controls.VirtualizationMode GetVirtualizationMode(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<global::System.Windows.Controls.VirtualizationMode>(element.GetValue(VirtualizationModeProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetVirtualizationMode(global::System.Windows.DependencyObject element, global::System.Windows.Controls.VirtualizationMode @value) { element.SetValue(VirtualizationModeProperty, @value); }
     [global::WinePogue.Phone.Stub] protected virtual void OnCleanUpVirtualizedItem(global::System.Windows.Controls.CleanUpVirtualizedItemEventArgs e) { global::WinePogue.Phone.Stub.Missing("VirtualizingStackPanel.OnCleanUpVirtualizedItem"); }
     [global::WinePogue.Phone.Stub] protected override global::System.Windows.Size MeasureOverride(global::System.Windows.Size constraint) { global::WinePogue.Phone.Stub.Missing("VirtualizingStackPanel.MeasureOverride"); return default; }
     [global::WinePogue.Phone.Stub] protected override global::System.Windows.Size ArrangeOverride(global::System.Windows.Size arrangeSize) { global::WinePogue.Phone.Stub.Missing("VirtualizingStackPanel.ArrangeOverride"); return default; }
@@ -2653,8 +2485,8 @@ public partial class VirtualizingStackPanel : global::System.Windows.Controls.Vi
 namespace System.Windows.Controls {
 public sealed partial class WebBrowser : global::System.Windows.FrameworkElement {
     [global::WinePogue.Phone.Stub] public global::System.Uri Source { get { global::WinePogue.Phone.Stub.Missing("WebBrowser.Source"); return default; } set { global::WinePogue.Phone.Stub.Missing("WebBrowser.Source"); } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.Controls.NotifyEventArgs> ScriptNotify { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.Navigation.LoadCompletedEventHandler LoadCompleted { add { } remove { } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.Controls.NotifyEventArgs> ScriptNotify { add { global::WinePogue.Phone.Events.Add(this, "ScriptNotify", value); } remove { global::WinePogue.Phone.Events.Remove(this, "ScriptNotify", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.Navigation.LoadCompletedEventHandler LoadCompleted { add { global::WinePogue.Phone.Events.Add(this, "LoadCompleted", value); } remove { global::WinePogue.Phone.Events.Remove(this, "LoadCompleted", value); } }
     [global::WinePogue.Phone.Stub] public object InvokeScript(string scriptName) { global::WinePogue.Phone.Stub.Missing("WebBrowser.InvokeScript"); return default; }
     [global::WinePogue.Phone.Stub] public object InvokeScript(string scriptName, params string[] args) { global::WinePogue.Phone.Stub.Missing("WebBrowser.InvokeScript"); return default; }
     [global::WinePogue.Phone.Stub] public void Navigate(global::System.Uri source) { global::WinePogue.Phone.Stub.Missing("WebBrowser.Navigate"); }
@@ -2665,8 +2497,8 @@ public sealed partial class WebBrowser : global::System.Windows.FrameworkElement
 }
 namespace System.Windows.Controls {
 public sealed partial class WebBrowserBrush : global::System.Windows.Media.TileBrush {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SourceNameProperty;
-    [global::WinePogue.Phone.Stub] public string SourceName { get { global::WinePogue.Phone.Stub.Missing("WebBrowserBrush.SourceName"); return default; } set { global::WinePogue.Phone.Stub.Missing("WebBrowserBrush.SourceName"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SourceNameProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Controls.WebBrowserBrush), "SourceName", typeof(string), false);
+    [global::WinePogue.Phone.Stub] public string SourceName { get { return global::WinePogue.Phone.Properties.As<string>(GetValue(SourceNameProperty)); } set { SetValue(SourceNameProperty, value); } }
     [global::WinePogue.Phone.Stub] public WebBrowserBrush() { global::WinePogue.Phone.Stub.Missing("WebBrowserBrush..ctor"); }
     [global::WinePogue.Phone.Stub] public void Redraw() { global::WinePogue.Phone.Stub.Missing("WebBrowserBrush.Redraw"); }
     [global::WinePogue.Phone.Stub] public void SetSource(global::System.Windows.Controls.WebBrowser source) { global::WinePogue.Phone.Stub.Missing("WebBrowserBrush.SetSource"); }
@@ -2674,18 +2506,6 @@ public sealed partial class WebBrowserBrush : global::System.Windows.Media.TileB
 }
 namespace System.Windows {
 public partial struct CornerRadius {
-    [global::WinePogue.Phone.Stub] public double TopLeft { get { global::WinePogue.Phone.Stub.Missing("CornerRadius.TopLeft"); return default; } set { global::WinePogue.Phone.Stub.Missing("CornerRadius.TopLeft"); } }
-    [global::WinePogue.Phone.Stub] public double TopRight { get { global::WinePogue.Phone.Stub.Missing("CornerRadius.TopRight"); return default; } set { global::WinePogue.Phone.Stub.Missing("CornerRadius.TopRight"); } }
-    [global::WinePogue.Phone.Stub] public double BottomRight { get { global::WinePogue.Phone.Stub.Missing("CornerRadius.BottomRight"); return default; } set { global::WinePogue.Phone.Stub.Missing("CornerRadius.BottomRight"); } }
-    [global::WinePogue.Phone.Stub] public double BottomLeft { get { global::WinePogue.Phone.Stub.Missing("CornerRadius.BottomLeft"); return default; } set { global::WinePogue.Phone.Stub.Missing("CornerRadius.BottomLeft"); } }
-    [global::WinePogue.Phone.Stub] public CornerRadius(double uniformRadius) : this() { global::WinePogue.Phone.Stub.Missing("CornerRadius..ctor"); }
-    [global::WinePogue.Phone.Stub] public CornerRadius(double topLeft, double topRight, double bottomRight, double bottomLeft) : this() { global::WinePogue.Phone.Stub.Missing("CornerRadius..ctor"); }
-    [global::WinePogue.Phone.Stub] public override string ToString() { global::WinePogue.Phone.Stub.Missing("CornerRadius.ToString"); return default; }
-    [global::WinePogue.Phone.Stub] public override bool Equals(object obj) { global::WinePogue.Phone.Stub.Missing("CornerRadius.Equals"); return default; }
-    [global::WinePogue.Phone.Stub] public bool Equals(global::System.Windows.CornerRadius cornerRadius) { global::WinePogue.Phone.Stub.Missing("CornerRadius.Equals"); return default; }
-    [global::WinePogue.Phone.Stub] public override int GetHashCode() { global::WinePogue.Phone.Stub.Missing("CornerRadius.GetHashCode"); return default; }
-    [global::WinePogue.Phone.Stub] public static bool operator ==(global::System.Windows.CornerRadius cr1, global::System.Windows.CornerRadius cr2) { global::WinePogue.Phone.Stub.Missing("CornerRadius.op_Equality"); return default; }
-    [global::WinePogue.Phone.Stub] public static bool operator !=(global::System.Windows.CornerRadius cr1, global::System.Windows.CornerRadius cr2) { global::WinePogue.Phone.Stub.Missing("CornerRadius.op_Inequality"); return default; }
 }
 }
 namespace System.Windows {
@@ -2697,40 +2517,14 @@ public enum CrossDomainAccess : int {
 }
 namespace System.Windows.Data {
 public partial class Binding : global::System.Windows.Data.BindingBase, global::System.ComponentModel.ISupportInitialize {
-    [global::WinePogue.Phone.Stub] public global::System.Windows.PropertyPath Path { get { global::WinePogue.Phone.Stub.Missing("Binding.Path"); return default; } set { global::WinePogue.Phone.Stub.Missing("Binding.Path"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Data.BindingMode Mode { get { global::WinePogue.Phone.Stub.Missing("Binding.Mode"); return default; } set { global::WinePogue.Phone.Stub.Missing("Binding.Mode"); } }
-    [global::WinePogue.Phone.Stub] public object Source { get { global::WinePogue.Phone.Stub.Missing("Binding.Source"); return default; } set { global::WinePogue.Phone.Stub.Missing("Binding.Source"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Data.IValueConverter Converter { get { global::WinePogue.Phone.Stub.Missing("Binding.Converter"); return default; } set { global::WinePogue.Phone.Stub.Missing("Binding.Converter"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Globalization.CultureInfo ConverterCulture { get { global::WinePogue.Phone.Stub.Missing("Binding.ConverterCulture"); return default; } set { global::WinePogue.Phone.Stub.Missing("Binding.ConverterCulture"); } }
-    [global::WinePogue.Phone.Stub] public object ConverterParameter { get { global::WinePogue.Phone.Stub.Missing("Binding.ConverterParameter"); return default; } set { global::WinePogue.Phone.Stub.Missing("Binding.ConverterParameter"); } }
-    [global::WinePogue.Phone.Stub] public bool NotifyOnValidationError { get { global::WinePogue.Phone.Stub.Missing("Binding.NotifyOnValidationError"); return default; } set { global::WinePogue.Phone.Stub.Missing("Binding.NotifyOnValidationError"); } }
-    [global::WinePogue.Phone.Stub] public bool ValidatesOnDataErrors { get { global::WinePogue.Phone.Stub.Missing("Binding.ValidatesOnDataErrors"); return default; } set { global::WinePogue.Phone.Stub.Missing("Binding.ValidatesOnDataErrors"); } }
-    [global::WinePogue.Phone.Stub] public bool ValidatesOnExceptions { get { global::WinePogue.Phone.Stub.Missing("Binding.ValidatesOnExceptions"); return default; } set { global::WinePogue.Phone.Stub.Missing("Binding.ValidatesOnExceptions"); } }
-    [global::WinePogue.Phone.Stub] public bool ValidatesOnNotifyDataErrors { get { global::WinePogue.Phone.Stub.Missing("Binding.ValidatesOnNotifyDataErrors"); return default; } set { global::WinePogue.Phone.Stub.Missing("Binding.ValidatesOnNotifyDataErrors"); } }
-    [global::WinePogue.Phone.Stub] public string ElementName { get { global::WinePogue.Phone.Stub.Missing("Binding.ElementName"); return default; } set { global::WinePogue.Phone.Stub.Missing("Binding.ElementName"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Data.RelativeSource RelativeSource { get { global::WinePogue.Phone.Stub.Missing("Binding.RelativeSource"); return default; } set { global::WinePogue.Phone.Stub.Missing("Binding.RelativeSource"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Data.UpdateSourceTrigger UpdateSourceTrigger { get { global::WinePogue.Phone.Stub.Missing("Binding.UpdateSourceTrigger"); return default; } set { global::WinePogue.Phone.Stub.Missing("Binding.UpdateSourceTrigger"); } }
-    [global::WinePogue.Phone.Stub] public bool BindsDirectlyToSource { get { global::WinePogue.Phone.Stub.Missing("Binding.BindsDirectlyToSource"); return default; } set { global::WinePogue.Phone.Stub.Missing("Binding.BindsDirectlyToSource"); } }
-    [global::WinePogue.Phone.Stub] public Binding(string path) { global::WinePogue.Phone.Stub.Missing("Binding..ctor"); }
-    [global::WinePogue.Phone.Stub] public Binding() { global::WinePogue.Phone.Stub.Missing("Binding..ctor"); }
-    [global::WinePogue.Phone.Stub] void global::System.ComponentModel.ISupportInitialize.BeginInit() { global::WinePogue.Phone.Stub.Missing("Binding.System.ComponentModel.ISupportInitialize.BeginInit"); }
-    [global::WinePogue.Phone.Stub] void global::System.ComponentModel.ISupportInitialize.EndInit() { global::WinePogue.Phone.Stub.Missing("Binding.System.ComponentModel.ISupportInitialize.EndInit"); }
 }
 }
 namespace System.Windows.Data {
 public abstract partial class BindingBase {
-    [global::WinePogue.Phone.Stub] public object FallbackValue { get { global::WinePogue.Phone.Stub.Missing("BindingBase.FallbackValue"); return default; } set { global::WinePogue.Phone.Stub.Missing("BindingBase.FallbackValue"); } }
-    [global::WinePogue.Phone.Stub] public string StringFormat { get { global::WinePogue.Phone.Stub.Missing("BindingBase.StringFormat"); return default; } set { global::WinePogue.Phone.Stub.Missing("BindingBase.StringFormat"); } }
-    [global::WinePogue.Phone.Stub] public object TargetNullValue { get { global::WinePogue.Phone.Stub.Missing("BindingBase.TargetNullValue"); return default; } set { global::WinePogue.Phone.Stub.Missing("BindingBase.TargetNullValue"); } }
-    [global::WinePogue.Phone.Stub] protected internal void CheckSealed() { global::WinePogue.Phone.Stub.Missing("BindingBase.CheckSealed"); }
-    [global::WinePogue.Phone.Stub] protected BindingBase() { global::WinePogue.Phone.Stub.Missing("BindingBase..ctor"); }
 }
 }
 namespace System.Windows.Data {
 public sealed partial class BindingExpression : global::System.Windows.Data.BindingExpressionBase {
-    [global::WinePogue.Phone.Stub] public object DataItem { get { global::WinePogue.Phone.Stub.Missing("BindingExpression.DataItem"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Data.Binding ParentBinding { get { global::WinePogue.Phone.Stub.Missing("BindingExpression.ParentBinding"); return default; } }
-    [global::WinePogue.Phone.Stub] public void UpdateSource() { global::WinePogue.Phone.Stub.Missing("BindingExpression.UpdateSource"); }
     [global::WinePogue.Phone.Stub] internal BindingExpression() { }
 }
 }
@@ -2761,21 +2555,21 @@ public abstract partial class CollectionViewGroup : global::System.ComponentMode
     [global::WinePogue.Phone.Stub] protected global::System.Collections.ObjectModel.ObservableCollection<object> ProtectedItems { get { global::WinePogue.Phone.Stub.Missing("CollectionViewGroup.ProtectedItems"); return default; } }
     [global::WinePogue.Phone.Stub] protected int ProtectedItemCount { get { global::WinePogue.Phone.Stub.Missing("CollectionViewGroup.ProtectedItemCount"); return default; } set { global::WinePogue.Phone.Stub.Missing("CollectionViewGroup.ProtectedItemCount"); } }
     [global::WinePogue.Phone.Stub] event global::System.ComponentModel.PropertyChangedEventHandler global::System.ComponentModel.INotifyPropertyChanged.PropertyChanged { add { } remove { } }
-    [global::WinePogue.Phone.Stub] protected virtual event global::System.ComponentModel.PropertyChangedEventHandler PropertyChanged { add { } remove { } }
+    [global::WinePogue.Phone.Stub] protected virtual event global::System.ComponentModel.PropertyChangedEventHandler PropertyChanged { add { global::WinePogue.Phone.Events.Add(this, "PropertyChanged", value); } remove { global::WinePogue.Phone.Events.Remove(this, "PropertyChanged", value); } }
     [global::WinePogue.Phone.Stub] protected CollectionViewGroup(object name) { global::WinePogue.Phone.Stub.Missing("CollectionViewGroup..ctor"); }
     [global::WinePogue.Phone.Stub] protected virtual void OnPropertyChanged(global::System.ComponentModel.PropertyChangedEventArgs e) { global::WinePogue.Phone.Stub.Missing("CollectionViewGroup.OnPropertyChanged"); }
 }
 }
 namespace System.Windows.Data {
 public partial class CollectionViewSource : global::System.Windows.DependencyObject, global::System.ComponentModel.ISupportInitialize {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ViewProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SourceProperty;
-    [global::WinePogue.Phone.Stub] public global::System.ComponentModel.ICollectionView View { get { global::WinePogue.Phone.Stub.Missing("CollectionViewSource.View"); return default; } }
-    [global::WinePogue.Phone.Stub] public object Source { get { global::WinePogue.Phone.Stub.Missing("CollectionViewSource.Source"); return default; } set { global::WinePogue.Phone.Stub.Missing("CollectionViewSource.Source"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ViewProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Data.CollectionViewSource), "View", typeof(global::System.ComponentModel.ICollectionView), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SourceProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Data.CollectionViewSource), "Source", typeof(object), false);
+    [global::WinePogue.Phone.Stub] public global::System.ComponentModel.ICollectionView View { get { return global::WinePogue.Phone.Properties.As<global::System.ComponentModel.ICollectionView>(GetValue(ViewProperty)); } }
+    [global::WinePogue.Phone.Stub] public object Source { get { return global::WinePogue.Phone.Properties.As<object>(GetValue(SourceProperty)); } set { SetValue(SourceProperty, value); } }
     [global::WinePogue.Phone.Stub] public global::System.Globalization.CultureInfo Culture { get { global::WinePogue.Phone.Stub.Missing("CollectionViewSource.Culture"); return default; } set { global::WinePogue.Phone.Stub.Missing("CollectionViewSource.Culture"); } }
     [global::WinePogue.Phone.Stub] public global::System.ComponentModel.SortDescriptionCollection SortDescriptions { get { global::WinePogue.Phone.Stub.Missing("CollectionViewSource.SortDescriptions"); return default; } }
     [global::WinePogue.Phone.Stub] public global::System.Collections.ObjectModel.ObservableCollection<global::System.ComponentModel.GroupDescription> GroupDescriptions { get { global::WinePogue.Phone.Stub.Missing("CollectionViewSource.GroupDescriptions"); return default; } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.Data.FilterEventHandler Filter { add { } remove { } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.Data.FilterEventHandler Filter { add { global::WinePogue.Phone.Events.Add(this, "Filter", value); } remove { global::WinePogue.Phone.Events.Remove(this, "Filter", value); } }
     [global::WinePogue.Phone.Stub] public CollectionViewSource() { global::WinePogue.Phone.Stub.Missing("CollectionViewSource..ctor"); }
     [global::WinePogue.Phone.Stub] protected virtual void OnSourceChanged(object oldSource, object newSource) { global::WinePogue.Phone.Stub.Missing("CollectionViewSource.OnSourceChanged"); }
     [global::WinePogue.Phone.Stub] protected virtual void OnCollectionViewTypeChanged(global::System.Type oldCollectionViewType, global::System.Type newCollectionViewType) { global::WinePogue.Phone.Stub.Missing("CollectionViewSource.OnCollectionViewTypeChanged"); }
@@ -2815,9 +2609,6 @@ public partial class PropertyGroupDescription : global::System.ComponentModel.Gr
 }
 namespace System.Windows.Data {
 public partial class RelativeSource {
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Data.RelativeSourceMode Mode { get { global::WinePogue.Phone.Stub.Missing("RelativeSource.Mode"); return default; } set { global::WinePogue.Phone.Stub.Missing("RelativeSource.Mode"); } }
-    [global::WinePogue.Phone.Stub] public RelativeSource() { global::WinePogue.Phone.Stub.Missing("RelativeSource..ctor"); }
-    [global::WinePogue.Phone.Stub] public RelativeSource(global::System.Windows.Data.RelativeSourceMode mode) { global::WinePogue.Phone.Stub.Missing("RelativeSource..ctor"); }
 }
 }
 namespace System.Windows.Data {
@@ -2859,20 +2650,10 @@ public sealed partial class DataObject : global::System.Windows.IDataObject {
 }
 namespace System.Windows {
 public partial class DataTemplate : global::System.Windows.FrameworkTemplate {
-    [global::WinePogue.Phone.Stub] public DataTemplate() { global::WinePogue.Phone.Stub.Missing("DataTemplate..ctor"); }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.DependencyObject LoadContent() { global::WinePogue.Phone.Stub.Missing("DataTemplate.LoadContent"); return default; }
 }
 }
 namespace System.Windows {
 public abstract partial class DependencyObject {
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Threading.Dispatcher Dispatcher { get { global::WinePogue.Phone.Stub.Missing("DependencyObject.Dispatcher"); return default; } }
-    [global::WinePogue.Phone.Stub] protected DependencyObject() { global::WinePogue.Phone.Stub.Missing("DependencyObject..ctor"); }
-    [global::WinePogue.Phone.Stub] public bool CheckAccess() { global::WinePogue.Phone.Stub.Missing("DependencyObject.CheckAccess"); return default; }
-    [global::WinePogue.Phone.Stub] public void SetValue(global::System.Windows.DependencyProperty dp, object @value) { global::WinePogue.Phone.Stub.Missing("DependencyObject.SetValue"); }
-    [global::WinePogue.Phone.Stub] public void ClearValue(global::System.Windows.DependencyProperty dp) { global::WinePogue.Phone.Stub.Missing("DependencyObject.ClearValue"); }
-    [global::WinePogue.Phone.Stub] public object ReadLocalValue(global::System.Windows.DependencyProperty dp) { global::WinePogue.Phone.Stub.Missing("DependencyObject.ReadLocalValue"); return default; }
-    [global::WinePogue.Phone.Stub] public object GetAnimationBaseValue(global::System.Windows.DependencyProperty dp) { global::WinePogue.Phone.Stub.Missing("DependencyObject.GetAnimationBaseValue"); return default; }
-    [global::WinePogue.Phone.Stub] public object GetValue(global::System.Windows.DependencyProperty dp) { global::WinePogue.Phone.Stub.Missing("DependencyObject.GetValue"); return default; }
 }
 }
 namespace System.Windows {
@@ -2886,7 +2667,7 @@ public partial class DependencyObjectCollection<T> : global::System.Windows.Depe
     [global::WinePogue.Phone.Stub] int global::System.Collections.ICollection.Count { get { global::WinePogue.Phone.Stub.Missing("DependencyObjectCollection`1.System.Collections.ICollection.Count"); return default; } }
     [global::WinePogue.Phone.Stub] bool global::System.Collections.ICollection.IsSynchronized { get { global::WinePogue.Phone.Stub.Missing("DependencyObjectCollection`1.System.Collections.ICollection.IsSynchronized"); return default; } }
     [global::WinePogue.Phone.Stub] object global::System.Collections.ICollection.SyncRoot { get { global::WinePogue.Phone.Stub.Missing("DependencyObjectCollection`1.System.Collections.ICollection.SyncRoot"); return default; } }
-    [global::WinePogue.Phone.Stub] public event global::System.Collections.Specialized.NotifyCollectionChangedEventHandler CollectionChanged { add { } remove { } }
+    [global::WinePogue.Phone.Stub] public event global::System.Collections.Specialized.NotifyCollectionChangedEventHandler CollectionChanged { add { global::WinePogue.Phone.Events.Add(this, "CollectionChanged", value); } remove { global::WinePogue.Phone.Events.Remove(this, "CollectionChanged", value); } }
     [global::WinePogue.Phone.Stub] public DependencyObjectCollection() { global::WinePogue.Phone.Stub.Missing("DependencyObjectCollection`1..ctor"); }
     [global::WinePogue.Phone.Stub] public int IndexOf(T item) { global::WinePogue.Phone.Stub.Missing("DependencyObjectCollection`1.IndexOf"); return default; }
     [global::WinePogue.Phone.Stub] public void Insert(int index, T item) { global::WinePogue.Phone.Stub.Missing("DependencyObjectCollection`1.Insert"); }
@@ -2910,18 +2691,11 @@ public partial class DependencyObjectCollection<T> : global::System.Windows.Depe
 }
 namespace System.Windows {
 public partial class DependencyProperty {
-    [global::WinePogue.Phone.Stub] public static readonly object UnsetValue;
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.DependencyProperty Register(string name, global::System.Type propertyType, global::System.Type ownerType, global::System.Windows.PropertyMetadata typeMetadata) { global::WinePogue.Phone.Stub.Missing("DependencyProperty.Register"); return default; }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.DependencyProperty RegisterAttached(string name, global::System.Type propertyType, global::System.Type ownerType, global::System.Windows.PropertyMetadata defaultMetadata) { global::WinePogue.Phone.Stub.Missing("DependencyProperty.RegisterAttached"); return default; }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.PropertyMetadata GetMetadata(global::System.Type forType) { global::WinePogue.Phone.Stub.Missing("DependencyProperty.GetMetadata"); return default; }
     [global::WinePogue.Phone.Stub] internal DependencyProperty() { }
 }
 }
 namespace System.Windows {
 public partial struct DependencyPropertyChangedEventArgs {
-    [global::WinePogue.Phone.Stub] public global::System.Windows.DependencyProperty Property { get { global::WinePogue.Phone.Stub.Missing("DependencyPropertyChangedEventArgs.Property"); return default; } }
-    [global::WinePogue.Phone.Stub] public object OldValue { get { global::WinePogue.Phone.Stub.Missing("DependencyPropertyChangedEventArgs.OldValue"); return default; } }
-    [global::WinePogue.Phone.Stub] public object NewValue { get { global::WinePogue.Phone.Stub.Missing("DependencyPropertyChangedEventArgs.NewValue"); return default; } }
 }
 }
 namespace System.Windows {
@@ -2929,34 +2703,30 @@ namespace System.Windows {
 }
 namespace System.Windows {
 public sealed partial class Deployment : global::System.Windows.DependencyObject {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PartsProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ExternalPartsProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty EntryPointAssemblyProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty EntryPointTypeProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RuntimeVersionProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ExternalCallersFromCrossDomainProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty OutOfBrowserSettingsProperty;
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.Deployment Current { get { global::WinePogue.Phone.Stub.Missing("Deployment.Current"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.AssemblyPartCollection Parts { get { global::WinePogue.Phone.Stub.Missing("Deployment.Parts"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.ExternalPartCollection ExternalParts { get { global::WinePogue.Phone.Stub.Missing("Deployment.ExternalParts"); return default; } }
-    [global::WinePogue.Phone.Stub] public string EntryPointAssembly { get { global::WinePogue.Phone.Stub.Missing("Deployment.EntryPointAssembly"); return default; } }
-    [global::WinePogue.Phone.Stub] public string EntryPointType { get { global::WinePogue.Phone.Stub.Missing("Deployment.EntryPointType"); return default; } }
-    [global::WinePogue.Phone.Stub] public string RuntimeVersion { get { global::WinePogue.Phone.Stub.Missing("Deployment.RuntimeVersion"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.CrossDomainAccess ExternalCallersFromCrossDomain { get { global::WinePogue.Phone.Stub.Missing("Deployment.ExternalCallersFromCrossDomain"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.OutOfBrowserSettings OutOfBrowserSettings { get { global::WinePogue.Phone.Stub.Missing("Deployment.OutOfBrowserSettings"); return default; } }
-    [global::WinePogue.Phone.Stub] public static void SetCurrentApplication(global::System.Windows.Application application) { global::WinePogue.Phone.Stub.Missing("Deployment.SetCurrentApplication"); }
-    [global::WinePogue.Phone.Stub] public static void RegisterAssembly(global::System.Reflection.Assembly assembly) { global::WinePogue.Phone.Stub.Missing("Deployment.RegisterAssembly"); }
-    [global::WinePogue.Phone.Stub] public Deployment() { global::WinePogue.Phone.Stub.Missing("Deployment..ctor"); }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PartsProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Deployment), "Parts", typeof(global::System.Windows.AssemblyPartCollection), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ExternalPartsProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Deployment), "ExternalParts", typeof(global::System.Windows.ExternalPartCollection), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty EntryPointAssemblyProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Deployment), "EntryPointAssembly", typeof(string), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty EntryPointTypeProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Deployment), "EntryPointType", typeof(string), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RuntimeVersionProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Deployment), "RuntimeVersion", typeof(string), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ExternalCallersFromCrossDomainProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Deployment), "ExternalCallersFromCrossDomain", typeof(global::System.Windows.CrossDomainAccess), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty OutOfBrowserSettingsProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Deployment), "OutOfBrowserSettings", typeof(global::System.Windows.OutOfBrowserSettings), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.AssemblyPartCollection Parts { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.AssemblyPartCollection>(GetValue(PartsProperty)); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.ExternalPartCollection ExternalParts { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.ExternalPartCollection>(GetValue(ExternalPartsProperty)); } }
+    [global::WinePogue.Phone.Stub] public string EntryPointAssembly { get { return global::WinePogue.Phone.Properties.As<string>(GetValue(EntryPointAssemblyProperty)); } }
+    [global::WinePogue.Phone.Stub] public string EntryPointType { get { return global::WinePogue.Phone.Properties.As<string>(GetValue(EntryPointTypeProperty)); } }
+    [global::WinePogue.Phone.Stub] public string RuntimeVersion { get { return global::WinePogue.Phone.Properties.As<string>(GetValue(RuntimeVersionProperty)); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.CrossDomainAccess ExternalCallersFromCrossDomain { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.CrossDomainAccess>(GetValue(ExternalCallersFromCrossDomainProperty)); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.OutOfBrowserSettings OutOfBrowserSettings { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.OutOfBrowserSettings>(GetValue(OutOfBrowserSettingsProperty)); } }
 }
 }
 namespace System.Windows.Documents {
 public abstract partial class Block : global::System.Windows.Documents.TextElement {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TextAlignmentProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty LineHeightProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty LineStackingStrategyProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.TextAlignment TextAlignment { get { global::WinePogue.Phone.Stub.Missing("Block.TextAlignment"); return default; } set { global::WinePogue.Phone.Stub.Missing("Block.TextAlignment"); } }
-    [global::WinePogue.Phone.Stub] public double LineHeight { get { global::WinePogue.Phone.Stub.Missing("Block.LineHeight"); return default; } set { global::WinePogue.Phone.Stub.Missing("Block.LineHeight"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.LineStackingStrategy LineStackingStrategy { get { global::WinePogue.Phone.Stub.Missing("Block.LineStackingStrategy"); return default; } set { global::WinePogue.Phone.Stub.Missing("Block.LineStackingStrategy"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TextAlignmentProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Block), "TextAlignment", typeof(global::System.Windows.TextAlignment), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty LineHeightProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Block), "LineHeight", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty LineStackingStrategyProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Block), "LineStackingStrategy", typeof(global::System.Windows.LineStackingStrategy), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.TextAlignment TextAlignment { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.TextAlignment>(GetValue(TextAlignmentProperty)); } set { SetValue(TextAlignmentProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double LineHeight { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(LineHeightProperty)); } set { SetValue(LineHeightProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.LineStackingStrategy LineStackingStrategy { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.LineStackingStrategy>(GetValue(LineStackingStrategyProperty)); } set { SetValue(LineStackingStrategyProperty, value); } }
     [global::WinePogue.Phone.Stub] protected Block() { global::WinePogue.Phone.Stub.Missing("Block..ctor"); }
 }
 }
@@ -2978,63 +2748,60 @@ public partial class FontSource {
 }
 namespace System.Windows.Documents {
 public sealed partial class Glyphs : global::System.Windows.FrameworkElement {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty UnicodeStringProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IndicesProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontUriProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StyleSimulationsProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontRenderingEmSizeProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty OriginXProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty OriginYProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FillProperty;
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty UnicodeStringProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Glyphs), "UnicodeString", typeof(string), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IndicesProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Glyphs), "Indices", typeof(string), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontUriProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Glyphs), "FontUri", typeof(global::System.Uri), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StyleSimulationsProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Glyphs), "StyleSimulations", typeof(global::System.Windows.Media.StyleSimulations), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontRenderingEmSizeProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Glyphs), "FontRenderingEmSize", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty OriginXProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Glyphs), "OriginX", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty OriginYProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Glyphs), "OriginY", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FillProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Glyphs), "Fill", typeof(global::System.Windows.Media.Brush), false);
     [global::WinePogue.Phone.Stub] public global::System.Windows.Documents.FontSource FontSource { get { global::WinePogue.Phone.Stub.Missing("Glyphs.FontSource"); return default; } set { global::WinePogue.Phone.Stub.Missing("Glyphs.FontSource"); } }
-    [global::WinePogue.Phone.Stub] public string UnicodeString { get { global::WinePogue.Phone.Stub.Missing("Glyphs.UnicodeString"); return default; } set { global::WinePogue.Phone.Stub.Missing("Glyphs.UnicodeString"); } }
-    [global::WinePogue.Phone.Stub] public string Indices { get { global::WinePogue.Phone.Stub.Missing("Glyphs.Indices"); return default; } set { global::WinePogue.Phone.Stub.Missing("Glyphs.Indices"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Uri FontUri { get { global::WinePogue.Phone.Stub.Missing("Glyphs.FontUri"); return default; } set { global::WinePogue.Phone.Stub.Missing("Glyphs.FontUri"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.StyleSimulations StyleSimulations { get { global::WinePogue.Phone.Stub.Missing("Glyphs.StyleSimulations"); return default; } set { global::WinePogue.Phone.Stub.Missing("Glyphs.StyleSimulations"); } }
-    [global::WinePogue.Phone.Stub] public double FontRenderingEmSize { get { global::WinePogue.Phone.Stub.Missing("Glyphs.FontRenderingEmSize"); return default; } set { global::WinePogue.Phone.Stub.Missing("Glyphs.FontRenderingEmSize"); } }
-    [global::WinePogue.Phone.Stub] public double OriginX { get { global::WinePogue.Phone.Stub.Missing("Glyphs.OriginX"); return default; } set { global::WinePogue.Phone.Stub.Missing("Glyphs.OriginX"); } }
-    [global::WinePogue.Phone.Stub] public double OriginY { get { global::WinePogue.Phone.Stub.Missing("Glyphs.OriginY"); return default; } set { global::WinePogue.Phone.Stub.Missing("Glyphs.OriginY"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Brush Fill { get { global::WinePogue.Phone.Stub.Missing("Glyphs.Fill"); return default; } set { global::WinePogue.Phone.Stub.Missing("Glyphs.Fill"); } }
+    [global::WinePogue.Phone.Stub] public string UnicodeString { get { return global::WinePogue.Phone.Properties.As<string>(GetValue(UnicodeStringProperty)); } set { SetValue(UnicodeStringProperty, value); } }
+    [global::WinePogue.Phone.Stub] public string Indices { get { return global::WinePogue.Phone.Properties.As<string>(GetValue(IndicesProperty)); } set { SetValue(IndicesProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Uri FontUri { get { return global::WinePogue.Phone.Properties.As<global::System.Uri>(GetValue(FontUriProperty)); } set { SetValue(FontUriProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.StyleSimulations StyleSimulations { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.StyleSimulations>(GetValue(StyleSimulationsProperty)); } set { SetValue(StyleSimulationsProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double FontRenderingEmSize { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(FontRenderingEmSizeProperty)); } set { SetValue(FontRenderingEmSizeProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double OriginX { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(OriginXProperty)); } set { SetValue(OriginXProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double OriginY { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(OriginYProperty)); } set { SetValue(OriginYProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Brush Fill { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Brush>(GetValue(FillProperty)); } set { SetValue(FillProperty, value); } }
     [global::WinePogue.Phone.Stub] public Glyphs() { global::WinePogue.Phone.Stub.Missing("Glyphs..ctor"); }
 }
 }
 namespace System.Windows.Documents {
 public sealed partial class Hyperlink : global::System.Windows.Documents.Span {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CommandProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CommandParameterProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TargetNameProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty NavigateUriProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty MouseOverForegroundProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty MouseOverTextDecorationsProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.TextDecorationCollection MouseOverTextDecorations { get { global::WinePogue.Phone.Stub.Missing("Hyperlink.MouseOverTextDecorations"); return default; } set { global::WinePogue.Phone.Stub.Missing("Hyperlink.MouseOverTextDecorations"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Input.ICommand Command { get { global::WinePogue.Phone.Stub.Missing("Hyperlink.Command"); return default; } set { global::WinePogue.Phone.Stub.Missing("Hyperlink.Command"); } }
-    [global::WinePogue.Phone.Stub] public object CommandParameter { get { global::WinePogue.Phone.Stub.Missing("Hyperlink.CommandParameter"); return default; } set { global::WinePogue.Phone.Stub.Missing("Hyperlink.CommandParameter"); } }
-    [global::WinePogue.Phone.Stub] public string TargetName { get { global::WinePogue.Phone.Stub.Missing("Hyperlink.TargetName"); return default; } set { global::WinePogue.Phone.Stub.Missing("Hyperlink.TargetName"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Uri NavigateUri { get { global::WinePogue.Phone.Stub.Missing("Hyperlink.NavigateUri"); return default; } set { global::WinePogue.Phone.Stub.Missing("Hyperlink.NavigateUri"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Brush MouseOverForeground { get { global::WinePogue.Phone.Stub.Missing("Hyperlink.MouseOverForeground"); return default; } set { global::WinePogue.Phone.Stub.Missing("Hyperlink.MouseOverForeground"); } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler Click { add { } remove { } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CommandProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Hyperlink), "Command", typeof(global::System.Windows.Input.ICommand), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CommandParameterProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Hyperlink), "CommandParameter", typeof(object), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TargetNameProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Hyperlink), "TargetName", typeof(string), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty NavigateUriProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Hyperlink), "NavigateUri", typeof(global::System.Uri), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty MouseOverForegroundProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Hyperlink), "MouseOverForeground", typeof(global::System.Windows.Media.Brush), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty MouseOverTextDecorationsProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Hyperlink), "MouseOverTextDecorations", typeof(global::System.Windows.TextDecorationCollection), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.TextDecorationCollection MouseOverTextDecorations { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.TextDecorationCollection>(GetValue(MouseOverTextDecorationsProperty)); } set { SetValue(MouseOverTextDecorationsProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Input.ICommand Command { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Input.ICommand>(GetValue(CommandProperty)); } set { SetValue(CommandProperty, value); } }
+    [global::WinePogue.Phone.Stub] public object CommandParameter { get { return global::WinePogue.Phone.Properties.As<object>(GetValue(CommandParameterProperty)); } set { SetValue(CommandParameterProperty, value); } }
+    [global::WinePogue.Phone.Stub] public string TargetName { get { return global::WinePogue.Phone.Properties.As<string>(GetValue(TargetNameProperty)); } set { SetValue(TargetNameProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Uri NavigateUri { get { return global::WinePogue.Phone.Properties.As<global::System.Uri>(GetValue(NavigateUriProperty)); } set { SetValue(NavigateUriProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Brush MouseOverForeground { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Brush>(GetValue(MouseOverForegroundProperty)); } set { SetValue(MouseOverForegroundProperty, value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler Click { add { global::WinePogue.Phone.Events.Add(this, "Click", value); } remove { global::WinePogue.Phone.Events.Remove(this, "Click", value); } }
     [global::WinePogue.Phone.Stub] protected override global::System.Windows.Automation.Peers.AutomationPeer OnCreateAutomationPeer() { global::WinePogue.Phone.Stub.Missing("Hyperlink.OnCreateAutomationPeer"); return default; }
     [global::WinePogue.Phone.Stub] public Hyperlink() { global::WinePogue.Phone.Stub.Missing("Hyperlink..ctor"); }
 }
 }
 namespace System.Windows.Documents {
 public abstract partial class Inline : global::System.Windows.Documents.TextElement {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontSizeProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontFamilyProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontWeightProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontStyleProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontStretchProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ForegroundProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty LanguageProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TextDecorationsProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.TextDecorationCollection TextDecorations { get { global::WinePogue.Phone.Stub.Missing("Inline.TextDecorations"); return default; } set { global::WinePogue.Phone.Stub.Missing("Inline.TextDecorations"); } }
-    [global::WinePogue.Phone.Stub] protected Inline() { global::WinePogue.Phone.Stub.Missing("Inline..ctor"); }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontSizeProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Inline), "FontSize", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontFamilyProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Inline), "FontFamily", typeof(global::System.Windows.Media.FontFamily), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontWeightProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Inline), "FontWeight", typeof(global::System.Windows.FontWeight), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontStyleProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Inline), "FontStyle", typeof(global::System.Windows.FontStyle), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontStretchProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Inline), "FontStretch", typeof(global::System.Windows.FontStretch), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ForegroundProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Inline), "Foreground", typeof(global::System.Windows.Media.Brush), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty LanguageProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Inline), "Language", typeof(global::System.Windows.Markup.XmlLanguage), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TextDecorationsProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Inline), "TextDecorations", typeof(global::System.Windows.TextDecorationCollection), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.TextDecorationCollection TextDecorations { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.TextDecorationCollection>(GetValue(TextDecorationsProperty)); } set { SetValue(TextDecorationsProperty, value); } }
 }
 }
 namespace System.Windows.Documents {
 public sealed partial class InlineCollection : global::System.Windows.Documents.TextElementCollection<global::System.Windows.Documents.Inline> {
-    [global::WinePogue.Phone.Stub] public void Add(string text) { global::WinePogue.Phone.Stub.Missing("InlineCollection.Add"); }
-    [global::WinePogue.Phone.Stub] internal InlineCollection() { }
 }
 }
 namespace System.Windows.Documents {
@@ -3050,7 +2817,6 @@ public sealed partial class Italic : global::System.Windows.Documents.Span {
 }
 namespace System.Windows.Documents {
 public sealed partial class LineBreak : global::System.Windows.Documents.Inline {
-    [global::WinePogue.Phone.Stub] public LineBreak() { global::WinePogue.Phone.Stub.Missing("LineBreak..ctor"); }
 }
 }
 namespace System.Windows.Documents {
@@ -3068,10 +2834,8 @@ public sealed partial class Paragraph : global::System.Windows.Documents.Block {
 }
 namespace System.Windows.Documents {
 public sealed partial class Run : global::System.Windows.Documents.Inline {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FlowDirectionProperty;
-    [global::WinePogue.Phone.Stub] public string Text { get { global::WinePogue.Phone.Stub.Missing("Run.Text"); return default; } set { global::WinePogue.Phone.Stub.Missing("Run.Text"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.FlowDirection FlowDirection { get { global::WinePogue.Phone.Stub.Missing("Run.FlowDirection"); return default; } set { global::WinePogue.Phone.Stub.Missing("Run.FlowDirection"); } }
-    [global::WinePogue.Phone.Stub] public Run() { global::WinePogue.Phone.Stub.Missing("Run..ctor"); }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FlowDirectionProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Run), "FlowDirection", typeof(global::System.Windows.FlowDirection), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.FlowDirection FlowDirection { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.FlowDirection>(GetValue(FlowDirectionProperty)); } set { SetValue(FlowDirectionProperty, value); } }
 }
 }
 namespace System.Windows.Documents {
@@ -3089,27 +2853,27 @@ public partial class Span : global::System.Windows.Documents.Inline {
 }
 namespace System.Windows.Documents {
 public abstract partial class TextElement : global::System.Windows.DependencyObject {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontSizeProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontFamilyProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontWeightProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontStyleProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontStretchProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CharacterSpacingProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ForegroundProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty LanguageProperty;
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontSizeProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.TextElement), "FontSize", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontFamilyProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.TextElement), "FontFamily", typeof(global::System.Windows.Media.FontFamily), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontWeightProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.TextElement), "FontWeight", typeof(global::System.Windows.FontWeight), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontStyleProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.TextElement), "FontStyle", typeof(global::System.Windows.FontStyle), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FontStretchProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.TextElement), "FontStretch", typeof(global::System.Windows.FontStretch), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CharacterSpacingProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.TextElement), "CharacterSpacing", typeof(int), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ForegroundProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.TextElement), "Foreground", typeof(global::System.Windows.Media.Brush), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty LanguageProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.TextElement), "Language", typeof(global::System.Windows.Markup.XmlLanguage), false);
     [global::WinePogue.Phone.Stub] public string Name { get { global::WinePogue.Phone.Stub.Missing("TextElement.Name"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Markup.XmlLanguage Language { get { global::WinePogue.Phone.Stub.Missing("TextElement.Language"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextElement.Language"); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Markup.XmlLanguage Language { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Markup.XmlLanguage>(GetValue(LanguageProperty)); } set { SetValue(LanguageProperty, value); } }
     [global::WinePogue.Phone.Stub] public global::System.Windows.Documents.TextPointer ContentStart { get { global::WinePogue.Phone.Stub.Missing("TextElement.ContentStart"); return default; } }
     [global::WinePogue.Phone.Stub] public global::System.Windows.Documents.TextPointer ContentEnd { get { global::WinePogue.Phone.Stub.Missing("TextElement.ContentEnd"); return default; } }
     [global::WinePogue.Phone.Stub] public global::System.Windows.Documents.TextPointer ElementStart { get { global::WinePogue.Phone.Stub.Missing("TextElement.ElementStart"); return default; } }
     [global::WinePogue.Phone.Stub] public global::System.Windows.Documents.TextPointer ElementEnd { get { global::WinePogue.Phone.Stub.Missing("TextElement.ElementEnd"); return default; } }
-    [global::WinePogue.Phone.Stub] public double FontSize { get { global::WinePogue.Phone.Stub.Missing("TextElement.FontSize"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextElement.FontSize"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.FontFamily FontFamily { get { global::WinePogue.Phone.Stub.Missing("TextElement.FontFamily"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextElement.FontFamily"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.FontWeight FontWeight { get { global::WinePogue.Phone.Stub.Missing("TextElement.FontWeight"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextElement.FontWeight"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.FontStyle FontStyle { get { global::WinePogue.Phone.Stub.Missing("TextElement.FontStyle"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextElement.FontStyle"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.FontStretch FontStretch { get { global::WinePogue.Phone.Stub.Missing("TextElement.FontStretch"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextElement.FontStretch"); } }
-    [global::WinePogue.Phone.Stub] public int CharacterSpacing { get { global::WinePogue.Phone.Stub.Missing("TextElement.CharacterSpacing"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextElement.CharacterSpacing"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Brush Foreground { get { global::WinePogue.Phone.Stub.Missing("TextElement.Foreground"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextElement.Foreground"); } }
+    [global::WinePogue.Phone.Stub] public double FontSize { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(FontSizeProperty)); } set { SetValue(FontSizeProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.FontFamily FontFamily { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.FontFamily>(GetValue(FontFamilyProperty)); } set { SetValue(FontFamilyProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.FontWeight FontWeight { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.FontWeight>(GetValue(FontWeightProperty)); } set { SetValue(FontWeightProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.FontStyle FontStyle { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.FontStyle>(GetValue(FontStyleProperty)); } set { SetValue(FontStyleProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.FontStretch FontStretch { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.FontStretch>(GetValue(FontStretchProperty)); } set { SetValue(FontStretchProperty, value); } }
+    [global::WinePogue.Phone.Stub] public int CharacterSpacing { get { return global::WinePogue.Phone.Properties.As<int>(GetValue(CharacterSpacingProperty)); } set { SetValue(CharacterSpacingProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Brush Foreground { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Brush>(GetValue(ForegroundProperty)); } set { SetValue(ForegroundProperty, value); } }
     [global::WinePogue.Phone.Stub] public object FindName(string name) { global::WinePogue.Phone.Stub.Missing("TextElement.FindName"); return default; }
     [global::WinePogue.Phone.Stub] protected virtual global::System.Windows.Automation.Peers.AutomationPeer OnCreateAutomationPeer() { global::WinePogue.Phone.Stub.Missing("TextElement.OnCreateAutomationPeer"); return default; }
     [global::WinePogue.Phone.Stub] internal TextElement() { }
@@ -3147,135 +2911,135 @@ public sealed partial class TextSelection {
 }
 namespace System.Windows.Documents {
 public static partial class Typography {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AnnotationAlternatesProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty EastAsianExpertFormsProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty EastAsianLanguageProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty EastAsianWidthsProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StandardLigaturesProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ContextualLigaturesProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty DiscretionaryLigaturesProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty HistoricalLigaturesProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StandardSwashesProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ContextualSwashesProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ContextualAlternatesProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StylisticAlternatesProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StylisticSet1Property;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StylisticSet2Property;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StylisticSet3Property;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StylisticSet4Property;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StylisticSet5Property;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StylisticSet6Property;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StylisticSet7Property;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StylisticSet8Property;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StylisticSet9Property;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StylisticSet10Property;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StylisticSet11Property;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StylisticSet12Property;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StylisticSet13Property;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StylisticSet14Property;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StylisticSet15Property;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StylisticSet16Property;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StylisticSet17Property;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StylisticSet18Property;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StylisticSet19Property;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StylisticSet20Property;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CapitalsProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CapitalSpacingProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty KerningProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CaseSensitiveFormsProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty HistoricalFormsProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FractionProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty NumeralStyleProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty NumeralAlignmentProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SlashedZeroProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty MathematicalGreekProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty VariantsProperty;
-    [global::WinePogue.Phone.Stub] public static int GetAnnotationAlternates(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetAnnotationAlternates"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetAnnotationAlternates(global::System.Windows.DependencyObject element, int @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetAnnotationAlternates"); }
-    [global::WinePogue.Phone.Stub] public static bool GetEastAsianExpertForms(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetEastAsianExpertForms"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetEastAsianExpertForms(global::System.Windows.DependencyObject element, bool @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetEastAsianExpertForms"); }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.FontEastAsianLanguage GetEastAsianLanguage(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetEastAsianLanguage"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetEastAsianLanguage(global::System.Windows.DependencyObject element, global::System.Windows.FontEastAsianLanguage @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetEastAsianLanguage"); }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.FontEastAsianWidths GetEastAsianWidths(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetEastAsianWidths"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetEastAsianWidths(global::System.Windows.DependencyObject element, global::System.Windows.FontEastAsianWidths @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetEastAsianWidths"); }
-    [global::WinePogue.Phone.Stub] public static bool GetStandardLigatures(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetStandardLigatures"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetStandardLigatures(global::System.Windows.DependencyObject element, bool @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetStandardLigatures"); }
-    [global::WinePogue.Phone.Stub] public static bool GetContextualLigatures(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetContextualLigatures"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetContextualLigatures(global::System.Windows.DependencyObject element, bool @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetContextualLigatures"); }
-    [global::WinePogue.Phone.Stub] public static bool GetDiscretionaryLigatures(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetDiscretionaryLigatures"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetDiscretionaryLigatures(global::System.Windows.DependencyObject element, bool @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetDiscretionaryLigatures"); }
-    [global::WinePogue.Phone.Stub] public static bool GetHistoricalLigatures(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetHistoricalLigatures"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetHistoricalLigatures(global::System.Windows.DependencyObject element, bool @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetHistoricalLigatures"); }
-    [global::WinePogue.Phone.Stub] public static int GetStandardSwashes(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetStandardSwashes"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetStandardSwashes(global::System.Windows.DependencyObject element, int @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetStandardSwashes"); }
-    [global::WinePogue.Phone.Stub] public static int GetContextualSwashes(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetContextualSwashes"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetContextualSwashes(global::System.Windows.DependencyObject element, int @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetContextualSwashes"); }
-    [global::WinePogue.Phone.Stub] public static bool GetContextualAlternates(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetContextualAlternates"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetContextualAlternates(global::System.Windows.DependencyObject element, bool @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetContextualAlternates"); }
-    [global::WinePogue.Phone.Stub] public static int GetStylisticAlternates(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetStylisticAlternates"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetStylisticAlternates(global::System.Windows.DependencyObject element, int @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetStylisticAlternates"); }
-    [global::WinePogue.Phone.Stub] public static bool GetStylisticSet1(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetStylisticSet1"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetStylisticSet1(global::System.Windows.DependencyObject element, bool @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetStylisticSet1"); }
-    [global::WinePogue.Phone.Stub] public static bool GetStylisticSet2(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetStylisticSet2"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetStylisticSet2(global::System.Windows.DependencyObject element, bool @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetStylisticSet2"); }
-    [global::WinePogue.Phone.Stub] public static bool GetStylisticSet3(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetStylisticSet3"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetStylisticSet3(global::System.Windows.DependencyObject element, bool @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetStylisticSet3"); }
-    [global::WinePogue.Phone.Stub] public static bool GetStylisticSet4(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetStylisticSet4"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetStylisticSet4(global::System.Windows.DependencyObject element, bool @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetStylisticSet4"); }
-    [global::WinePogue.Phone.Stub] public static bool GetStylisticSet5(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetStylisticSet5"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetStylisticSet5(global::System.Windows.DependencyObject element, bool @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetStylisticSet5"); }
-    [global::WinePogue.Phone.Stub] public static bool GetStylisticSet6(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetStylisticSet6"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetStylisticSet6(global::System.Windows.DependencyObject element, bool @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetStylisticSet6"); }
-    [global::WinePogue.Phone.Stub] public static bool GetStylisticSet7(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetStylisticSet7"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetStylisticSet7(global::System.Windows.DependencyObject element, bool @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetStylisticSet7"); }
-    [global::WinePogue.Phone.Stub] public static bool GetStylisticSet8(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetStylisticSet8"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetStylisticSet8(global::System.Windows.DependencyObject element, bool @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetStylisticSet8"); }
-    [global::WinePogue.Phone.Stub] public static bool GetStylisticSet9(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetStylisticSet9"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetStylisticSet9(global::System.Windows.DependencyObject element, bool @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetStylisticSet9"); }
-    [global::WinePogue.Phone.Stub] public static bool GetStylisticSet10(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetStylisticSet10"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetStylisticSet10(global::System.Windows.DependencyObject element, bool @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetStylisticSet10"); }
-    [global::WinePogue.Phone.Stub] public static bool GetStylisticSet11(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetStylisticSet11"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetStylisticSet11(global::System.Windows.DependencyObject element, bool @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetStylisticSet11"); }
-    [global::WinePogue.Phone.Stub] public static bool GetStylisticSet12(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetStylisticSet12"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetStylisticSet12(global::System.Windows.DependencyObject element, bool @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetStylisticSet12"); }
-    [global::WinePogue.Phone.Stub] public static bool GetStylisticSet13(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetStylisticSet13"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetStylisticSet13(global::System.Windows.DependencyObject element, bool @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetStylisticSet13"); }
-    [global::WinePogue.Phone.Stub] public static bool GetStylisticSet14(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetStylisticSet14"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetStylisticSet14(global::System.Windows.DependencyObject element, bool @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetStylisticSet14"); }
-    [global::WinePogue.Phone.Stub] public static bool GetStylisticSet15(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetStylisticSet15"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetStylisticSet15(global::System.Windows.DependencyObject element, bool @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetStylisticSet15"); }
-    [global::WinePogue.Phone.Stub] public static bool GetStylisticSet16(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetStylisticSet16"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetStylisticSet16(global::System.Windows.DependencyObject element, bool @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetStylisticSet16"); }
-    [global::WinePogue.Phone.Stub] public static bool GetStylisticSet17(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetStylisticSet17"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetStylisticSet17(global::System.Windows.DependencyObject element, bool @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetStylisticSet17"); }
-    [global::WinePogue.Phone.Stub] public static bool GetStylisticSet18(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetStylisticSet18"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetStylisticSet18(global::System.Windows.DependencyObject element, bool @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetStylisticSet18"); }
-    [global::WinePogue.Phone.Stub] public static bool GetStylisticSet19(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetStylisticSet19"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetStylisticSet19(global::System.Windows.DependencyObject element, bool @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetStylisticSet19"); }
-    [global::WinePogue.Phone.Stub] public static bool GetStylisticSet20(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetStylisticSet20"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetStylisticSet20(global::System.Windows.DependencyObject element, bool @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetStylisticSet20"); }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.FontCapitals GetCapitals(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetCapitals"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetCapitals(global::System.Windows.DependencyObject element, global::System.Windows.FontCapitals @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetCapitals"); }
-    [global::WinePogue.Phone.Stub] public static bool GetCapitalSpacing(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetCapitalSpacing"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetCapitalSpacing(global::System.Windows.DependencyObject element, bool @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetCapitalSpacing"); }
-    [global::WinePogue.Phone.Stub] public static bool GetKerning(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetKerning"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetKerning(global::System.Windows.DependencyObject element, bool @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetKerning"); }
-    [global::WinePogue.Phone.Stub] public static bool GetCaseSensitiveForms(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetCaseSensitiveForms"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetCaseSensitiveForms(global::System.Windows.DependencyObject element, bool @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetCaseSensitiveForms"); }
-    [global::WinePogue.Phone.Stub] public static bool GetHistoricalForms(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetHistoricalForms"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetHistoricalForms(global::System.Windows.DependencyObject element, bool @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetHistoricalForms"); }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.FontFraction GetFraction(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetFraction"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetFraction(global::System.Windows.DependencyObject element, global::System.Windows.FontFraction @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetFraction"); }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.FontNumeralStyle GetNumeralStyle(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetNumeralStyle"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetNumeralStyle(global::System.Windows.DependencyObject element, global::System.Windows.FontNumeralStyle @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetNumeralStyle"); }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.FontNumeralAlignment GetNumeralAlignment(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetNumeralAlignment"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetNumeralAlignment(global::System.Windows.DependencyObject element, global::System.Windows.FontNumeralAlignment @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetNumeralAlignment"); }
-    [global::WinePogue.Phone.Stub] public static bool GetSlashedZero(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetSlashedZero"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetSlashedZero(global::System.Windows.DependencyObject element, bool @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetSlashedZero"); }
-    [global::WinePogue.Phone.Stub] public static bool GetMathematicalGreek(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetMathematicalGreek"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetMathematicalGreek(global::System.Windows.DependencyObject element, bool @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetMathematicalGreek"); }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.FontVariants GetVariants(global::System.Windows.DependencyObject element) { global::WinePogue.Phone.Stub.Missing("Typography.GetVariants"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetVariants(global::System.Windows.DependencyObject element, global::System.Windows.FontVariants @value) { global::WinePogue.Phone.Stub.Missing("Typography.SetVariants"); }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AnnotationAlternatesProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "AnnotationAlternates", typeof(int), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty EastAsianExpertFormsProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "EastAsianExpertForms", typeof(bool), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty EastAsianLanguageProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "EastAsianLanguage", typeof(global::System.Windows.FontEastAsianLanguage), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty EastAsianWidthsProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "EastAsianWidths", typeof(global::System.Windows.FontEastAsianWidths), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StandardLigaturesProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "StandardLigatures", typeof(bool), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ContextualLigaturesProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "ContextualLigatures", typeof(bool), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty DiscretionaryLigaturesProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "DiscretionaryLigatures", typeof(bool), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty HistoricalLigaturesProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "HistoricalLigatures", typeof(bool), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StandardSwashesProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "StandardSwashes", typeof(int), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ContextualSwashesProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "ContextualSwashes", typeof(int), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ContextualAlternatesProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "ContextualAlternates", typeof(bool), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StylisticAlternatesProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "StylisticAlternates", typeof(int), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StylisticSet1Property = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "StylisticSet1", typeof(bool), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StylisticSet2Property = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "StylisticSet2", typeof(bool), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StylisticSet3Property = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "StylisticSet3", typeof(bool), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StylisticSet4Property = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "StylisticSet4", typeof(bool), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StylisticSet5Property = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "StylisticSet5", typeof(bool), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StylisticSet6Property = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "StylisticSet6", typeof(bool), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StylisticSet7Property = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "StylisticSet7", typeof(bool), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StylisticSet8Property = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "StylisticSet8", typeof(bool), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StylisticSet9Property = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "StylisticSet9", typeof(bool), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StylisticSet10Property = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "StylisticSet10", typeof(bool), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StylisticSet11Property = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "StylisticSet11", typeof(bool), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StylisticSet12Property = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "StylisticSet12", typeof(bool), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StylisticSet13Property = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "StylisticSet13", typeof(bool), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StylisticSet14Property = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "StylisticSet14", typeof(bool), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StylisticSet15Property = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "StylisticSet15", typeof(bool), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StylisticSet16Property = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "StylisticSet16", typeof(bool), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StylisticSet17Property = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "StylisticSet17", typeof(bool), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StylisticSet18Property = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "StylisticSet18", typeof(bool), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StylisticSet19Property = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "StylisticSet19", typeof(bool), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StylisticSet20Property = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "StylisticSet20", typeof(bool), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CapitalsProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "Capitals", typeof(global::System.Windows.FontCapitals), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CapitalSpacingProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "CapitalSpacing", typeof(bool), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty KerningProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "Kerning", typeof(bool), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CaseSensitiveFormsProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "CaseSensitiveForms", typeof(bool), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty HistoricalFormsProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "HistoricalForms", typeof(bool), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FractionProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "Fraction", typeof(global::System.Windows.FontFraction), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty NumeralStyleProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "NumeralStyle", typeof(global::System.Windows.FontNumeralStyle), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty NumeralAlignmentProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "NumeralAlignment", typeof(global::System.Windows.FontNumeralAlignment), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SlashedZeroProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "SlashedZero", typeof(bool), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty MathematicalGreekProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "MathematicalGreek", typeof(bool), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty VariantsProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Documents.Typography), "Variants", typeof(global::System.Windows.FontVariants), true);
+    [global::WinePogue.Phone.Stub] public static int GetAnnotationAlternates(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<int>(element.GetValue(AnnotationAlternatesProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetAnnotationAlternates(global::System.Windows.DependencyObject element, int @value) { element.SetValue(AnnotationAlternatesProperty, @value); }
+    [global::WinePogue.Phone.Stub] public static bool GetEastAsianExpertForms(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<bool>(element.GetValue(EastAsianExpertFormsProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetEastAsianExpertForms(global::System.Windows.DependencyObject element, bool @value) { element.SetValue(EastAsianExpertFormsProperty, @value); }
+    [global::WinePogue.Phone.Stub] public static global::System.Windows.FontEastAsianLanguage GetEastAsianLanguage(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<global::System.Windows.FontEastAsianLanguage>(element.GetValue(EastAsianLanguageProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetEastAsianLanguage(global::System.Windows.DependencyObject element, global::System.Windows.FontEastAsianLanguage @value) { element.SetValue(EastAsianLanguageProperty, @value); }
+    [global::WinePogue.Phone.Stub] public static global::System.Windows.FontEastAsianWidths GetEastAsianWidths(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<global::System.Windows.FontEastAsianWidths>(element.GetValue(EastAsianWidthsProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetEastAsianWidths(global::System.Windows.DependencyObject element, global::System.Windows.FontEastAsianWidths @value) { element.SetValue(EastAsianWidthsProperty, @value); }
+    [global::WinePogue.Phone.Stub] public static bool GetStandardLigatures(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<bool>(element.GetValue(StandardLigaturesProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetStandardLigatures(global::System.Windows.DependencyObject element, bool @value) { element.SetValue(StandardLigaturesProperty, @value); }
+    [global::WinePogue.Phone.Stub] public static bool GetContextualLigatures(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<bool>(element.GetValue(ContextualLigaturesProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetContextualLigatures(global::System.Windows.DependencyObject element, bool @value) { element.SetValue(ContextualLigaturesProperty, @value); }
+    [global::WinePogue.Phone.Stub] public static bool GetDiscretionaryLigatures(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<bool>(element.GetValue(DiscretionaryLigaturesProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetDiscretionaryLigatures(global::System.Windows.DependencyObject element, bool @value) { element.SetValue(DiscretionaryLigaturesProperty, @value); }
+    [global::WinePogue.Phone.Stub] public static bool GetHistoricalLigatures(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<bool>(element.GetValue(HistoricalLigaturesProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetHistoricalLigatures(global::System.Windows.DependencyObject element, bool @value) { element.SetValue(HistoricalLigaturesProperty, @value); }
+    [global::WinePogue.Phone.Stub] public static int GetStandardSwashes(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<int>(element.GetValue(StandardSwashesProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetStandardSwashes(global::System.Windows.DependencyObject element, int @value) { element.SetValue(StandardSwashesProperty, @value); }
+    [global::WinePogue.Phone.Stub] public static int GetContextualSwashes(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<int>(element.GetValue(ContextualSwashesProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetContextualSwashes(global::System.Windows.DependencyObject element, int @value) { element.SetValue(ContextualSwashesProperty, @value); }
+    [global::WinePogue.Phone.Stub] public static bool GetContextualAlternates(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<bool>(element.GetValue(ContextualAlternatesProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetContextualAlternates(global::System.Windows.DependencyObject element, bool @value) { element.SetValue(ContextualAlternatesProperty, @value); }
+    [global::WinePogue.Phone.Stub] public static int GetStylisticAlternates(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<int>(element.GetValue(StylisticAlternatesProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetStylisticAlternates(global::System.Windows.DependencyObject element, int @value) { element.SetValue(StylisticAlternatesProperty, @value); }
+    [global::WinePogue.Phone.Stub] public static bool GetStylisticSet1(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<bool>(element.GetValue(StylisticSet1Property)); }
+    [global::WinePogue.Phone.Stub] public static void SetStylisticSet1(global::System.Windows.DependencyObject element, bool @value) { element.SetValue(StylisticSet1Property, @value); }
+    [global::WinePogue.Phone.Stub] public static bool GetStylisticSet2(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<bool>(element.GetValue(StylisticSet2Property)); }
+    [global::WinePogue.Phone.Stub] public static void SetStylisticSet2(global::System.Windows.DependencyObject element, bool @value) { element.SetValue(StylisticSet2Property, @value); }
+    [global::WinePogue.Phone.Stub] public static bool GetStylisticSet3(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<bool>(element.GetValue(StylisticSet3Property)); }
+    [global::WinePogue.Phone.Stub] public static void SetStylisticSet3(global::System.Windows.DependencyObject element, bool @value) { element.SetValue(StylisticSet3Property, @value); }
+    [global::WinePogue.Phone.Stub] public static bool GetStylisticSet4(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<bool>(element.GetValue(StylisticSet4Property)); }
+    [global::WinePogue.Phone.Stub] public static void SetStylisticSet4(global::System.Windows.DependencyObject element, bool @value) { element.SetValue(StylisticSet4Property, @value); }
+    [global::WinePogue.Phone.Stub] public static bool GetStylisticSet5(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<bool>(element.GetValue(StylisticSet5Property)); }
+    [global::WinePogue.Phone.Stub] public static void SetStylisticSet5(global::System.Windows.DependencyObject element, bool @value) { element.SetValue(StylisticSet5Property, @value); }
+    [global::WinePogue.Phone.Stub] public static bool GetStylisticSet6(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<bool>(element.GetValue(StylisticSet6Property)); }
+    [global::WinePogue.Phone.Stub] public static void SetStylisticSet6(global::System.Windows.DependencyObject element, bool @value) { element.SetValue(StylisticSet6Property, @value); }
+    [global::WinePogue.Phone.Stub] public static bool GetStylisticSet7(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<bool>(element.GetValue(StylisticSet7Property)); }
+    [global::WinePogue.Phone.Stub] public static void SetStylisticSet7(global::System.Windows.DependencyObject element, bool @value) { element.SetValue(StylisticSet7Property, @value); }
+    [global::WinePogue.Phone.Stub] public static bool GetStylisticSet8(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<bool>(element.GetValue(StylisticSet8Property)); }
+    [global::WinePogue.Phone.Stub] public static void SetStylisticSet8(global::System.Windows.DependencyObject element, bool @value) { element.SetValue(StylisticSet8Property, @value); }
+    [global::WinePogue.Phone.Stub] public static bool GetStylisticSet9(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<bool>(element.GetValue(StylisticSet9Property)); }
+    [global::WinePogue.Phone.Stub] public static void SetStylisticSet9(global::System.Windows.DependencyObject element, bool @value) { element.SetValue(StylisticSet9Property, @value); }
+    [global::WinePogue.Phone.Stub] public static bool GetStylisticSet10(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<bool>(element.GetValue(StylisticSet10Property)); }
+    [global::WinePogue.Phone.Stub] public static void SetStylisticSet10(global::System.Windows.DependencyObject element, bool @value) { element.SetValue(StylisticSet10Property, @value); }
+    [global::WinePogue.Phone.Stub] public static bool GetStylisticSet11(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<bool>(element.GetValue(StylisticSet11Property)); }
+    [global::WinePogue.Phone.Stub] public static void SetStylisticSet11(global::System.Windows.DependencyObject element, bool @value) { element.SetValue(StylisticSet11Property, @value); }
+    [global::WinePogue.Phone.Stub] public static bool GetStylisticSet12(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<bool>(element.GetValue(StylisticSet12Property)); }
+    [global::WinePogue.Phone.Stub] public static void SetStylisticSet12(global::System.Windows.DependencyObject element, bool @value) { element.SetValue(StylisticSet12Property, @value); }
+    [global::WinePogue.Phone.Stub] public static bool GetStylisticSet13(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<bool>(element.GetValue(StylisticSet13Property)); }
+    [global::WinePogue.Phone.Stub] public static void SetStylisticSet13(global::System.Windows.DependencyObject element, bool @value) { element.SetValue(StylisticSet13Property, @value); }
+    [global::WinePogue.Phone.Stub] public static bool GetStylisticSet14(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<bool>(element.GetValue(StylisticSet14Property)); }
+    [global::WinePogue.Phone.Stub] public static void SetStylisticSet14(global::System.Windows.DependencyObject element, bool @value) { element.SetValue(StylisticSet14Property, @value); }
+    [global::WinePogue.Phone.Stub] public static bool GetStylisticSet15(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<bool>(element.GetValue(StylisticSet15Property)); }
+    [global::WinePogue.Phone.Stub] public static void SetStylisticSet15(global::System.Windows.DependencyObject element, bool @value) { element.SetValue(StylisticSet15Property, @value); }
+    [global::WinePogue.Phone.Stub] public static bool GetStylisticSet16(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<bool>(element.GetValue(StylisticSet16Property)); }
+    [global::WinePogue.Phone.Stub] public static void SetStylisticSet16(global::System.Windows.DependencyObject element, bool @value) { element.SetValue(StylisticSet16Property, @value); }
+    [global::WinePogue.Phone.Stub] public static bool GetStylisticSet17(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<bool>(element.GetValue(StylisticSet17Property)); }
+    [global::WinePogue.Phone.Stub] public static void SetStylisticSet17(global::System.Windows.DependencyObject element, bool @value) { element.SetValue(StylisticSet17Property, @value); }
+    [global::WinePogue.Phone.Stub] public static bool GetStylisticSet18(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<bool>(element.GetValue(StylisticSet18Property)); }
+    [global::WinePogue.Phone.Stub] public static void SetStylisticSet18(global::System.Windows.DependencyObject element, bool @value) { element.SetValue(StylisticSet18Property, @value); }
+    [global::WinePogue.Phone.Stub] public static bool GetStylisticSet19(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<bool>(element.GetValue(StylisticSet19Property)); }
+    [global::WinePogue.Phone.Stub] public static void SetStylisticSet19(global::System.Windows.DependencyObject element, bool @value) { element.SetValue(StylisticSet19Property, @value); }
+    [global::WinePogue.Phone.Stub] public static bool GetStylisticSet20(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<bool>(element.GetValue(StylisticSet20Property)); }
+    [global::WinePogue.Phone.Stub] public static void SetStylisticSet20(global::System.Windows.DependencyObject element, bool @value) { element.SetValue(StylisticSet20Property, @value); }
+    [global::WinePogue.Phone.Stub] public static global::System.Windows.FontCapitals GetCapitals(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<global::System.Windows.FontCapitals>(element.GetValue(CapitalsProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetCapitals(global::System.Windows.DependencyObject element, global::System.Windows.FontCapitals @value) { element.SetValue(CapitalsProperty, @value); }
+    [global::WinePogue.Phone.Stub] public static bool GetCapitalSpacing(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<bool>(element.GetValue(CapitalSpacingProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetCapitalSpacing(global::System.Windows.DependencyObject element, bool @value) { element.SetValue(CapitalSpacingProperty, @value); }
+    [global::WinePogue.Phone.Stub] public static bool GetKerning(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<bool>(element.GetValue(KerningProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetKerning(global::System.Windows.DependencyObject element, bool @value) { element.SetValue(KerningProperty, @value); }
+    [global::WinePogue.Phone.Stub] public static bool GetCaseSensitiveForms(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<bool>(element.GetValue(CaseSensitiveFormsProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetCaseSensitiveForms(global::System.Windows.DependencyObject element, bool @value) { element.SetValue(CaseSensitiveFormsProperty, @value); }
+    [global::WinePogue.Phone.Stub] public static bool GetHistoricalForms(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<bool>(element.GetValue(HistoricalFormsProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetHistoricalForms(global::System.Windows.DependencyObject element, bool @value) { element.SetValue(HistoricalFormsProperty, @value); }
+    [global::WinePogue.Phone.Stub] public static global::System.Windows.FontFraction GetFraction(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<global::System.Windows.FontFraction>(element.GetValue(FractionProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetFraction(global::System.Windows.DependencyObject element, global::System.Windows.FontFraction @value) { element.SetValue(FractionProperty, @value); }
+    [global::WinePogue.Phone.Stub] public static global::System.Windows.FontNumeralStyle GetNumeralStyle(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<global::System.Windows.FontNumeralStyle>(element.GetValue(NumeralStyleProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetNumeralStyle(global::System.Windows.DependencyObject element, global::System.Windows.FontNumeralStyle @value) { element.SetValue(NumeralStyleProperty, @value); }
+    [global::WinePogue.Phone.Stub] public static global::System.Windows.FontNumeralAlignment GetNumeralAlignment(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<global::System.Windows.FontNumeralAlignment>(element.GetValue(NumeralAlignmentProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetNumeralAlignment(global::System.Windows.DependencyObject element, global::System.Windows.FontNumeralAlignment @value) { element.SetValue(NumeralAlignmentProperty, @value); }
+    [global::WinePogue.Phone.Stub] public static bool GetSlashedZero(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<bool>(element.GetValue(SlashedZeroProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetSlashedZero(global::System.Windows.DependencyObject element, bool @value) { element.SetValue(SlashedZeroProperty, @value); }
+    [global::WinePogue.Phone.Stub] public static bool GetMathematicalGreek(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<bool>(element.GetValue(MathematicalGreekProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetMathematicalGreek(global::System.Windows.DependencyObject element, bool @value) { element.SetValue(MathematicalGreekProperty, @value); }
+    [global::WinePogue.Phone.Stub] public static global::System.Windows.FontVariants GetVariants(global::System.Windows.DependencyObject element) { return global::WinePogue.Phone.Properties.As<global::System.Windows.FontVariants>(element.GetValue(VariantsProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetVariants(global::System.Windows.DependencyObject element, global::System.Windows.FontVariants @value) { element.SetValue(VariantsProperty, @value); }
 }
 }
 namespace System.Windows.Documents {
@@ -3296,30 +3060,6 @@ namespace System.Windows {
 }
 namespace System.Windows {
 public partial struct Duration {
-    [global::WinePogue.Phone.Stub] public bool HasTimeSpan { get { global::WinePogue.Phone.Stub.Missing("Duration.HasTimeSpan"); return default; } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.Duration Automatic { get { global::WinePogue.Phone.Stub.Missing("Duration.Automatic"); return default; } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.Duration Forever { get { global::WinePogue.Phone.Stub.Missing("Duration.Forever"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.TimeSpan TimeSpan { get { global::WinePogue.Phone.Stub.Missing("Duration.TimeSpan"); return default; } }
-    [global::WinePogue.Phone.Stub] public Duration(global::System.TimeSpan timeSpan) : this() { global::WinePogue.Phone.Stub.Missing("Duration..ctor"); }
-    [global::WinePogue.Phone.Stub] public static implicit operator global::System.Windows.Duration(global::System.TimeSpan timeSpan) { global::WinePogue.Phone.Stub.Missing("Duration.op_Implicit"); return default; }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.Duration operator +(global::System.Windows.Duration t1, global::System.Windows.Duration t2) { global::WinePogue.Phone.Stub.Missing("Duration.op_Addition"); return default; }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.Duration operator -(global::System.Windows.Duration t1, global::System.Windows.Duration t2) { global::WinePogue.Phone.Stub.Missing("Duration.op_Subtraction"); return default; }
-    [global::WinePogue.Phone.Stub] public static bool operator ==(global::System.Windows.Duration t1, global::System.Windows.Duration t2) { global::WinePogue.Phone.Stub.Missing("Duration.op_Equality"); return default; }
-    [global::WinePogue.Phone.Stub] public static bool operator !=(global::System.Windows.Duration t1, global::System.Windows.Duration t2) { global::WinePogue.Phone.Stub.Missing("Duration.op_Inequality"); return default; }
-    [global::WinePogue.Phone.Stub] public static bool operator >(global::System.Windows.Duration t1, global::System.Windows.Duration t2) { global::WinePogue.Phone.Stub.Missing("Duration.op_GreaterThan"); return default; }
-    [global::WinePogue.Phone.Stub] public static bool operator >=(global::System.Windows.Duration t1, global::System.Windows.Duration t2) { global::WinePogue.Phone.Stub.Missing("Duration.op_GreaterThanOrEqual"); return default; }
-    [global::WinePogue.Phone.Stub] public static bool operator <(global::System.Windows.Duration t1, global::System.Windows.Duration t2) { global::WinePogue.Phone.Stub.Missing("Duration.op_LessThan"); return default; }
-    [global::WinePogue.Phone.Stub] public static bool operator <=(global::System.Windows.Duration t1, global::System.Windows.Duration t2) { global::WinePogue.Phone.Stub.Missing("Duration.op_LessThanOrEqual"); return default; }
-    [global::WinePogue.Phone.Stub] public static int Compare(global::System.Windows.Duration t1, global::System.Windows.Duration t2) { global::WinePogue.Phone.Stub.Missing("Duration.Compare"); return default; }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.Duration Plus(global::System.Windows.Duration duration) { global::WinePogue.Phone.Stub.Missing("Duration.Plus"); return default; }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.Duration operator +(global::System.Windows.Duration duration) { global::WinePogue.Phone.Stub.Missing("Duration.op_UnaryPlus"); return default; }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Duration Add(global::System.Windows.Duration duration) { global::WinePogue.Phone.Stub.Missing("Duration.Add"); return default; }
-    [global::WinePogue.Phone.Stub] public override bool Equals(object @value) { global::WinePogue.Phone.Stub.Missing("Duration.Equals"); return default; }
-    [global::WinePogue.Phone.Stub] public bool Equals(global::System.Windows.Duration duration) { global::WinePogue.Phone.Stub.Missing("Duration.Equals"); return default; }
-    [global::WinePogue.Phone.Stub] public static bool Equals(global::System.Windows.Duration t1, global::System.Windows.Duration t2) { global::WinePogue.Phone.Stub.Missing("Duration.Equals"); return default; }
-    [global::WinePogue.Phone.Stub] public override int GetHashCode() { global::WinePogue.Phone.Stub.Missing("Duration.GetHashCode"); return default; }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Duration Subtract(global::System.Windows.Duration duration) { global::WinePogue.Phone.Stub.Missing("Duration.Subtract"); return default; }
-    [global::WinePogue.Phone.Stub] public override string ToString() { global::WinePogue.Phone.Stub.Missing("Duration.ToString"); return default; }
 }
 }
 namespace System.Windows {
@@ -3345,7 +3085,6 @@ public sealed partial class EventTrigger : global::System.Windows.TriggerBase {
 }
 namespace System.Windows {
 public partial class ExceptionRoutedEventArgs : global::System.Windows.RoutedEventArgs {
-    [global::WinePogue.Phone.Stub] public global::System.Exception ErrorException { get { global::WinePogue.Phone.Stub.Missing("ExceptionRoutedEventArgs.ErrorException"); return default; } }
     [global::WinePogue.Phone.Stub] internal ExceptionRoutedEventArgs() { }
 }
 }
@@ -3359,8 +3098,8 @@ public abstract partial class Expression {
 }
 namespace System.Windows {
 public sealed partial class ExtensionPart : global::System.Windows.ExternalPart {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SourceProperty;
-    [global::WinePogue.Phone.Stub] public override global::System.Uri Source { get { global::WinePogue.Phone.Stub.Missing("ExtensionPart.Source"); return default; } set { global::WinePogue.Phone.Stub.Missing("ExtensionPart.Source"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SourceProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.ExtensionPart), "Source", typeof(global::System.Uri), false);
+    [global::WinePogue.Phone.Stub] public override global::System.Uri Source { get { return global::WinePogue.Phone.Properties.As<global::System.Uri>(GetValue(SourceProperty)); } set { SetValue(SourceProperty, value); } }
     [global::WinePogue.Phone.Stub] public ExtensionPart() { global::WinePogue.Phone.Stub.Missing("ExtensionPart..ctor"); }
 }
 }
@@ -3446,39 +3185,18 @@ public enum FontNumeralStyle : int {
 }
 namespace System.Windows {
 public partial struct FontStretch {
-    [global::WinePogue.Phone.Stub] public static bool operator ==(global::System.Windows.FontStretch left, global::System.Windows.FontStretch right) { global::WinePogue.Phone.Stub.Missing("FontStretch.op_Equality"); return default; }
-    [global::WinePogue.Phone.Stub] public static bool operator !=(global::System.Windows.FontStretch left, global::System.Windows.FontStretch right) { global::WinePogue.Phone.Stub.Missing("FontStretch.op_Inequality"); return default; }
-    [global::WinePogue.Phone.Stub] public override bool Equals(object obj) { global::WinePogue.Phone.Stub.Missing("FontStretch.Equals"); return default; }
-    [global::WinePogue.Phone.Stub] public override int GetHashCode() { global::WinePogue.Phone.Stub.Missing("FontStretch.GetHashCode"); return default; }
-    [global::WinePogue.Phone.Stub] public override string ToString() { global::WinePogue.Phone.Stub.Missing("FontStretch.ToString"); return default; }
 }
 }
 namespace System.Windows {
 public static partial class FontStretches {
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.FontStretch Condensed { get { global::WinePogue.Phone.Stub.Missing("FontStretches.Condensed"); return default; } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.FontStretch Expanded { get { global::WinePogue.Phone.Stub.Missing("FontStretches.Expanded"); return default; } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.FontStretch ExtraCondensed { get { global::WinePogue.Phone.Stub.Missing("FontStretches.ExtraCondensed"); return default; } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.FontStretch ExtraExpanded { get { global::WinePogue.Phone.Stub.Missing("FontStretches.ExtraExpanded"); return default; } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.FontStretch Normal { get { global::WinePogue.Phone.Stub.Missing("FontStretches.Normal"); return default; } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.FontStretch SemiCondensed { get { global::WinePogue.Phone.Stub.Missing("FontStretches.SemiCondensed"); return default; } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.FontStretch SemiExpanded { get { global::WinePogue.Phone.Stub.Missing("FontStretches.SemiExpanded"); return default; } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.FontStretch UltraCondensed { get { global::WinePogue.Phone.Stub.Missing("FontStretches.UltraCondensed"); return default; } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.FontStretch UltraExpanded { get { global::WinePogue.Phone.Stub.Missing("FontStretches.UltraExpanded"); return default; } }
 }
 }
 namespace System.Windows {
 public partial struct FontStyle {
-    [global::WinePogue.Phone.Stub] public static bool operator ==(global::System.Windows.FontStyle left, global::System.Windows.FontStyle right) { global::WinePogue.Phone.Stub.Missing("FontStyle.op_Equality"); return default; }
-    [global::WinePogue.Phone.Stub] public static bool operator !=(global::System.Windows.FontStyle left, global::System.Windows.FontStyle right) { global::WinePogue.Phone.Stub.Missing("FontStyle.op_Inequality"); return default; }
-    [global::WinePogue.Phone.Stub] public override bool Equals(object obj) { global::WinePogue.Phone.Stub.Missing("FontStyle.Equals"); return default; }
-    [global::WinePogue.Phone.Stub] public override int GetHashCode() { global::WinePogue.Phone.Stub.Missing("FontStyle.GetHashCode"); return default; }
-    [global::WinePogue.Phone.Stub] public override string ToString() { global::WinePogue.Phone.Stub.Missing("FontStyle.ToString"); return default; }
 }
 }
 namespace System.Windows {
 public static partial class FontStyles {
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.FontStyle Normal { get { global::WinePogue.Phone.Stub.Missing("FontStyles.Normal"); return default; } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.FontStyle Italic { get { global::WinePogue.Phone.Stub.Missing("FontStyles.Italic"); return default; } }
 }
 }
 namespace System.Windows {
@@ -3494,88 +3212,62 @@ public enum FontVariants : int {
 }
 namespace System.Windows {
 public partial struct FontWeight {
-    [global::WinePogue.Phone.Stub] public static bool operator ==(global::System.Windows.FontWeight left, global::System.Windows.FontWeight right) { global::WinePogue.Phone.Stub.Missing("FontWeight.op_Equality"); return default; }
-    [global::WinePogue.Phone.Stub] public static bool operator !=(global::System.Windows.FontWeight left, global::System.Windows.FontWeight right) { global::WinePogue.Phone.Stub.Missing("FontWeight.op_Inequality"); return default; }
-    [global::WinePogue.Phone.Stub] public override bool Equals(object obj) { global::WinePogue.Phone.Stub.Missing("FontWeight.Equals"); return default; }
-    [global::WinePogue.Phone.Stub] public override int GetHashCode() { global::WinePogue.Phone.Stub.Missing("FontWeight.GetHashCode"); return default; }
-    [global::WinePogue.Phone.Stub] public override string ToString() { global::WinePogue.Phone.Stub.Missing("FontWeight.ToString"); return default; }
 }
 }
 namespace System.Windows {
 public static partial class FontWeights {
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.FontWeight Black { get { global::WinePogue.Phone.Stub.Missing("FontWeights.Black"); return default; } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.FontWeight Bold { get { global::WinePogue.Phone.Stub.Missing("FontWeights.Bold"); return default; } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.FontWeight ExtraBlack { get { global::WinePogue.Phone.Stub.Missing("FontWeights.ExtraBlack"); return default; } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.FontWeight ExtraBold { get { global::WinePogue.Phone.Stub.Missing("FontWeights.ExtraBold"); return default; } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.FontWeight ExtraLight { get { global::WinePogue.Phone.Stub.Missing("FontWeights.ExtraLight"); return default; } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.FontWeight Light { get { global::WinePogue.Phone.Stub.Missing("FontWeights.Light"); return default; } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.FontWeight Medium { get { global::WinePogue.Phone.Stub.Missing("FontWeights.Medium"); return default; } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.FontWeight Normal { get { global::WinePogue.Phone.Stub.Missing("FontWeights.Normal"); return default; } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.FontWeight SemiBold { get { global::WinePogue.Phone.Stub.Missing("FontWeights.SemiBold"); return default; } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.FontWeight Thin { get { global::WinePogue.Phone.Stub.Missing("FontWeights.Thin"); return default; } }
 }
 }
 namespace System.Windows {
 public abstract partial class FrameworkElement : global::System.Windows.UIElement {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty NameProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TagProperty;
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty NameProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.FrameworkElement), "Name", typeof(string), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TagProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.FrameworkElement), "Tag", typeof(object), false);
     [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.RoutedEvent LoadedEvent;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CursorProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty DataContextProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty LanguageProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ActualWidthProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ActualHeightProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty WidthProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty HeightProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty MinWidthProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty MaxWidthProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty MinHeightProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty MaxHeightProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty HorizontalAlignmentProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty VerticalAlignmentProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty MarginProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StyleProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FlowDirectionProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty UseOptimizedManipulationRoutingProperty;
-    [global::WinePogue.Phone.Stub] public string Name { get { global::WinePogue.Phone.Stub.Missing("FrameworkElement.Name"); return default; } set { global::WinePogue.Phone.Stub.Missing("FrameworkElement.Name"); } }
-    [global::WinePogue.Phone.Stub] public object Tag { get { global::WinePogue.Phone.Stub.Missing("FrameworkElement.Tag"); return default; } set { global::WinePogue.Phone.Stub.Missing("FrameworkElement.Tag"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Input.Cursor Cursor { get { global::WinePogue.Phone.Stub.Missing("FrameworkElement.Cursor"); return default; } set { global::WinePogue.Phone.Stub.Missing("FrameworkElement.Cursor"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Markup.XmlLanguage Language { get { global::WinePogue.Phone.Stub.Missing("FrameworkElement.Language"); return default; } set { global::WinePogue.Phone.Stub.Missing("FrameworkElement.Language"); } }
-    [global::WinePogue.Phone.Stub] public object DataContext { get { global::WinePogue.Phone.Stub.Missing("FrameworkElement.DataContext"); return default; } set { global::WinePogue.Phone.Stub.Missing("FrameworkElement.DataContext"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.TriggerCollection Triggers { get { global::WinePogue.Phone.Stub.Missing("FrameworkElement.Triggers"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.ResourceDictionary Resources { get { global::WinePogue.Phone.Stub.Missing("FrameworkElement.Resources"); return default; } set { global::WinePogue.Phone.Stub.Missing("FrameworkElement.Resources"); } }
-    [global::WinePogue.Phone.Stub] public double ActualWidth { get { global::WinePogue.Phone.Stub.Missing("FrameworkElement.ActualWidth"); return default; } }
-    [global::WinePogue.Phone.Stub] public double ActualHeight { get { global::WinePogue.Phone.Stub.Missing("FrameworkElement.ActualHeight"); return default; } }
-    [global::WinePogue.Phone.Stub] public double Width { get { global::WinePogue.Phone.Stub.Missing("FrameworkElement.Width"); return default; } set { global::WinePogue.Phone.Stub.Missing("FrameworkElement.Width"); } }
-    [global::WinePogue.Phone.Stub] public double Height { get { global::WinePogue.Phone.Stub.Missing("FrameworkElement.Height"); return default; } set { global::WinePogue.Phone.Stub.Missing("FrameworkElement.Height"); } }
-    [global::WinePogue.Phone.Stub] public double MinWidth { get { global::WinePogue.Phone.Stub.Missing("FrameworkElement.MinWidth"); return default; } set { global::WinePogue.Phone.Stub.Missing("FrameworkElement.MinWidth"); } }
-    [global::WinePogue.Phone.Stub] public double MaxWidth { get { global::WinePogue.Phone.Stub.Missing("FrameworkElement.MaxWidth"); return default; } set { global::WinePogue.Phone.Stub.Missing("FrameworkElement.MaxWidth"); } }
-    [global::WinePogue.Phone.Stub] public double MinHeight { get { global::WinePogue.Phone.Stub.Missing("FrameworkElement.MinHeight"); return default; } set { global::WinePogue.Phone.Stub.Missing("FrameworkElement.MinHeight"); } }
-    [global::WinePogue.Phone.Stub] public double MaxHeight { get { global::WinePogue.Phone.Stub.Missing("FrameworkElement.MaxHeight"); return default; } set { global::WinePogue.Phone.Stub.Missing("FrameworkElement.MaxHeight"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.HorizontalAlignment HorizontalAlignment { get { global::WinePogue.Phone.Stub.Missing("FrameworkElement.HorizontalAlignment"); return default; } set { global::WinePogue.Phone.Stub.Missing("FrameworkElement.HorizontalAlignment"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.VerticalAlignment VerticalAlignment { get { global::WinePogue.Phone.Stub.Missing("FrameworkElement.VerticalAlignment"); return default; } set { global::WinePogue.Phone.Stub.Missing("FrameworkElement.VerticalAlignment"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Thickness Margin { get { global::WinePogue.Phone.Stub.Missing("FrameworkElement.Margin"); return default; } set { global::WinePogue.Phone.Stub.Missing("FrameworkElement.Margin"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Style Style { get { global::WinePogue.Phone.Stub.Missing("FrameworkElement.Style"); return default; } set { global::WinePogue.Phone.Stub.Missing("FrameworkElement.Style"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.DependencyObject Parent { get { global::WinePogue.Phone.Stub.Missing("FrameworkElement.Parent"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.FlowDirection FlowDirection { get { global::WinePogue.Phone.Stub.Missing("FrameworkElement.FlowDirection"); return default; } set { global::WinePogue.Phone.Stub.Missing("FrameworkElement.FlowDirection"); } }
-    [global::WinePogue.Phone.Stub] public bool UseOptimizedManipulationRouting { get { global::WinePogue.Phone.Stub.Missing("FrameworkElement.UseOptimizedManipulationRouting"); return default; } set { global::WinePogue.Phone.Stub.Missing("FrameworkElement.UseOptimizedManipulationRouting"); } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.SizeChangedEventHandler SizeChanged { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler LayoutUpdated { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.Controls.ValidationErrorEventArgs> BindingValidationError { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler Loaded { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler Unloaded { add { } remove { } }
-    [global::WinePogue.Phone.Stub] protected FrameworkElement() { global::WinePogue.Phone.Stub.Missing("FrameworkElement..ctor"); }
-    [global::WinePogue.Phone.Stub] public object FindName(string name) { global::WinePogue.Phone.Stub.Missing("FrameworkElement.FindName"); return default; }
-    [global::WinePogue.Phone.Stub] protected virtual global::System.Windows.Size MeasureOverride(global::System.Windows.Size availableSize) { global::WinePogue.Phone.Stub.Missing("FrameworkElement.MeasureOverride"); return default; }
-    [global::WinePogue.Phone.Stub] protected virtual global::System.Windows.Size ArrangeOverride(global::System.Windows.Size finalSize) { global::WinePogue.Phone.Stub.Missing("FrameworkElement.ArrangeOverride"); return default; }
-    [global::WinePogue.Phone.Stub] public virtual void OnApplyTemplate() { global::WinePogue.Phone.Stub.Missing("FrameworkElement.OnApplyTemplate"); }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Data.BindingExpressionBase SetBinding(global::System.Windows.DependencyProperty dp, global::System.Windows.Data.Binding binding) { global::WinePogue.Phone.Stub.Missing("FrameworkElement.SetBinding"); return default; }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Data.BindingExpression GetBindingExpression(global::System.Windows.DependencyProperty dp) { global::WinePogue.Phone.Stub.Missing("FrameworkElement.GetBindingExpression"); return default; }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CursorProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.FrameworkElement), "Cursor", typeof(global::System.Windows.Input.Cursor), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty DataContextProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.FrameworkElement), "DataContext", typeof(object), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty LanguageProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.FrameworkElement), "Language", typeof(global::System.Windows.Markup.XmlLanguage), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ActualWidthProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.FrameworkElement), "ActualWidth", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ActualHeightProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.FrameworkElement), "ActualHeight", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty WidthProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.FrameworkElement), "Width", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty HeightProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.FrameworkElement), "Height", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty MinWidthProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.FrameworkElement), "MinWidth", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty MaxWidthProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.FrameworkElement), "MaxWidth", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty MinHeightProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.FrameworkElement), "MinHeight", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty MaxHeightProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.FrameworkElement), "MaxHeight", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty HorizontalAlignmentProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.FrameworkElement), "HorizontalAlignment", typeof(global::System.Windows.HorizontalAlignment), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty VerticalAlignmentProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.FrameworkElement), "VerticalAlignment", typeof(global::System.Windows.VerticalAlignment), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty MarginProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.FrameworkElement), "Margin", typeof(global::System.Windows.Thickness), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StyleProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.FrameworkElement), "Style", typeof(global::System.Windows.Style), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FlowDirectionProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.FrameworkElement), "FlowDirection", typeof(global::System.Windows.FlowDirection), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty UseOptimizedManipulationRoutingProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.FrameworkElement), "UseOptimizedManipulationRouting", typeof(bool), false);
+    [global::WinePogue.Phone.Stub] public string Name { get { return global::WinePogue.Phone.Properties.As<string>(GetValue(NameProperty)); } set { SetValue(NameProperty, value); } }
+    [global::WinePogue.Phone.Stub] public object Tag { get { return global::WinePogue.Phone.Properties.As<object>(GetValue(TagProperty)); } set { SetValue(TagProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Input.Cursor Cursor { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Input.Cursor>(GetValue(CursorProperty)); } set { SetValue(CursorProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Markup.XmlLanguage Language { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Markup.XmlLanguage>(GetValue(LanguageProperty)); } set { SetValue(LanguageProperty, value); } }
+    [global::WinePogue.Phone.Stub] public object DataContext { get { return global::WinePogue.Phone.Properties.As<object>(GetValue(DataContextProperty)); } set { SetValue(DataContextProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double ActualWidth { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(ActualWidthProperty)); } }
+    [global::WinePogue.Phone.Stub] public double ActualHeight { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(ActualHeightProperty)); } }
+    [global::WinePogue.Phone.Stub] public double Width { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(WidthProperty)); } set { SetValue(WidthProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double Height { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(HeightProperty)); } set { SetValue(HeightProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double MinWidth { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(MinWidthProperty)); } set { SetValue(MinWidthProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double MaxWidth { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(MaxWidthProperty)); } set { SetValue(MaxWidthProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double MinHeight { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(MinHeightProperty)); } set { SetValue(MinHeightProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double MaxHeight { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(MaxHeightProperty)); } set { SetValue(MaxHeightProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.HorizontalAlignment HorizontalAlignment { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.HorizontalAlignment>(GetValue(HorizontalAlignmentProperty)); } set { SetValue(HorizontalAlignmentProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.VerticalAlignment VerticalAlignment { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.VerticalAlignment>(GetValue(VerticalAlignmentProperty)); } set { SetValue(VerticalAlignmentProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Thickness Margin { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Thickness>(GetValue(MarginProperty)); } set { SetValue(MarginProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Style Style { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Style>(GetValue(StyleProperty)); } set { SetValue(StyleProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.FlowDirection FlowDirection { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.FlowDirection>(GetValue(FlowDirectionProperty)); } set { SetValue(FlowDirectionProperty, value); } }
+    [global::WinePogue.Phone.Stub] public bool UseOptimizedManipulationRouting { get { return global::WinePogue.Phone.Properties.As<bool>(GetValue(UseOptimizedManipulationRoutingProperty)); } set { SetValue(UseOptimizedManipulationRoutingProperty, value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.SizeChangedEventHandler SizeChanged { add { global::WinePogue.Phone.Events.Add(this, "SizeChanged", value); } remove { global::WinePogue.Phone.Events.Remove(this, "SizeChanged", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler LayoutUpdated { add { global::WinePogue.Phone.Events.Add(this, "LayoutUpdated", value); } remove { global::WinePogue.Phone.Events.Remove(this, "LayoutUpdated", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.Controls.ValidationErrorEventArgs> BindingValidationError { add { global::WinePogue.Phone.Events.Add(this, "BindingValidationError", value); } remove { global::WinePogue.Phone.Events.Remove(this, "BindingValidationError", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler Loaded { add { global::WinePogue.Phone.Events.Add(this, "Loaded", value); } remove { global::WinePogue.Phone.Events.Remove(this, "Loaded", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler Unloaded { add { global::WinePogue.Phone.Events.Add(this, "Unloaded", value); } remove { global::WinePogue.Phone.Events.Remove(this, "Unloaded", value); } }
 }
 }
 namespace System.Windows {
 public abstract partial class FrameworkTemplate : global::System.Windows.DependencyObject {
-    [global::WinePogue.Phone.Stub] protected FrameworkTemplate() { global::WinePogue.Phone.Stub.Missing("FrameworkTemplate..ctor"); }
 }
 }
 namespace System.Windows {
@@ -3588,20 +3280,6 @@ public partial class GpuInformation {
 }
 namespace System.Windows {
 public partial struct GridLength {
-    [global::WinePogue.Phone.Stub] public bool IsAbsolute { get { global::WinePogue.Phone.Stub.Missing("GridLength.IsAbsolute"); return default; } }
-    [global::WinePogue.Phone.Stub] public bool IsAuto { get { global::WinePogue.Phone.Stub.Missing("GridLength.IsAuto"); return default; } }
-    [global::WinePogue.Phone.Stub] public bool IsStar { get { global::WinePogue.Phone.Stub.Missing("GridLength.IsStar"); return default; } }
-    [global::WinePogue.Phone.Stub] public double Value { get { global::WinePogue.Phone.Stub.Missing("GridLength.Value"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.GridUnitType GridUnitType { get { global::WinePogue.Phone.Stub.Missing("GridLength.GridUnitType"); return default; } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.GridLength Auto { get { global::WinePogue.Phone.Stub.Missing("GridLength.Auto"); return default; } }
-    [global::WinePogue.Phone.Stub] public GridLength(double pixels) : this() { global::WinePogue.Phone.Stub.Missing("GridLength..ctor"); }
-    [global::WinePogue.Phone.Stub] public GridLength(double @value, global::System.Windows.GridUnitType type) : this() { global::WinePogue.Phone.Stub.Missing("GridLength..ctor"); }
-    [global::WinePogue.Phone.Stub] public static bool operator ==(global::System.Windows.GridLength gl1, global::System.Windows.GridLength gl2) { global::WinePogue.Phone.Stub.Missing("GridLength.op_Equality"); return default; }
-    [global::WinePogue.Phone.Stub] public static bool operator !=(global::System.Windows.GridLength gl1, global::System.Windows.GridLength gl2) { global::WinePogue.Phone.Stub.Missing("GridLength.op_Inequality"); return default; }
-    [global::WinePogue.Phone.Stub] public override bool Equals(object oCompare) { global::WinePogue.Phone.Stub.Missing("GridLength.Equals"); return default; }
-    [global::WinePogue.Phone.Stub] public bool Equals(global::System.Windows.GridLength gridLength) { global::WinePogue.Phone.Stub.Missing("GridLength.Equals"); return default; }
-    [global::WinePogue.Phone.Stub] public override int GetHashCode() { global::WinePogue.Phone.Stub.Missing("GridLength.GetHashCode"); return default; }
-    [global::WinePogue.Phone.Stub] public override string ToString() { global::WinePogue.Phone.Stub.Missing("GridLength.ToString"); return default; }
 }
 }
 namespace System.Windows {
@@ -3637,10 +3315,10 @@ public partial interface IApplicationService {
 }
 namespace System.Windows {
 public sealed partial class Icon : global::System.Windows.DependencyObject {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SizeProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SourceProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Size Size { get { global::WinePogue.Phone.Stub.Missing("Icon.Size"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Uri Source { get { global::WinePogue.Phone.Stub.Missing("Icon.Source"); return default; } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SizeProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Icon), "Size", typeof(global::System.Windows.Size), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SourceProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Icon), "Source", typeof(global::System.Uri), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Size Size { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Size>(GetValue(SizeProperty)); } }
+    [global::WinePogue.Phone.Stub] public global::System.Uri Source { get { return global::WinePogue.Phone.Properties.As<global::System.Uri>(GetValue(SourceProperty)); } }
     [global::WinePogue.Phone.Stub] public Icon() { global::WinePogue.Phone.Stub.Missing("Icon..ctor"); }
 }
 }
@@ -3719,9 +3397,6 @@ public static partial class FocusManager {
 }
 namespace System.Windows.Input {
 public sealed partial class GestureEventArgs : global::System.Windows.RoutedEventArgs {
-    [global::WinePogue.Phone.Stub] public bool Handled { get { global::WinePogue.Phone.Stub.Missing("GestureEventArgs.Handled"); return default; } set { global::WinePogue.Phone.Stub.Missing("GestureEventArgs.Handled"); } }
-    [global::WinePogue.Phone.Stub] public GestureEventArgs() { global::WinePogue.Phone.Stub.Missing("GestureEventArgs..ctor"); }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Point GetPosition(global::System.Windows.UIElement relativeTo) { global::WinePogue.Phone.Stub.Missing("GestureEventArgs.GetPosition"); return default; }
 }
 }
 namespace System.Windows.Input {
@@ -3743,15 +3418,15 @@ public enum ImeConversionModeValues : int {
 }
 namespace System.Windows.Input {
 public sealed partial class InputMethod : global::System.Windows.DependencyObject {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsInputMethodEnabledProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PreferredImeConversionModeProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PreferredImeStateProperty;
-    [global::WinePogue.Phone.Stub] public static bool GetIsInputMethodEnabled(global::System.Windows.DependencyObject target) { global::WinePogue.Phone.Stub.Missing("InputMethod.GetIsInputMethodEnabled"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetIsInputMethodEnabled(global::System.Windows.DependencyObject target, bool @value) { global::WinePogue.Phone.Stub.Missing("InputMethod.SetIsInputMethodEnabled"); }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.Input.ImeConversionModeValues GetPreferredImeConversionMode(global::System.Windows.DependencyObject target) { global::WinePogue.Phone.Stub.Missing("InputMethod.GetPreferredImeConversionMode"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetPreferredImeConversionMode(global::System.Windows.DependencyObject target, global::System.Windows.Input.ImeConversionModeValues @value) { global::WinePogue.Phone.Stub.Missing("InputMethod.SetPreferredImeConversionMode"); }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.Input.InputMethodState GetPreferredImeState(global::System.Windows.DependencyObject target) { global::WinePogue.Phone.Stub.Missing("InputMethod.GetPreferredImeState"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetPreferredImeState(global::System.Windows.DependencyObject target, global::System.Windows.Input.InputMethodState @value) { global::WinePogue.Phone.Stub.Missing("InputMethod.SetPreferredImeState"); }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsInputMethodEnabledProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Input.InputMethod), "IsInputMethodEnabled", typeof(bool), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PreferredImeConversionModeProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Input.InputMethod), "PreferredImeConversionMode", typeof(global::System.Windows.Input.ImeConversionModeValues), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PreferredImeStateProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Input.InputMethod), "PreferredImeState", typeof(global::System.Windows.Input.InputMethodState), true);
+    [global::WinePogue.Phone.Stub] public static bool GetIsInputMethodEnabled(global::System.Windows.DependencyObject target) { return global::WinePogue.Phone.Properties.As<bool>(target.GetValue(IsInputMethodEnabledProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetIsInputMethodEnabled(global::System.Windows.DependencyObject target, bool @value) { target.SetValue(IsInputMethodEnabledProperty, @value); }
+    [global::WinePogue.Phone.Stub] public static global::System.Windows.Input.ImeConversionModeValues GetPreferredImeConversionMode(global::System.Windows.DependencyObject target) { return global::WinePogue.Phone.Properties.As<global::System.Windows.Input.ImeConversionModeValues>(target.GetValue(PreferredImeConversionModeProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetPreferredImeConversionMode(global::System.Windows.DependencyObject target, global::System.Windows.Input.ImeConversionModeValues @value) { target.SetValue(PreferredImeConversionModeProperty, @value); }
+    [global::WinePogue.Phone.Stub] public static global::System.Windows.Input.InputMethodState GetPreferredImeState(global::System.Windows.DependencyObject target) { return global::WinePogue.Phone.Properties.As<global::System.Windows.Input.InputMethodState>(target.GetValue(PreferredImeStateProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetPreferredImeState(global::System.Windows.DependencyObject target, global::System.Windows.Input.InputMethodState @value) { target.SetValue(PreferredImeStateProperty, @value); }
     [global::WinePogue.Phone.Stub] internal InputMethod() { }
 }
 }
@@ -3966,9 +3641,6 @@ public enum KeyboardNavigationMode : int {
 }
 namespace System.Windows.Input {
 public sealed partial class KeyEventArgs : global::System.Windows.RoutedEventArgs {
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Input.Key Key { get { global::WinePogue.Phone.Stub.Missing("KeyEventArgs.Key"); return default; } }
-    [global::WinePogue.Phone.Stub] public int PlatformKeyCode { get { global::WinePogue.Phone.Stub.Missing("KeyEventArgs.PlatformKeyCode"); return default; } }
-    [global::WinePogue.Phone.Stub] public bool Handled { get { global::WinePogue.Phone.Stub.Missing("KeyEventArgs.Handled"); return default; } set { global::WinePogue.Phone.Stub.Missing("KeyEventArgs.Handled"); } }
     [global::WinePogue.Phone.Stub] internal KeyEventArgs() { }
 }
 }
@@ -3977,53 +3649,27 @@ namespace System.Windows.Input {
 }
 namespace System.Windows.Input {
 public sealed partial class ManipulationCompletedEventArgs : global::System.Windows.RoutedEventArgs {
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Point ManipulationOrigin { get { global::WinePogue.Phone.Stub.Missing("ManipulationCompletedEventArgs.ManipulationOrigin"); return default; } }
-    [global::WinePogue.Phone.Stub] public bool IsInertial { get { global::WinePogue.Phone.Stub.Missing("ManipulationCompletedEventArgs.IsInertial"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Input.ManipulationDelta TotalManipulation { get { global::WinePogue.Phone.Stub.Missing("ManipulationCompletedEventArgs.TotalManipulation"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Input.ManipulationVelocities FinalVelocities { get { global::WinePogue.Phone.Stub.Missing("ManipulationCompletedEventArgs.FinalVelocities"); return default; } }
-    [global::WinePogue.Phone.Stub] public bool Handled { get { global::WinePogue.Phone.Stub.Missing("ManipulationCompletedEventArgs.Handled"); return default; } set { global::WinePogue.Phone.Stub.Missing("ManipulationCompletedEventArgs.Handled"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.UIElement ManipulationContainer { get { global::WinePogue.Phone.Stub.Missing("ManipulationCompletedEventArgs.ManipulationContainer"); return default; } }
-    [global::WinePogue.Phone.Stub] public ManipulationCompletedEventArgs() { global::WinePogue.Phone.Stub.Missing("ManipulationCompletedEventArgs..ctor"); }
 }
 }
 namespace System.Windows.Input {
 public sealed partial class ManipulationDelta : global::System.Windows.DependencyObject {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TranslationProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ScaleProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Point Translation { get { global::WinePogue.Phone.Stub.Missing("ManipulationDelta.Translation"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Point Scale { get { global::WinePogue.Phone.Stub.Missing("ManipulationDelta.Scale"); return default; } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TranslationProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Input.ManipulationDelta), "Translation", typeof(global::System.Windows.Point), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ScaleProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Input.ManipulationDelta), "Scale", typeof(global::System.Windows.Point), false);
     [global::WinePogue.Phone.Stub] internal ManipulationDelta() { }
 }
 }
 namespace System.Windows.Input {
 public sealed partial class ManipulationDeltaEventArgs : global::System.Windows.RoutedEventArgs {
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Input.PinchManipulation PinchManipulation { get { global::WinePogue.Phone.Stub.Missing("ManipulationDeltaEventArgs.PinchManipulation"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Point ManipulationOrigin { get { global::WinePogue.Phone.Stub.Missing("ManipulationDeltaEventArgs.ManipulationOrigin"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Input.ManipulationDelta DeltaManipulation { get { global::WinePogue.Phone.Stub.Missing("ManipulationDeltaEventArgs.DeltaManipulation"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Input.ManipulationDelta CumulativeManipulation { get { global::WinePogue.Phone.Stub.Missing("ManipulationDeltaEventArgs.CumulativeManipulation"); return default; } }
-    [global::WinePogue.Phone.Stub] public bool IsInertial { get { global::WinePogue.Phone.Stub.Missing("ManipulationDeltaEventArgs.IsInertial"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Input.ManipulationVelocities Velocities { get { global::WinePogue.Phone.Stub.Missing("ManipulationDeltaEventArgs.Velocities"); return default; } }
-    [global::WinePogue.Phone.Stub] public bool Handled { get { global::WinePogue.Phone.Stub.Missing("ManipulationDeltaEventArgs.Handled"); return default; } set { global::WinePogue.Phone.Stub.Missing("ManipulationDeltaEventArgs.Handled"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.UIElement ManipulationContainer { get { global::WinePogue.Phone.Stub.Missing("ManipulationDeltaEventArgs.ManipulationContainer"); return default; } }
-    [global::WinePogue.Phone.Stub] public void Complete() { global::WinePogue.Phone.Stub.Missing("ManipulationDeltaEventArgs.Complete"); }
-    [global::WinePogue.Phone.Stub] public ManipulationDeltaEventArgs() { global::WinePogue.Phone.Stub.Missing("ManipulationDeltaEventArgs..ctor"); }
 }
 }
 namespace System.Windows.Input {
 public sealed partial class ManipulationStartedEventArgs : global::System.Windows.RoutedEventArgs {
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Point ManipulationOrigin { get { global::WinePogue.Phone.Stub.Missing("ManipulationStartedEventArgs.ManipulationOrigin"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.UIElement ManipulationContainer { get { global::WinePogue.Phone.Stub.Missing("ManipulationStartedEventArgs.ManipulationContainer"); return default; } set { global::WinePogue.Phone.Stub.Missing("ManipulationStartedEventArgs.ManipulationContainer"); } }
-    [global::WinePogue.Phone.Stub] public bool Handled { get { global::WinePogue.Phone.Stub.Missing("ManipulationStartedEventArgs.Handled"); return default; } set { global::WinePogue.Phone.Stub.Missing("ManipulationStartedEventArgs.Handled"); } }
-    [global::WinePogue.Phone.Stub] public void Complete() { global::WinePogue.Phone.Stub.Missing("ManipulationStartedEventArgs.Complete"); }
-    [global::WinePogue.Phone.Stub] public ManipulationStartedEventArgs() { global::WinePogue.Phone.Stub.Missing("ManipulationStartedEventArgs..ctor"); }
 }
 }
 namespace System.Windows.Input {
 public sealed partial class ManipulationVelocities : global::System.Windows.DependencyObject {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty LinearVelocityProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ExpansionVelocityProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Point LinearVelocity { get { global::WinePogue.Phone.Stub.Missing("ManipulationVelocities.LinearVelocity"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Point ExpansionVelocity { get { global::WinePogue.Phone.Stub.Missing("ManipulationVelocities.ExpansionVelocity"); return default; } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty LinearVelocityProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Input.ManipulationVelocities), "LinearVelocity", typeof(global::System.Windows.Point), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ExpansionVelocityProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Input.ManipulationVelocities), "ExpansionVelocity", typeof(global::System.Windows.Point), false);
     [global::WinePogue.Phone.Stub] internal ManipulationVelocities() { }
 }
 }
@@ -4041,7 +3687,6 @@ public enum ModifierKeys : int {
 }
 namespace System.Windows.Input {
 public sealed partial class MouseButtonEventArgs : global::System.Windows.Input.MouseEventArgs {
-    [global::WinePogue.Phone.Stub] public bool Handled { get { global::WinePogue.Phone.Stub.Missing("MouseButtonEventArgs.Handled"); return default; } set { global::WinePogue.Phone.Stub.Missing("MouseButtonEventArgs.Handled"); } }
     [global::WinePogue.Phone.Stub] internal MouseButtonEventArgs() { }
 }
 }
@@ -4050,9 +3695,6 @@ namespace System.Windows.Input {
 }
 namespace System.Windows.Input {
 public partial class MouseEventArgs : global::System.Windows.RoutedEventArgs {
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Input.StylusDevice StylusDevice { get { global::WinePogue.Phone.Stub.Missing("MouseEventArgs.StylusDevice"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Point GetPosition(global::System.Windows.UIElement relativeTo) { global::WinePogue.Phone.Stub.Missing("MouseEventArgs.GetPosition"); return default; }
-    [global::WinePogue.Phone.Stub] internal MouseEventArgs() { }
 }
 }
 namespace System.Windows.Input {
@@ -4060,8 +3702,6 @@ namespace System.Windows.Input {
 }
 namespace System.Windows.Input {
 public sealed partial class MouseWheelEventArgs : global::System.Windows.Input.MouseEventArgs {
-    [global::WinePogue.Phone.Stub] public int Delta { get { global::WinePogue.Phone.Stub.Missing("MouseWheelEventArgs.Delta"); return default; } }
-    [global::WinePogue.Phone.Stub] public bool Handled { get { global::WinePogue.Phone.Stub.Missing("MouseWheelEventArgs.Handled"); return default; } set { global::WinePogue.Phone.Stub.Missing("MouseWheelEventArgs.Handled"); } }
     [global::WinePogue.Phone.Stub] internal MouseWheelEventArgs() { }
 }
 }
@@ -4117,15 +3757,11 @@ public enum TabletDeviceType : int {
 }
 namespace System.Windows.Input {
 public sealed partial class TextComposition {
-    [global::WinePogue.Phone.Stub] public string CompositionText { get { global::WinePogue.Phone.Stub.Missing("TextComposition.CompositionText"); return default; } }
     [global::WinePogue.Phone.Stub] internal TextComposition() { }
 }
 }
 namespace System.Windows.Input {
 public sealed partial class TextCompositionEventArgs : global::System.Windows.RoutedEventArgs {
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Input.TextComposition TextComposition { get { global::WinePogue.Phone.Stub.Missing("TextCompositionEventArgs.TextComposition"); return default; } }
-    [global::WinePogue.Phone.Stub] public string Text { get { global::WinePogue.Phone.Stub.Missing("TextCompositionEventArgs.Text"); return default; } }
-    [global::WinePogue.Phone.Stub] public bool Handled { get { global::WinePogue.Phone.Stub.Missing("TextCompositionEventArgs.Handled"); return default; } set { global::WinePogue.Phone.Stub.Missing("TextCompositionEventArgs.Handled"); } }
     [global::WinePogue.Phone.Stub] internal TextCompositionEventArgs() { }
 }
 }
@@ -4134,7 +3770,6 @@ namespace System.Windows.Input {
 }
 namespace System.Windows.Input {
 public static partial class Touch {
-    [global::WinePogue.Phone.Stub] public static event global::System.Windows.Input.TouchFrameEventHandler FrameReported { add { } remove { } }
 }
 }
 namespace System.Windows.Input {
@@ -4147,19 +3782,12 @@ public enum TouchAction : int {
 }
 namespace System.Windows.Input {
 public sealed partial class TouchDevice : global::System.Windows.DependencyObject {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IdProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty DirectlyOverProperty;
-    [global::WinePogue.Phone.Stub] public int Id { get { global::WinePogue.Phone.Stub.Missing("TouchDevice.Id"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.UIElement DirectlyOver { get { global::WinePogue.Phone.Stub.Missing("TouchDevice.DirectlyOver"); return default; } }
-    [global::WinePogue.Phone.Stub] public TouchDevice() { global::WinePogue.Phone.Stub.Missing("TouchDevice..ctor"); }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IdProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Input.TouchDevice), "Id", typeof(int), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty DirectlyOverProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Input.TouchDevice), "DirectlyOver", typeof(global::System.Windows.UIElement), false);
 }
 }
 namespace System.Windows.Input {
 public sealed partial class TouchFrameEventArgs : global::System.EventArgs {
-    [global::WinePogue.Phone.Stub] public int Timestamp { get { global::WinePogue.Phone.Stub.Missing("TouchFrameEventArgs.Timestamp"); return default; } }
-    [global::WinePogue.Phone.Stub] public void SuspendMousePromotionUntilTouchUp() { global::WinePogue.Phone.Stub.Missing("TouchFrameEventArgs.SuspendMousePromotionUntilTouchUp"); }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Input.TouchPointCollection GetTouchPoints(global::System.Windows.UIElement relativeTo) { global::WinePogue.Phone.Stub.Missing("TouchFrameEventArgs.GetTouchPoints"); return default; }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Input.TouchPoint GetPrimaryTouchPoint(global::System.Windows.UIElement relativeTo) { global::WinePogue.Phone.Stub.Missing("TouchFrameEventArgs.GetPrimaryTouchPoint"); return default; }
     [global::WinePogue.Phone.Stub] internal TouchFrameEventArgs() { }
 }
 }
@@ -4168,20 +3796,14 @@ namespace System.Windows.Input {
 }
 namespace System.Windows.Input {
 public sealed partial class TouchPoint : global::System.Windows.DependencyObject {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TouchDeviceProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PositionProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SizeProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ActionProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Input.TouchDevice TouchDevice { get { global::WinePogue.Phone.Stub.Missing("TouchPoint.TouchDevice"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Point Position { get { global::WinePogue.Phone.Stub.Missing("TouchPoint.Position"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Size Size { get { global::WinePogue.Phone.Stub.Missing("TouchPoint.Size"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Input.TouchAction Action { get { global::WinePogue.Phone.Stub.Missing("TouchPoint.Action"); return default; } }
-    [global::WinePogue.Phone.Stub] public TouchPoint() { global::WinePogue.Phone.Stub.Missing("TouchPoint..ctor"); }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TouchDeviceProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Input.TouchPoint), "TouchDevice", typeof(global::System.Windows.Input.TouchDevice), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PositionProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Input.TouchPoint), "Position", typeof(global::System.Windows.Point), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SizeProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Input.TouchPoint), "Size", typeof(global::System.Windows.Size), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ActionProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Input.TouchPoint), "Action", typeof(global::System.Windows.Input.TouchAction), false);
 }
 }
 namespace System.Windows.Input {
 public sealed partial class TouchPointCollection : global::System.Windows.PresentationFrameworkCollection<global::System.Windows.Input.TouchPoint> {
-    [global::WinePogue.Phone.Stub] internal TouchPointCollection() { }
 }
 }
 namespace System.Windows {
@@ -4195,17 +3817,10 @@ public enum InstallState : int {
 }
 namespace System.Windows.Interop {
 public sealed partial class Content {
-    [global::WinePogue.Phone.Stub] public double ActualWidth { get { global::WinePogue.Phone.Stub.Missing("Content.ActualWidth"); return default; } }
-    [global::WinePogue.Phone.Stub] public double ActualHeight { get { global::WinePogue.Phone.Stub.Missing("Content.ActualHeight"); return default; } }
-    [global::WinePogue.Phone.Stub] public double ZoomFactor { get { global::WinePogue.Phone.Stub.Missing("Content.ZoomFactor"); return default; } }
-    [global::WinePogue.Phone.Stub] public int ScaleFactor { get { global::WinePogue.Phone.Stub.Missing("Content.ScaleFactor"); return default; } }
-    [global::WinePogue.Phone.Stub] public bool IsFullScreen { get { global::WinePogue.Phone.Stub.Missing("Content.IsFullScreen"); return default; } set { global::WinePogue.Phone.Stub.Missing("Content.IsFullScreen"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Interop.FullScreenOptions FullScreenOptions { get { global::WinePogue.Phone.Stub.Missing("Content.FullScreenOptions"); return default; } set { global::WinePogue.Phone.Stub.Missing("Content.FullScreenOptions"); } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler FullScreenChanged { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler ScaleFactorChanged { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler Resized { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler Zoomed { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public Content() { global::WinePogue.Phone.Stub.Missing("Content..ctor"); }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler FullScreenChanged { add { global::WinePogue.Phone.Events.Add(this, "FullScreenChanged", value); } remove { global::WinePogue.Phone.Events.Remove(this, "FullScreenChanged", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler ScaleFactorChanged { add { global::WinePogue.Phone.Events.Add(this, "ScaleFactorChanged", value); } remove { global::WinePogue.Phone.Events.Remove(this, "ScaleFactorChanged", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler Resized { add { global::WinePogue.Phone.Events.Add(this, "Resized", value); } remove { global::WinePogue.Phone.Events.Remove(this, "Resized", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler Zoomed { add { global::WinePogue.Phone.Events.Add(this, "Zoomed", value); } remove { global::WinePogue.Phone.Events.Remove(this, "Zoomed", value); } }
 }
 }
 namespace System.Windows.Interop {
@@ -4231,29 +3846,11 @@ public partial class NavigationStateChangedEventArgs : global::System.EventArgs 
 }
 namespace System.Windows.Interop {
 public sealed partial class Settings {
-    [global::WinePogue.Phone.Stub] public bool Windowless { get { global::WinePogue.Phone.Stub.Missing("Settings.Windowless"); return default; } }
-    [global::WinePogue.Phone.Stub] public bool EnableHTMLAccess { get { global::WinePogue.Phone.Stub.Missing("Settings.EnableHTMLAccess"); return default; } }
-    [global::WinePogue.Phone.Stub] public int MaxFrameRate { get { global::WinePogue.Phone.Stub.Missing("Settings.MaxFrameRate"); return default; } set { global::WinePogue.Phone.Stub.Missing("Settings.MaxFrameRate"); } }
-    [global::WinePogue.Phone.Stub] public bool EnableFrameRateCounter { get { global::WinePogue.Phone.Stub.Missing("Settings.EnableFrameRateCounter"); return default; } set { global::WinePogue.Phone.Stub.Missing("Settings.EnableFrameRateCounter"); } }
-    [global::WinePogue.Phone.Stub] public bool EnableCacheVisualization { get { global::WinePogue.Phone.Stub.Missing("Settings.EnableCacheVisualization"); return default; } set { global::WinePogue.Phone.Stub.Missing("Settings.EnableCacheVisualization"); } }
-    [global::WinePogue.Phone.Stub] public bool EnableRedrawRegions { get { global::WinePogue.Phone.Stub.Missing("Settings.EnableRedrawRegions"); return default; } set { global::WinePogue.Phone.Stub.Missing("Settings.EnableRedrawRegions"); } }
-    [global::WinePogue.Phone.Stub] public bool EnableGPUAcceleration { get { global::WinePogue.Phone.Stub.Missing("Settings.EnableGPUAcceleration"); return default; } }
-    [global::WinePogue.Phone.Stub] public bool EnableAutoZoom { get { global::WinePogue.Phone.Stub.Missing("Settings.EnableAutoZoom"); return default; } set { global::WinePogue.Phone.Stub.Missing("Settings.EnableAutoZoom"); } }
-    [global::WinePogue.Phone.Stub] public Settings() { global::WinePogue.Phone.Stub.Missing("Settings..ctor"); }
 }
 }
 namespace System.Windows.Interop {
 public partial class SilverlightHost {
-    [global::WinePogue.Phone.Stub] public global::System.Uri Source { get { global::WinePogue.Phone.Stub.Missing("SilverlightHost.Source"); return default; } }
-    [global::WinePogue.Phone.Stub] public bool IsLoaded { get { global::WinePogue.Phone.Stub.Missing("SilverlightHost.IsLoaded"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Color Background { get { global::WinePogue.Phone.Stub.Missing("SilverlightHost.Background"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Interop.Settings Settings { get { global::WinePogue.Phone.Stub.Missing("SilverlightHost.Settings"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Interop.Content Content { get { global::WinePogue.Phone.Stub.Missing("SilverlightHost.Content"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Collections.Generic.IDictionary<string, string> InitParams { get { global::WinePogue.Phone.Stub.Missing("SilverlightHost.InitParams"); return default; } }
-    [global::WinePogue.Phone.Stub] public string NavigationState { get { global::WinePogue.Phone.Stub.Missing("SilverlightHost.NavigationState"); return default; } set { global::WinePogue.Phone.Stub.Missing("SilverlightHost.NavigationState"); } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.Interop.NavigationStateChangedEventArgs> NavigationStateChanged { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public SilverlightHost() { global::WinePogue.Phone.Stub.Missing("SilverlightHost..ctor"); }
-    [global::WinePogue.Phone.Stub] public bool IsVersionSupported(string versionStr) { global::WinePogue.Phone.Stub.Missing("SilverlightHost.IsVersionSupported"); return default; }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.Interop.NavigationStateChangedEventArgs> NavigationStateChanged { add { global::WinePogue.Phone.Events.Add(this, "NavigationStateChanged", value); } remove { global::WinePogue.Phone.Events.Remove(this, "NavigationStateChanged", value); } }
 }
 }
 namespace System.Windows {
@@ -4271,9 +3868,7 @@ public enum LineStackingStrategy : int {
 }
 namespace System.Windows.Markup {
 public sealed partial class ContentPropertyAttribute : global::System.Attribute {
-    [global::WinePogue.Phone.Stub] public string Name { get { global::WinePogue.Phone.Stub.Missing("ContentPropertyAttribute.Name"); return default; } }
     [global::WinePogue.Phone.Stub] public ContentPropertyAttribute() { global::WinePogue.Phone.Stub.Missing("ContentPropertyAttribute..ctor"); }
-    [global::WinePogue.Phone.Stub] public ContentPropertyAttribute(string name) { global::WinePogue.Phone.Stub.Missing("ContentPropertyAttribute..ctor"); }
 }
 }
 namespace System.Windows.Markup {
@@ -4285,8 +3880,6 @@ public partial class XamlParseException : global::System.SystemException {
 }
 namespace System.Windows.Markup {
 public static partial class XamlReader {
-    [global::WinePogue.Phone.Stub] public static object Load(string xaml) { global::WinePogue.Phone.Stub.Missing("XamlReader.Load"); return default; }
-    [global::WinePogue.Phone.Stub] public static object LoadWithInitialTemplateValidation(string xaml) { global::WinePogue.Phone.Stub.Missing("XamlReader.LoadWithInitialTemplateValidation"); return default; }
 }
 }
 namespace System.Windows.Markup {
@@ -4339,25 +3932,25 @@ public enum AlignmentY : int {
 }
 namespace System.Windows.Media.Animation {
 public partial class BackEase : global::System.Windows.Media.Animation.EasingFunctionBase {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AmplitudeProperty;
-    [global::WinePogue.Phone.Stub] public double Amplitude { get { global::WinePogue.Phone.Stub.Missing("BackEase.Amplitude"); return default; } set { global::WinePogue.Phone.Stub.Missing("BackEase.Amplitude"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AmplitudeProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.BackEase), "Amplitude", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public double Amplitude { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(AmplitudeProperty)); } set { SetValue(AmplitudeProperty, value); } }
     [global::WinePogue.Phone.Stub] protected override double EaseInCore(double normalizedTime) { global::WinePogue.Phone.Stub.Missing("BackEase.EaseInCore"); return default; }
     [global::WinePogue.Phone.Stub] public BackEase() { global::WinePogue.Phone.Stub.Missing("BackEase..ctor"); }
 }
 }
 namespace System.Windows.Media.Animation {
 public sealed partial class BeginStoryboard : global::System.Windows.TriggerAction {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StoryboardProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Animation.Storyboard Storyboard { get { global::WinePogue.Phone.Stub.Missing("BeginStoryboard.Storyboard"); return default; } set { global::WinePogue.Phone.Stub.Missing("BeginStoryboard.Storyboard"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StoryboardProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.BeginStoryboard), "Storyboard", typeof(global::System.Windows.Media.Animation.Storyboard), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Animation.Storyboard Storyboard { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Animation.Storyboard>(GetValue(StoryboardProperty)); } set { SetValue(StoryboardProperty, value); } }
     [global::WinePogue.Phone.Stub] public BeginStoryboard() { global::WinePogue.Phone.Stub.Missing("BeginStoryboard..ctor"); }
 }
 }
 namespace System.Windows.Media.Animation {
 public partial class BounceEase : global::System.Windows.Media.Animation.EasingFunctionBase {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty BouncesProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty BouncinessProperty;
-    [global::WinePogue.Phone.Stub] public int Bounces { get { global::WinePogue.Phone.Stub.Missing("BounceEase.Bounces"); return default; } set { global::WinePogue.Phone.Stub.Missing("BounceEase.Bounces"); } }
-    [global::WinePogue.Phone.Stub] public double Bounciness { get { global::WinePogue.Phone.Stub.Missing("BounceEase.Bounciness"); return default; } set { global::WinePogue.Phone.Stub.Missing("BounceEase.Bounciness"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty BouncesProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.BounceEase), "Bounces", typeof(int), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty BouncinessProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.BounceEase), "Bounciness", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public int Bounces { get { return global::WinePogue.Phone.Properties.As<int>(GetValue(BouncesProperty)); } set { SetValue(BouncesProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double Bounciness { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(BouncinessProperty)); } set { SetValue(BouncinessProperty, value); } }
     [global::WinePogue.Phone.Stub] protected override double EaseInCore(double normalizedTime) { global::WinePogue.Phone.Stub.Missing("BounceEase.EaseInCore"); return default; }
     [global::WinePogue.Phone.Stub] public BounceEase() { global::WinePogue.Phone.Stub.Missing("BounceEase..ctor"); }
 }
@@ -4378,14 +3971,14 @@ public enum ClockState : int {
 }
 namespace System.Windows.Media.Animation {
 public sealed partial class ColorAnimation : global::System.Windows.Media.Animation.Timeline {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty EasingFunctionProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FromProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ToProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ByProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Animation.IEasingFunction EasingFunction { get { global::WinePogue.Phone.Stub.Missing("ColorAnimation.EasingFunction"); return default; } set { global::WinePogue.Phone.Stub.Missing("ColorAnimation.EasingFunction"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Nullable<global::System.Windows.Media.Color> From { get { global::WinePogue.Phone.Stub.Missing("ColorAnimation.From"); return default; } set { global::WinePogue.Phone.Stub.Missing("ColorAnimation.From"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Nullable<global::System.Windows.Media.Color> To { get { global::WinePogue.Phone.Stub.Missing("ColorAnimation.To"); return default; } set { global::WinePogue.Phone.Stub.Missing("ColorAnimation.To"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Nullable<global::System.Windows.Media.Color> By { get { global::WinePogue.Phone.Stub.Missing("ColorAnimation.By"); return default; } set { global::WinePogue.Phone.Stub.Missing("ColorAnimation.By"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty EasingFunctionProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.ColorAnimation), "EasingFunction", typeof(global::System.Windows.Media.Animation.IEasingFunction), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FromProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.ColorAnimation), "From", typeof(global::System.Nullable<global::System.Windows.Media.Color>), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ToProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.ColorAnimation), "To", typeof(global::System.Nullable<global::System.Windows.Media.Color>), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ByProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.ColorAnimation), "By", typeof(global::System.Nullable<global::System.Windows.Media.Color>), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Animation.IEasingFunction EasingFunction { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Animation.IEasingFunction>(GetValue(EasingFunctionProperty)); } set { SetValue(EasingFunctionProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Nullable<global::System.Windows.Media.Color> From { get { return global::WinePogue.Phone.Properties.As<global::System.Nullable<global::System.Windows.Media.Color>>(GetValue(FromProperty)); } set { SetValue(FromProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Nullable<global::System.Windows.Media.Color> To { get { return global::WinePogue.Phone.Properties.As<global::System.Nullable<global::System.Windows.Media.Color>>(GetValue(ToProperty)); } set { SetValue(ToProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Nullable<global::System.Windows.Media.Color> By { get { return global::WinePogue.Phone.Properties.As<global::System.Nullable<global::System.Windows.Media.Color>>(GetValue(ByProperty)); } set { SetValue(ByProperty, value); } }
     [global::WinePogue.Phone.Stub] public ColorAnimation() { global::WinePogue.Phone.Stub.Missing("ColorAnimation..ctor"); }
 }
 }
@@ -4397,10 +3990,10 @@ public sealed partial class ColorAnimationUsingKeyFrames : global::System.Window
 }
 namespace System.Windows.Media.Animation {
 public abstract partial class ColorKeyFrame : global::System.Windows.DependencyObject {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ValueProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty KeyTimeProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Color Value { get { global::WinePogue.Phone.Stub.Missing("ColorKeyFrame.Value"); return default; } set { global::WinePogue.Phone.Stub.Missing("ColorKeyFrame.Value"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Animation.KeyTime KeyTime { get { global::WinePogue.Phone.Stub.Missing("ColorKeyFrame.KeyTime"); return default; } set { global::WinePogue.Phone.Stub.Missing("ColorKeyFrame.KeyTime"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ValueProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.ColorKeyFrame), "Value", typeof(global::System.Windows.Media.Color), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty KeyTimeProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.ColorKeyFrame), "KeyTime", typeof(global::System.Windows.Media.Animation.KeyTime), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Color Value { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Color>(GetValue(ValueProperty)); } set { SetValue(ValueProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Animation.KeyTime KeyTime { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Animation.KeyTime>(GetValue(KeyTimeProperty)); } set { SetValue(KeyTimeProperty, value); } }
     [global::WinePogue.Phone.Stub] protected ColorKeyFrame() { global::WinePogue.Phone.Stub.Missing("ColorKeyFrame..ctor"); }
 }
 }
@@ -4437,14 +4030,14 @@ public sealed partial class DiscretePointKeyFrame : global::System.Windows.Media
 }
 namespace System.Windows.Media.Animation {
 public sealed partial class DoubleAnimation : global::System.Windows.Media.Animation.Timeline {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty EasingFunctionProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FromProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ToProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ByProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Animation.IEasingFunction EasingFunction { get { global::WinePogue.Phone.Stub.Missing("DoubleAnimation.EasingFunction"); return default; } set { global::WinePogue.Phone.Stub.Missing("DoubleAnimation.EasingFunction"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Nullable<double> From { get { global::WinePogue.Phone.Stub.Missing("DoubleAnimation.From"); return default; } set { global::WinePogue.Phone.Stub.Missing("DoubleAnimation.From"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Nullable<double> To { get { global::WinePogue.Phone.Stub.Missing("DoubleAnimation.To"); return default; } set { global::WinePogue.Phone.Stub.Missing("DoubleAnimation.To"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Nullable<double> By { get { global::WinePogue.Phone.Stub.Missing("DoubleAnimation.By"); return default; } set { global::WinePogue.Phone.Stub.Missing("DoubleAnimation.By"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty EasingFunctionProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.DoubleAnimation), "EasingFunction", typeof(global::System.Windows.Media.Animation.IEasingFunction), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FromProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.DoubleAnimation), "From", typeof(global::System.Nullable<double>), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ToProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.DoubleAnimation), "To", typeof(global::System.Nullable<double>), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ByProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.DoubleAnimation), "By", typeof(global::System.Nullable<double>), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Animation.IEasingFunction EasingFunction { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Animation.IEasingFunction>(GetValue(EasingFunctionProperty)); } set { SetValue(EasingFunctionProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Nullable<double> From { get { return global::WinePogue.Phone.Properties.As<global::System.Nullable<double>>(GetValue(FromProperty)); } set { SetValue(FromProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Nullable<double> To { get { return global::WinePogue.Phone.Properties.As<global::System.Nullable<double>>(GetValue(ToProperty)); } set { SetValue(ToProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Nullable<double> By { get { return global::WinePogue.Phone.Properties.As<global::System.Nullable<double>>(GetValue(ByProperty)); } set { SetValue(ByProperty, value); } }
     [global::WinePogue.Phone.Stub] public DoubleAnimation() { global::WinePogue.Phone.Stub.Missing("DoubleAnimation..ctor"); }
 }
 }
@@ -4456,10 +4049,10 @@ public sealed partial class DoubleAnimationUsingKeyFrames : global::System.Windo
 }
 namespace System.Windows.Media.Animation {
 public abstract partial class DoubleKeyFrame : global::System.Windows.DependencyObject {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ValueProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty KeyTimeProperty;
-    [global::WinePogue.Phone.Stub] public double Value { get { global::WinePogue.Phone.Stub.Missing("DoubleKeyFrame.Value"); return default; } set { global::WinePogue.Phone.Stub.Missing("DoubleKeyFrame.Value"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Animation.KeyTime KeyTime { get { global::WinePogue.Phone.Stub.Missing("DoubleKeyFrame.KeyTime"); return default; } set { global::WinePogue.Phone.Stub.Missing("DoubleKeyFrame.KeyTime"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ValueProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.DoubleKeyFrame), "Value", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty KeyTimeProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.DoubleKeyFrame), "KeyTime", typeof(global::System.Windows.Media.Animation.KeyTime), false);
+    [global::WinePogue.Phone.Stub] public double Value { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(ValueProperty)); } set { SetValue(ValueProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Animation.KeyTime KeyTime { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Animation.KeyTime>(GetValue(KeyTimeProperty)); } set { SetValue(KeyTimeProperty, value); } }
     [global::WinePogue.Phone.Stub] protected DoubleKeyFrame() { global::WinePogue.Phone.Stub.Missing("DoubleKeyFrame..ctor"); }
 }
 }
@@ -4470,22 +4063,22 @@ public sealed partial class DoubleKeyFrameCollection : global::System.Windows.Pr
 }
 namespace System.Windows.Media.Animation {
 public sealed partial class EasingColorKeyFrame : global::System.Windows.Media.Animation.ColorKeyFrame {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty EasingFunctionProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Animation.IEasingFunction EasingFunction { get { global::WinePogue.Phone.Stub.Missing("EasingColorKeyFrame.EasingFunction"); return default; } set { global::WinePogue.Phone.Stub.Missing("EasingColorKeyFrame.EasingFunction"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty EasingFunctionProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.EasingColorKeyFrame), "EasingFunction", typeof(global::System.Windows.Media.Animation.IEasingFunction), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Animation.IEasingFunction EasingFunction { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Animation.IEasingFunction>(GetValue(EasingFunctionProperty)); } set { SetValue(EasingFunctionProperty, value); } }
     [global::WinePogue.Phone.Stub] public EasingColorKeyFrame() { global::WinePogue.Phone.Stub.Missing("EasingColorKeyFrame..ctor"); }
 }
 }
 namespace System.Windows.Media.Animation {
 public sealed partial class EasingDoubleKeyFrame : global::System.Windows.Media.Animation.DoubleKeyFrame {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty EasingFunctionProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Animation.IEasingFunction EasingFunction { get { global::WinePogue.Phone.Stub.Missing("EasingDoubleKeyFrame.EasingFunction"); return default; } set { global::WinePogue.Phone.Stub.Missing("EasingDoubleKeyFrame.EasingFunction"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty EasingFunctionProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.EasingDoubleKeyFrame), "EasingFunction", typeof(global::System.Windows.Media.Animation.IEasingFunction), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Animation.IEasingFunction EasingFunction { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Animation.IEasingFunction>(GetValue(EasingFunctionProperty)); } set { SetValue(EasingFunctionProperty, value); } }
     [global::WinePogue.Phone.Stub] public EasingDoubleKeyFrame() { global::WinePogue.Phone.Stub.Missing("EasingDoubleKeyFrame..ctor"); }
 }
 }
 namespace System.Windows.Media.Animation {
 public abstract partial class EasingFunctionBase : global::System.Windows.DependencyObject, global::System.Windows.Media.Animation.IEasingFunction {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty EasingModeProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Animation.EasingMode EasingMode { get { global::WinePogue.Phone.Stub.Missing("EasingFunctionBase.EasingMode"); return default; } set { global::WinePogue.Phone.Stub.Missing("EasingFunctionBase.EasingMode"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty EasingModeProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.EasingFunctionBase), "EasingMode", typeof(global::System.Windows.Media.Animation.EasingMode), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Animation.EasingMode EasingMode { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Animation.EasingMode>(GetValue(EasingModeProperty)); } set { SetValue(EasingModeProperty, value); } }
     [global::WinePogue.Phone.Stub] protected abstract double EaseInCore(double normalizedTime);
     [global::WinePogue.Phone.Stub] public double Ease(double normalizedTime) { global::WinePogue.Phone.Stub.Missing("EasingFunctionBase.Ease"); return default; }
     [global::WinePogue.Phone.Stub] protected EasingFunctionBase() { global::WinePogue.Phone.Stub.Missing("EasingFunctionBase..ctor"); }
@@ -4501,25 +4094,25 @@ public enum EasingMode : int {
 }
 namespace System.Windows.Media.Animation {
 public sealed partial class EasingPointKeyFrame : global::System.Windows.Media.Animation.PointKeyFrame {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty EasingFunctionProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Animation.IEasingFunction EasingFunction { get { global::WinePogue.Phone.Stub.Missing("EasingPointKeyFrame.EasingFunction"); return default; } set { global::WinePogue.Phone.Stub.Missing("EasingPointKeyFrame.EasingFunction"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty EasingFunctionProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.EasingPointKeyFrame), "EasingFunction", typeof(global::System.Windows.Media.Animation.IEasingFunction), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Animation.IEasingFunction EasingFunction { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Animation.IEasingFunction>(GetValue(EasingFunctionProperty)); } set { SetValue(EasingFunctionProperty, value); } }
     [global::WinePogue.Phone.Stub] public EasingPointKeyFrame() { global::WinePogue.Phone.Stub.Missing("EasingPointKeyFrame..ctor"); }
 }
 }
 namespace System.Windows.Media.Animation {
 public partial class ElasticEase : global::System.Windows.Media.Animation.EasingFunctionBase {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty OscillationsProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SpringinessProperty;
-    [global::WinePogue.Phone.Stub] public int Oscillations { get { global::WinePogue.Phone.Stub.Missing("ElasticEase.Oscillations"); return default; } set { global::WinePogue.Phone.Stub.Missing("ElasticEase.Oscillations"); } }
-    [global::WinePogue.Phone.Stub] public double Springiness { get { global::WinePogue.Phone.Stub.Missing("ElasticEase.Springiness"); return default; } set { global::WinePogue.Phone.Stub.Missing("ElasticEase.Springiness"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty OscillationsProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.ElasticEase), "Oscillations", typeof(int), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SpringinessProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.ElasticEase), "Springiness", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public int Oscillations { get { return global::WinePogue.Phone.Properties.As<int>(GetValue(OscillationsProperty)); } set { SetValue(OscillationsProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double Springiness { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(SpringinessProperty)); } set { SetValue(SpringinessProperty, value); } }
     [global::WinePogue.Phone.Stub] protected override double EaseInCore(double normalizedTime) { global::WinePogue.Phone.Stub.Missing("ElasticEase.EaseInCore"); return default; }
     [global::WinePogue.Phone.Stub] public ElasticEase() { global::WinePogue.Phone.Stub.Missing("ElasticEase..ctor"); }
 }
 }
 namespace System.Windows.Media.Animation {
 public partial class ExponentialEase : global::System.Windows.Media.Animation.EasingFunctionBase {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ExponentProperty;
-    [global::WinePogue.Phone.Stub] public double Exponent { get { global::WinePogue.Phone.Stub.Missing("ExponentialEase.Exponent"); return default; } set { global::WinePogue.Phone.Stub.Missing("ExponentialEase.Exponent"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ExponentProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.ExponentialEase), "Exponent", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public double Exponent { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(ExponentProperty)); } set { SetValue(ExponentProperty, value); } }
     [global::WinePogue.Phone.Stub] protected override double EaseInCore(double normalizedTime) { global::WinePogue.Phone.Stub.Missing("ExponentialEase.EaseInCore"); return default; }
     [global::WinePogue.Phone.Stub] public ExponentialEase() { global::WinePogue.Phone.Stub.Missing("ExponentialEase..ctor"); }
 }
@@ -4589,10 +4182,10 @@ public sealed partial class ObjectAnimationUsingKeyFrames : global::System.Windo
 }
 namespace System.Windows.Media.Animation {
 public abstract partial class ObjectKeyFrame : global::System.Windows.DependencyObject {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ValueProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty KeyTimeProperty;
-    [global::WinePogue.Phone.Stub] public object Value { get { global::WinePogue.Phone.Stub.Missing("ObjectKeyFrame.Value"); return default; } set { global::WinePogue.Phone.Stub.Missing("ObjectKeyFrame.Value"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Animation.KeyTime KeyTime { get { global::WinePogue.Phone.Stub.Missing("ObjectKeyFrame.KeyTime"); return default; } set { global::WinePogue.Phone.Stub.Missing("ObjectKeyFrame.KeyTime"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ValueProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.ObjectKeyFrame), "Value", typeof(object), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty KeyTimeProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.ObjectKeyFrame), "KeyTime", typeof(global::System.Windows.Media.Animation.KeyTime), false);
+    [global::WinePogue.Phone.Stub] public object Value { get { return global::WinePogue.Phone.Properties.As<object>(GetValue(ValueProperty)); } set { SetValue(ValueProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Animation.KeyTime KeyTime { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Animation.KeyTime>(GetValue(KeyTimeProperty)); } set { SetValue(KeyTimeProperty, value); } }
     [global::WinePogue.Phone.Stub] protected ObjectKeyFrame() { global::WinePogue.Phone.Stub.Missing("ObjectKeyFrame..ctor"); }
 }
 }
@@ -4603,14 +4196,14 @@ public sealed partial class ObjectKeyFrameCollection : global::System.Windows.Pr
 }
 namespace System.Windows.Media.Animation {
 public sealed partial class PointAnimation : global::System.Windows.Media.Animation.Timeline {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty EasingFunctionProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FromProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ToProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ByProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Animation.IEasingFunction EasingFunction { get { global::WinePogue.Phone.Stub.Missing("PointAnimation.EasingFunction"); return default; } set { global::WinePogue.Phone.Stub.Missing("PointAnimation.EasingFunction"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Nullable<global::System.Windows.Point> From { get { global::WinePogue.Phone.Stub.Missing("PointAnimation.From"); return default; } set { global::WinePogue.Phone.Stub.Missing("PointAnimation.From"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Nullable<global::System.Windows.Point> To { get { global::WinePogue.Phone.Stub.Missing("PointAnimation.To"); return default; } set { global::WinePogue.Phone.Stub.Missing("PointAnimation.To"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Nullable<global::System.Windows.Point> By { get { global::WinePogue.Phone.Stub.Missing("PointAnimation.By"); return default; } set { global::WinePogue.Phone.Stub.Missing("PointAnimation.By"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty EasingFunctionProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.PointAnimation), "EasingFunction", typeof(global::System.Windows.Media.Animation.IEasingFunction), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FromProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.PointAnimation), "From", typeof(global::System.Nullable<global::System.Windows.Point>), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ToProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.PointAnimation), "To", typeof(global::System.Nullable<global::System.Windows.Point>), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ByProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.PointAnimation), "By", typeof(global::System.Nullable<global::System.Windows.Point>), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Animation.IEasingFunction EasingFunction { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Animation.IEasingFunction>(GetValue(EasingFunctionProperty)); } set { SetValue(EasingFunctionProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Nullable<global::System.Windows.Point> From { get { return global::WinePogue.Phone.Properties.As<global::System.Nullable<global::System.Windows.Point>>(GetValue(FromProperty)); } set { SetValue(FromProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Nullable<global::System.Windows.Point> To { get { return global::WinePogue.Phone.Properties.As<global::System.Nullable<global::System.Windows.Point>>(GetValue(ToProperty)); } set { SetValue(ToProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Nullable<global::System.Windows.Point> By { get { return global::WinePogue.Phone.Properties.As<global::System.Nullable<global::System.Windows.Point>>(GetValue(ByProperty)); } set { SetValue(ByProperty, value); } }
     [global::WinePogue.Phone.Stub] public PointAnimation() { global::WinePogue.Phone.Stub.Missing("PointAnimation..ctor"); }
 }
 }
@@ -4622,10 +4215,10 @@ public sealed partial class PointAnimationUsingKeyFrames : global::System.Window
 }
 namespace System.Windows.Media.Animation {
 public abstract partial class PointKeyFrame : global::System.Windows.DependencyObject {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ValueProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty KeyTimeProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Point Value { get { global::WinePogue.Phone.Stub.Missing("PointKeyFrame.Value"); return default; } set { global::WinePogue.Phone.Stub.Missing("PointKeyFrame.Value"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Animation.KeyTime KeyTime { get { global::WinePogue.Phone.Stub.Missing("PointKeyFrame.KeyTime"); return default; } set { global::WinePogue.Phone.Stub.Missing("PointKeyFrame.KeyTime"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ValueProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.PointKeyFrame), "Value", typeof(global::System.Windows.Point), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty KeyTimeProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.PointKeyFrame), "KeyTime", typeof(global::System.Windows.Media.Animation.KeyTime), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Point Value { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Point>(GetValue(ValueProperty)); } set { SetValue(ValueProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Animation.KeyTime KeyTime { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Animation.KeyTime>(GetValue(KeyTimeProperty)); } set { SetValue(KeyTimeProperty, value); } }
     [global::WinePogue.Phone.Stub] protected PointKeyFrame() { global::WinePogue.Phone.Stub.Missing("PointKeyFrame..ctor"); }
 }
 }
@@ -4636,8 +4229,8 @@ public sealed partial class PointKeyFrameCollection : global::System.Windows.Pre
 }
 namespace System.Windows.Media.Animation {
 public partial class PowerEase : global::System.Windows.Media.Animation.EasingFunctionBase {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PowerProperty;
-    [global::WinePogue.Phone.Stub] public double Power { get { global::WinePogue.Phone.Stub.Missing("PowerEase.Power"); return default; } set { global::WinePogue.Phone.Stub.Missing("PowerEase.Power"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PowerProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.PowerEase), "Power", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public double Power { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(PowerProperty)); } set { SetValue(PowerProperty, value); } }
     [global::WinePogue.Phone.Stub] protected override double EaseInCore(double normalizedTime) { global::WinePogue.Phone.Stub.Missing("PowerEase.EaseInCore"); return default; }
     [global::WinePogue.Phone.Stub] public PowerEase() { global::WinePogue.Phone.Stub.Missing("PowerEase..ctor"); }
 }
@@ -4688,40 +4281,40 @@ public partial class SineEase : global::System.Windows.Media.Animation.EasingFun
 }
 namespace System.Windows.Media.Animation {
 public sealed partial class SplineColorKeyFrame : global::System.Windows.Media.Animation.ColorKeyFrame {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty KeySplineProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Animation.KeySpline KeySpline { get { global::WinePogue.Phone.Stub.Missing("SplineColorKeyFrame.KeySpline"); return default; } set { global::WinePogue.Phone.Stub.Missing("SplineColorKeyFrame.KeySpline"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty KeySplineProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.SplineColorKeyFrame), "KeySpline", typeof(global::System.Windows.Media.Animation.KeySpline), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Animation.KeySpline KeySpline { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Animation.KeySpline>(GetValue(KeySplineProperty)); } set { SetValue(KeySplineProperty, value); } }
     [global::WinePogue.Phone.Stub] public SplineColorKeyFrame() { global::WinePogue.Phone.Stub.Missing("SplineColorKeyFrame..ctor"); }
 }
 }
 namespace System.Windows.Media.Animation {
 public sealed partial class SplineDoubleKeyFrame : global::System.Windows.Media.Animation.DoubleKeyFrame {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty KeySplineProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Animation.KeySpline KeySpline { get { global::WinePogue.Phone.Stub.Missing("SplineDoubleKeyFrame.KeySpline"); return default; } set { global::WinePogue.Phone.Stub.Missing("SplineDoubleKeyFrame.KeySpline"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty KeySplineProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.SplineDoubleKeyFrame), "KeySpline", typeof(global::System.Windows.Media.Animation.KeySpline), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Animation.KeySpline KeySpline { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Animation.KeySpline>(GetValue(KeySplineProperty)); } set { SetValue(KeySplineProperty, value); } }
     [global::WinePogue.Phone.Stub] public SplineDoubleKeyFrame() { global::WinePogue.Phone.Stub.Missing("SplineDoubleKeyFrame..ctor"); }
 }
 }
 namespace System.Windows.Media.Animation {
 public sealed partial class SplinePointKeyFrame : global::System.Windows.Media.Animation.PointKeyFrame {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty KeySplineProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Animation.KeySpline KeySpline { get { global::WinePogue.Phone.Stub.Missing("SplinePointKeyFrame.KeySpline"); return default; } set { global::WinePogue.Phone.Stub.Missing("SplinePointKeyFrame.KeySpline"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty KeySplineProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.SplinePointKeyFrame), "KeySpline", typeof(global::System.Windows.Media.Animation.KeySpline), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Animation.KeySpline KeySpline { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Animation.KeySpline>(GetValue(KeySplineProperty)); } set { SetValue(KeySplineProperty, value); } }
     [global::WinePogue.Phone.Stub] public SplinePointKeyFrame() { global::WinePogue.Phone.Stub.Missing("SplinePointKeyFrame..ctor"); }
 }
 }
 namespace System.Windows.Media.Animation {
 public sealed partial class Storyboard : global::System.Windows.Media.Animation.Timeline {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TargetPropertyProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TargetNameProperty;
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TargetPropertyProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.Storyboard), "TargetProperty", typeof(global::System.Windows.PropertyPath), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TargetNameProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.Storyboard), "TargetName", typeof(string), true);
     [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Animation.TimelineCollection Children { get { global::WinePogue.Phone.Stub.Missing("Storyboard.Children"); return default; } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.PropertyPath GetTargetProperty(global::System.Windows.Media.Animation.Timeline element) { global::WinePogue.Phone.Stub.Missing("Storyboard.GetTargetProperty"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetTargetProperty(global::System.Windows.Media.Animation.Timeline element, global::System.Windows.PropertyPath path) { global::WinePogue.Phone.Stub.Missing("Storyboard.SetTargetProperty"); }
+    [global::WinePogue.Phone.Stub] public static global::System.Windows.PropertyPath GetTargetProperty(global::System.Windows.Media.Animation.Timeline element) { return global::WinePogue.Phone.Properties.As<global::System.Windows.PropertyPath>(element.GetValue(TargetPropertyProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetTargetProperty(global::System.Windows.Media.Animation.Timeline element, global::System.Windows.PropertyPath path) { element.SetValue(TargetPropertyProperty, path); }
     [global::WinePogue.Phone.Stub] public static void SetTarget(global::System.Windows.Media.Animation.Timeline timeline, global::System.Windows.DependencyObject target) { global::WinePogue.Phone.Stub.Missing("Storyboard.SetTarget"); }
     [global::WinePogue.Phone.Stub] public global::System.TimeSpan GetCurrentTime() { global::WinePogue.Phone.Stub.Missing("Storyboard.GetCurrentTime"); return default; }
     [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Animation.ClockState GetCurrentState() { global::WinePogue.Phone.Stub.Missing("Storyboard.GetCurrentState"); return default; }
     [global::WinePogue.Phone.Stub] public void SkipToFill() { global::WinePogue.Phone.Stub.Missing("Storyboard.SkipToFill"); }
     [global::WinePogue.Phone.Stub] public void SeekAlignedToLastTick(global::System.TimeSpan offset) { global::WinePogue.Phone.Stub.Missing("Storyboard.SeekAlignedToLastTick"); }
     [global::WinePogue.Phone.Stub] public Storyboard() { global::WinePogue.Phone.Stub.Missing("Storyboard..ctor"); }
-    [global::WinePogue.Phone.Stub] public static string GetTargetName(global::System.Windows.Media.Animation.Timeline element) { global::WinePogue.Phone.Stub.Missing("Storyboard.GetTargetName"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetTargetName(global::System.Windows.Media.Animation.Timeline element, string name) { global::WinePogue.Phone.Stub.Missing("Storyboard.SetTargetName"); }
+    [global::WinePogue.Phone.Stub] public static string GetTargetName(global::System.Windows.Media.Animation.Timeline element) { return global::WinePogue.Phone.Properties.As<string>(element.GetValue(TargetNameProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetTargetName(global::System.Windows.Media.Animation.Timeline element, string name) { element.SetValue(TargetNameProperty, name); }
     [global::WinePogue.Phone.Stub] public void Seek(global::System.TimeSpan offset) { global::WinePogue.Phone.Stub.Missing("Storyboard.Seek"); }
     [global::WinePogue.Phone.Stub] public void Stop() { global::WinePogue.Phone.Stub.Missing("Storyboard.Stop"); }
     [global::WinePogue.Phone.Stub] public void Begin() { global::WinePogue.Phone.Stub.Missing("Storyboard.Begin"); }
@@ -4731,19 +4324,19 @@ public sealed partial class Storyboard : global::System.Windows.Media.Animation.
 }
 namespace System.Windows.Media.Animation {
 public abstract partial class Timeline : global::System.Windows.DependencyObject {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AutoReverseProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty BeginTimeProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty DurationProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SpeedRatioProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FillBehaviorProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RepeatBehaviorProperty;
-    [global::WinePogue.Phone.Stub] public bool AutoReverse { get { global::WinePogue.Phone.Stub.Missing("Timeline.AutoReverse"); return default; } set { global::WinePogue.Phone.Stub.Missing("Timeline.AutoReverse"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Nullable<global::System.TimeSpan> BeginTime { get { global::WinePogue.Phone.Stub.Missing("Timeline.BeginTime"); return default; } set { global::WinePogue.Phone.Stub.Missing("Timeline.BeginTime"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Duration Duration { get { global::WinePogue.Phone.Stub.Missing("Timeline.Duration"); return default; } set { global::WinePogue.Phone.Stub.Missing("Timeline.Duration"); } }
-    [global::WinePogue.Phone.Stub] public double SpeedRatio { get { global::WinePogue.Phone.Stub.Missing("Timeline.SpeedRatio"); return default; } set { global::WinePogue.Phone.Stub.Missing("Timeline.SpeedRatio"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Animation.FillBehavior FillBehavior { get { global::WinePogue.Phone.Stub.Missing("Timeline.FillBehavior"); return default; } set { global::WinePogue.Phone.Stub.Missing("Timeline.FillBehavior"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Animation.RepeatBehavior RepeatBehavior { get { global::WinePogue.Phone.Stub.Missing("Timeline.RepeatBehavior"); return default; } set { global::WinePogue.Phone.Stub.Missing("Timeline.RepeatBehavior"); } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler Completed { add { } remove { } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AutoReverseProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.Timeline), "AutoReverse", typeof(bool), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty BeginTimeProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.Timeline), "BeginTime", typeof(global::System.Nullable<global::System.TimeSpan>), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty DurationProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.Timeline), "Duration", typeof(global::System.Windows.Duration), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SpeedRatioProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.Timeline), "SpeedRatio", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FillBehaviorProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.Timeline), "FillBehavior", typeof(global::System.Windows.Media.Animation.FillBehavior), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RepeatBehaviorProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Animation.Timeline), "RepeatBehavior", typeof(global::System.Windows.Media.Animation.RepeatBehavior), false);
+    [global::WinePogue.Phone.Stub] public bool AutoReverse { get { return global::WinePogue.Phone.Properties.As<bool>(GetValue(AutoReverseProperty)); } set { SetValue(AutoReverseProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Nullable<global::System.TimeSpan> BeginTime { get { return global::WinePogue.Phone.Properties.As<global::System.Nullable<global::System.TimeSpan>>(GetValue(BeginTimeProperty)); } set { SetValue(BeginTimeProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Duration Duration { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Duration>(GetValue(DurationProperty)); } set { SetValue(DurationProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double SpeedRatio { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(SpeedRatioProperty)); } set { SetValue(SpeedRatioProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Animation.FillBehavior FillBehavior { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Animation.FillBehavior>(GetValue(FillBehaviorProperty)); } set { SetValue(FillBehaviorProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Animation.RepeatBehavior RepeatBehavior { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Animation.RepeatBehavior>(GetValue(RepeatBehaviorProperty)); } set { SetValue(RepeatBehaviorProperty, value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler Completed { add { global::WinePogue.Phone.Events.Add(this, "Completed", value); } remove { global::WinePogue.Phone.Events.Remove(this, "Completed", value); } }
     [global::WinePogue.Phone.Stub] protected Timeline() { global::WinePogue.Phone.Stub.Missing("Timeline..ctor"); }
 }
 }
@@ -4754,25 +4347,25 @@ public sealed partial class TimelineCollection : global::System.Windows.Presenta
 }
 namespace System.Windows.Media {
 public sealed partial class ArcSegment : global::System.Windows.Media.PathSegment {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PointProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SizeProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RotationAngleProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsLargeArcProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SweepDirectionProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Size Size { get { global::WinePogue.Phone.Stub.Missing("ArcSegment.Size"); return default; } set { global::WinePogue.Phone.Stub.Missing("ArcSegment.Size"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Point Point { get { global::WinePogue.Phone.Stub.Missing("ArcSegment.Point"); return default; } set { global::WinePogue.Phone.Stub.Missing("ArcSegment.Point"); } }
-    [global::WinePogue.Phone.Stub] public double RotationAngle { get { global::WinePogue.Phone.Stub.Missing("ArcSegment.RotationAngle"); return default; } set { global::WinePogue.Phone.Stub.Missing("ArcSegment.RotationAngle"); } }
-    [global::WinePogue.Phone.Stub] public bool IsLargeArc { get { global::WinePogue.Phone.Stub.Missing("ArcSegment.IsLargeArc"); return default; } set { global::WinePogue.Phone.Stub.Missing("ArcSegment.IsLargeArc"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.SweepDirection SweepDirection { get { global::WinePogue.Phone.Stub.Missing("ArcSegment.SweepDirection"); return default; } set { global::WinePogue.Phone.Stub.Missing("ArcSegment.SweepDirection"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PointProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.ArcSegment), "Point", typeof(global::System.Windows.Point), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SizeProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.ArcSegment), "Size", typeof(global::System.Windows.Size), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RotationAngleProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.ArcSegment), "RotationAngle", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsLargeArcProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.ArcSegment), "IsLargeArc", typeof(bool), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SweepDirectionProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.ArcSegment), "SweepDirection", typeof(global::System.Windows.Media.SweepDirection), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Size Size { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Size>(GetValue(SizeProperty)); } set { SetValue(SizeProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Point Point { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Point>(GetValue(PointProperty)); } set { SetValue(PointProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double RotationAngle { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(RotationAngleProperty)); } set { SetValue(RotationAngleProperty, value); } }
+    [global::WinePogue.Phone.Stub] public bool IsLargeArc { get { return global::WinePogue.Phone.Properties.As<bool>(GetValue(IsLargeArcProperty)); } set { SetValue(IsLargeArcProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.SweepDirection SweepDirection { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.SweepDirection>(GetValue(SweepDirectionProperty)); } set { SetValue(SweepDirectionProperty, value); } }
     [global::WinePogue.Phone.Stub] public ArcSegment() { global::WinePogue.Phone.Stub.Missing("ArcSegment..ctor"); }
 }
 }
 namespace System.Windows.Media {
 public sealed partial class AudioCaptureDevice : global::System.Windows.Media.CaptureDevice {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AudioFrameSizeProperty;
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AudioFrameSizeProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.AudioCaptureDevice), "AudioFrameSize", typeof(int), false);
     [global::WinePogue.Phone.Stub] public global::System.Collections.ObjectModel.ReadOnlyCollection<global::System.Windows.Media.AudioFormat> SupportedFormats { get { global::WinePogue.Phone.Stub.Missing("AudioCaptureDevice.SupportedFormats"); return default; } }
     [global::WinePogue.Phone.Stub] public global::System.Windows.Media.AudioFormat DesiredFormat { get { global::WinePogue.Phone.Stub.Missing("AudioCaptureDevice.DesiredFormat"); return default; } set { global::WinePogue.Phone.Stub.Missing("AudioCaptureDevice.DesiredFormat"); } }
-    [global::WinePogue.Phone.Stub] public int AudioFrameSize { get { global::WinePogue.Phone.Stub.Missing("AudioCaptureDevice.AudioFrameSize"); return default; } set { global::WinePogue.Phone.Stub.Missing("AudioCaptureDevice.AudioFrameSize"); } }
+    [global::WinePogue.Phone.Stub] public int AudioFrameSize { get { return global::WinePogue.Phone.Properties.As<int>(GetValue(AudioFrameSizeProperty)); } set { SetValue(AudioFrameSizeProperty, value); } }
     [global::WinePogue.Phone.Stub] internal AudioCaptureDevice() { }
 }
 }
@@ -4802,31 +4395,30 @@ public abstract partial class AudioSink {
 }
 namespace System.Windows.Media {
 public sealed partial class BezierSegment : global::System.Windows.Media.PathSegment {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty Point1Property;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty Point2Property;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty Point3Property;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Point Point1 { get { global::WinePogue.Phone.Stub.Missing("BezierSegment.Point1"); return default; } set { global::WinePogue.Phone.Stub.Missing("BezierSegment.Point1"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Point Point2 { get { global::WinePogue.Phone.Stub.Missing("BezierSegment.Point2"); return default; } set { global::WinePogue.Phone.Stub.Missing("BezierSegment.Point2"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Point Point3 { get { global::WinePogue.Phone.Stub.Missing("BezierSegment.Point3"); return default; } set { global::WinePogue.Phone.Stub.Missing("BezierSegment.Point3"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty Point1Property = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.BezierSegment), "Point1", typeof(global::System.Windows.Point), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty Point2Property = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.BezierSegment), "Point2", typeof(global::System.Windows.Point), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty Point3Property = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.BezierSegment), "Point3", typeof(global::System.Windows.Point), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Point Point1 { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Point>(GetValue(Point1Property)); } set { SetValue(Point1Property, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Point Point2 { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Point>(GetValue(Point2Property)); } set { SetValue(Point2Property, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Point Point3 { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Point>(GetValue(Point3Property)); } set { SetValue(Point3Property, value); } }
     [global::WinePogue.Phone.Stub] public BezierSegment() { global::WinePogue.Phone.Stub.Missing("BezierSegment..ctor"); }
 }
 }
 namespace System.Windows.Media {
 public sealed partial class BitmapCache : global::System.Windows.Media.CacheMode {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RenderAtScaleProperty;
-    [global::WinePogue.Phone.Stub] public double RenderAtScale { get { global::WinePogue.Phone.Stub.Missing("BitmapCache.RenderAtScale"); return default; } set { global::WinePogue.Phone.Stub.Missing("BitmapCache.RenderAtScale"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RenderAtScaleProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.BitmapCache), "RenderAtScale", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public double RenderAtScale { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(RenderAtScaleProperty)); } set { SetValue(RenderAtScaleProperty, value); } }
     [global::WinePogue.Phone.Stub] public BitmapCache() { global::WinePogue.Phone.Stub.Missing("BitmapCache..ctor"); }
 }
 }
 namespace System.Windows.Media {
 public abstract partial class Brush : global::System.Windows.DependencyObject {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty OpacityProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TransformProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RelativeTransformProperty;
-    [global::WinePogue.Phone.Stub] public double Opacity { get { global::WinePogue.Phone.Stub.Missing("Brush.Opacity"); return default; } set { global::WinePogue.Phone.Stub.Missing("Brush.Opacity"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Transform Transform { get { global::WinePogue.Phone.Stub.Missing("Brush.Transform"); return default; } set { global::WinePogue.Phone.Stub.Missing("Brush.Transform"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Transform RelativeTransform { get { global::WinePogue.Phone.Stub.Missing("Brush.RelativeTransform"); return default; } set { global::WinePogue.Phone.Stub.Missing("Brush.RelativeTransform"); } }
-    [global::WinePogue.Phone.Stub] protected Brush() { global::WinePogue.Phone.Stub.Missing("Brush..ctor"); }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty OpacityProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Brush), "Opacity", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TransformProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Brush), "Transform", typeof(global::System.Windows.Media.Transform), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RelativeTransformProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Brush), "RelativeTransform", typeof(global::System.Windows.Media.Transform), false);
+    [global::WinePogue.Phone.Stub] public double Opacity { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(OpacityProperty)); } set { SetValue(OpacityProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Transform Transform { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Transform>(GetValue(TransformProperty)); } set { SetValue(TransformProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Transform RelativeTransform { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Transform>(GetValue(RelativeTransformProperty)); } set { SetValue(RelativeTransformProperty, value); } }
 }
 }
 namespace System.Windows.Media {
@@ -4843,10 +4435,10 @@ public abstract partial class CacheMode : global::System.Windows.DependencyObjec
 }
 namespace System.Windows.Media {
 public partial class CaptureDevice : global::System.Windows.DependencyObject {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FriendlyNameProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsDefaultDeviceProperty;
-    [global::WinePogue.Phone.Stub] public string FriendlyName { get { global::WinePogue.Phone.Stub.Missing("CaptureDevice.FriendlyName"); return default; } }
-    [global::WinePogue.Phone.Stub] public bool IsDefaultDevice { get { global::WinePogue.Phone.Stub.Missing("CaptureDevice.IsDefaultDevice"); return default; } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FriendlyNameProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.CaptureDevice), "FriendlyName", typeof(string), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsDefaultDeviceProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.CaptureDevice), "IsDefaultDevice", typeof(bool), false);
+    [global::WinePogue.Phone.Stub] public string FriendlyName { get { return global::WinePogue.Phone.Properties.As<string>(GetValue(FriendlyNameProperty)); } }
+    [global::WinePogue.Phone.Stub] public bool IsDefaultDevice { get { return global::WinePogue.Phone.Properties.As<bool>(GetValue(IsDefaultDeviceProperty)); } }
     [global::WinePogue.Phone.Stub] internal CaptureDevice() { }
 }
 }
@@ -4868,13 +4460,13 @@ public partial class CaptureImageCompletedEventArgs : global::System.ComponentMo
 }
 namespace System.Windows.Media {
 public sealed partial class CaptureSource : global::System.Windows.DependencyObject {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty VideoCaptureDeviceProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AudioCaptureDeviceProperty;
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty VideoCaptureDeviceProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.CaptureSource), "VideoCaptureDevice", typeof(global::System.Windows.Media.VideoCaptureDevice), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AudioCaptureDeviceProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.CaptureSource), "AudioCaptureDevice", typeof(global::System.Windows.Media.AudioCaptureDevice), false);
     [global::WinePogue.Phone.Stub] public global::System.Windows.Media.CaptureState State { get { global::WinePogue.Phone.Stub.Missing("CaptureSource.State"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.VideoCaptureDevice VideoCaptureDevice { get { global::WinePogue.Phone.Stub.Missing("CaptureSource.VideoCaptureDevice"); return default; } set { global::WinePogue.Phone.Stub.Missing("CaptureSource.VideoCaptureDevice"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.AudioCaptureDevice AudioCaptureDevice { get { global::WinePogue.Phone.Stub.Missing("CaptureSource.AudioCaptureDevice"); return default; } set { global::WinePogue.Phone.Stub.Missing("CaptureSource.AudioCaptureDevice"); } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.ExceptionRoutedEventArgs> CaptureFailed { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.Media.CaptureImageCompletedEventArgs> CaptureImageCompleted { add { } remove { } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.VideoCaptureDevice VideoCaptureDevice { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.VideoCaptureDevice>(GetValue(VideoCaptureDeviceProperty)); } set { SetValue(VideoCaptureDeviceProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.AudioCaptureDevice AudioCaptureDevice { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.AudioCaptureDevice>(GetValue(AudioCaptureDeviceProperty)); } set { SetValue(AudioCaptureDeviceProperty, value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.ExceptionRoutedEventArgs> CaptureFailed { add { global::WinePogue.Phone.Events.Add(this, "CaptureFailed", value); } remove { global::WinePogue.Phone.Events.Remove(this, "CaptureFailed", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.Media.CaptureImageCompletedEventArgs> CaptureImageCompleted { add { global::WinePogue.Phone.Events.Add(this, "CaptureImageCompleted", value); } remove { global::WinePogue.Phone.Events.Remove(this, "CaptureImageCompleted", value); } }
     [global::WinePogue.Phone.Stub] public CaptureSource() { global::WinePogue.Phone.Stub.Missing("CaptureSource..ctor"); }
     [global::WinePogue.Phone.Stub] public void Start() { global::WinePogue.Phone.Stub.Missing("CaptureSource.Start"); }
     [global::WinePogue.Phone.Stub] public void Stop() { global::WinePogue.Phone.Stub.Missing("CaptureSource.Stop"); }
@@ -4891,19 +4483,6 @@ public enum CaptureState : int {
 }
 namespace System.Windows.Media {
 public partial struct Color : global::System.IFormattable {
-    [global::WinePogue.Phone.Stub] public byte A { get { global::WinePogue.Phone.Stub.Missing("Color.A"); return default; } set { global::WinePogue.Phone.Stub.Missing("Color.A"); } }
-    [global::WinePogue.Phone.Stub] public byte R { get { global::WinePogue.Phone.Stub.Missing("Color.R"); return default; } set { global::WinePogue.Phone.Stub.Missing("Color.R"); } }
-    [global::WinePogue.Phone.Stub] public byte G { get { global::WinePogue.Phone.Stub.Missing("Color.G"); return default; } set { global::WinePogue.Phone.Stub.Missing("Color.G"); } }
-    [global::WinePogue.Phone.Stub] public byte B { get { global::WinePogue.Phone.Stub.Missing("Color.B"); return default; } set { global::WinePogue.Phone.Stub.Missing("Color.B"); } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.Media.Color FromArgb(byte a, byte r, byte g, byte b) { global::WinePogue.Phone.Stub.Missing("Color.FromArgb"); return default; }
-    [global::WinePogue.Phone.Stub] public override string ToString() { global::WinePogue.Phone.Stub.Missing("Color.ToString"); return default; }
-    [global::WinePogue.Phone.Stub] public string ToString(global::System.IFormatProvider provider) { global::WinePogue.Phone.Stub.Missing("Color.ToString"); return default; }
-    [global::WinePogue.Phone.Stub] string global::System.IFormattable.ToString(string format, global::System.IFormatProvider provider) { global::WinePogue.Phone.Stub.Missing("Color.System.IFormattable.ToString"); return default; }
-    [global::WinePogue.Phone.Stub] public override int GetHashCode() { global::WinePogue.Phone.Stub.Missing("Color.GetHashCode"); return default; }
-    [global::WinePogue.Phone.Stub] public override bool Equals(object o) { global::WinePogue.Phone.Stub.Missing("Color.Equals"); return default; }
-    [global::WinePogue.Phone.Stub] public bool Equals(global::System.Windows.Media.Color color) { global::WinePogue.Phone.Stub.Missing("Color.Equals"); return default; }
-    [global::WinePogue.Phone.Stub] public static bool operator ==(global::System.Windows.Media.Color color1, global::System.Windows.Media.Color color2) { global::WinePogue.Phone.Stub.Missing("Color.op_Equality"); return default; }
-    [global::WinePogue.Phone.Stub] public static bool operator !=(global::System.Windows.Media.Color color1, global::System.Windows.Media.Color color2) { global::WinePogue.Phone.Stub.Missing("Color.op_Inequality"); return default; }
 }
 }
 namespace System.Windows.Media {
@@ -4915,50 +4494,33 @@ public enum ColorInterpolationMode : int {
 }
 namespace System.Windows.Media {
 public sealed partial class Colors {
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.Media.Color Black { get { global::WinePogue.Phone.Stub.Missing("Colors.Black"); return default; } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.Media.Color Blue { get { global::WinePogue.Phone.Stub.Missing("Colors.Blue"); return default; } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.Media.Color Brown { get { global::WinePogue.Phone.Stub.Missing("Colors.Brown"); return default; } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.Media.Color Cyan { get { global::WinePogue.Phone.Stub.Missing("Colors.Cyan"); return default; } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.Media.Color DarkGray { get { global::WinePogue.Phone.Stub.Missing("Colors.DarkGray"); return default; } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.Media.Color Gray { get { global::WinePogue.Phone.Stub.Missing("Colors.Gray"); return default; } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.Media.Color Green { get { global::WinePogue.Phone.Stub.Missing("Colors.Green"); return default; } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.Media.Color LightGray { get { global::WinePogue.Phone.Stub.Missing("Colors.LightGray"); return default; } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.Media.Color Magenta { get { global::WinePogue.Phone.Stub.Missing("Colors.Magenta"); return default; } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.Media.Color Orange { get { global::WinePogue.Phone.Stub.Missing("Colors.Orange"); return default; } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.Media.Color Purple { get { global::WinePogue.Phone.Stub.Missing("Colors.Purple"); return default; } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.Media.Color Red { get { global::WinePogue.Phone.Stub.Missing("Colors.Red"); return default; } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.Media.Color Transparent { get { global::WinePogue.Phone.Stub.Missing("Colors.Transparent"); return default; } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.Media.Color White { get { global::WinePogue.Phone.Stub.Missing("Colors.White"); return default; } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.Media.Color Yellow { get { global::WinePogue.Phone.Stub.Missing("Colors.Yellow"); return default; } }
-    [global::WinePogue.Phone.Stub] internal Colors() { }
 }
 }
 namespace System.Windows.Media {
 public sealed partial class CompositeTransform : global::System.Windows.Media.Transform {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CenterXProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CenterYProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ScaleXProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ScaleYProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SkewXProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SkewYProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RotationProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TranslateXProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TranslateYProperty;
-    [global::WinePogue.Phone.Stub] public double CenterX { get { global::WinePogue.Phone.Stub.Missing("CompositeTransform.CenterX"); return default; } set { global::WinePogue.Phone.Stub.Missing("CompositeTransform.CenterX"); } }
-    [global::WinePogue.Phone.Stub] public double CenterY { get { global::WinePogue.Phone.Stub.Missing("CompositeTransform.CenterY"); return default; } set { global::WinePogue.Phone.Stub.Missing("CompositeTransform.CenterY"); } }
-    [global::WinePogue.Phone.Stub] public double ScaleX { get { global::WinePogue.Phone.Stub.Missing("CompositeTransform.ScaleX"); return default; } set { global::WinePogue.Phone.Stub.Missing("CompositeTransform.ScaleX"); } }
-    [global::WinePogue.Phone.Stub] public double ScaleY { get { global::WinePogue.Phone.Stub.Missing("CompositeTransform.ScaleY"); return default; } set { global::WinePogue.Phone.Stub.Missing("CompositeTransform.ScaleY"); } }
-    [global::WinePogue.Phone.Stub] public double SkewX { get { global::WinePogue.Phone.Stub.Missing("CompositeTransform.SkewX"); return default; } set { global::WinePogue.Phone.Stub.Missing("CompositeTransform.SkewX"); } }
-    [global::WinePogue.Phone.Stub] public double SkewY { get { global::WinePogue.Phone.Stub.Missing("CompositeTransform.SkewY"); return default; } set { global::WinePogue.Phone.Stub.Missing("CompositeTransform.SkewY"); } }
-    [global::WinePogue.Phone.Stub] public double Rotation { get { global::WinePogue.Phone.Stub.Missing("CompositeTransform.Rotation"); return default; } set { global::WinePogue.Phone.Stub.Missing("CompositeTransform.Rotation"); } }
-    [global::WinePogue.Phone.Stub] public double TranslateX { get { global::WinePogue.Phone.Stub.Missing("CompositeTransform.TranslateX"); return default; } set { global::WinePogue.Phone.Stub.Missing("CompositeTransform.TranslateX"); } }
-    [global::WinePogue.Phone.Stub] public double TranslateY { get { global::WinePogue.Phone.Stub.Missing("CompositeTransform.TranslateY"); return default; } set { global::WinePogue.Phone.Stub.Missing("CompositeTransform.TranslateY"); } }
-    [global::WinePogue.Phone.Stub] public CompositeTransform() { global::WinePogue.Phone.Stub.Missing("CompositeTransform..ctor"); }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CenterXProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.CompositeTransform), "CenterX", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CenterYProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.CompositeTransform), "CenterY", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ScaleXProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.CompositeTransform), "ScaleX", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ScaleYProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.CompositeTransform), "ScaleY", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SkewXProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.CompositeTransform), "SkewX", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SkewYProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.CompositeTransform), "SkewY", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RotationProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.CompositeTransform), "Rotation", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TranslateXProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.CompositeTransform), "TranslateX", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TranslateYProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.CompositeTransform), "TranslateY", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public double CenterX { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(CenterXProperty)); } set { SetValue(CenterXProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double CenterY { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(CenterYProperty)); } set { SetValue(CenterYProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double ScaleX { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(ScaleXProperty)); } set { SetValue(ScaleXProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double ScaleY { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(ScaleYProperty)); } set { SetValue(ScaleYProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double SkewX { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(SkewXProperty)); } set { SetValue(SkewXProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double SkewY { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(SkewYProperty)); } set { SetValue(SkewYProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double Rotation { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(RotationProperty)); } set { SetValue(RotationProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double TranslateX { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(TranslateXProperty)); } set { SetValue(TranslateXProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double TranslateY { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(TranslateYProperty)); } set { SetValue(TranslateYProperty, value); } }
 }
 }
 namespace System.Windows.Media {
 public static partial class CompositionTarget {
-    [global::WinePogue.Phone.Stub] public static event global::System.EventHandler Rendering { add { } remove { } }
+    [global::WinePogue.Phone.Stub] public static event global::System.EventHandler Rendering { add { global::WinePogue.Phone.Events.Add(typeof(global::System.Windows.Media.CompositionTarget), "Rendering", value); } remove { global::WinePogue.Phone.Events.Remove(typeof(global::System.Windows.Media.CompositionTarget), "Rendering", value); } }
 }
 }
 namespace System.Windows.Media {
@@ -4973,8 +4535,8 @@ public enum ContentKeyType : int {
 }
 namespace System.Windows.Media {
 public sealed partial class DeepZoomImageTileSource : global::System.Windows.Media.MultiScaleTileSource {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty UriSourceProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Uri UriSource { get { global::WinePogue.Phone.Stub.Missing("DeepZoomImageTileSource.UriSource"); return default; } set { global::WinePogue.Phone.Stub.Missing("DeepZoomImageTileSource.UriSource"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty UriSourceProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.DeepZoomImageTileSource), "UriSource", typeof(global::System.Uri), false);
+    [global::WinePogue.Phone.Stub] public global::System.Uri UriSource { get { return global::WinePogue.Phone.Properties.As<global::System.Uri>(GetValue(UriSourceProperty)); } set { SetValue(UriSourceProperty, value); } }
     [global::WinePogue.Phone.Stub] public DeepZoomImageTileSource(global::System.Uri sourceUri) : base(default(int), default(int), default(int), default(int), default(int)) { global::WinePogue.Phone.Stub.Missing("DeepZoomImageTileSource..ctor"); }
     [global::WinePogue.Phone.Stub] protected override void GetTileLayers(int tileLevel, int tilePositionX, int tilePositionY, global::System.Collections.Generic.IList<object> tileImageLayerSources) { global::WinePogue.Phone.Stub.Missing("DeepZoomImageTileSource.GetTileLayers"); }
     [global::WinePogue.Phone.Stub] public DeepZoomImageTileSource() : base(default(int), default(int), default(int), default(int), default(int)) { global::WinePogue.Phone.Stub.Missing("DeepZoomImageTileSource..ctor"); }
@@ -4983,8 +4545,8 @@ public sealed partial class DeepZoomImageTileSource : global::System.Windows.Med
 namespace System.Windows.Media {
 public partial class DomainAcquirer {
     [global::WinePogue.Phone.Stub] public string ChallengeCustomData { get { global::WinePogue.Phone.Stub.Missing("DomainAcquirer.ChallengeCustomData"); return default; } set { global::WinePogue.Phone.Stub.Missing("DomainAcquirer.ChallengeCustomData"); } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.Media.JoinDomainCompletedEventArgs> JoinDomainCompleted { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.Media.LeaveDomainCompletedEventArgs> LeaveDomainCompleted { add { } remove { } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.Media.JoinDomainCompletedEventArgs> JoinDomainCompleted { add { global::WinePogue.Phone.Events.Add(this, "JoinDomainCompleted", value); } remove { global::WinePogue.Phone.Events.Remove(this, "JoinDomainCompleted", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.Media.LeaveDomainCompletedEventArgs> LeaveDomainCompleted { add { global::WinePogue.Phone.Events.Add(this, "LeaveDomainCompleted", value); } remove { global::WinePogue.Phone.Events.Remove(this, "LeaveDomainCompleted", value); } }
     [global::WinePogue.Phone.Stub] public void CancelAsync() { global::WinePogue.Phone.Stub.Missing("DomainAcquirer.CancelAsync"); }
     [global::WinePogue.Phone.Stub] public DomainAcquirer() { global::WinePogue.Phone.Stub.Missing("DomainAcquirer..ctor"); }
     [global::WinePogue.Phone.Stub] public void JoinDomainAsync(global::System.Guid serviceId, global::System.Guid accountId, global::System.Uri domainServerUrl, string friendlyName) { global::WinePogue.Phone.Stub.Missing("DomainAcquirer.JoinDomainAsync"); }
@@ -5026,23 +4588,23 @@ public partial class DrmSetupDecryptorCompletedEventArgs : global::System.Compon
 }
 namespace System.Windows.Media.Effects {
 public sealed partial class BlurEffect : global::System.Windows.Media.Effects.Effect {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RadiusProperty;
-    [global::WinePogue.Phone.Stub] public double Radius { get { global::WinePogue.Phone.Stub.Missing("BlurEffect.Radius"); return default; } set { global::WinePogue.Phone.Stub.Missing("BlurEffect.Radius"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RadiusProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Effects.BlurEffect), "Radius", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public double Radius { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(RadiusProperty)); } set { SetValue(RadiusProperty, value); } }
     [global::WinePogue.Phone.Stub] public BlurEffect() { global::WinePogue.Phone.Stub.Missing("BlurEffect..ctor"); }
 }
 }
 namespace System.Windows.Media.Effects {
 public sealed partial class DropShadowEffect : global::System.Windows.Media.Effects.Effect {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ColorProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty OpacityProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty DirectionProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty BlurRadiusProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ShadowDepthProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Color Color { get { global::WinePogue.Phone.Stub.Missing("DropShadowEffect.Color"); return default; } set { global::WinePogue.Phone.Stub.Missing("DropShadowEffect.Color"); } }
-    [global::WinePogue.Phone.Stub] public double Opacity { get { global::WinePogue.Phone.Stub.Missing("DropShadowEffect.Opacity"); return default; } set { global::WinePogue.Phone.Stub.Missing("DropShadowEffect.Opacity"); } }
-    [global::WinePogue.Phone.Stub] public double Direction { get { global::WinePogue.Phone.Stub.Missing("DropShadowEffect.Direction"); return default; } set { global::WinePogue.Phone.Stub.Missing("DropShadowEffect.Direction"); } }
-    [global::WinePogue.Phone.Stub] public double BlurRadius { get { global::WinePogue.Phone.Stub.Missing("DropShadowEffect.BlurRadius"); return default; } set { global::WinePogue.Phone.Stub.Missing("DropShadowEffect.BlurRadius"); } }
-    [global::WinePogue.Phone.Stub] public double ShadowDepth { get { global::WinePogue.Phone.Stub.Missing("DropShadowEffect.ShadowDepth"); return default; } set { global::WinePogue.Phone.Stub.Missing("DropShadowEffect.ShadowDepth"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ColorProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Effects.DropShadowEffect), "Color", typeof(global::System.Windows.Media.Color), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty OpacityProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Effects.DropShadowEffect), "Opacity", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty DirectionProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Effects.DropShadowEffect), "Direction", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty BlurRadiusProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Effects.DropShadowEffect), "BlurRadius", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ShadowDepthProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Effects.DropShadowEffect), "ShadowDepth", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Color Color { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Color>(GetValue(ColorProperty)); } set { SetValue(ColorProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double Opacity { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(OpacityProperty)); } set { SetValue(OpacityProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double Direction { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(DirectionProperty)); } set { SetValue(DirectionProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double BlurRadius { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(BlurRadiusProperty)); } set { SetValue(BlurRadiusProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double ShadowDepth { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(ShadowDepthProperty)); } set { SetValue(ShadowDepthProperty, value); } }
     [global::WinePogue.Phone.Stub] public DropShadowEffect() { global::WinePogue.Phone.Stub.Missing("DropShadowEffect..ctor"); }
 }
 }
@@ -5055,8 +4617,8 @@ public abstract partial class Effect : global::System.Windows.DependencyObject {
 }
 namespace System.Windows.Media.Effects {
 public sealed partial class PixelShader : global::System.Windows.DependencyObject {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty UriSourceProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Uri UriSource { get { global::WinePogue.Phone.Stub.Missing("PixelShader.UriSource"); return default; } set { global::WinePogue.Phone.Stub.Missing("PixelShader.UriSource"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty UriSourceProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Effects.PixelShader), "UriSource", typeof(global::System.Uri), false);
+    [global::WinePogue.Phone.Stub] public global::System.Uri UriSource { get { return global::WinePogue.Phone.Properties.As<global::System.Uri>(GetValue(UriSourceProperty)); } set { SetValue(UriSourceProperty, value); } }
     [global::WinePogue.Phone.Stub] public PixelShader() { global::WinePogue.Phone.Stub.Missing("PixelShader..ctor"); }
 }
 }
@@ -5070,9 +4632,9 @@ public enum SamplingMode : int {
 }
 namespace System.Windows.Media.Effects {
 public abstract partial class ShaderEffect : global::System.Windows.Media.Effects.Effect {
-    [global::WinePogue.Phone.Stub] protected static readonly global::System.Windows.DependencyProperty PixelShaderProperty;
+    [global::WinePogue.Phone.Stub] protected static readonly global::System.Windows.DependencyProperty PixelShaderProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Effects.ShaderEffect), "PixelShader", typeof(global::System.Windows.Media.Effects.PixelShader), false);
     [global::WinePogue.Phone.Stub] protected int DdxUvDdyUvRegisterIndex { get { global::WinePogue.Phone.Stub.Missing("ShaderEffect.DdxUvDdyUvRegisterIndex"); return default; } set { global::WinePogue.Phone.Stub.Missing("ShaderEffect.DdxUvDdyUvRegisterIndex"); } }
-    [global::WinePogue.Phone.Stub] protected global::System.Windows.Media.Effects.PixelShader PixelShader { get { global::WinePogue.Phone.Stub.Missing("ShaderEffect.PixelShader"); return default; } set { global::WinePogue.Phone.Stub.Missing("ShaderEffect.PixelShader"); } }
+    [global::WinePogue.Phone.Stub] protected global::System.Windows.Media.Effects.PixelShader PixelShader { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Effects.PixelShader>(GetValue(PixelShaderProperty)); } set { SetValue(PixelShaderProperty, value); } }
     [global::WinePogue.Phone.Stub] protected double PaddingTop { get { global::WinePogue.Phone.Stub.Missing("ShaderEffect.PaddingTop"); return default; } set { global::WinePogue.Phone.Stub.Missing("ShaderEffect.PaddingTop"); } }
     [global::WinePogue.Phone.Stub] protected double PaddingBottom { get { global::WinePogue.Phone.Stub.Missing("ShaderEffect.PaddingBottom"); return default; } set { global::WinePogue.Phone.Stub.Missing("ShaderEffect.PaddingBottom"); } }
     [global::WinePogue.Phone.Stub] protected double PaddingLeft { get { global::WinePogue.Phone.Stub.Missing("ShaderEffect.PaddingLeft"); return default; } set { global::WinePogue.Phone.Stub.Missing("ShaderEffect.PaddingLeft"); } }
@@ -5088,12 +4650,12 @@ public abstract partial class ShaderEffect : global::System.Windows.Media.Effect
 }
 namespace System.Windows.Media {
 public sealed partial class EllipseGeometry : global::System.Windows.Media.Geometry {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CenterProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RadiusXProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RadiusYProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Point Center { get { global::WinePogue.Phone.Stub.Missing("EllipseGeometry.Center"); return default; } set { global::WinePogue.Phone.Stub.Missing("EllipseGeometry.Center"); } }
-    [global::WinePogue.Phone.Stub] public double RadiusX { get { global::WinePogue.Phone.Stub.Missing("EllipseGeometry.RadiusX"); return default; } set { global::WinePogue.Phone.Stub.Missing("EllipseGeometry.RadiusX"); } }
-    [global::WinePogue.Phone.Stub] public double RadiusY { get { global::WinePogue.Phone.Stub.Missing("EllipseGeometry.RadiusY"); return default; } set { global::WinePogue.Phone.Stub.Missing("EllipseGeometry.RadiusY"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CenterProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.EllipseGeometry), "Center", typeof(global::System.Windows.Point), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RadiusXProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.EllipseGeometry), "RadiusX", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RadiusYProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.EllipseGeometry), "RadiusY", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Point Center { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Point>(GetValue(CenterProperty)); } set { SetValue(CenterProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double RadiusX { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(RadiusXProperty)); } set { SetValue(RadiusXProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double RadiusY { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(RadiusYProperty)); } set { SetValue(RadiusYProperty, value); } }
     [global::WinePogue.Phone.Stub] public EllipseGeometry() { global::WinePogue.Phone.Stub.Missing("EllipseGeometry..ctor"); }
 }
 }
@@ -5113,11 +4675,6 @@ public enum FillRule : int {
 }
 namespace System.Windows.Media {
 public partial class FontFamily {
-    [global::WinePogue.Phone.Stub] public string Source { get { global::WinePogue.Phone.Stub.Missing("FontFamily.Source"); return default; } }
-    [global::WinePogue.Phone.Stub] public FontFamily(string familyName) { global::WinePogue.Phone.Stub.Missing("FontFamily..ctor"); }
-    [global::WinePogue.Phone.Stub] public override string ToString() { global::WinePogue.Phone.Stub.Missing("FontFamily.ToString"); return default; }
-    [global::WinePogue.Phone.Stub] public override int GetHashCode() { global::WinePogue.Phone.Stub.Missing("FontFamily.GetHashCode"); return default; }
-    [global::WinePogue.Phone.Stub] public override bool Equals(object o) { global::WinePogue.Phone.Stub.Missing("FontFamily.Equals"); return default; }
 }
 }
 namespace System.Windows.Media {
@@ -5128,18 +4685,16 @@ public static partial class Fonts {
 namespace System.Windows.Media {
 public abstract partial class GeneralTransform : global::System.Windows.DependencyObject {
     [global::WinePogue.Phone.Stub] public abstract global::System.Windows.Media.GeneralTransform Inverse { get; }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Point Transform(global::System.Windows.Point point) { global::WinePogue.Phone.Stub.Missing("GeneralTransform.Transform"); return default; }
     [global::WinePogue.Phone.Stub] public abstract bool TryTransform(global::System.Windows.Point inPoint, out global::System.Windows.Point outPoint);
     [global::WinePogue.Phone.Stub] public abstract global::System.Windows.Rect TransformBounds(global::System.Windows.Rect rect);
-    [global::WinePogue.Phone.Stub] protected GeneralTransform() { global::WinePogue.Phone.Stub.Missing("GeneralTransform..ctor"); }
 }
 }
 namespace System.Windows.Media {
 public abstract partial class Geometry : global::System.Windows.DependencyObject {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TransformProperty;
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TransformProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Geometry), "Transform", typeof(global::System.Windows.Media.Transform), false);
     [global::WinePogue.Phone.Stub] public static global::System.Windows.Media.Geometry Empty { get { global::WinePogue.Phone.Stub.Missing("Geometry.Empty"); return default; } }
     [global::WinePogue.Phone.Stub] public static double StandardFlatteningTolerance { get { global::WinePogue.Phone.Stub.Missing("Geometry.StandardFlatteningTolerance"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Transform Transform { get { global::WinePogue.Phone.Stub.Missing("Geometry.Transform"); return default; } set { global::WinePogue.Phone.Stub.Missing("Geometry.Transform"); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Transform Transform { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Transform>(GetValue(TransformProperty)); } set { SetValue(TransformProperty, value); } }
     [global::WinePogue.Phone.Stub] public global::System.Windows.Rect Bounds { get { global::WinePogue.Phone.Stub.Missing("Geometry.Bounds"); return default; } }
     [global::WinePogue.Phone.Stub] internal Geometry() { }
 }
@@ -5151,10 +4706,10 @@ public sealed partial class GeometryCollection : global::System.Windows.Presenta
 }
 namespace System.Windows.Media {
 public sealed partial class GeometryGroup : global::System.Windows.Media.Geometry {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FillRuleProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ChildrenProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.FillRule FillRule { get { global::WinePogue.Phone.Stub.Missing("GeometryGroup.FillRule"); return default; } set { global::WinePogue.Phone.Stub.Missing("GeometryGroup.FillRule"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.GeometryCollection Children { get { global::WinePogue.Phone.Stub.Missing("GeometryGroup.Children"); return default; } set { global::WinePogue.Phone.Stub.Missing("GeometryGroup.Children"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FillRuleProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.GeometryGroup), "FillRule", typeof(global::System.Windows.Media.FillRule), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ChildrenProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.GeometryGroup), "Children", typeof(global::System.Windows.Media.GeometryCollection), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.FillRule FillRule { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.FillRule>(GetValue(FillRuleProperty)); } set { SetValue(FillRuleProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.GeometryCollection Children { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.GeometryCollection>(GetValue(ChildrenProperty)); } set { SetValue(ChildrenProperty, value); } }
     [global::WinePogue.Phone.Stub] public GeometryGroup() { global::WinePogue.Phone.Stub.Missing("GeometryGroup..ctor"); }
 }
 }
@@ -5167,15 +4722,14 @@ public sealed partial class GlyphTypeface {
 }
 namespace System.Windows.Media {
 public abstract partial class GradientBrush : global::System.Windows.Media.Brush {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SpreadMethodProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty MappingModeProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ColorInterpolationModeProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty GradientStopsProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.GradientSpreadMethod SpreadMethod { get { global::WinePogue.Phone.Stub.Missing("GradientBrush.SpreadMethod"); return default; } set { global::WinePogue.Phone.Stub.Missing("GradientBrush.SpreadMethod"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.BrushMappingMode MappingMode { get { global::WinePogue.Phone.Stub.Missing("GradientBrush.MappingMode"); return default; } set { global::WinePogue.Phone.Stub.Missing("GradientBrush.MappingMode"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.ColorInterpolationMode ColorInterpolationMode { get { global::WinePogue.Phone.Stub.Missing("GradientBrush.ColorInterpolationMode"); return default; } set { global::WinePogue.Phone.Stub.Missing("GradientBrush.ColorInterpolationMode"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.GradientStopCollection GradientStops { get { global::WinePogue.Phone.Stub.Missing("GradientBrush.GradientStops"); return default; } set { global::WinePogue.Phone.Stub.Missing("GradientBrush.GradientStops"); } }
-    [global::WinePogue.Phone.Stub] protected GradientBrush() { global::WinePogue.Phone.Stub.Missing("GradientBrush..ctor"); }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SpreadMethodProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.GradientBrush), "SpreadMethod", typeof(global::System.Windows.Media.GradientSpreadMethod), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty MappingModeProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.GradientBrush), "MappingMode", typeof(global::System.Windows.Media.BrushMappingMode), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ColorInterpolationModeProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.GradientBrush), "ColorInterpolationMode", typeof(global::System.Windows.Media.ColorInterpolationMode), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty GradientStopsProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.GradientBrush), "GradientStops", typeof(global::System.Windows.Media.GradientStopCollection), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.GradientSpreadMethod SpreadMethod { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.GradientSpreadMethod>(GetValue(SpreadMethodProperty)); } set { SetValue(SpreadMethodProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.BrushMappingMode MappingMode { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.BrushMappingMode>(GetValue(MappingModeProperty)); } set { SetValue(MappingModeProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.ColorInterpolationMode ColorInterpolationMode { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.ColorInterpolationMode>(GetValue(ColorInterpolationModeProperty)); } set { SetValue(ColorInterpolationModeProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.GradientStopCollection GradientStops { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.GradientStopCollection>(GetValue(GradientStopsProperty)); } set { SetValue(GradientStopsProperty, value); } }
 }
 }
 namespace System.Windows.Media {
@@ -5188,30 +4742,27 @@ public enum GradientSpreadMethod : int {
 }
 namespace System.Windows.Media {
 public sealed partial class GradientStop : global::System.Windows.DependencyObject {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ColorProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty OffsetProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Color Color { get { global::WinePogue.Phone.Stub.Missing("GradientStop.Color"); return default; } set { global::WinePogue.Phone.Stub.Missing("GradientStop.Color"); } }
-    [global::WinePogue.Phone.Stub] public double Offset { get { global::WinePogue.Phone.Stub.Missing("GradientStop.Offset"); return default; } set { global::WinePogue.Phone.Stub.Missing("GradientStop.Offset"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ColorProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.GradientStop), "Color", typeof(global::System.Windows.Media.Color), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty OffsetProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.GradientStop), "Offset", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Color Color { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Color>(GetValue(ColorProperty)); } set { SetValue(ColorProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double Offset { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(OffsetProperty)); } set { SetValue(OffsetProperty, value); } }
     [global::WinePogue.Phone.Stub] public GradientStop() { global::WinePogue.Phone.Stub.Missing("GradientStop..ctor"); }
 }
 }
 namespace System.Windows.Media {
 public sealed partial class GradientStopCollection : global::System.Windows.PresentationFrameworkCollection<global::System.Windows.Media.GradientStop> {
-    [global::WinePogue.Phone.Stub] public GradientStopCollection() { global::WinePogue.Phone.Stub.Missing("GradientStopCollection..ctor"); }
 }
 }
 namespace System.Windows.Media {
 public sealed partial class ImageBrush : global::System.Windows.Media.TileBrush {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ImageSourceProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.ImageSource ImageSource { get { global::WinePogue.Phone.Stub.Missing("ImageBrush.ImageSource"); return default; } set { global::WinePogue.Phone.Stub.Missing("ImageBrush.ImageSource"); } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.ExceptionRoutedEventArgs> ImageFailed { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.RoutedEventArgs> ImageOpened { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public ImageBrush() { global::WinePogue.Phone.Stub.Missing("ImageBrush..ctor"); }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ImageSourceProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.ImageBrush), "ImageSource", typeof(global::System.Windows.Media.ImageSource), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.ImageSource ImageSource { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.ImageSource>(GetValue(ImageSourceProperty)); } set { SetValue(ImageSourceProperty, value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.ExceptionRoutedEventArgs> ImageFailed { add { global::WinePogue.Phone.Events.Add(this, "ImageFailed", value); } remove { global::WinePogue.Phone.Events.Remove(this, "ImageFailed", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.RoutedEventArgs> ImageOpened { add { global::WinePogue.Phone.Events.Add(this, "ImageOpened", value); } remove { global::WinePogue.Phone.Events.Remove(this, "ImageOpened", value); } }
 }
 }
 namespace System.Windows.Media {
 public abstract partial class ImageSource : global::System.Windows.DependencyObject {
-    [global::WinePogue.Phone.Stub] internal ImageSource() { }
 }
 }
 namespace System.Windows.Media {
@@ -5233,31 +4784,25 @@ public enum BitmapCreateOptions : int {
 }
 namespace System.Windows.Media.Imaging {
 public sealed partial class BitmapImage : global::System.Windows.Media.Imaging.BitmapSource {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CreateOptionsProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty UriSourceProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty DecodePixelHeightProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty DecodePixelWidthProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty DecodePixelTypeProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Imaging.BitmapCreateOptions CreateOptions { get { global::WinePogue.Phone.Stub.Missing("BitmapImage.CreateOptions"); return default; } set { global::WinePogue.Phone.Stub.Missing("BitmapImage.CreateOptions"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Uri UriSource { get { global::WinePogue.Phone.Stub.Missing("BitmapImage.UriSource"); return default; } set { global::WinePogue.Phone.Stub.Missing("BitmapImage.UriSource"); } }
-    [global::WinePogue.Phone.Stub] public int DecodePixelHeight { get { global::WinePogue.Phone.Stub.Missing("BitmapImage.DecodePixelHeight"); return default; } set { global::WinePogue.Phone.Stub.Missing("BitmapImage.DecodePixelHeight"); } }
-    [global::WinePogue.Phone.Stub] public int DecodePixelWidth { get { global::WinePogue.Phone.Stub.Missing("BitmapImage.DecodePixelWidth"); return default; } set { global::WinePogue.Phone.Stub.Missing("BitmapImage.DecodePixelWidth"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Imaging.DecodePixelType DecodePixelType { get { global::WinePogue.Phone.Stub.Missing("BitmapImage.DecodePixelType"); return default; } set { global::WinePogue.Phone.Stub.Missing("BitmapImage.DecodePixelType"); } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.Media.Imaging.DownloadProgressEventArgs> DownloadProgress { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.ExceptionRoutedEventArgs> ImageFailed { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.RoutedEventArgs> ImageOpened { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public BitmapImage(global::System.Uri uriSource) { global::WinePogue.Phone.Stub.Missing("BitmapImage..ctor"); }
-    [global::WinePogue.Phone.Stub] public BitmapImage() { global::WinePogue.Phone.Stub.Missing("BitmapImage..ctor"); }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CreateOptionsProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Imaging.BitmapImage), "CreateOptions", typeof(global::System.Windows.Media.Imaging.BitmapCreateOptions), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty UriSourceProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Imaging.BitmapImage), "UriSource", typeof(global::System.Uri), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty DecodePixelHeightProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Imaging.BitmapImage), "DecodePixelHeight", typeof(int), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty DecodePixelWidthProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Imaging.BitmapImage), "DecodePixelWidth", typeof(int), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty DecodePixelTypeProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Imaging.BitmapImage), "DecodePixelType", typeof(global::System.Windows.Media.Imaging.DecodePixelType), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Imaging.BitmapCreateOptions CreateOptions { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Imaging.BitmapCreateOptions>(GetValue(CreateOptionsProperty)); } set { SetValue(CreateOptionsProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Uri UriSource { get { return global::WinePogue.Phone.Properties.As<global::System.Uri>(GetValue(UriSourceProperty)); } set { SetValue(UriSourceProperty, value); } }
+    [global::WinePogue.Phone.Stub] public int DecodePixelHeight { get { return global::WinePogue.Phone.Properties.As<int>(GetValue(DecodePixelHeightProperty)); } set { SetValue(DecodePixelHeightProperty, value); } }
+    [global::WinePogue.Phone.Stub] public int DecodePixelWidth { get { return global::WinePogue.Phone.Properties.As<int>(GetValue(DecodePixelWidthProperty)); } set { SetValue(DecodePixelWidthProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Imaging.DecodePixelType DecodePixelType { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Imaging.DecodePixelType>(GetValue(DecodePixelTypeProperty)); } set { SetValue(DecodePixelTypeProperty, value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.Media.Imaging.DownloadProgressEventArgs> DownloadProgress { add { global::WinePogue.Phone.Events.Add(this, "DownloadProgress", value); } remove { global::WinePogue.Phone.Events.Remove(this, "DownloadProgress", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.ExceptionRoutedEventArgs> ImageFailed { add { global::WinePogue.Phone.Events.Add(this, "ImageFailed", value); } remove { global::WinePogue.Phone.Events.Remove(this, "ImageFailed", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.RoutedEventArgs> ImageOpened { add { global::WinePogue.Phone.Events.Add(this, "ImageOpened", value); } remove { global::WinePogue.Phone.Events.Remove(this, "ImageOpened", value); } }
 }
 }
 namespace System.Windows.Media.Imaging {
 public abstract partial class BitmapSource : global::System.Windows.Media.ImageSource {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PixelWidthProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PixelHeightProperty;
-    [global::WinePogue.Phone.Stub] public int PixelHeight { get { global::WinePogue.Phone.Stub.Missing("BitmapSource.PixelHeight"); return default; } }
-    [global::WinePogue.Phone.Stub] public int PixelWidth { get { global::WinePogue.Phone.Stub.Missing("BitmapSource.PixelWidth"); return default; } }
-    [global::WinePogue.Phone.Stub] public void SetSource(global::System.IO.Stream streamSource) { global::WinePogue.Phone.Stub.Missing("BitmapSource.SetSource"); }
-    [global::WinePogue.Phone.Stub] protected BitmapSource() { global::WinePogue.Phone.Stub.Missing("BitmapSource..ctor"); }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PixelWidthProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Imaging.BitmapSource), "PixelWidth", typeof(int), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PixelHeightProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Imaging.BitmapSource), "PixelHeight", typeof(int), false);
 }
 }
 namespace System.Windows.Media.Imaging {
@@ -5275,12 +4820,6 @@ public sealed partial class DownloadProgressEventArgs : global::System.EventArgs
 }
 namespace System.Windows.Media.Imaging {
 public sealed partial class WriteableBitmap : global::System.Windows.Media.Imaging.BitmapSource {
-    [global::WinePogue.Phone.Stub] public int[] Pixels { get { global::WinePogue.Phone.Stub.Missing("WriteableBitmap.Pixels"); return default; } }
-    [global::WinePogue.Phone.Stub] public WriteableBitmap(global::System.Windows.Media.Imaging.BitmapSource source) { global::WinePogue.Phone.Stub.Missing("WriteableBitmap..ctor"); }
-    [global::WinePogue.Phone.Stub] public WriteableBitmap(int pixelWidth, int pixelHeight) { global::WinePogue.Phone.Stub.Missing("WriteableBitmap..ctor"); }
-    [global::WinePogue.Phone.Stub] public WriteableBitmap(global::System.Windows.UIElement element, global::System.Windows.Media.Transform transform) { global::WinePogue.Phone.Stub.Missing("WriteableBitmap..ctor"); }
-    [global::WinePogue.Phone.Stub] public void Render(global::System.Windows.UIElement element, global::System.Windows.Media.Transform transform) { global::WinePogue.Phone.Stub.Missing("WriteableBitmap.Render"); }
-    [global::WinePogue.Phone.Stub] public void Invalidate() { global::WinePogue.Phone.Stub.Missing("WriteableBitmap.Invalidate"); }
 }
 }
 namespace System.Windows.Media {
@@ -5302,7 +4841,7 @@ namespace System.Windows.Media {
 public partial class LicenseAcquirer {
     [global::WinePogue.Phone.Stub] public string ChallengeCustomData { get { global::WinePogue.Phone.Stub.Missing("LicenseAcquirer.ChallengeCustomData"); return default; } set { global::WinePogue.Phone.Stub.Missing("LicenseAcquirer.ChallengeCustomData"); } }
     [global::WinePogue.Phone.Stub] public global::System.Uri LicenseServerUriOverride { get { global::WinePogue.Phone.Stub.Missing("LicenseAcquirer.LicenseServerUriOverride"); return default; } set { global::WinePogue.Phone.Stub.Missing("LicenseAcquirer.LicenseServerUriOverride"); } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.Media.AcquireLicenseCompletedEventArgs> AcquireLicenseCompleted { add { } remove { } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.Media.AcquireLicenseCompletedEventArgs> AcquireLicenseCompleted { add { global::WinePogue.Phone.Events.Add(this, "AcquireLicenseCompleted", value); } remove { global::WinePogue.Phone.Events.Remove(this, "AcquireLicenseCompleted", value); } }
     [global::WinePogue.Phone.Stub] public void AcquireLicenseAsync(global::System.Guid serviceId) { global::WinePogue.Phone.Stub.Missing("LicenseAcquirer.AcquireLicenseAsync"); }
     [global::WinePogue.Phone.Stub] public void AcquireLicenseAsync(global::System.Guid keyId, global::System.Windows.Media.ContentKeyType keyType, global::System.Guid serviceId) { global::WinePogue.Phone.Stub.Missing("LicenseAcquirer.AcquireLicenseAsync"); }
     [global::WinePogue.Phone.Stub] public void AcquireLicenseAsync(global::System.IO.Stream mediaStream) { global::WinePogue.Phone.Stub.Missing("LicenseAcquirer.AcquireLicenseAsync"); }
@@ -5316,27 +4855,25 @@ public partial class LicenseAcquirer {
 }
 namespace System.Windows.Media {
 public sealed partial class LinearGradientBrush : global::System.Windows.Media.GradientBrush {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StartPointProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty EndPointProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Point StartPoint { get { global::WinePogue.Phone.Stub.Missing("LinearGradientBrush.StartPoint"); return default; } set { global::WinePogue.Phone.Stub.Missing("LinearGradientBrush.StartPoint"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Point EndPoint { get { global::WinePogue.Phone.Stub.Missing("LinearGradientBrush.EndPoint"); return default; } set { global::WinePogue.Phone.Stub.Missing("LinearGradientBrush.EndPoint"); } }
-    [global::WinePogue.Phone.Stub] public LinearGradientBrush(global::System.Windows.Media.GradientStopCollection gradientStopCollection, double angle) { global::WinePogue.Phone.Stub.Missing("LinearGradientBrush..ctor"); }
-    [global::WinePogue.Phone.Stub] public LinearGradientBrush() { global::WinePogue.Phone.Stub.Missing("LinearGradientBrush..ctor"); }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StartPointProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.LinearGradientBrush), "StartPoint", typeof(global::System.Windows.Point), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty EndPointProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.LinearGradientBrush), "EndPoint", typeof(global::System.Windows.Point), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Point StartPoint { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Point>(GetValue(StartPointProperty)); } set { SetValue(StartPointProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Point EndPoint { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Point>(GetValue(EndPointProperty)); } set { SetValue(EndPointProperty, value); } }
 }
 }
 namespace System.Windows.Media {
 public sealed partial class LineGeometry : global::System.Windows.Media.Geometry {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StartPointProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty EndPointProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Point StartPoint { get { global::WinePogue.Phone.Stub.Missing("LineGeometry.StartPoint"); return default; } set { global::WinePogue.Phone.Stub.Missing("LineGeometry.StartPoint"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Point EndPoint { get { global::WinePogue.Phone.Stub.Missing("LineGeometry.EndPoint"); return default; } set { global::WinePogue.Phone.Stub.Missing("LineGeometry.EndPoint"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StartPointProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.LineGeometry), "StartPoint", typeof(global::System.Windows.Point), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty EndPointProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.LineGeometry), "EndPoint", typeof(global::System.Windows.Point), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Point StartPoint { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Point>(GetValue(StartPointProperty)); } set { SetValue(StartPointProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Point EndPoint { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Point>(GetValue(EndPointProperty)); } set { SetValue(EndPointProperty, value); } }
     [global::WinePogue.Phone.Stub] public LineGeometry() { global::WinePogue.Phone.Stub.Missing("LineGeometry..ctor"); }
 }
 }
 namespace System.Windows.Media {
 public sealed partial class LineSegment : global::System.Windows.Media.PathSegment {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PointProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Point Point { get { global::WinePogue.Phone.Stub.Missing("LineSegment.Point"); return default; } set { global::WinePogue.Phone.Stub.Missing("LineSegment.Point"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PointProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.LineSegment), "Point", typeof(global::System.Windows.Point), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Point Point { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Point>(GetValue(PointProperty)); } set { SetValue(PointProperty, value); } }
     [global::WinePogue.Phone.Stub] public LineSegment() { global::WinePogue.Phone.Stub.Missing("LineSegment..ctor"); }
 }
 }
@@ -5365,38 +4902,19 @@ public enum LogSource : int {
 }
 namespace System.Windows.Media {
 public partial struct Matrix : global::System.IFormattable {
-    [global::WinePogue.Phone.Stub] public double M11 { get { global::WinePogue.Phone.Stub.Missing("Matrix.M11"); return default; } set { global::WinePogue.Phone.Stub.Missing("Matrix.M11"); } }
-    [global::WinePogue.Phone.Stub] public double M12 { get { global::WinePogue.Phone.Stub.Missing("Matrix.M12"); return default; } set { global::WinePogue.Phone.Stub.Missing("Matrix.M12"); } }
-    [global::WinePogue.Phone.Stub] public double M21 { get { global::WinePogue.Phone.Stub.Missing("Matrix.M21"); return default; } set { global::WinePogue.Phone.Stub.Missing("Matrix.M21"); } }
-    [global::WinePogue.Phone.Stub] public double M22 { get { global::WinePogue.Phone.Stub.Missing("Matrix.M22"); return default; } set { global::WinePogue.Phone.Stub.Missing("Matrix.M22"); } }
-    [global::WinePogue.Phone.Stub] public double OffsetX { get { global::WinePogue.Phone.Stub.Missing("Matrix.OffsetX"); return default; } set { global::WinePogue.Phone.Stub.Missing("Matrix.OffsetX"); } }
-    [global::WinePogue.Phone.Stub] public double OffsetY { get { global::WinePogue.Phone.Stub.Missing("Matrix.OffsetY"); return default; } set { global::WinePogue.Phone.Stub.Missing("Matrix.OffsetY"); } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.Media.Matrix Identity { get { global::WinePogue.Phone.Stub.Missing("Matrix.Identity"); return default; } }
-    [global::WinePogue.Phone.Stub] public bool IsIdentity { get { global::WinePogue.Phone.Stub.Missing("Matrix.IsIdentity"); return default; } }
-    [global::WinePogue.Phone.Stub] public Matrix(double m11, double m12, double m21, double m22, double offsetX, double offsetY) : this() { global::WinePogue.Phone.Stub.Missing("Matrix..ctor"); }
-    [global::WinePogue.Phone.Stub] public override string ToString() { global::WinePogue.Phone.Stub.Missing("Matrix.ToString"); return default; }
-    [global::WinePogue.Phone.Stub] public string ToString(global::System.IFormatProvider provider) { global::WinePogue.Phone.Stub.Missing("Matrix.ToString"); return default; }
-    [global::WinePogue.Phone.Stub] string global::System.IFormattable.ToString(string format, global::System.IFormatProvider provider) { global::WinePogue.Phone.Stub.Missing("Matrix.System.IFormattable.ToString"); return default; }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Point Transform(global::System.Windows.Point point) { global::WinePogue.Phone.Stub.Missing("Matrix.Transform"); return default; }
-    [global::WinePogue.Phone.Stub] public override int GetHashCode() { global::WinePogue.Phone.Stub.Missing("Matrix.GetHashCode"); return default; }
-    [global::WinePogue.Phone.Stub] public override bool Equals(object o) { global::WinePogue.Phone.Stub.Missing("Matrix.Equals"); return default; }
-    [global::WinePogue.Phone.Stub] public bool Equals(global::System.Windows.Media.Matrix @value) { global::WinePogue.Phone.Stub.Missing("Matrix.Equals"); return default; }
-    [global::WinePogue.Phone.Stub] public static bool operator ==(global::System.Windows.Media.Matrix matrix1, global::System.Windows.Media.Matrix matrix2) { global::WinePogue.Phone.Stub.Missing("Matrix.op_Equality"); return default; }
-    [global::WinePogue.Phone.Stub] public static bool operator !=(global::System.Windows.Media.Matrix matrix1, global::System.Windows.Media.Matrix matrix2) { global::WinePogue.Phone.Stub.Missing("Matrix.op_Inequality"); return default; }
 }
 }
 namespace System.Windows.Media {
 public sealed partial class Matrix3DProjection : global::System.Windows.Media.Projection {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ProjectionMatrixProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Media3D.Matrix3D ProjectionMatrix { get { global::WinePogue.Phone.Stub.Missing("Matrix3DProjection.ProjectionMatrix"); return default; } set { global::WinePogue.Phone.Stub.Missing("Matrix3DProjection.ProjectionMatrix"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ProjectionMatrixProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.Matrix3DProjection), "ProjectionMatrix", typeof(global::System.Windows.Media.Media3D.Matrix3D), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Media3D.Matrix3D ProjectionMatrix { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Media3D.Matrix3D>(GetValue(ProjectionMatrixProperty)); } set { SetValue(ProjectionMatrixProperty, value); } }
     [global::WinePogue.Phone.Stub] public Matrix3DProjection() { global::WinePogue.Phone.Stub.Missing("Matrix3DProjection..ctor"); }
 }
 }
 namespace System.Windows.Media {
 public sealed partial class MatrixTransform : global::System.Windows.Media.Transform {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty MatrixProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Matrix Matrix { get { global::WinePogue.Phone.Stub.Missing("MatrixTransform.Matrix"); return default; } set { global::WinePogue.Phone.Stub.Missing("MatrixTransform.Matrix"); } }
-    [global::WinePogue.Phone.Stub] public MatrixTransform() { global::WinePogue.Phone.Stub.Missing("MatrixTransform..ctor"); }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty MatrixProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.MatrixTransform), "Matrix", typeof(global::System.Windows.Media.Matrix), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Matrix Matrix { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Matrix>(GetValue(MatrixProperty)); } set { SetValue(MatrixProperty, value); } }
 }
 }
 namespace System.Windows.Media.Media3D {
@@ -5501,7 +5019,7 @@ namespace System.Windows.Media {
 public abstract partial class MediaStreamSource {
     [global::WinePogue.Phone.Stub] public int MaxDecryptorCount { get { global::WinePogue.Phone.Stub.Missing("MediaStreamSource.MaxDecryptorCount"); return default; } }
     [global::WinePogue.Phone.Stub] protected internal int AudioBufferLength { get { global::WinePogue.Phone.Stub.Missing("MediaStreamSource.AudioBufferLength"); return default; } set { global::WinePogue.Phone.Stub.Missing("MediaStreamSource.AudioBufferLength"); } }
-    [global::WinePogue.Phone.Stub] protected event global::System.EventHandler<global::System.Windows.Media.DrmSetupDecryptorCompletedEventArgs> DrmSetupDecryptorCompleted { add { } remove { } }
+    [global::WinePogue.Phone.Stub] protected event global::System.EventHandler<global::System.Windows.Media.DrmSetupDecryptorCompletedEventArgs> DrmSetupDecryptorCompleted { add { global::WinePogue.Phone.Events.Add(this, "DrmSetupDecryptorCompleted", value); } remove { global::WinePogue.Phone.Events.Remove(this, "DrmSetupDecryptorCompleted", value); } }
     [global::WinePogue.Phone.Stub] protected void BeginDrmSetupDecryptor(byte[] DrmKeyRotationData, global::System.Guid KeyId) { global::WinePogue.Phone.Stub.Missing("MediaStreamSource.BeginDrmSetupDecryptor"); }
     [global::WinePogue.Phone.Stub] protected void BeginDrmSetupDecryptor(byte[] DrmKeyRotationData, global::System.Guid KeyId, object userState) { global::WinePogue.Phone.Stub.Missing("MediaStreamSource.BeginDrmSetupDecryptor"); }
     [global::WinePogue.Phone.Stub] protected abstract void OpenMediaAsync();
@@ -5546,14 +5064,14 @@ public abstract partial class MultiScaleTileSource : global::System.Windows.Depe
 }
 namespace System.Windows.Media {
 public sealed partial class PathFigure : global::System.Windows.DependencyObject {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SegmentsProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StartPointProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsClosedProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsFilledProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.PathSegmentCollection Segments { get { global::WinePogue.Phone.Stub.Missing("PathFigure.Segments"); return default; } set { global::WinePogue.Phone.Stub.Missing("PathFigure.Segments"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Point StartPoint { get { global::WinePogue.Phone.Stub.Missing("PathFigure.StartPoint"); return default; } set { global::WinePogue.Phone.Stub.Missing("PathFigure.StartPoint"); } }
-    [global::WinePogue.Phone.Stub] public bool IsClosed { get { global::WinePogue.Phone.Stub.Missing("PathFigure.IsClosed"); return default; } set { global::WinePogue.Phone.Stub.Missing("PathFigure.IsClosed"); } }
-    [global::WinePogue.Phone.Stub] public bool IsFilled { get { global::WinePogue.Phone.Stub.Missing("PathFigure.IsFilled"); return default; } set { global::WinePogue.Phone.Stub.Missing("PathFigure.IsFilled"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SegmentsProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.PathFigure), "Segments", typeof(global::System.Windows.Media.PathSegmentCollection), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StartPointProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.PathFigure), "StartPoint", typeof(global::System.Windows.Point), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsClosedProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.PathFigure), "IsClosed", typeof(bool), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsFilledProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.PathFigure), "IsFilled", typeof(bool), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.PathSegmentCollection Segments { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.PathSegmentCollection>(GetValue(SegmentsProperty)); } set { SetValue(SegmentsProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Point StartPoint { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Point>(GetValue(StartPointProperty)); } set { SetValue(StartPointProperty, value); } }
+    [global::WinePogue.Phone.Stub] public bool IsClosed { get { return global::WinePogue.Phone.Properties.As<bool>(GetValue(IsClosedProperty)); } set { SetValue(IsClosedProperty, value); } }
+    [global::WinePogue.Phone.Stub] public bool IsFilled { get { return global::WinePogue.Phone.Properties.As<bool>(GetValue(IsFilledProperty)); } set { SetValue(IsFilledProperty, value); } }
     [global::WinePogue.Phone.Stub] public PathFigure() { global::WinePogue.Phone.Stub.Missing("PathFigure..ctor"); }
 }
 }
@@ -5564,10 +5082,10 @@ public sealed partial class PathFigureCollection : global::System.Windows.Presen
 }
 namespace System.Windows.Media {
 public sealed partial class PathGeometry : global::System.Windows.Media.Geometry {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FillRuleProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FiguresProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.FillRule FillRule { get { global::WinePogue.Phone.Stub.Missing("PathGeometry.FillRule"); return default; } set { global::WinePogue.Phone.Stub.Missing("PathGeometry.FillRule"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.PathFigureCollection Figures { get { global::WinePogue.Phone.Stub.Missing("PathGeometry.Figures"); return default; } set { global::WinePogue.Phone.Stub.Missing("PathGeometry.Figures"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FillRuleProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.PathGeometry), "FillRule", typeof(global::System.Windows.Media.FillRule), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FiguresProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.PathGeometry), "Figures", typeof(global::System.Windows.Media.PathFigureCollection), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.FillRule FillRule { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.FillRule>(GetValue(FillRuleProperty)); } set { SetValue(FillRuleProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.PathFigureCollection Figures { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.PathFigureCollection>(GetValue(FiguresProperty)); } set { SetValue(FiguresProperty, value); } }
     [global::WinePogue.Phone.Stub] public override string ToString() { global::WinePogue.Phone.Stub.Missing("PathGeometry.ToString"); return default; }
     [global::WinePogue.Phone.Stub] public PathGeometry() { global::WinePogue.Phone.Stub.Missing("PathGeometry..ctor"); }
 }
@@ -5609,32 +5127,32 @@ public enum PixelFormatType : int {
 }
 namespace System.Windows.Media {
 public sealed partial class PlaneProjection : global::System.Windows.Media.Projection {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty LocalOffsetXProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty LocalOffsetYProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty LocalOffsetZProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RotationXProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RotationYProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RotationZProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CenterOfRotationXProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CenterOfRotationYProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CenterOfRotationZProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty GlobalOffsetXProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty GlobalOffsetYProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty GlobalOffsetZProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ProjectionMatrixProperty;
-    [global::WinePogue.Phone.Stub] public double LocalOffsetX { get { global::WinePogue.Phone.Stub.Missing("PlaneProjection.LocalOffsetX"); return default; } set { global::WinePogue.Phone.Stub.Missing("PlaneProjection.LocalOffsetX"); } }
-    [global::WinePogue.Phone.Stub] public double LocalOffsetY { get { global::WinePogue.Phone.Stub.Missing("PlaneProjection.LocalOffsetY"); return default; } set { global::WinePogue.Phone.Stub.Missing("PlaneProjection.LocalOffsetY"); } }
-    [global::WinePogue.Phone.Stub] public double LocalOffsetZ { get { global::WinePogue.Phone.Stub.Missing("PlaneProjection.LocalOffsetZ"); return default; } set { global::WinePogue.Phone.Stub.Missing("PlaneProjection.LocalOffsetZ"); } }
-    [global::WinePogue.Phone.Stub] public double RotationX { get { global::WinePogue.Phone.Stub.Missing("PlaneProjection.RotationX"); return default; } set { global::WinePogue.Phone.Stub.Missing("PlaneProjection.RotationX"); } }
-    [global::WinePogue.Phone.Stub] public double RotationY { get { global::WinePogue.Phone.Stub.Missing("PlaneProjection.RotationY"); return default; } set { global::WinePogue.Phone.Stub.Missing("PlaneProjection.RotationY"); } }
-    [global::WinePogue.Phone.Stub] public double RotationZ { get { global::WinePogue.Phone.Stub.Missing("PlaneProjection.RotationZ"); return default; } set { global::WinePogue.Phone.Stub.Missing("PlaneProjection.RotationZ"); } }
-    [global::WinePogue.Phone.Stub] public double CenterOfRotationX { get { global::WinePogue.Phone.Stub.Missing("PlaneProjection.CenterOfRotationX"); return default; } set { global::WinePogue.Phone.Stub.Missing("PlaneProjection.CenterOfRotationX"); } }
-    [global::WinePogue.Phone.Stub] public double CenterOfRotationY { get { global::WinePogue.Phone.Stub.Missing("PlaneProjection.CenterOfRotationY"); return default; } set { global::WinePogue.Phone.Stub.Missing("PlaneProjection.CenterOfRotationY"); } }
-    [global::WinePogue.Phone.Stub] public double CenterOfRotationZ { get { global::WinePogue.Phone.Stub.Missing("PlaneProjection.CenterOfRotationZ"); return default; } set { global::WinePogue.Phone.Stub.Missing("PlaneProjection.CenterOfRotationZ"); } }
-    [global::WinePogue.Phone.Stub] public double GlobalOffsetX { get { global::WinePogue.Phone.Stub.Missing("PlaneProjection.GlobalOffsetX"); return default; } set { global::WinePogue.Phone.Stub.Missing("PlaneProjection.GlobalOffsetX"); } }
-    [global::WinePogue.Phone.Stub] public double GlobalOffsetY { get { global::WinePogue.Phone.Stub.Missing("PlaneProjection.GlobalOffsetY"); return default; } set { global::WinePogue.Phone.Stub.Missing("PlaneProjection.GlobalOffsetY"); } }
-    [global::WinePogue.Phone.Stub] public double GlobalOffsetZ { get { global::WinePogue.Phone.Stub.Missing("PlaneProjection.GlobalOffsetZ"); return default; } set { global::WinePogue.Phone.Stub.Missing("PlaneProjection.GlobalOffsetZ"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Media3D.Matrix3D ProjectionMatrix { get { global::WinePogue.Phone.Stub.Missing("PlaneProjection.ProjectionMatrix"); return default; } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty LocalOffsetXProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.PlaneProjection), "LocalOffsetX", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty LocalOffsetYProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.PlaneProjection), "LocalOffsetY", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty LocalOffsetZProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.PlaneProjection), "LocalOffsetZ", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RotationXProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.PlaneProjection), "RotationX", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RotationYProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.PlaneProjection), "RotationY", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RotationZProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.PlaneProjection), "RotationZ", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CenterOfRotationXProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.PlaneProjection), "CenterOfRotationX", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CenterOfRotationYProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.PlaneProjection), "CenterOfRotationY", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CenterOfRotationZProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.PlaneProjection), "CenterOfRotationZ", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty GlobalOffsetXProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.PlaneProjection), "GlobalOffsetX", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty GlobalOffsetYProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.PlaneProjection), "GlobalOffsetY", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty GlobalOffsetZProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.PlaneProjection), "GlobalOffsetZ", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ProjectionMatrixProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.PlaneProjection), "ProjectionMatrix", typeof(global::System.Windows.Media.Media3D.Matrix3D), false);
+    [global::WinePogue.Phone.Stub] public double LocalOffsetX { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(LocalOffsetXProperty)); } set { SetValue(LocalOffsetXProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double LocalOffsetY { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(LocalOffsetYProperty)); } set { SetValue(LocalOffsetYProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double LocalOffsetZ { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(LocalOffsetZProperty)); } set { SetValue(LocalOffsetZProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double RotationX { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(RotationXProperty)); } set { SetValue(RotationXProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double RotationY { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(RotationYProperty)); } set { SetValue(RotationYProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double RotationZ { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(RotationZProperty)); } set { SetValue(RotationZProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double CenterOfRotationX { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(CenterOfRotationXProperty)); } set { SetValue(CenterOfRotationXProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double CenterOfRotationY { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(CenterOfRotationYProperty)); } set { SetValue(CenterOfRotationYProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double CenterOfRotationZ { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(CenterOfRotationZProperty)); } set { SetValue(CenterOfRotationZProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double GlobalOffsetX { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(GlobalOffsetXProperty)); } set { SetValue(GlobalOffsetXProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double GlobalOffsetY { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(GlobalOffsetYProperty)); } set { SetValue(GlobalOffsetYProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double GlobalOffsetZ { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(GlobalOffsetZProperty)); } set { SetValue(GlobalOffsetZProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Media3D.Matrix3D ProjectionMatrix { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Media3D.Matrix3D>(GetValue(ProjectionMatrixProperty)); } }
     [global::WinePogue.Phone.Stub] public PlaneProjection() { global::WinePogue.Phone.Stub.Missing("PlaneProjection..ctor"); }
 }
 }
@@ -5645,22 +5163,22 @@ public sealed partial class PointCollection : global::System.Windows.Presentatio
 }
 namespace System.Windows.Media {
 public sealed partial class PolyBezierSegment : global::System.Windows.Media.PathSegment {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PointsProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.PointCollection Points { get { global::WinePogue.Phone.Stub.Missing("PolyBezierSegment.Points"); return default; } set { global::WinePogue.Phone.Stub.Missing("PolyBezierSegment.Points"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PointsProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.PolyBezierSegment), "Points", typeof(global::System.Windows.Media.PointCollection), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.PointCollection Points { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.PointCollection>(GetValue(PointsProperty)); } set { SetValue(PointsProperty, value); } }
     [global::WinePogue.Phone.Stub] public PolyBezierSegment() { global::WinePogue.Phone.Stub.Missing("PolyBezierSegment..ctor"); }
 }
 }
 namespace System.Windows.Media {
 public sealed partial class PolyLineSegment : global::System.Windows.Media.PathSegment {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PointsProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.PointCollection Points { get { global::WinePogue.Phone.Stub.Missing("PolyLineSegment.Points"); return default; } set { global::WinePogue.Phone.Stub.Missing("PolyLineSegment.Points"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PointsProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.PolyLineSegment), "Points", typeof(global::System.Windows.Media.PointCollection), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.PointCollection Points { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.PointCollection>(GetValue(PointsProperty)); } set { SetValue(PointsProperty, value); } }
     [global::WinePogue.Phone.Stub] public PolyLineSegment() { global::WinePogue.Phone.Stub.Missing("PolyLineSegment..ctor"); }
 }
 }
 namespace System.Windows.Media {
 public sealed partial class PolyQuadraticBezierSegment : global::System.Windows.Media.PathSegment {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PointsProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.PointCollection Points { get { global::WinePogue.Phone.Stub.Missing("PolyQuadraticBezierSegment.Points"); return default; } set { global::WinePogue.Phone.Stub.Missing("PolyQuadraticBezierSegment.Points"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PointsProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.PolyQuadraticBezierSegment), "Points", typeof(global::System.Windows.Media.PointCollection), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.PointCollection Points { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.PointCollection>(GetValue(PointsProperty)); } set { SetValue(PointsProperty, value); } }
     [global::WinePogue.Phone.Stub] public PolyQuadraticBezierSegment() { global::WinePogue.Phone.Stub.Missing("PolyQuadraticBezierSegment..ctor"); }
 }
 }
@@ -5671,23 +5189,23 @@ public abstract partial class Projection : global::System.Windows.DependencyObje
 }
 namespace System.Windows.Media {
 public sealed partial class QuadraticBezierSegment : global::System.Windows.Media.PathSegment {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty Point1Property;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty Point2Property;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Point Point1 { get { global::WinePogue.Phone.Stub.Missing("QuadraticBezierSegment.Point1"); return default; } set { global::WinePogue.Phone.Stub.Missing("QuadraticBezierSegment.Point1"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Point Point2 { get { global::WinePogue.Phone.Stub.Missing("QuadraticBezierSegment.Point2"); return default; } set { global::WinePogue.Phone.Stub.Missing("QuadraticBezierSegment.Point2"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty Point1Property = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.QuadraticBezierSegment), "Point1", typeof(global::System.Windows.Point), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty Point2Property = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.QuadraticBezierSegment), "Point2", typeof(global::System.Windows.Point), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Point Point1 { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Point>(GetValue(Point1Property)); } set { SetValue(Point1Property, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Point Point2 { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Point>(GetValue(Point2Property)); } set { SetValue(Point2Property, value); } }
     [global::WinePogue.Phone.Stub] public QuadraticBezierSegment() { global::WinePogue.Phone.Stub.Missing("QuadraticBezierSegment..ctor"); }
 }
 }
 namespace System.Windows.Media {
 public sealed partial class RadialGradientBrush : global::System.Windows.Media.GradientBrush {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CenterProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty GradientOriginProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RadiusXProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RadiusYProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Point Center { get { global::WinePogue.Phone.Stub.Missing("RadialGradientBrush.Center"); return default; } set { global::WinePogue.Phone.Stub.Missing("RadialGradientBrush.Center"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Point GradientOrigin { get { global::WinePogue.Phone.Stub.Missing("RadialGradientBrush.GradientOrigin"); return default; } set { global::WinePogue.Phone.Stub.Missing("RadialGradientBrush.GradientOrigin"); } }
-    [global::WinePogue.Phone.Stub] public double RadiusX { get { global::WinePogue.Phone.Stub.Missing("RadialGradientBrush.RadiusX"); return default; } set { global::WinePogue.Phone.Stub.Missing("RadialGradientBrush.RadiusX"); } }
-    [global::WinePogue.Phone.Stub] public double RadiusY { get { global::WinePogue.Phone.Stub.Missing("RadialGradientBrush.RadiusY"); return default; } set { global::WinePogue.Phone.Stub.Missing("RadialGradientBrush.RadiusY"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CenterProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.RadialGradientBrush), "Center", typeof(global::System.Windows.Point), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty GradientOriginProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.RadialGradientBrush), "GradientOrigin", typeof(global::System.Windows.Point), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RadiusXProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.RadialGradientBrush), "RadiusX", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RadiusYProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.RadialGradientBrush), "RadiusY", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Point Center { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Point>(GetValue(CenterProperty)); } set { SetValue(CenterProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Point GradientOrigin { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Point>(GetValue(GradientOriginProperty)); } set { SetValue(GradientOriginProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double RadiusX { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(RadiusXProperty)); } set { SetValue(RadiusXProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double RadiusY { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(RadiusYProperty)); } set { SetValue(RadiusYProperty, value); } }
     [global::WinePogue.Phone.Stub] public RadialGradientBrush(global::System.Windows.Media.GradientStopCollection gradientStopCollection) { global::WinePogue.Phone.Stub.Missing("RadialGradientBrush..ctor"); }
     [global::WinePogue.Phone.Stub] public RadialGradientBrush(global::System.Windows.Media.Color startColor, global::System.Windows.Media.Color endColor) { global::WinePogue.Phone.Stub.Missing("RadialGradientBrush..ctor"); }
     [global::WinePogue.Phone.Stub] public RadialGradientBrush() { global::WinePogue.Phone.Stub.Missing("RadialGradientBrush..ctor"); }
@@ -5695,12 +5213,12 @@ public sealed partial class RadialGradientBrush : global::System.Windows.Media.G
 }
 namespace System.Windows.Media {
 public sealed partial class RectangleGeometry : global::System.Windows.Media.Geometry {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RectProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RadiusXProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RadiusYProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Rect Rect { get { global::WinePogue.Phone.Stub.Missing("RectangleGeometry.Rect"); return default; } set { global::WinePogue.Phone.Stub.Missing("RectangleGeometry.Rect"); } }
-    [global::WinePogue.Phone.Stub] public double RadiusX { get { global::WinePogue.Phone.Stub.Missing("RectangleGeometry.RadiusX"); return default; } set { global::WinePogue.Phone.Stub.Missing("RectangleGeometry.RadiusX"); } }
-    [global::WinePogue.Phone.Stub] public double RadiusY { get { global::WinePogue.Phone.Stub.Missing("RectangleGeometry.RadiusY"); return default; } set { global::WinePogue.Phone.Stub.Missing("RectangleGeometry.RadiusY"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RectProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.RectangleGeometry), "Rect", typeof(global::System.Windows.Rect), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RadiusXProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.RectangleGeometry), "RadiusX", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RadiusYProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.RectangleGeometry), "RadiusY", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Rect Rect { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Rect>(GetValue(RectProperty)); } set { SetValue(RectProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double RadiusX { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(RadiusXProperty)); } set { SetValue(RadiusXProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double RadiusY { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(RadiusYProperty)); } set { SetValue(RadiusYProperty, value); } }
     [global::WinePogue.Phone.Stub] public RectangleGeometry() { global::WinePogue.Phone.Stub.Missing("RectangleGeometry..ctor"); }
 }
 }
@@ -5712,13 +5230,12 @@ public sealed partial class RenderingEventArgs : global::System.EventArgs {
 }
 namespace System.Windows.Media {
 public sealed partial class RotateTransform : global::System.Windows.Media.Transform {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CenterXProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CenterYProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AngleProperty;
-    [global::WinePogue.Phone.Stub] public double CenterX { get { global::WinePogue.Phone.Stub.Missing("RotateTransform.CenterX"); return default; } set { global::WinePogue.Phone.Stub.Missing("RotateTransform.CenterX"); } }
-    [global::WinePogue.Phone.Stub] public double CenterY { get { global::WinePogue.Phone.Stub.Missing("RotateTransform.CenterY"); return default; } set { global::WinePogue.Phone.Stub.Missing("RotateTransform.CenterY"); } }
-    [global::WinePogue.Phone.Stub] public double Angle { get { global::WinePogue.Phone.Stub.Missing("RotateTransform.Angle"); return default; } set { global::WinePogue.Phone.Stub.Missing("RotateTransform.Angle"); } }
-    [global::WinePogue.Phone.Stub] public RotateTransform() { global::WinePogue.Phone.Stub.Missing("RotateTransform..ctor"); }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CenterXProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.RotateTransform), "CenterX", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CenterYProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.RotateTransform), "CenterY", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AngleProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.RotateTransform), "Angle", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public double CenterX { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(CenterXProperty)); } set { SetValue(CenterXProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double CenterY { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(CenterYProperty)); } set { SetValue(CenterYProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double Angle { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(AngleProperty)); } set { SetValue(AngleProperty, value); } }
 }
 }
 namespace System.Windows.Media {
@@ -5730,36 +5247,32 @@ public enum SampleAllocationMode : int {
 }
 namespace System.Windows.Media {
 public sealed partial class ScaleTransform : global::System.Windows.Media.Transform {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CenterXProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CenterYProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ScaleXProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ScaleYProperty;
-    [global::WinePogue.Phone.Stub] public double CenterX { get { global::WinePogue.Phone.Stub.Missing("ScaleTransform.CenterX"); return default; } set { global::WinePogue.Phone.Stub.Missing("ScaleTransform.CenterX"); } }
-    [global::WinePogue.Phone.Stub] public double CenterY { get { global::WinePogue.Phone.Stub.Missing("ScaleTransform.CenterY"); return default; } set { global::WinePogue.Phone.Stub.Missing("ScaleTransform.CenterY"); } }
-    [global::WinePogue.Phone.Stub] public double ScaleX { get { global::WinePogue.Phone.Stub.Missing("ScaleTransform.ScaleX"); return default; } set { global::WinePogue.Phone.Stub.Missing("ScaleTransform.ScaleX"); } }
-    [global::WinePogue.Phone.Stub] public double ScaleY { get { global::WinePogue.Phone.Stub.Missing("ScaleTransform.ScaleY"); return default; } set { global::WinePogue.Phone.Stub.Missing("ScaleTransform.ScaleY"); } }
-    [global::WinePogue.Phone.Stub] public ScaleTransform() { global::WinePogue.Phone.Stub.Missing("ScaleTransform..ctor"); }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CenterXProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.ScaleTransform), "CenterX", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CenterYProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.ScaleTransform), "CenterY", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ScaleXProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.ScaleTransform), "ScaleX", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ScaleYProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.ScaleTransform), "ScaleY", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public double CenterX { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(CenterXProperty)); } set { SetValue(CenterXProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double CenterY { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(CenterYProperty)); } set { SetValue(CenterYProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double ScaleX { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(ScaleXProperty)); } set { SetValue(ScaleXProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double ScaleY { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(ScaleYProperty)); } set { SetValue(ScaleYProperty, value); } }
 }
 }
 namespace System.Windows.Media {
 public sealed partial class SkewTransform : global::System.Windows.Media.Transform {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CenterXProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CenterYProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AngleXProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AngleYProperty;
-    [global::WinePogue.Phone.Stub] public double CenterX { get { global::WinePogue.Phone.Stub.Missing("SkewTransform.CenterX"); return default; } set { global::WinePogue.Phone.Stub.Missing("SkewTransform.CenterX"); } }
-    [global::WinePogue.Phone.Stub] public double CenterY { get { global::WinePogue.Phone.Stub.Missing("SkewTransform.CenterY"); return default; } set { global::WinePogue.Phone.Stub.Missing("SkewTransform.CenterY"); } }
-    [global::WinePogue.Phone.Stub] public double AngleX { get { global::WinePogue.Phone.Stub.Missing("SkewTransform.AngleX"); return default; } set { global::WinePogue.Phone.Stub.Missing("SkewTransform.AngleX"); } }
-    [global::WinePogue.Phone.Stub] public double AngleY { get { global::WinePogue.Phone.Stub.Missing("SkewTransform.AngleY"); return default; } set { global::WinePogue.Phone.Stub.Missing("SkewTransform.AngleY"); } }
-    [global::WinePogue.Phone.Stub] public SkewTransform() { global::WinePogue.Phone.Stub.Missing("SkewTransform..ctor"); }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CenterXProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.SkewTransform), "CenterX", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CenterYProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.SkewTransform), "CenterY", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AngleXProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.SkewTransform), "AngleX", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AngleYProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.SkewTransform), "AngleY", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public double CenterX { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(CenterXProperty)); } set { SetValue(CenterXProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double CenterY { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(CenterYProperty)); } set { SetValue(CenterYProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double AngleX { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(AngleXProperty)); } set { SetValue(AngleXProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double AngleY { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(AngleYProperty)); } set { SetValue(AngleYProperty, value); } }
 }
 }
 namespace System.Windows.Media {
 public sealed partial class SolidColorBrush : global::System.Windows.Media.Brush {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ColorProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Color Color { get { global::WinePogue.Phone.Stub.Missing("SolidColorBrush.Color"); return default; } set { global::WinePogue.Phone.Stub.Missing("SolidColorBrush.Color"); } }
-    [global::WinePogue.Phone.Stub] public SolidColorBrush(global::System.Windows.Media.Color color) { global::WinePogue.Phone.Stub.Missing("SolidColorBrush..ctor"); }
-    [global::WinePogue.Phone.Stub] public SolidColorBrush() { global::WinePogue.Phone.Stub.Missing("SolidColorBrush..ctor"); }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ColorProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.SolidColorBrush), "Color", typeof(global::System.Windows.Media.Color), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Color Color { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Color>(GetValue(ColorProperty)); } set { SetValue(ColorProperty, value); } }
 }
 }
 namespace System.Windows.Media {
@@ -5796,33 +5309,33 @@ public enum TextHintingMode : int {
 }
 namespace System.Windows.Media {
 public static partial class TextOptions {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TextHintingModeProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty DisplayColorEmojiProperty;
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.Media.TextHintingMode GetTextHintingMode(global::System.Windows.FrameworkElement target) { global::WinePogue.Phone.Stub.Missing("TextOptions.GetTextHintingMode"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetTextHintingMode(global::System.Windows.FrameworkElement target, global::System.Windows.Media.TextHintingMode textHintingMode) { global::WinePogue.Phone.Stub.Missing("TextOptions.SetTextHintingMode"); }
-    [global::WinePogue.Phone.Stub] public static bool GetDisplayColorEmoji(global::System.Windows.FrameworkElement target) { global::WinePogue.Phone.Stub.Missing("TextOptions.GetDisplayColorEmoji"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetDisplayColorEmoji(global::System.Windows.FrameworkElement target, bool displayColorEmoji) { global::WinePogue.Phone.Stub.Missing("TextOptions.SetDisplayColorEmoji"); }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TextHintingModeProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.TextOptions), "TextHintingMode", typeof(global::System.Windows.Media.TextHintingMode), true);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty DisplayColorEmojiProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.TextOptions), "DisplayColorEmoji", typeof(bool), true);
+    [global::WinePogue.Phone.Stub] public static global::System.Windows.Media.TextHintingMode GetTextHintingMode(global::System.Windows.FrameworkElement target) { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.TextHintingMode>(target.GetValue(TextHintingModeProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetTextHintingMode(global::System.Windows.FrameworkElement target, global::System.Windows.Media.TextHintingMode textHintingMode) { target.SetValue(TextHintingModeProperty, textHintingMode); }
+    [global::WinePogue.Phone.Stub] public static bool GetDisplayColorEmoji(global::System.Windows.FrameworkElement target) { return global::WinePogue.Phone.Properties.As<bool>(target.GetValue(DisplayColorEmojiProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetDisplayColorEmoji(global::System.Windows.FrameworkElement target, bool displayColorEmoji) { target.SetValue(DisplayColorEmojiProperty, displayColorEmoji); }
 }
 }
 namespace System.Windows.Media {
 public abstract partial class TileBrush : global::System.Windows.Media.Brush {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AlignmentXProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AlignmentYProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StretchProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.AlignmentX AlignmentX { get { global::WinePogue.Phone.Stub.Missing("TileBrush.AlignmentX"); return default; } set { global::WinePogue.Phone.Stub.Missing("TileBrush.AlignmentX"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.AlignmentY AlignmentY { get { global::WinePogue.Phone.Stub.Missing("TileBrush.AlignmentY"); return default; } set { global::WinePogue.Phone.Stub.Missing("TileBrush.AlignmentY"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Stretch Stretch { get { global::WinePogue.Phone.Stub.Missing("TileBrush.Stretch"); return default; } set { global::WinePogue.Phone.Stub.Missing("TileBrush.Stretch"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AlignmentXProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.TileBrush), "AlignmentX", typeof(global::System.Windows.Media.AlignmentX), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AlignmentYProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.TileBrush), "AlignmentY", typeof(global::System.Windows.Media.AlignmentY), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StretchProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.TileBrush), "Stretch", typeof(global::System.Windows.Media.Stretch), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.AlignmentX AlignmentX { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.AlignmentX>(GetValue(AlignmentXProperty)); } set { SetValue(AlignmentXProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.AlignmentY AlignmentY { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.AlignmentY>(GetValue(AlignmentYProperty)); } set { SetValue(AlignmentYProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Stretch Stretch { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Stretch>(GetValue(StretchProperty)); } set { SetValue(StretchProperty, value); } }
     [global::WinePogue.Phone.Stub] protected TileBrush() { global::WinePogue.Phone.Stub.Missing("TileBrush..ctor"); }
 }
 }
 namespace System.Windows.Media {
 public sealed partial class TimelineMarker : global::System.Windows.DependencyObject {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TimeProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TypeProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TextProperty;
-    [global::WinePogue.Phone.Stub] public global::System.TimeSpan Time { get { global::WinePogue.Phone.Stub.Missing("TimelineMarker.Time"); return default; } set { global::WinePogue.Phone.Stub.Missing("TimelineMarker.Time"); } }
-    [global::WinePogue.Phone.Stub] public string Type { get { global::WinePogue.Phone.Stub.Missing("TimelineMarker.Type"); return default; } set { global::WinePogue.Phone.Stub.Missing("TimelineMarker.Type"); } }
-    [global::WinePogue.Phone.Stub] public string Text { get { global::WinePogue.Phone.Stub.Missing("TimelineMarker.Text"); return default; } set { global::WinePogue.Phone.Stub.Missing("TimelineMarker.Text"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TimeProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.TimelineMarker), "Time", typeof(global::System.TimeSpan), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TypeProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.TimelineMarker), "Type", typeof(string), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TextProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.TimelineMarker), "Text", typeof(string), false);
+    [global::WinePogue.Phone.Stub] public global::System.TimeSpan Time { get { return global::WinePogue.Phone.Properties.As<global::System.TimeSpan>(GetValue(TimeProperty)); } set { SetValue(TimeProperty, value); } }
+    [global::WinePogue.Phone.Stub] public string Type { get { return global::WinePogue.Phone.Properties.As<string>(GetValue(TypeProperty)); } set { SetValue(TypeProperty, value); } }
+    [global::WinePogue.Phone.Stub] public string Text { get { return global::WinePogue.Phone.Properties.As<string>(GetValue(TextProperty)); } set { SetValue(TextProperty, value); } }
     [global::WinePogue.Phone.Stub] public TimelineMarker() { global::WinePogue.Phone.Stub.Missing("TimelineMarker..ctor"); }
 }
 }
@@ -5842,32 +5355,24 @@ namespace System.Windows.Media {
 }
 namespace System.Windows.Media {
 public abstract partial class Transform : global::System.Windows.Media.GeneralTransform {
-    [global::WinePogue.Phone.Stub] public override global::System.Windows.Media.GeneralTransform Inverse { get { global::WinePogue.Phone.Stub.Missing("Transform.Inverse"); return default; } }
-    [global::WinePogue.Phone.Stub] public override bool TryTransform(global::System.Windows.Point inPoint, out global::System.Windows.Point outPoint) { outPoint = default; global::WinePogue.Phone.Stub.Missing("Transform.TryTransform"); return default; }
-    [global::WinePogue.Phone.Stub] public override global::System.Windows.Rect TransformBounds(global::System.Windows.Rect rect) { global::WinePogue.Phone.Stub.Missing("Transform.TransformBounds"); return default; }
-    [global::WinePogue.Phone.Stub] internal Transform() { }
 }
 }
 namespace System.Windows.Media {
 public sealed partial class TransformCollection : global::System.Windows.PresentationFrameworkCollection<global::System.Windows.Media.Transform> {
-    [global::WinePogue.Phone.Stub] public TransformCollection() { global::WinePogue.Phone.Stub.Missing("TransformCollection..ctor"); }
 }
 }
 namespace System.Windows.Media {
 public sealed partial class TransformGroup : global::System.Windows.Media.Transform {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ChildrenProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Matrix Value { get { global::WinePogue.Phone.Stub.Missing("TransformGroup.Value"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.TransformCollection Children { get { global::WinePogue.Phone.Stub.Missing("TransformGroup.Children"); return default; } set { global::WinePogue.Phone.Stub.Missing("TransformGroup.Children"); } }
-    [global::WinePogue.Phone.Stub] public TransformGroup() { global::WinePogue.Phone.Stub.Missing("TransformGroup..ctor"); }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ChildrenProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.TransformGroup), "Children", typeof(global::System.Windows.Media.TransformCollection), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.TransformCollection Children { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.TransformCollection>(GetValue(ChildrenProperty)); } set { SetValue(ChildrenProperty, value); } }
 }
 }
 namespace System.Windows.Media {
 public sealed partial class TranslateTransform : global::System.Windows.Media.Transform {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty XProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty YProperty;
-    [global::WinePogue.Phone.Stub] public double X { get { global::WinePogue.Phone.Stub.Missing("TranslateTransform.X"); return default; } set { global::WinePogue.Phone.Stub.Missing("TranslateTransform.X"); } }
-    [global::WinePogue.Phone.Stub] public double Y { get { global::WinePogue.Phone.Stub.Missing("TranslateTransform.Y"); return default; } set { global::WinePogue.Phone.Stub.Missing("TranslateTransform.Y"); } }
-    [global::WinePogue.Phone.Stub] public TranslateTransform() { global::WinePogue.Phone.Stub.Missing("TranslateTransform..ctor"); }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty XProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.TranslateTransform), "X", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty YProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.TranslateTransform), "Y", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public double X { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(XProperty)); } set { SetValue(XProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double Y { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(YProperty)); } set { SetValue(YProperty, value); } }
 }
 }
 namespace System.Windows.Media {
@@ -5878,8 +5383,8 @@ public partial class Typeface {
 }
 namespace System.Windows.Media {
 public sealed partial class VideoBrush : global::System.Windows.Media.TileBrush {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SourceNameProperty;
-    [global::WinePogue.Phone.Stub] public string SourceName { get { global::WinePogue.Phone.Stub.Missing("VideoBrush.SourceName"); return default; } set { global::WinePogue.Phone.Stub.Missing("VideoBrush.SourceName"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SourceNameProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Media.VideoBrush), "SourceName", typeof(string), false);
+    [global::WinePogue.Phone.Stub] public string SourceName { get { return global::WinePogue.Phone.Properties.As<string>(GetValue(SourceNameProperty)); } set { SetValue(SourceNameProperty, value); } }
     [global::WinePogue.Phone.Stub] public void SetSource(global::System.Windows.Controls.MediaElement source) { global::WinePogue.Phone.Stub.Missing("VideoBrush.SetSource"); }
     [global::WinePogue.Phone.Stub] public void SetSource(global::System.Windows.Media.CaptureSource source) { global::WinePogue.Phone.Stub.Missing("VideoBrush.SetSource"); }
     [global::WinePogue.Phone.Stub] public VideoBrush() { global::WinePogue.Phone.Stub.Missing("VideoBrush..ctor"); }
@@ -6008,7 +5513,7 @@ public sealed partial class LocalMessageReceiver : global::System.IDisposable {
     [global::WinePogue.Phone.Stub] public global::System.Windows.Messaging.ReceiverNameScope NameScope { get { global::WinePogue.Phone.Stub.Missing("LocalMessageReceiver.NameScope"); return default; } }
     [global::WinePogue.Phone.Stub] public global::System.Collections.Generic.IEnumerable<string> AllowedSenderDomains { get { global::WinePogue.Phone.Stub.Missing("LocalMessageReceiver.AllowedSenderDomains"); return default; } }
     [global::WinePogue.Phone.Stub] public bool DisableSenderTrustCheck { get { global::WinePogue.Phone.Stub.Missing("LocalMessageReceiver.DisableSenderTrustCheck"); return default; } set { global::WinePogue.Phone.Stub.Missing("LocalMessageReceiver.DisableSenderTrustCheck"); } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.Messaging.MessageReceivedEventArgs> MessageReceived { add { } remove { } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.Messaging.MessageReceivedEventArgs> MessageReceived { add { global::WinePogue.Phone.Events.Add(this, "MessageReceived", value); } remove { global::WinePogue.Phone.Events.Remove(this, "MessageReceived", value); } }
     [global::WinePogue.Phone.Stub] public LocalMessageReceiver(string receiverName) { global::WinePogue.Phone.Stub.Missing("LocalMessageReceiver..ctor"); }
     [global::WinePogue.Phone.Stub] public LocalMessageReceiver(string receiverName, global::System.Windows.Messaging.ReceiverNameScope nameScope, global::System.Collections.Generic.IEnumerable<string> allowedSenderDomains) { global::WinePogue.Phone.Stub.Missing("LocalMessageReceiver..ctor"); }
     [global::WinePogue.Phone.Stub] public void Listen() { global::WinePogue.Phone.Stub.Missing("LocalMessageReceiver.Listen"); }
@@ -6020,7 +5525,7 @@ public sealed partial class LocalMessageSender {
     [global::WinePogue.Phone.Stub] public const string Global = "*";
     [global::WinePogue.Phone.Stub] public string ReceiverName { get { global::WinePogue.Phone.Stub.Missing("LocalMessageSender.ReceiverName"); return default; } }
     [global::WinePogue.Phone.Stub] public string ReceiverDomain { get { global::WinePogue.Phone.Stub.Missing("LocalMessageSender.ReceiverDomain"); return default; } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.Messaging.SendCompletedEventArgs> SendCompleted { add { } remove { } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.Messaging.SendCompletedEventArgs> SendCompleted { add { global::WinePogue.Phone.Events.Add(this, "SendCompleted", value); } remove { global::WinePogue.Phone.Events.Remove(this, "SendCompleted", value); } }
     [global::WinePogue.Phone.Stub] public LocalMessageSender(string receiverName) { global::WinePogue.Phone.Stub.Missing("LocalMessageSender..ctor"); }
     [global::WinePogue.Phone.Stub] public LocalMessageSender(string receiverName, string receiverDomain) { global::WinePogue.Phone.Stub.Missing("LocalMessageSender..ctor"); }
     [global::WinePogue.Phone.Stub] public void SendAsync(string message) { global::WinePogue.Phone.Stub.Missing("LocalMessageSender.SendAsync"); }
@@ -6066,12 +5571,6 @@ namespace System.Windows.Navigation {
 }
 namespace System.Windows.Navigation {
 public sealed partial class NavigatingCancelEventArgs : global::System.ComponentModel.CancelEventArgs {
-    [global::WinePogue.Phone.Stub] public global::System.Uri Uri { get { global::WinePogue.Phone.Stub.Missing("NavigatingCancelEventArgs.Uri"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Navigation.NavigationMode NavigationMode { get { global::WinePogue.Phone.Stub.Missing("NavigatingCancelEventArgs.NavigationMode"); return default; } }
-    [global::WinePogue.Phone.Stub] public bool IsCancelable { get { global::WinePogue.Phone.Stub.Missing("NavigatingCancelEventArgs.IsCancelable"); return default; } }
-    [global::WinePogue.Phone.Stub] public bool IsNavigationInitiator { get { global::WinePogue.Phone.Stub.Missing("NavigatingCancelEventArgs.IsNavigationInitiator"); return default; } }
-    [global::WinePogue.Phone.Stub] public NavigatingCancelEventArgs(global::System.Uri uri, global::System.Windows.Navigation.NavigationMode mode) { global::WinePogue.Phone.Stub.Missing("NavigatingCancelEventArgs..ctor"); }
-    [global::WinePogue.Phone.Stub] public NavigatingCancelEventArgs(global::System.Uri uri, global::System.Windows.Navigation.NavigationMode mode, bool isCancelable, bool isNavigationInitiator) { global::WinePogue.Phone.Stub.Missing("NavigatingCancelEventArgs..ctor"); }
 }
 }
 namespace System.Windows.Navigation {
@@ -6079,12 +5578,6 @@ namespace System.Windows.Navigation {
 }
 namespace System.Windows.Navigation {
 public sealed partial class NavigationEventArgs : global::System.EventArgs {
-    [global::WinePogue.Phone.Stub] public object Content { get { global::WinePogue.Phone.Stub.Missing("NavigationEventArgs.Content"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Uri Uri { get { global::WinePogue.Phone.Stub.Missing("NavigationEventArgs.Uri"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Navigation.NavigationMode NavigationMode { get { global::WinePogue.Phone.Stub.Missing("NavigationEventArgs.NavigationMode"); return default; } }
-    [global::WinePogue.Phone.Stub] public bool IsNavigationInitiator { get { global::WinePogue.Phone.Stub.Missing("NavigationEventArgs.IsNavigationInitiator"); return default; } }
-    [global::WinePogue.Phone.Stub] public NavigationEventArgs(object content, global::System.Uri uri) { global::WinePogue.Phone.Stub.Missing("NavigationEventArgs..ctor"); }
-    [global::WinePogue.Phone.Stub] public NavigationEventArgs(object content, global::System.Uri uri, global::System.Windows.Navigation.NavigationMode navigationMode, bool isNavigationInitiator) { global::WinePogue.Phone.Stub.Missing("NavigationEventArgs..ctor"); }
 }
 }
 namespace System.Windows.Navigation {
@@ -6099,14 +5592,14 @@ public enum NavigationMode : byte {
 }
 namespace System.Windows {
 public sealed partial class NotificationWindow : global::System.Windows.DependencyObject {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ContentProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty WidthProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty HeightProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.FrameworkElement Content { get { global::WinePogue.Phone.Stub.Missing("NotificationWindow.Content"); return default; } set { global::WinePogue.Phone.Stub.Missing("NotificationWindow.Content"); } }
-    [global::WinePogue.Phone.Stub] public double Width { get { global::WinePogue.Phone.Stub.Missing("NotificationWindow.Width"); return default; } set { global::WinePogue.Phone.Stub.Missing("NotificationWindow.Width"); } }
-    [global::WinePogue.Phone.Stub] public double Height { get { global::WinePogue.Phone.Stub.Missing("NotificationWindow.Height"); return default; } set { global::WinePogue.Phone.Stub.Missing("NotificationWindow.Height"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ContentProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.NotificationWindow), "Content", typeof(global::System.Windows.FrameworkElement), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty WidthProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.NotificationWindow), "Width", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty HeightProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.NotificationWindow), "Height", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.FrameworkElement Content { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.FrameworkElement>(GetValue(ContentProperty)); } set { SetValue(ContentProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double Width { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(WidthProperty)); } set { SetValue(WidthProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double Height { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(HeightProperty)); } set { SetValue(HeightProperty, value); } }
     [global::WinePogue.Phone.Stub] public global::System.Windows.Visibility Visibility { get { global::WinePogue.Phone.Stub.Missing("NotificationWindow.Visibility"); return default; } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler Closed { add { } remove { } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler Closed { add { global::WinePogue.Phone.Events.Add(this, "Closed", value); } remove { global::WinePogue.Phone.Events.Remove(this, "Closed", value); } }
     [global::WinePogue.Phone.Stub] public void Show(int durationInMilliseconds) { global::WinePogue.Phone.Stub.Missing("NotificationWindow.Show"); }
     [global::WinePogue.Phone.Stub] public void Close() { global::WinePogue.Phone.Stub.Missing("NotificationWindow.Close"); }
     [global::WinePogue.Phone.Stub] public NotificationWindow() { global::WinePogue.Phone.Stub.Missing("NotificationWindow..ctor"); }
@@ -6121,65 +5614,30 @@ public sealed partial class NullableBoolConverter : global::System.ComponentMode
 }
 namespace System.Windows {
 public sealed partial class OutOfBrowserSettings : global::System.Windows.DependencyObject {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ShortNameProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty BlurbProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IconsProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty EnableGPUAccelerationProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ShowInstallMenuItemProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty WindowSettingsProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SecuritySettingsProperty;
-    [global::WinePogue.Phone.Stub] public string ShortName { get { global::WinePogue.Phone.Stub.Missing("OutOfBrowserSettings.ShortName"); return default; } }
-    [global::WinePogue.Phone.Stub] public string Blurb { get { global::WinePogue.Phone.Stub.Missing("OutOfBrowserSettings.Blurb"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.IconCollection Icons { get { global::WinePogue.Phone.Stub.Missing("OutOfBrowserSettings.Icons"); return default; } }
-    [global::WinePogue.Phone.Stub] public bool EnableGPUAcceleration { get { global::WinePogue.Phone.Stub.Missing("OutOfBrowserSettings.EnableGPUAcceleration"); return default; } }
-    [global::WinePogue.Phone.Stub] public bool ShowInstallMenuItem { get { global::WinePogue.Phone.Stub.Missing("OutOfBrowserSettings.ShowInstallMenuItem"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.WindowSettings WindowSettings { get { global::WinePogue.Phone.Stub.Missing("OutOfBrowserSettings.WindowSettings"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.SecuritySettings SecuritySettings { get { global::WinePogue.Phone.Stub.Missing("OutOfBrowserSettings.SecuritySettings"); return default; } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ShortNameProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.OutOfBrowserSettings), "ShortName", typeof(string), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty BlurbProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.OutOfBrowserSettings), "Blurb", typeof(string), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IconsProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.OutOfBrowserSettings), "Icons", typeof(global::System.Windows.IconCollection), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty EnableGPUAccelerationProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.OutOfBrowserSettings), "EnableGPUAcceleration", typeof(bool), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ShowInstallMenuItemProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.OutOfBrowserSettings), "ShowInstallMenuItem", typeof(bool), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty WindowSettingsProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.OutOfBrowserSettings), "WindowSettings", typeof(global::System.Windows.WindowSettings), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty SecuritySettingsProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.OutOfBrowserSettings), "SecuritySettings", typeof(global::System.Windows.SecuritySettings), false);
+    [global::WinePogue.Phone.Stub] public string ShortName { get { return global::WinePogue.Phone.Properties.As<string>(GetValue(ShortNameProperty)); } }
+    [global::WinePogue.Phone.Stub] public string Blurb { get { return global::WinePogue.Phone.Properties.As<string>(GetValue(BlurbProperty)); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.IconCollection Icons { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.IconCollection>(GetValue(IconsProperty)); } }
+    [global::WinePogue.Phone.Stub] public bool EnableGPUAcceleration { get { return global::WinePogue.Phone.Properties.As<bool>(GetValue(EnableGPUAccelerationProperty)); } }
+    [global::WinePogue.Phone.Stub] public bool ShowInstallMenuItem { get { return global::WinePogue.Phone.Properties.As<bool>(GetValue(ShowInstallMenuItemProperty)); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.WindowSettings WindowSettings { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.WindowSettings>(GetValue(WindowSettingsProperty)); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.SecuritySettings SecuritySettings { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.SecuritySettings>(GetValue(SecuritySettingsProperty)); } }
     [global::WinePogue.Phone.Stub] public OutOfBrowserSettings() { global::WinePogue.Phone.Stub.Missing("OutOfBrowserSettings..ctor"); }
 }
 }
 namespace System.Windows {
 public partial struct Point : global::System.IFormattable {
-    [global::WinePogue.Phone.Stub] public double X { get { global::WinePogue.Phone.Stub.Missing("Point.X"); return default; } set { global::WinePogue.Phone.Stub.Missing("Point.X"); } }
-    [global::WinePogue.Phone.Stub] public double Y { get { global::WinePogue.Phone.Stub.Missing("Point.Y"); return default; } set { global::WinePogue.Phone.Stub.Missing("Point.Y"); } }
-    [global::WinePogue.Phone.Stub] public Point(double x, double y) : this() { global::WinePogue.Phone.Stub.Missing("Point..ctor"); }
-    [global::WinePogue.Phone.Stub] public override string ToString() { global::WinePogue.Phone.Stub.Missing("Point.ToString"); return default; }
-    [global::WinePogue.Phone.Stub] public string ToString(global::System.IFormatProvider provider) { global::WinePogue.Phone.Stub.Missing("Point.ToString"); return default; }
-    [global::WinePogue.Phone.Stub] string global::System.IFormattable.ToString(string format, global::System.IFormatProvider provider) { global::WinePogue.Phone.Stub.Missing("Point.System.IFormattable.ToString"); return default; }
-    [global::WinePogue.Phone.Stub] public static bool operator ==(global::System.Windows.Point point1, global::System.Windows.Point point2) { global::WinePogue.Phone.Stub.Missing("Point.op_Equality"); return default; }
-    [global::WinePogue.Phone.Stub] public static bool operator !=(global::System.Windows.Point point1, global::System.Windows.Point point2) { global::WinePogue.Phone.Stub.Missing("Point.op_Inequality"); return default; }
-    [global::WinePogue.Phone.Stub] public override bool Equals(object o) { global::WinePogue.Phone.Stub.Missing("Point.Equals"); return default; }
-    [global::WinePogue.Phone.Stub] public bool Equals(global::System.Windows.Point @value) { global::WinePogue.Phone.Stub.Missing("Point.Equals"); return default; }
-    [global::WinePogue.Phone.Stub] public override int GetHashCode() { global::WinePogue.Phone.Stub.Missing("Point.GetHashCode"); return default; }
 }
 }
 namespace System.Windows {
 public abstract partial class PresentationFrameworkCollection<T> : global::System.Windows.DependencyObject, global::System.Collections.Generic.IList<T>, global::System.Collections.Generic.ICollection<T>, global::System.Collections.Generic.IEnumerable<T>, global::System.Collections.IList, global::System.Collections.ICollection, global::System.Collections.IEnumerable {
     [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CountProperty;
-    [global::WinePogue.Phone.Stub] public bool IsFixedSize { get { global::WinePogue.Phone.Stub.Missing("PresentationFrameworkCollection`1.IsFixedSize"); return default; } }
-    [global::WinePogue.Phone.Stub] public bool IsReadOnly { get { global::WinePogue.Phone.Stub.Missing("PresentationFrameworkCollection`1.IsReadOnly"); return default; } }
-    [global::WinePogue.Phone.Stub] public T this[int index] { get { global::WinePogue.Phone.Stub.Missing("PresentationFrameworkCollection`1.Item"); return default; } set { global::WinePogue.Phone.Stub.Missing("PresentationFrameworkCollection`1.Item"); } }
-    [global::WinePogue.Phone.Stub] object global::System.Collections.IList.this[int index] { get { global::WinePogue.Phone.Stub.Missing("PresentationFrameworkCollection`1.System.Collections.IList.Item"); return default; } set { global::WinePogue.Phone.Stub.Missing("PresentationFrameworkCollection`1.System.Collections.IList.Item"); } }
-    [global::WinePogue.Phone.Stub] public int Count { get { global::WinePogue.Phone.Stub.Missing("PresentationFrameworkCollection`1.Count"); return default; } }
-    [global::WinePogue.Phone.Stub] public bool IsSynchronized { get { global::WinePogue.Phone.Stub.Missing("PresentationFrameworkCollection`1.IsSynchronized"); return default; } }
-    [global::WinePogue.Phone.Stub] public object SyncRoot { get { global::WinePogue.Phone.Stub.Missing("PresentationFrameworkCollection`1.SyncRoot"); return default; } }
-    [global::WinePogue.Phone.Stub] public void Add(T @value) { global::WinePogue.Phone.Stub.Missing("PresentationFrameworkCollection`1.Add"); }
-    [global::WinePogue.Phone.Stub] int global::System.Collections.IList.Add(object @value) { global::WinePogue.Phone.Stub.Missing("PresentationFrameworkCollection`1.System.Collections.IList.Add"); return default; }
-    [global::WinePogue.Phone.Stub] public void Clear() { global::WinePogue.Phone.Stub.Missing("PresentationFrameworkCollection`1.Clear"); }
-    [global::WinePogue.Phone.Stub] public bool Contains(T @value) { global::WinePogue.Phone.Stub.Missing("PresentationFrameworkCollection`1.Contains"); return default; }
-    [global::WinePogue.Phone.Stub] bool global::System.Collections.IList.Contains(object @value) { global::WinePogue.Phone.Stub.Missing("PresentationFrameworkCollection`1.System.Collections.IList.Contains"); return default; }
-    [global::WinePogue.Phone.Stub] public int IndexOf(T @value) { global::WinePogue.Phone.Stub.Missing("PresentationFrameworkCollection`1.IndexOf"); return default; }
-    [global::WinePogue.Phone.Stub] int global::System.Collections.IList.IndexOf(object @value) { global::WinePogue.Phone.Stub.Missing("PresentationFrameworkCollection`1.System.Collections.IList.IndexOf"); return default; }
-    [global::WinePogue.Phone.Stub] public void Insert(int index, T @value) { global::WinePogue.Phone.Stub.Missing("PresentationFrameworkCollection`1.Insert"); }
-    [global::WinePogue.Phone.Stub] void global::System.Collections.IList.Insert(int index, object @value) { global::WinePogue.Phone.Stub.Missing("PresentationFrameworkCollection`1.System.Collections.IList.Insert"); }
-    [global::WinePogue.Phone.Stub] public bool Remove(T @value) { global::WinePogue.Phone.Stub.Missing("PresentationFrameworkCollection`1.Remove"); return default; }
-    [global::WinePogue.Phone.Stub] void global::System.Collections.IList.Remove(object @value) { global::WinePogue.Phone.Stub.Missing("PresentationFrameworkCollection`1.System.Collections.IList.Remove"); }
-    [global::WinePogue.Phone.Stub] public void RemoveAt(int index) { global::WinePogue.Phone.Stub.Missing("PresentationFrameworkCollection`1.RemoveAt"); }
-    [global::WinePogue.Phone.Stub] public void CopyTo(T[] array, int index) { global::WinePogue.Phone.Stub.Missing("PresentationFrameworkCollection`1.CopyTo"); }
-    [global::WinePogue.Phone.Stub] public void CopyTo(global::System.Array array, int index) { global::WinePogue.Phone.Stub.Missing("PresentationFrameworkCollection`1.CopyTo"); }
-    [global::WinePogue.Phone.Stub] public global::System.Collections.Generic.IEnumerator<T> GetEnumerator() { global::WinePogue.Phone.Stub.Missing("PresentationFrameworkCollection`1.GetEnumerator"); return default; }
-    [global::WinePogue.Phone.Stub] global::System.Collections.IEnumerator global::System.Collections.IEnumerable.GetEnumerator() { global::WinePogue.Phone.Stub.Missing("PresentationFrameworkCollection`1.System.Collections.IEnumerable.GetEnumerator"); return default; }
-    [global::WinePogue.Phone.Stub] internal PresentationFrameworkCollection() { }
 }
 }
 namespace System.Windows.Printing {
@@ -6195,11 +5653,11 @@ public sealed partial class EndPrintEventArgs : global::System.EventArgs {
 }
 namespace System.Windows.Printing {
 public partial class PrintDocument : global::System.Windows.DependencyObject {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PrintedPageCountProperty;
-    [global::WinePogue.Phone.Stub] public int PrintedPageCount { get { global::WinePogue.Phone.Stub.Missing("PrintDocument.PrintedPageCount"); return default; } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.Printing.BeginPrintEventArgs> BeginPrint { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.Printing.PrintPageEventArgs> PrintPage { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.Printing.EndPrintEventArgs> EndPrint { add { } remove { } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PrintedPageCountProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Printing.PrintDocument), "PrintedPageCount", typeof(int), false);
+    [global::WinePogue.Phone.Stub] public int PrintedPageCount { get { return global::WinePogue.Phone.Properties.As<int>(GetValue(PrintedPageCountProperty)); } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.Printing.BeginPrintEventArgs> BeginPrint { add { global::WinePogue.Phone.Events.Add(this, "BeginPrint", value); } remove { global::WinePogue.Phone.Events.Remove(this, "BeginPrint", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.Printing.PrintPageEventArgs> PrintPage { add { global::WinePogue.Phone.Events.Add(this, "PrintPage", value); } remove { global::WinePogue.Phone.Events.Remove(this, "PrintPage", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.Printing.EndPrintEventArgs> EndPrint { add { global::WinePogue.Phone.Events.Add(this, "EndPrint", value); } remove { global::WinePogue.Phone.Events.Remove(this, "EndPrint", value); } }
     [global::WinePogue.Phone.Stub] public void Print(string documentName) { global::WinePogue.Phone.Stub.Missing("PrintDocument.Print"); }
     [global::WinePogue.Phone.Stub] public PrintDocument() { global::WinePogue.Phone.Stub.Missing("PrintDocument..ctor"); }
 }
@@ -6218,17 +5676,10 @@ namespace System.Windows {
 }
 namespace System.Windows {
 public partial class PropertyMetadata {
-    [global::WinePogue.Phone.Stub] public object DefaultValue { get { global::WinePogue.Phone.Stub.Missing("PropertyMetadata.DefaultValue"); return default; } }
-    [global::WinePogue.Phone.Stub] public PropertyMetadata(global::System.Windows.PropertyChangedCallback propertyChangedCallback) { global::WinePogue.Phone.Stub.Missing("PropertyMetadata..ctor"); }
-    [global::WinePogue.Phone.Stub] public PropertyMetadata(object defaultValue) { global::WinePogue.Phone.Stub.Missing("PropertyMetadata..ctor"); }
-    [global::WinePogue.Phone.Stub] public PropertyMetadata(object defaultValue, global::System.Windows.PropertyChangedCallback propertyChangedCallback) { global::WinePogue.Phone.Stub.Missing("PropertyMetadata..ctor"); }
 }
 }
 namespace System.Windows {
 public sealed partial class PropertyPath {
-    [global::WinePogue.Phone.Stub] public string Path { get { global::WinePogue.Phone.Stub.Missing("PropertyPath.Path"); return default; } }
-    [global::WinePogue.Phone.Stub] public PropertyPath(string path, params object[] pathParameters) { global::WinePogue.Phone.Stub.Missing("PropertyPath..ctor"); }
-    [global::WinePogue.Phone.Stub] public PropertyPath(object parameter) { global::WinePogue.Phone.Stub.Missing("PropertyPath..ctor"); }
 }
 }
 namespace System.Windows {
@@ -6240,89 +5691,23 @@ public partial class PropertyPathConverter : global::System.ComponentModel.TypeC
 }
 namespace System.Windows {
 public partial struct Rect : global::System.IFormattable {
-    [global::WinePogue.Phone.Stub] public double X { get { global::WinePogue.Phone.Stub.Missing("Rect.X"); return default; } set { global::WinePogue.Phone.Stub.Missing("Rect.X"); } }
-    [global::WinePogue.Phone.Stub] public double Y { get { global::WinePogue.Phone.Stub.Missing("Rect.Y"); return default; } set { global::WinePogue.Phone.Stub.Missing("Rect.Y"); } }
-    [global::WinePogue.Phone.Stub] public double Width { get { global::WinePogue.Phone.Stub.Missing("Rect.Width"); return default; } set { global::WinePogue.Phone.Stub.Missing("Rect.Width"); } }
-    [global::WinePogue.Phone.Stub] public double Height { get { global::WinePogue.Phone.Stub.Missing("Rect.Height"); return default; } set { global::WinePogue.Phone.Stub.Missing("Rect.Height"); } }
-    [global::WinePogue.Phone.Stub] public double Left { get { global::WinePogue.Phone.Stub.Missing("Rect.Left"); return default; } }
-    [global::WinePogue.Phone.Stub] public double Top { get { global::WinePogue.Phone.Stub.Missing("Rect.Top"); return default; } }
-    [global::WinePogue.Phone.Stub] public double Right { get { global::WinePogue.Phone.Stub.Missing("Rect.Right"); return default; } }
-    [global::WinePogue.Phone.Stub] public double Bottom { get { global::WinePogue.Phone.Stub.Missing("Rect.Bottom"); return default; } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.Rect Empty { get { global::WinePogue.Phone.Stub.Missing("Rect.Empty"); return default; } }
-    [global::WinePogue.Phone.Stub] public bool IsEmpty { get { global::WinePogue.Phone.Stub.Missing("Rect.IsEmpty"); return default; } }
-    [global::WinePogue.Phone.Stub] public Rect(double x, double y, double width, double height) : this() { global::WinePogue.Phone.Stub.Missing("Rect..ctor"); }
-    [global::WinePogue.Phone.Stub] public Rect(global::System.Windows.Point point1, global::System.Windows.Point point2) : this() { global::WinePogue.Phone.Stub.Missing("Rect..ctor"); }
-    [global::WinePogue.Phone.Stub] public Rect(global::System.Windows.Point location, global::System.Windows.Size size) : this() { global::WinePogue.Phone.Stub.Missing("Rect..ctor"); }
-    [global::WinePogue.Phone.Stub] public override string ToString() { global::WinePogue.Phone.Stub.Missing("Rect.ToString"); return default; }
-    [global::WinePogue.Phone.Stub] public string ToString(global::System.IFormatProvider provider) { global::WinePogue.Phone.Stub.Missing("Rect.ToString"); return default; }
-    [global::WinePogue.Phone.Stub] string global::System.IFormattable.ToString(string format, global::System.IFormatProvider provider) { global::WinePogue.Phone.Stub.Missing("Rect.System.IFormattable.ToString"); return default; }
-    [global::WinePogue.Phone.Stub] public bool Equals(global::System.Windows.Rect @value) { global::WinePogue.Phone.Stub.Missing("Rect.Equals"); return default; }
-    [global::WinePogue.Phone.Stub] public static bool operator ==(global::System.Windows.Rect rect1, global::System.Windows.Rect rect2) { global::WinePogue.Phone.Stub.Missing("Rect.op_Equality"); return default; }
-    [global::WinePogue.Phone.Stub] public static bool operator !=(global::System.Windows.Rect rect1, global::System.Windows.Rect rect2) { global::WinePogue.Phone.Stub.Missing("Rect.op_Inequality"); return default; }
-    [global::WinePogue.Phone.Stub] public override bool Equals(object o) { global::WinePogue.Phone.Stub.Missing("Rect.Equals"); return default; }
-    [global::WinePogue.Phone.Stub] public override int GetHashCode() { global::WinePogue.Phone.Stub.Missing("Rect.GetHashCode"); return default; }
-    [global::WinePogue.Phone.Stub] public bool Contains(global::System.Windows.Point point) { global::WinePogue.Phone.Stub.Missing("Rect.Contains"); return default; }
-    [global::WinePogue.Phone.Stub] public void Intersect(global::System.Windows.Rect rect) { global::WinePogue.Phone.Stub.Missing("Rect.Intersect"); }
-    [global::WinePogue.Phone.Stub] public void Union(global::System.Windows.Rect rect) { global::WinePogue.Phone.Stub.Missing("Rect.Union"); }
-    [global::WinePogue.Phone.Stub] public void Union(global::System.Windows.Point point) { global::WinePogue.Phone.Stub.Missing("Rect.Union"); }
 }
 }
 namespace System.Windows {
 public partial class ResourceDictionary : global::System.Windows.DependencyObject, global::System.Collections.Generic.IDictionary<object, object>, global::System.Collections.Generic.ICollection<global::System.Collections.Generic.KeyValuePair<object, object>>, global::System.Collections.Generic.IEnumerable<global::System.Collections.Generic.KeyValuePair<object, object>>, global::System.Collections.IDictionary, global::System.Collections.ICollection, global::System.Collections.IEnumerable {
-    [global::WinePogue.Phone.Stub] public global::System.Uri Source { get { global::WinePogue.Phone.Stub.Missing("ResourceDictionary.Source"); return default; } set { global::WinePogue.Phone.Stub.Missing("ResourceDictionary.Source"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.PresentationFrameworkCollection<global::System.Windows.ResourceDictionary> MergedDictionaries { get { global::WinePogue.Phone.Stub.Missing("ResourceDictionary.MergedDictionaries"); return default; } }
-    [global::WinePogue.Phone.Stub] public object this[object key] { get { global::WinePogue.Phone.Stub.Missing("ResourceDictionary.Item"); return default; } set { global::WinePogue.Phone.Stub.Missing("ResourceDictionary.Item"); } }
-    [global::WinePogue.Phone.Stub] public bool IsReadOnly { get { global::WinePogue.Phone.Stub.Missing("ResourceDictionary.IsReadOnly"); return default; } }
-    [global::WinePogue.Phone.Stub] public int Count { get { global::WinePogue.Phone.Stub.Missing("ResourceDictionary.Count"); return default; } }
-    [global::WinePogue.Phone.Stub] global::System.Collections.Generic.ICollection<object> global::System.Collections.Generic.IDictionary<object, object>.Keys { get { global::WinePogue.Phone.Stub.Missing("ResourceDictionary.System.Collections.Generic.IDictionary<System.Object,System.Object>.Keys"); return default; } }
-    [global::WinePogue.Phone.Stub] global::System.Collections.Generic.ICollection<object> global::System.Collections.Generic.IDictionary<object, object>.Values { get { global::WinePogue.Phone.Stub.Missing("ResourceDictionary.System.Collections.Generic.IDictionary<System.Object,System.Object>.Values"); return default; } }
-    [global::WinePogue.Phone.Stub] object global::System.Collections.Generic.IDictionary<object, object>.this[object key] { get { global::WinePogue.Phone.Stub.Missing("ResourceDictionary.System.Collections.Generic.IDictionary<System.Object,System.Object>.Item"); return default; } set { global::WinePogue.Phone.Stub.Missing("ResourceDictionary.System.Collections.Generic.IDictionary<System.Object,System.Object>.Item"); } }
-    [global::WinePogue.Phone.Stub] int global::System.Collections.Generic.ICollection<global::System.Collections.Generic.KeyValuePair<object, object>>.Count { get { global::WinePogue.Phone.Stub.Missing("ResourceDictionary.System.Collections.Generic.ICollection<System.Collections.Generic.KeyValuePair<System.Object,System.Object>>.Count"); return default; } }
-    [global::WinePogue.Phone.Stub] bool global::System.Collections.Generic.ICollection<global::System.Collections.Generic.KeyValuePair<object, object>>.IsReadOnly { get { global::WinePogue.Phone.Stub.Missing("ResourceDictionary.System.Collections.Generic.ICollection<System.Collections.Generic.KeyValuePair<System.Object,System.Object>>.IsReadOnly"); return default; } }
-    [global::WinePogue.Phone.Stub] public bool IsFixedSize { get { global::WinePogue.Phone.Stub.Missing("ResourceDictionary.IsFixedSize"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Collections.ICollection Keys { get { global::WinePogue.Phone.Stub.Missing("ResourceDictionary.Keys"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Collections.ICollection Values { get { global::WinePogue.Phone.Stub.Missing("ResourceDictionary.Values"); return default; } }
-    [global::WinePogue.Phone.Stub] bool global::System.Collections.ICollection.IsSynchronized { get { global::WinePogue.Phone.Stub.Missing("ResourceDictionary.System.Collections.ICollection.IsSynchronized"); return default; } }
-    [global::WinePogue.Phone.Stub] object global::System.Collections.ICollection.SyncRoot { get { global::WinePogue.Phone.Stub.Missing("ResourceDictionary.System.Collections.ICollection.SyncRoot"); return default; } }
-    [global::WinePogue.Phone.Stub] public ResourceDictionary() { global::WinePogue.Phone.Stub.Missing("ResourceDictionary..ctor"); }
-    [global::WinePogue.Phone.Stub] public void Add(string key, object @value) { global::WinePogue.Phone.Stub.Missing("ResourceDictionary.Add"); }
-    [global::WinePogue.Phone.Stub] public void Remove(string key) { global::WinePogue.Phone.Stub.Missing("ResourceDictionary.Remove"); }
-    [global::WinePogue.Phone.Stub] public void Clear() { global::WinePogue.Phone.Stub.Missing("ResourceDictionary.Clear"); }
-    [global::WinePogue.Phone.Stub] void global::System.Collections.Generic.IDictionary<object, object>.Add(object key, object @value) { global::WinePogue.Phone.Stub.Missing("ResourceDictionary.System.Collections.Generic.IDictionary<System.Object,System.Object>.Add"); }
-    [global::WinePogue.Phone.Stub] bool global::System.Collections.Generic.IDictionary<object, object>.ContainsKey(object key) { global::WinePogue.Phone.Stub.Missing("ResourceDictionary.System.Collections.Generic.IDictionary<System.Object,System.Object>.ContainsKey"); return default; }
-    [global::WinePogue.Phone.Stub] bool global::System.Collections.Generic.IDictionary<object, object>.Remove(object key) { global::WinePogue.Phone.Stub.Missing("ResourceDictionary.System.Collections.Generic.IDictionary<System.Object,System.Object>.Remove"); return default; }
-    [global::WinePogue.Phone.Stub] bool global::System.Collections.Generic.IDictionary<object, object>.TryGetValue(object key, out object @value) { @value = default; global::WinePogue.Phone.Stub.Missing("ResourceDictionary.System.Collections.Generic.IDictionary<System.Object,System.Object>.TryGetValue"); return default; }
-    [global::WinePogue.Phone.Stub] void global::System.Collections.Generic.ICollection<global::System.Collections.Generic.KeyValuePair<object, object>>.Add(global::System.Collections.Generic.KeyValuePair<object, object> item) { global::WinePogue.Phone.Stub.Missing("ResourceDictionary.System.Collections.Generic.ICollection<System.Collections.Generic.KeyValuePair<System.Object,System.Object>>.Add"); }
-    [global::WinePogue.Phone.Stub] void global::System.Collections.Generic.ICollection<global::System.Collections.Generic.KeyValuePair<object, object>>.Clear() { global::WinePogue.Phone.Stub.Missing("ResourceDictionary.System.Collections.Generic.ICollection<System.Collections.Generic.KeyValuePair<System.Object,System.Object>>.Clear"); }
-    [global::WinePogue.Phone.Stub] bool global::System.Collections.Generic.ICollection<global::System.Collections.Generic.KeyValuePair<object, object>>.Contains(global::System.Collections.Generic.KeyValuePair<object, object> item) { global::WinePogue.Phone.Stub.Missing("ResourceDictionary.System.Collections.Generic.ICollection<System.Collections.Generic.KeyValuePair<System.Object,System.Object>>.Contains"); return default; }
-    [global::WinePogue.Phone.Stub] void global::System.Collections.Generic.ICollection<global::System.Collections.Generic.KeyValuePair<object, object>>.CopyTo(global::System.Collections.Generic.KeyValuePair<object, object>[] array, int arrayIndex) { global::WinePogue.Phone.Stub.Missing("ResourceDictionary.System.Collections.Generic.ICollection<System.Collections.Generic.KeyValuePair<System.Object,System.Object>>.CopyTo"); }
-    [global::WinePogue.Phone.Stub] bool global::System.Collections.Generic.ICollection<global::System.Collections.Generic.KeyValuePair<object, object>>.Remove(global::System.Collections.Generic.KeyValuePair<object, object> item) { global::WinePogue.Phone.Stub.Missing("ResourceDictionary.System.Collections.Generic.ICollection<System.Collections.Generic.KeyValuePair<System.Object,System.Object>>.Remove"); return default; }
-    [global::WinePogue.Phone.Stub] global::System.Collections.Generic.IEnumerator<global::System.Collections.Generic.KeyValuePair<object, object>> global::System.Collections.Generic.IEnumerable<global::System.Collections.Generic.KeyValuePair<object, object>>.GetEnumerator() { global::WinePogue.Phone.Stub.Missing("ResourceDictionary.System.Collections.Generic.IEnumerable<System.Collections.Generic.KeyValuePair<System.Object,System.Object>>.GetEnumerator"); return default; }
-    [global::WinePogue.Phone.Stub] global::System.Collections.IEnumerator global::System.Collections.IEnumerable.GetEnumerator() { global::WinePogue.Phone.Stub.Missing("ResourceDictionary.System.Collections.IEnumerable.GetEnumerator"); return default; }
-    [global::WinePogue.Phone.Stub] public bool Contains(object key) { global::WinePogue.Phone.Stub.Missing("ResourceDictionary.Contains"); return default; }
-    [global::WinePogue.Phone.Stub] public void Add(object key, object @value) { global::WinePogue.Phone.Stub.Missing("ResourceDictionary.Add"); }
-    [global::WinePogue.Phone.Stub] public global::System.Collections.IDictionaryEnumerator GetEnumerator() { global::WinePogue.Phone.Stub.Missing("ResourceDictionary.GetEnumerator"); return default; }
-    [global::WinePogue.Phone.Stub] public void Remove(object key) { global::WinePogue.Phone.Stub.Missing("ResourceDictionary.Remove"); }
-    [global::WinePogue.Phone.Stub] public void CopyTo(global::System.Array array, int index) { global::WinePogue.Phone.Stub.Missing("ResourceDictionary.CopyTo"); }
 }
 }
 namespace System.Windows.Resources {
 public partial class StreamResourceInfo {
-    [global::WinePogue.Phone.Stub] public global::System.IO.Stream Stream { get { global::WinePogue.Phone.Stub.Missing("StreamResourceInfo.Stream"); return default; } }
-    [global::WinePogue.Phone.Stub] public string ContentType { get { global::WinePogue.Phone.Stub.Missing("StreamResourceInfo.ContentType"); return default; } }
-    [global::WinePogue.Phone.Stub] public StreamResourceInfo(global::System.IO.Stream stream, string contentType) { global::WinePogue.Phone.Stub.Missing("StreamResourceInfo..ctor"); }
 }
 }
 namespace System.Windows {
 public sealed partial class RoutedEvent {
-    [global::WinePogue.Phone.Stub] public override string ToString() { global::WinePogue.Phone.Stub.Missing("RoutedEvent.ToString"); return default; }
     [global::WinePogue.Phone.Stub] internal RoutedEvent() { }
 }
 }
 namespace System.Windows {
 public partial class RoutedEventArgs : global::System.EventArgs {
-    [global::WinePogue.Phone.Stub] public object OriginalSource { get { global::WinePogue.Phone.Stub.Missing("RoutedEventArgs.OriginalSource"); return default; } }
-    [global::WinePogue.Phone.Stub] public RoutedEventArgs() { global::WinePogue.Phone.Stub.Missing("RoutedEventArgs..ctor"); }
 }
 }
 namespace System.Windows {
@@ -6330,9 +5715,6 @@ namespace System.Windows {
 }
 namespace System.Windows {
 public partial class RoutedPropertyChangedEventArgs<T> : global::System.Windows.RoutedEventArgs {
-    [global::WinePogue.Phone.Stub] public T OldValue { get { global::WinePogue.Phone.Stub.Missing("RoutedPropertyChangedEventArgs`1.OldValue"); return default; } }
-    [global::WinePogue.Phone.Stub] public T NewValue { get { global::WinePogue.Phone.Stub.Missing("RoutedPropertyChangedEventArgs`1.NewValue"); return default; } }
-    [global::WinePogue.Phone.Stub] public RoutedPropertyChangedEventArgs(T oldValue, T newValue) { global::WinePogue.Phone.Stub.Missing("RoutedPropertyChangedEventArgs`1..ctor"); }
 }
 }
 namespace System.Windows {
@@ -6340,130 +5722,105 @@ namespace System.Windows {
 }
 namespace System.Windows {
 public sealed partial class SecuritySettings : global::System.Windows.DependencyObject {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ElevatedPermissionsProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.ElevatedPermissions ElevatedPermissions { get { global::WinePogue.Phone.Stub.Missing("SecuritySettings.ElevatedPermissions"); return default; } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ElevatedPermissionsProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.SecuritySettings), "ElevatedPermissions", typeof(global::System.Windows.ElevatedPermissions), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.ElevatedPermissions ElevatedPermissions { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.ElevatedPermissions>(GetValue(ElevatedPermissionsProperty)); } }
     [global::WinePogue.Phone.Stub] public SecuritySettings() { global::WinePogue.Phone.Stub.Missing("SecuritySettings..ctor"); }
 }
 }
 namespace System.Windows {
 public sealed partial class Setter : global::System.Windows.SetterBase {
-    [global::WinePogue.Phone.Stub] public object Value { get { global::WinePogue.Phone.Stub.Missing("Setter.Value"); return default; } set { global::WinePogue.Phone.Stub.Missing("Setter.Value"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.DependencyProperty Property { get { global::WinePogue.Phone.Stub.Missing("Setter.Property"); return default; } set { global::WinePogue.Phone.Stub.Missing("Setter.Property"); } }
-    [global::WinePogue.Phone.Stub] public Setter(global::System.Windows.DependencyProperty property, object @value) { global::WinePogue.Phone.Stub.Missing("Setter..ctor"); }
-    [global::WinePogue.Phone.Stub] public Setter() { global::WinePogue.Phone.Stub.Missing("Setter..ctor"); }
 }
 }
 namespace System.Windows {
 public abstract partial class SetterBase : global::System.Windows.DependencyObject {
-    [global::WinePogue.Phone.Stub] public bool IsSealed { get { global::WinePogue.Phone.Stub.Missing("SetterBase.IsSealed"); return default; } }
-    [global::WinePogue.Phone.Stub] internal SetterBase() { }
 }
 }
 namespace System.Windows {
 public sealed partial class SetterBaseCollection : global::System.Windows.PresentationFrameworkCollection<global::System.Windows.SetterBase> {
-    [global::WinePogue.Phone.Stub] public bool IsSealed { get { global::WinePogue.Phone.Stub.Missing("SetterBaseCollection.IsSealed"); return default; } }
-    [global::WinePogue.Phone.Stub] public SetterBaseCollection() { global::WinePogue.Phone.Stub.Missing("SetterBaseCollection..ctor"); }
 }
 }
 namespace System.Windows.Shapes {
 public sealed partial class Ellipse : global::System.Windows.Shapes.Shape {
-    [global::WinePogue.Phone.Stub] public Ellipse() { global::WinePogue.Phone.Stub.Missing("Ellipse..ctor"); }
 }
 }
 namespace System.Windows.Shapes {
 public sealed partial class Line : global::System.Windows.Shapes.Shape {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty X1Property;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty Y1Property;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty X2Property;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty Y2Property;
-    [global::WinePogue.Phone.Stub] public double X1 { get { global::WinePogue.Phone.Stub.Missing("Line.X1"); return default; } set { global::WinePogue.Phone.Stub.Missing("Line.X1"); } }
-    [global::WinePogue.Phone.Stub] public double Y1 { get { global::WinePogue.Phone.Stub.Missing("Line.Y1"); return default; } set { global::WinePogue.Phone.Stub.Missing("Line.Y1"); } }
-    [global::WinePogue.Phone.Stub] public double X2 { get { global::WinePogue.Phone.Stub.Missing("Line.X2"); return default; } set { global::WinePogue.Phone.Stub.Missing("Line.X2"); } }
-    [global::WinePogue.Phone.Stub] public double Y2 { get { global::WinePogue.Phone.Stub.Missing("Line.Y2"); return default; } set { global::WinePogue.Phone.Stub.Missing("Line.Y2"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty X1Property = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Shapes.Line), "X1", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty Y1Property = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Shapes.Line), "Y1", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty X2Property = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Shapes.Line), "X2", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty Y2Property = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Shapes.Line), "Y2", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public double X1 { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(X1Property)); } set { SetValue(X1Property, value); } }
+    [global::WinePogue.Phone.Stub] public double Y1 { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(Y1Property)); } set { SetValue(Y1Property, value); } }
+    [global::WinePogue.Phone.Stub] public double X2 { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(X2Property)); } set { SetValue(X2Property, value); } }
+    [global::WinePogue.Phone.Stub] public double Y2 { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(Y2Property)); } set { SetValue(Y2Property, value); } }
     [global::WinePogue.Phone.Stub] public Line() { global::WinePogue.Phone.Stub.Missing("Line..ctor"); }
 }
 }
 namespace System.Windows.Shapes {
 public partial class Path : global::System.Windows.Shapes.Shape {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty DataProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Geometry Data { get { global::WinePogue.Phone.Stub.Missing("Path.Data"); return default; } set { global::WinePogue.Phone.Stub.Missing("Path.Data"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty DataProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Shapes.Path), "Data", typeof(global::System.Windows.Media.Geometry), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Geometry Data { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Geometry>(GetValue(DataProperty)); } set { SetValue(DataProperty, value); } }
     [global::WinePogue.Phone.Stub] public Path() { global::WinePogue.Phone.Stub.Missing("Path..ctor"); }
 }
 }
 namespace System.Windows.Shapes {
 public sealed partial class Polygon : global::System.Windows.Shapes.Shape {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FillRuleProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PointsProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.FillRule FillRule { get { global::WinePogue.Phone.Stub.Missing("Polygon.FillRule"); return default; } set { global::WinePogue.Phone.Stub.Missing("Polygon.FillRule"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.PointCollection Points { get { global::WinePogue.Phone.Stub.Missing("Polygon.Points"); return default; } set { global::WinePogue.Phone.Stub.Missing("Polygon.Points"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FillRuleProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Shapes.Polygon), "FillRule", typeof(global::System.Windows.Media.FillRule), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PointsProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Shapes.Polygon), "Points", typeof(global::System.Windows.Media.PointCollection), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.FillRule FillRule { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.FillRule>(GetValue(FillRuleProperty)); } set { SetValue(FillRuleProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.PointCollection Points { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.PointCollection>(GetValue(PointsProperty)); } set { SetValue(PointsProperty, value); } }
     [global::WinePogue.Phone.Stub] public Polygon() { global::WinePogue.Phone.Stub.Missing("Polygon..ctor"); }
 }
 }
 namespace System.Windows.Shapes {
 public sealed partial class Polyline : global::System.Windows.Shapes.Shape {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FillRuleProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PointsProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.FillRule FillRule { get { global::WinePogue.Phone.Stub.Missing("Polyline.FillRule"); return default; } set { global::WinePogue.Phone.Stub.Missing("Polyline.FillRule"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.PointCollection Points { get { global::WinePogue.Phone.Stub.Missing("Polyline.Points"); return default; } set { global::WinePogue.Phone.Stub.Missing("Polyline.Points"); } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FillRuleProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Shapes.Polyline), "FillRule", typeof(global::System.Windows.Media.FillRule), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty PointsProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Shapes.Polyline), "Points", typeof(global::System.Windows.Media.PointCollection), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.FillRule FillRule { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.FillRule>(GetValue(FillRuleProperty)); } set { SetValue(FillRuleProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.PointCollection Points { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.PointCollection>(GetValue(PointsProperty)); } set { SetValue(PointsProperty, value); } }
     [global::WinePogue.Phone.Stub] public Polyline() { global::WinePogue.Phone.Stub.Missing("Polyline..ctor"); }
 }
 }
 namespace System.Windows.Shapes {
 public sealed partial class Rectangle : global::System.Windows.Shapes.Shape {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RadiusXProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RadiusYProperty;
-    [global::WinePogue.Phone.Stub] public double RadiusX { get { global::WinePogue.Phone.Stub.Missing("Rectangle.RadiusX"); return default; } set { global::WinePogue.Phone.Stub.Missing("Rectangle.RadiusX"); } }
-    [global::WinePogue.Phone.Stub] public double RadiusY { get { global::WinePogue.Phone.Stub.Missing("Rectangle.RadiusY"); return default; } set { global::WinePogue.Phone.Stub.Missing("Rectangle.RadiusY"); } }
-    [global::WinePogue.Phone.Stub] public Rectangle() { global::WinePogue.Phone.Stub.Missing("Rectangle..ctor"); }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RadiusXProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Shapes.Rectangle), "RadiusX", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RadiusYProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Shapes.Rectangle), "RadiusY", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public double RadiusX { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(RadiusXProperty)); } set { SetValue(RadiusXProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double RadiusY { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(RadiusYProperty)); } set { SetValue(RadiusYProperty, value); } }
 }
 }
 namespace System.Windows.Shapes {
 public abstract partial class Shape : global::System.Windows.FrameworkElement {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FillProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StrokeProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StrokeMiterLimitProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StrokeThicknessProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StrokeStartLineCapProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StrokeEndLineCapProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StrokeLineJoinProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StrokeDashOffsetProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StrokeDashCapProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StrokeDashArrayProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StretchProperty;
-    [global::WinePogue.Phone.Stub] public virtual global::System.Windows.Media.Transform GeometryTransform { get { global::WinePogue.Phone.Stub.Missing("Shape.GeometryTransform"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Brush Fill { get { global::WinePogue.Phone.Stub.Missing("Shape.Fill"); return default; } set { global::WinePogue.Phone.Stub.Missing("Shape.Fill"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Brush Stroke { get { global::WinePogue.Phone.Stub.Missing("Shape.Stroke"); return default; } set { global::WinePogue.Phone.Stub.Missing("Shape.Stroke"); } }
-    [global::WinePogue.Phone.Stub] public double StrokeMiterLimit { get { global::WinePogue.Phone.Stub.Missing("Shape.StrokeMiterLimit"); return default; } set { global::WinePogue.Phone.Stub.Missing("Shape.StrokeMiterLimit"); } }
-    [global::WinePogue.Phone.Stub] public double StrokeThickness { get { global::WinePogue.Phone.Stub.Missing("Shape.StrokeThickness"); return default; } set { global::WinePogue.Phone.Stub.Missing("Shape.StrokeThickness"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.PenLineCap StrokeStartLineCap { get { global::WinePogue.Phone.Stub.Missing("Shape.StrokeStartLineCap"); return default; } set { global::WinePogue.Phone.Stub.Missing("Shape.StrokeStartLineCap"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.PenLineCap StrokeEndLineCap { get { global::WinePogue.Phone.Stub.Missing("Shape.StrokeEndLineCap"); return default; } set { global::WinePogue.Phone.Stub.Missing("Shape.StrokeEndLineCap"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.PenLineJoin StrokeLineJoin { get { global::WinePogue.Phone.Stub.Missing("Shape.StrokeLineJoin"); return default; } set { global::WinePogue.Phone.Stub.Missing("Shape.StrokeLineJoin"); } }
-    [global::WinePogue.Phone.Stub] public double StrokeDashOffset { get { global::WinePogue.Phone.Stub.Missing("Shape.StrokeDashOffset"); return default; } set { global::WinePogue.Phone.Stub.Missing("Shape.StrokeDashOffset"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.PenLineCap StrokeDashCap { get { global::WinePogue.Phone.Stub.Missing("Shape.StrokeDashCap"); return default; } set { global::WinePogue.Phone.Stub.Missing("Shape.StrokeDashCap"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.DoubleCollection StrokeDashArray { get { global::WinePogue.Phone.Stub.Missing("Shape.StrokeDashArray"); return default; } set { global::WinePogue.Phone.Stub.Missing("Shape.StrokeDashArray"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Stretch Stretch { get { global::WinePogue.Phone.Stub.Missing("Shape.Stretch"); return default; } set { global::WinePogue.Phone.Stub.Missing("Shape.Stretch"); } }
-    [global::WinePogue.Phone.Stub] protected Shape() { global::WinePogue.Phone.Stub.Missing("Shape..ctor"); }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty FillProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Shapes.Shape), "Fill", typeof(global::System.Windows.Media.Brush), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StrokeProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Shapes.Shape), "Stroke", typeof(global::System.Windows.Media.Brush), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StrokeMiterLimitProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Shapes.Shape), "StrokeMiterLimit", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StrokeThicknessProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Shapes.Shape), "StrokeThickness", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StrokeStartLineCapProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Shapes.Shape), "StrokeStartLineCap", typeof(global::System.Windows.Media.PenLineCap), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StrokeEndLineCapProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Shapes.Shape), "StrokeEndLineCap", typeof(global::System.Windows.Media.PenLineCap), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StrokeLineJoinProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Shapes.Shape), "StrokeLineJoin", typeof(global::System.Windows.Media.PenLineJoin), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StrokeDashOffsetProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Shapes.Shape), "StrokeDashOffset", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StrokeDashCapProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Shapes.Shape), "StrokeDashCap", typeof(global::System.Windows.Media.PenLineCap), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StrokeDashArrayProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Shapes.Shape), "StrokeDashArray", typeof(global::System.Windows.Media.DoubleCollection), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty StretchProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.Shapes.Shape), "Stretch", typeof(global::System.Windows.Media.Stretch), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Brush Fill { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Brush>(GetValue(FillProperty)); } set { SetValue(FillProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Brush Stroke { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Brush>(GetValue(StrokeProperty)); } set { SetValue(StrokeProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double StrokeMiterLimit { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(StrokeMiterLimitProperty)); } set { SetValue(StrokeMiterLimitProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double StrokeThickness { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(StrokeThicknessProperty)); } set { SetValue(StrokeThicknessProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.PenLineCap StrokeStartLineCap { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.PenLineCap>(GetValue(StrokeStartLineCapProperty)); } set { SetValue(StrokeStartLineCapProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.PenLineCap StrokeEndLineCap { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.PenLineCap>(GetValue(StrokeEndLineCapProperty)); } set { SetValue(StrokeEndLineCapProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.PenLineJoin StrokeLineJoin { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.PenLineJoin>(GetValue(StrokeLineJoinProperty)); } set { SetValue(StrokeLineJoinProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double StrokeDashOffset { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(StrokeDashOffsetProperty)); } set { SetValue(StrokeDashOffsetProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.PenLineCap StrokeDashCap { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.PenLineCap>(GetValue(StrokeDashCapProperty)); } set { SetValue(StrokeDashCapProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.DoubleCollection StrokeDashArray { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.DoubleCollection>(GetValue(StrokeDashArrayProperty)); } set { SetValue(StrokeDashArrayProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Stretch Stretch { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Stretch>(GetValue(StretchProperty)); } set { SetValue(StretchProperty, value); } }
 }
 }
 namespace System.Windows {
 public partial struct Size {
-    [global::WinePogue.Phone.Stub] public double Width { get { global::WinePogue.Phone.Stub.Missing("Size.Width"); return default; } set { global::WinePogue.Phone.Stub.Missing("Size.Width"); } }
-    [global::WinePogue.Phone.Stub] public double Height { get { global::WinePogue.Phone.Stub.Missing("Size.Height"); return default; } set { global::WinePogue.Phone.Stub.Missing("Size.Height"); } }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.Size Empty { get { global::WinePogue.Phone.Stub.Missing("Size.Empty"); return default; } }
-    [global::WinePogue.Phone.Stub] public bool IsEmpty { get { global::WinePogue.Phone.Stub.Missing("Size.IsEmpty"); return default; } }
-    [global::WinePogue.Phone.Stub] public Size(double width, double height) : this() { global::WinePogue.Phone.Stub.Missing("Size..ctor"); }
-    [global::WinePogue.Phone.Stub] public static bool operator ==(global::System.Windows.Size size1, global::System.Windows.Size size2) { global::WinePogue.Phone.Stub.Missing("Size.op_Equality"); return default; }
-    [global::WinePogue.Phone.Stub] public static bool operator !=(global::System.Windows.Size size1, global::System.Windows.Size size2) { global::WinePogue.Phone.Stub.Missing("Size.op_Inequality"); return default; }
-    [global::WinePogue.Phone.Stub] public override bool Equals(object o) { global::WinePogue.Phone.Stub.Missing("Size.Equals"); return default; }
-    [global::WinePogue.Phone.Stub] public bool Equals(global::System.Windows.Size @value) { global::WinePogue.Phone.Stub.Missing("Size.Equals"); return default; }
-    [global::WinePogue.Phone.Stub] public override int GetHashCode() { global::WinePogue.Phone.Stub.Missing("Size.GetHashCode"); return default; }
-    [global::WinePogue.Phone.Stub] public override string ToString() { global::WinePogue.Phone.Stub.Missing("Size.ToString"); return default; }
 }
 }
 namespace System.Windows {
 public sealed partial class SizeChangedEventArgs : global::System.Windows.RoutedEventArgs {
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Size PreviousSize { get { global::WinePogue.Phone.Stub.Missing("SizeChangedEventArgs.PreviousSize"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Size NewSize { get { global::WinePogue.Phone.Stub.Missing("SizeChangedEventArgs.NewSize"); return default; } }
     [global::WinePogue.Phone.Stub] internal SizeChangedEventArgs() { }
 }
 }
@@ -6472,8 +5829,6 @@ namespace System.Windows {
 }
 namespace System.Windows {
 public sealed partial class StartupEventArgs : global::System.EventArgs {
-    [global::WinePogue.Phone.Stub] public global::System.Collections.Generic.IDictionary<string, string> InitParams { get { global::WinePogue.Phone.Stub.Missing("StartupEventArgs.InitParams"); return default; } }
-    [global::WinePogue.Phone.Stub] internal StartupEventArgs() { }
 }
 }
 namespace System.Windows {
@@ -6481,13 +5836,6 @@ namespace System.Windows {
 }
 namespace System.Windows {
 public sealed partial class Style : global::System.Windows.DependencyObject {
-    [global::WinePogue.Phone.Stub] public global::System.Type TargetType { get { global::WinePogue.Phone.Stub.Missing("Style.TargetType"); return default; } set { global::WinePogue.Phone.Stub.Missing("Style.TargetType"); } }
-    [global::WinePogue.Phone.Stub] public bool IsSealed { get { global::WinePogue.Phone.Stub.Missing("Style.IsSealed"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.SetterBaseCollection Setters { get { global::WinePogue.Phone.Stub.Missing("Style.Setters"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Style BasedOn { get { global::WinePogue.Phone.Stub.Missing("Style.BasedOn"); return default; } set { global::WinePogue.Phone.Stub.Missing("Style.BasedOn"); } }
-    [global::WinePogue.Phone.Stub] public Style(global::System.Type targetType) { global::WinePogue.Phone.Stub.Missing("Style..ctor"); }
-    [global::WinePogue.Phone.Stub] public Style() { global::WinePogue.Phone.Stub.Missing("Style..ctor"); }
-    [global::WinePogue.Phone.Stub] public void Seal() { global::WinePogue.Phone.Stub.Missing("Style.Seal"); }
 }
 }
 namespace System.Windows {
@@ -6586,50 +5934,22 @@ public enum TextWrapping : int {
 }
 namespace System.Windows {
 public partial struct Thickness {
-    [global::WinePogue.Phone.Stub] public double Left { get { global::WinePogue.Phone.Stub.Missing("Thickness.Left"); return default; } set { global::WinePogue.Phone.Stub.Missing("Thickness.Left"); } }
-    [global::WinePogue.Phone.Stub] public double Top { get { global::WinePogue.Phone.Stub.Missing("Thickness.Top"); return default; } set { global::WinePogue.Phone.Stub.Missing("Thickness.Top"); } }
-    [global::WinePogue.Phone.Stub] public double Right { get { global::WinePogue.Phone.Stub.Missing("Thickness.Right"); return default; } set { global::WinePogue.Phone.Stub.Missing("Thickness.Right"); } }
-    [global::WinePogue.Phone.Stub] public double Bottom { get { global::WinePogue.Phone.Stub.Missing("Thickness.Bottom"); return default; } set { global::WinePogue.Phone.Stub.Missing("Thickness.Bottom"); } }
-    [global::WinePogue.Phone.Stub] public Thickness(double uniformLength) : this() { global::WinePogue.Phone.Stub.Missing("Thickness..ctor"); }
-    [global::WinePogue.Phone.Stub] public Thickness(double left, double top, double right, double bottom) : this() { global::WinePogue.Phone.Stub.Missing("Thickness..ctor"); }
-    [global::WinePogue.Phone.Stub] public override string ToString() { global::WinePogue.Phone.Stub.Missing("Thickness.ToString"); return default; }
-    [global::WinePogue.Phone.Stub] public override bool Equals(object obj) { global::WinePogue.Phone.Stub.Missing("Thickness.Equals"); return default; }
-    [global::WinePogue.Phone.Stub] public bool Equals(global::System.Windows.Thickness thickness) { global::WinePogue.Phone.Stub.Missing("Thickness.Equals"); return default; }
-    [global::WinePogue.Phone.Stub] public override int GetHashCode() { global::WinePogue.Phone.Stub.Missing("Thickness.GetHashCode"); return default; }
-    [global::WinePogue.Phone.Stub] public static bool operator ==(global::System.Windows.Thickness t1, global::System.Windows.Thickness t2) { global::WinePogue.Phone.Stub.Missing("Thickness.op_Equality"); return default; }
-    [global::WinePogue.Phone.Stub] public static bool operator !=(global::System.Windows.Thickness t1, global::System.Windows.Thickness t2) { global::WinePogue.Phone.Stub.Missing("Thickness.op_Inequality"); return default; }
 }
 }
 namespace System.Windows.Threading {
 public sealed partial class Dispatcher {
-    [global::WinePogue.Phone.Stub] public bool CheckAccess() { global::WinePogue.Phone.Stub.Missing("Dispatcher.CheckAccess"); return default; }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Threading.DispatcherOperation BeginInvoke(global::System.Action a) { global::WinePogue.Phone.Stub.Missing("Dispatcher.BeginInvoke"); return default; }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Threading.DispatcherOperation BeginInvoke(global::System.Delegate d, params object[] args) { global::WinePogue.Phone.Stub.Missing("Dispatcher.BeginInvoke"); return default; }
-    [global::WinePogue.Phone.Stub] internal Dispatcher() { }
 }
 }
 namespace System.Windows.Threading {
 public sealed partial class DispatcherOperation {
-    [global::WinePogue.Phone.Stub] internal DispatcherOperation() { }
 }
 }
 namespace System.Windows.Threading {
 public sealed partial class DispatcherSynchronizationContext : global::System.Threading.SynchronizationContext {
-    [global::WinePogue.Phone.Stub] public DispatcherSynchronizationContext() { global::WinePogue.Phone.Stub.Missing("DispatcherSynchronizationContext..ctor"); }
-    [global::WinePogue.Phone.Stub] public DispatcherSynchronizationContext(global::System.Windows.Threading.Dispatcher dispatcher) { global::WinePogue.Phone.Stub.Missing("DispatcherSynchronizationContext..ctor"); }
-    [global::WinePogue.Phone.Stub] public override global::System.Threading.SynchronizationContext CreateCopy() { global::WinePogue.Phone.Stub.Missing("DispatcherSynchronizationContext.CreateCopy"); return default; }
-    [global::WinePogue.Phone.Stub] public override void Post(global::System.Threading.SendOrPostCallback d, object state) { global::WinePogue.Phone.Stub.Missing("DispatcherSynchronizationContext.Post"); }
-    [global::WinePogue.Phone.Stub] public override void Send(global::System.Threading.SendOrPostCallback d, object state) { global::WinePogue.Phone.Stub.Missing("DispatcherSynchronizationContext.Send"); }
 }
 }
 namespace System.Windows.Threading {
 public partial class DispatcherTimer {
-    [global::WinePogue.Phone.Stub] public global::System.TimeSpan Interval { get { global::WinePogue.Phone.Stub.Missing("DispatcherTimer.Interval"); return default; } set { global::WinePogue.Phone.Stub.Missing("DispatcherTimer.Interval"); } }
-    [global::WinePogue.Phone.Stub] public bool IsEnabled { get { global::WinePogue.Phone.Stub.Missing("DispatcherTimer.IsEnabled"); return default; } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler Tick { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public DispatcherTimer() { global::WinePogue.Phone.Stub.Missing("DispatcherTimer..ctor"); }
-    [global::WinePogue.Phone.Stub] public void Start() { global::WinePogue.Phone.Stub.Missing("DispatcherTimer.Start"); }
-    [global::WinePogue.Phone.Stub] public void Stop() { global::WinePogue.Phone.Stub.Missing("DispatcherTimer.Stop"); }
 }
 }
 namespace System.Windows {
@@ -6649,89 +5969,60 @@ public abstract partial class TriggerBase : global::System.Windows.DependencyObj
 }
 namespace System.Windows {
 public sealed partial class TriggerCollection : global::System.Windows.PresentationFrameworkCollection<global::System.Windows.TriggerBase> {
-    [global::WinePogue.Phone.Stub] internal TriggerCollection() { }
 }
 }
 namespace System.Windows {
 public abstract partial class UIElement : global::System.Windows.DependencyObject {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.RoutedEvent KeyDownEvent;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.RoutedEvent KeyUpEvent;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.RoutedEvent MouseLeftButtonDownEvent;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.RoutedEvent MouseLeftButtonUpEvent;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.RoutedEvent MouseWheelEvent;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.RoutedEvent TextInputEvent;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.RoutedEvent TextInputStartEvent;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.RoutedEvent TextInputUpdateEvent;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.RoutedEvent ManipulationStartedEvent;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.RoutedEvent ManipulationDeltaEvent;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.RoutedEvent ManipulationCompletedEvent;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.RoutedEvent TapEvent;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.RoutedEvent DoubleTapEvent;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.RoutedEvent HoldEvent;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AllowDropProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty OpacityProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ClipProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RenderTransformProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty EffectProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ProjectionProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty OpacityMaskProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RenderTransformOriginProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsHitTestVisibleProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty VisibilityProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty UseLayoutRoundingProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CacheModeProperty;
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Size DesiredSize { get { global::WinePogue.Phone.Stub.Missing("UIElement.DesiredSize"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Transform RenderTransform { get { global::WinePogue.Phone.Stub.Missing("UIElement.RenderTransform"); return default; } set { global::WinePogue.Phone.Stub.Missing("UIElement.RenderTransform"); } }
-    [global::WinePogue.Phone.Stub] public bool AllowDrop { get { global::WinePogue.Phone.Stub.Missing("UIElement.AllowDrop"); return default; } set { global::WinePogue.Phone.Stub.Missing("UIElement.AllowDrop"); } }
-    [global::WinePogue.Phone.Stub] public double Opacity { get { global::WinePogue.Phone.Stub.Missing("UIElement.Opacity"); return default; } set { global::WinePogue.Phone.Stub.Missing("UIElement.Opacity"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Geometry Clip { get { global::WinePogue.Phone.Stub.Missing("UIElement.Clip"); return default; } set { global::WinePogue.Phone.Stub.Missing("UIElement.Clip"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Effects.Effect Effect { get { global::WinePogue.Phone.Stub.Missing("UIElement.Effect"); return default; } set { global::WinePogue.Phone.Stub.Missing("UIElement.Effect"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Projection Projection { get { global::WinePogue.Phone.Stub.Missing("UIElement.Projection"); return default; } set { global::WinePogue.Phone.Stub.Missing("UIElement.Projection"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Brush OpacityMask { get { global::WinePogue.Phone.Stub.Missing("UIElement.OpacityMask"); return default; } set { global::WinePogue.Phone.Stub.Missing("UIElement.OpacityMask"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Point RenderTransformOrigin { get { global::WinePogue.Phone.Stub.Missing("UIElement.RenderTransformOrigin"); return default; } set { global::WinePogue.Phone.Stub.Missing("UIElement.RenderTransformOrigin"); } }
-    [global::WinePogue.Phone.Stub] public bool IsHitTestVisible { get { global::WinePogue.Phone.Stub.Missing("UIElement.IsHitTestVisible"); return default; } set { global::WinePogue.Phone.Stub.Missing("UIElement.IsHitTestVisible"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Visibility Visibility { get { global::WinePogue.Phone.Stub.Missing("UIElement.Visibility"); return default; } set { global::WinePogue.Phone.Stub.Missing("UIElement.Visibility"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Size RenderSize { get { global::WinePogue.Phone.Stub.Missing("UIElement.RenderSize"); return default; } }
-    [global::WinePogue.Phone.Stub] public bool UseLayoutRounding { get { global::WinePogue.Phone.Stub.Missing("UIElement.UseLayoutRounding"); return default; } set { global::WinePogue.Phone.Stub.Missing("UIElement.UseLayoutRounding"); } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.CacheMode CacheMode { get { global::WinePogue.Phone.Stub.Missing("UIElement.CacheMode"); return default; } set { global::WinePogue.Phone.Stub.Missing("UIElement.CacheMode"); } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.Input.ManipulationStartedEventArgs> ManipulationStarted { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.Input.ManipulationDeltaEventArgs> ManipulationDelta { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.Input.ManipulationCompletedEventArgs> ManipulationCompleted { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.Input.GestureEventArgs> Tap { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.Input.GestureEventArgs> DoubleTap { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.Input.GestureEventArgs> Hold { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.Input.MouseEventHandler MouseMove { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.Input.MouseEventHandler MouseEnter { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.Input.MouseEventHandler MouseLeave { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.Input.MouseButtonEventHandler MouseLeftButtonDown { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.Input.MouseButtonEventHandler MouseLeftButtonUp { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.Input.MouseButtonEventHandler MouseRightButtonDown { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.Input.MouseButtonEventHandler MouseRightButtonUp { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.Input.MouseWheelEventHandler MouseWheel { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.Input.KeyEventHandler KeyUp { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.Input.KeyEventHandler KeyDown { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler GotFocus { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler LostFocus { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.Input.MouseEventHandler LostMouseCapture { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.Input.TextCompositionEventHandler TextInput { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.Input.TextCompositionEventHandler TextInputStart { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.Input.TextCompositionEventHandler TextInputUpdate { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.DragEventHandler DragEnter { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.DragEventHandler DragLeave { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.DragEventHandler DragOver { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.Windows.DragEventHandler Drop { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public void AddHandler(global::System.Windows.RoutedEvent routedEvent, global::System.Delegate handler, bool handledEventsToo) { global::WinePogue.Phone.Stub.Missing("UIElement.AddHandler"); }
-    [global::WinePogue.Phone.Stub] public void RemoveHandler(global::System.Windows.RoutedEvent routedEvent, global::System.Delegate handler) { global::WinePogue.Phone.Stub.Missing("UIElement.RemoveHandler"); }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.GeneralTransform TransformToVisual(global::System.Windows.UIElement visual) { global::WinePogue.Phone.Stub.Missing("UIElement.TransformToVisual"); return default; }
-    [global::WinePogue.Phone.Stub] public void Measure(global::System.Windows.Size availableSize) { global::WinePogue.Phone.Stub.Missing("UIElement.Measure"); }
-    [global::WinePogue.Phone.Stub] public void Arrange(global::System.Windows.Rect finalRect) { global::WinePogue.Phone.Stub.Missing("UIElement.Arrange"); }
-    [global::WinePogue.Phone.Stub] protected virtual global::System.Windows.Automation.Peers.AutomationPeer OnCreateAutomationPeer() { global::WinePogue.Phone.Stub.Missing("UIElement.OnCreateAutomationPeer"); return default; }
-    [global::WinePogue.Phone.Stub] public bool CaptureMouse() { global::WinePogue.Phone.Stub.Missing("UIElement.CaptureMouse"); return default; }
-    [global::WinePogue.Phone.Stub] public void ReleaseMouseCapture() { global::WinePogue.Phone.Stub.Missing("UIElement.ReleaseMouseCapture"); }
-    [global::WinePogue.Phone.Stub] public void InvalidateMeasure() { global::WinePogue.Phone.Stub.Missing("UIElement.InvalidateMeasure"); }
-    [global::WinePogue.Phone.Stub] public void InvalidateArrange() { global::WinePogue.Phone.Stub.Missing("UIElement.InvalidateArrange"); }
-    [global::WinePogue.Phone.Stub] public void UpdateLayout() { global::WinePogue.Phone.Stub.Missing("UIElement.UpdateLayout"); }
-    [global::WinePogue.Phone.Stub] internal UIElement() { }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty AllowDropProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.UIElement), "AllowDrop", typeof(bool), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty OpacityProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.UIElement), "Opacity", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ClipProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.UIElement), "Clip", typeof(global::System.Windows.Media.Geometry), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RenderTransformProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.UIElement), "RenderTransform", typeof(global::System.Windows.Media.Transform), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty EffectProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.UIElement), "Effect", typeof(global::System.Windows.Media.Effects.Effect), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty ProjectionProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.UIElement), "Projection", typeof(global::System.Windows.Media.Projection), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty OpacityMaskProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.UIElement), "OpacityMask", typeof(global::System.Windows.Media.Brush), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty RenderTransformOriginProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.UIElement), "RenderTransformOrigin", typeof(global::System.Windows.Point), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty IsHitTestVisibleProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.UIElement), "IsHitTestVisible", typeof(bool), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty VisibilityProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.UIElement), "Visibility", typeof(global::System.Windows.Visibility), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty UseLayoutRoundingProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.UIElement), "UseLayoutRounding", typeof(bool), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CacheModeProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.UIElement), "CacheMode", typeof(global::System.Windows.Media.CacheMode), false);
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Transform RenderTransform { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Transform>(GetValue(RenderTransformProperty)); } set { SetValue(RenderTransformProperty, value); } }
+    [global::WinePogue.Phone.Stub] public bool AllowDrop { get { return global::WinePogue.Phone.Properties.As<bool>(GetValue(AllowDropProperty)); } set { SetValue(AllowDropProperty, value); } }
+    [global::WinePogue.Phone.Stub] public double Opacity { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(OpacityProperty)); } set { SetValue(OpacityProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Geometry Clip { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Geometry>(GetValue(ClipProperty)); } set { SetValue(ClipProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Effects.Effect Effect { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Effects.Effect>(GetValue(EffectProperty)); } set { SetValue(EffectProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Projection Projection { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Projection>(GetValue(ProjectionProperty)); } set { SetValue(ProjectionProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.Brush OpacityMask { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.Brush>(GetValue(OpacityMaskProperty)); } set { SetValue(OpacityMaskProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Point RenderTransformOrigin { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Point>(GetValue(RenderTransformOriginProperty)); } set { SetValue(RenderTransformOriginProperty, value); } }
+    [global::WinePogue.Phone.Stub] public bool IsHitTestVisible { get { return global::WinePogue.Phone.Properties.As<bool>(GetValue(IsHitTestVisibleProperty)); } set { SetValue(IsHitTestVisibleProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Visibility Visibility { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Visibility>(GetValue(VisibilityProperty)); } set { SetValue(VisibilityProperty, value); } }
+    [global::WinePogue.Phone.Stub] public bool UseLayoutRounding { get { return global::WinePogue.Phone.Properties.As<bool>(GetValue(UseLayoutRoundingProperty)); } set { SetValue(UseLayoutRoundingProperty, value); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.Media.CacheMode CacheMode { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.Media.CacheMode>(GetValue(CacheModeProperty)); } set { SetValue(CacheModeProperty, value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.Input.ManipulationStartedEventArgs> ManipulationStarted { add { global::WinePogue.Phone.Events.Add(this, "ManipulationStarted", value); } remove { global::WinePogue.Phone.Events.Remove(this, "ManipulationStarted", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.Input.ManipulationDeltaEventArgs> ManipulationDelta { add { global::WinePogue.Phone.Events.Add(this, "ManipulationDelta", value); } remove { global::WinePogue.Phone.Events.Remove(this, "ManipulationDelta", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.Input.ManipulationCompletedEventArgs> ManipulationCompleted { add { global::WinePogue.Phone.Events.Add(this, "ManipulationCompleted", value); } remove { global::WinePogue.Phone.Events.Remove(this, "ManipulationCompleted", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.Input.GestureEventArgs> Tap { add { global::WinePogue.Phone.Events.Add(this, "Tap", value); } remove { global::WinePogue.Phone.Events.Remove(this, "Tap", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.Input.GestureEventArgs> DoubleTap { add { global::WinePogue.Phone.Events.Add(this, "DoubleTap", value); } remove { global::WinePogue.Phone.Events.Remove(this, "DoubleTap", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.Input.GestureEventArgs> Hold { add { global::WinePogue.Phone.Events.Add(this, "Hold", value); } remove { global::WinePogue.Phone.Events.Remove(this, "Hold", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.Input.MouseEventHandler MouseMove { add { global::WinePogue.Phone.Events.Add(this, "MouseMove", value); } remove { global::WinePogue.Phone.Events.Remove(this, "MouseMove", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.Input.MouseEventHandler MouseEnter { add { global::WinePogue.Phone.Events.Add(this, "MouseEnter", value); } remove { global::WinePogue.Phone.Events.Remove(this, "MouseEnter", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.Input.MouseEventHandler MouseLeave { add { global::WinePogue.Phone.Events.Add(this, "MouseLeave", value); } remove { global::WinePogue.Phone.Events.Remove(this, "MouseLeave", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.Input.MouseButtonEventHandler MouseLeftButtonDown { add { global::WinePogue.Phone.Events.Add(this, "MouseLeftButtonDown", value); } remove { global::WinePogue.Phone.Events.Remove(this, "MouseLeftButtonDown", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.Input.MouseButtonEventHandler MouseLeftButtonUp { add { global::WinePogue.Phone.Events.Add(this, "MouseLeftButtonUp", value); } remove { global::WinePogue.Phone.Events.Remove(this, "MouseLeftButtonUp", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.Input.MouseButtonEventHandler MouseRightButtonDown { add { global::WinePogue.Phone.Events.Add(this, "MouseRightButtonDown", value); } remove { global::WinePogue.Phone.Events.Remove(this, "MouseRightButtonDown", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.Input.MouseButtonEventHandler MouseRightButtonUp { add { global::WinePogue.Phone.Events.Add(this, "MouseRightButtonUp", value); } remove { global::WinePogue.Phone.Events.Remove(this, "MouseRightButtonUp", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.Input.MouseWheelEventHandler MouseWheel { add { global::WinePogue.Phone.Events.Add(this, "MouseWheel", value); } remove { global::WinePogue.Phone.Events.Remove(this, "MouseWheel", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.Input.KeyEventHandler KeyUp { add { global::WinePogue.Phone.Events.Add(this, "KeyUp", value); } remove { global::WinePogue.Phone.Events.Remove(this, "KeyUp", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.Input.KeyEventHandler KeyDown { add { global::WinePogue.Phone.Events.Add(this, "KeyDown", value); } remove { global::WinePogue.Phone.Events.Remove(this, "KeyDown", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler GotFocus { add { global::WinePogue.Phone.Events.Add(this, "GotFocus", value); } remove { global::WinePogue.Phone.Events.Remove(this, "GotFocus", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.RoutedEventHandler LostFocus { add { global::WinePogue.Phone.Events.Add(this, "LostFocus", value); } remove { global::WinePogue.Phone.Events.Remove(this, "LostFocus", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.Input.MouseEventHandler LostMouseCapture { add { global::WinePogue.Phone.Events.Add(this, "LostMouseCapture", value); } remove { global::WinePogue.Phone.Events.Remove(this, "LostMouseCapture", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.Input.TextCompositionEventHandler TextInput { add { global::WinePogue.Phone.Events.Add(this, "TextInput", value); } remove { global::WinePogue.Phone.Events.Remove(this, "TextInput", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.Input.TextCompositionEventHandler TextInputStart { add { global::WinePogue.Phone.Events.Add(this, "TextInputStart", value); } remove { global::WinePogue.Phone.Events.Remove(this, "TextInputStart", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.Input.TextCompositionEventHandler TextInputUpdate { add { global::WinePogue.Phone.Events.Add(this, "TextInputUpdate", value); } remove { global::WinePogue.Phone.Events.Remove(this, "TextInputUpdate", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.DragEventHandler DragEnter { add { global::WinePogue.Phone.Events.Add(this, "DragEnter", value); } remove { global::WinePogue.Phone.Events.Remove(this, "DragEnter", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.DragEventHandler DragLeave { add { global::WinePogue.Phone.Events.Add(this, "DragLeave", value); } remove { global::WinePogue.Phone.Events.Remove(this, "DragLeave", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.DragEventHandler DragOver { add { global::WinePogue.Phone.Events.Add(this, "DragOver", value); } remove { global::WinePogue.Phone.Events.Remove(this, "DragOver", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.Windows.DragEventHandler Drop { add { global::WinePogue.Phone.Events.Add(this, "Drop", value); } remove { global::WinePogue.Phone.Events.Remove(this, "Drop", value); } }
 }
 }
 namespace System.Windows {
@@ -6771,18 +6062,18 @@ public sealed partial class VisualStateGroup : global::System.Windows.Dependency
     [global::WinePogue.Phone.Stub] public global::System.Windows.VisualState CurrentState { get { global::WinePogue.Phone.Stub.Missing("VisualStateGroup.CurrentState"); return default; } }
     [global::WinePogue.Phone.Stub] public global::System.Collections.IList States { get { global::WinePogue.Phone.Stub.Missing("VisualStateGroup.States"); return default; } }
     [global::WinePogue.Phone.Stub] public global::System.Collections.IList Transitions { get { global::WinePogue.Phone.Stub.Missing("VisualStateGroup.Transitions"); return default; } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.VisualStateChangedEventArgs> CurrentStateChanged { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.VisualStateChangedEventArgs> CurrentStateChanging { add { } remove { } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.VisualStateChangedEventArgs> CurrentStateChanged { add { global::WinePogue.Phone.Events.Add(this, "CurrentStateChanged", value); } remove { global::WinePogue.Phone.Events.Remove(this, "CurrentStateChanged", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Windows.VisualStateChangedEventArgs> CurrentStateChanging { add { global::WinePogue.Phone.Events.Add(this, "CurrentStateChanging", value); } remove { global::WinePogue.Phone.Events.Remove(this, "CurrentStateChanging", value); } }
     [global::WinePogue.Phone.Stub] public VisualStateGroup() { global::WinePogue.Phone.Stub.Missing("VisualStateGroup..ctor"); }
 }
 }
 namespace System.Windows {
 public partial class VisualStateManager : global::System.Windows.DependencyObject {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CustomVisualStateManagerProperty;
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty CustomVisualStateManagerProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.VisualStateManager), "CustomVisualStateManager", typeof(global::System.Windows.VisualStateManager), true);
     [global::WinePogue.Phone.Stub] public static bool GoToState(global::System.Windows.Controls.Control control, string stateName, bool useTransitions) { global::WinePogue.Phone.Stub.Missing("VisualStateManager.GoToState"); return default; }
     [global::WinePogue.Phone.Stub] protected virtual bool GoToStateCore(global::System.Windows.Controls.Control control, global::System.Windows.FrameworkElement templateRoot, string stateName, global::System.Windows.VisualStateGroup group, global::System.Windows.VisualState state, bool useTransitions) { global::WinePogue.Phone.Stub.Missing("VisualStateManager.GoToStateCore"); return default; }
-    [global::WinePogue.Phone.Stub] public static global::System.Windows.VisualStateManager GetCustomVisualStateManager(global::System.Windows.FrameworkElement obj) { global::WinePogue.Phone.Stub.Missing("VisualStateManager.GetCustomVisualStateManager"); return default; }
-    [global::WinePogue.Phone.Stub] public static void SetCustomVisualStateManager(global::System.Windows.FrameworkElement obj, global::System.Windows.VisualStateManager @value) { global::WinePogue.Phone.Stub.Missing("VisualStateManager.SetCustomVisualStateManager"); }
+    [global::WinePogue.Phone.Stub] public static global::System.Windows.VisualStateManager GetCustomVisualStateManager(global::System.Windows.FrameworkElement obj) { return global::WinePogue.Phone.Properties.As<global::System.Windows.VisualStateManager>(obj.GetValue(CustomVisualStateManagerProperty)); }
+    [global::WinePogue.Phone.Stub] public static void SetCustomVisualStateManager(global::System.Windows.FrameworkElement obj, global::System.Windows.VisualStateManager @value) { obj.SetValue(CustomVisualStateManagerProperty, @value); }
     [global::WinePogue.Phone.Stub] public static global::System.Collections.IList GetVisualStateGroups(global::System.Windows.FrameworkElement obj) { global::WinePogue.Phone.Stub.Missing("VisualStateManager.GetVisualStateGroups"); return default; }
     [global::WinePogue.Phone.Stub] protected void RaiseCurrentStateChanging(global::System.Windows.VisualStateGroup stateGroup, global::System.Windows.VisualState oldState, global::System.Windows.VisualState newState, global::System.Windows.Controls.Control control) { global::WinePogue.Phone.Stub.Missing("VisualStateManager.RaiseCurrentStateChanging"); }
     [global::WinePogue.Phone.Stub] protected void RaiseCurrentStateChanged(global::System.Windows.VisualStateGroup stateGroup, global::System.Windows.VisualState oldState, global::System.Windows.VisualState newState, global::System.Windows.Controls.Control control) { global::WinePogue.Phone.Stub.Missing("VisualStateManager.RaiseCurrentStateChanged"); }
@@ -6808,7 +6099,7 @@ public partial class Window : global::System.Windows.DependencyObject {
     [global::WinePogue.Phone.Stub] public bool TopMost { get { global::WinePogue.Phone.Stub.Missing("Window.TopMost"); return default; } set { global::WinePogue.Phone.Stub.Missing("Window.TopMost"); } }
     [global::WinePogue.Phone.Stub] public bool IsActive { get { global::WinePogue.Phone.Stub.Missing("Window.IsActive"); return default; } }
     [global::WinePogue.Phone.Stub] public global::System.Windows.WindowState WindowState { get { global::WinePogue.Phone.Stub.Missing("Window.WindowState"); return default; } set { global::WinePogue.Phone.Stub.Missing("Window.WindowState"); } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.ComponentModel.ClosingEventArgs> Closing { add { } remove { } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.ComponentModel.ClosingEventArgs> Closing { add { global::WinePogue.Phone.Events.Add(this, "Closing", value); } remove { global::WinePogue.Phone.Events.Remove(this, "Closing", value); } }
     [global::WinePogue.Phone.Stub] public bool Activate() { global::WinePogue.Phone.Stub.Missing("Window.Activate"); return default; }
     [global::WinePogue.Phone.Stub] public void Close() { global::WinePogue.Phone.Stub.Missing("Window.Close"); }
     [global::WinePogue.Phone.Stub] public void DragMove() { global::WinePogue.Phone.Stub.Missing("Window.DragMove"); }
@@ -6831,20 +6122,20 @@ public enum WindowResizeEdge : int {
 }
 namespace System.Windows {
 public sealed partial class WindowSettings : global::System.Windows.DependencyObject {
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty HeightProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty WidthProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TitleProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty WindowStyleProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty LeftProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TopProperty;
-    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty WindowStartupLocationProperty;
-    [global::WinePogue.Phone.Stub] public double Height { get { global::WinePogue.Phone.Stub.Missing("WindowSettings.Height"); return default; } }
-    [global::WinePogue.Phone.Stub] public double Width { get { global::WinePogue.Phone.Stub.Missing("WindowSettings.Width"); return default; } }
-    [global::WinePogue.Phone.Stub] public string Title { get { global::WinePogue.Phone.Stub.Missing("WindowSettings.Title"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.WindowStyle WindowStyle { get { global::WinePogue.Phone.Stub.Missing("WindowSettings.WindowStyle"); return default; } }
-    [global::WinePogue.Phone.Stub] public double Left { get { global::WinePogue.Phone.Stub.Missing("WindowSettings.Left"); return default; } }
-    [global::WinePogue.Phone.Stub] public double Top { get { global::WinePogue.Phone.Stub.Missing("WindowSettings.Top"); return default; } }
-    [global::WinePogue.Phone.Stub] public global::System.Windows.WindowStartupLocation WindowStartupLocation { get { global::WinePogue.Phone.Stub.Missing("WindowSettings.WindowStartupLocation"); return default; } }
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty HeightProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.WindowSettings), "Height", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty WidthProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.WindowSettings), "Width", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TitleProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.WindowSettings), "Title", typeof(string), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty WindowStyleProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.WindowSettings), "WindowStyle", typeof(global::System.Windows.WindowStyle), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty LeftProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.WindowSettings), "Left", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty TopProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.WindowSettings), "Top", typeof(double), false);
+    [global::WinePogue.Phone.Stub] public static readonly global::System.Windows.DependencyProperty WindowStartupLocationProperty = global::WinePogue.Phone.Properties.Register(typeof(global::System.Windows.WindowSettings), "WindowStartupLocation", typeof(global::System.Windows.WindowStartupLocation), false);
+    [global::WinePogue.Phone.Stub] public double Height { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(HeightProperty)); } }
+    [global::WinePogue.Phone.Stub] public double Width { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(WidthProperty)); } }
+    [global::WinePogue.Phone.Stub] public string Title { get { return global::WinePogue.Phone.Properties.As<string>(GetValue(TitleProperty)); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.WindowStyle WindowStyle { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.WindowStyle>(GetValue(WindowStyleProperty)); } }
+    [global::WinePogue.Phone.Stub] public double Left { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(LeftProperty)); } }
+    [global::WinePogue.Phone.Stub] public double Top { get { return global::WinePogue.Phone.Properties.As<double>(GetValue(TopProperty)); } }
+    [global::WinePogue.Phone.Stub] public global::System.Windows.WindowStartupLocation WindowStartupLocation { get { return global::WinePogue.Phone.Properties.As<global::System.Windows.WindowStartupLocation>(GetValue(WindowStartupLocationProperty)); } }
     [global::WinePogue.Phone.Stub] public WindowSettings() { global::WinePogue.Phone.Stub.Missing("WindowSettings..ctor"); }
 }
 }

@@ -19,7 +19,7 @@ public partial class CivicAddress {
 }
 namespace System.Device.Location {
 public sealed partial class CivicAddressResolver : global::System.Device.Location.ICivicAddressResolver {
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Device.Location.ResolveAddressCompletedEventArgs> ResolveAddressCompleted { add { } remove { } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Device.Location.ResolveAddressCompletedEventArgs> ResolveAddressCompleted { add { global::WinePogue.Phone.Events.Add(this, "ResolveAddressCompleted", value); } remove { global::WinePogue.Phone.Events.Remove(this, "ResolveAddressCompleted", value); } }
     [global::WinePogue.Phone.Stub] public CivicAddressResolver() { global::WinePogue.Phone.Stub.Missing("CivicAddressResolver..ctor"); }
     [global::WinePogue.Phone.Stub] public global::System.Device.Location.CivicAddress ResolveAddress(global::System.Device.Location.GeoCoordinate coordinate) { global::WinePogue.Phone.Stub.Missing("CivicAddressResolver.ResolveAddress"); return default; }
     [global::WinePogue.Phone.Stub] public void ResolveAddressAsync(global::System.Device.Location.GeoCoordinate coordinate) { global::WinePogue.Phone.Stub.Missing("CivicAddressResolver.ResolveAddressAsync"); }
@@ -56,8 +56,8 @@ public partial class GeoCoordinateWatcher : global::System.IDisposable, global::
     [global::WinePogue.Phone.Stub] public global::System.Device.Location.GeoPosition<global::System.Device.Location.GeoCoordinate> Position { get { global::WinePogue.Phone.Stub.Missing("GeoCoordinateWatcher.Position"); return default; } }
     [global::WinePogue.Phone.Stub] public global::System.Device.Location.GeoPositionStatus Status { get { global::WinePogue.Phone.Stub.Missing("GeoCoordinateWatcher.Status"); return default; } }
     [global::WinePogue.Phone.Stub] public global::System.Device.Location.GeoPositionPermission Permission { get { global::WinePogue.Phone.Stub.Missing("GeoCoordinateWatcher.Permission"); return default; } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Device.Location.GeoPositionChangedEventArgs<global::System.Device.Location.GeoCoordinate>> PositionChanged { add { } remove { } }
-    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Device.Location.GeoPositionStatusChangedEventArgs> StatusChanged { add { } remove { } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Device.Location.GeoPositionChangedEventArgs<global::System.Device.Location.GeoCoordinate>> PositionChanged { add { global::WinePogue.Phone.Events.Add(this, "PositionChanged", value); } remove { global::WinePogue.Phone.Events.Remove(this, "PositionChanged", value); } }
+    [global::WinePogue.Phone.Stub] public event global::System.EventHandler<global::System.Device.Location.GeoPositionStatusChangedEventArgs> StatusChanged { add { global::WinePogue.Phone.Events.Add(this, "StatusChanged", value); } remove { global::WinePogue.Phone.Events.Remove(this, "StatusChanged", value); } }
     [global::WinePogue.Phone.Stub] event global::System.ComponentModel.PropertyChangedEventHandler global::System.ComponentModel.INotifyPropertyChanged.PropertyChanged { add { } remove { } }
     [global::WinePogue.Phone.Stub] public GeoCoordinateWatcher() { global::WinePogue.Phone.Stub.Missing("GeoCoordinateWatcher..ctor"); }
     [global::WinePogue.Phone.Stub] public GeoCoordinateWatcher(global::System.Device.Location.GeoPositionAccuracy desiredAccuracy) { global::WinePogue.Phone.Stub.Missing("GeoCoordinateWatcher..ctor"); }
