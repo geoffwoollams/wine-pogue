@@ -84,9 +84,9 @@ ARM games fail about one start in five; start them again.
 | ⚠️ | Angry Birds Space, Angry Birds Star Wars II | Menus and levels load; shooting not tested yet |
 | ⚠️ | Halo: Spartan Strike | Playable with a touch screen; a mouse only reaches the menus |
 | ⚠️ | Cut the Rope: Experiments | The first level loads; not played through yet |
-| ⚠️ | Mini Motor Racing | A race loads; about one start in two stays on "Loading" |
+| ⚠️ | Mini Motor Racing | A quick race runs; steering not tested yet |
 | ✅ | Hitman GO | Playable (tested: the first level); drag Agent 47 along the lines with the mouse |
-| ⚠️ | Bad Piggies | Reaches its title; offline it stays on a spinner there |
+| ⚠️ | Bad Piggies | Menus and level select; crashes when a contraption breaks apart |
 | ⚠️ | Asphalt 5 | A race drives; tilt steering not tested yet |
 | ⚠️ | Assassin's Creed, Descent, Earthworm Jim | The first level plays; not tested further |
 | ⚠️ | MONOPOLY | A game starts; not played through yet |
