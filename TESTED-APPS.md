@@ -35,7 +35,7 @@ The apps and games tested with wine-pogue, by package type. Back to the [README]
 | | App | Status |
 |---|---|---|
 | ✅ | Minecraft for Windows, GDK builds (`Microsoft.MinecraftUWP`) | Playable, signed in as your offline Xbox user (Marketplace and Realms don't work). Tested: 1.21.120.4 (the first GDK build), 1.21.124.2, 1.21.132.1, 1.26.33.1, 1.26.70.3 |
-| ✅ | Minecraft Preview, GDK builds (`Microsoft.MinecraftWindowsBeta`) | Playable, as Minecraft. Tested: 1.27.22.0 |
+| ✅ | Minecraft Preview, GDK builds (`Microsoft.MinecraftWindowsBeta`) | Playable. Tested: 1.27.22.0 |
 
 **Adding a GDK game.** Add the game folder (or zip) of a copy installed on Windows; the store's `.msixvc` downloads are encrypted. Get the version you want with [bedrock-downloader](https://github.com/geoffwoollams/bedrock-downloader), install it on Windows (`Add-AppxPackage -Path <file>.msixvc` in PowerShell; Minecraft needs no Microsoft account), disconnect the network and start it once, so it isn't updated. Windows keeps the files encrypted on the drive, so copy them out with Bedrock Downloader's [`gdk-export.ps1`](https://github.com/geoffwoollams/bedrock-downloader/blob/main/scripts/gdk-export.ps1) in PowerShell on that PC: `powershell -ExecutionPolicy Bypass -File gdk-export.ps1 -Zip` writes `C:\GDK-Export\Microsoft.MinecraftUWP_<version>.zip` (`-List` shows the GDK games installed, `-PackageName` picks another). Only one version can be installed at a time: export it before installing the next.
 
