@@ -1,0 +1,193 @@
+Subject: sdlmain: drop Steam's desktop-layout keys and clicks for a controller
+
+On a desktop (the Steam Deck's, or a PC's controller with Steam Input), Steam's desktop controller layouts type keys
+and click the mouse for the controller: the D-pad and left stick the arrows, A Enter, B Escape (Deck) or Space, Menu
+Escape, View Tab, the bumpers Ctrl and Alt, the triggers right and left clicks. DOSBox-X reads them from its window as
+it reads the keyboard, on top of wine-pogue's mapper bindings of the same controller to keys, so DOS games got each
+move twice, B as both Alt and Escape, and the triggers as Page Up/Down and a click. While Steam's virtual controller
+is there, such a key or click is dropped when the controller input behind it is seen (SDL's game controller state: a
+press or release in the last 150 ms, or one held; a trigger from its first touch). Steam's key can come before SDL
+shows the press, so an arrow, Enter, Escape, Tab or Space with the controller untouched waits up to 100 ms and goes on
+unless the controller changes meanwhile; modifiers and page keys never wait. Without Steam Input nothing changes;
+POGUE_STEAM_FILTER=0 turns it off.
+
+--- a/src/gui/sdlmain.cpp
++++ b/src/gui/sdlmain.cpp
+@@ -5945,6 +5945,167 @@
+ #endif
+ 
+ 
++#if defined(C_SDL2) && defined(LINUX)
++/* wine-pogue: Steam's desktop controller layouts (the Steam Deck's desktop, or a PC's controller with Steam Input)
++ * type keys and click the mouse for the controller (the D-pad and left stick the arrows, A Enter, B Escape or Space,
++ * Y Space or Page Down, X Page Up, Menu Escape, View Tab, the bumpers Ctrl and Alt, R3 Shift or a left click, the
++ * triggers right and left clicks), which came on top of wine-pogue's mapper bindings of the same controller.  While
++ * Steam's virtual controller is there, those keys and clicks are dropped when the controller input behind them is
++ * seen: a press or release in the last 150 ms, or one held.  Steam's key can come before SDL shows the press, so an
++ * arrow, Enter, Escape, Tab or Space with the controller untouched waits up to 100 ms and goes on unless the
++ * controller changes meanwhile; modifiers and page keys never wait (a keyboard's Ctrl must come before its key).  The
++ * trackpads and back grips, which the game never sees, pass.  POGUE_STEAM_FILTER=0 turns it off. */
++#define POGUE_ECHO_TIME 150
++#define POGUE_ECHO_WAIT 100
++#define POGUE_TRIGGER_TOUCH 2000
++#define POGUE_RESENT 0xA5
++static SDL_GameController *pogue_pads[8];
++static bool pogue_on, pogue_steam;
++static uint32_t pogue_scanned, pogue_seen, pogue_changed, pogue_trigger_changed[2];
++static bool pogue_trigger_seen[2], pogue_click_dropped[2], pogue_key_down[SDL_NUM_SCANCODES];
++static SDL_Event pogue_waiting[32];
++static unsigned int pogue_waiting_count;
++
++static bool pogue_find_steam_pad(void) {
++    char line[512];
++    bool found = false;
++    FILE *f = fopen("/proc/bus/input/devices", "r");
++    if (!f) return false;
++    while (!found && fgets(line, sizeof(line), f)) found = strstr(line, "Vendor=28de Product=11ff") != NULL;
++    fclose(f);
++    return found;
++}
++
++/* every controller's inputs pressed, a bit for each button, the left stick's directions past half way, and the
++ * triggers (bits 24 and 25) from their first touch */
++static uint32_t pogue_pressed(void) {
++    uint32_t mask = 0;
++    for (auto pad : pogue_pads) {
++        if (!pad) continue;
++        for (int b = 0; b < SDL_CONTROLLER_BUTTON_MISC1; b++)
++            if (SDL_GameControllerGetButton(pad, (SDL_GameControllerButton)b)) mask |= 1u << b;
++        int lx = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTX), ly = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTY);
++        if (lx < -16384) mask |= 1u << 20;
++        if (lx > 16384) mask |= 1u << 21;
++        if (ly < -16384) mask |= 1u << 22;
++        if (ly > 16384) mask |= 1u << 23;
++        if (SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERLEFT) > POGUE_TRIGGER_TOUCH) mask |= 1u << 24;
++        if (SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > POGUE_TRIGGER_TOUCH) mask |= 1u << 25;
++    }
++    return mask;
++}
++
++static bool pogue_layout_key(SDL_Scancode sc, bool *wait) {
++    switch (sc) {
++    case SDL_SCANCODE_LEFT: case SDL_SCANCODE_RIGHT: case SDL_SCANCODE_UP: case SDL_SCANCODE_DOWN:
++    case SDL_SCANCODE_RETURN: case SDL_SCANCODE_ESCAPE: case SDL_SCANCODE_TAB: case SDL_SCANCODE_SPACE:
++        *wait = true; return true;
++    case SDL_SCANCODE_PAGEUP: case SDL_SCANCODE_PAGEDOWN:
++    case SDL_SCANCODE_LCTRL: case SDL_SCANCODE_LALT: case SDL_SCANCODE_LSHIFT:
++        *wait = false; return true;
++    default:
++        return false;
++    }
++}
++
++/* before the events are read: the controllers' state, and the waiting keys dropped or sent on */
++static void POGUE_SteamPoll(void) {
++    uint32_t now = SDL_GetTicks();
++    if (!pogue_scanned || now - pogue_scanned >= 2000) {
++        const char *off = getenv("POGUE_STEAM_FILTER");
++        pogue_scanned = now | 1;
++        pogue_on = !(off && off[0] == '0') && (pogue_steam = pogue_find_steam_pad());
++        if (pogue_on) {
++            if (!SDL_WasInit(SDL_INIT_GAMECONTROLLER) && SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) == 0)
++                SDL_GameControllerEventState(SDL_IGNORE);   /* read here only: no events of its own */
++            for (auto &pad : pogue_pads)
++                if (pad && !SDL_GameControllerGetAttached(pad)) { SDL_GameControllerClose(pad); pad = NULL; }
++            for (int i = 0; i < SDL_NumJoysticks(); i++) {
++                if (!SDL_IsGameController(i)) continue;
++                SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(i);
++                bool open = false;
++                for (auto pad : pogue_pads)
++                    if (pad && SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pad)) == id) open = true;
++                for (auto &pad : pogue_pads)
++                    if (!open && !pad) { pad = SDL_GameControllerOpen(i); open = true; }
++            }
++        }
++    }
++    if (!pogue_on) {
++        for (unsigned int i = 0; i < pogue_waiting_count; i++) {
++            pogue_waiting[i].key.padding2 = POGUE_RESENT;
++            SDL_PushEvent(&pogue_waiting[i]);
++        }
++        pogue_waiting_count = 0;
++        return;
++    }
++    SDL_GameControllerUpdate();
++    uint32_t mask = pogue_pressed();
++    if (mask != pogue_seen) pogue_changed = now;
++    pogue_seen = mask;
++    for (int t = 0; t < 2; t++) {
++        bool touched = !!(mask & (1u << (24 + t)));
++        if (touched != pogue_trigger_seen[t]) pogue_trigger_changed[t] = now;
++        pogue_trigger_seen[t] = touched;
++    }
++    unsigned int kept = 0;
++    for (unsigned int i = 0; i < pogue_waiting_count; i++) {
++        SDL_Event *e = &pogue_waiting[i];
++        bool release = e->type == SDL_KEYUP && pogue_key_down[e->key.keysym.scancode];
++        if (!release && (int32_t)(pogue_changed - e->key.timestamp) >= 0) continue;   /* Steam's: dropped */
++        if (!kept && now - e->key.timestamp >= POGUE_ECHO_WAIT) {
++            pogue_key_down[e->key.keysym.scancode] = e->type == SDL_KEYDOWN;
++            e->key.padding2 = POGUE_RESENT;
++            SDL_PushEvent(e);
++        }
++        else pogue_waiting[kept++] = *e;
++    }
++    pogue_waiting_count = kept;
++}
++
++/* whether the event is Steam's for the controller (dropped) or waits to be told apart (kept for later) */
++static bool POGUE_SteamFilter(SDL_Event *e) {
++    if (!pogue_on) return false;
++    uint32_t now = SDL_GetTicks();
++    if (e->type == SDL_KEYDOWN || e->type == SDL_KEYUP) {
++        SDL_Scancode sc = e->key.keysym.scancode;
++        bool up = e->type == SDL_KEYUP, wait = false;
++        if (e->key.padding2 == POGUE_RESENT) { e->key.padding2 = 0; return false; }
++        bool layout = pogue_layout_key(sc, &wait);
++        if (!pogue_waiting_count && (!layout || (up && pogue_key_down[sc]))) { pogue_key_down[sc] = !up; return false; }
++        if (layout && !(up && pogue_key_down[sc])) {
++            SDL_GameControllerUpdate();
++            if (pogue_pressed() || pogue_seen || now - pogue_changed < POGUE_ECHO_TIME) return true;
++            if (!wait && !pogue_waiting_count) { pogue_key_down[sc] = !up; return false; }
++        }
++        if (pogue_waiting_count == sizeof(pogue_waiting) / sizeof(pogue_waiting[0])) return false;
++        pogue_waiting[pogue_waiting_count] = *e;
++        pogue_waiting[pogue_waiting_count++].key.timestamp = now;
++        return true;
++    }
++    if (e->type == SDL_MOUSEBUTTONDOWN || e->type == SDL_MOUSEBUTTONUP) {
++        int t = e->button.button == SDL_BUTTON_RIGHT ? 0 : e->button.button == SDL_BUTTON_LEFT ? 1 : -1;
++        if (t < 0 || e->button.which == SDL_TOUCH_MOUSEID) return false;
++        if (e->type == SDL_MOUSEBUTTONUP) {
++            if (!pogue_click_dropped[t]) return false;
++            pogue_click_dropped[t] = false;
++            return true;
++        }
++        SDL_GameControllerUpdate();
++        uint32_t live = pogue_pressed();
++        bool from_pad = (live & (1u << (24 + t))) || pogue_trigger_seen[t] || now - pogue_trigger_changed[t] < POGUE_ECHO_TIME ||
++                        (t == 1 && ((live | pogue_seen) & (1u << SDL_CONTROLLER_BUTTON_RIGHTSTICK)));
++        if (!from_pad) return false;
++        pogue_click_dropped[t] = true;
++        return true;
++    }
++    return false;
++}
++#else
++static void POGUE_SteamPoll(void) {}
++static bool POGUE_SteamFilter(SDL_Event *) { return false; }
++#endif
++
+ void GFX_Events() {
+     CheckMapperKeyboardLayout();
+ #if defined(C_SDL2) /* SDL 2.x---------------------------------- */
+@@ -5999,7 +6160,9 @@
+     emscripten_sleep(0);
+ #endif
+ 
++    POGUE_SteamPoll();
+     while (SDL_PollEvent(&event)) {
++        if (POGUE_SteamFilter(&event)) continue;
+ #if defined(C_SDL2)
+         /* SDL2 hack: There seems to be a problem where calling the SetWindowSize function,
+            even for the same size, still causes a resize event, and sometimes for no apparent
