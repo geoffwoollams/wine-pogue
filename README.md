@@ -279,6 +279,7 @@ Where the major parts of wine-pogue that aren't our own come from:
 - **[Wine Gecko](https://gitlab.winehq.org/wine/wine/-/wikis/Gecko)**, **[QuickJS](https://bellard.org/quickjs/)**, Babel and core-js: web views and the conversion of modern scripts for them.
 - **[FluidSynth](https://www.fluidsynth.org)** (in Wine) and the **GeneralUser GS** SoundFont: MIDI music.
 - **[OpenH264](https://www.openh264.org)** (Cisco): software video recording.
+- **[SteamGridDB](https://www.steamgriddb.com)** and its contributors: the icons, covers and banners of Pogue's list of known games.
 
 Their licences are listed below and their notices are in [`licences/`](licences/).
 
