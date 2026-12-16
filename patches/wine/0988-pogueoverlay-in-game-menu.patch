@@ -1,0 +1,990 @@
+Subject: pogueoverlay, winex11: an in-game menu over every game, opened with Shift+Esc
+
+A translucent full-screen menu (Resume, Quit Game) over the game in front, of any kind: Windows programs, Store and
+phone apps, Windows 3.x and DOS games. Its background is a shaded tint over the game, darker along a diagonal, with a
+slanted panel on the left; above the menu is wine-pogue's name, or the picture WINE_OVERLAY_LOGO names (a launcher's
+logo, or the game's), and the game's name (WINE_OVERLAY_TITLE). WINE_OVERLAY_ACCENT gives the accent colour.
+
+It runs as a program of its own, one in a prefix, as a system process: started by winepad.dll (in every program
+outside the Windows folder) and by winevdm, it ends with the last program and never keeps the wineserver up. Being
+another process, it can freeze the game behind the menu (every thread suspended: its picture stays, its sound runs
+dry) without ever waiting on a lock a frozen thread holds; the game first loses the focus, so it lets the pointer go
+and may pause or mute itself. WINE_OVERLAY_PAUSE=0 leaves it running; WINE_OVERLAY=0 leaves the menu out.
+
+Its window is layered with per-pixel alpha, which the desktop's compositor and gamescope blend over the game. While
+the menu is open, its low-level hooks, put first again, take every key and mouse event and work the menu, so input
+never waits on the frozen game's own hooks; a controller works it through XInput (D-pad or stick, A, B or Start).
+Quit Game closes the game as its title bar's close button does, and ends it if it is still there after 10 seconds.
+
+gamescope (Steam Deck game mode) shows only the game it has in front, and gives it the keyboard: a window of another
+program never shows, and the keys would go to the frozen game. A window with the __wine_x11_compositor_overlay
+property is marked as an overlay that takes the input while shown (STEAM_OVERLAY, STEAM_INPUT_FOCUS, as Steam's own
+menu), which gamescope blends over the game with its transparency; other compositors don't read these. It is hidden
+by its opacity before it is unmapped, as gamescope keeps drawing an unmapped overlay's last picture.
+diff --git a/configure b/configure
+--- a/configure
++++ b/configure
+@@ -1854,6 +1854,7 @@
+ enable_oleview
+ enable_ping
+ enable_plugplay
++enable_pogueoverlay
+ enable_pnputil
+ enable_powershell
+ enable_presentationfontcache
+@@ -23290,6 +23291,7 @@
+ wine_fn_config_makefile programs/oleview enable_oleview
+ wine_fn_config_makefile programs/ping enable_ping
+ wine_fn_config_makefile programs/plugplay enable_plugplay
++wine_fn_config_makefile programs/pogueoverlay enable_pogueoverlay
+ wine_fn_config_makefile programs/pnputil enable_pnputil
+ wine_fn_config_makefile programs/powershell enable_powershell
+ wine_fn_config_makefile programs/presentationfontcache enable_presentationfontcache
+diff --git a/configure.ac b/configure.ac
+--- a/configure.ac
++++ b/configure.ac
+@@ -3592,6 +3592,7 @@
+ WINE_CONFIG_MAKEFILE(programs/oleview)
+ WINE_CONFIG_MAKEFILE(programs/ping)
+ WINE_CONFIG_MAKEFILE(programs/plugplay)
++WINE_CONFIG_MAKEFILE(programs/pogueoverlay)
+ WINE_CONFIG_MAKEFILE(programs/pnputil)
+ WINE_CONFIG_MAKEFILE(programs/powershell)
+ WINE_CONFIG_MAKEFILE(programs/presentationfontcache)
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -1657,6 +1657,30 @@
+  *
+  * Set all the window manager hints for a window.
+  */
++/* a window the compositor draws above the game, with its own transparency, and gives the keyboard and pointer to
++ * while it is shown (pogueoverlay's in-game menu): gamescope keeps the game in front of every window of another
++ * program, and gives it the input, unless the window is an overlay (Steam's own menu is one); other compositors
++ * don't read these */
++static const WCHAR compositor_overlay_prop[] =
++    {'_','_','w','i','n','e','_','x','1','1','_','c','o','m','p','o','s','i','t','o','r','_','o','v','e','r','l','a','y',0};
++
++static void set_compositor_overlay( struct x11drv_win_data *data, BOOL shown )
++{
++    static Atom overlay_atom, input_focus_atom;
++    long value = 1;
++
++    if (data->hwnd == NtUserGetDesktopWindow() || !NtUserGetProp( data->hwnd, compositor_overlay_prop )) return;
++    if (!overlay_atom) overlay_atom = XInternAtom( data->display, "STEAM_OVERLAY", False );
++    if (!input_focus_atom) input_focus_atom = XInternAtom( data->display, "STEAM_INPUT_FOCUS", False );
++    XChangeProperty( data->display, data->whole_window, overlay_atom, XA_CARDINAL, 32, PropModeReplace,
++                     (unsigned char *)&value, 1 );
++    /* gamescope gives an overlay asking for the input the keyboard even while it is unmapped: only while shown */
++    if (shown)
++        XChangeProperty( data->display, data->whole_window, input_focus_atom, XA_CARDINAL, 32, PropModeReplace,
++                         (unsigned char *)&value, 1 );
++    else XDeleteProperty( data->display, data->whole_window, input_focus_atom );
++}
++
+ static void set_wm_hints( struct x11drv_win_data *data )
+ {
+     DWORD style, ex_style;
+@@ -1676,6 +1700,7 @@
+     set_size_hints( data, style );
+     set_mwm_hints( data, style, ex_style );
+     set_style_hints( data, style, ex_style );
++    set_compositor_overlay( data, TRUE );
+ }
+ 
+ 
+@@ -2153,6 +2178,7 @@
+         break;
+     case MAKELONG(NormalState, WithdrawnState):
+     case MAKELONG(IconicState, WithdrawnState):
++        set_compositor_overlay( data, FALSE );
+         if (data->embedded) set_xembed_flags( data, 0 );
+         else if (!data->managed) XUnmapWindow( data->display, data->whole_window );
+         else XWithdrawWindow( data->display, data->whole_window, data->vis.screen );
+diff --git a/programs/pogueoverlay/main.c b/programs/pogueoverlay/main.c
+new file mode 100644
+--- /dev/null
++++ b/programs/pogueoverlay/main.c
+@@ -0,0 +1,831 @@
++/*
++ * The in-game menu: a translucent full-screen menu (Resume, Quit Game) over whatever game is in front, opened with
++ * Shift+Esc, for every kind of program wine-pogue runs
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* One of these runs in a prefix while games do (winepad.dll, in every game, starts it), as a system process: it
++ * never keeps the prefix's wineserver alive and ends with the last program.  It is a process of its own so that it
++ * can freeze the game behind the menu (every thread suspended) without ever waiting on a lock a frozen thread holds.
++ *
++ * Its window is a layered one with per-pixel alpha (as winevdm's controller cursor), which the desktop's compositor
++ * and gamescope both blend over the game.  While the menu is open, its low-level hooks are the newest, take every key
++ * and mouse event and work the menu themselves: the frozen game's own hooks (winepad's) are never called, so input
++ * never waits on them.  The controller works the menu through XInput, which doesn't depend on the focus.
++ *
++ * WINE_OVERLAY=0 (in the game's environment) leaves it out; WINE_OVERLAY_LOGO is a picture (PNG, JPEG, ICO ...) for
++ * the top of the menu instead of wine-pogue's name; WINE_OVERLAY_TITLE the line under it (default: the game window's
++ * title); WINE_OVERLAY_ACCENT the accent colour (#rrggbb); WINE_OVERLAY_PAUSE=0 doesn't freeze the game. */
++
++#define COBJMACROS
++#include <stdarg.h>
++#include <stdlib.h>
++#include <math.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++#include "wingdi.h"
++#include "winuser.h"
++#include "tlhelp32.h"
++#include "objbase.h"
++#include "wincodec.h"
++#include "xinput.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(pogueoverlay);
++
++#define WM_OVERLAY_TOGGLE (WM_APP + 1)
++#define WM_OVERLAY_KEY    (WM_APP + 2)
++#define WM_OVERLAY_MOUSE  (WM_APP + 3)
++#define TIMER_PAD   1
++#define TIMER_FADE  2
++#define TIMER_QUIT  3
++#define TIMER_FREEZE 4
++
++enum item { ITEM_RESUME, ITEM_QUIT, ITEM_COUNT };
++static const WCHAR *item_names[ITEM_COUNT] = { L"Resume", L"Quit Game" };
++
++static HWND overlay_hwnd;
++static HHOOK key_hook, mouse_hook;
++static BOOL menu_open;
++static int selected;
++static int fade_step;
++#define FADE_STEPS 6
++
++/* the game behind the menu */
++static HWND target_hwnd;
++static DWORD target_pid;
++static HANDLE target_process;   /* kept after Quit, to end it if it hasn't closed in time */
++static HANDLE *frozen_threads;
++static unsigned int frozen_count, frozen_size;
++static BOOL target_frozen;
++
++/* the picture: the background made once per size, the frame it and the menu are drawn into */
++static int screen_x, screen_y, width, height;
++static float scale;
++static DWORD *background;
++static HDC frame_dc, mask_dc;
++static HBITMAP frame_bitmap, mask_bitmap;
++static DWORD *frame_bits, *mask_bits;
++static DWORD accent = 0x4aa3ff;
++static DWORD *logo_bits;
++static int logo_cx, logo_cy;
++static WCHAR font_face[LF_FACESIZE] = L"Tahoma";
++static WCHAR title[256];
++
++/* pointer on the menu (screen coordinates), -1: none */
++static int hover_item = -1;
++
++/* the controller, read while the menu is open */
++static DWORD (WINAPI *pXInputGetState)( DWORD, XINPUT_STATE * );
++static WORD pad_last;
++static DWORD pad_repeat_at;
++
++static BOOL get_env_bool( const WCHAR *name, BOOL def )
++{
++    WCHAR value[8];
++
++    if (!GetEnvironmentVariableW( name, value, ARRAY_SIZE(value) )) return def;
++    return wcscmp( value, L"0" ) != 0;
++}
++
++/* premultiplied ARGB a over b */
++static DWORD over( DWORD a, DWORD b )
++{
++    DWORD inv = 255 - (a >> 24), res = 0;
++    int shift;
++
++    for (shift = 0; shift < 32; shift += 8)
++    {
++        DWORD c = ((a >> shift) & 0xff) + (((b >> shift) & 0xff) * inv + 127) / 255;
++        res |= min( c, 255 ) << shift;
++    }
++    return res;
++}
++
++static DWORD premul( DWORD rgb, float alpha )
++{
++    DWORD a = (DWORD)(alpha * 255.0f + 0.5f);
++    DWORD r = ((rgb >> 16) & 0xff) * a / 255, g = ((rgb >> 8) & 0xff) * a / 255, b = (rgb & 0xff) * a / 255;
++    return (a << 24) | (r << 16) | (g << 8) | b;
++}
++
++static float clampf( float v, float lo, float hi )
++{
++    return v < lo ? lo : v > hi ? hi : v;
++}
++
++/* x of the panel's slanted right edge on line y */
++static float panel_edge( int y )
++{
++    return width * 0.44f - width * 0.10f * y / height;
++}
++
++/* the shaded, angled background: a tint over the game, darker towards the menu along a diagonal; a slanted panel on
++ * the left with faint diagonal stripes; an accent line along its edge and a fainter one beside it */
++static void make_background(void)
++{
++    const float stripe_slope = 0.364f;  /* tan(20 degrees) */
++    int x, y;
++
++    free( background );
++    background = malloc( width * height * sizeof(DWORD) );
++    for (y = 0; y < height; y++)
++    {
++        float edge = panel_edge( y ), wide = width * 0.01f, gap = width * 0.03f, thin = width * 0.005f;
++
++        for (x = 0; x < width; x++)
++        {
++            float diag = clampf( (x / (float)width + 0.35f * y / height) / 1.35f, 0.0f, 1.0f );
++            DWORD pixel = premul( 0x05070c, 0.82f - 0.37f * diag );
++            float inside = clampf( edge - x + 0.5f, 0.0f, 1.0f );
++            float line = clampf( x - edge + 0.5f, 0.0f, 1.0f ) * clampf( edge + wide - x + 0.5f, 0.0f, 1.0f );
++            float line2 = clampf( x - (edge + gap) + 0.5f, 0.0f, 1.0f ) * clampf( edge + gap + thin - x + 0.5f, 0.0f, 1.0f );
++
++            if (inside > 0)
++            {
++                float stripe = fmodf( x + y * stripe_slope, 22.0f * scale ) < 2.0f * scale ? 0.035f : 0.0f;
++                pixel = over( premul( 0x0d1220, (0.92f - 0.14f * diag) * inside ), pixel );
++                if (stripe) pixel = over( premul( 0xffffff, stripe * inside ), pixel );
++            }
++            if (line > 0) pixel = over( premul( accent, 0.7f * line ), pixel );
++            if (line2 > 0) pixel = over( premul( accent, 0.18f * line2 ), pixel );
++            background[y * width + x] = pixel;
++        }
++    }
++}
++
++static HFONT make_font( float size, int weight )
++{
++    return CreateFontW( -(int)(size * scale + 0.5f), 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
++                        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, font_face );
++}
++
++/* text in a colour and opacity: drawn white on black into the mask, whose grey is then the text's coverage */
++static void draw_text( const WCHAR *text, RECT *rect, HFONT font, DWORD rgb, float alpha, UINT format )
++{
++    int x, y;
++    RECT r = *rect;
++    HGDIOBJ old;
++
++    IntersectRect( &r, &r, &(RECT){ 0, 0, width, height } );
++    for (y = r.top; y < r.bottom; y++) memset( mask_bits + y * width + r.left, 0, (r.right - r.left) * 4 );
++    old = SelectObject( mask_dc, font );
++    SetTextColor( mask_dc, RGB( 255, 255, 255 ) );
++    SetBkMode( mask_dc, TRANSPARENT );
++    DrawTextW( mask_dc, text, -1, rect, format | DT_NOPREFIX );
++    SelectObject( mask_dc, old );
++    GdiFlush();
++    for (y = r.top; y < r.bottom; y++)
++        for (x = r.left; x < r.right; x++)
++        {
++            DWORD m = mask_bits[y * width + x], cover = max( max( m & 0xff, (m >> 8) & 0xff ), (m >> 16) & 0xff );
++
++            if (cover) frame_bits[y * width + x] = over( premul( rgb, alpha * cover / 255.0f ), frame_bits[y * width + x] );
++        }
++}
++
++static void fill_rect_gradient( int left, int top, int right, int bottom, DWORD rgb, float alpha_left, float alpha_right )
++{
++    int x, y;
++
++    for (y = max( top, 0 ); y < min( bottom, height ); y++)
++        for (x = max( left, 0 ); x < min( right, width ); x++)
++        {
++            float t = (x - left) / (float)max( right - left - 1, 1 );
++            frame_bits[y * width + x] = over( premul( rgb, alpha_left + (alpha_right - alpha_left) * t ), frame_bits[y * width + x] );
++        }
++}
++
++/* the menu's items, in screen coordinates of the frame */
++static void item_rect( int i, RECT *rect )
++{
++    rect->left = (int)(60 * scale);
++    rect->right = (int)(440 * scale);
++    rect->top = (int)((300 + 64 * i) * scale);
++    rect->bottom = rect->top + (int)(54 * scale);
++}
++
++static void draw_logo(void)
++{
++    int box_x = (int)(80 * scale), box_y = (int)(110 * scale), box_w = (int)(300 * scale), box_h = (int)(110 * scale);
++
++    if (logo_bits)
++    {
++        int x, y, ox = box_x, oy = box_y + (box_h - logo_cy) / 2;
++
++        for (y = 0; y < logo_cy; y++)
++            for (x = 0; x < logo_cx; x++)
++            {
++                int fx = ox + x, fy = oy + y;
++                if (fx >= 0 && fy >= 0 && fx < width && fy < height)
++                    frame_bits[fy * width + fx] = over( logo_bits[y * logo_cx + x], frame_bits[fy * width + fx] );
++            }
++    }
++    else
++    {
++        HFONT font = make_font( 60, FW_BOLD ), small_font = make_font( 16, FW_NORMAL );
++        RECT rect = { box_x, box_y, box_x + box_w * 2, box_y + (int)(80 * scale) };
++
++        draw_text( L"wine-pogue", &rect, font, 0xffffff, 1.0f, DT_LEFT | DT_BOTTOM | DT_SINGLELINE );
++        rect.top = rect.bottom + (int)(4 * scale);
++        rect.bottom = rect.top + (int)(26 * scale);
++        draw_text( L"Run Windows software from every era", &rect, small_font, accent, 0.9f, DT_LEFT | DT_TOP | DT_SINGLELINE );
++        DeleteObject( font );
++        DeleteObject( small_font );
++    }
++}
++
++static void draw_frame(void)
++{
++    HFONT item_font = make_font( 28, FW_NORMAL ), item_bold = make_font( 28, FW_SEMIBOLD ), small_font = make_font( 18, FW_NORMAL );
++    HFONT hint_font = make_font( 15, FW_NORMAL );
++    WCHAR line[300];
++    RECT rect;
++    int i;
++
++    memcpy( frame_bits, background, width * height * 4 );
++    draw_logo();
++
++    swprintf( line, ARRAY_SIZE(line), L"%s%s%s", title, title[0] ? L"  \x00b7  " : L"",
++              target_frozen ? L"Paused" : L"Still running" );
++    SetRect( &rect, (int)(80 * scale), (int)(240 * scale), (int)(width * 0.40f), (int)(272 * scale) );
++    draw_text( line, &rect, small_font, 0xffffff, 0.65f, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS );
++
++    for (i = 0; i < ITEM_COUNT; i++)
++    {
++        item_rect( i, &rect );
++        if (i == selected)
++        {
++            fill_rect_gradient( rect.left, rect.top, rect.right, rect.bottom, accent, 0.55f, 0.0f );
++            fill_rect_gradient( rect.left, rect.top, rect.left + max( (int)(5 * scale), 2 ), rect.bottom, accent, 1.0f, 1.0f );
++        }
++        else if (i == hover_item)
++            fill_rect_gradient( rect.left, rect.top, rect.right, rect.bottom, 0xffffff, 0.10f, 0.0f );
++        rect.left += (int)(24 * scale);
++        draw_text( item_names[i], &rect, i == selected ? item_bold : item_font, 0xffffff, i == selected ? 1.0f : 0.85f,
++                   DT_LEFT | DT_VCENTER | DT_SINGLELINE );
++    }
++
++    SetRect( &rect, (int)(60 * scale), height - (int)(56 * scale), (int)(width * 0.40f), height - (int)(28 * scale) );
++    draw_text( L"A  Select     B  Resume     \x2191\x2193  Move     Esc  Resume", &rect, hint_font, 0xffffff, 0.55f,
++               DT_LEFT | DT_VCENTER | DT_SINGLELINE );
++
++    DeleteObject( item_font );
++    DeleteObject( item_bold );
++    DeleteObject( small_font );
++    DeleteObject( hint_font );
++}
++
++static void show_frame( BYTE opacity )
++{
++    BLENDFUNCTION blend = { AC_SRC_OVER, 0, opacity, AC_SRC_ALPHA };
++    POINT pos = { screen_x, screen_y }, origin = { 0, 0 };
++    SIZE size = { width, height };
++
++    GdiFlush();
++    if (!UpdateLayeredWindow( overlay_hwnd, NULL, &pos, &size, frame_dc, &origin, 0, &blend, ULW_ALPHA ))
++        ERR( "UpdateLayeredWindow failed %lu\n", GetLastError() );
++}
++
++static void redraw(void)
++{
++    draw_frame();
++    show_frame( 255 * min( fade_step, FADE_STEPS ) / FADE_STEPS );
++}
++
++/* the picture WINE_OVERLAY_LOGO names, scaled to fit the logo's place */
++static void load_logo(void)
++{
++    WCHAR value[MAX_PATH], *path = value, *dos = NULL;
++    IWICImagingFactory *factory = NULL;
++    IWICBitmapDecoder *decoder = NULL;
++    IWICBitmapFrameDecode *source = NULL;
++    IWICBitmapSource *converted = NULL;
++    IWICBitmapScaler *scaler = NULL;
++    UINT cx, cy, box_w = (UINT)(300 * scale), box_h = (UINT)(110 * scale);
++    float fit;
++    HRESULT hr;
++
++    free( logo_bits );
++    logo_bits = NULL;
++    if (!GetEnvironmentVariableW( L"WINE_OVERLAY_LOGO", value, ARRAY_SIZE(value) ) || !value[0]) return;
++    if (value[0] == '/')
++    {
++        char unix_path[MAX_PATH * 3];
++        WideCharToMultiByte( CP_UTF8, 0, value, -1, unix_path, sizeof(unix_path), NULL, NULL );
++        if (!(dos = wine_get_dos_file_name( unix_path ))) return;
++        path = dos;
++    }
++    hr = CoCreateInstance( &CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER, &IID_IWICImagingFactory, (void **)&factory );
++    if (SUCCEEDED(hr)) hr = IWICImagingFactory_CreateDecoderFromFilename( factory, path, NULL, GENERIC_READ,
++                                                                          WICDecodeMetadataCacheOnDemand, &decoder );
++    if (SUCCEEDED(hr)) hr = IWICBitmapDecoder_GetFrame( decoder, 0, &source );
++    if (SUCCEEDED(hr)) hr = WICConvertBitmapSource( &GUID_WICPixelFormat32bppPBGRA, (IWICBitmapSource *)source, &converted );
++    if (SUCCEEDED(hr)) hr = IWICBitmapSource_GetSize( converted, &cx, &cy );
++    if (SUCCEEDED(hr) && cx && cy)
++    {
++        fit = min( (float)box_w / cx, (float)box_h / cy );
++        logo_cx = max( (int)(cx * fit), 1 );
++        logo_cy = max( (int)(cy * fit), 1 );
++        hr = IWICImagingFactory_CreateBitmapScaler( factory, &scaler );
++        if (SUCCEEDED(hr)) hr = IWICBitmapScaler_Initialize( scaler, converted, logo_cx, logo_cy, WICBitmapInterpolationModeFant );
++        if (SUCCEEDED(hr) && (logo_bits = malloc( logo_cx * logo_cy * 4 )))
++            hr = IWICBitmapScaler_CopyPixels( scaler, NULL, logo_cx * 4, logo_cx * logo_cy * 4, (BYTE *)logo_bits );
++        if (FAILED(hr))
++        {
++            free( logo_bits );
++            logo_bits = NULL;
++        }
++    }
++    if (FAILED(hr)) WARN( "can't load the logo %s: %#lx\n", debugstr_w(path), hr );
++    if (scaler) IWICBitmapScaler_Release( scaler );
++    if (converted) IWICBitmapSource_Release( converted );
++    if (source) IWICBitmapFrameDecode_Release( source );
++    if (decoder) IWICBitmapDecoder_Release( decoder );
++    if (factory) IWICImagingFactory_Release( factory );
++    HeapFree( GetProcessHeap(), 0, dos );
++}
++
++static int CALLBACK font_exists( const LOGFONTW *lf, const TEXTMETRICW *tm, DWORD type, LPARAM found )
++{
++    *(BOOL *)found = TRUE;
++    return 0;
++}
++
++static void choose_font(void)
++{
++    static const WCHAR *faces[] = { L"Segoe UI", L"Noto Sans", L"Cantarell", L"DejaVu Sans", L"Liberation Sans" };
++    HDC hdc = GetDC( NULL );
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(faces); i++)
++    {
++        LOGFONTW lf = { .lfCharSet = DEFAULT_CHARSET };
++        BOOL found = FALSE;
++
++        lstrcpyW( lf.lfFaceName, faces[i] );
++        EnumFontFamiliesExW( hdc, &lf, font_exists, (LPARAM)&found, 0 );
++        if (found)
++        {
++            lstrcpyW( font_face, faces[i] );
++            break;
++        }
++    }
++    ReleaseDC( NULL, hdc );
++    TRACE( "font %s\n", debugstr_w(font_face) );
++}
++
++/* the frame for the monitor the game is on */
++static BOOL prepare_frame( HWND game )
++{
++    MONITORINFO info = { sizeof(info) };
++    BITMAPINFO bmi = { { sizeof(bmi.bmiHeader) } };
++    int cx, cy;
++
++    if (!GetMonitorInfoW( MonitorFromWindow( game, MONITOR_DEFAULTTOPRIMARY ), &info )) return FALSE;
++    cx = info.rcMonitor.right - info.rcMonitor.left;
++    cy = info.rcMonitor.bottom - info.rcMonitor.top;
++    screen_x = info.rcMonitor.left;
++    screen_y = info.rcMonitor.top;
++    if (frame_bitmap && cx == width && cy == height) return TRUE;
++
++    width = cx;
++    height = cy;
++    scale = height / 720.0f;
++    if (frame_bitmap) DeleteObject( frame_bitmap );
++    if (mask_bitmap) DeleteObject( mask_bitmap );
++    bmi.bmiHeader.biWidth = width;
++    bmi.bmiHeader.biHeight = -height;
++    bmi.bmiHeader.biPlanes = 1;
++    bmi.bmiHeader.biBitCount = 32;
++    bmi.bmiHeader.biCompression = BI_RGB;
++    frame_bitmap = CreateDIBSection( NULL, &bmi, DIB_RGB_COLORS, (void **)&frame_bits, NULL, 0 );
++    mask_bitmap = CreateDIBSection( NULL, &bmi, DIB_RGB_COLORS, (void **)&mask_bits, NULL, 0 );
++    if (!frame_bitmap || !mask_bitmap) return FALSE;
++    SelectObject( frame_dc, frame_bitmap );
++    SelectObject( mask_dc, mask_bitmap );
++    make_background();
++    load_logo();
++    return TRUE;
++}
++
++/* every thread of the game suspended: its picture stays as it was, its sound runs dry */
++static void freeze_target(void)
++{
++    THREADENTRY32 entry = { sizeof(entry) };
++    HANDLE snap;
++
++    if (!target_pid || target_frozen) return;
++    if ((snap = CreateToolhelp32Snapshot( TH32CS_SNAPTHREAD, 0 )) == INVALID_HANDLE_VALUE) return;
++    if (Thread32First( snap, &entry ))
++    {
++        do
++        {
++            HANDLE thread;
++
++            if (entry.th32OwnerProcessID != target_pid) continue;
++            if (!(thread = OpenThread( THREAD_SUSPEND_RESUME, FALSE, entry.th32ThreadID ))) continue;
++            if (SuspendThread( thread ) == (DWORD)-1)
++            {
++                CloseHandle( thread );
++                continue;
++            }
++            if (frozen_count == frozen_size)
++            {
++                frozen_size = max( 64, frozen_size * 2 );
++                frozen_threads = realloc( frozen_threads, frozen_size * sizeof(*frozen_threads) );
++            }
++            frozen_threads[frozen_count++] = thread;
++        } while (Thread32Next( snap, &entry ));
++    }
++    CloseHandle( snap );
++    target_frozen = TRUE;
++    TRACE( "froze %u threads of %04lx\n", frozen_count, target_pid );
++}
++
++static void thaw_target(void)
++{
++    while (frozen_count)
++    {
++        HANDLE thread = frozen_threads[--frozen_count];
++        ResumeThread( thread );
++        CloseHandle( thread );
++    }
++    target_frozen = FALSE;
++}
++
++static LRESULT CALLBACK menu_key_proc( int code, WPARAM wparam, LPARAM lparam );
++static LRESULT CALLBACK menu_mouse_proc( int code, WPARAM wparam, LPARAM lparam );
++
++/* the newest hooks are called first: ours take the input before the frozen game's hooks would be waited for */
++static void take_input( BOOL take )
++{
++    if (mouse_hook) UnhookWindowsHookEx( mouse_hook );
++    mouse_hook = NULL;
++    UnhookWindowsHookEx( key_hook );
++    key_hook = SetWindowsHookExW( WH_KEYBOARD_LL, menu_key_proc, GetModuleHandleW( NULL ), 0 );
++    if (take) mouse_hook = SetWindowsHookExW( WH_MOUSE_LL, menu_mouse_proc, GetModuleHandleW( NULL ), 0 );
++}
++
++/* a program of Wine's own (explorer's desktop, ...) is never a game; winevdm (Windows 3.x and DOS games) is */
++static BOOL is_game_window( HWND hwnd, DWORD *pid )
++{
++    WCHAR path[MAX_PATH], windir[MAX_PATH];
++    DWORD size = ARRAY_SIZE(path);
++    HANDLE process;
++    UINT len;
++    BOOL ret;
++
++    if (!hwnd || !GetWindowThreadProcessId( hwnd, pid ) || *pid == GetCurrentProcessId()) return FALSE;
++    if (hwnd == GetDesktopWindow() || hwnd == GetShellWindow()) return FALSE;
++    if (!(process = OpenProcess( PROCESS_QUERY_LIMITED_INFORMATION, FALSE, *pid ))) return FALSE;
++    ret = QueryFullProcessImageNameW( process, 0, path, &size );
++    CloseHandle( process );
++    if (!ret) return FALSE;
++    if (!(len = GetWindowsDirectoryW( windir, ARRAY_SIZE(windir) ))) return TRUE;
++    if (wcsnicmp( path, windir, len ) || path[len] != '\\') return TRUE;
++    return !_wcsicmp( wcsrchr( path, '\\' ) + 1, L"winevdm.exe" );
++}
++
++static void open_menu(void)
++{
++    HWND game = GetForegroundWindow();
++    DWORD pid, color;
++    WCHAR value[16];
++
++    if (menu_open) return;
++    if (game) game = GetAncestor( game, GA_ROOTOWNER );
++    if (!is_game_window( game, &pid ))
++    {
++        TRACE( "no game in front (%p)\n", game );
++        return;
++    }
++    if (!prepare_frame( game )) return;
++    target_hwnd = game;
++    target_pid = pid;
++    title[0] = 0;
++    if (!GetEnvironmentVariableW( L"WINE_OVERLAY_TITLE", title, ARRAY_SIZE(title) ))
++        InternalGetWindowText( game, title, ARRAY_SIZE(title) );
++    if (GetEnvironmentVariableW( L"WINE_OVERLAY_ACCENT", value, ARRAY_SIZE(value) ) && value[0] == '#' &&
++        (color = wcstoul( value + 1, NULL, 16 )) != accent)
++    {
++        accent = color;
++        make_background();
++    }
++    TRACE( "menu over %p (%04lx) %s\n", game, pid, debugstr_w(title) );
++
++    menu_open = TRUE;
++    selected = ITEM_RESUME;
++    hover_item = -1;
++    fade_step = 0;
++    take_input( TRUE );
++    redraw();
++    SetWindowPos( overlay_hwnd, HWND_TOPMOST, screen_x, screen_y, width, height, SWP_SHOWWINDOW );
++    SetForegroundWindow( overlay_hwnd );
++    SetTimer( overlay_hwnd, TIMER_FADE, 16, NULL );
++    SetTimer( overlay_hwnd, TIMER_PAD, 16, NULL );
++    /* the game first sees itself lose the focus (it lets the pointer go, and may pause or mute itself), then it is
++     * frozen */
++    if (get_env_bool( L"WINE_OVERLAY_PAUSE", TRUE )) SetTimer( overlay_hwnd, TIMER_FREEZE, 150, NULL );
++}
++
++static void close_menu( BOOL give_back_focus )
++{
++    if (!menu_open) return;
++    menu_open = FALSE;
++    KillTimer( overlay_hwnd, TIMER_FADE );
++    KillTimer( overlay_hwnd, TIMER_PAD );
++    KillTimer( overlay_hwnd, TIMER_FREEZE );
++    thaw_target();
++    take_input( FALSE );
++    /* fully transparent first: gamescope keeps drawing an overlay's last picture after it is unmapped (Steam's own
++     * is hidden by its opacity) */
++    show_frame( 0 );
++    ShowWindow( overlay_hwnd, SW_HIDE );
++    if (give_back_focus && IsWindow( target_hwnd )) SetForegroundWindow( target_hwnd );
++    TRACE( "menu closed\n" );
++}
++
++/* Quit Game: the game is asked to close as its title bar's close button does, and ended if it is still there after
++ * 10 seconds (as Pogue's Stop) */
++static void quit_game(void)
++{
++    HWND game = target_hwnd;
++    DWORD pid = target_pid;
++
++    close_menu( FALSE );
++    if (target_process) CloseHandle( target_process );
++    target_process = OpenProcess( PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid );
++    PostMessageW( game, WM_CLOSE, 0, 0 );
++    if (target_process) SetTimer( overlay_hwnd, TIMER_QUIT, 10000, NULL );
++}
++
++static void activate( int item )
++{
++    switch (item)
++    {
++    case ITEM_RESUME: close_menu( TRUE ); break;
++    case ITEM_QUIT: quit_game(); break;
++    }
++}
++
++static void move_selection( int delta )
++{
++    selected = (selected + delta + ITEM_COUNT) % ITEM_COUNT;
++    redraw();
++}
++
++static void menu_key( WORD vk )
++{
++    switch (vk)
++    {
++    case VK_UP: case 'W': move_selection( -1 ); break;
++    case VK_DOWN: case 'S': case VK_TAB: move_selection( 1 ); break;
++    case VK_RETURN: case VK_SPACE: activate( selected ); break;
++    case VK_ESCAPE: case VK_BACK: close_menu( TRUE ); break;
++    case 'R': activate( ITEM_RESUME ); break;
++    case 'Q': activate( ITEM_QUIT ); break;
++    }
++}
++
++static int item_at( POINT pt )
++{
++    RECT rect;
++    int i;
++
++    pt.x -= screen_x;
++    pt.y -= screen_y;
++    for (i = 0; i < ITEM_COUNT; i++)
++    {
++        item_rect( i, &rect );
++        if (PtInRect( &rect, pt )) return i;
++    }
++    return -1;
++}
++
++static BOOL is_toggle_key( WORD vk )
++{
++    return vk == VK_ESCAPE && (GetAsyncKeyState( VK_SHIFT ) & 0x8000);
++}
++
++/* closed: only Shift+Esc is ours.  Open: every key is */
++static LRESULT CALLBACK menu_key_proc( int code, WPARAM wparam, LPARAM lparam )
++{
++    const KBDLLHOOKSTRUCT *info = (const KBDLLHOOKSTRUCT *)lparam;
++    BOOL down = !(info->flags & LLKHF_UP);
++
++    if (code != HC_ACTION) return CallNextHookEx( 0, code, wparam, lparam );
++    if (!menu_open)
++    {
++        if (!is_toggle_key( info->vkCode )) return CallNextHookEx( 0, code, wparam, lparam );
++        if (down) PostMessageW( overlay_hwnd, WM_OVERLAY_TOGGLE, 0, 0 );
++        return 1;
++    }
++    /* the modifiers' state stays right for the game when it comes back */
++    if (info->vkCode == VK_SHIFT || info->vkCode == VK_LSHIFT || info->vkCode == VK_RSHIFT ||
++        info->vkCode == VK_CONTROL || info->vkCode == VK_LCONTROL || info->vkCode == VK_RCONTROL ||
++        info->vkCode == VK_MENU || info->vkCode == VK_LMENU || info->vkCode == VK_RMENU)
++        return CallNextHookEx( 0, code, wparam, lparam );
++    if (down) PostMessageW( overlay_hwnd, WM_OVERLAY_KEY, info->vkCode, 0 );
++    return 1;
++}
++
++static LRESULT CALLBACK menu_mouse_proc( int code, WPARAM wparam, LPARAM lparam )
++{
++    const MSLLHOOKSTRUCT *info = (const MSLLHOOKSTRUCT *)lparam;
++
++    if (code != HC_ACTION || !menu_open) return CallNextHookEx( 0, code, wparam, lparam );
++    PostMessageW( overlay_hwnd, WM_OVERLAY_MOUSE, wparam, MAKELPARAM( info->pt.x, info->pt.y ) );
++    /* nothing reaches the game (nor its own hooks, which a frozen game would make wait) */
++    return 1;
++}
++
++static void menu_mouse( UINT msg, POINT pt )
++{
++    int item = item_at( pt );
++
++    switch (msg)
++    {
++    case WM_MOUSEMOVE:
++        if (item != hover_item)
++        {
++            hover_item = item;
++            if (item >= 0) selected = item;
++            redraw();
++        }
++        break;
++    case WM_LBUTTONUP:
++        if (item >= 0) activate( item );
++        break;
++    case WM_RBUTTONUP:
++        close_menu( TRUE );
++        break;
++    }
++}
++
++/* the controller works the menu: the D-pad or left stick moves, A chooses, B and Start resume */
++static void poll_pads(void)
++{
++    WORD buttons = 0, pressed;
++    SHORT stick = 0;
++    DWORD i, now = GetTickCount();
++    XINPUT_STATE state;
++
++    if (!pXInputGetState) return;
++    for (i = 0; i < XUSER_MAX_COUNT; i++)
++    {
++        if (pXInputGetState( i, &state )) continue;
++        buttons |= state.Gamepad.wButtons;
++        if (abs( state.Gamepad.sThumbLY ) > abs( stick )) stick = state.Gamepad.sThumbLY;
++    }
++    if (stick > 16000) buttons |= XINPUT_GAMEPAD_DPAD_UP;
++    if (stick < -16000) buttons |= XINPUT_GAMEPAD_DPAD_DOWN;
++    pressed = buttons & ~pad_last;
++    /* a held direction repeats */
++    if ((buttons & (XINPUT_GAMEPAD_DPAD_UP | XINPUT_GAMEPAD_DPAD_DOWN)) && !pressed && now >= pad_repeat_at)
++        pressed |= buttons & (XINPUT_GAMEPAD_DPAD_UP | XINPUT_GAMEPAD_DPAD_DOWN);
++    if (pressed & (XINPUT_GAMEPAD_DPAD_UP | XINPUT_GAMEPAD_DPAD_DOWN))
++        pad_repeat_at = now + ((pad_last & (XINPUT_GAMEPAD_DPAD_UP | XINPUT_GAMEPAD_DPAD_DOWN)) ? 120 : 400);
++    pad_last = buttons;
++    if (pressed & XINPUT_GAMEPAD_DPAD_UP) move_selection( -1 );
++    if (pressed & XINPUT_GAMEPAD_DPAD_DOWN) move_selection( 1 );
++    if (pressed & XINPUT_GAMEPAD_A) activate( selected );
++    else if (pressed & (XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_START)) close_menu( TRUE );
++}
++
++static LRESULT CALLBACK overlay_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
++{
++    switch (msg)
++    {
++    case WM_OVERLAY_TOGGLE:
++        if (menu_open) close_menu( TRUE );
++        else
++        {
++            XINPUT_STATE state;
++            DWORD i;
++
++            /* what is held now (a chord's buttons) doesn't also work the menu */
++            pad_last = 0;
++            for (i = 0; pXInputGetState && i < XUSER_MAX_COUNT; i++)
++                if (!pXInputGetState( i, &state )) pad_last |= state.Gamepad.wButtons;
++            open_menu();
++        }
++        return 0;
++    case WM_OVERLAY_KEY:
++        if (!menu_open) return 0;
++        if (is_toggle_key( wparam )) close_menu( TRUE );
++        else menu_key( wparam );
++        return 0;
++    case WM_OVERLAY_MOUSE:
++        if (menu_open) menu_mouse( wparam, (POINT){ (SHORT)LOWORD(lparam), (SHORT)HIWORD(lparam) } );
++        return 0;
++    case WM_TIMER:
++        switch (wparam)
++        {
++        case TIMER_FADE:
++            if (++fade_step >= FADE_STEPS) KillTimer( hwnd, TIMER_FADE );
++            show_frame( 255 * min( fade_step, FADE_STEPS ) / FADE_STEPS );
++            break;
++        case TIMER_PAD:
++            poll_pads();
++            break;
++        case TIMER_FREEZE:
++            KillTimer( hwnd, TIMER_FREEZE );
++            if (menu_open)
++            {
++                freeze_target();
++                redraw();
++            }
++            break;
++        case TIMER_QUIT:
++            KillTimer( hwnd, TIMER_QUIT );
++            if (target_process && WaitForSingleObject( target_process, 0 ) == WAIT_TIMEOUT)
++            {
++                WARN( "the game hasn't closed: ending it\n" );
++                TerminateProcess( target_process, 1 );
++            }
++            if (target_process) CloseHandle( target_process );
++            target_process = NULL;
++            break;
++        }
++        return 0;
++    case WM_MOUSEACTIVATE:
++        return MA_NOACTIVATE;
++    case WM_DISPLAYCHANGE:
++        /* a full screen game often puts the desktop's mode back as it loses the focus: the menu follows */
++        if (menu_open && prepare_frame( target_hwnd ))
++        {
++            redraw();
++            SetWindowPos( overlay_hwnd, HWND_TOPMOST, screen_x, screen_y, width, height, SWP_NOACTIVATE );
++        }
++        return 0;
++    }
++    return DefWindowProcW( hwnd, msg, wparam, lparam );
++}
++
++int __cdecl wmain( int argc, WCHAR *argv[] )
++{
++    WNDCLASSW cls = { 0 };
++    HANDLE exit_event = NULL, mutex;
++    HMODULE xinput;
++    MSG msg;
++
++    /* one in a prefix */
++    mutex = CreateMutexW( NULL, FALSE, L"__wine_pogue_overlay" );
++    if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
++    /* a system process: `wineserver -w` and the game's launcher don't wait for it; it ends with the last program */
++    NtSetInformationProcess( GetCurrentProcess(), ProcessWineMakeProcessSystem, &exit_event, sizeof(HANDLE *) );
++
++    CoInitializeEx( NULL, COINIT_APARTMENTTHREADED );
++    if ((xinput = LoadLibraryW( L"xinput1_4.dll" ))) pXInputGetState = (void *)GetProcAddress( xinput, "XInputGetState" );
++    choose_font();
++    frame_dc = CreateCompatibleDC( NULL );
++    mask_dc = CreateCompatibleDC( NULL );
++
++    cls.lpfnWndProc = overlay_proc;
++    cls.hInstance = GetModuleHandleW( NULL );
++    cls.hCursor = LoadCursorW( NULL, (const WCHAR *)IDC_ARROW );
++    cls.lpszClassName = L"PogueOverlay";
++    RegisterClassW( &cls );
++    overlay_hwnd = CreateWindowExW( WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"PogueOverlay", L"Game menu",
++                                    WS_POPUP, 0, 0, 1, 1, NULL, NULL, cls.hInstance, NULL );
++    if (!overlay_hwnd) return 1;
++    /* gamescope draws it over the game and gives it the input (winex11) */
++    SetPropW( overlay_hwnd, L"__wine_x11_compositor_overlay", (HANDLE)1 );
++    key_hook = SetWindowsHookExW( WH_KEYBOARD_LL, menu_key_proc, cls.hInstance, 0 );
++    TRACE( "ready\n" );
++
++    for (;;)
++    {
++        DWORD ret = MsgWaitForMultipleObjects( exit_event ? 1 : 0, &exit_event, FALSE, INFINITE, QS_ALLINPUT );
++
++        if (exit_event && ret == WAIT_OBJECT_0) break;
++        while (PeekMessageW( &msg, NULL, 0, 0, PM_REMOVE ))
++        {
++            if (msg.message == WM_QUIT) goto done;
++            TranslateMessage( &msg );
++            DispatchMessageW( &msg );
++        }
++    }
++done:
++    thaw_target();
++    CloseHandle( mutex );
++    return 0;
++}
+diff --git a/programs/pogueoverlay/Makefile.in b/programs/pogueoverlay/Makefile.in
+new file mode 100644
+--- /dev/null
++++ b/programs/pogueoverlay/Makefile.in
+@@ -0,0 +1,7 @@
++MODULE    = pogueoverlay.exe
++IMPORTS   = ole32 windowscodecs user32 gdi32 ntdll
++
++EXTRADLLFLAGS = -mwindows -municode
++
++SOURCES = \
++	main.c
+diff --git a/programs/winevdm/pad.c b/programs/winevdm/pad.c
+--- a/programs/winevdm/pad.c
++++ b/programs/winevdm/pad.c
+@@ -800,6 +800,27 @@
+                   SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW );
+ }
+ 
++/* the in-game menu (pogueoverlay.exe, one in a prefix, Shift+Esc) for this program, unless WINE_OVERLAY=0 */
++static void start_overlay(void)
++{
++    WCHAR path[MAX_PATH], value[4];
++    STARTUPINFOW si = { sizeof(si) };
++    PROCESS_INFORMATION pi;
++    HANDLE mutex;
++
++    if (GetEnvironmentVariableW( L"WINE_OVERLAY", value, ARRAY_SIZE(value) ) && !wcscmp( value, L"0" )) return;
++    if ((mutex = OpenMutexW( SYNCHRONIZE, FALSE, L"__wine_pogue_overlay" )))
++    {
++        CloseHandle( mutex );
++        return;
++    }
++    if (!GetSystemDirectoryW( path, MAX_PATH - 20 )) return;
++    lstrcatW( path, L"\\pogueoverlay.exe" );
++    if (!CreateProcessW( path, NULL, NULL, NULL, FALSE, DETACHED_PROCESS, NULL, NULL, &si, &pi )) return;
++    CloseHandle( pi.hThread );
++    CloseHandle( pi.hProcess );
++}
++
+ DWORD WINAPI controller_thread( void *arg )
+ {
+     static const DWORD mouse_down[3] = { MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_MIDDLEDOWN };
+@@ -816,6 +837,7 @@
+     BOOL draw_cursor, picture_cursor;
+     HWND cursor_owner = 0;
+ 
++    start_overlay();
+     /* filter only: nothing to do until Steam Input turns a controller into keys */
+     while (filter_only && !find_steam_pad()) Sleep( 2000 );
+     xinput = LoadLibraryW( L"xinput1_4.dll" );
