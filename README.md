@@ -196,7 +196,7 @@ Each line is `<name> <version> <sha256> <min-pogue> <source> [<source> ...]` (th
 | `WINEDOSBOX_VSYNC=0` | Show DOS games' frames as soon as DOSBox draws them instead of in step with the display (which can tear) |
 | `WINE_WIN16_FULLSCREEN=1` | Start Windows 3.x programs' main windows full screen |
 | `WINE_WIN16_ZOOM=2` | How much a resizable Windows 3.x main window is scaled up in full screen (0.25 to 5; 1 when unset) |
-| `WINE_POINTER=idle` | Hide the mouse pointer over the program's windows until the mouse moves or clicks, and again after it rests 3 seconds (out of the way while a controller plays); `=hidden` never shows it. Unset: shown. Pogue sets `idle` unless a game's Mouse pointer option says otherwise |
+| `WINE_POINTER=shown` | Always show the mouse pointer over the program's windows; `=hidden` never shows it. Unset (or `idle`): hidden until the mouse moves or clicks, and again after it rests 3 seconds (out of the way while a controller plays), also from Lutris, Heroic or the command line. Pogue sets it from each game's Mouse pointer option |
 | `WINE_PAD_CURSOR=0` | Don't draw the cursor the controller's right stick moves in Windows 3.x programs; `=window` draws it in a window of its own instead |
 | `WINE_DDRAW_MAXGAMETICKS=60` | At most this many DirectDraw flips a second (1 to 1000), for old games that run one game tick per flip and play too fast on a high refresh rate display. Unset: flips are not held back |
 | `WINE_CURSOR_SCALE=2` | Draw a program's own mouse cursors this many times bigger (0.25 to 8; `1.5` works too), for games whose cursors are tiny on a large screen. Unset: their own size |
