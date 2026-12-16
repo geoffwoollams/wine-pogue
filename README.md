@@ -143,6 +143,16 @@ Many UWP games have no Exit or Quit in their menus: on Windows you close them wi
 
 The bar hides again once the mouse leaves it. You can also drag its name to move a windowed game, or drag a full screen game down to put it in a window.
 
+## Controllers in DOS and Windows 3.x games
+
+Games from before controllers were common know only the keyboard (and in Windows 3.x the mouse), so a controller types their keys:
+
+<p align="center"><img src=".github/old-games-controls.svg" width="720" alt="A controller in DOS and Windows 3.x games, by default: the D-pad and left stick are the arrows; A Enter, B Alt, X Space, Y Ctrl; Start Esc; View Tab; LB Shift, RB F1; the left stick's click Y and the right stick's N; LT Page Up and RT Page Down (in Windows 3.x programs right and left click, and the right stick moves the mouse). View and B open the in-game menu; View and the D-pad's up, right, down and left type 1, 2, 3 and 4."></p>
+
+- **Questions at the start.** Many games open on a question: "1 for VGA, 2 for EGA", the sound card, Y or N. Hold **View** and press the D-pad's up, right, down or left for **1**, **2**, **3** or **4**; the stick clicks are **Y** (left) and **N** (right). View's own key (Tab) comes when View is let go by itself, so View can be held for these and for the in-game menu (View and B). Pogue's known games skip such questions where the game has a switch for it (Lemmings starts with `-v -o`).
+- **Joystick games.** A DOS game that reads a joystick gets the controller as its joystick, and the buttons it uses stop typing their keys, so a press isn't taken twice.
+- **Each game its own.** In Pogue, a game's controller settings change any of these, or `WINE_PAD_MAP` for other launchers (see [Options](#options)).
+
 ## Requirements
 
 - x86-64 Linux with glibc 2.35 or newer (Ubuntu 22.04, Linux Mint 21, Debian 12, Fedora 36 or anything newer)
@@ -173,6 +183,7 @@ Each line is `<name> <version> <sha256> <min-pogue> <source> [<source> ...]` (th
 | `WINE_OVERLAY_TITLE="Game"` | The game's name in the in-game menu (default: its window's title) |
 | `WINE_OVERLAY_ICON=/path/icon.png` | The game's icon beside its name in the in-game menu |
 | `WINE_OVERLAY_COLOR=#4aa3ff` | The in-game menu's colour (its diagonal lines, highlighted item and tagline; default this blue), for a launcher's own look |
+| `WINE_VIEW_KEYS=0` | View and the D-pad don't type 1 to 4 in Windows 3.x programs, and View's key comes as it is pressed (`POGUE_VIEW_KEYS=0` in DOS games) |
 | `WINE_QUIT_HOLD=0` | A controller's B pressed while View is held reaches the game too (it is kept for the in-game menu) |
 | `WINE_PAD_INPUT=1` | A controller acts as the keyboard and mouse in a 32-bit or 64-bit Windows program that knows only those (Windows XP's Solitaire, Minesweeper, 3D Pinball ...), with the same layout as in Windows 3.x programs and `WINE_PAD_MAP` for its own; input goes to the program's windows while one is in front. Leave it unset for games that read the controller themselves, or a press is taken twice |
 | `WINE_CD_IMAGE=/path/game.cue` | A game's CD as an image (`.cue` with its `.bin` or `.wav` tracks, or `.iso`; several separated by `;`, one per disc): DOS games find it as drive D: (`WINEDOSBOX_CD_DRIVE` for another letter; Ctrl+F4 changes disc) with its CD music, and Windows 3.x and Windows programs play its CD music through MCI `cdaudio` |
@@ -235,6 +246,14 @@ Local files and settings are written where Windows would put them, inside the pr
 ## Troubleshooting
 
 In Pogue, a game's sidebar has **Last log**, **Crash backtrace** (after a crash) and **Copy problem report** (the versions, the end of the log and the backtrace, ready to paste into a bug report). The logs are kept in `~/.local/share/wine-pogue/logs/`, and the last line says how the game exited. In Lutris or Heroic, use the launcher's own log for the game.
+
+## To do
+
+Ideas for later, not started yet:
+
+- Android games, perhaps through Waydroid.
+- PlayStation and PlayStation 2 games.
+- Xbox 360 games, perhaps through Xenia Edge.
 
 ## Thanks
 
