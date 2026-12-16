@@ -103,7 +103,7 @@ find "$OUT/lib/wine" -path '*-windows/*' -type f \( -iname '*.dll' -o -iname '*.
 info "Adding the UWP helper, the apps' defaults and the licences"
 mkdir -p "$OUT/share/wine/uwp/apps" "$OUT/licenses"
 cp "$REPO/scripts/uwptool.py" "$REPO/scripts/winmd2idl.py" "$OUT/share/wine/uwp/"
-cp "$REPO"/apps/*.defaults "$OUT/share/wine/uwp/apps/"
+cp "$REPO"/apps/*.defaults "$REPO"/apps/*.conf "$OUT/share/wine/uwp/apps/"   # Wine reads the .defaults and runs the .conf
 cat > "$OUT/share/wine/uwp/runner" <<EOT
 wine-pogue $RELEASE_VERSION runner: Wine uses its own dxgi, d3d11, d3d10core, d3d12, d3d12core and windows.storage for UWP apps
 EOT
