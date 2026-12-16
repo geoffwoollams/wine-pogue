@@ -11,7 +11,7 @@ FONT = "'Segoe UI','Inter','Helvetica Neue',Helvetica,Arial,sans-serif"
 ROWS = [
     ("Store licences, offline", "no", "yes"),
     ("Xbox Live, offline", "no", "yes"),
-    ("Xbox achievements", "no", "yes"),
+    ("Xbox achievements", "no", "prog"),
     ("DOS games", "partial", "plus"),
     ("Windows 3.x programs", "yes", "plus"),
     ("Windows 8 apps", "no", "yes"),
