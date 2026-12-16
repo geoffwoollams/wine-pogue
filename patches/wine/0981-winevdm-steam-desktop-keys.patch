@@ -1,0 +1,274 @@
+Subject: winevdm: drop Steam's desktop-layout keys while the controller gives keys
+
+On the Steam Deck's desktop, Steam's desktop controller layout types keys for the
+controller (arrows for the D-pad and left stick, Enter for A, Escape for B) through
+the compositor, as a keyboard. Windows 3.x games and WINE_PAD_INPUT programs got both
+those and our own keys: each move twice in Chip's Challenge, and B as our Alt with
+Steam's Escape, SkiFree's boss key, which minimised it. While Steam's virtual
+controller is present and ours gives the program keys, a low-level keyboard hook drops
+the keys Steam's layout types when they come with a controller press or release, or
+while one is held. Steam's key can come before XInput shows the press, so such a key
+with the controller untouched waits up to 100 ms and is sent on unless the controller
+changes meanwhile. Other keys, and all keys without Steam Input, pass at once.
+
+diff --git a/programs/winevdm/pad.c b/programs/winevdm/pad.c
+--- a/programs/winevdm/pad.c
++++ b/programs/winevdm/pad.c
+@@ -258,6 +258,154 @@
+     return hwnd && GetWindowThreadProcessId( hwnd, &pid ) && pid == GetCurrentProcessId();
+ }
+ 
++/* Steam's desktop controller layout (the Steam Deck's, in its desktop mode) types keys for the controller too: the
++ * D-pad and left stick as the arrows, A as Enter, B as Escape.  The program would get those and ours as well, each
++ * move twice and B as our Alt with Steam's Escape (SkiFree's boss key, and Alt+Escape sends a window to the back).
++ * While the controller gives this program keys, keyboard input that comes with a controller press or release, or
++ * while one is held, is Steam's and is dropped; what we send is injected and passes.  Steam's key can come before
++ * XInput shows the press, so while Steam's virtual controller is there, one of the keys its layout types (the
++ * arrows, Enter, Escape, Tab, Space) that comes with the controller untouched waits up to PAD_ECHO_WAIT: dropped if
++ * the controller changes by then, sent on as it was otherwise.  Other keys, and every key without Steam Input, pass
++ * at once. */
++#define PAD_ECHO_TIME 150
++#define PAD_ECHO_WAIT 100
++
++static DWORD (WINAPI *pXInputGetState)( DWORD, XINPUT_STATE * );
++static BOOL pad_keys_on;    /* the controller gives this program keys */
++static DWORD pad_seen;      /* the inputs pressed at the last poll, a bit for each pad_input */
++static DWORD pad_changed;   /* when those last changed (GetTickCount) */
++static KBDLLHOOKSTRUCT pad_waiting[32];   /* keys waiting to be told from Steam's (time: when they came) */
++static unsigned int pad_waiting_count;
++static BOOL steam_pad;   /* Steam's virtual controller is there (Steam Input turns a controller into keys) */
++static BOOL pad_key_down[256];   /* keyboard keys that went down to the program: their release always passes */
++
++/* every controller's state together: buttons from all, each stick and trigger from the one that moved it most */
++static BOOL read_pads( XINPUT_GAMEPAD *pad )
++{
++    XINPUT_STATE state;
++    BOOL connected = FALSE;
++    DWORD i;
++
++    memset( pad, 0, sizeof(*pad) );
++    for (i = 0; i < XUSER_MAX_COUNT; i++)
++    {
++        if (pXInputGetState( i, &state )) continue;
++        connected = TRUE;
++        pad->wButtons |= state.Gamepad.wButtons;
++        if (abs( state.Gamepad.sThumbLX ) > abs( pad->sThumbLX )) pad->sThumbLX = state.Gamepad.sThumbLX;
++        if (abs( state.Gamepad.sThumbLY ) > abs( pad->sThumbLY )) pad->sThumbLY = state.Gamepad.sThumbLY;
++        if (abs( state.Gamepad.sThumbRX ) > abs( pad->sThumbRX )) pad->sThumbRX = state.Gamepad.sThumbRX;
++        if (abs( state.Gamepad.sThumbRY ) > abs( pad->sThumbRY )) pad->sThumbRY = state.Gamepad.sThumbRY;
++        pad->bLeftTrigger = max( pad->bLeftTrigger, state.Gamepad.bLeftTrigger );
++        pad->bRightTrigger = max( pad->bRightTrigger, state.Gamepad.bRightTrigger );
++    }
++    return connected;
++}
++
++/* the inputs pressed, a bit for each pad_input: a stick presses its directions past half way */
++static DWORD pressed_inputs( const XINPUT_GAMEPAD *pad )
++{
++    DWORD i, mask = 0;
++
++    for (i = 0; i < PAD_LT; i++) if (pad->wButtons & pad_buttons[i]) mask |= 1 << i;
++    if (pad->bLeftTrigger > XINPUT_GAMEPAD_TRIGGER_THRESHOLD) mask |= 1 << PAD_LT;
++    if (pad->bRightTrigger > XINPUT_GAMEPAD_TRIGGER_THRESHOLD) mask |= 1 << PAD_RT;
++    if (pad->sThumbLY > 16384) mask |= 1 << PAD_LS_UP;
++    if (pad->sThumbLY < -16384) mask |= 1 << PAD_LS_DOWN;
++    if (pad->sThumbLX < -16384) mask |= 1 << PAD_LS_LEFT;
++    if (pad->sThumbLX > 16384) mask |= 1 << PAD_LS_RIGHT;
++    if (pad->sThumbRY > 16384) mask |= 1 << PAD_RS_UP;
++    if (pad->sThumbRY < -16384) mask |= 1 << PAD_RS_DOWN;
++    if (pad->sThumbRX < -16384) mask |= 1 << PAD_RS_LEFT;
++    if (pad->sThumbRX > 16384) mask |= 1 << PAD_RS_RIGHT;
++    return mask;
++}
++
++/* whether Steam's virtual controller (vendor 28de, product 11ff) is among the input devices */
++static BOOL find_steam_pad(void)
++{
++    char buffer[65536];
++    DWORD len = 0, read;
++    HANDLE file = CreateFileA( "\\\\?\\unix/proc/bus/input/devices", GENERIC_READ, FILE_SHARE_READ, NULL,
++                               OPEN_EXISTING, 0, 0 );
++
++    if (file == INVALID_HANDLE_VALUE) return FALSE;
++    /* /proc gives no size: read until the end */
++    while (len < sizeof(buffer) - 1 && ReadFile( file, buffer + len, sizeof(buffer) - 1 - len, &read, NULL ) && read)
++        len += read;
++    CloseHandle( file );
++    buffer[len] = 0;
++    return strstr( buffer, "Vendor=28de Product=11ff" ) != NULL;
++}
++
++/* the keys Steam's desktop layout types for the controller */
++static BOOL steam_layout_key( BYTE vk )
++{
++    return (vk >= VK_LEFT && vk <= VK_DOWN) || vk == VK_RETURN || vk == VK_ESCAPE || vk == VK_TAB || vk == VK_SPACE;
++}
++
++static void resend_key( const KBDLLHOOKSTRUCT *info )
++{
++    INPUT input = { INPUT_KEYBOARD };
++
++    input.ki.wVk = info->vkCode;
++    input.ki.wScan = info->scanCode;
++    if (info->flags & LLKHF_UP) input.ki.dwFlags |= KEYEVENTF_KEYUP;
++    if (info->flags & LLKHF_EXTENDED) input.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
++    SendInput( 1, &input, sizeof(input) );
++}
++
++/* the waiting keys: dropped when the controller changed since they came, sent on once they waited long enough (all
++ * of them when the controller no longer gives keys) */
++static void check_waiting_keys( DWORD now )
++{
++    unsigned int i, kept = 0;
++
++    for (i = 0; i < pad_waiting_count; i++)
++    {
++        const KBDLLHOOKSTRUCT *info = &pad_waiting[i];
++        BOOL release = (info->flags & LLKHF_UP) && pad_key_down[info->vkCode & 0xff];
++
++        if (pad_keys_on && !release && steam_layout_key( info->vkCode ) && (int)(pad_changed - info->time) >= 0)
++            WINE_TRACE( "vk %#lx flags %#lx dropped: the controller changed %lu ms after it\n", info->vkCode,
++                        info->flags, pad_changed - info->time );
++        else if (!kept && (!pad_keys_on || now - info->time >= PAD_ECHO_WAIT))
++        {
++            pad_key_down[info->vkCode & 0xff] = !(info->flags & LLKHF_UP);
++            resend_key( info );
++        }
++        else pad_waiting[kept++] = *info;  /* in order, after one still waiting */
++    }
++    pad_waiting_count = kept;
++}
++
++static LRESULT CALLBACK pad_keyboard_proc( int code, WPARAM wparam, LPARAM lparam )
++{
++    const KBDLLHOOKSTRUCT *info = (const KBDLLHOOKSTRUCT *)lparam;
++    BYTE vk = info->vkCode;
++    BOOL up = !!(info->flags & LLKHF_UP);
++    XINPUT_GAMEPAD pad;
++    DWORD live, now;
++
++    if (code != HC_ACTION || (info->flags & LLKHF_INJECTED)) return CallNextHookEx( 0, code, wparam, lparam );
++    if (!pad_waiting_count && (!pad_keys_on || (up && pad_key_down[vk]) || !steam_pad || !steam_layout_key( vk )))
++    {
++        pad_key_down[vk] = !up;
++        return CallNextHookEx( 0, code, wparam, lparam );
++    }
++    /* now as well as at the last poll: Steam's key may come before the poll sees the press or release */
++    live = pad_keys_on && read_pads( &pad ) ? pressed_inputs( &pad ) : 0;
++    now = GetTickCount();
++    WINE_TRACE( "vk %#x flags %#lx live %#lx seen %#lx %lu ms after a change\n", vk, info->flags, live, pad_seen,
++                now - pad_changed );
++    if (pad_keys_on && steam_pad && steam_layout_key( vk ) && !(up && pad_key_down[vk]) &&
++        (live || pad_seen || now - pad_changed < PAD_ECHO_TIME)) return 1;
++    if (pad_waiting_count == ARRAY_SIZE(pad_waiting)) check_waiting_keys( now + PAD_ECHO_WAIT );
++    pad_waiting[pad_waiting_count] = *info;
++    pad_waiting[pad_waiting_count++].time = now;
++    return 1;
++}
++
+ /* the stick's travel past its dead zone, 0 to 1 */
+ static float stick_travel( SHORT value, SHORT dead_zone )
+ {
+@@ -565,13 +713,13 @@
+ {
+     static const DWORD mouse_down[3] = { MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_MIDDLEDOWN };
+     static const DWORD mouse_up[3] = { MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_MIDDLEUP };
+-    DWORD (WINAPI *pXInputGetState)( DWORD, XINPUT_STATE * ) = NULL;
+     HMODULE xinput = LoadLibraryW( L"xinput1_4.dll" );
+     BOOL key_held[256] = { FALSE }, mouse_held[3] = { FALSE };
+     DWORD next_repeat[256] = { 0 };
+     float mouse_x = 0, mouse_y = 0;
+     struct pad_map map;
+     DWORD stick_moved = 0;
++    DWORD steam_checked = 0;
+     char cursor_setting[4] = "";
+     BOOL draw_cursor, picture_cursor;
+     HWND cursor_owner = 0;
+@@ -579,6 +727,7 @@
+     if (xinput) pXInputGetState = (void *)GetProcAddress( xinput, "XInputGetState" );
+     if (!pXInputGetState) return 0;
+     get_pad_map( &map, FALSE );
++    SetWindowsHookExW( WH_KEYBOARD_LL, pad_keyboard_proc, 0, 0 );
+     /* WINE_PAD_CURSOR=0: no cursor of our own */
+     GetEnvironmentVariableA( "WINE_PAD_CURSOR", cursor_setting, sizeof(cursor_setting) );
+     /* WINE_PAD_CURSOR=window: in a window of its own instead (no transparency in gamescope) */
+@@ -587,39 +736,27 @@
+ 
+     for (;;)
+     {
+-        XINPUT_STATE state;
+-        WORD buttons = 0;
+-        SHORT lx = 0, ly = 0, rx = 0, ry = 0;
+-        BYTE lt = 0, rt = 0;
+-        BOOL connected = FALSE, active, pressed[PAD_INPUTS], want_key[256] = { FALSE }, want_mouse[3] = { FALSE };
+-        DWORD i, j, pass, now = GetTickCount();
+-
+-        for (i = 0; i < XUSER_MAX_COUNT; i++)
+-        {
+-            if (pXInputGetState( i, &state )) continue;
+-            connected = TRUE;
+-            buttons |= state.Gamepad.wButtons;
+-            if (abs( state.Gamepad.sThumbLX ) > abs( lx )) lx = state.Gamepad.sThumbLX;
+-            if (abs( state.Gamepad.sThumbLY ) > abs( ly )) ly = state.Gamepad.sThumbLY;
+-            if (abs( state.Gamepad.sThumbRX ) > abs( rx )) rx = state.Gamepad.sThumbRX;
+-            if (abs( state.Gamepad.sThumbRY ) > abs( ry )) ry = state.Gamepad.sThumbRY;
+-            lt = max( lt, state.Gamepad.bLeftTrigger );
+-            rt = max( rt, state.Gamepad.bRightTrigger );
+-        }
++        XINPUT_GAMEPAD pad;
++        SHORT lx, ly, rx, ry;
++        BOOL connected = read_pads( &pad ), active, pressed[PAD_INPUTS], want_key[256] = { FALSE }, want_mouse[3] = { FALSE };
++        DWORD i, j, pass, mask = connected ? pressed_inputs( &pad ) : 0, now = GetTickCount();
++
++        lx = pad.sThumbLX;
++        ly = pad.sThumbLY;
++        rx = pad.sThumbRX;
++        ry = pad.sThumbRY;
+         active = connected && program_is_active() && !program_reads_joystick( now );
++        if (mask != pad_seen) pad_changed = now;
++        pad_seen = mask;
++        pad_keys_on = active;
++        if (!steam_checked || (int)(now - steam_checked) >= 2000)
++        {
++            steam_pad = find_steam_pad();
++            steam_checked = now | 1;
++        }
++        check_waiting_keys( now );
+ 
+-        for (i = 0; i < PAD_LT; i++) pressed[i] = !!(buttons & pad_buttons[i]);
+-        pressed[PAD_LT] = lt > XINPUT_GAMEPAD_TRIGGER_THRESHOLD;
+-        pressed[PAD_RT] = rt > XINPUT_GAMEPAD_TRIGGER_THRESHOLD;
+-        /* a stick presses its keys past half way */
+-        pressed[PAD_LS_UP] = ly > 16384;
+-        pressed[PAD_LS_DOWN] = ly < -16384;
+-        pressed[PAD_LS_LEFT] = lx < -16384;
+-        pressed[PAD_LS_RIGHT] = lx > 16384;
+-        pressed[PAD_RS_UP] = ry > 16384;
+-        pressed[PAD_RS_DOWN] = ry < -16384;
+-        pressed[PAD_RS_LEFT] = rx < -16384;
+-        pressed[PAD_RS_RIGHT] = rx > 16384;
++        for (i = 0; i < PAD_INPUTS; i++) pressed[i] = !!(mask & (1 << i));
+         if (map.lstick != STICK_KEYS) pressed[PAD_LS_UP] = pressed[PAD_LS_DOWN] = pressed[PAD_LS_LEFT] = pressed[PAD_LS_RIGHT] = FALSE;
+         if (map.rstick != STICK_KEYS) pressed[PAD_RS_UP] = pressed[PAD_RS_DOWN] = pressed[PAD_RS_LEFT] = pressed[PAD_RS_RIGHT] = FALSE;
+ 
+@@ -707,10 +844,10 @@
+                 stick_moved = 0;
+             }
+         }
+-        if (pad_cursor_window)
+         {
+             MSG msg;
+ 
++            /* the cursor window's messages, and the keyboard hook's calls */
+             while (PeekMessageW( &msg, 0, 0, 0, PM_REMOVE )) DispatchMessageW( &msg );
+         }
+         for (i = 0; i < 3; i++)
+@@ -720,7 +857,7 @@
+             mouse_held[i] = want_mouse[i];
+         }
+ 
+-        Sleep( connected ? 10 : 1000 );
++        MsgWaitForMultipleObjects( 0, NULL, FALSE, connected ? 10 : 1000, QS_ALLINPUT );
+     }
+     return 0;
+ }
