@@ -1,0 +1,2100 @@
+Subject: pogueoverlay: save states, a keyboard, quit confirmation, achievements; UWP apps suspend; a menu button for touch
+
+The in-game menu gains what a console's has:
+- Save State and Load State, four slots each, for DOS games: winevdm answers the menu's WinePogueOverlayState
+  message (how many slots, a slot's time, save or load one), keeps each game's states in
+  %LOCALAPPDATA%\wine-pogue\DOS states\<folder> - <program> (POGUE_DOS_SAVEDIR, for DOSBox-X) and asks DOSBox-X to
+  save or load with a "state" line in its rect file (DOSBox-X patch 0013). DOSBox-X's own confirmations are turned off
+  in the config winevdm writes, as no controller can answer them. The Save page shows when each slot was saved, and
+  "Saved to slot N" once DOSBox-X has written it.
+- Keyboard: an on-screen keyboard (D-pad or stick, A a key, X delete, Y space, Start done; mouse, touch or a real
+  keyboard too). The game stays paused while it is used, and the text is typed once Done resumes it: with SendInput
+  for Windows programs, or (WinePogueOverlayType) by DOSBox-X on its emulated keyboard, key by key, as a game that
+  reads the keyboard's port needs. The presses that chose the letters never reach the game.
+- Quit Game asks first, on a page of its own (Cancel is chosen), as a stray A would lose what wasn't saved.
+- A controller that goes away for a second and a half opens the menu, the game paused (WINE_OVERLAY_DISCONNECT=0
+  turns it off).
+- Achievements: msxml3's fake Xbox Live keeps the achievements a game unlocks (its update request) in
+  %LOCALAPPDATA%\wine-pogue\Achievements\<folder> - <program>.txt and tells the menu, which shows a popup at the top
+  of the screen for five seconds, the game still running and keeping the input (WINE_OVERLAY_ACHIEVEMENTS=0 turns the
+  popups off). The menu's Achievements page lists them, the newest first, with when. Their names live on Xbox Live's
+  servers, so only their numbers are known. The popup is a full screen window, transparent but for its panel, as
+  gamescope stretches an overlay to the screen, and nearly clear rather than clear, as gamescope shows black where an
+  overlay is fully transparent; winex11 takes a __wine_x11_compositor_overlay of 2 as an overlay that never takes the
+  input.
+- The Xbox Live player a game has signed in (WINE_UWP_XUID set in its environment) is shown at the top: picture and
+  gamertag.
+- UWP and Windows Phone apps are suspended as Windows does, not just frozen: the app's window answers the menu's
+  pause message with 3, raises Suspending on its UI thread, waits for its deferrals (at most 5 seconds) and tells the
+  menu, which freezes it then (or after 7 seconds); closing the menu thaws it and raises Resuming.
+  WINE_OVERLAY_SUSPEND=0 freezes it at once.
+- Touch: the drop-down title bars of DOS games and Store apps (and the Store apps' windowed bar) get a menu button
+  (three lines) in front of minimise, which opens the menu; tapping the game beside the menu's panel goes back, as B.
+  SystemOverlayRightInset counts the fourth button. Without the menu (WINE_OVERLAY=0) the button is left out.
+- Six items on the main page come closer together to fit above the hints.
+diff --git a/programs/pogueoverlay/main.c b/programs/pogueoverlay/main.c
+--- a/programs/pogueoverlay/main.c
++++ b/programs/pogueoverlay/main.c
+@@ -57,6 +57,7 @@
+ #include "wincodec.h"
+ #include "xinput.h"
+ #include "wine/debug.h"
++#include "wine/default_gamerpic.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(pogueoverlay);
+ 
+@@ -69,9 +70,76 @@
+ #define TIMER_QUIT  3
+ #define TIMER_FREEZE 4
+ #define TIMER_CLOCK 5
+-
+-enum item { ITEM_RESUME, ITEM_QUIT, ITEM_COUNT };
+-static const WCHAR *item_names[ITEM_COUNT] = { L"Resume", L"Quit Game" };
++#define TIMER_STATE 6
++#define TIMER_TYPE  7
++#define TIMER_TOAST 8
++
++/* the menu's pages and their items: Save State and Load State only for a game that has save states (a DOS game: its
++ * window answers "WinePogueOverlayState", winevdm's dosbox_window.c) */
++enum page { PAGE_MAIN, PAGE_SAVE, PAGE_LOAD, PAGE_QUIT, PAGE_KEYBOARD, PAGE_ACHIEVEMENTS };
++enum action { ACT_RESUME, ACT_KEYBOARD, ACT_SAVE_PAGE, ACT_LOAD_PAGE, ACT_QUIT_PAGE, ACT_QUIT, ACT_BACK, ACT_NONE, ACT_ACHIEVEMENTS_PAGE, ACT_SAVE_SLOT = 16, ACT_LOAD_SLOT = 32 };
++struct menu_item
++{
++    int action;
++    WCHAR text[32];
++    WCHAR detail[64];   /* on the right: when the slot was saved */
++    BOOL disabled;
++};
++#define MAX_ITEMS 12
++static struct menu_item items[MAX_ITEMS];
++static int item_count, menu_page;
++static UINT state_message;
++static int state_slots;              /* the game's save state slots (0: none) */
++static int state_busy_slot = -1;     /* being saved */
++static DWORD state_asked, state_busy_ticks;
++static BOOL state_seen;
++static WCHAR state_note[80];         /* "Saved to slot 2", in the line under the logo */
++
++/* Xbox Live: the player games are told is signed in (WINE_UWP_GAMERTAG, WINE_UWP_GAMERPIC), shown at the top when the
++ * game has asked who it is, and the achievements it has unlocked (msxml3's fake Xbox Live keeps them, and tells us of
++ * each new one: WinePogueAchievement, a popup) */
++#define MAX_ACHIEVEMENTS 200
++#define ACHIEVEMENT_ROWS 4
++static UINT achievement_message;
++static BOOL player_shown;
++static WCHAR player_name[64];
++static DWORD *player_bits;
++static int player_cx, player_cy;
++static struct { WCHAR id[48]; DWORD time; } achievements[MAX_ACHIEVEMENTS];
++static int achievement_count, achievement_first;
++static BOOL achievements_shown;
++static HWND toast_hwnd;
++static int toast_step;                 /* 0..TOAST_FADE fading in, then held, then fading out */
++#define TOAST_FADE 12
++#define TOAST_STEPS (TOAST_FADE * 2 + 300)   /* about five seconds at 16 ms */
++static WCHAR toast_queue[8][2][80];    /* the title and the line under it */
++static int toast_queued;
++static void build_items(void);
++/* a controller that was connected has gone (for 1.5 s, past Steam swapping its virtual one): the menu opens, as a
++ * console's does, unless the game has WINE_OVERLAY_DISCONNECT=0 */
++static int pads_before;
++static DWORD pad_lost_at;
++static BOOL opening_for_disconnect;
++
++/* the on-screen keyboard: what is typed shows in a box while the game stays paused; Done resumes the game and types it
++ * in (SendInput, or DOSBox-X's keyboard for a DOS game: "WinePogueOverlayType", winevdm) */
++#define OSK_SHIFT 1
++#define OSK_DONE  2
++#define OSK_BACK  3
++#define OSK_ROWS  6
++#define OSK_MAX_TEXT 60
++struct osk_key
++{
++    WCHAR ch, shifted;
++    int units;   /* width, in tenths of the row */
++};
++static struct osk_key osk_keys[OSK_ROWS][10];
++static int osk_count[OSK_ROWS];
++static int osk_row, osk_col;
++static BOOL osk_shift;
++static WCHAR osk_text[OSK_MAX_TEXT + 1];
++static WCHAR typing[OSK_MAX_TEXT + 1];   /* to be typed into the game once it has the focus back */
++static UINT type_message;
+ 
+ static HWND overlay_hwnd;
+ static HHOOK key_hook, mouse_hook;
+@@ -88,6 +156,7 @@
+ static unsigned int frozen_count, frozen_size;
+ static BOOL target_frozen;
+ static BOOL target_self_paused;   /* the game paused itself when asked (WinePogueOverlayPause) */
++static BOOL target_suspending;    /* a UWP app raising Suspending: frozen when it says (wparam 2) */
+ static UINT pause_message;
+ static WCHAR *target_env;         /* the game's environment block, read as the menu opens */
+ 
+@@ -284,8 +353,9 @@
+ {
+     rect->left = (int)(60 * scale);
+     rect->right = (int)(440 * scale);
+-    rect->top = (int)((324 + 64 * i) * scale);
+-    rect->bottom = rect->top + (int)(54 * scale);
++    /* six items (save states and achievements too) come closer together to fit above the hints */
++    rect->top = (int)((324 + (item_count > 5 ? 56 : 64) * i) * scale);
++    rect->bottom = rect->top + (int)((item_count > 5 ? 48 : 54) * scale);
+ }
+ 
+ static void draw_picture( const DWORD *bits, int cx, int cy, int ox, int oy )
+@@ -382,11 +452,112 @@
+         swprintf( percent_text, ARRAY_SIZE(percent_text), L"%d%%", percent );
+         SetRect( &rect, bx + body_w + (int)(10 * scale), top, bx + body_w + (int)(80 * scale), top + line_h );
+         draw_text( percent_text, &rect, small_font, 0xffffff, 0.8f, DT_LEFT | DT_VCENTER | DT_SINGLELINE );
++        x = bx + body_w + (int)(70 * scale);
++    }
++    else x += size.cx + (int)(22 * scale);
++    if (player_shown)
++    {
++        /* the Xbox Live player the game sees: picture and gamertag */
++        if (player_bits)
++        {
++            draw_picture( player_bits, player_cx, player_cy, x, top + (line_h - player_cy) / 2 );
++            x += player_cx + (int)(8 * scale);
++        }
++        SetRect( &rect, x, top, (int)(panel_edge( top ) - 70 * scale), top + line_h );
++        draw_text( player_name, &rect, small_font, 0xffffff, 0.9f, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS );
+     }
+     DeleteObject( time_font );
+     DeleteObject( small_font );
+ }
+ 
++static void osk_init(void)
++{
++    static const WCHAR rows[4][11] = { L"1234567890", L"qwertyuiop", L"asdfghjkl'", L"zxcvbnm,.-" };
++    static const WCHAR shifted[4][11] = { L"!@#$%^&*()", L"QWERTYUIOP", L"ASDFGHJKL\"", L"ZXCVBNM;:_" };
++    static const struct osk_key row4[] = { { OSK_SHIFT, OSK_SHIFT, 2 }, { ' ', ' ', 4 }, { '\b', '\b', 2 }, { '\n', '\n', 2 } };
++    static const struct osk_key row5[] = { { OSK_DONE, OSK_DONE, 5 }, { OSK_BACK, OSK_BACK, 5 } };
++    int r, c;
++
++    for (r = 0; r < 4; r++)
++    {
++        for (c = 0; c < 10; c++) osk_keys[r][c] = (struct osk_key){ rows[r][c], shifted[r][c], 1 };
++        osk_count[r] = 10;
++    }
++    memcpy( osk_keys[4], row4, sizeof(row4) );
++    osk_count[4] = ARRAY_SIZE(row4);
++    memcpy( osk_keys[5], row5, sizeof(row5) );
++    osk_count[5] = ARRAY_SIZE(row5);
++}
++
++/* a key's place, in frame coordinates: ten units a row, under the text box */
++static void osk_key_rect( int row, int col, RECT *rect )
++{
++    int unit = (int)(44 * scale), gap = max( (int)(4 * scale), 1 ), key_h = (int)(44 * scale);
++    int left = (int)(60 * scale), top = (int)(340 * scale) + row * (key_h + gap), x = left, c;
++
++    for (c = 0; c < col; c++) x += osk_keys[row][c].units * unit;
++    SetRect( rect, x, top, x + osk_keys[row][col].units * unit - gap, top + key_h );
++}
++
++static const WCHAR *osk_label( const struct osk_key *key, WCHAR *buf )
++{
++    WCHAR ch = osk_shift ? key->shifted : key->ch;
++
++    switch (ch)
++    {
++    case OSK_SHIFT: return L"Shift";
++    case OSK_DONE: return L"Done";
++    case OSK_BACK: return L"Back";
++    case ' ': return L"Space";
++    case '\b': return L"\x232b";
++    case '\n': return L"Enter";
++    }
++    buf[0] = ch;
++    buf[1] = 0;
++    return buf;
++}
++
++static void draw_keyboard( HFONT key_font, HFONT small_font )
++{
++    WCHAR shown[OSK_MAX_TEXT * 2 + 4], buf[2];
++    int r, c, n = 0;
++    RECT rect;
++
++    /* the text box, Enter shown as \x21b5 */
++    SetRect( &rect, (int)(60 * scale), (int)(290 * scale), (int)(60 * scale) + 10 * (int)(44 * scale) - 4, (int)(330 * scale) );
++    fill_rect_gradient( rect.left, rect.top, rect.right, rect.bottom, 0xffffff, 0.10f, 0.10f );
++    fill_rect_gradient( rect.left, rect.bottom - max( (int)(2 * scale), 1 ), rect.right, rect.bottom, accent, 0.9f, 0.9f );
++    for (c = 0; osk_text[c]; c++) shown[n++] = osk_text[c] == '\n' ? 0x21b5 : osk_text[c];
++    shown[n++] = '|';
++    shown[n] = 0;
++    rect.left += (int)(10 * scale);
++    draw_text( shown, &rect, key_font, 0xffffff, 0.95f, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS );
++
++    for (r = 0; r < OSK_ROWS; r++)
++        for (c = 0; c < osk_count[r]; c++)
++        {
++            BOOL on = r == osk_row && c == osk_col;
++            BOOL lit = osk_keys[r][c].ch == OSK_SHIFT && osk_shift;
++
++            osk_key_rect( r, c, &rect );
++            fill_rect_gradient( rect.left, rect.top, rect.right, rect.bottom, on ? accent : 0xffffff,
++                                on ? 0.75f : lit ? 0.30f : 0.10f, on ? 0.75f : lit ? 0.30f : 0.10f );
++            draw_text( osk_label( &osk_keys[r][c], buf ), &rect, osk_keys[r][c].units > 1 ? small_font : key_font,
++                       0xffffff, on ? 1.0f : 0.85f, DT_CENTER | DT_VCENTER | DT_SINGLELINE );
++        }
++}
++
++static const WCHAR *achievements_note(void)
++{
++    static WCHAR note[64];
++
++    if (achievement_count > ACHIEVEMENT_ROWS)
++        swprintf( note, ARRAY_SIZE(note), L"Achievements %d\x2013%d of %d", achievement_first + 1,
++                  min( achievement_first + ACHIEVEMENT_ROWS, achievement_count ), achievement_count );
++    else swprintf( note, ARRAY_SIZE(note), L"Achievements" );
++    return note;
++}
++
+ static void draw_frame(void)
+ {
+     HFONT item_font = make_font( 28, FW_NORMAL ), item_bold = make_font( 28, FW_SEMIBOLD ), small_font = make_font( 18, FW_NORMAL );
+@@ -400,7 +571,11 @@
+     draw_status();
+ 
+     swprintf( line, ARRAY_SIZE(line), L"%s%s%s", title, title[0] ? L"  \x00b7  " : L"",
+-              target_frozen || target_self_paused ? L"Paused" : L"Still running" );
++              state_note[0] ? state_note : menu_page == PAGE_SAVE ? L"Save State" : menu_page == PAGE_LOAD ? L"Load State" :
++              menu_page == PAGE_QUIT ? L"Quit? What isn't saved is lost" :
++              menu_page == PAGE_KEYBOARD ? L"Typed in when you choose Done" :
++              menu_page == PAGE_ACHIEVEMENTS ? achievements_note() :
++              target_frozen || target_self_paused ? L"Paused" : target_suspending ? L"Pausing\x2026" : L"Still running" );
+     SetRect( &rect, (int)(80 * scale), (int)(248 * scale), (int)(width * 0.40f), (int)(280 * scale) );
+     if (icon_bits)
+     {
+@@ -409,8 +584,10 @@
+     }
+     draw_text( line, &rect, small_font, 0xffffff, 0.65f, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS );
+ 
+-    for (i = 0; i < ITEM_COUNT; i++)
++    for (i = 0; i < item_count; i++)
+     {
++        float alpha = items[i].disabled ? 0.35f : i == selected ? 1.0f : 0.85f;
++
+         item_rect( i, &rect );
+         if (i == selected)
+         {
+@@ -420,12 +597,20 @@
+         else if (i == hover_item)
+             fill_rect_gradient( rect.left, rect.top, rect.right, rect.bottom, 0xffffff, 0.10f, 0.0f );
+         rect.left += (int)(24 * scale);
+-        draw_text( item_names[i], &rect, i == selected ? item_bold : item_font, 0xffffff, i == selected ? 1.0f : 0.85f,
++        draw_text( items[i].text, &rect, i == selected ? item_bold : item_font, 0xffffff, alpha,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE );
++        if (items[i].detail[0])
++        {
++            rect.right -= (int)(20 * scale);
++            draw_text( items[i].detail, &rect, small_font, 0xffffff, alpha * 0.75f, DT_RIGHT | DT_VCENTER | DT_SINGLELINE );
++        }
+     }
+ 
++    if (menu_page == PAGE_KEYBOARD) draw_keyboard( item_font, small_font );
+     SetRect( &rect, (int)(60 * scale), height - (int)(56 * scale), (int)(width * 0.40f), height - (int)(28 * scale) );
+-    draw_text( L"A  Select     B  Resume     \x2191\x2193  Move     Esc  Resume", &rect, hint_font, 0xffffff, 0.55f,
++    draw_text( menu_page == PAGE_MAIN ? L"A  Select     B  Resume     \x2191\x2193  Move     Esc  Resume" :
++               menu_page == PAGE_KEYBOARD ? L"A  Key     X  Delete     Y  Space     B  Back     Start  Done"
++                                          : L"A  Select     B  Back     \x2191\x2193  Move     Esc  Back", &rect, hint_font, 0xffffff, 0.55f,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE );
+ 
+     DeleteObject( item_font );
+@@ -451,11 +636,13 @@
+     show_frame( 255 * min( fade_step, FADE_STEPS ) / FADE_STEPS );
+ }
+ 
+-/* the picture the game's variable names, scaled to fit a box */
+-static void load_picture( const WCHAR *name, UINT box_w, UINT box_h, DWORD **bits, int *bits_cx, int *bits_cy )
++/* the picture the game's variable names, scaled to fit a box; with no variable, the picture in memory (if any) */
++static void load_picture_or( const WCHAR *name, const BYTE *fallback, UINT fallback_size, UINT box_w, UINT box_h,
++                             DWORD **bits, int *bits_cx, int *bits_cy )
+ {
+     WCHAR value[MAX_PATH], *path = value, *dos = NULL;
+     IWICImagingFactory *factory = NULL;
++    IWICStream *stream = NULL;
+     IWICBitmapDecoder *decoder = NULL;
+     IWICBitmapFrameDecode *source = NULL;
+     IWICBitmapSource *converted = NULL;
+@@ -466,7 +653,11 @@
+ 
+     free( *bits );
+     *bits = NULL;
+-    if (!game_env( name, value, ARRAY_SIZE(value) )) return;
++    if (!game_env( name, value, ARRAY_SIZE(value) ))
++    {
++        if (!fallback) return;
++        value[0] = 0;
++    }
+     if (value[0] == '/')
+     {
+         char unix_path[MAX_PATH * 3];
+@@ -475,8 +666,15 @@
+         path = dos;
+     }
+     hr = CoCreateInstance( &CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER, &IID_IWICImagingFactory, (void **)&factory );
+-    if (SUCCEEDED(hr)) hr = IWICImagingFactory_CreateDecoderFromFilename( factory, path, NULL, GENERIC_READ,
+-                                                                          WICDecodeMetadataCacheOnDemand, &decoder );
++    if (SUCCEEDED(hr) && !value[0])
++    {
++        hr = IWICImagingFactory_CreateStream( factory, &stream );
++        if (SUCCEEDED(hr)) hr = IWICStream_InitializeFromMemory( stream, (BYTE *)fallback, fallback_size );
++        if (SUCCEEDED(hr)) hr = IWICImagingFactory_CreateDecoderFromStream( factory, (IStream *)stream, NULL,
++                                                                            WICDecodeMetadataCacheOnDemand, &decoder );
++    }
++    else if (SUCCEEDED(hr)) hr = IWICImagingFactory_CreateDecoderFromFilename( factory, path, NULL, GENERIC_READ,
++                                                                               WICDecodeMetadataCacheOnDemand, &decoder );
+     if (SUCCEEDED(hr)) hr = IWICBitmapDecoder_GetFrame( decoder, 0, &source );
+     if (SUCCEEDED(hr)) hr = WICConvertBitmapSource( &GUID_WICPixelFormat32bppPBGRA, (IWICBitmapSource *)source, &converted );
+     if (SUCCEEDED(hr)) hr = IWICBitmapSource_GetSize( converted, &cx, &cy );
+@@ -500,10 +698,16 @@
+     if (converted) IWICBitmapSource_Release( converted );
+     if (source) IWICBitmapFrameDecode_Release( source );
+     if (decoder) IWICBitmapDecoder_Release( decoder );
++    if (stream) IWICStream_Release( stream );
+     if (factory) IWICImagingFactory_Release( factory );
+     HeapFree( GetProcessHeap(), 0, dos );
+ }
+ 
++static void load_picture( const WCHAR *name, UINT box_w, UINT box_h, DWORD **bits, int *bits_cx, int *bits_cy )
++{
++    load_picture_or( name, NULL, 0, box_w, box_h, bits, bits_cx, bits_cy );
++}
++
+ static int CALLBACK font_exists( const LOGFONTW *lf, const TEXTMETRICW *tm, DWORD type, LPARAM found )
+ {
+     *(BOOL *)found = TRUE;
+@@ -648,6 +852,68 @@
+     return !_wcsicmp( wcsrchr( path, '\\' ) + 1, L"winevdm.exe" );
+ }
+ 
++/* the achievements the game has unlocked (msxml3's xbl_fake.c writes them): the newest first */
++static void read_achievements( DWORD pid )
++{
++    WCHAR exe[MAX_PATH], path[MAX_PATH + 80], *name, *folder, *dot, *p;
++    DWORD size = ARRAY_SIZE(exe), len, got;
++    HANDLE process, file;
++    char *data, *line, *next;
++
++    achievement_count = achievement_first = 0;
++    if (!(process = OpenProcess( PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid ))) return;
++    if (!QueryFullProcessImageNameW( process, 0, exe, &size )) exe[0] = 0;
++    CloseHandle( process );
++    if (!(name = wcsrchr( exe, '\\' ))) return;
++    *name++ = 0;
++    folder = (folder = wcsrchr( exe, '\\' )) ? folder + 1 : exe;
++    if ((dot = wcsrchr( name, '.' ))) *dot = 0;
++    if (!(len = GetEnvironmentVariableW( L"LOCALAPPDATA", path, ARRAY_SIZE(path) )) || len > MAX_PATH) return;
++    lstrcatW( path, L"\\wine-pogue\\Achievements" );
++    len = lstrlenW( path );
++    _snwprintf( path + len, ARRAY_SIZE(path) - len - 1, L"\\%s - %s.txt", folder, name );
++    path[ARRAY_SIZE(path) - 1] = 0;
++    for (p = path + len + 1; *p; p++) if (wcschr( L"<>:\"/\\|?*", *p )) *p = '_';
++    file = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL );
++    if (file == INVALID_HANDLE_VALUE) return;
++    size = GetFileSize( file, NULL );
++    if (size != INVALID_FILE_SIZE && size < 1024 * 1024 && (data = malloc( size + 1 )))
++    {
++        if (ReadFile( file, data, size, &got, NULL ))
++        {
++            data[got] = 0;
++            for (line = data; line && *line; line = next)
++            {
++                char *tab;
++
++                if ((next = strchr( line, '\n' ))) *next++ = 0;
++                if (!(tab = strchr( line, '\t' ))) continue;
++                *tab = 0;
++                /* the newest first: each line moves the others down */
++                memmove( achievements + 1, achievements, sizeof(achievements[0]) * min( achievement_count, MAX_ACHIEVEMENTS - 1 ) );
++                MultiByteToWideChar( CP_UTF8, 0, line, -1, achievements[0].id, ARRAY_SIZE(achievements[0].id) );
++                achievements[0].id[ARRAY_SIZE(achievements[0].id) - 1] = 0;
++                achievements[0].time = strtoul( tab + 1, NULL, 10 );
++                if (achievement_count < MAX_ACHIEVEMENTS) achievement_count++;
++            }
++        }
++        free( data );
++    }
++    CloseHandle( file );
++}
++
++/* the player a game that has asked who is signed in (WINE_UWP_XUID, set as it does) sees */
++static void read_player(void)
++{
++    WCHAR xuid[32];
++
++    player_shown = game_env( L"WINE_UWP_XUID", xuid, ARRAY_SIZE(xuid) );
++    if (!player_shown) return;
++    if (!game_env( L"WINE_UWP_GAMERTAG", player_name, ARRAY_SIZE(player_name) )) lstrcpyW( player_name, L"Player" );
++    load_picture_or( L"WINE_UWP_GAMERPIC", default_gamerpic_png, sizeof(default_gamerpic_png),
++                     (UINT)(26 * scale), (UINT)(26 * scale), &player_bits, &player_cx, &player_cy );
++}
++
+ static void open_menu(void)
+ {
+     HWND game = GetForegroundWindow();
+@@ -663,7 +929,8 @@
+     }
+     /* the game's own settings */
+     read_target_env( pid );
+-    if (!game_env_bool( L"WINE_OVERLAY", TRUE ))
++    if (!game_env_bool( L"WINE_OVERLAY", TRUE ) ||
++        (opening_for_disconnect && !game_env_bool( L"WINE_OVERLAY_DISCONNECT", TRUE )))
+     {
+         TRACE( "the game has no menu (WINE_OVERLAY=0)\n" );
+         return;
+@@ -685,14 +952,29 @@
+     if (!game_env( L"WINE_OVERLAY_TITLE", title, ARRAY_SIZE(title) )) InternalGetWindowText( game, title, ARRAY_SIZE(title) );
+     load_picture( L"WINE_OVERLAY_LOGO", (UINT)(340 * scale), (UINT)(132 * scale), &logo_bits, &logo_cx, &logo_cy );
+     load_picture( L"WINE_OVERLAY_ICON", (UINT)(30 * scale), (UINT)(30 * scale), &icon_bits, &icon_cx, &icon_cy );
++    read_player();
++    read_achievements( pid );
++    achievements_shown = player_shown || achievement_count;
+     TRACE( "menu over %p (%04lx) %s\n", game, pid, debugstr_w(title) );
+ 
+     menu_open = TRUE;
+-    selected = ITEM_RESUME;
++    {
++        DWORD_PTR result = 0;
++
++        /* a game with save states (a DOS game) says how many slots it has */
++        state_slots = 0;
++        if (SendMessageTimeoutW( game, state_message, 0, 0, SMTO_ABORTIFHUNG, 300, &result ))
++            state_slots = min( (int)result, MAX_ITEMS - 1 );
++    }
++    menu_page = PAGE_MAIN;
++    state_note[0] = 0;
++    state_busy_slot = -1;
++    selected = 0;
++    build_items();
+     hover_item = -1;
+     fade_step = 0;
+     pad_armed = 0;
+-    target_self_paused = FALSE;
++    target_self_paused = target_suspending = FALSE;
+     take_input( TRUE );
+     redraw();
+     SetWindowPos( overlay_hwnd, HWND_TOPMOST, screen_x, screen_y, width, height, SWP_SHOWWINDOW );
+@@ -712,6 +994,14 @@
+             redraw();
+             return;
+         }
++        if (result == 3)
++        {
++            /* a UWP app saves in its Suspending handlers first; frozen when it says, or after 7 seconds */
++            TRACE( "the app is suspending\n" );
++            target_suspending = TRUE;
++            SetTimer( overlay_hwnd, TIMER_FREEZE, 7000, NULL );
++            return;
++        }
+     }
+     SetTimer( overlay_hwnd, TIMER_FREEZE, 150, NULL );
+ }
+@@ -722,10 +1012,13 @@
+     menu_open = FALSE;
+     KillTimer( overlay_hwnd, TIMER_FADE );
+     KillTimer( overlay_hwnd, TIMER_CLOCK );
++    KillTimer( overlay_hwnd, TIMER_STATE );
+     KillTimer( overlay_hwnd, TIMER_FREEZE );
++    state_busy_slot = -1;
+     thaw_target();
+-    if (target_self_paused && IsWindow( target_hwnd )) PostMessageW( target_hwnd, pause_message, 0, 0 );
+-    target_self_paused = FALSE;
++    if ((target_self_paused || target_suspending) && IsWindow( target_hwnd ))
++        PostMessageW( target_hwnd, pause_message, 0, 0 );
++    target_self_paused = target_suspending = FALSE;
+     take_input( FALSE );
+     /* fully transparent first: gamescope keeps drawing an overlay's last picture after it is unmapped (Steam's own
+      * is hidden by its opacity) */
+@@ -749,31 +1042,470 @@
+     if (target_process) SetTimer( overlay_hwnd, TIMER_QUIT, 10000, NULL );
+ }
+ 
+-static void activate( int item )
++/* seconds since 1970, as winevdm gives a state's time */
++static DWORD unix_now(void)
++{
++    ULARGE_INTEGER now;
++    FILETIME ft;
++
++    GetSystemTimeAsFileTime( &ft );
++    now.LowPart = ft.dwLowDateTime;
++    now.HighPart = ft.dwHighDateTime;
++    return (DWORD)((now.QuadPart - 116444736000000000ull) / 10000000);
++}
++
++/* a time in seconds since 1970: "7:42 pm" today, else "16/12/2026  7:42 pm" */
++static void time_text( DWORD seconds, WCHAR *text, int size )
++{
++    ULARGE_INTEGER value;
++    FILETIME ft, local;
++    SYSTEMTIME st, today;
++    WCHAR date[40], time[32];
++
++    value.QuadPart = seconds * 10000000ull + 116444736000000000ull;
++    ft.dwLowDateTime = value.LowPart;
++    ft.dwHighDateTime = value.HighPart;
++    FileTimeToLocalFileTime( &ft, &local );
++    FileTimeToSystemTime( &local, &st );
++    GetLocalTime( &today );
++    if (!GetTimeFormatEx( LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &st, NULL, time, ARRAY_SIZE(time) )) time[0] = 0;
++    if (st.wYear == today.wYear && st.wMonth == today.wMonth && st.wDay == today.wDay)
++        lstrcpynW( text, time, size );
++    else
++    {
++        if (!GetDateFormatEx( LOCALE_NAME_USER_DEFAULT, DATE_SHORTDATE, &st, NULL, date, ARRAY_SIZE(date), NULL ))
++            date[0] = 0;
++        swprintf( text, size, L"%s  %s", date, time );
++    }
++}
++
++/* when a slot was saved; 0 when it is empty */
++static DWORD slot_time( int slot, WCHAR *text, int size )
++{
++    DWORD_PTR result = 0;
++
++    text[0] = 0;
++    if (!SendMessageTimeoutW( target_hwnd, state_message, 3, slot, SMTO_ABORTIFHUNG, 300, &result ) || !(DWORD)result)
++        return 0;
++    time_text( (DWORD)result, text, size );
++    return (DWORD)result;
++}
++
++static void add_item( int action, const WCHAR *text, const WCHAR *detail, BOOL disabled )
++{
++    struct menu_item *item = &items[item_count++];
++
++    item->action = action;
++    lstrcpynW( item->text, text, ARRAY_SIZE(item->text) );
++    lstrcpynW( item->detail, detail ? detail : L"", ARRAY_SIZE(item->detail) );
++    item->disabled = disabled;
++}
++
++static void build_items(void)
+ {
+-    switch (item)
++    WCHAR text[64], when[64];
++    int i;
++
++    item_count = 0;
++    switch (menu_page)
+     {
+-    case ITEM_RESUME: close_menu( TRUE ); break;
+-    case ITEM_QUIT: quit_game(); break;
++    case PAGE_MAIN:
++        add_item( ACT_RESUME, L"Resume", NULL, FALSE );
++        add_item( ACT_KEYBOARD, L"Keyboard", NULL, FALSE );
++        if (state_slots)
++        {
++            add_item( ACT_SAVE_PAGE, L"Save State", NULL, FALSE );
++            add_item( ACT_LOAD_PAGE, L"Load State", NULL, FALSE );
++        }
++        if (achievements_shown)
++        {
++            swprintf( when, ARRAY_SIZE(when), L"%d unlocked", achievement_count );
++            add_item( ACT_ACHIEVEMENTS_PAGE, L"Achievements", when, FALSE );
++        }
++        add_item( ACT_QUIT_PAGE, L"Quit Game", NULL, FALSE );
++        break;
++    case PAGE_ACHIEVEMENTS:
++        /* Xbox Live's servers have their names: only the numbers the game unlocked them by are known here */
++        if (!achievement_count) add_item( ACT_NONE, L"None unlocked yet", NULL, TRUE );
++        for (i = achievement_first; i < achievement_count && i < achievement_first + ACHIEVEMENT_ROWS; i++)
++        {
++            swprintf( text, ARRAY_SIZE(text), L"Achievement %s", achievements[i].id );
++            time_text( achievements[i].time, when, ARRAY_SIZE(when) );
++            add_item( ACT_NONE, text, when, FALSE );
++        }
++        add_item( ACT_BACK, L"Back", NULL, FALSE );
++        break;
++    case PAGE_KEYBOARD:
++        break;   /* its keys instead (draw_keyboard) */
++    case PAGE_QUIT:
++        /* asked first: a stray A would lose what wasn't saved */
++        add_item( ACT_BACK, L"Cancel", NULL, FALSE );
++        add_item( ACT_QUIT, L"Quit Game", NULL, FALSE );
++        break;
++    case PAGE_SAVE:
++    case PAGE_LOAD:
++        for (i = 0; i < state_slots && item_count < MAX_ITEMS - 1; i++)
++        {
++            BOOL empty = !slot_time( i, when, ARRAY_SIZE(when) );
++
++            swprintf( text, ARRAY_SIZE(text), L"Slot %d", i + 1 );
++            if (menu_page == PAGE_SAVE) add_item( ACT_SAVE_SLOT + i, text, empty ? L"Empty" : when, FALSE );
++            else add_item( ACT_LOAD_SLOT + i, text, empty ? L"Empty" : when, empty );
++        }
++        add_item( ACT_BACK, L"Back", NULL, FALSE );
++        break;
++    }
++    if (selected >= item_count) selected = item_count - 1;
++}
++
++static void go_page( int page, int select_action )
++{
++    int i;
++
++    menu_page = page;
++    state_note[0] = 0;
++    selected = 0;
++    build_items();
++    for (i = 0; i < item_count; i++)
++        if (items[i].action == select_action) selected = i;
++    /* the first slot that can be chosen */
++    while (selected < item_count - 1 && items[selected].disabled) selected++;
++    redraw();
++}
++
++static void back_or_resume(void)
++{
++    if (menu_page == PAGE_SAVE) go_page( PAGE_MAIN, ACT_SAVE_PAGE );
++    else if (menu_page == PAGE_LOAD) go_page( PAGE_MAIN, ACT_LOAD_PAGE );
++    else if (menu_page == PAGE_QUIT) go_page( PAGE_MAIN, ACT_QUIT_PAGE );
++    else if (menu_page == PAGE_KEYBOARD) go_page( PAGE_MAIN, ACT_KEYBOARD );
++    else if (menu_page == PAGE_ACHIEVEMENTS) go_page( PAGE_MAIN, ACT_ACHIEVEMENTS_PAGE );
++    else close_menu( TRUE );
++}
++
++static void save_state( int slot )
++{
++    DWORD_PTR result = 0;
++
++    if (state_busy_slot >= 0) return;
++    if (!SendMessageTimeoutW( target_hwnd, state_message, 1, slot, SMTO_ABORTIFHUNG, 500, &result ) || !result)
++    {
++        swprintf( state_note, ARRAY_SIZE(state_note), L"Couldn't save to slot %d", slot + 1 );
++        redraw();
++        return;
++    }
++    /* done when the slot's file has a time from now on (DOSBox-X saves within a second or so) */
++    state_busy_slot = slot;
++    state_asked = unix_now();
++    state_busy_ticks = GetTickCount();
++    state_seen = FALSE;
++    swprintf( state_note, ARRAY_SIZE(state_note), L"Saving to slot %d\x2026", slot + 1 );
++    SetTimer( overlay_hwnd, TIMER_STATE, 250, NULL );
++    redraw();
++}
++
++static void check_state_saved(void)
++{
++    WCHAR when[64];
++    int slot = state_busy_slot;
++    DWORD time;
++
++    if (slot < 0 || !menu_open)
++    {
++        KillTimer( overlay_hwnd, TIMER_STATE );
++        return;
++    }
++    time = slot_time( slot, when, ARRAY_SIZE(when) );
++    if (time && time >= state_asked)
++    {
++        /* seen once: the next look, a quarter of a second on, finds it written */
++        if (!state_seen)
++        {
++            state_seen = TRUE;
++            return;
++        }
++        swprintf( state_note, ARRAY_SIZE(state_note), L"Saved to slot %d", slot + 1 );
++    }
++    else if (GetTickCount() - state_busy_ticks > 15000)
++        swprintf( state_note, ARRAY_SIZE(state_note), L"Couldn't save to slot %d", slot + 1 );
++    else return;
++    KillTimer( overlay_hwnd, TIMER_STATE );
++    state_busy_slot = -1;
++    {
++        int keep = selected;
++
++        build_items();
++        selected = keep;
++    }
++    redraw();
++}
++
++static void load_state( int slot )
++{
++    DWORD_PTR result = 0;
++
++    if (state_busy_slot >= 0) return;
++    if (!SendMessageTimeoutW( target_hwnd, state_message, 2, slot, SMTO_ABORTIFHUNG, 500, &result ) || !result)
++    {
++        swprintf( state_note, ARRAY_SIZE(state_note), L"Couldn't load slot %d", slot + 1 );
++        redraw();
++        return;
++    }
++    /* back to the game, as it was when the slot was saved */
++    close_menu( TRUE );
++}
++
++static void activate( int item )
++{
++    int action;
++
++    if (item < 0 || item >= item_count || items[item].disabled) return;
++    action = items[item].action;
++    switch (action)
++    {
++    case ACT_RESUME: close_menu( TRUE ); break;
++    case ACT_QUIT: quit_game(); break;
++    case ACT_SAVE_PAGE: go_page( PAGE_SAVE, -1 ); break;
++    case ACT_LOAD_PAGE: go_page( PAGE_LOAD, -1 ); break;
++    case ACT_QUIT_PAGE: go_page( PAGE_QUIT, ACT_BACK ); break;
++    case ACT_ACHIEVEMENTS_PAGE:
++        achievement_first = 0;
++        go_page( PAGE_ACHIEVEMENTS, -1 );
++        break;
++    case ACT_NONE: break;
++    case ACT_KEYBOARD:
++        osk_row = 1;
++        osk_col = 0;
++        go_page( PAGE_KEYBOARD, -1 );
++        break;
++    case ACT_BACK: back_or_resume(); break;
++    default:
++        if (action >= ACT_LOAD_SLOT) load_state( action - ACT_LOAD_SLOT );
++        else if (action >= ACT_SAVE_SLOT) save_state( action - ACT_SAVE_SLOT );
++        break;
+     }
+ }
+ 
+ static void move_selection( int delta )
+ {
+-    selected = (selected + delta + ITEM_COUNT) % ITEM_COUNT;
++    int i;
++
++    if (!item_count) return;
++    /* the achievements list scrolls at its ends */
++    if (menu_page == PAGE_ACHIEVEMENTS && achievement_count > ACHIEVEMENT_ROWS)
++    {
++        int rows = min( ACHIEVEMENT_ROWS, achievement_count - achievement_first );
++
++        if (delta > 0 && selected == rows - 1 && achievement_first + rows < achievement_count)
++        {
++            achievement_first++;
++            build_items();
++            redraw();
++            return;
++        }
++        if (delta < 0 && selected == 0 && achievement_first > 0)
++        {
++            achievement_first--;
++            build_items();
++            redraw();
++            return;
++        }
++    }
++    /* past the slots that can't be chosen */
++    for (i = 0; i < item_count; i++)
++    {
++        selected = (selected + delta + item_count) % item_count;
++        if (!items[selected].disabled) break;
++    }
++    redraw();
++}
++
++static void type_into_game(void);
++
++static void osk_press( WCHAR ch )
++{
++    int len = lstrlenW( osk_text );
++
++    switch (ch)
++    {
++    case OSK_SHIFT: osk_shift = !osk_shift; break;
++    case OSK_BACK: go_page( PAGE_MAIN, ACT_KEYBOARD ); return;
++    case OSK_DONE:
++        /* back to the game, then what was typed goes into it once it has the focus */
++        lstrcpyW( typing, osk_text );
++        osk_text[0] = 0;
++        close_menu( TRUE );
++        if (typing[0]) SetTimer( overlay_hwnd, TIMER_TYPE, 300, NULL );
++        return;
++    case '\b': if (len) osk_text[len - 1] = 0; break;
++    default:
++        if (len < OSK_MAX_TEXT)
++        {
++            osk_text[len] = ch;
++            osk_text[len + 1] = 0;
++        }
++        /* one letter in capitals, as a phone's keyboard */
++        if (osk_shift && ch != ' ' && ch != '\n') osk_shift = FALSE;
++        break;
++    }
+     redraw();
+ }
+ 
++static void osk_press_selected(void)
++{
++    const struct osk_key *key = &osk_keys[osk_row][osk_col];
++
++    osk_press( osk_shift ? key->shifted : key->ch );
++}
++
++/* moves on the keyboard: up and down keep to the key nearest the same place */
++static void osk_move( int dx, int dy )
++{
++    RECT rect, other;
++    int c, best, best_dist, center;
++
++    if (dx) osk_col = (osk_col + dx + osk_count[osk_row]) % osk_count[osk_row];
++    if (dy)
++    {
++        osk_key_rect( osk_row, osk_col, &rect );
++        center = (rect.left + rect.right) / 2;
++        osk_row = (osk_row + dy + OSK_ROWS) % OSK_ROWS;
++        best = 0;
++        best_dist = INT_MAX;
++        for (c = 0; c < osk_count[osk_row]; c++)
++        {
++            osk_key_rect( osk_row, c, &other );
++            if (abs( (other.left + other.right) / 2 - center ) < best_dist)
++            {
++                best_dist = abs( (other.left + other.right) / 2 - center );
++                best = c;
++            }
++        }
++        osk_col = best;
++    }
++    redraw();
++}
++
++static BOOL osk_key_at( POINT pt, int *row, int *col )
++{
++    RECT rect;
++    int r, c;
++
++    pt.x -= screen_x;
++    pt.y -= screen_y;
++    for (r = 0; r < OSK_ROWS; r++)
++        for (c = 0; c < osk_count[r]; c++)
++        {
++            osk_key_rect( r, c, &rect );
++            if (PtInRect( &rect, pt ))
++            {
++                *row = r;
++                *col = c;
++                return TRUE;
++            }
++        }
++    return FALSE;
++}
++
++/* a real keyboard types into the box too */
++static BOOL osk_real_key( WORD vk )
++{
++    BOOL shift = (GetAsyncKeyState( VK_SHIFT ) & 0x8000) != 0;
++    WCHAR ch = 0;
++
++    if (vk >= 'A' && vk <= 'Z') ch = shift ? vk : vk - 'A' + 'a';
++    else if (vk >= '0' && vk <= '9') ch = shift ? L")!@#$%^&*("[vk - '0'] : vk;
++    else switch (vk)
++    {
++    case VK_SPACE: ch = ' '; break;
++    case VK_BACK: ch = '\b'; break;
++    case VK_RETURN: ch = '\n'; break;
++    case VK_OEM_COMMA: ch = shift ? ';' : ','; break;
++    case VK_OEM_PERIOD: ch = shift ? ':' : '.'; break;
++    case VK_OEM_MINUS: ch = shift ? '_' : '-'; break;
++    case VK_OEM_7: ch = shift ? '"' : '\''; break;
++    case VK_LEFT: osk_move( -1, 0 ); return TRUE;
++    case VK_RIGHT: osk_move( 1, 0 ); return TRUE;
++    case VK_UP: osk_move( 0, -1 ); return TRUE;
++    case VK_DOWN: osk_move( 0, 1 ); return TRUE;
++    case VK_ESCAPE: osk_press( OSK_BACK ); return TRUE;
++    case VK_TAB: osk_press( OSK_DONE ); return TRUE;
++    default: return FALSE;
++    }
++    {
++        BOOL keep = osk_shift;
++
++        osk_shift = FALSE;
++        osk_press( ch );
++        osk_shift = keep && ch == ' ';
++    }
++    return TRUE;
++}
++
++/* what the keyboard typed, into the game: a DOS game's DOSBox-X types it (winevdm answers "WinePogueOverlayType"),
++ * the others get each key as a real keyboard's (its virtual key and scan code, Shift around it), or as a character
++ * when no key makes it */
++static void type_into_game(void)
++{
++    DWORD_PTR result = 0;
++    WCHAR *p;
++
++    KillTimer( overlay_hwnd, TIMER_TYPE );
++    if (!typing[0] || !IsWindow( target_hwnd )) return;
++    if (SendMessageTimeoutW( target_hwnd, type_message, 0, 0, SMTO_ABORTIFHUNG, 300, &result ) && result)
++    {
++        WCHAR name[OSK_MAX_TEXT + 1];
++        ATOM atom;
++
++        for (p = typing; *p; p++) name[p - typing] = *p == '\n' ? '\r' : *p;
++        name[p - typing] = 0;
++        if ((atom = GlobalAddAtomW( name )))
++        {
++            SendMessageTimeoutW( target_hwnd, type_message, 1, atom, SMTO_ABORTIFHUNG, 1000, &result );
++            GlobalDeleteAtom( atom );
++        }
++        typing[0] = 0;
++        return;
++    }
++    for (p = typing; *p; p++)
++    {
++        INPUT input[4] = { 0 };
++        SHORT scan = *p == '\n' ? VK_RETURN : VkKeyScanW( *p );
++        UINT n = 0, i;
++
++        for (i = 0; i < ARRAY_SIZE(input); i++) input[i].type = INPUT_KEYBOARD;
++        if (scan != -1)
++        {
++            WORD vk = LOBYTE(scan);
++            BOOL shift = (HIBYTE(scan) & 1) != 0;
++
++            if (shift) input[n++].ki = (KEYBDINPUT){ VK_SHIFT, MapVirtualKeyW( VK_SHIFT, MAPVK_VK_TO_VSC ), 0 };
++            input[n++].ki = (KEYBDINPUT){ vk, MapVirtualKeyW( vk, MAPVK_VK_TO_VSC ), 0 };
++            input[n++].ki = (KEYBDINPUT){ vk, MapVirtualKeyW( vk, MAPVK_VK_TO_VSC ), KEYEVENTF_KEYUP };
++            if (shift) input[n++].ki = (KEYBDINPUT){ VK_SHIFT, MapVirtualKeyW( VK_SHIFT, MAPVK_VK_TO_VSC ), KEYEVENTF_KEYUP };
++        }
++        else
++        {
++            input[n++].ki = (KEYBDINPUT){ 0, *p, KEYEVENTF_UNICODE };
++            input[n++].ki = (KEYBDINPUT){ 0, *p, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP };
++        }
++        SendInput( n, input, sizeof(INPUT) );
++        Sleep( 30 );   /* a game that polls its keyboard sees each key */
++    }
++    typing[0] = 0;
++}
++
+ static void menu_key( WORD vk )
+ {
++    if (menu_page == PAGE_KEYBOARD && osk_real_key( vk )) return;
+     switch (vk)
+     {
+     case VK_UP: case 'W': move_selection( -1 ); break;
+     case VK_DOWN: case 'S': case VK_TAB: move_selection( 1 ); break;
+     case VK_RETURN: case VK_SPACE: activate( selected ); break;
+-    case VK_ESCAPE: case VK_BACK: close_menu( TRUE ); break;
+-    case 'R': activate( ITEM_RESUME ); break;
+-    case 'Q': activate( ITEM_QUIT ); break;
++    case VK_ESCAPE: case VK_BACK: back_or_resume(); break;
++    case 'R': if (menu_page == PAGE_MAIN) close_menu( TRUE ); break;
++    case 'Q': if (menu_page == PAGE_MAIN) go_page( PAGE_QUIT, ACT_BACK ); break;
+     }
+ }
+ 
+@@ -784,7 +1516,7 @@
+ 
+     pt.x -= screen_x;
+     pt.y -= screen_y;
+-    for (i = 0; i < ITEM_COUNT; i++)
++    for (i = 0; i < item_count; i++)
+     {
+         item_rect( i, &rect );
+         if (PtInRect( &rect, pt )) return i;
+@@ -831,23 +1563,48 @@
+ 
+ static void menu_mouse( UINT msg, POINT pt )
+ {
+-    int item = item_at( pt );
++    int item = item_at( pt ), row, col;
+ 
++    if (menu_page == PAGE_KEYBOARD)
++    {
++        if (!osk_key_at( pt, &row, &col ))
++        {
++            /* a tap on the game beside it: back */
++            if (msg == WM_LBUTTONUP && pt.x - screen_x > panel_edge( pt.y - screen_y ) + 40 * scale) osk_press( OSK_BACK );
++            return;
++        }
++        if (msg == WM_MOUSEMOVE && (row != osk_row || col != osk_col))
++        {
++            osk_row = row;
++            osk_col = col;
++            redraw();
++        }
++        else if (msg == WM_LBUTTONUP)
++        {
++            osk_row = row;
++            osk_col = col;
++            osk_press_selected();
++        }
++        else if (msg == WM_RBUTTONUP) osk_press( OSK_BACK );
++        return;
++    }
+     switch (msg)
+     {
+     case WM_MOUSEMOVE:
+         if (item != hover_item)
+         {
+             hover_item = item;
+-            if (item >= 0) selected = item;
++            if (item >= 0 && !items[item].disabled) selected = item;
+             redraw();
+         }
+         break;
+     case WM_LBUTTONUP:
+         if (item >= 0) activate( item );
++        /* a tap (or click) on the game beside the panel: back, as B */
++        else if (pt.x - screen_x > panel_edge( pt.y - screen_y ) + 40 * scale) back_or_resume();
+         break;
+     case WM_RBUTTONUP:
+-        close_menu( TRUE );
++        back_or_resume();
+         break;
+     }
+ }
+@@ -857,24 +1614,56 @@
+ #define XINPUT_GAMEPAD_GUIDE 0x0400   /* XInputGetStateEx's */
+ #define PAD_MENU_CHORD (XINPUT_GAMEPAD_BACK | XINPUT_GAMEPAD_B)
+ #define PAD_MENU_CHORD_HELD (XINPUT_GAMEPAD_BACK | XINPUT_GAMEPAD_GUIDE)   /* B, held back by winebus */
++#define PAD_DIRECTIONS (XINPUT_GAMEPAD_DPAD_UP | XINPUT_GAMEPAD_DPAD_DOWN | XINPUT_GAMEPAD_DPAD_LEFT | XINPUT_GAMEPAD_DPAD_RIGHT)
+ #define PAD_IS_CHORD(b) (((b) & PAD_MENU_CHORD) == PAD_MENU_CHORD || ((b) & PAD_MENU_CHORD_HELD) == PAD_MENU_CHORD_HELD)
+ #define PAD_ACTIONS (XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_START)
+ static void poll_pads(void)
+ {
+     WORD buttons = 0, pressed, released;
+-    SHORT stick = 0;
++    SHORT stick = 0, stick_x = 0;
+     DWORD i, now = GetTickCount();
+     XINPUT_STATE state;
+ 
++    int connected = 0;
++
+     if (!pXInputGetState) return;
+     for (i = 0; i < XUSER_MAX_COUNT; i++)
+     {
+         if (pXInputGetState( i, &state )) continue;
++        connected++;
+         buttons |= state.Gamepad.wButtons;
+         if (abs( state.Gamepad.sThumbLY ) > abs( stick )) stick = state.Gamepad.sThumbLY;
++        if (abs( state.Gamepad.sThumbLX ) > abs( stick_x )) stick_x = state.Gamepad.sThumbLX;
+     }
+     if (stick > 16000) buttons |= XINPUT_GAMEPAD_DPAD_UP;
+     if (stick < -16000) buttons |= XINPUT_GAMEPAD_DPAD_DOWN;
++    if (stick_x > 16000) buttons |= XINPUT_GAMEPAD_DPAD_RIGHT;
++    if (stick_x < -16000) buttons |= XINPUT_GAMEPAD_DPAD_LEFT;
++    if (connected < pads_before)
++    {
++        if (!pad_lost_at) pad_lost_at = now | 1;
++        else if (now - pad_lost_at >= 1500)
++        {
++            pad_lost_at = 0;
++            pads_before = connected;
++            if (!menu_open)
++            {
++                opening_for_disconnect = TRUE;
++                open_menu();
++                opening_for_disconnect = FALSE;
++                if (menu_open)
++                {
++                    lstrcpyW( state_note, L"Controller disconnected" );
++                    redraw();
++                }
++            }
++        }
++    }
++    else
++    {
++        pad_lost_at = 0;
++        pads_before = connected;
++    }
+     pressed = buttons & ~pad_last;
+     if (!menu_open)
+     {
+@@ -888,21 +1677,219 @@
+         return;
+     }
+     /* a held direction repeats */
+-    if ((buttons & (XINPUT_GAMEPAD_DPAD_UP | XINPUT_GAMEPAD_DPAD_DOWN)) && !pressed && now >= pad_repeat_at)
+-        pressed |= buttons & (XINPUT_GAMEPAD_DPAD_UP | XINPUT_GAMEPAD_DPAD_DOWN);
+-    if (pressed & (XINPUT_GAMEPAD_DPAD_UP | XINPUT_GAMEPAD_DPAD_DOWN))
+-        pad_repeat_at = now + ((pad_last & (XINPUT_GAMEPAD_DPAD_UP | XINPUT_GAMEPAD_DPAD_DOWN)) ? 120 : 400);
++    if ((buttons & PAD_DIRECTIONS) && !(pressed & PAD_DIRECTIONS) && now >= pad_repeat_at)
++        pressed |= buttons & PAD_DIRECTIONS;
++    if (pressed & PAD_DIRECTIONS)
++        pad_repeat_at = now + ((pad_last & PAD_DIRECTIONS) ? 120 : 400);
+     released = pad_last & ~buttons & pad_armed;
+     pad_armed = (pad_armed | (pressed & PAD_ACTIONS)) & buttons;
+     pad_last = buttons;
++    if (menu_page == PAGE_KEYBOARD)
++    {
++        if (pressed & XINPUT_GAMEPAD_DPAD_UP) osk_move( 0, -1 );
++        if (pressed & XINPUT_GAMEPAD_DPAD_DOWN) osk_move( 0, 1 );
++        if (pressed & XINPUT_GAMEPAD_DPAD_LEFT) osk_move( -1, 0 );
++        if (pressed & XINPUT_GAMEPAD_DPAD_RIGHT) osk_move( 1, 0 );
++        if (pressed & XINPUT_GAMEPAD_X) osk_press( '\b' );
++        if (pressed & XINPUT_GAMEPAD_Y) osk_press( ' ' );
++        if (released & XINPUT_GAMEPAD_A) osk_press_selected();
++        else if (released & XINPUT_GAMEPAD_B) osk_press( OSK_BACK );
++        else if (released & XINPUT_GAMEPAD_START) osk_press( OSK_DONE );
++        return;
++    }
+     if (pressed & XINPUT_GAMEPAD_DPAD_UP) move_selection( -1 );
+     if (pressed & XINPUT_GAMEPAD_DPAD_DOWN) move_selection( 1 );
+     if (released & XINPUT_GAMEPAD_A) activate( selected );
+-    else if (released & (XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_START)) close_menu( TRUE );
++    else if (released & XINPUT_GAMEPAD_B) back_or_resume();
++    else if (released & XINPUT_GAMEPAD_START) close_menu( TRUE );
++}
++
++/* ---- the achievement popup: a panel at the top of the screen for five seconds, over the game, which keeps the input
++ * (it isn't paused). Drawn with the menu's helpers, pointed at its own picture for the time. The window covers the
++ * screen, transparent but for the panel, as gamescope stretches an overlay window to the whole screen. ---- */
++static HDC toast_dc, toast_mask_dc;
++static HBITMAP toast_bitmap, toast_mask_bitmap;
++static DWORD *toast_bits, *toast_mask_bits;
++static int toast_x, toast_y, toast_w, toast_h;
++static DWORD *toast_pic;
++static int toast_pic_cx, toast_pic_cy;
++
++static void toast_show( BYTE opacity )
++{
++    BLENDFUNCTION blend = { AC_SRC_OVER, 0, opacity, AC_SRC_ALPHA };
++    POINT pos = { toast_x, toast_y }, origin = { 0, 0 };
++    SIZE size = { toast_w, toast_h };
++
++    GdiFlush();
++    UpdateLayeredWindow( toast_hwnd, NULL, &pos, &size, toast_dc, &origin, 0, &blend, ULW_ALPHA );
++}
++
++static void toast_draw(void)
++{
++    MONITORINFO info = { sizeof(info) };
++    BITMAPINFO bmi = { { sizeof(bmi.bmiHeader) } };
++    DWORD *saved_frame = frame_bits, *saved_mask = mask_bits;
++    int saved_width = width, saved_height = height;
++    float saved_scale = scale;
++    HDC saved_mask_dc = mask_dc;
++    HFONT small_font, big_font;
++    RECT rect;
++    int pad, text_x;
++
++    int px, py, pw, ph;
++
++    GetMonitorInfoW( MonitorFromWindow( GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY ), &info );
++    scale = (info.rcMonitor.bottom - info.rcMonitor.top) / 720.0f;
++    toast_x = info.rcMonitor.left;
++    toast_y = info.rcMonitor.top;
++    toast_w = info.rcMonitor.right - info.rcMonitor.left;
++    toast_h = info.rcMonitor.bottom - info.rcMonitor.top;
++    pw = (int)(440 * scale);
++    ph = (int)(92 * scale);
++    px = (toast_w - pw) / 2;
++    py = (int)(36 * scale);
++
++    if (toast_bitmap) DeleteObject( toast_bitmap );
++    if (toast_mask_bitmap) DeleteObject( toast_mask_bitmap );
++    bmi.bmiHeader.biWidth = toast_w;
++    bmi.bmiHeader.biHeight = -toast_h;
++    bmi.bmiHeader.biPlanes = 1;
++    bmi.bmiHeader.biBitCount = 32;
++    bmi.bmiHeader.biCompression = BI_RGB;
++    toast_bitmap = CreateDIBSection( NULL, &bmi, DIB_RGB_COLORS, (void **)&toast_bits, NULL, 0 );
++    toast_mask_bitmap = CreateDIBSection( NULL, &bmi, DIB_RGB_COLORS, (void **)&toast_mask_bits, NULL, 0 );
++    if (!toast_bitmap || !toast_mask_bitmap)
++    {
++        scale = saved_scale;
++        return;
++    }
++    SelectObject( toast_dc, toast_bitmap );
++    SelectObject( toast_mask_dc, toast_mask_bitmap );
++
++    frame_bits = toast_bits;
++    mask_bits = toast_mask_bits;
++    mask_dc = toast_mask_dc;
++    width = toast_w;
++    height = toast_h;
++
++    /* nearly clear rather than clear: gamescope shows black where an overlay is fully transparent */
++    {
++        int i;
++        for (i = 0; i < toast_w * toast_h; i++) toast_bits[i] = 0x01000000;
++    }
++    fill_rect_gradient( px, py, px + pw, py + ph, 0x0d1220, 0.94f, 0.90f );
++    fill_rect_gradient( px, py, px + max( (int)(5 * scale), 2 ), py + ph, accent, 1.0f, 1.0f );
++    fill_rect_gradient( px, py, px + pw, py + max( (int)(1 * scale), 1 ), accent, 0.6f, 0.0f );
++    pad = (int)(14 * scale);
++    text_x = px + (int)(20 * scale);
++    if (toast_pic)
++    {
++        draw_picture( toast_pic, toast_pic_cx, toast_pic_cy, text_x, py + (ph - toast_pic_cy) / 2 );
++        text_x += toast_pic_cx + pad;
++    }
++    small_font = make_font( 15, FW_NORMAL );
++    big_font = make_font( 23, FW_SEMIBOLD );
++    SetRect( &rect, text_x, py + (int)(12 * scale), px + pw - pad, py + (int)(32 * scale) );
++    draw_text( L"Achievement unlocked", &rect, small_font, accent, 1.0f, DT_LEFT | DT_VCENTER | DT_SINGLELINE );
++    SetRect( &rect, text_x, py + (int)(32 * scale), px + pw - pad, py + (int)(62 * scale) );
++    draw_text( toast_queue[0][0], &rect, big_font, 0xffffff, 1.0f, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS );
++    SetRect( &rect, text_x, py + (int)(62 * scale), px + pw - pad, py + (int)(82 * scale) );
++    draw_text( toast_queue[0][1], &rect, small_font, 0xffffff, 0.65f, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS );
++    DeleteObject( small_font );
++    DeleteObject( big_font );
++
++    frame_bits = saved_frame;
++    mask_bits = saved_mask;
++    mask_dc = saved_mask_dc;
++    width = saved_width;
++    height = saved_height;
++    scale = saved_scale;
++}
++
++static void toast_next(void)
++{
++    if (!toast_queued)
++    {
++        toast_show( 0 );
++        ShowWindow( toast_hwnd, SW_HIDE );
++        KillTimer( overlay_hwnd, TIMER_TOAST );
++        return;
++    }
++    toast_draw();
++    toast_step = 0;
++    toast_show( 0 );
++    SetWindowPos( toast_hwnd, HWND_TOPMOST, toast_x, toast_y, toast_w, toast_h, SWP_NOACTIVATE | SWP_SHOWWINDOW );
++    SetTimer( overlay_hwnd, TIMER_TOAST, 16, NULL );
++}
++
++static void toast_tick(void)
++{
++    int step = ++toast_step;
++
++    if (step < TOAST_FADE) toast_show( 255 * step / TOAST_FADE );
++    else if (step == TOAST_FADE) toast_show( 255 );
++    else if (step > TOAST_STEPS - TOAST_FADE && step < TOAST_STEPS) toast_show( 255 * (TOAST_STEPS - step) / TOAST_FADE );
++    else if (step >= TOAST_STEPS)
++    {
++        memmove( toast_queue, toast_queue + 1, sizeof(toast_queue[0]) * (ARRAY_SIZE(toast_queue) - 1) );
++        toast_queued--;
++        toast_next();
++    }
++}
++
++/* msxml3's fake Xbox Live: the game (process wparam) unlocked the achievement named by the global atom lparam */
++static void achievement_popup( DWORD pid, ATOM atom )
++{
++    WCHAR id[64], game[200], name[64];
++    float saved_scale = scale;
++    MONITORINFO info = { sizeof(info) };
++
++    id[0] = 0;
++    GlobalGetAtomNameW( atom, id, ARRAY_SIZE(id) );
++    GlobalDeleteAtom( atom );
++    if (!id[0]) return;
++    TRACE( "achievement %s of %04lx\n", debugstr_w(id), pid );
++    if (menu_open && pid == target_pid)
++    {
++        read_achievements( pid );
++        build_items();
++        redraw();
++    }
++    if (!menu_open) read_target_env( pid );
++    if (toast_queued >= ARRAY_SIZE(toast_queue)) return;
++    if (!game_env( L"WINE_OVERLAY_TITLE", game, ARRAY_SIZE(game) )) game[0] = 0;
++    if (!game_env( L"WINE_UWP_GAMERTAG", name, ARRAY_SIZE(name) )) lstrcpyW( name, L"Player" );
++    swprintf( toast_queue[toast_queued][0], ARRAY_SIZE(toast_queue[0][0]), L"Achievement %s", id );
++    swprintf( toast_queue[toast_queued][1], ARRAY_SIZE(toast_queue[0][1]), L"%s%s%s", name, game[0] ? L"  \x00b7  " : L"", game );
++    if (!toast_queued)
++    {
++        GetMonitorInfoW( MonitorFromWindow( GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY ), &info );
++        scale = (info.rcMonitor.bottom - info.rcMonitor.top) / 720.0f;
++        load_picture_or( L"WINE_UWP_GAMERPIC", default_gamerpic_png, sizeof(default_gamerpic_png),
++                         (UINT)(64 * scale), (UINT)(64 * scale), &toast_pic, &toast_pic_cx, &toast_pic_cy );
++        scale = saved_scale;
++    }
++    if (!toast_queued++) toast_next();
+ }
+ 
+ static LRESULT CALLBACK overlay_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
+ {
++    if (msg == achievement_message && msg)
++    {
++        achievement_popup( wparam, lparam );
++        return 0;
++    }
++    if (msg == pause_message && wparam == 2)
++    {
++        /* the app has suspended (its Suspending handlers and deferrals are done): frozen now, as Windows does */
++        if (menu_open && target_suspending && !target_frozen)
++        {
++            KillTimer( hwnd, TIMER_FREEZE );
++            freeze_target();
++            redraw();
++        }
++        return 0;
++    }
+     switch (msg)
+     {
+     case WM_OVERLAY_TOGGLE:
+@@ -930,6 +1917,15 @@
+         case TIMER_PAD:
+             poll_pads();
+             break;
++        case TIMER_STATE:
++            check_state_saved();
++            break;
++        case TIMER_TYPE:
++            type_into_game();
++            break;
++        case TIMER_TOAST:
++            toast_tick();
++            break;
+         case TIMER_CLOCK:
+             if (menu_open)
+             {
+@@ -1024,6 +2020,19 @@
+     SetPropW( overlay_hwnd, L"__wine_x11_compositor_overlay", (HANDLE)1 );
+     key_hook = SetWindowsHookExW( WH_KEYBOARD_LL, menu_key_proc, cls.hInstance, 0 );
+     pause_message = RegisterWindowMessageW( L"WinePogueOverlayPause" );
++    state_message = RegisterWindowMessageW( L"WinePogueOverlayState" );
++    type_message = RegisterWindowMessageW( L"WinePogueOverlayType" );
++    achievement_message = RegisterWindowMessageW( L"WinePogueAchievement" );
++    /* the achievement popup: over the game, never taking its input (2: gamescope gives it none either) */
++    cls.lpfnWndProc = DefWindowProcW;
++    cls.lpszClassName = L"PogueOverlayPopup";
++    RegisterClassW( &cls );
++    toast_hwnd = CreateWindowExW( WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
++                                  L"PogueOverlayPopup", L"Achievement", WS_POPUP, 0, 0, 1, 1, NULL, NULL, cls.hInstance, NULL );
++    SetPropW( toast_hwnd, L"__wine_x11_compositor_overlay", (HANDLE)2 );
++    toast_dc = CreateCompatibleDC( NULL );
++    toast_mask_dc = CreateCompatibleDC( NULL );
++    osk_init();
+     SetTimer( overlay_hwnd, TIMER_PAD, 25, NULL );
+     if (open) PostMessageW( overlay_hwnd, WM_OVERLAY_OPEN, 0, 0 );
+     TRACE( "ready\n" );
+diff --git a/programs/winevdm/dosbox_window.c b/programs/winevdm/dosbox_window.c
+--- a/programs/winevdm/dosbox_window.c
++++ b/programs/winevdm/dosbox_window.c
+@@ -45,7 +45,11 @@
+ #define FRAME 4                  /* the frame around the picture, which resizes the window */
+ #define BUTTON_WIDTH 46
+ #define DROPDOWN_ZONE 2          /* the pointer this close to the top of the screen brings the bar down */
+-enum { BAR_MINIMIZE, BAR_FULLSCREEN, BAR_CLOSE, BAR_NONE };
++enum { BAR_MENU, BAR_MINIMIZE, BAR_FULLSCREEN, BAR_CLOSE, BAR_NONE };
++/* the in-game menu's button (three lines) comes first, for a touch screen; not when the game has no menu
++ * (WINE_OVERLAY=0) */
++static int first_button = BAR_MENU;
++#define BAR_BUTTONS (BAR_NONE - first_button)
+ 
+ static HWND host, dropdown;
+ static WCHAR rect_file[MAX_PATH], request_file[MAX_PATH];
+@@ -53,6 +57,16 @@
+ /* the in-game menu (pogueoverlay) is open: DOSBox-X pauses the game (a "pause" line in the rect file) */
+ static BOOL menu_paused;
+ static UINT pause_message;
++/* its Save State and Load State: the game's own folder of DOSBox-X states (<slot + 1>.sav), and the last save or load
++ * asked for, a "state save|load <slot> <number>" line in the rect file (DOSBox-X does each number once) */
++#define STATE_SLOTS 4
++static WCHAR state_dir[MAX_PATH];
++static UINT state_message, state_seq;
++static int state_slot;
++static BOOL state_load;
++/* the menu's keyboard: what it typed, for DOSBox-X to type (a "type <number> <hex>" line) */
++static UINT type_message, type_seq;
++static char type_hex[2 * 64 + 1];
+ static RECT windowed_rect;
+ static int hot = BAR_NONE, pressed = BAR_NONE;
+ static int drop_hot = BAR_NONE, drop_pressed = BAR_NONE, drop_shown;
+@@ -104,12 +118,12 @@
+     GetWindowTextW( host, title, ARRAY_SIZE(title) );
+     SetBkMode( mem, TRANSPARENT );
+     SetTextColor( mem, text );
+-    SetRect( &rect, icon ? 16 + icon_size : 12, 0, width - 3 * BUTTON_WIDTH - 8, height );
++    SetRect( &rect, icon ? 16 + icon_size : 12, 0, width - BAR_BUTTONS * BUTTON_WIDTH - 8, height );
+     DrawTextW( mem, title, -1, &rect, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX );
+ 
+-    for (i = 0; i < 3; i++)
++    for (i = first_button; i < BAR_NONE; i++)
+     {
+-        SetRect( &rect, width - (3 - i) * BUTTON_WIDTH, 0, width - (2 - i) * BUTTON_WIDTH, height );
++        SetRect( &rect, width - (BAR_NONE - i) * BUTTON_WIDTH, 0, width - (BAR_NONE - 1 - i) * BUTTON_WIDTH, height );
+         glyph = text;
+         fill = back;
+         if (bar_pressed == i && bar_hot == i)
+@@ -132,6 +146,11 @@
+         cx = (rect.left + rect.right) / 2;
+         switch (i)
+         {
++        case BAR_MENU:
++            MoveToEx( mem, cx - g, cy - 4, NULL ); LineTo( mem, cx + g + 1, cy - 4 );
++            MoveToEx( mem, cx - g, cy, NULL ); LineTo( mem, cx + g + 1, cy );
++            MoveToEx( mem, cx - g, cy + 4, NULL ); LineTo( mem, cx + g + 1, cy + 4 );
++            break;
+         case BAR_MINIMIZE:
+             MoveToEx( mem, cx - g, cy, NULL ); LineTo( mem, cx + g + 1, cy );
+             break;
+@@ -189,13 +208,15 @@
+ 
+ static void write_rect(void)
+ {
+-    char text[96];
++    char text[384], *p;
+     RECT rect;
+ 
+     if (quitting) return;
+     get_picture_rect( &rect );
+-    sprintf( text, "%ld %ld %ld %ld\n%s", rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
+-             menu_paused ? "pause\n" : "" );
++    p = text + sprintf( text, "%ld %ld %ld %ld\n%s", rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
++                        menu_paused ? "pause\n" : "" );
++    if (state_seq) p += sprintf( p, "state %s %d %u\n", state_load ? "load" : "save", state_slot, state_seq );
++    if (type_seq) sprintf( p, "type %u %s\n", type_seq, type_hex );
+     write_file( rect_file, text );
+ }
+ 
+@@ -243,6 +264,13 @@
+ {
+     switch (button)
+     {
++    case BAR_MENU:
++    {
++        HWND menu = FindWindowW( L"PogueOverlay", NULL );
++
++        if (menu) PostMessageW( menu, WM_APP + 4, 0, 0 );   /* pogueoverlay's WM_OVERLAY_OPEN */
++        break;
++    }
+     case BAR_MINIMIZE: PostMessageW( host, WM_SYSCOMMAND, SC_MINIMIZE, 0 ); break;
+     case BAR_FULLSCREEN: set_fullscreen( !fullscreen ); break;
+     case BAR_CLOSE: PostMessageW( host, WM_SYSCOMMAND, SC_CLOSE, 0 ); break;
+@@ -255,8 +283,8 @@
+     RECT rect;
+ 
+     GetClientRect( host, &rect );
+-    if (fullscreen || y < 0 || y >= BAR_HEIGHT || x >= rect.right || x < rect.right - 3 * BUTTON_WIDTH) return BAR_NONE;
+-    return (x - (rect.right - 3 * BUTTON_WIDTH)) / BUTTON_WIDTH;
++    if (fullscreen || y < 0 || y >= BAR_HEIGHT || x >= rect.right || x < rect.right - BAR_BUTTONS * BUTTON_WIDTH) return BAR_NONE;
++    return first_button + (x - (rect.right - BAR_BUTTONS * BUTTON_WIDTH)) / BUTTON_WIDTH;
+ }
+ 
+ static void paint_bar(void)
+@@ -351,8 +379,8 @@
+     RECT rect;
+ 
+     GetClientRect( dropdown, &rect );
+-    if (x < rect.right - 3 * BUTTON_WIDTH || x >= rect.right) return BAR_NONE;
+-    return (x - (rect.right - 3 * BUTTON_WIDTH)) / BUTTON_WIDTH;
++    if (x < rect.right - BAR_BUTTONS * BUTTON_WIDTH || x >= rect.right) return BAR_NONE;
++    return first_button + (x - (rect.right - BAR_BUTTONS * BUTTON_WIDTH)) / BUTTON_WIDTH;
+ }
+ 
+ static LRESULT CALLBACK dropdown_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
+@@ -471,12 +499,99 @@
+     if (!strncmp( buffer, "fullscreen", 10 )) set_fullscreen( !fullscreen );
+ }
+ 
++/* the in-game menu's "WinePogueOverlayState" message: wparam 0 asks how many slots there are (0: none, no save states
++ * here), 1 saves the slot in lparam, 2 loads it, 3 asks when it was saved (seconds since 1970, 0: empty) */
++static LRESULT state_request( WPARAM what, LPARAM slot )
++{
++    WCHAR path[MAX_PATH + 16];
++    WIN32_FIND_DATAW data;
++    ULARGE_INTEGER time;
++    HANDLE find;
++
++    if (!state_dir[0]) return 0;
++    if (!what) return STATE_SLOTS;
++    if (slot < 0 || slot >= STATE_SLOTS) return 0;
++    swprintf( path, ARRAY_SIZE(path), L"%s\\%d.sav", state_dir, (int)slot + 1 );
++    if (what == 3)
++    {
++        if ((find = FindFirstFileW( path, &data )) == INVALID_HANDLE_VALUE) return 0;
++        FindClose( find );
++        time.LowPart = data.ftLastWriteTime.dwLowDateTime;
++        time.HighPart = data.ftLastWriteTime.dwHighDateTime;
++        return (LRESULT)(DWORD)((time.QuadPart - 116444736000000000ull) / 10000000);
++    }
++    if (what != 1 && what != 2) return 0;
++    if (what == 2 && GetFileAttributesW( path ) == INVALID_FILE_ATTRIBUTES) return 0;
++    TRACE( "%s state %d\n", what == 2 ? "loading" : "saving", (int)slot + 1 );
++    state_load = what == 2;
++    state_slot = slot;
++    if (!++state_seq) state_seq = 1;
++    write_rect();
++    return 1;
++}
++
++/* the game's folder of save states: %LOCALAPPDATA%\wine-pogue\DOS states\<its folder> - <its program>, in the
++ * prefix, which a game's export carries; made here, as DOSBox-X makes only its own default one */
++static void make_state_dir( const char *appname, char *env )
++{
++    WCHAR app[MAX_PATH], name[MAX_PATH], *file, *dot, *p;
++    char *unix_dir;
++    int len;
++
++    sprintf( env, "POGUE_DOS_SAVEDIR=" );
++    if (!MultiByteToWideChar( CP_ACP, 0, appname, -1, app, MAX_PATH ) || !GetFullPathNameW( app, MAX_PATH, app, NULL ))
++        return;
++    GetLongPathNameW( app, app, MAX_PATH );
++    if (!(file = wcsrchr( app, '\\' ))) return;
++    *file++ = 0;
++    if ((dot = wcsrchr( file, '.' ))) *dot = 0;
++    p = wcsrchr( app, '\\' );
++    if (p && p[1]) swprintf( name, ARRAY_SIZE(name), L"%s - %s", p + 1, file );
++    else lstrcpynW( name, file, ARRAY_SIZE(name) );
++    for (p = name; *p; p++) if (wcschr( L"<>:\"/\\|?*", *p )) *p = '_';
++    if (!(len = GetEnvironmentVariableW( L"LOCALAPPDATA", state_dir, MAX_PATH )) || len >= MAX_PATH - 40 - lstrlenW( name ))
++    {
++        state_dir[0] = 0;
++        return;
++    }
++    lstrcatW( state_dir, L"\\wine-pogue" );
++    CreateDirectoryW( state_dir, NULL );
++    lstrcatW( state_dir, L"\\DOS states" );
++    CreateDirectoryW( state_dir, NULL );
++    lstrcatW( state_dir, L"\\" );
++    lstrcatW( state_dir, name );
++    CreateDirectoryW( state_dir, NULL );
++    if (!(unix_dir = wine_get_unix_file_name( state_dir )) || strlen( unix_dir ) >= MAX_PATH ||
++        GetFileAttributesW( state_dir ) == INVALID_FILE_ATTRIBUTES)
++        state_dir[0] = 0;
++    else sprintf( env, "POGUE_DOS_SAVEDIR=%s", unix_dir );
++    HeapFree( GetProcessHeap(), 0, unix_dir );
++    TRACE( "save states in %s\n", debugstr_w(state_dir) );
++}
++
+ static LRESULT CALLBACK host_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
+ {
+     PAINTSTRUCT ps;
+     int button;
+ 
+     if (!pause_message) pause_message = RegisterWindowMessageW( L"WinePogueOverlayPause" );
++    if (!state_message) state_message = RegisterWindowMessageW( L"WinePogueOverlayState" );
++    if (msg == state_message) return state_request( wparam, lparam );
++    if (!type_message) type_message = RegisterWindowMessageW( L"WinePogueOverlayType" );
++    if (msg == type_message)
++    {
++        /* wparam 0: can type (1); 1: type the global atom in lparam's name (Enter as \r), plain ASCII */
++        WCHAR name[64];
++        int i, n;
++
++        if (!wparam) return 1;
++        if (!(n = GlobalGetAtomNameW( (ATOM)lparam, name, ARRAY_SIZE(name) ))) return 0;
++        for (i = 0; i < n; i++) sprintf( type_hex + 2 * i, "%02x", name[i] < 0x80 ? name[i] : '?' );
++        type_hex[2 * n] = 0;
++        if (!++type_seq) type_seq = 1;
++        write_rect();
++        return 1;
++    }
+     if (msg == pause_message)
+     {
+         /* the in-game menu opened (1) or closed (0): DOSBox-X pauses the game itself, so winevdm, which it needs,
+@@ -583,7 +698,7 @@
+  * Makes the window DOSBox-X will draw in, full screen or windowed, and gives the variables that tell DOSBox-X
+  * about it, in env's form ("NAME=value"); FALSE when DOSBox-X cannot draw in it (no X11 window).
+  */
+-BOOL dosbox_window_create( const char *appname, BOOL start_fullscreen, char env[4][MAX_PATH + 32] )
++BOOL dosbox_window_create( const char *appname, BOOL start_fullscreen, char env[5][MAX_PATH + 32] )
+ {
+     WNDCLASSW cls = { 0 };
+     MONITORINFO info = { sizeof(info) };
+@@ -593,7 +708,10 @@
+     ULONG_PTR xwindow;
+     int scale, width, height, i;
+     RECT work;
++    WCHAR overlay[4];
+ 
++    if (GetEnvironmentVariableW( L"WINE_OVERLAY", overlay, ARRAY_SIZE(overlay) ) && !wcscmp( overlay, L"0" ))
++        first_button = BAR_MINIMIZE;
+     cls.style = CS_DBLCLKS;
+     cls.lpfnWndProc = host_proc;
+     cls.hCursor = LoadCursorW( 0, (const WCHAR *)IDC_ARROW );
+@@ -661,6 +779,7 @@
+     sprintf( env[i++], "SDL_POGUE_EMBED_RECT=%s", unix_rect );
+     sprintf( env[i++], "SDL_POGUE_EMBED_REQUEST=%s", unix_request );
+     sprintf( env[i++], "SDL_VIDEODRIVER=x11" );
++    make_state_dir( appname, env[i++] );
+     HeapFree( GetProcessHeap(), 0, unix_rect );
+     HeapFree( GetProcessHeap(), 0, unix_request );
+     TRACE( "window %p, X window %lx\n", host, (unsigned long)xwindow );
+diff --git a/programs/winevdm/dosbox_window.h b/programs/winevdm/dosbox_window.h
+--- a/programs/winevdm/dosbox_window.h
++++ b/programs/winevdm/dosbox_window.h
+@@ -19,7 +19,7 @@
+ #ifndef __WINEVDM_DOSBOX_WINDOW_H
+ #define __WINEVDM_DOSBOX_WINDOW_H
+ 
+-extern BOOL dosbox_window_create( const char *appname, BOOL start_fullscreen, char env[4][MAX_PATH + 32] );
++extern BOOL dosbox_window_create( const char *appname, BOOL start_fullscreen, char env[5][MAX_PATH + 32] );
+ extern NTSTATUS dosbox_window_run( char **args );
+ 
+ #endif
+diff --git a/programs/winevdm/winevdm.c b/programs/winevdm/winevdm.c
+--- a/programs/winevdm/winevdm.c
++++ b/programs/winevdm/winevdm.c
+@@ -59,7 +59,7 @@
+ /* the DOSBox-X that draws in winevdm's own window (dosbox_window.c): "pogue" or WINEDOSBOX's path, or NULL; the
+  * window is made, and embed_env set, before the config is written */
+ static const char *embed_program;
+-static char embed_env[4][MAX_PATH + 32];
++static char embed_env[5][MAX_PATH + 32];
+ 
+ /* whether the DOSBox-X build in this folder (a Unix path) has wine-pogue's patches for drawing in another window:
+  * its FEATURES file (scripts/build-dosbox-x.sh) says "embed" */
+@@ -881,6 +881,8 @@
+     p = write_dosbox_settings( p, appname );
+     /* closing the window ends the game without asking */
+     p += sprintf( p, "[dosbox]\nquit warning=false\nmachine=svga_s3\n" );
++    /* the in-game menu's save states (dosbox_window.c): no remark asked for, no confirmation on loading */
++    if (embed_program) p += sprintf( p, "saveremark=false\nforceloadstate=true\n" );
+     if (lfn) p += sprintf( p, "[dos]\nlfn=true\n" );
+     /* the drives being mounted are not shown: the game is the first thing on screen */
+     p += sprintf( p, "[autoexec]\n@echo off\n" );
+diff --git a/dlls/twinapi.appcore/core_gen.c b/dlls/twinapi.appcore/core_gen.c
+--- a/dlls/twinapi.appcore/core_gen.c
++++ b/dlls/twinapi.appcore/core_gen.c
+@@ -2624,13 +2624,15 @@
+     return S_OK;
+ }
+ 
+-/* In view pixels, as Windows 11 reports them: a 32 pixel bar with three 46 pixel caption buttons on the right
++/* In view pixels, as Windows 11 reports them: a 32 pixel bar with three 46 pixel caption buttons on the right (four
++ * with wine-pogue's in-game menu button)
+  * (OVERLAY_HEIGHT, OVERLAY_BUTTON_WIDTH). They are the bar's whether or not the view is extended into it. */
+ float core_view_scale(void);
+ static HRESULT WINAPI title_bar_get_SystemOverlayLeftInset(ICoreApplicationViewTitleBar *iface, DOUBLE *value)
+ { *value = 0; return S_OK; }
++static int overlay_buttons(void);   /* the bar's caption buttons: 4 with the in-game menu's */
+ static HRESULT WINAPI title_bar_get_SystemOverlayRightInset(ICoreApplicationViewTitleBar *iface, DOUBLE *value)
+-{ *value = core_phone_mode() ? 0 : 3 * 46 / core_view_scale(); return S_OK; }
++{ *value = core_phone_mode() ? 0 : overlay_buttons() * 46 / core_view_scale(); return S_OK; }
+ /* a phone has no title bar to extend into: 0, as Windows 10 Mobile reports, so apps reserve no room for one */
+ static HRESULT WINAPI title_bar_get_Height(ICoreApplicationViewTitleBar *iface, DOUBLE *value)
+ { *value = core_phone_mode() ? 0 : 32 / core_view_scale(); return S_OK; }
+@@ -3310,12 +3312,29 @@
+ #define RESIZE_BORDER 6      /* the borderless window is resized by dragging this much of its edges and corners */
+ #define TITLE_BAR_ZONE 8     /* the pointer this close to the top brings the title bar down: into the app, past its edge */
+ #define WM_CORE_TITLE_BAR      (WM_APP + 0x7cb)   /* title_bar_changed, on the window's thread */
+-#define WM_CORE_PLACE_STAGE    (WM_APP + 0x7cd)   /* a phone app's stage window turned (stage_place); 0x7cc is core_input_gen.c's WM_CORE_RAISE_VISIBLE */
++#define WM_CORE_PLACE_STAGE    (WM_APP + 0x7cd)
++#define WM_CORE_MENU_SUSPEND   (WM_APP + 0x7ce)   /* the in-game menu opened: raise Suspending (menu_pause) */   /* a phone app's stage window turned (stage_place); 0x7cc is core_input_gen.c's WM_CORE_RAISE_VISIBLE */
+ static HWND stage_hwnd;         /* phone mode: the app's view, a child window (core_view_stage) */
+ static void stage_place(void);
+ #define OVERLAY_HEIGHT 32       /* the title bar, as Windows 11's at 100 % */
+ #define OVERLAY_BUTTON_WIDTH 46
+-enum { BAR_MINIMIZE, BAR_FULLSCREEN, BAR_CLOSE, BAR_NONE };
++enum { BAR_MINIMIZE, BAR_FULLSCREEN, BAR_CLOSE, BAR_MENU, BAR_NONE };
++/* the drop-down bar's buttons: wine-pogue's in-game menu (three lines, for a touch screen; not when the app has no
++ * menu, WINE_OVERLAY=0) in front of minimise, full screen and close */
++static int overlay_buttons(void)
++{
++    static int count;
++    WCHAR value[4];
++
++    if (!count) count = GetEnvironmentVariableW(L"WINE_OVERLAY", value, ARRAY_SIZE(value)) && !wcscmp(value, L"0") ? 3 : 4;
++    return count;
++}
++#define OVERLAY_BUTTONS overlay_buttons()
++/* the button in a slot of the bar, from the left */
++static int overlay_slot_button(int slot)
++{
++    return OVERLAY_BUTTONS == 4 ? (slot ? slot - 1 : BAR_MENU) : slot;
++}
+ 
+ /* The window's title bar is always ours, never the desktop's (unless WINE_CORE_WINDOWED=system):
+  * - full screen: none, but one slides down when the pointer reaches the top. Windows shows its own there; it is how
+@@ -3430,7 +3449,7 @@
+         break;
+     case BAR_MODE_OVERLAY:
+         GetClientRect(hwnd, &rect);
+-        rect.left = rect.right - 3 * OVERLAY_BUTTON_WIDTH;
++        rect.left = rect.right - OVERLAY_BUTTONS * OVERLAY_BUTTON_WIDTH;
+         rect.bottom = OVERLAY_HEIGHT;
+         InvalidateRect(hwnd, &rect, FALSE);
+         break;
+@@ -3473,6 +3492,7 @@
+     case BAR_MINIMIZE: return HTMINBUTTON;
+     case BAR_FULLSCREEN: return HTMAXBUTTON;
+     case BAR_CLOSE: return HTCLOSE;
++    case BAR_MENU: return HTHELP;   /* a caption button of its own, as Windows' help button */
+     }
+     if (mode == BAR_MODE_ABOVE) return y < strip ? HTCAPTION : HTCLIENT;
+     if (mode != BAR_MODE_OVERLAY) return HTCLIENT;
+@@ -3492,6 +3512,7 @@
+     case HTMINBUTTON: return BAR_MINIMIZE;
+     case HTMAXBUTTON: return BAR_FULLSCREEN;
+     case HTCLOSE: return BAR_CLOSE;
++    case HTHELP: return BAR_MENU;
+     }
+     return BAR_NONE;
+ }
+@@ -3567,6 +3588,12 @@
+             else core_window_set_fullscreen(TRUE);
+             break;
+         case BAR_CLOSE: PostMessageW(hwnd, WM_CLOSE, 0, 0); break;
++        case BAR_MENU:
++        {
++            HWND menu = FindWindowW(L"PogueOverlay", NULL);
++            if (menu) PostMessageW(menu, WM_APP + 4, 0, 0);   /* pogueoverlay's WM_OVERLAY_OPEN */
++            break;
++        }
+         }
+         return TRUE;
+     }
+@@ -3629,12 +3656,66 @@
+     }
+ }
+ 
++/* wine-pogue's in-game menu (pogueoverlay) over the app: as Windows suspends an app, it gets Suspending (with its
++ * deferrals: it saves there), and only then is frozen; when the menu closes it is thawed and gets Resuming. The menu
++ * sends the registered "WinePogueOverlayPause" message: 1 as it opens, answered 3 ("freeze me when I say so"), and
++ * this tells it when with the same message back to the menu's window, wparam 2; 0 as it closes, after thawing it.
++ * WINE_OVERLAY_SUSPEND=0 leaves it out: the app is frozen at once, without Suspending. */
++static UINT menu_pause_message;
++static BOOL menu_suspended;
++
++static DWORD WINAPI menu_suspend_wait(void *arg)
++{
++    HWND menu = arg;
++
++    suspending_wait(5000);
++    TRACE("suspended: the menu may freeze the app\n");
++    PostMessageW(menu, menu_pause_message, 2, 0);
++    return 0;
++}
++
++static LRESULT menu_pause(HWND hwnd, WPARAM wparam)
++{
++    WCHAR value[4];
++    HWND menu;
++
++    if (wparam == 1)
++    {
++        if (GetEnvironmentVariableW(L"WINE_OVERLAY_SUSPEND", value, ARRAY_SIZE(value)) && !wcscmp(value, L"0")) return 0;
++        if (!(menu = FindWindowW(L"PogueOverlay", NULL))) return 0;
++        menu_suspended = TRUE;
++        PostMessageW(hwnd, WM_CORE_MENU_SUSPEND, 0, (LPARAM)menu);
++        return 3;
++    }
++    if (!wparam && menu_suspended)
++    {
++        menu_suspended = FALSE;
++        TRACE("the menu closed: resuming\n");
++        resuming_raise((IInspectable *)&core_app_instance);
++    }
++    return 0;
++}
++
+ static LRESULT CALLBACK core_window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
+ {
+     struct core_window *window = (struct core_window *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+ 
++    if (!menu_pause_message) menu_pause_message = RegisterWindowMessageW(L"WinePogueOverlayPause");
++    if (msg == menu_pause_message) return menu_pause(hwnd, wparam);
+     switch (msg)
+     {
++    case WM_CORE_MENU_SUSPEND:
++    {
++        HANDLE thread;
++
++        /* raised on the UI thread, as Windows does; its deferrals are waited for on another, so their work, which may
++         * need this thread, can finish */
++        TRACE("the menu opened: suspending\n");
++        suspending_raise((IInspectable *)&core_app_instance);
++        if ((thread = CreateThread(NULL, 0, menu_suspend_wait, (void *)lparam, 0, NULL))) CloseHandle(thread);
++        else PostMessageW((HWND)lparam, menu_pause_message, 2, 0);
++        return 0;
++    }
+     case WM_CORE_SET_FULLSCREEN:
+         apply_fullscreen(hwnd, wparam != 0);
+         return 0;
+@@ -4336,9 +4417,9 @@
+ 
+ static int overlay_button_at(int x, int width)
+ {
+-    int i = (x - (width - 3 * OVERLAY_BUTTON_WIDTH)) / OVERLAY_BUTTON_WIDTH;
+-    if (x < width - 3 * OVERLAY_BUTTON_WIDTH || x >= width) return BAR_NONE;
+-    return i;
++    int i = (x - (width - OVERLAY_BUTTONS * OVERLAY_BUTTON_WIDTH)) / OVERLAY_BUTTON_WIDTH;
++    if (x < width - OVERLAY_BUTTONS * OVERLAY_BUTTON_WIDTH || x >= width) return BAR_NONE;
++    return overlay_slot_button(i);
+ }
+ 
+ static void overlay_place(void)
+@@ -4472,7 +4553,7 @@
+  * the left, battery and clock on the right; hidden (StatusBar.HideAsync), only its background */
+ static void draw_phone_status(HDC dc, int width, const struct bar_palette *pal)
+ {
+-    int right = width - 3 * OVERLAY_BUTTON_WIDTH - 12, cy = OVERLAY_HEIGHT / 2, i, x, level;
++    int right = width - OVERLAY_BUTTONS * OVERLAY_BUTTON_WIDTH - 12, cy = OVERLAY_HEIGHT / 2, i, x, level;
+     SYSTEM_POWER_STATUS power;
+     SYSTEMTIME time;
+     WCHAR clock[16];
+@@ -4552,7 +4633,7 @@
+     COLORREF glyph, fill;
+     HBRUSH brush;
+     HICON icon;
+-    int i, cx, cy = OVERLAY_HEIGHT / 2;
++    int i, slot, cx, cy = OVERLAY_HEIGHT / 2;
+     BOOL filled;
+ 
+     if (!title_font)
+@@ -4578,14 +4659,16 @@
+         icon = (HICON)SendMessageW(owner, WM_GETICON, ICON_BIG, 0);
+         if (!icon) icon = (HICON)SendMessageW(owner, WM_GETICON, ICON_SMALL, 0);
+         if (icon) DrawIconEx(mem, 8, (OVERLAY_HEIGHT - 20) / 2, icon, 20, 20, 0, NULL, DI_NORMAL);
+-        SetRect(&rect, icon ? 36 : 12, 0, width - 3 * OVERLAY_BUTTON_WIDTH - 8, OVERLAY_HEIGHT);
++        SetRect(&rect, icon ? 36 : 12, 0, width - OVERLAY_BUTTONS * OVERLAY_BUTTON_WIDTH - 8, OVERLAY_HEIGHT);
+         DrawTextW(mem, title, -1, &rect, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+         }
+     }
+ 
+-    for (i = 0; i < 3; i++)
++    for (slot = 0; slot < OVERLAY_BUTTONS; slot++)
+     {
+-        SetRect(&rect, width - (3 - i) * OVERLAY_BUTTON_WIDTH, 0, width - (2 - i) * OVERLAY_BUTTON_WIDTH, OVERLAY_HEIGHT);
++        i = overlay_slot_button(slot);
++        SetRect(&rect, width - (OVERLAY_BUTTONS - slot) * OVERLAY_BUTTON_WIDTH, 0,
++                width - (OVERLAY_BUTTONS - 1 - slot) * OVERLAY_BUTTON_WIDTH, OVERLAY_HEIGHT);
+         glyph = pal.button_text;
+         fill = pal.button_back;
+         filled = !buttons_only || pal.button_back_set;
+@@ -4612,6 +4695,11 @@
+         cx = (rect.left + rect.right) / 2;
+         switch (i)
+         {
++        case BAR_MENU:
++            MoveToEx(mem, cx - 5, cy - 4, NULL); LineTo(mem, cx + 6, cy - 4);
++            MoveToEx(mem, cx - 5, cy, NULL); LineTo(mem, cx + 6, cy);
++            MoveToEx(mem, cx - 5, cy + 4, NULL); LineTo(mem, cx + 6, cy + 4);
++            break;
+         case BAR_MINIMIZE:
+             MoveToEx(mem, cx - 5, cy, NULL); LineTo(mem, cx + 6, cy);
+             break;
+@@ -4631,8 +4719,8 @@
+     }
+     /* the bar slides down: the part showing is its bottom */
+     if (buttons_only)
+-        BitBlt(dc, width - 3 * OVERLAY_BUTTON_WIDTH, 0, 3 * OVERLAY_BUTTON_WIDTH, OVERLAY_HEIGHT,
+-               mem, width - 3 * OVERLAY_BUTTON_WIDTH, 0, SRCCOPY);
++        BitBlt(dc, width - OVERLAY_BUTTONS * OVERLAY_BUTTON_WIDTH, 0, OVERLAY_BUTTONS * OVERLAY_BUTTON_WIDTH, OVERLAY_HEIGHT,
++               mem, width - OVERLAY_BUTTONS * OVERLAY_BUTTON_WIDTH, 0, SRCCOPY);
+     else BitBlt(dc, 0, 0, width, shown, mem, 0, OVERLAY_HEIGHT - shown, SRCCOPY);
+     SelectObject(mem, old_font);
+     SelectObject(mem, old_brush);
+@@ -4715,6 +4803,14 @@
+ 
+     switch (button)
+     {
++    case BAR_MENU:
++    {
++        HWND menu = FindWindowW(L"PogueOverlay", NULL);
++
++        overlay_hide();
++        if (menu) PostMessageW(menu, WM_APP + 4, 0, 0);   /* pogueoverlay's WM_OVERLAY_OPEN */
++        break;
++    }
+     case BAR_MINIMIZE:
+         overlay_hide();
+         ShowWindow(owner, SW_MINIMIZE);
+diff --git a/dlls/twinapi.appcore/suspending.c b/dlls/twinapi.appcore/suspending.c
+--- a/dlls/twinapi.appcore/suspending.c
++++ b/dlls/twinapi.appcore/suspending.c
+@@ -353,6 +353,28 @@
+     suspend_release( s );
+ }
+ 
++/* Raise Resuming on the calling thread: the app runs again after being suspended (wine-pogue's in-game menu closed) */
++void resuming_raise( IInspectable *sender )
++{
++    __FIEventHandler_1_IInspectable *handlers[MAX_HANDLERS];
++    UINT i, count = 0;
++
++    EnterCriticalSection( &cs );
++    for (i = 0; i < MAX_HANDLERS; i++)
++        if (resuming_handlers[i].handler)
++        {
++            handlers[count] = resuming_handlers[i].handler;
++            __FIEventHandler_1_IInspectable_AddRef( handlers[count++] );
++        }
++    LeaveCriticalSection( &cs );
++    TRACE( "raising Resuming for %u handlers.\n", count );
++    for (i = 0; i < count; i++)
++    {
++        __FIEventHandler_1_IInspectable_Invoke( handlers[i], sender, NULL );
++        __FIEventHandler_1_IInspectable_Release( handlers[i] );
++    }
++}
++
+ /* Wait until the handlers and their deferrals are done, or the time the app is given is over. */
+ BOOL suspending_wait( DWORD max_ms )
+ {
+diff --git a/dlls/twinapi.appcore/private.h b/dlls/twinapi.appcore/private.h
+--- a/dlls/twinapi.appcore/private.h
++++ b/dlls/twinapi.appcore/private.h
+@@ -235,6 +235,7 @@
+ extern HRESULT resuming_add(__FIEventHandler_1_IInspectable *handler, EventRegistrationToken *token);
+ extern HRESULT resuming_remove(EventRegistrationToken token);
+ extern void suspending_raise(IInspectable *sender);
++extern void resuming_raise(IInspectable *sender);
+ extern BOOL suspending_wait(DWORD max_ms);
+ extern BOOL manifest_app_visual(const char *attribute, WCHAR *out, UINT32 out_len);
+ extern BOOL manifest_app_splash(const char *attribute, WCHAR *out, UINT32 out_len);
+diff --git a/dlls/msxml3/xbl_fake.c b/dlls/msxml3/xbl_fake.c
+--- a/dlls/msxml3/xbl_fake.c
++++ b/dlls/msxml3/xbl_fake.c
+@@ -19,6 +19,7 @@
+ #include "windef.h"
+ #include "winbase.h"
+ #include "winnls.h"
++#include "winuser.h"
+ #include "wine/debug.h"
+ #include "wine/default_gamerpic.h"
+ 
+@@ -497,6 +498,125 @@
+     return FALSE;
+ }
+ 
++/* Achievements the game unlocks (POST achievements.xboxlive.com/users/xuid(X)/achievements/<scid>/update with
++ * {"achievements":[{"id":"3","percentComplete":100}]}) are kept for wine-pogue's in-game menu, which lists them on its
++ * Achievements page and shows each new one as it comes: one line "<id>\t<unix time>" each in
++ * %LOCALAPPDATA%\wine-pogue\Achievements\<game's folder> - <program>.txt, the menu finding the game by its program
++ * the same way. Their names and pictures come from Xbox Live's servers, so the menu has only their numbers. */
++static void achievements_file( WCHAR *path, DWORD size )
++{
++    WCHAR exe[MAX_PATH], *name, *folder, *dot, *p;
++    DWORD len;
++
++    path[0] = 0;
++    if (!GetModuleFileNameW( NULL, exe, ARRAY_SIZE(exe) ) || !(name = wcsrchr( exe, '\\' ))) return;
++    *name++ = 0;
++    folder = (folder = wcsrchr( exe, '\\' )) ? folder + 1 : exe;
++    if ((dot = wcsrchr( name, '.' ))) *dot = 0;
++    if (!(len = GetEnvironmentVariableW( L"LOCALAPPDATA", path, size )) || len > size - 80) { path[0] = 0; return; }
++    lstrcatW( path, L"\\wine-pogue" );
++    CreateDirectoryW( path, NULL );
++    lstrcatW( path, L"\\Achievements" );
++    CreateDirectoryW( path, NULL );
++    len = lstrlenW( path );
++    _snwprintf( path + len, size - len - 1, L"\\%s - %s.txt", folder, name );
++    path[size - 1] = 0;
++    for (p = path + len + 1; *p; p++) if (wcschr( L"<>:\"/\\|?*", *p )) *p = '_';
++}
++
++static void achievement_unlocked( const char *id )
++{
++    WCHAR path[MAX_PATH + 80], value[8], atom_name[64];
++    char line[96], *data;
++    size_t len;
++    HANDLE file;
++    DWORD done;
++    HWND menu;
++    ATOM atom;
++
++    achievements_file( path, ARRAY_SIZE(path) );
++    if (!path[0]) return;
++    snprintf( line, sizeof(line), "%s\t", id );
++    file = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL );
++    if (file != INVALID_HANDLE_VALUE)
++    {
++        DWORD size = GetFileSize( file, NULL );
++        BOOL known = FALSE;
++
++        if (size != INVALID_FILE_SIZE && (data = malloc( size + 2 )))
++        {
++            data[0] = '\n';
++            if (ReadFile( file, data + 1, size, &done, NULL ))
++            {
++                char find[96];
++                data[done + 1] = 0;
++                snprintf( find, sizeof(find), "\n%s", line );
++                known = strstr( data, find ) != NULL;
++            }
++            free( data );
++        }
++        CloseHandle( file );
++        if (known) return;
++    }
++    {
++        FILETIME ft;
++        ULARGE_INTEGER now;
++
++        GetSystemTimeAsFileTime( &ft );
++        now.LowPart = ft.dwLowDateTime;
++        now.HighPart = ft.dwHighDateTime;
++        len = strlen( line );
++        snprintf( line + len, sizeof(line) - len, "%lu\n", (unsigned long)((now.QuadPart - 116444736000000000ull) / 10000000) );
++    }
++    file = CreateFileW( path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, 0, NULL );
++    if (file == INVALID_HANDLE_VALUE) return;
++    WriteFile( file, line, strlen( line ), &done, NULL );
++    CloseHandle( file );
++    fprintf( stderr, "xbl_fake: achievement %s unlocked\n", id );
++
++    /* the menu's popup, unless the game's launcher turned it (or the menu) off */
++    if ((GetEnvironmentVariableW( L"WINE_OVERLAY_ACHIEVEMENTS", value, ARRAY_SIZE(value) ) && value[0] == '0') ||
++        (GetEnvironmentVariableW( L"WINE_OVERLAY", value, ARRAY_SIZE(value) ) && value[0] == '0')) return;
++    if (!(menu = FindWindowW( L"PogueOverlay", NULL ))) return;
++    MultiByteToWideChar( CP_UTF8, 0, id, -1, atom_name, ARRAY_SIZE(atom_name) );
++    atom_name[ARRAY_SIZE(atom_name) - 1] = 0;
++    if ((atom = GlobalAddAtomW( atom_name )) &&
++        !PostMessageW( menu, RegisterWindowMessageW( L"WinePogueAchievement" ), GetCurrentProcessId(), atom ))
++        GlobalDeleteAtom( atom );
++}
++
++/* each achievement in an update that the game says is complete */
++static void achievements_update( const char *req )
++{
++    const char *p = req ? strstr( req, "\"achievements\"" ) : NULL;
++
++    while (p && (p = strstr( p, "\"id\"" )))
++    {
++        const char *next, *pc, *q;
++        char id[48];
++        size_t len;
++
++        p += 4;
++        while (*p == ' ' || *p == ':') p++;
++        if (*p == '"')
++        {
++            if (!(q = strchr( ++p, '"' ))) break;
++        }
++        else for (q = p; isdigit( (unsigned char)*q ); q++) ;
++        len = min( (size_t)(q - p), sizeof(id) - 1 );
++        memcpy( id, p, len );
++        id[len] = 0;
++        next = strstr( q, "\"id\"" );
++        if ((pc = strstr( q, "\"percentComplete\"" )) && (!next || pc < next))
++        {
++            pc += 17;
++            while (*pc == ' ' || *pc == ':' || *pc == '"') pc++;
++            if (id[0] && atoi( pc ) >= 100) achievement_unlocked( id );
++        }
++        p = q;
++    }
++}
++
+ /* frees a body xbl_fake_response made, for other DLLs (__wine_xbl_fake_free), whose heap may not be this one's */
+ void CDECL xbl_fake_free( void *body )
+ {
+@@ -618,7 +738,8 @@
+     else if (!strncmp( host, "achievements.", 13 ))
+     {
+         route = "achievements";
+-        if (!strcmp( method, "GET" ))
++        if (!strcmp( method, "POST" ) && strstr( path, "/update" )) achievements_update( req );
++        else if (!strcmp( method, "GET" ))
+             sb_add( &sb, "{\"achievements\":[],\"pagingInfo\":{\"continuationToken\":null,\"totalRecords\":0}}" );
+     }
+     else if (!strncmp( host, "social.", 7 ) || !strncmp( host, "peoplehub.", 10 ))
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -1674,8 +1674,9 @@
+     if (!input_focus_atom) input_focus_atom = XInternAtom( data->display, "STEAM_INPUT_FOCUS", False );
+     XChangeProperty( data->display, data->whole_window, overlay_atom, XA_CARDINAL, 32, PropModeReplace,
+                      (unsigned char *)&value, 1 );
+-    /* gamescope gives an overlay asking for the input the keyboard even while it is unmapped: only while shown */
+-    if (shown)
++    /* gamescope gives an overlay asking for the input the keyboard even while it is unmapped: only while shown; a
++     * value of 2 is one drawn above the game that never takes the input (the menu's achievement popups) */
++    if (shown && (ULONG_PTR)NtUserGetProp( data->hwnd, compositor_overlay_prop ) != 2)
+         XChangeProperty( data->display, data->whole_window, input_focus_atom, XA_CARDINAL, 32, PropModeReplace,
+                          (unsigned char *)&value, 1 );
+     else XDeleteProperty( data->display, data->whole_window, input_focus_atom );
