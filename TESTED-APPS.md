@@ -4,7 +4,7 @@ The apps and games tested with wine-pogue, by package type. Back to the [README]
 
 ✅ Playable · ⚠️ Partly works · ❌ Not yet
 
-<!-- Each tested app goes in the section for its package type (from its manifest): UWP for Windows 10 and 11 (TargetDeviceFamily Windows.Universal or Windows.Desktop), GDK games (a MicrosoftGame.config), Windows 8 and 8.1 (OSMinVersion 6.2 or 6.3), WinUI 3 (Windows App SDK), Windows Phone 8.1 and Windows 10 Mobile (Windows.Mobile), Windows Phone 7 and 8.0 (.xap), Windows 3.x and DOS. Keep each status short: "Playable", or a few words on what works so far. -->
+<!-- Each tested app goes in the section for its package type (from its manifest): UWP for Windows 10 and 11 (TargetDeviceFamily Windows.Universal or Windows.Desktop), GDK games (a MicrosoftGame.config), Windows 8 and 8.1 (OSMinVersion 6.2 or 6.3), WinUI 3 (Windows App SDK), Windows Phone 8.1 and Windows 10 Mobile (Windows.Mobile), Windows Phone 7 and 8.0 (.xap), Windows 3.x, Windows 95 and DOS. Keep each status short: "Playable", or a few words on what works so far. -->
 
 ## UWP apps (Windows 10 and 11)
 
@@ -29,7 +29,6 @@ The apps and games tested with wine-pogue, by package type. Back to the [README]
 | ⚠️ | Weather (`Microsoft.BingWeather`) | Shows the forecast; not yet stable |
 | ⚠️ | Microsoft News (`Microsoft.BingNews`) | Shows headlines and articles; some sites are slow |
 | ❌ | Microsoft Jigsaw (`Microsoft.MicrosoftJigsaw`) | Menus work; puzzles don't finish loading yet |
-| ❌ | FIFA Mobile Soccer (`ElectronicArtsMobile.FIFA17Mobile`) | Needs EA's servers, which are shut down |
 
 ## GDK games (Microsoft Game Development Kit)
 
@@ -48,11 +47,11 @@ The apps and games tested with wine-pogue, by package type. Back to the [README]
 | ✅ | Hydro Thunder Hurricane (`Microsoft.Studios.HydroThunderHurricane`) | Playable |
 | ✅ | Jetpack Joyride (`HalfbrickStudiosPtyLtd.JetpackJoyride`) | Playable |
 | ✅ | Project Spark (`Microsoft.Dakota`) | Playable |
-| ✅ | Toca Kitchen (`TocaBocaAB.TocaKitchen`, ARM) | Playable. About one start in five fails; start it again |
+| ✅ | Toca Kitchen (`TocaBocaAB.TocaKitchen`, ARM) | Playable |
 | ✅ | Machinarium (`AmanitaDesign.Machinarium`, ARM) | The first scene plays; tested briefly |
-| ⚠️ | Grand Theft Auto: San Andreas (`RockstarGames.GrandTheftAutoSanAndreas`) | Reaches the game's opening; tested briefly |
-| ⚠️ | Sonic Dash (`SegaNetworksInc.56538047DFC80`) | A run plays; tested briefly |
-| ⚠️ | Fruit Ninja (`HalfbrickStudiosPtyLtd.FruitNinja`, ARM) | A round plays; tested briefly |
+| ✅ | Grand Theft Auto: San Andreas (`RockstarGames.GrandTheftAutoSanAndreas`) | Playable; its Quit Game in the menu freezes, close it from the title bar instead |
+| ✅ | Sonic Dash (`SegaNetworksInc.56538047DFC80`) | Playable |
+| ✅ | Fruit Ninja (`HalfbrickStudiosPtyLtd.FruitNinja`, ARM) | Playable |
 
 ## WinUI 3 apps (Windows App SDK)
 
@@ -65,12 +64,10 @@ The apps and games tested with wine-pogue, by package type. Back to the [README]
 
 | | App | Status |
 |---|---|---|
-| ⚠️ | Candy Crush Saga (`king.com.CandyCrushSaga`, ARM) | The saga map and level 1 play |
-| ⚠️ | Riptide GP2 (`VectorUnit.RiptideGP2`, ARM) | Races play; tilt steering with a controller's gyro, left stick or the arrow keys |
+| ✅ | Candy Crush Saga (`king.com.CandyCrushSaga`, ARM) | The saga map and level 1 play |
+| ✅ | Riptide GP2 (`VectorUnit.RiptideGP2`, ARM) | Races play; tilt steering with a controller's gyro, left stick or the arrow keys |
 
 ## Windows Phone 7 and 8.0 apps (`.xap`)
-
-ARM games fail about one start in five; start them again.
 
 | | App | Status |
 |---|---|---|
@@ -87,18 +84,21 @@ ARM games fail about one start in five; start them again.
 | ✅ | Cut the Rope: Experiments | Playable: cutting ropes finishes levels |
 | ✅ | Mini Motor Racing | Races play, steered with the mouse or touch (its Wheel, Slider, Tank and Toggle controls; it has no tilt steering, so keys and controllers don't steer) |
 | ✅ | Hitman GO | Playable (tested: the first level); drag Agent 47 along the lines with the mouse |
-| ⚠️ | Bad Piggies | Menus and the first level's building screen (contraptions breaking apart no longer crash it); about one start in five draws parts of its picture black |
+| ⚠️ | Bad Piggies | Menus and the first level's building screen; not tested further |
 | ✅ | Asphalt 5 | Playable: races steer by tilting (the arrow keys or a controller's left stick) |
 | ⚠️ | Assassin's Creed, Descent, Earthworm Jim | The first level plays; not tested further |
 | ⚠️ | MONOPOLY | A game starts; not played through yet |
 | ❌ | Angry Birds Go! | Needs its developer's servers, which are gone |
 | ✅ | AC Pirates | Playable: the first mission sails |
 
-## Windows 3.x and DOS games
+## Windows 3.x, Windows 95 and DOS games
 
 | | App | Status |
 |---|---|---|
 | ✅ | Tyrian (DOS) | Playable |
-| ✅ | Commander Keen 4 (DOS) | Playable |
+| ✅ | Commander Keen (DOS) | Playable |
+| ✅ | Lemmings (DOS) | Playable |
+| ✅ | One Must Fall 2097 (DOS) | Playable |
 | ✅ | SkiFree (Windows 3.x) | Playable |
 | ✅ | Maxwell's Maniac (Windows 3.x) | Playable |
+| ✅ | Myst (Windows 95) | Playable, full screen in 256 colours |
