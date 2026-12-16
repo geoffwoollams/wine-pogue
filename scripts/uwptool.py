@@ -1810,7 +1810,7 @@ def find_case_insensitive(root, relative):
 # Package names as their games' other packages and wine-pogue's own settings spell them: a GDK game's
 # MicrosoftGame.config may write its name in capitals (Minecraft's MICROSOFT.MINECRAFTUWP), which Windows doesn't tell
 # apart, but folders and settings files on Linux do.
-KNOWN_PACKAGE_NAMES = ("Microsoft.MinecraftUWP",)
+KNOWN_PACKAGE_NAMES = ("Microsoft.MinecraftUWP", "Microsoft.MinecraftWindowsBeta")
 
 
 def canonical_package_name(name):
