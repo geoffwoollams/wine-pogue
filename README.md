@@ -49,6 +49,20 @@ Everything here is built into wine-pogue; nothing in a game's own files is chang
 - **GDK games.** The game runtime GDK games reach everything through (`xgameruntime.dll`: the signed-in Xbox user, licence, saves, networking) and GameInput for keyboard, mouse and controllers. Minecraft for Windows' GDK builds play; see the [tested apps](TESTED-APPS.md#gdk-games-microsoft-game-development-kit) for adding one.
 - **Controller support.** Xbox, PlayStation and Switch controllers work in every kind of game: Store and phone games, DOS and Windows 3.x games, file dialogs, and old games that only know the keyboard and mouse (`WINE_PAD_INPUT=1`), with layouts per game in Pogue. A controller's gyro (DualSense, DualShock 4, Switch Pro and Joy-Con) becomes the motion sensors of games that steer by tilting.
 
+## Game overlay
+
+<p align="center"><img src=".github/in-game-menu.png" width="720" alt="wine-pogue's in-game menu over Minecraft, paused by the sea in a snowy world with ice spikes: the time, battery and gamertag, the game's picture and name, and Resume, Keyboard, Volume, Screenshot, Achievements and Quit Game, on a shaded, angled panel down the left of the screen"></p>
+
+Press **View** and **B** together on a controller or Steam Deck (Create and ○ on PlayStation, − and A on Switch), or **Shift+Esc** on the keyboard, and a menu opens over the game, which waits behind it. It works in every game wine-pogue runs, from DOS to the Store, from Pogue, Lutris, Heroic or Steam's game mode:
+
+- **Resume** and **Quit Game**, for games with no way out of their own.
+- **Save State** and **Load State** in DOS games: four slots per game.
+- **Volume**, the game's own, kept for its next start, and **Screenshot**, saved to your Pictures folder.
+- **Keyboard**: an on-screen keyboard for typing into the game with a controller.
+- **Achievements**: Xbox Live achievements pop up as a game unlocks them and are listed here in games that have them, with your offline gamertag.
+
+More in [How to exit games](#how-to-exit-games); launchers can give it their own logo and colour (`WINE_OVERLAY_*` in [Options](#options)).
+
 ## Our approach
 
 - **Offline first.** Everything a game needs lives on your PC. Its licence is answered locally, Xbox Live is a stand-in that signs you in at once and looks online, and the frameworks and runtimes games need are downloaded once, at Pogue's first setup, and checked against their SHA-256. No Store, no Microsoft account and no licence server is asked, so games start with the network unplugged. LAN and direct-connect multiplayer use real network sockets.
