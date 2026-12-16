@@ -172,7 +172,7 @@ Each line is `<name> <version> <sha256> <min-pogue> <source> [<source> ...]` (th
 | `WINE_OVERLAY_LOGO=/path/logo.png` | A launcher's own logo above the in-game menu instead of wine-pogue's name (PNG, JPEG, BMP ...; scaled to fit) |
 | `WINE_OVERLAY_TITLE="Game"` | The game's name in the in-game menu (default: its window's title) |
 | `WINE_OVERLAY_ICON=/path/icon.png` | The game's icon beside its name in the in-game menu |
-| `WINE_OVERLAY_ACCENT=#4aa3ff` | The in-game menu's accent colour |
+| `WINE_OVERLAY_COLOR=#4aa3ff` | The in-game menu's colour (its diagonal lines, highlighted item and tagline; default this blue), for a launcher's own look |
 | `WINE_QUIT_HOLD=0` | A controller's B pressed while View is held reaches the game too (it is kept for the in-game menu) |
 | `WINE_PAD_INPUT=1` | A controller acts as the keyboard and mouse in a 32-bit or 64-bit Windows program that knows only those (Windows XP's Solitaire, Minesweeper, 3D Pinball ...), with the same layout as in Windows 3.x programs and `WINE_PAD_MAP` for its own; input goes to the program's windows while one is in front. Leave it unset for games that read the controller themselves, or a press is taken twice |
 | `WINE_CD_IMAGE=/path/game.cue` | A game's CD as an image (`.cue` with its `.bin` or `.wav` tracks, or `.iso`; several separated by `;`, one per disc): DOS games find it as drive D: (`WINEDOSBOX_CD_DRIVE` for another letter; Ctrl+F4 changes disc) with its CD music, and Windows 3.x and Windows programs play its CD music through MCI `cdaudio` |
