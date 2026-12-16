@@ -135,7 +135,10 @@ Notes:
 
 Many UWP games have no Exit or Quit in their menus: on Windows you close them with the window's own close button. They start full screen with no title bar, so to close one:
 
+<p align="center"><img src=".github/exit-games.svg" width="720" alt="Three ways to exit a game: with the mouse or touch, move to the very top of the screen and click the close button on the title bar that slides down; on a controller or a Steam Deck, hold View and B together for 3 seconds (with Pogue)"></p>
+
 - **Move the mouse to the very top of the screen** (or of the window, for a game in a window), or swipe down from the top on a touch screen. A title bar slides down with the game's name and minimise, full screen/restore and close (**✕**) buttons. Click **✕** to close the game.
+- **With a controller or on a Steam Deck**, while Pogue runs: hold **View** (⧉) and **B** together for 3 seconds (Create and ○ on PlayStation, − and A on Switch). This closes the game as Pogue's **Stop** does.
 - In Pogue, a running game's **Play** button turns into **Stop** (also in the game's menu), which closes it too. A game that hasn't closed after 10 seconds is killed. From a terminal or a launcher, `pogue --stop <package name>` does the same.
 
 The bar hides again once the mouse leaves it. You can also drag its name to move a windowed game, or drag a full screen game down to put it in a window.
