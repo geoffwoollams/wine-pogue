@@ -82,7 +82,7 @@ mkdir -p ~/.config/heroic/tools/wine
 tar -xJf wine-pogue-runner-x86_64.tar.xz -C ~/.config/heroic/tools/wine             # Heroic
 ```
 
-The archive holds one folder, `wine-<version>` (for example `wine-12.0-rc2-pogue16`), which is the name Lutris and Heroic list it under; restart the launcher so it lists the new version. Step by step:
+The archive holds one folder, `wine-<version>` (for example `wine-12.0-rc2-pogue17`), which is the name Lutris and Heroic list it under; restart the launcher so it lists the new version. Step by step:
 
 **Lutris**
 
@@ -210,6 +210,9 @@ Each line is `<name> <version> <sha256> <min-pogue> <source> [<source> ...]` (th
 | `WINE_CURSOR_SCALE=2` | Draw a program's own mouse cursors this many times bigger (0.25 to 8; `1.5` works too), for games whose cursors are tiny on a large screen. Unset: their own size |
 | `WINE_WIN16_FRAME=system` | Give Windows 3.x programs your desktop's window frame instead of our title bar, and DOS games DOSBox's own window |
 | `WINE_256COLORS=0` | Show Windows 3.x programs on a true-colour display instead of the 256-colour palette display they were written for; `=1` gives any program the palette display (256-colour Windows 95 games) |
+| `WINE_WINVER=win95` | The Windows version the programs of this start are told they run on (`win95`, `win98`, `winme`, `nt40`, `win2k`, `winxp`, `win7`, `win10`, ...), for games that refuse another (Myst wants Windows 95); Windows' own programs keep the prefix's. Unset: the prefix's version |
+| `WINE_EMULATE_MODESET=1` | Give the program the screen modes it asks for (640x480 in 256 colours) and scale its picture to the screen instead of changing the screen's mode; `=2` accepts the mode without changing anything and tells the program the screen is that size (for `WINE_SCALE_GAME`); `=0` changes the real mode. Unset: the prefix's setting |
+| `WINE_SCALE_GAME=1` | Show a 32-bit game's main window full screen and scaled up as a whole, in proportion, as Windows 3.x games are, with our title bar (for 640x480 games of the Windows 95 era, with `WINE_EMULATE_MODESET=2` and `WINE_256COLORS=1`) |
 | `WINE_MIDI_SOUNDFONT=/path/to/font.sf2` | The SoundFont MIDI music is played with (a Linux or Windows path); `none` turns the synthesizer off, so MIDI goes to the ALSA MIDI ports |
 | `WINE_CORE_SCALE=1.5` | Report a display scale (like Windows' 150% setting); leave unset for 100% |
 | `WINE_APP_STORE_ID=...` | The Store ID reported for the app (it is not in the package manifest); apps that care need it set in [`apps/<package name>.conf`](apps/README.md) |
