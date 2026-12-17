@@ -79,6 +79,8 @@ pack_runner() {   # pack_runner ASSET FOLDER [make-runner.sh options]
     if find "$RUNNER_STAGE/$folder" -path '*-windows/*' -name '*.dll' -exec objdump -h {} + 2>/dev/null | grep -q '\.debug_'; then
         die "the runner's PE DLLs still have debug sections after stripping"
     fi
+    # removed first, never written through: dist/<tag>/ keeps earlier releases' files, which may be links to these
+    rm -f "$REPO/dist/$asset" "$REPO/dist/$asset.sha256"
     tar -C "$RUNNER_STAGE" -cf - "$folder" | xz -T0 -6 > "$REPO/dist/$asset"
     (cd "$REPO/dist" && sha256sum "$asset" > "$asset.sha256")
     rm -rf "${RUNNER_STAGE:?}/$folder"
@@ -93,7 +95,7 @@ if [ "$OLD_ASSET_NAMES" = 1 ]; then
     for asset in "$RUNNER_ASSET" "$RUNNER_GECKO_ASSET" "$RUNNER_64_ASSET"; do
         old="${asset/wine-pogue-/wine-uwp-}"
         ln -f "$REPO/dist/$asset" "$REPO/dist/$old"
-        (cd "$REPO/dist" && sha256sum "$old" > "$old.sha256")
+        (cd "$REPO/dist" && rm -f "$old.sha256" && sha256sum "$old" > "$old.sha256")
         OLD_ASSETS="$OLD_ASSETS $old"
     done
     info "Also under the old names:$OLD_ASSETS"
@@ -107,6 +109,7 @@ The \`wine-uwp-*\` files are the same archives under their names from before win
 DXVK_VER="$(sed -n 's/^DXVK_COMMIT=.*# *DXVK \(v[^ ]*\).*/\1/p' "$REPO/scripts/common.sh")"
 read -r VKD3D_DIR _ < <(find_components 2>/dev/null) || VKD3D_DIR=""
 VKD3D_VER="$( [ -n "$VKD3D_DIR" ] && strings "$VKD3D_DIR/d3d12core.dll" 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true )"
+rm -f "$REPO/dist/NOTES.md"
 cat > "$REPO/dist/NOTES.md" <<EOT
 Prebuilt Wine $WINE_TAG with UWP/WinRT support, a CoreWindow-capable DXVK (64-bit and 32-bit), and the D3D12/WinRT DLLs they need. Runs 64-bit (x64) apps and 32-bit (x86) Windows 8.1 apps.
 
