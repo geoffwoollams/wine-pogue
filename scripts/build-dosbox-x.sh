@@ -143,8 +143,9 @@ grep -q 'CRTS_WARP 1' "$OUT/share/dosbox-x/glshaders/crt-lottes-flat.glsl" && di
 (cd "$OUT/share/dosbox-x" && rm -rf SarasaGothicFixed.ttf Nouveau_IBM.ttf wqy_*.bdf FREECG98.BMP languages CHANGELOG \
     dosbox-x.reference.conf dosbox-x.reference.full.conf)
 cp "$SRC/dl/$SOUNDFONT_FILE" "$OUT/soundfonts/"
-# what wine-pogue's patches add, for winevdm: "embed", drawing inside winevdm's window (patches/dosbox-x/0001)
-echo embed > "$OUT/FEATURES"
+# what wine-pogue's patches add, for winevdm: "embed", drawing inside winevdm's window (patches/dosbox-x/0001), and
+# "keys", pressing the keys it asks for (0014: the shut down keys of a Windows the PC boots)
+echo embed keys > "$OUT/FEATURES"
 cp "$SRC/dosbox-x/COPYING" "$OUT/LICENSES/DOSBox-X.txt"
 cp "$SRC/fluidsynth-$FLUIDSYNTH_VERSION/LICENSE" "$OUT/LICENSES/FluidSynth.txt"
 cp "$SRC/dl/$SOUNDFONT_FILE.LICENSE.txt" "$OUT/LICENSES/GeneralUser-GS.txt"
