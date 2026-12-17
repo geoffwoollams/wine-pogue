@@ -8,7 +8,7 @@
 
 <p align="center"><img src=".github/wine-pogue-vs-wine.svg" width="640" alt="wine-pogue vs Wine 12, feature by feature. Store licences, offline: Wine no, wine-pogue yes; Xbox Live, offline: Wine no, wine-pogue yes; Xbox achievements: Wine no, wine-pogue in progress; DOS games: Wine partly, wine-pogue yes, extended; Windows 3.x programs: Wine yes, wine-pogue yes, extended; Windows 8 apps: Wine no, wine-pogue yes; UWP apps: Wine no, wine-pogue yes; WinRT APIs: Wine partly, wine-pogue yes; Live tiles: Wine no, wine-pogue yes; ARM apps on x86 PCs: Wine no, wine-pogue yes; Windows Phone 7 / 8.0: Wine no, wine-pogue yes; Phone 8.1 / 10 Mobile: Wine no, wine-pogue yes; Silverlight (phone): Wine no, wine-pogue yes; XNA (phone): Wine no, wine-pogue yes; WinUI 2: Wine no, wine-pogue yes; WinUI 3: Wine no, wine-pogue in progress; GDK games: Wine no, wine-pogue yes; Controller support: Wine yes, wine-pogue yes, extended"></p>
 
-<p align="center">See the <a href="TESTED-APPS.md">tested apps</a> for the games and apps tried so far.</p>
+<p align="center">The games and apps tried so far are listed in the wiki's <a href="https://github.com/geoffwoollams/wine-pogue/wiki/Tested-apps">tested apps</a>.<br>More in the <a href="https://github.com/geoffwoollams/wine-pogue/wiki">wiki</a>: other launchers, every option, offline machines, building from source.</p>
 
 ## Quick start: Pogue (recommended)
 
@@ -46,7 +46,7 @@ Everything here is built into wine-pogue; nothing in a game's own files is chang
 - **XNA (phone).** XNA 4.0 games' graphics, sound, touch and content on the same runtime.
 - **WinUI 2.** The `Microsoft.UI.Xaml` library's styles and controls on wine-pogue's XAML, for the Store apps built on it.
 - **WinUI 3.** Windows App SDK apps start on the Windows App Runtime and draw; in progress.
-- **GDK games.** The game runtime GDK games reach everything through (`xgameruntime.dll`: the signed-in Xbox user, licence, saves, networking) and GameInput for keyboard, mouse and controllers. Minecraft for Windows' GDK builds play; see the [tested apps](TESTED-APPS.md#gdk-games-microsoft-game-development-kit) for adding one.
+- **GDK games.** The game runtime GDK games reach everything through (`xgameruntime.dll`: the signed-in Xbox user, licence, saves, networking) and GameInput for keyboard, mouse and controllers. Minecraft for Windows' GDK builds play; see the [tested apps](https://github.com/geoffwoollams/wine-pogue/wiki/Tested-apps#gdk-games-microsoft-game-development-kit) for adding one.
 - **Controller support.** Xbox, PlayStation and Switch controllers work in every kind of game: Store and phone games, DOS and Windows 3.x games, file dialogs, and old games that only know the keyboard and mouse (`WINE_PAD_INPUT=1`), with layouts per game in Pogue. A controller's gyro (DualSense, DualShock 4, Switch Pro and Joy-Con) becomes the motion sensors of games that steer by tilting.
 
 ## Game overlay
@@ -145,6 +145,8 @@ Notes:
 - **Add-ons (DLC):** `wine /path/to/Game.exe --list-dlc` (from a shell, or `--list-dlc` in the launcher's arguments, where the list goes to its log) prints the add-ons the Microsoft Store lists for the app instead of starting it: Store ID, in-app offer token, kind and price of each (`--json`, `--market GB` too). Free ones can be turned on with `WINE_APP_STORE_PACKAGES` in the launcher's environment variables.
 - Versions kept side by side, menu shortcuts and the per-user `apps/<package>.env` files belong to Pogue.
 
+More in the wiki: [Other launchers](https://github.com/geoffwoollams/wine-pogue/wiki/Other-launchers) (Bottles and Steam too) and [Store apps without Pogue](https://github.com/geoffwoollams/wine-pogue/wiki/Store-apps-without-Pogue).
+
 ## How to exit games
 
 Many UWP games have no Exit or Quit in their menus: on Windows you close them with the window's own close button. They start full screen with no title bar, so to close one:
@@ -184,9 +186,11 @@ Microsoft's framework packages (VC++ runtimes, .NET Native, WinUI, the Windows A
 
 ## Downloads
 
-Everything wine-pogue downloads on your machine (framework packages, the Windows 3.x runtimes, S3's Windows 3.1 display driver for Pogue's whole Windows 3.1, DOSBox-X, OpenH264) is checked against a known SHA-256 before it is used. Where to find each file is built into wine-pogue, and [`downloads.txt`](https://github.com/geoffwoollams/wine-pogue-downloads/blob/main/downloads.txt) on [wine-pogue-downloads](https://github.com/geoffwoollams/wine-pogue-downloads)' main branch (and its copy here, for releases before pogue17) can add other sources, replace a file that moved, or offer a newer version (DOSBox-X builds), without waiting for a new wine-pogue release. `win16rt` and `uwptool.py` fetch it at most once a day into `~/.cache/wine-pogue/downloads.txt`, try its sources first and fall back to the built-in ones; `WINE_NO_RUNTIME_DOWNLOADS=1` keeps to what is already downloaded. Files of wine-pogue's own, such as its DOSBox-X build, are published in [wine-pogue-downloads](https://github.com/geoffwoollams/wine-pogue-downloads/releases), so they never become a wine-pogue release.
+Everything wine-pogue downloads on your machine (framework packages, the Windows 3.x runtimes, S3's display driver and Creative's Sound Blaster 16 driver for Pogue's whole Windows 3.1, DOSBox-X, OpenH264) is checked against a known SHA-256 before it is used. Where to find each file is built into wine-pogue, and [`downloads.txt`](https://github.com/geoffwoollams/wine-pogue-downloads/blob/main/downloads.txt) on [wine-pogue-downloads](https://github.com/geoffwoollams/wine-pogue-downloads)' main branch (and its copy here, for releases before pogue17) can add other sources, replace a file that moved, or offer a newer version (DOSBox-X builds), without waiting for a new wine-pogue release. `win16rt` and `uwptool.py` fetch it at most once a day into `~/.cache/wine-pogue/downloads.txt`, try its sources first and fall back to the built-in ones; `WINE_NO_RUNTIME_DOWNLOADS=1` keeps to what is already downloaded. Files of wine-pogue's own, such as its DOSBox-X build, are published in [wine-pogue-downloads](https://github.com/geoffwoollams/wine-pogue-downloads/releases), so they never become a wine-pogue release.
 
 Each line is `<name> <version> <sha256> <min-pogue> <source> [<source> ...]` (the file itself explains the fields); `scripts/check-downloads.sh` checks every source of every line.
+
+Fetching everything ahead of time for a computer without the internet, and mirrors: [Offline machines](https://github.com/geoffwoollams/wine-pogue/wiki/Offline-machines) in the wiki.
 
 ## Options
 
@@ -214,7 +218,7 @@ Each line is `<name> <version> <sha256> <min-pogue> <source> [<source> ...]` (th
 | `WINEDOSBOX_SHADER=name` | The DOS picture's shader: `none` for sharp pixels, or another of DOSBox-X's shaders, such as `crt-geom` for a curved screen (default `crt-lottes-flat`). |
 | `WINEDOSBOX_CYCLES=...` | The emulated PC's speed in DOS games (e.g. `fixed 8000`); by default it suits the game's year. Ctrl+F11 / Ctrl+F12 slow down and speed up a game while it runs. |
 | `WINEDOSBOX_IPX=server` | IPX network play in DOS games through DOSBox-X's IPX tunnel: one player's game uses `server`, the others that computer's address (UDP port 213). |
-| `WINE_NO_RUNTIME_DOWNLOADS=1` | Don't download the Windows 3.x runtimes (Visual Basic, Entertainment Packs), S3's Windows 3.1 driver or DOSBox-X; use only what is already downloaded. |
+| `WINE_NO_RUNTIME_DOWNLOADS=1` | Don't download the Windows 3.x runtimes (Visual Basic, Entertainment Packs), S3's and Creative's Windows 3.1 drivers or DOSBox-X; use only what is already downloaded. |
 | `WINEDOSBOX_VSYNC=0` | Show DOS games' frames as soon as DOSBox draws them instead of in step with the display (which can tear) |
 | `WINE_WIN16_FULLSCREEN=1` | Start Windows 3.x programs' main windows full screen |
 | `WINE_WIN16_ZOOM=2` | How much a resizable Windows 3.x main window is scaled up in full screen (0.25 to 5; 1 when unset) |
@@ -262,7 +266,7 @@ Each line is `<name> <version> <sha256> <min-pogue> <source> [<source> ...]` (th
 | `WINEDEBUG=-all` | Turn off logging (a release logs errors only; a build from source also logs fixmes and the WinRT channel; `WINEDEBUG=err+all,fixme+all,+twinapi` gives a release the full log) |
 | `UWP_WRAPPER="mangohud gamemoderun"` | In Pogue, a command to start the game's Wine through, such as MangoHud or GameMode (other launchers have their own setting for this) |
 
-Set these per game in Pogue's options for the game (they are kept in `~/.local/share/wine-pogue/apps/<package name>.env`), or as environment variables in Lutris or Heroic. They win over the defaults in the runner's copy of [`apps/<package name>.conf`](apps/README.md).
+Set these per game in Pogue's options for the game (they are kept in `~/.local/share/wine-pogue/apps/<package name>.env`), or as environment variables in Lutris or Heroic. They win over the defaults in the runner's copy of [`apps/<package name>.conf`](apps/README.md). The wiki's [Options](https://github.com/geoffwoollams/wine-pogue/wiki/Options) page groups them by what they do, with examples.
 
 ## Saves and settings
 
@@ -270,7 +274,7 @@ Local files and settings are written where Windows would put them, inside the pr
 
 ## Troubleshooting
 
-In Pogue, a game's sidebar has **Last log**, **Crash backtrace** (after a crash) and **Copy problem report** (the versions, the end of the log and the backtrace, ready to paste into a bug report). The logs are kept in `~/.local/share/wine-pogue/logs/`, and the last line says how the game exited. In Lutris or Heroic, use the launcher's own log for the game.
+In Pogue, a game's sidebar has **Last log**, **Crash backtrace** (after a crash) and **Copy problem report** (the versions, the end of the log and the backtrace, ready to paste into a bug report). The logs are kept in `~/.local/share/wine-pogue/logs/`, and the last line says how the game exited. In Lutris or Heroic, use the launcher's own log for the game. More in the wiki: [Reporting problems](https://github.com/geoffwoollams/wine-pogue/wiki/Reporting-problems) (full logs, debug channels and what to put in an issue).
 
 ## To do
 
