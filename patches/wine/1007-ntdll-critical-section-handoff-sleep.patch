@@ -1,0 +1,87 @@
+Subject: ntdll: A thread entering a contended critical section sleeps while a hand-off is taken, rather than yielding
+
+Patch 0327 has a thread entering a section that was just handed to a waiting thread yield, up to 1000 times, until
+that thread takes it. Two things made it expensive. Every yield is a system call (with the whole register state
+saved), and games enter contended sections constantly. Also, when two threads had both entered before the hand-off
+and neither had slept yet, each read the hand-off as the other's and both yielded all 1000 times. Gears of War 4's job
+threads spent most of their time there: on a Steam Deck the CPU took the power the GPU needed (GPU at 200 MHz, 14 fps
+in the game's benchmark), and on a Steam Machine the GPU waited for them (25 W of 110 W).
+
+A thread now holds back only while a thread that was asleep in the section's wait, the only one a hand-off can be
+meant for, hasn't taken it yet (counted by section in a small hashed table), and it sleeps on the lock word until the
+taker wakes it, 2 ms at most. Gears of War 4's benchmark on the Deck: 59.7 fps instead of 13.6.
+
+diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
+--- a/dlls/ntdll/sync.c
++++ b/dlls/ntdll/sync.c
+@@ -167,6 +167,17 @@
+     return NULL;
+ }
+ 
++/* threads in RtlEnterCriticalSection waiting for a hand-off to another thread to be taken */
++static LONG handoff_waiters;
++
++/* threads in wait_semaphore, by section (hashed): a hand-off can only be meant for one of them */
++static LONG crit_sleepers[256];
++
++static inline LONG *crit_sleeper_count( RTL_CRITICAL_SECTION *crit )
++{
++    return &crit_sleepers[((ULONG_PTR)crit >> 4) % ARRAY_SIZE(crit_sleepers)];
++}
++
+ static inline NTSTATUS wait_semaphore( RTL_CRITICAL_SECTION *crit, int timeout )
+ {
+     LARGE_INTEGER time = {.QuadPart = timeout * (LONGLONG)-10000000};
+@@ -175,14 +186,22 @@
+     if (sem) return NtWaitForSingleObject( sem, FALSE, &time );
+     else
+     {
+-        LONG *lock = (LONG *)&crit->LockSemaphore;
++        LONG *lock = (LONG *)&crit->LockSemaphore, *sleepers = crit_sleeper_count( crit );
++
++        InterlockedIncrement( sleepers );
+         while (!InterlockedCompareExchange( lock, 0, 1 ))
+         {
+             static const LONG zero;
+             /* this may wait longer than specified in case of multiple wake-ups */
+             if (RtlWaitOnAddress( lock, &zero, sizeof(LONG), &time ) == STATUS_TIMEOUT)
++            {
++                InterlockedDecrement( sleepers );
+                 return STATUS_TIMEOUT;
++            }
+         }
++        InterlockedDecrement( sleepers );
++        /* the hand-off is taken: wake the threads that held back from it in RtlEnterCriticalSection */
++        if (ReadNoFence( &handoff_waiters )) RtlWakeAddressAll( lock );
+         return STATUS_WAIT_0;
+     }
+ }
+@@ -383,11 +402,24 @@
+         if (!get_semaphore( crit ))
+         {
+             LONG *lock = (LONG *)&crit->LockSemaphore;
+-            unsigned int i;
+ 
+-            /* LockCount above 0: another thread waits too, so the hand-off may not be this one's */
+-            for (i = 0; i < 1000 && ReadNoFence( lock ) == 1 && ReadNoFence( &crit->LockCount ) > 0; i++)
+-                NtYieldExecution();
++            /* Hold back only while a thread that was asleep in wait_semaphore, and so may be the one the section
++             * was handed to, hasn't taken it yet (with LockCount above 0 another thread waits too, so it may not be
++             * this one's). Two threads that both entered before the hand-off and neither slept yet would otherwise
++             * each leave it to the other. Sleep until it is taken (wait_semaphore wakes us) rather than yielding
++             * in a loop: games enter contended sections so often that the yields, a system call each, took most
++             * of their CPU time (Gears of War 4's job threads: 14 fps on a Steam Deck, the CPU taking the power
++             * the GPU needed; 60 fps with this). 2 ms at most, in case the woken thread can't run (suspended). */
++            if (ReadNoFence( lock ) == 1 && ReadNoFence( &crit->LockCount ) > 0 && ReadNoFence( crit_sleeper_count( crit ) ))
++            {
++                static const LONG one = 1;
++                LARGE_INTEGER timeout = {.QuadPart = -20000};
++
++                InterlockedIncrement( &handoff_waiters );
++                while (ReadNoFence( lock ) == 1 && ReadNoFence( &crit->LockCount ) > 0)
++                    if (RtlWaitOnAddress( lock, &one, sizeof(LONG), &timeout ) == STATUS_TIMEOUT) break;
++                InterlockedDecrement( &handoff_waiters );
++            }
+         }
+ #endif
+ 
