@@ -13,7 +13,7 @@ ROWS = [
     ("Xbox Live, offline", "no", "yes"),
     ("Xbox achievements", "no", "prog"),
     ("DOS games", "partial", "plus"),
-    ("Windows 3.x programs", "yes", "plus"),
+    ("Windows 3.x programs", "partial", "plus"),
     ("Windows 8 apps", "no", "yes"),
     ("UWP apps", "no", "yes"),
     ("WinRT APIs", "partial", "yes"),
