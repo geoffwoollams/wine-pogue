@@ -45,7 +45,7 @@ PACKAGES="$DATA/packages"   # apps set up from .appx/.msix files, unpacked: one 
 VERSIONS="$DATA/versions"   # <package>/<version slot>/: versions kept apart (Pogue's version slots): source, data/
 APPLICATIONS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"   # where launchers go
 
-WINE_TAG="wine-12.0-rc2"                                     # the upstream tag the patches apply to
+WINE_TAG="wine-12.0-rc3"                                     # the upstream tag the patches apply to
 POGUE_VERSION="18"                                           # wine-pogue's own version, a whole number: raise it by one for each GitHub release
 RELEASE_VERSION="${WINE_TAG#wine-}-pogue$POGUE_VERSION"      # e.g. 12.0-rc1-pogue13: the release tag, and Wine's version as wine-12.0-rc1-pogue13
 WINE_GIT="https://gitlab.winehq.org/wine/wine.git"
