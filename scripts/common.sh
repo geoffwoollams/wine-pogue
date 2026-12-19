@@ -46,7 +46,7 @@ VERSIONS="$DATA/versions"   # <package>/<version slot>/: versions kept apart (Po
 APPLICATIONS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"   # where launchers go
 
 WINE_TAG="wine-12.0-rc3"                                     # the upstream tag the patches apply to
-POGUE_VERSION="18"                                           # wine-pogue's own version, a whole number: raise it by one for each GitHub release
+POGUE_VERSION="19"                                           # wine-pogue's own version, a whole number: raise it by one for each GitHub release
 RELEASE_VERSION="${WINE_TAG#wine-}-pogue$POGUE_VERSION"      # e.g. 12.0-rc1-pogue13: the release tag, and Wine's version as wine-12.0-rc1-pogue13
 WINE_GIT="https://gitlab.winehq.org/wine/wine.git"
 DXVK_COMMIT="83247ae03db742faee609d31619a86dcdbfe0a3e"     # DXVK v3.2.1
@@ -71,7 +71,7 @@ DOWNLOADS_REPO="geoffwoollams/wine-pogue-downloads"
 DOSBOX_X_TAG="dosbox-x-v2026.12.01"
 DOSBOX_X_COMMIT="9a9f97e98453ffc8fa5f270ad6a30b57c6f0a4fc"
 DOSBOX_X_GIT="https://github.com/joncampbell123/dosbox-x.git"
-DOSBOX_X_RELEASE="dosbox-x-2026.12.01-pogue4"                # the build, and its release tag in DOWNLOADS_REPO
+DOSBOX_X_RELEASE="dosbox-x-2026.12.01-pogue5"                # the build, and its release tag in DOWNLOADS_REPO
 DOSBOX_X_ASSET="wine-pogue-dosbox-x-x86_64.tar.xz"
 FLUIDSYNTH_VERSION="2.6.3"
 FLUIDSYNTH_URL="https://github.com/FluidSynth/fluidsynth/archive/refs/tags/v$FLUIDSYNTH_VERSION.tar.gz"

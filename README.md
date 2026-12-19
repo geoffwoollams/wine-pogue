@@ -35,6 +35,7 @@ Everything here is built into wine-pogue; nothing in a game's own files is chang
 - **Xbox Live, offline.** You're signed in at once as your own Xbox player, with the gamertag and gamer picture you choose in Pogue. Games get profiles, presence, friends, achievements, leaderboards and multiplayer sessions answered on your PC, as for a signed-in, online player, and nothing reaches Microsoft. Xbox saves are kept on disk, and LAN and direct-connect play use real network sockets.
 - **DOS games.** wine-pogue's own DOSBox-X, downloaded and checked for you, goes straight into the game, full screen with our title bar: a 4:3 CRT picture, Sound Blaster 16 and General MIDI music, a speed suited to the game's year, and IPX network games over the LAN or the internet.
 - **Windows 3.x programs.** Full screen and scaled up sharp, menus and dialogs too, on the 256-colour palette display they were written for, with MIDI music through a built-in synthesizer. The Visual Basic and Entertainment Pack runtimes they expect are downloaded, and bugs in Wine's 16-bit support that broke games are fixed.
+- **Whole old Windows.** Windows 1.0 to ME and Windows NT 3.1 to 4.0 boot in wine-pogue's DOSBox-X (`winevdm --boot`), in the same window with our title bar and in-game menu, whose Quit shuts Windows down properly; [Pogue](https://github.com/geoffwoollams/pogue) installs them from their floppies or CDs. A click in the window gives Windows the mouse and keyboard (its Windows key opens its own Start menu), and Ctrl+F10 lets them go. On a Wayland desktop Windows' pointer can drift away from the real one for now.
 - **Windows 8 apps.** Windows 8 and 8.1 Store apps and games, 32-bit ones included, with the Xbox LIVE SDK older games carry answered like Xbox Live.
 - **UWP apps.** The app host Windows 10 and 11 apps expect: full screen or windowed with the app's icon and splash screen, keyboard, mouse, touch and pen input, saves and settings, file pickers, toasts as desktop notifications, the camera, location, web views, and sound and video built in (FFmpeg), with Direct3D 11 and 12 through DXVK and vkd3d-proton.
 - **WinRT APIs.** Thousands of Windows Runtime classes Wine lacks, from storage, networking and media to sensors, composition and XAML.
@@ -96,7 +97,7 @@ mkdir -p ~/.config/heroic/tools/wine
 tar -xJf wine-pogue-runner-x86_64.tar.xz -C ~/.config/heroic/tools/wine             # Heroic
 ```
 
-The archive holds one folder, `wine-<version>` (for example `wine-12.0-rc2-pogue18`), which is the name Lutris and Heroic list it under; restart the launcher so it lists the new version. Step by step:
+The archive holds one folder, `wine-<version>` (for example `wine-12.0-rc3-pogue19`), which is the name Lutris and Heroic list it under; restart the launcher so it lists the new version. Step by step:
 
 **Lutris**
 
