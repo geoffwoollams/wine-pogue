@@ -12,7 +12,7 @@ const path = require('path');
 
 const PROTOCOL = 1;
 const FLAG_CALL = 1, FLAG_REPLY = 2;
-const T = { CONFIG: 1, OPEN: 2, CLOSE: 3, READY: 4, DIED: 5, LOG: 6 };
+const T = { CONFIG: 1, OPEN: 2, CLOSE: 3, READY: 4, DIED: 5, LOG: 6, NET: 7 };
 const wire = require('./wire.js');
 const { Reader, Writer, E_FAIL, E_ABORT, config } = wire;
 
@@ -193,7 +193,12 @@ for (const m of (process.env.WINE_UWP_WEBENGINE_SWITCHES || '').matchAll(/--([\w
   if (name === 'disable-features') app.commandLine.appendSwitch(name, `${switches[name]},${value}`);
   else app.commandLine.appendSwitch(name, value);
 }
-require('./lan.js');
+/* whether the app may connect somewhere, with WINE_UWP_NET=remote */
+require('./lan.js').setAsk((address, port, ownPort) => new Promise(done => {
+  const id = ++lastCall;
+  calls.set(id, { done: ({ status }) => done(!status), page: 0 });
+  send(T.NET, 0, id, FLAG_CALL, 0, new Writer().str(address).u32(port).u32(ownPort));
+}));
 app.setName('WebEngine');
 require('./sessions.js').registerSchemes();
 /* offline, WebRTC goes the way of requests too: to the proxy that isn't there (sessions.js) */

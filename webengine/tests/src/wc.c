@@ -70,6 +70,7 @@ int main(int argc, char **argv)
             waitjs(L"!!document.getElementById('b')&&!window.marker", 15000); ok(!wcscmp(ev(L"!!document.getElementById('b')&&!window.marker"), L"true"), "the page is back (%ls)", ev(L"1")); pump(500); ok(pixel(30, 110) == RGB(255,0,0), "and drawn: %06lx", pixel(30, 110)); }
         pump(5200); ok(load(page) && !wcscmp(ev(L"1+1"), L"2"), "opened again by the app after three"); p_destroy(web); printf("%d ok, %d failed\n", good, bad); return bad; }
     if (argc > 2 && argv[1][0] == 'v') { int k; WCHAR vu[600], *q; swprintf(vu, 600, L"%hs", argv[2]); r.left = r.top = 0; r.right = 1280; r.bottom = 720; SetWindowPos(top, 0, 0, 0, 1280, 720, 0); p_set_bounds(web, &r, TRUE); ok(go(vu), "video page, status %d", last_status); for (k = 0; k < 4; k++) { pump(3000); printf("     %ls\n", ev(L"report()")); fflush(stdout); } p_destroy(web); return 0; }
+    if (argc > 2 && argv[1][0] == 'n') { int k; WCHAR vu[600]; for (k = 2; k < argc; k++) { swprintf(vu, 600, L"%hs", argv[k]); printf("%s %s\n", argv[k], go(vu) ? "shown" : "refused"); fflush(stdout); pump(700); } p_destroy(web); return 0; }   /* which addresses load */
     if (argc > 1 && argv[1][0] == 'm') { printf("     eval %ls\n", ev(L"1+1")); p_destroy(web); printf("%d ok, %d failed, %lu ms\n", good, bad, GetTickCount() - t0); return bad; }
     /* an input method */
     web_proc = (WNDPROC)SetWindowLongPtrW(w, GWLP_WNDPROC, (LONG_PTR)ime_proc);

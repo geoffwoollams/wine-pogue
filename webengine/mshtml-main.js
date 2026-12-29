@@ -54,8 +54,8 @@ const prefs = {
 };
 
 /* ---- messages: their size and kind, then as mshtml-page.js has them ---- */
-const REQUEST = 1, CANCEL = 2, PAINT = 3, CURSOR = 4, COPIED = 5, PDF = 6, SNAPPED = 7;       /* to the app */
-const RESPONSE = 1, DATA = 2, END = 3, PAINTED = 4, MOUSE = 5, TOUCH = 6, KEY = 7, IME = 8, FOCUS = 9, CLIPBOARD = 10, PRINT = 11;     /* from it */
+const REQUEST = 1, CANCEL = 2, PAINT = 3, CURSOR = 4, COPIED = 5, PDF = 6, SNAPPED = 7, NET = 8;       /* to the app */
+const RESPONSE = 1, DATA = 2, END = 3, PAINTED = 4, MOUSE = 5, TOUCH = 6, KEY = 7, IME = 8, FOCUS = 9, CLIPBOARD = 10, PRINT = 11, NET_ANSWER = 12;     /* from it */
 
 class Out {
   constructor(kind) { this.parts = [Buffer.alloc(4)]; this.u32(kind); }
@@ -154,6 +154,9 @@ fromPage('file', (event, size) => {
 /* ---- what pages load ---- */
 const requests = new Map();
 let lastRequest = 0;
+const asked = new Map();        /* addresses the app was asked about, with WINE_UWP_NET=remote */
+let lastAsked = 0;
+lan.setAsk((address, port, ownPort) => new Promise(done => { asked.set(++lastAsked, done); new Out(NET).u32(lastAsked).str(address).u32(port).u32(ownPort).send(); }));
 const pages = new Map();        /* how many requests by address are for a page or frame itself, which the app loads */
 
 const fromEngine = url => url.replace(/^wine-url:\/\/([xy])\.([0-9a-f.]+)(?:\/(.*))?$/i, (all, slash, hex, rest) =>
@@ -189,6 +192,12 @@ function handle(request) {
 function message(r) {
   const kind = r.u32();
   switch (kind) {
+  case NET_ANSWER: {
+    const id = r.u32(), done = asked.get(id);
+    asked.delete(id);
+    if (done) done(!r.u32());
+    break;
+  }
   case RESPONSE: {
     const id = r.u32(), q = requests.get(id), status = r.u32(), headers = new Headers();
     let type = r.str(), charset = r.str();

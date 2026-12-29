@@ -1,11 +1,14 @@
 'use strict';
 /* WINE_UWP_NET=lan: pages reach this computer and its networks, not the internet, as the app itself does (Wine's ntdll
- * has the same list); with WINE_UWP_BLOCK_NET=1 this computer alone, and no name is looked up. Everything Chromium opens goes through a proxy in here, which looks the names up and connects only to
+ * has the same list); with WINE_UWP_BLOCK_NET=1 this computer alone, and no name is looked up. WINE_UWP_NET=remote is
+ * the internet and nothing nearer, of this computer only what the app itself listens on: the app is asked about each
+ * address, as only the kernel's routes and Wine's server know. Everything Chromium opens goes through a proxy in here, which looks the names up and connects only to
  * addresses of those networks; WebRTC and QUIC, which would go past a proxy, are kept to it or off. */
 const { app } = require('electron');
 const dns = require('dns'), net = require('net'), os = require('os');
 
-const alone = /^[^0]/.test(process.env.WINE_UWP_BLOCK_NET || ''), on = alone || process.env.WINE_UWP_NET === 'lan';
+const alone = /^[^0]/.test(process.env.WINE_UWP_BLOCK_NET || ''), remote = !alone && process.env.WINE_UWP_NET === 'remote';
+const on = alone || remote || process.env.WINE_UWP_NET === 'lan';
 
 const ranges = new net.BlockList();
 ranges.addSubnet('127.0.0.0', 8, 'ipv4');
@@ -35,6 +38,22 @@ function isLocal(address) {
     if (list.check(address, family)) return true;
   }
   return false;
+}
+
+/* set by the main script: resolves to whether the app may connect to an address and port, from a port of ours (0: any) */
+let ask = async () => false;
+
+/* the app takes connections of this computer from its own programs only, so it is told which port this one comes from */
+const isHere = address => /^(?:127\.|::1$|::ffff:(?:127\.|7f))/i.test(address) || Object.values(os.networkInterfaces()).flat().some(each => each.address === address);
+async function openRemote(address, port) {
+  if (!isHere(address)) return await ask(address, port, 0) ? net.connect({ host: address, port, noDelay: true }) : null;
+  for (let i = 0; ; i++) {
+    const localPort = 49152 + Math.floor(Math.random() * 16000);
+    if (!await ask(address, port, localPort)) return null;
+    const far = net.connect({ host: address, port, localPort, noDelay: true });
+    const taken = await new Promise(done => { far.once('connect', () => done(false)); far.once('error', e => done(e.code === 'EADDRINUSE' && i < 5)); });
+    if (!taken) return far;
+  }
 }
 
 /* SOCKS 5 (RFC 1928), without a password, connections only */
@@ -73,7 +92,23 @@ function serve(client) {
     });
   }
 
+  async function connectRemote(addresses, port) {
+    let refused = NO_NETWORK;
+    for (const address of addresses) {
+      const socket = await openRemote(address, port);
+      if (!socket) continue;
+      refused = REFUSED;
+      if (client.destroyed) { socket.destroy(); return; }
+      far = socket;
+      if (socket.connecting) await new Promise(done => { socket.once('connect', done); socket.once('error', done); socket.once('close', done); });
+      if (client.destroyed) { socket.destroy(); return; }
+      if (!socket.destroyed && !socket.errored) { join(); return; }
+    }
+    fail(refused);
+  }
+
   function connect(addresses, port) {
+    if (remote) { connectRemote(addresses, port); return; }
     const local = addresses.filter(isLocal);
     if (!local.length) { fail(NO_NETWORK); return; }
     next();
@@ -81,15 +116,17 @@ function serve(client) {
       if (client.destroyed) return;
       far = net.connect({ host: local.shift(), port, noDelay: true });
       far.once('error', () => { if (local.length) next(); else fail(REFUSED); });
-      far.once('connect', () => {
-        far.removeAllListeners('error');
-        far.on('error', () => client.destroy());
-        far.on('close', () => client.destroy());
-        client.write(answer(0));
-        client.pipe(far);
-        far.pipe(client);
-      });
+      far.once('connect', join);
     }
+  }
+
+  function join() {
+    far.removeAllListeners('error');
+    far.on('error', () => client.destroy());
+    far.on('close', () => client.destroy());
+    client.write(answer(0));
+    client.pipe(far);
+    far.pipe(client);
   }
 }
 
@@ -107,6 +144,7 @@ const listening = on && new Promise((done, failed) => {
 });
 
 /* resolves when a session may load something */
-const guard = async ses => on && ses.setProxy({ proxyRules: `socks5://127.0.0.1:${await listening}` });
+const guard = async ses => on && ses.setProxy({ proxyRules: `socks5://127.0.0.1:${await listening}`,
+  ...remote && { proxyBypassRules: '<-loopback>' } });   // which Chromium would otherwise connect to itself
 
-module.exports = { on, guard, isLocal };
+module.exports = { on, guard, isLocal, setAsk: f => { ask = f; } };

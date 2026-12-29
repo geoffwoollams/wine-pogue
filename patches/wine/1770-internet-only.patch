@@ -1,0 +1,1332 @@
+Subject: ntdll, server, winedmo, dnsapi, wininet, http.sys, pogueweb, mshtml: WINE_UWP_NET=remote, an app that reaches the internet only
+
+An app started with WINE_UWP_NET=remote reaches the internet, and neither other programs of this computer nor its
+networks. An address of the internet is a public one that goes by the default route, for which the kernel is asked, as
+VPNs have rules and tables of their own: one that is a way to the internet changes nothing, and the computers another
+links have a route of their own and are refused, also with public addresses. Everything else is refused at once as an
+unreachable network. Name servers in use can be asked for names, and nothing else.
+
+Of this computer an app reaches what programs at the same level in its prefix listen on, itself above all, and the
+stand-ins in its own process (GameSpy) are among that. The server knows whose sockets those are. It also takes the
+connections, so it closes those from this computer and its networks before the app is told of them; ntdll drops datagrams
+from there. http.sys listens for apps in a process of its own, and is told what the app may have.
+
+The web engine and FFmpeg open connections of their own. FFmpeg asks ntdll as before, and the web engine now asks the
+app, which asks ntdll. Both tell it the port that a connection to the app's own server will come from.
+
+InternetCheckConnection connects instead of running ping, which would reach anything.
+
+diff --git a/dlls/dnsapi/libresolv.c b/dlls/dnsapi/libresolv.c
+--- a/dlls/dnsapi/libresolv.c
++++ b/dlls/dnsapi/libresolv.c
+@@ -287,24 +287,31 @@
+ }
+ #endif
+ 
++extern int ntdll_net_level(void);
++extern BOOL ntdll_net_refused( const void *addr, int type );
++
+ static NTSTATUS resolv_set_serverlist( void *args )
+ {
+     const IP4_ARRAY *addrs = args;
+-    int i;
++    int i, count = 0;
+ 
+     init_resolver();
+ 
+     if (!addrs || !addrs->AddrCount) return ERROR_SUCCESS;
+     if (addrs->AddrCount > MAXNS)
++        WARN( "too many servers: %d only using the first: %d\n", (UINT)addrs->AddrCount, MAXNS );
++
++    for (i = 0; i < addrs->AddrCount && count < MAXNS; i++)
+     {
+-        WARN( "too many servers: %d only using the first: %d\n",
+-              (UINT)addrs->AddrCount, MAXNS );
+-        _res.nscount = MAXNS;
+-    }
+-    else _res.nscount = addrs->AddrCount;
++        struct sockaddr_in addr = { .sin_family = AF_INET, .sin_port = htons( 53 ) };
+ 
+-    for (i = 0; i < _res.nscount; i++)
+-        _res.nsaddr_list[i].sin_addr.s_addr = addrs->AddrArray[i];
++        addr.sin_addr.s_addr = addrs->AddrArray[i];
++        /* WINE_UWP_NET: a server of the app's own choice is an address like any other */
++        if (ntdll_net_level() == 3 && ntdll_net_refused( &addr, SOCK_DGRAM )) continue;
++        _res.nsaddr_list[count++].sin_addr.s_addr = addrs->AddrArray[i];
++    }
++    if (!count) return DNS_ERROR_RCODE_SERVER_FAILURE;
++    _res.nscount = count;
+ 
+     return ERROR_SUCCESS;
+ }
+diff --git a/dlls/http.sys/http.c b/dlls/http.sys/http.c
+--- a/dlls/http.sys/http.c
++++ b/dlls/http.sys/http.c
+@@ -22,6 +22,7 @@
+ #include <stdbool.h>
+ #include "ntstatus.h"
+ #include "wine/http.h"
++#include "wine/afd.h"
+ #include "winternl.h"
+ #include "ddk/wdm.h"
+ #include "wine/debug.h"
+@@ -735,6 +736,8 @@
+     size_t queue_url_len, new_url_len;
+     ULONG one = 1, value;
+     SOCKET s = INVALID_SOCKET;
++    int net_remote = params->net_remote;
++    IO_STATUS_BLOCK iosb;
+ 
+     TRACE("host %s, context %s.\n", debugstr_a(params->url), wine_dbgstr_longlong(params->context));
+ 
+@@ -796,6 +799,9 @@
+             return STATUS_UNSUCCESSFUL;
+         }
+ 
++        /* the connections that the program may have, not this one */
++        NtDeviceIoControlFile((HANDLE)s, NULL, NULL, NULL, &iosb, IOCTL_AFD_WINE_NET_REMOTE,
++                &net_remote, sizeof(net_remote), NULL, 0);
+         addr.sin_family = AF_INET;
+         addr.sin_addr.S_un.S_addr = INADDR_ANY;
+         value = 1;
+diff --git a/dlls/httpapi/httpapi_main.c b/dlls/httpapi/httpapi_main.c
+--- a/dlls/httpapi/httpapi_main.c
++++ b/dlls/httpapi/httpapi_main.c
+@@ -202,6 +202,7 @@
+ static ULONG add_url(HANDLE queue, const WCHAR *urlW, HTTP_URL_CONTEXT context)
+ {
+     struct http_add_url_params *params;
++    WCHAR net[8], block[8];
+     ULONG ret = ERROR_SUCCESS;
+     OVERLAPPED ovl;
+     int len;
+@@ -211,6 +212,8 @@
+         return ERROR_OUTOFMEMORY;
+     WideCharToMultiByte(CP_ACP, 0, urlW, -1, params->url, len, NULL, NULL);
+     params->context = context;
++    params->net_remote = GetEnvironmentVariableW(L"WINE_UWP_NET", net, ARRAY_SIZE(net)) && !wcscmp(net, L"remote") &&
++            !(GetEnvironmentVariableW(L"WINE_UWP_BLOCK_NET", block, ARRAY_SIZE(block)) && block[0] != '0');
+ 
+     ovl.hEvent = (HANDLE)((ULONG_PTR)CreateEventW(NULL, TRUE, FALSE, NULL) | 1);
+ 
+diff --git a/dlls/mshtml/nsbridge.c b/dlls/mshtml/nsbridge.c
+--- a/dlls/mshtml/nsbridge.c
++++ b/dlls/mshtml/nsbridge.c
+@@ -992,6 +992,33 @@
+     return NS_OK;
+ }
+ 
++static void main_message(const BYTE *data, UINT32 size)
++{
++    nsreader r = { data, data + size };
++    UINT32 kind = rd_u32(&r);
++
++    if(kind == MAIN_NET) {
++        /* whether the app may connect to an address (webengine/lan.js) */
++        UINT32 id = rd_u32(&r), len;
++        struct net_params params = { "" };
++        nswriter w = { 0 };
++        WCHAR *text;
++
++        if((text = rd_str(&r, &len))) WideCharToMultiByte(CP_ACP, 0, text, -1, params.address, sizeof(params.address), NULL, NULL);
++        free(text);
++        params.port = rd_u32(&r);
++        params.own_port = rd_u32(&r);
++        params.refused = TRUE;
++        WINE_UNIX_CALL(unix_net_refused, &params);
++        main_begin(&w, MAIN_NET_ANSWER);
++        wr_u32(&w, id);
++        wr_u32(&w, params.refused);
++        main_send(&w);
++        return;
++    }
++    shell_main_message(kind, &r);
++}
++
+ static void read_channels(void)
+ {
+     UINT32 size;
+@@ -1000,9 +1027,7 @@
+     while(!engine_dead && (data = msg_recv(CHAN_PAGE, 0, &size)))
+         got_message(data, size);
+     while(!engine_dead && (data = msg_recv(CHAN_MAIN, 0, &size))) {
+-        nsreader r = { data, data + size };
+-        UINT32 kind = rd_u32(&r);
+-        shell_main_message(kind, &r);
++        main_message(data, size);
+         free(data);
+     }
+     run_queue();
+@@ -1032,9 +1057,7 @@
+         if(left <= 0) break;
+         let_go();
+         if((data = msg_recv(CHAN_MAIN, left, &size))) {
+-            nsreader r = { data, data + size };
+-            UINT32 kind = rd_u32(&r);
+-            shell_main_message(kind, &r);
++            main_message(data, size);
+             free(data);
+         }
+     }
+diff --git a/dlls/mshtml/nsengine.h b/dlls/mshtml/nsengine.h
+--- a/dlls/mshtml/nsengine.h
++++ b/dlls/mshtml/nsengine.h
+@@ -170,8 +170,8 @@
+ 
+ 
+ /* Electron's own process, see engine/main.js: what it sends, and what it is sent */
+-enum { MAIN_REQUEST = 1, MAIN_CANCEL, MAIN_PAINT, MAIN_CURSOR, MAIN_COPIED, MAIN_PDF, MAIN_SNAPPED };
+-enum { MAIN_RESPONSE = 1, MAIN_DATA, MAIN_END, MAIN_PAINTED, MAIN_MOUSE, MAIN_TOUCH, MAIN_KEY, MAIN_IME, MAIN_FOCUS, MAIN_CLIPBOARD, MAIN_PRINT };
++enum { MAIN_REQUEST = 1, MAIN_CANCEL, MAIN_PAINT, MAIN_CURSOR, MAIN_COPIED, MAIN_PDF, MAIN_SNAPPED, MAIN_NET };
++enum { MAIN_RESPONSE = 1, MAIN_DATA, MAIN_END, MAIN_PAINTED, MAIN_MOUSE, MAIN_TOUCH, MAIN_KEY, MAIN_IME, MAIN_FOCUS, MAIN_CLIPBOARD, MAIN_PRINT, MAIN_NET_ANSWER };
+ 
+ /* nsprint.c */
+ nsresult ns_print(nsobj*,HWND,nsIPrintSettings*);
+diff --git a/dlls/mshtml/unixlib.c b/dlls/mshtml/unixlib.c
+--- a/dlls/mshtml/unixlib.c
++++ b/dlls/mshtml/unixlib.c
+@@ -58,6 +58,8 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(mshtml);
+ 
++extern BOOL ntdll_net_connect_refused( const char *address, unsigned short port, unsigned short own_port );
++
+ /*
+  * The page channel's messages are numbered, as each may take one of two ways: small ones go through records of a file that
+  * the page process has open as well, all others through the socket to Electron's own process, which passes them on. There a
+@@ -737,6 +739,16 @@
+     return STATUS_SUCCESS;
+ }
+ 
++/* whether the app may connect to an address (ntdll_net_connect_refused) */
++static NTSTATUS net_refused( void *args )
++{
++    struct net_params *params = args;
++
++    params->address[sizeof(params->address) - 1] = 0;
++    params->refused = ntdll_net_connect_refused( params->address, params->port, params->own_port );
++    return STATUS_SUCCESS;
++}
++
+ const unixlib_entry_t __wine_unix_call_funcs[] =
+ {
+     engine_start,
+@@ -745,6 +757,7 @@
+     engine_wait,
+     engine_copy,
+     engine_stop,
++    net_refused,
+ };
+ 
+ C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count );
+@@ -758,5 +771,6 @@
+     engine_wait,
+     engine_copy,
+     engine_stop,
++    net_refused,
+ };
+ #endif
+diff --git a/dlls/mshtml/unixlib.h b/dlls/mshtml/unixlib.h
+--- a/dlls/mshtml/unixlib.h
++++ b/dlls/mshtml/unixlib.h
+@@ -64,6 +64,13 @@
+     UINT32 src_stride, src_height;
+ };
+ 
++struct net_params
++{
++    char address[64];
++    UINT32 port, own_port;
++    UINT32 refused;
++};
++
+ enum mshtml_funcs
+ {
+     unix_engine_start,
+@@ -72,5 +79,6 @@
+     unix_engine_wait,
+     unix_engine_copy,
+     unix_engine_stop,
++    unix_net_refused,
+     unix_funcs_count,
+ };
+diff --git a/dlls/ntdll/unix/socket.c b/dlls/ntdll/unix/socket.c
+--- a/dlls/ntdll/unix/socket.c
++++ b/dlls/ntdll/unix/socket.c
+@@ -71,6 +71,8 @@
+ # define HAS_IRDA
+ #endif
+ 
++#include "wine/net_remote.h"
++
+ #include "ntstatus.h"
+ #include "windef.h"
+ #include "winioctl.h"
+@@ -313,12 +315,15 @@
+     }
+ }
+ 
++#define NET_LEVEL_REMOTE 3
++
+ /******************************************************************
+  *      ntdll_net_level  (ntdll.so)
+  *
+- * What the app reaches: everything (0), this computer and its networks but not the internet (1, WINE_UWP_NET=lan), or
+- * this computer alone (2, WINE_UWP_BLOCK_NET=1, whatever the other says). The answers of our own stand-ins never get
+- * here, and names go on being looked up at level 1.
++ * What the app reaches: everything (0), this computer and its networks but not the internet (1, WINE_UWP_NET=lan),
++ * this computer alone (2, WINE_UWP_BLOCK_NET=1, whatever the other says), or the internet and nothing nearer (3,
++ * WINE_UWP_NET=remote; of this computer only what programs at this level listen on). The answers of our own stand-ins
++ * never get here, and names go on being looked up at levels 1 and 3.
+  */
+ DECLSPEC_EXPORT int ntdll_net_level(void)
+ {
+@@ -329,76 +334,23 @@
+         const char *net = getenv( "WINE_UWP_NET" ), *block = getenv( "WINE_UWP_BLOCK_NET" );
+ 
+         if (block && block[0] && block[0] != '0') level = 2;
++        else if (net && !strcmp( net, "remote" )) level = NET_LEVEL_REMOTE;
+         else level = net && !strcmp( net, "lan" );
+     }
+     return level;
+ }
+ 
+-/* whether an address is in the network of one of the computer's interfaces, whatever its range (some VPNs have their
+- * own). The interfaces are read again when the list is older than a second. */
++static pthread_mutex_t net_mutex = PTHREAD_MUTEX_INITIALIZER;
++
+ static BOOL is_attached_addr( const unsigned char *addr, unsigned int len )
+ {
+-#ifdef HAVE_IFADDRS_H
+-    struct subnet
+-    {
+-        unsigned char addr[16], mask[16];
+-        unsigned int  len;
+-    };
+-    static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+-    static struct subnet *subnets;
+-    static unsigned int count;
+-    static ULONG read_at;
+-    unsigned int i, j, n = 0;
+-    BOOL found = FALSE;
+     sigset_t sigset;
++    BOOL ret;
+ 
+-    server_enter_uninterrupted_section( &mutex, &sigset );
+-    if (!read_at || NtGetTickCount() - read_at > 1000)
+-    {
+-        struct ifaddrs *addrs = NULL, *ifa;
+-
+-        if (!getifaddrs( &addrs ))
+-        {
+-            for (ifa = addrs; ifa; ifa = ifa->ifa_next) n++;
+-            free( subnets );
+-            count = 0;
+-            subnets = calloc( n + 1, sizeof(*subnets) );
+-            for (ifa = addrs; subnets && ifa; ifa = ifa->ifa_next)
+-            {
+-                struct subnet *subnet = &subnets[count];
+-
+-                if (!ifa->ifa_addr || !ifa->ifa_netmask || !(ifa->ifa_flags & IFF_UP)) continue;
+-                if (ifa->ifa_addr->sa_family == AF_INET)
+-                {
+-                    subnet->len = 4;
+-                    memcpy( subnet->addr, &((struct sockaddr_in *)ifa->ifa_addr)->sin_addr, 4 );
+-                    memcpy( subnet->mask, &((struct sockaddr_in *)ifa->ifa_netmask)->sin_addr, 4 );
+-                }
+-                else if (ifa->ifa_addr->sa_family == AF_INET6)
+-                {
+-                    subnet->len = 16;
+-                    memcpy( subnet->addr, &((struct sockaddr_in6 *)ifa->ifa_addr)->sin6_addr, 16 );
+-                    memcpy( subnet->mask, &((struct sockaddr_in6 *)ifa->ifa_netmask)->sin6_addr, 16 );
+-                }
+-                else continue;
+-                /* a tunnel for everything calls half the internet its network */
+-                if (subnet->mask[0] == 0xff) count++;
+-            }
+-            freeifaddrs( addrs );
+-        }
+-        read_at = NtGetTickCount() | 1;
+-    }
+-    for (i = 0; i < count && !found; i++)
+-    {
+-        if (subnets[i].len != len) continue;
+-        for (j = 0; j < len; j++) if ((addr[j] ^ subnets[i].addr[j]) & subnets[i].mask[j]) break;
+-        found = j == len;
+-    }
+-    server_leave_uninterrupted_section( &mutex, &sigset );
+-    return found;
+-#else
+-    return FALSE;
+-#endif
++    server_enter_uninterrupted_section( &net_mutex, &sigset );
++    ret = net_is_attached( addr, len, FALSE );
++    server_leave_uninterrupted_section( &net_mutex, &sigset );
++    return ret;
+ }
+ 
+ static BOOL is_local_ipv4( const unsigned char *b )
+@@ -429,14 +381,87 @@
+     return is_attached_addr( b, 16 );
+ }
+ 
++/* asks the server about a port of this computer, or tells it of one (see afd_net_port_params) */
++static NTSTATUS net_port_ioctl( const struct net_address *addr, int type, unsigned int op )
++{
++    static const WCHAR afdW[] = {'\\','D','e','v','i','c','e','\\','A','f','d',0};
++    struct afd_net_port_params params;
++    OBJECT_ATTRIBUTES attr;
++    UNICODE_STRING name;
++    IO_STATUS_BLOCK io;
++    NTSTATUS status;
++    HANDLE handle;
++
++    memcpy( params.addr, addr->addr, sizeof(params.addr) );
++    params.port = addr->port;
++    params.type = type == SOCK_STREAM ? WS_SOCK_STREAM : WS_SOCK_DGRAM;
++    params.op = op;
++    init_unicode_string( &name, afdW );
++    InitializeObjectAttributes( &attr, &name, 0, NULL, NULL );
++    if ((status = NtOpenFile( &handle, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, &attr, &io, 0,
++                              FILE_SYNCHRONOUS_IO_NONALERT ))) return status;
++    status = sync_ioctl( handle, IOCTL_AFD_WINE_NET_PORT, &params, sizeof(params), NULL, 0 );
++    NtClose( handle );
++    return status;
++}
++
++/* whether a port of this computer is one that a program at the same level listens on, or sends from */
++static BOOL is_own_port( const struct net_address *addr, int type, enum afd_net_port_op op )
++{
++    static struct
++    {
++        struct net_address addr;
++        int                type;
++        unsigned int       read_at;
++    } known[8];
++    static unsigned int next;
++    unsigned int i, now;
++    sigset_t sigset;
++    BOOL found = FALSE;
++
++    server_enter_uninterrupted_section( &net_mutex, &sigset );
++    now = NtGetTickCount();
++    for (i = 0; i < ARRAY_SIZE(known) && !found; i++)
++        found = known[i].read_at && now - known[i].read_at <= 1000 && known[i].type == type &&
++                known[i].addr.port == addr->port && !memcmp( known[i].addr.addr, addr->addr, sizeof(addr->addr) );
++    server_leave_uninterrupted_section( &net_mutex, &sigset );
++    if (found) return TRUE;
++
++    /* only a yes is kept: a port may be listened on at any moment */
++    if (net_port_ioctl( addr, type, op )) return FALSE;
++    server_enter_uninterrupted_section( &net_mutex, &sigset );
++    known[next].addr = *addr;
++    known[next].type = type;
++    known[next].read_at = now | 1;
++    next = (next + 1) % ARRAY_SIZE(known);
++    server_leave_uninterrupted_section( &net_mutex, &sigset );
++    return TRUE;
++}
++
++static BOOL is_remote_refused( const struct sockaddr *addr, int type, enum afd_net_port_op op )
++{
++    struct net_address address;
++    enum net_kind kind;
++    sigset_t sigset;
++
++    if (!net_address_from_unix( addr, &address )) return FALSE;
++    server_enter_uninterrupted_section( &net_mutex, &sigset );
++    kind = net_address_kind( &address );
++    server_leave_uninterrupted_section( &net_mutex, &sigset );
++    if (kind == NET_HERE) return !is_own_port( &address, type, op );
++    return kind != NET_INTERNET;
++}
++
+ /******************************************************************
+  *      ntdll_net_refused  (ntdll.so)
+  *
+- * Whether the app may not send to an address (for Unix libraries that open connections of their own, too).
++ * Whether the app may not send to an address, with a socket of a type (for Unix libraries that open connections of
++ * their own, too).
+  */
+-DECLSPEC_EXPORT BOOL ntdll_net_refused( const struct sockaddr *addr )
++DECLSPEC_EXPORT BOOL ntdll_net_refused( const struct sockaddr *addr, int type )
+ {
+     if (!ntdll_net_level() || !addr) return FALSE;
++    if (ntdll_net_level() == NET_LEVEL_REMOTE) return is_remote_refused( addr, type, AFD_NET_PORT_LISTENS );
+     if (addr->sa_family == AF_INET)
+         return !is_local_ipv4( (const unsigned char *)&((const struct sockaddr_in *)addr)->sin_addr );
+     if (addr->sa_family == AF_INET6)
+@@ -444,12 +469,35 @@
+     return FALSE;
+ }
+ 
+-static BOOL win_addr_refused( const void *addr, int len )
++/******************************************************************
++ *      ntdll_net_connect_refused  (ntdll.so)
++ *
++ * The same for an address in text that a connection is to be made to by the app's web engine or by FFmpeg: the server
++ * doesn't know their sockets, so the port the connection will come from, if any, is told to it. It is the app's own then.
++ */
++DECLSPEC_EXPORT BOOL ntdll_net_connect_refused( const char *text, unsigned short port, unsigned short own_port )
++{
++    struct sockaddr_in6 in6 = { .sin6_family = AF_INET6, .sin6_port = htons( port ) };
++    struct sockaddr_in in = { .sin_family = AF_INET, .sin_port = htons( port ) };
++    const struct sockaddr *addr = (struct sockaddr *)&in;
++    struct net_address own = {{ 0 }};
++
++    if (inet_pton( AF_INET, text, &in.sin_addr ) != 1)
++    {
++        if (inet_pton( AF_INET6, text, &in6.sin6_addr ) != 1) return TRUE;
++        addr = (struct sockaddr *)&in6;
++    }
++    if (ntdll_net_refused( addr, SOCK_STREAM )) return TRUE;
++    own.port = htons( own_port );
++    return own_port && ntdll_net_level() == NET_LEVEL_REMOTE && net_port_ioctl( &own, SOCK_STREAM, AFD_NET_PORT_OWN );
++}
++
++static BOOL win_addr_refused( const void *addr, int len, int type )
+ {
+     union unix_sockaddr unix_addr;
+ 
+     if (!ntdll_net_level() || !addr || len < (int)sizeof(struct WS_sockaddr)) return FALSE;
+-    return sockaddr_to_unix( addr, len, &unix_addr ) && ntdll_net_refused( &unix_addr.addr );
++    return sockaddr_to_unix( addr, len, &unix_addr ) && ntdll_net_refused( &unix_addr.addr, type );
+ }
+ 
+ /* a datagram to addr, or without one to where the socket is connected: that is no traffic yet, and is how apps find
+@@ -463,9 +511,9 @@
+     if (!ntdll_net_level()) return FALSE;
+     getsockopt( fd, SOL_SOCKET, SO_TYPE, &type, &len );
+     if (type == SOCK_STREAM) return FALSE;
+-    if (addr && addr_len >= (int)sizeof(*addr) && addr->sa_family != WS_AF_UNSPEC) return win_addr_refused( addr, addr_len );
++    if (addr && addr_len >= (int)sizeof(*addr) && addr->sa_family != WS_AF_UNSPEC) return win_addr_refused( addr, addr_len, type );
+     len = sizeof(peer);
+-    return !getpeername( fd, &peer.addr, &len ) && ntdll_net_refused( &peer.addr );
++    return !getpeername( fd, &peer.addr, &len ) && ntdll_net_refused( &peer.addr, type );
+ }
+ 
+ static int sockaddr_from_unix( const union unix_sockaddr *uaddr, struct WS_sockaddr *wsaddr, socklen_t wsaddrlen )
+@@ -1063,12 +1111,14 @@
+ {
+     char control_buffer[512];
+     union unix_sockaddr unix_addr;
++    BOOL net_remote = ntdll_net_level() == NET_LEVEL_REMOTE && !(async->unix_flags & MSG_OOB);
+     struct msghdr hdr;
+     NTSTATUS status;
+     ssize_t ret;
+ 
++again:
+     memset( &hdr, 0, sizeof(hdr) );
+-    if (async->addr || async->icmp_over_dgram)
++    if (async->addr || async->icmp_over_dgram || net_remote)
+     {
+         hdr.msg_name = &unix_addr.addr;
+         hdr.msg_namelen = sizeof(unix_addr);
+@@ -1091,6 +1141,13 @@
+         return sock_errno_to_status( errno );
+     }
+ 
++    /* WINE_UWP_NET=remote: a datagram from this network or this computer never came (streams give no address here) */
++    if (net_remote && hdr.msg_namelen && is_remote_refused( &unix_addr.addr, SOCK_DGRAM, AFD_NET_PORT_SENDS ))
++    {
++        if (async->unix_flags & MSG_PEEK) while (recv( fd, control_buffer, 1, 0 ) < 0 && errno == EINTR);
++        goto again;
++    }
++
+     status = (hdr.msg_flags & MSG_TRUNC) ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
+     if (async->icmp_over_dgram)
+         ret = fixup_icmp_over_dgram( &hdr, &unix_addr, async->handle, ret, &status );
+@@ -2270,6 +2327,17 @@
+             return status;
+         }
+ 
++        case IOCTL_AFD_WINE_CREATE:
++            if (ntdll_net_level() == NET_LEVEL_REMOTE)
++            {
++                /* the server accepts connections, and knows what the programs at this level listen on */
++                int on = TRUE;
++
++                if ((status = sync_ioctl( handle, IOCTL_AFD_WINE_NET_REMOTE, &on, sizeof(on), NULL, 0 ))) return status;
++            }
++            status = STATUS_BAD_DEVICE_TYPE;
++            break;
++
+         case IOCTL_AFD_WINE_CONNECT:
+         {
+             /* the server connects for every app, and only the app itself knows whether it may */
+@@ -2277,7 +2345,7 @@
+ 
+             status = STATUS_BAD_DEVICE_TYPE;
+             if (in_size >= sizeof(*params) && params->addr_len >= 0 && in_size - sizeof(*params) >= params->addr_len &&
+-                win_addr_refused( params + 1, params->addr_len ))
++                win_addr_refused( params + 1, params->addr_len, SOCK_STREAM ))
+             {
+                 int type = SOCK_STREAM;
+                 socklen_t len = sizeof(type);
+@@ -2300,7 +2368,7 @@
+             const struct nsiproxy_icmp_echo *params = in_buffer;
+ 
+             if (in_size >= FIELD_OFFSET( struct nsiproxy_icmp_echo, data[0] ) &&
+-                win_addr_refused( &params->dst, sizeof(params->dst) ))
++                win_addr_refused( &params->dst, sizeof(params->dst), SOCK_RAW ))
+             {
+                 /* an answer of its own, as the driver's for a ping that got nowhere: apps wait for it */
+                 UINT status_offset = 4, size = params->bits == 32 ? 28 : 40;   /* ICMP_ECHO_REPLY */
+diff --git a/dlls/pogueweb/main.c b/dlls/pogueweb/main.c
+--- a/dlls/pogueweb/main.c
++++ b/dlls/pogueweb/main.c
+@@ -455,6 +455,24 @@
+         free( msg );
+         return;
+     }
++    if (header->type == WEBENGINE_NET && !header->page)
++    {
++        struct net_params params = { "" };
++        struct webengine_reader r;
++        WCHAR *text;
++
++        webengine_read_msg( &r, msg->data, header->size );
++        if ((text = webengine_get_str( &r )))
++            WideCharToMultiByte( CP_ACP, 0, text, -1, params.address, sizeof(params.address), NULL, NULL );
++        free( text );
++        params.port = webengine_get_u32( &r );
++        params.own_port = webengine_get_u32( &r );
++        params.refused = TRUE;
++        WINE_UNIX_CALL( unix_net_refused, &params );
++        send_message( header->type, 0, header->id, WEBENGINE_REPLY, params.refused ? E_ACCESSDENIED : S_OK, NULL, 0 );
++        free( msg );
++        return;
++    }
+     EnterCriticalSection( &cs );
+     if (header->flags & WEBENGINE_REPLY)
+     {
+diff --git a/dlls/pogueweb/unixlib.c b/dlls/pogueweb/unixlib.c
+--- a/dlls/pogueweb/unixlib.c
++++ b/dlls/pogueweb/unixlib.c
+@@ -63,6 +63,8 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(webengine);
+ 
++extern BOOL ntdll_net_connect_refused( const char *address, unsigned short port, unsigned short own_port );
++
+ extern char **environ;
+ 
+ static int engine_fd = -1;
+@@ -625,6 +627,16 @@
+     return STATUS_SUCCESS;
+ }
+ 
++/* whether the app may connect to an address (ntdll_net_connect_refused) */
++static NTSTATUS net_refused( void *args )
++{
++    struct net_params *params = args;
++
++    params->address[sizeof(params->address) - 1] = 0;
++    params->refused = ntdll_net_connect_refused( params->address, params->port, params->own_port );
++    return STATUS_SUCCESS;
++}
++
+ const unixlib_entry_t __wine_unix_call_funcs[] =
+ {
+     engine_find,
+@@ -635,6 +647,7 @@
+     shared_create,
+     shared_read,
+     shared_close,
++    net_refused,
+ };
+ 
+ C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count );
+@@ -651,6 +664,7 @@
+     shared_create,
+     shared_read,
+     shared_close,
++    net_refused,
+ };
+ 
+ C_ASSERT( ARRAYSIZE(__wine_unix_call_wow64_funcs) == unix_funcs_count );
+diff --git a/dlls/pogueweb/unixlib.h b/dlls/pogueweb/unixlib.h
+--- a/dlls/pogueweb/unixlib.h
++++ b/dlls/pogueweb/unixlib.h
+@@ -55,6 +55,13 @@
+     INT32 result;
+ };
+ 
++struct net_params
++{
++    char address[64];
++    UINT32 port, own_port;
++    UINT32 refused;
++};
++
+ enum webengine_funcs
+ {
+     unix_find,
+@@ -65,5 +72,6 @@
+     unix_shared_create,
+     unix_shared_read,
+     unix_shared_close,
++    unix_net_refused,
+     unix_funcs_count,
+ };
+diff --git a/dlls/winedmo/unix_net.c b/dlls/winedmo/unix_net.c
+--- a/dlls/winedmo/unix_net.c
++++ b/dlls/winedmo/unix_net.c
+@@ -24,8 +24,10 @@
+ 
+ #include "config.h"
+ 
++#include <arpa/inet.h>
+ #include <errno.h>
+ #include <netdb.h>
++#include <netinet/in.h>
+ #include <stdarg.h>
+ #include <strings.h>
+ #include <sys/types.h>
+@@ -33,9 +35,10 @@
+ 
+ #include "windef.h"
+ 
+-/* FFmpeg opens a stream's connections itself, past ws2_32 and ntdll: with WINE_UWP_NET=lan or WINE_UWP_BLOCK_NET=1
+- * the same addresses are refused to it, and with the latter names aren't looked up either (the linker's --wrap puts these in place of the C library's) */
+-extern BOOL ntdll_net_refused( const struct sockaddr *addr );
++/* FFmpeg opens a stream's connections itself, past ws2_32 and ntdll: with WINE_UWP_NET or WINE_UWP_BLOCK_NET=1
++ * the same addresses are refused to it, and with the last of them names aren't looked up either (the linker's --wrap puts these in place of the C library's) */
++extern BOOL ntdll_net_refused( const struct sockaddr *addr, int type );
++extern BOOL ntdll_net_connect_refused( const char *text, unsigned short port, unsigned short own_port );
+ extern int ntdll_net_level(void);
+ extern int __real_connect( int fd, const struct sockaddr *addr, socklen_t len );
+ extern int __real_getaddrinfo( const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **info );
+@@ -43,11 +46,23 @@
+ 
+ int __wrap_connect( int fd, const struct sockaddr *addr, socklen_t len )
+ {
+-    if (ntdll_net_refused( addr ))
++    struct sockaddr_in own = { .sin_family = AF_INET };
++    socklen_t own_len = sizeof(own);
++
++    if (ntdll_net_refused( addr, SOCK_STREAM ))
+     {
+         errno = ENETUNREACH;
+         return -1;
+     }
++    /* the app's own server on this computer, which must know the connection as the app's */
++    if (ntdll_net_level() == 3 && addr->sa_family == AF_INET && *(const unsigned char *)&((const struct sockaddr_in *)addr)->sin_addr == 127 &&
++        !bind( fd, (struct sockaddr *)&own, sizeof(own) ) && !getsockname( fd, (struct sockaddr *)&own, &own_len ))
++    {
++        char text[INET_ADDRSTRLEN];
++
++        inet_ntop( AF_INET, &((const struct sockaddr_in *)addr)->sin_addr, text, sizeof(text) );
++        ntdll_net_connect_refused( text, ntohs( ((const struct sockaddr_in *)addr)->sin_port ), ntohs( own.sin_port ) );
++    }
+     return __real_connect( fd, addr, len );
+ }
+ 
+@@ -66,7 +81,7 @@
+ 
+ ssize_t __wrap_sendto( int fd, const void *data, size_t size, int flags, const struct sockaddr *addr, socklen_t len )
+ {
+-    if (ntdll_net_refused( addr ))
++    if (ntdll_net_refused( addr, SOCK_DGRAM ))
+     {
+         errno = ENETUNREACH;
+         return -1;
+diff --git a/dlls/wininet/internet.c b/dlls/wininet/internet.c
+--- a/dlls/wininet/internet.c
++++ b/dlls/wininet/internet.c
+@@ -4149,6 +4149,9 @@
+    * don't ask for what is answered here (Xbox Live) */
+   if (GetEnvironmentVariableW( L"WINE_UWP_NET", value, ARRAY_SIZE(value) ) && !wcscmp( value, L"lan" ) &&
+       !(GetEnvironmentVariableW( L"WINE_UWP_BLOCK_NET", value, ARRAY_SIZE(value) ) && value[0] != '0')) return TRUE;
++  /* and with WINE_UWP_NET=remote the program that pings wouldn't know what is refused */
++  if (GetEnvironmentVariableW( L"WINE_UWP_NET", value, ARRAY_SIZE(value) ) && !wcscmp( value, L"remote" ))
++      dwFlags |= FLAG_ICC_FORCE_CONNECTION;
+ 
+   /*
+    * Crack or set the Address
+diff --git a/include/wine/afd.h b/include/wine/afd.h
+--- a/include/wine/afd.h
++++ b/include/wine/afd.h
+@@ -298,6 +298,8 @@
+ #define IOCTL_AFD_WINE_GET_IPV6_RECVECN                 WINE_AFD_IOC(309)
+ #define IOCTL_AFD_WINE_SET_IPV6_RECVECN                 WINE_AFD_IOC(310)
+ #define IOCTL_AFD_WINE_TCP_INITIAL_RTO                  WINE_AFD_IOC(311)
++#define IOCTL_AFD_WINE_NET_REMOTE                       WINE_AFD_IOC(330)
++#define IOCTL_AFD_WINE_NET_PORT                         WINE_AFD_IOC(331)
+ 
+ struct afd_iovec
+ {
+@@ -381,4 +383,23 @@
+ };
+ C_ASSERT( sizeof(struct afd_get_info_params) == 12 );
+ 
++/* WINE_UWP_NET=remote: sockets of programs that reach the internet but nothing local are marked with
++ * IOCTL_AFD_WINE_NET_REMOTE (an int, whether they are). IOCTL_AFD_WINE_NET_PORT succeeds if a port of this computer
++ * belongs to one of them. */
++enum afd_net_port_op
++{
++    AFD_NET_PORT_LISTENS,   /* a stream socket listens there, or a datagram socket has it */
++    AFD_NET_PORT_SENDS,     /* a socket has it, or had it until a moment ago */
++    AFD_NET_PORT_OWN,       /* it is about to be used by a socket the server doesn't know */
++};
++
++struct afd_net_port_params
++{
++    unsigned char  addr[16];    /* IPv4 as ::ffff:a.b.c.d */
++    unsigned short port;        /* in network order */
++    unsigned short type;
++    unsigned int   op;
++};
++C_ASSERT( sizeof(struct afd_net_port_params) == 24 );
++
+ #endif
+diff --git a/include/wine/http.h b/include/wine/http.h
+--- a/include/wine/http.h
++++ b/include/wine/http.h
+@@ -32,6 +32,7 @@
+ struct http_add_url_params
+ {
+     HTTP_URL_CONTEXT context;
++    int net_remote;     /* the program has WINE_UWP_NET=remote */
+     char url[1];
+ };
+ 
+diff --git a/include/wine/net_remote.h b/include/wine/net_remote.h
+new file mode 100644
+--- /dev/null
++++ b/include/wine/net_remote.h
+@@ -0,0 +1,290 @@
++/*
++ * Which addresses are the internet, for WINE_UWP_NET=remote (ntdll's sockets and the server's accepted connections)
++ *
++ * Copyright 2026 wine-uwp contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 3 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * An attribution must be kept, under section 7(b) of the GNU General
++ * Public License 3 (see NOTICE in wine-pogue): "Based on wine-pogue by
++ * Geoff Woollams, https://github.com/geoffwoollams/wine-pogue"
++ */
++
++#ifndef __WINE_WINE_NET_REMOTE_H
++#define __WINE_WINE_NET_REMOTE_H
++
++/* Unix side only, after config.h and before Windows' headers */
++
++#include <arpa/inet.h>
++#include <netinet/in.h>
++#include <stddef.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <time.h>
++#include <unistd.h>
++#ifdef HAVE_IFADDRS_H
++# include <ifaddrs.h>
++# include <net/if.h>
++#endif
++#ifdef HAVE_LINUX_RTNETLINK_H
++# include <linux/rtnetlink.h>
++#endif
++
++/* An address of the internet is a public one that goes by the default route. All else is local: private ranges, the
++ * networks this computer's interfaces are in, and what has a route of its own, as the computers a VPN links do. A VPN
++ * that is only a way to the internet is the default route, and so changes nothing. */
++enum net_kind
++{
++    NET_LOCAL,      /* or not to be reached at all */
++    NET_INTERNET,
++    NET_HERE,       /* this computer itself */
++};
++
++/* an IPv4 address is kept as IPv6 has it, ::ffff:a.b.c.d */
++struct net_address
++{
++    unsigned char  addr[16];
++    unsigned short port;        /* in network order */
++};
++
++static const unsigned char net_mapped[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
++
++static inline int net_is_ipv4( const struct net_address *a )
++{
++    return !memcmp( a->addr, net_mapped, sizeof(net_mapped) );
++}
++
++static inline int net_address_from_unix( const struct sockaddr *addr, struct net_address *ret )
++{
++    if (addr->sa_family == AF_INET)
++    {
++        memcpy( ret->addr, net_mapped, sizeof(net_mapped) );
++        memcpy( ret->addr + 12, &((const struct sockaddr_in *)addr)->sin_addr, 4 );
++        ret->port = ((const struct sockaddr_in *)addr)->sin_port;
++        return 1;
++    }
++    if (addr->sa_family == AF_INET6)
++    {
++        memcpy( ret->addr, &((const struct sockaddr_in6 *)addr)->sin6_addr, 16 );
++        ret->port = ((const struct sockaddr_in6 *)addr)->sin6_port;
++        return 1;
++    }
++    return 0;
++}
++
++/* what is read of the system is read again after a second, as networks come and go */
++static inline int net_is_stale( unsigned int *read_at )
++{
++    struct timespec ts;
++    unsigned int now;
++
++    clock_gettime( CLOCK_MONOTONIC, &ts );
++    now = (ts.tv_sec * 1000 + ts.tv_nsec / 1000000) | 1;
++    if (*read_at && now - *read_at <= 1000) return 0;
++    *read_at = now;
++    return 1;
++}
++
++/* Whether an address is in the network of one of the computer's interfaces, whatever its range (some VPNs have their
++ * own). A single IPv6 address, as DHCP gives them, counts for its network of 64 bits if whole_net is set. */
++static int net_is_attached( const unsigned char *addr, unsigned int len, int whole_net )
++{
++#ifdef HAVE_IFADDRS_H
++    static struct subnet
++    {
++        unsigned char addr[16], mask[16];
++        unsigned int  len;
++    } *subnets;
++    static unsigned int count, read_at;
++    unsigned int i, j, n = 0;
++
++    if (net_is_stale( &read_at ))
++    {
++        struct ifaddrs *addrs = NULL, *ifa;
++
++        if (!getifaddrs( &addrs ))
++        {
++            for (ifa = addrs; ifa; ifa = ifa->ifa_next) n++;
++            free( subnets );
++            count = 0;
++            subnets = calloc( n + 1, sizeof(*subnets) );
++            for (ifa = addrs; subnets && ifa; ifa = ifa->ifa_next)
++            {
++                struct subnet *subnet = &subnets[count];
++
++                if (!ifa->ifa_addr || !ifa->ifa_netmask || !(ifa->ifa_flags & IFF_UP)) continue;
++                if (ifa->ifa_addr->sa_family == AF_INET)
++                {
++                    subnet->len = 4;
++                    memcpy( subnet->addr, &((struct sockaddr_in *)ifa->ifa_addr)->sin_addr, 4 );
++                    memcpy( subnet->mask, &((struct sockaddr_in *)ifa->ifa_netmask)->sin_addr, 4 );
++                }
++                else if (ifa->ifa_addr->sa_family == AF_INET6)
++                {
++                    subnet->len = 16;
++                    memcpy( subnet->addr, &((struct sockaddr_in6 *)ifa->ifa_addr)->sin6_addr, 16 );
++                    memcpy( subnet->mask, &((struct sockaddr_in6 *)ifa->ifa_netmask)->sin6_addr, 16 );
++                }
++                else continue;
++                /* a tunnel for everything calls half the internet its network */
++                if (subnet->mask[0] == 0xff) count++;
++            }
++            freeifaddrs( addrs );
++        }
++    }
++    for (i = 0; i < count; i++)
++    {
++        unsigned int bytes = whole_net && len == 16 ? 8 : len;
++
++        if (subnets[i].len != len) continue;
++        for (j = 0; j < bytes; j++) if ((addr[j] ^ subnets[i].addr[j]) & subnets[i].mask[j]) break;
++        if (j == bytes) return 1;
++    }
++#endif
++    return 0;
++}
++
++/* asks the kernel which route an address has, in whatever table its rules lead to, and how much of the address that
++ * route is for: nothing for the default route, or one bit where a VPN has put two halves before it */
++static enum net_kind net_route( int family, const unsigned char *addr )
++{
++    enum net_kind ret = NET_LOCAL;
++#ifdef HAVE_LINUX_RTNETLINK_H
++#ifndef RTM_F_FIB_MATCH
++#define RTM_F_FIB_MATCH 0x2000
++#endif
++    unsigned int len = family == AF_INET ? 4 : 16;
++    struct
++    {
++        struct nlmsghdr nlh;
++        struct rtmsg    rtm;
++        struct rtattr   rta;
++        unsigned char   dst[16];
++    } req;
++    union
++    {
++        struct nlmsghdr nlh;
++        char            data[4096];
++    } reply;
++    const struct rtmsg *rtm = NLMSG_DATA( &reply.nlh );
++    ssize_t size;
++    int fd;
++
++    if ((fd = socket( AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE )) == -1) return NET_LOCAL;
++    memset( &req, 0, sizeof(req) );
++    req.nlh.nlmsg_len = offsetof( typeof(req), dst ) + len;
++    req.nlh.nlmsg_type = RTM_GETROUTE;
++    req.nlh.nlmsg_flags = NLM_F_REQUEST;
++    req.rtm.rtm_family = family;
++    req.rtm.rtm_dst_len = len * 8;
++    req.rtm.rtm_flags = RTM_F_FIB_MATCH;
++    req.rta.rta_type = RTA_DST;
++    req.rta.rta_len = RTA_LENGTH( len );
++    memcpy( req.dst, addr, len );
++    if (send( fd, &req, req.nlh.nlmsg_len, 0 ) == req.nlh.nlmsg_len &&
++        (size = recv( fd, &reply, sizeof(reply), MSG_DONTWAIT )) >= (ssize_t)NLMSG_LENGTH( sizeof(*rtm) ) &&
++        reply.nlh.nlmsg_type == RTM_NEWROUTE)
++    {
++        if (rtm->rtm_type == RTN_LOCAL) ret = NET_HERE;
++        else if (rtm->rtm_type == RTN_UNICAST && rtm->rtm_dst_len <= 1) ret = NET_INTERNET;
++    }
++    close( fd );
++#endif
++    return ret;
++}
++
++/* the name servers in use: only names are asked for there, wherever they are */
++static int net_is_name_server( const struct net_address *a )
++{
++    static const char * const files[] = { "/etc/resolv.conf", "/run/systemd/resolve/resolv.conf" };
++    static const unsigned char stub[4] = { 127, 0, 0, 53 };     /* systemd-resolved */
++    static unsigned char servers[16][16];
++    static unsigned int count, read_at;
++    unsigned int i;
++    char line[256], text[64];
++    FILE *file;
++
++    if (a->port != htons( 53 ) && a->port != htons( 853 )) return 0;
++    if (net_is_stale( &read_at ))
++    {
++        count = 0;
++        for (i = 0; i < sizeof(files) / sizeof(files[0]); i++)
++        {
++            if (!(file = fopen( files[i], "re" ))) continue;
++            while (count < sizeof(servers) / sizeof(servers[0]) && fgets( line, sizeof(line), file ))
++            {
++                if (sscanf( line, " nameserver %63[0-9a-fA-F.:]", text ) != 1) continue;
++                memcpy( servers[count], net_mapped, sizeof(net_mapped) );
++                if (inet_pton( AF_INET, text, servers[count] + 12 ) == 1 ||
++                    inet_pton( AF_INET6, text, servers[count] ) == 1) count++;
++            }
++            fclose( file );
++        }
++    }
++    if (net_is_ipv4( a ) && !memcmp( a->addr + 12, stub, 4 )) return 1;
++    for (i = 0; i < count; i++) if (!memcmp( a->addr, servers[i], 16 )) return 1;
++    return 0;
++}
++
++static int net_is_private_ipv4( const unsigned char *b )
++{
++    return !b[0] || b[0] == 10 || b[0] == 127 || b[0] >= 224 ||     /* this network, multicast, reserved, broadcast */
++           (b[0] == 172 && (b[1] & 0xf0) == 16) ||
++           (b[0] == 192 && b[1] == 168) ||
++           (b[0] == 169 && b[1] == 254) ||                          /* link-local */
++           (b[0] == 100 && (b[1] & 0xc0) == 64);                    /* shared address space: Tailscale and other VPNs */
++}
++
++static int net_is_private_ipv6( const unsigned char *b )
++{
++    static const unsigned char nat64[12] = { 0, 0x64, 0xff, 0x9b }, zeros[12];
++
++    if ((b[0] & 0xfe) == 0xfc || b[0] == 0xff) return 1;            /* unique local, multicast */
++    if (b[0] == 0xfe && (b[1] & 0x80)) return 1;                    /* link-local, site-local */
++    if (!memcmp( b, zeros, 12 )) return 1;                          /* ::, and the oldest way to write IPv4 */
++    if (!memcmp( b, nat64, 12 )) return net_is_private_ipv4( b + 12 );
++    if (b[0] == 0x20 && b[1] == 0x02) return net_is_private_ipv4( b + 2 );     /* 6to4 */
++    return 0;
++}
++
++/* not thread-safe: the caller sees to that */
++static enum net_kind net_address_kind( const struct net_address *a )
++{
++    static struct
++    {
++        unsigned char addr[16];
++        unsigned int  read_at;
++        enum net_kind kind;
++    } known[64], *k;
++    static const unsigned char loopback[16] = { [15] = 1 };
++    const unsigned char *b = a->addr;
++    int ipv4 = net_is_ipv4( a );
++    unsigned int i, hash = 0;
++
++    if (net_is_name_server( a )) return NET_INTERNET;
++    if (ipv4 ? b[12] == 127 : !memcmp( b, loopback, 16 )) return NET_HERE;
++    if (ipv4 ? !b[12] || b[12] >= 224 : b[0] == 0xff) return NET_LOCAL;
++
++    for (i = 0; i < 16; i++) hash = hash * 31 + b[i];
++    k = &known[hash % (sizeof(known) / sizeof(known[0]))];
++    if (memcmp( k->addr, b, 16 )) k->read_at = 0;
++    if (!net_is_stale( &k->read_at )) return k->kind;
++    memcpy( k->addr, b, 16 );
++    k->kind = ipv4 ? net_route( AF_INET, b + 12 ) : net_route( AF_INET6, b );
++    if (k->kind == NET_INTERNET && (ipv4 ? net_is_private_ipv4( b + 12 ) || net_is_attached( b + 12, 4, 0 )
++                                         : net_is_private_ipv6( b ) || net_is_attached( b, 16, 1 )))
++        k->kind = NET_LOCAL;
++    return k->kind;
++}
++
++#endif /* __WINE_WINE_NET_REMOTE_H */
+diff --git a/include/wine/webengine.h b/include/wine/webengine.h
+--- a/include/wine/webengine.h
++++ b/include/wine/webengine.h
+@@ -53,6 +53,8 @@
+     WEBENGINE_READY,        /* from the helper, first: WEBENGINE_PROTOCOL, Chromium's version */
+     WEBENGINE_DIED,         /* to every page, from this module: the helper is gone (or never started); calls fail */
+     WEBENGINE_LOG,          /* from the helper: level, text */
++    WEBENGINE_NET,          /* a call from the helper, with WINE_UWP_NET=remote: an address, its port, and the port the
++                             * connection will come from or 0; the status is S_OK if the app may connect there */
+ };
+ 
+ enum webengine_kind { WEBENGINE_KIND_UWPWEB = 1, WEBENGINE_KIND_MSHTML = 2, WEBENGINE_KIND_WEBVIEW2 = 3 };
+diff --git a/server/sock.c b/server/sock.c
+--- a/server/sock.c
++++ b/server/sock.c
+@@ -95,6 +95,8 @@
+ # endif
+ #endif
+ 
++#include "wine/net_remote.h"
++
+ #include "ntstatus.h"
+ #include "windef.h"
+ #include "winternl.h"
+@@ -299,6 +301,8 @@
+     unsigned int        reset : 1;   /* did we get a TCP reset? */
+     unsigned int        reuseaddr : 1; /* winsock SO_REUSEADDR option value */
+     unsigned int        exclusiveaddruse : 1; /* winsock SO_EXCLUSIVEADDRUSE option value */
++    unsigned int        net_remote : 1; /* does its program reach the internet only? (WINE_UWP_NET=remote) */
++    struct list         net_remote_entry; /* entry in list of those */
+ };
+ 
+ static int is_tcp_socket( struct sock *sock )
+@@ -482,6 +486,7 @@
+ 
+ static int accept_into_socket( struct sock *sock, struct sock *acceptsock );
+ static struct sock *accept_socket( struct sock *sock );
++static int hold_net_remote_connection( struct sock *sock );
+ static int sock_get_ntstatus( int err );
+ static unsigned int sock_get_error( int err );
+ static void poll_socket( struct sock *poll_sock, struct async *async, int exclusive, timeout_t timeout,
+@@ -1433,6 +1438,7 @@
+         break;
+ 
+     case SOCK_LISTENING:
++        if (sock->net_remote && (event & POLLIN) && !hold_net_remote_connection( sock )) event &= ~POLLIN;
+         break;
+ 
+     case SOCK_CONNECTED:
+@@ -1737,6 +1743,109 @@
+     return async_close_obj_handle( obj, process, handle );
+ }
+ 
++/* Sockets of programs started with WINE_UWP_NET=remote, which reach the internet but nothing of this computer or its
++ * networks except each other, and get no connections from there either. ntdll refuses what they send and connect to. */
++static struct list net_remote_sockets = LIST_INIT( net_remote_sockets );
++
++/* when one of those that is gone used a port of this computer, or a socket that isn't ours (the web engine's) was about
++ * to, in seconds: what it sent may not have been taken yet. Stream sockets first, then datagram ones. */
++static unsigned int net_remote_ports[2][65536];
++
++static unsigned int net_remote_time(void)
++{
++    return monotonic_time / TICKS_PER_SEC + 1;
++}
++
++static int get_net_address( struct sock *sock, struct net_address *addr )
++{
++    union unix_sockaddr unix_addr;
++    socklen_t len = sizeof(unix_addr);
++    unsigned int error = get_error();
++    int fd = -1;
++
++    if (sock->type && sock->fd) fd = get_unix_fd( sock->fd );
++    set_error( error );
++    if (fd == -1) return 0;
++    if (getsockname( fd, &unix_addr.addr, &len )) return 0;
++    return net_address_from_unix( &unix_addr.addr, addr ) && addr->port;
++}
++
++static void set_net_remote( struct sock *sock, int on )
++{
++    struct net_address addr, peer_addr;
++    union unix_sockaddr peer;
++
++    if (sock->net_remote == !!on) return;
++    if ((sock->net_remote = !!on)) list_add_tail( &net_remote_sockets, &sock->net_remote_entry );
++    else
++    {
++        list_remove( &sock->net_remote_entry );
++        if (!get_net_address( sock, &addr )) return;
++        if (sock->type == WS_SOCK_DGRAM) net_remote_ports[1][addr.port] = net_remote_time();
++        else if (sock->state != SOCK_LISTENING && sock->peer_addr_len &&
++                 sockaddr_to_unix( &sock->peer_addr.addr, sock->peer_addr_len, &peer ) &&
++                 net_address_from_unix( &peer.addr, &peer_addr ))
++        {
++            peer_addr.port = 0;
++            if (net_address_kind( &peer_addr ) == NET_HERE) net_remote_ports[0][addr.port] = net_remote_time();
++        }
++    }
++}
++
++/* whether an address of this computer is one of those sockets' */
++static int is_net_remote_port( const struct net_address *addr, unsigned short type, int listens )
++{
++    static const unsigned char any[16];
++    struct net_address own, wanted = *addr;
++    unsigned int *used = &net_remote_ports[type != WS_SOCK_STREAM][addr->port];
++    struct sock *sock;
++
++    if (net_is_ipv4( addr ) && !memcmp( addr->addr + 12, magic_loopback_addr, 4 ))
++        *(unsigned int *)(wanted.addr + 12) = htonl( INADDR_LOOPBACK );
++    LIST_FOR_EACH_ENTRY( sock, &net_remote_sockets, struct sock, net_remote_entry )
++    {
++        if (sock->type != type || (listens && type == WS_SOCK_STREAM && sock->state != SOCK_LISTENING)) continue;
++        if (!get_net_address( sock, &own ) || own.port != wanted.port) continue;
++        if (!memcmp( own.addr, wanted.addr, 16 ) || !memcmp( own.addr, any, 16 ) ||
++            (net_is_ipv4( &own ) && !memcmp( own.addr + 12, any, 4 ))) return 1;
++    }
++    if (listens) return 0;
++    if (type != WS_SOCK_STREAM) return *used && net_remote_time() - *used < 10;
++    if (!*used || net_remote_time() - *used >= 120) return 0;
++    *used = 0;   /* it was one connection */
++    return 1;
++}
++
++/* whether a connection that came in is from the internet, or from this computer's own programs of that kind */
++static int is_net_remote_peer( int fd )
++{
++    union unix_sockaddr unix_addr;
++    socklen_t len = sizeof(unix_addr);
++    struct net_address addr;
++    unsigned short port;
++
++    if (getpeername( fd, &unix_addr.addr, &len )) return 1;   /* gone already */
++    if (!net_address_from_unix( &unix_addr.addr, &addr )) return 1;
++    port = addr.port;
++    addr.port = 0;   /* a name server has no business here */
++    switch (net_address_kind( &addr ))
++    {
++    case NET_INTERNET: return 1;
++    case NET_HERE:     addr.port = port; return is_net_remote_port( &addr, WS_SOCK_STREAM, 0 );
++    default:           return 0;
++    }
++}
++
++/* takes the next connection that such a socket may have, so that no other is announced to the program */
++static int hold_net_remote_connection( struct sock *sock )
++{
++    unsigned int error = get_error();
++
++    if (!sock->deferred) sock->deferred = accept_socket( sock );
++    set_error( error );
++    return sock->deferred != NULL;
++}
++
+ static void sock_destroy( struct object *obj )
+ {
+     struct sock *sock = (struct sock *)obj;
+@@ -1746,6 +1855,8 @@
+ 
+     /* FIXME: special socket shutdown stuff? */
+ 
++    set_net_remote( sock, 0 );
++
+     for (i = 0; i < 2; ++i)
+     {
+         if (sock->bound_addr[i] && --sock->bound_addr[i]->reuse_count <= 0)
+@@ -1822,6 +1933,7 @@
+     init_async_queue( &sock->poll_q );
+     memset( sock->errors, 0, sizeof(sock->errors) );
+     list_init( &sock->accept_list );
++    sock->net_remote = 0;
+     return sock;
+ }
+ 
+@@ -2074,6 +2186,13 @@
+     struct sockaddr saddr;
+     socklen_t slen = sizeof(saddr);
+     int acceptfd = accept( get_unix_fd(sock->fd), &saddr, &slen );
++
++    while (sock->net_remote && acceptfd != -1 && !is_net_remote_peer( acceptfd ))
++    {
++        close( acceptfd );
++        slen = sizeof(saddr);
++        acceptfd = accept( get_unix_fd(sock->fd), &saddr, &slen );
++    }
+     if (acceptfd != -1)
+         fcntl( acceptfd, F_SETFL, O_NONBLOCK );
+     else
+@@ -2535,7 +2654,8 @@
+ 
+     assert( sock->obj.ops == &sock_ops );
+ 
+-    if (code != IOCTL_AFD_WINE_CREATE && code != IOCTL_AFD_POLL && (unix_fd = get_unix_fd( fd )) < 0)
++    if (code != IOCTL_AFD_WINE_CREATE && code != IOCTL_AFD_POLL && code != IOCTL_AFD_WINE_NET_REMOTE &&
++        code != IOCTL_AFD_WINE_NET_PORT && (unix_fd = get_unix_fd( fd )) < 0)
+         return;
+ 
+     switch(code)
+@@ -2553,6 +2673,32 @@
+         return;
+     }
+ 
++    case IOCTL_AFD_WINE_NET_REMOTE:
++        if (get_req_data_size() != sizeof(int))
++        {
++            set_error( STATUS_INVALID_PARAMETER );
++            return;
++        }
++        set_net_remote( sock, *(const int *)get_req_data() );
++        return;
++
++    case IOCTL_AFD_WINE_NET_PORT:
++    {
++        const struct afd_net_port_params *params = get_req_data();
++        struct net_address addr;
++
++        if (get_req_data_size() != sizeof(*params))
++        {
++            set_error( STATUS_INVALID_PARAMETER );
++            return;
++        }
++        memcpy( addr.addr, params->addr, sizeof(addr.addr) );
++        addr.port = params->port;
++        if (params->op == AFD_NET_PORT_OWN) net_remote_ports[0][addr.port] = net_remote_time();
++        else if (!is_net_remote_port( &addr, params->type, params->op == AFD_NET_PORT_LISTENS )) set_error( STATUS_NETWORK_UNREACHABLE );
++        return;
++    }
++
+     case IOCTL_AFD_WINE_ACCEPT:
+     {
+         struct sock *acceptsock;
+@@ -3756,7 +3902,10 @@
+         pollfd.fd = get_unix_fd( sock->fd );
+         pollfd.events = poll_flags_from_afd( sock, mask );
+         if (pollfd.events >= 0 && poll( &pollfd, 1, 0 ) >= 0)
++        {
++            if (sock->net_remote && sock->deferred) pollfd.revents |= pollfd.events & POLLIN;
+             sock_poll_event( sock->fd, pollfd.revents );
++        }
+ 
+         /* FIXME: do other error conditions deserve a similar treatment? */
+         if (sock->state != SOCK_CONNECTING && sock->errors[AFD_POLL_BIT_CONNECT_ERR] && (mask & AFD_POLL_CONNECT_ERR))

@@ -44,9 +44,11 @@ class Engine:
                 size, type, page, id, flags, status = struct.unpack('<IIIIIi', self.exactly(24)); d = self.exactly(size)
                 if type == 4: self.ready.set()
                 elif type == 6 and page == 0: r = R(d); lv, t = r.u(), r.s(); self.log.append(t); (lv or os.environ.get('L')) and print(f'[{time.time()-self.t0:.2f}] log{lv}: {t}')
+                elif type == 7 and page == 0: r = R(d); self.send(7, 0, id, 2, status=0 if self.may(r.s(), r.u(), r.u()) else -1)
                 elif flags & 2: self.replies.pop(id).put((status, d))
                 elif page in self.pages: self.pages[page].got(type, id if flags & 1 else 0, R(d))
         except (EOFError, OSError): pass
+    may = staticmethod(lambda address, port, own: False)      # whether the app may connect there, with WINE_UWP_NET=remote
     def end(self): self.sock.shutdown(2); self.sock.close(); return self.p.wait(5)
 class Page:
     """on: {event type: function(page, R) -> None or (status, reply data)}"""
