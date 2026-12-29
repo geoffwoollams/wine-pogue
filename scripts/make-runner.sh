@@ -135,6 +135,7 @@ wine-pogue $RELEASE_VERSION runner: Wine uses its own dxgi, d3d11, d3d10core, d3
 web electron $(cat "$OUT/share/wine/electron/version")
 net lan
 net remote
+controllers
 EOT
 [ "$HOST" = aarch64 ] && WHAT="for ARM64 (aarch64) Linux: ARM64, 64-bit and 32-bit x86, and 32-bit ARM apps" || WHAT="for 64-bit, 32-bit and ARM apps"
 [ -f "$BUILD/src/wine/COPYING.LIB" ] && cp "$BUILD/src/wine/COPYING.LIB" "$OUT/licenses/LGPL-2.1.txt"

@@ -1,0 +1,1547 @@
+Subject: hidclass.sys, winebus.sys: Each program has the controllers that are for its game
+
+hidclass asks winebus for every program that opens a controller, and again when the answers may have changed. A
+controller that is another game's can't be opened, and open handles fail as if it was unplugged; the game hears of it
+again once it is its own. One that is at rest, since another game was used last, is there with nothing pressed, and what
+the game sends it (rumble, lights) is left out. A button held as the controller changes games isn't pressed in the next
+one until it is pressed again, and rumble stops. A program started without any of this has every controller.
+
+diff --git a/dlls/hidclass.sys/Makefile.in b/dlls/hidclass.sys/Makefile.in
+--- a/dlls/hidclass.sys/Makefile.in
++++ b/dlls/hidclass.sys/Makefile.in
+@@ -5,6 +5,7 @@
+ EXTRADLLFLAGS = -Wl,--subsystem,native
+ 
+ SOURCES = \
++	controllers.c \
+ 	device.c \
+ 	hidclass.rc \
+ 	hidclass.sys.spec \
+diff --git a/dlls/hidclass.sys/controllers.c b/dlls/hidclass.sys/controllers.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/hidclass.sys/controllers.c
+@@ -0,0 +1,493 @@
++/*
++ * Which programs have a controller
++ *
++ * Copyright 2026 Geoff Woollams
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 3 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++#include <stdlib.h>
++#include "hid.h"
++#include "ntuser.h"
++
++#include "ddk/hidsdi.h"
++#include "ddk/hidtypes.h"
++#include "ddk/wdm.h"
++
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(hid);
++
++/* Programs are told apart by the start of a game they belong to (winebus.sys knows it from their environment), and
++ * winebus.sys says for each device whether a start has it, is at rest, or shall find it unplugged. The device's own thread
++ * asks again whenever winebus.sys says that this may have changed, before it reads the next report. */
++
++static CRITICAL_SECTION controllers_cs;
++static CRITICAL_SECTION_DEBUG controllers_cs_debug =
++{
++    0, 0, &controllers_cs,
++    { &controllers_cs_debug.ProcessLocksList, &controllers_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": controllers_cs") }
++};
++static CRITICAL_SECTION controllers_cs = { &controllers_cs_debug, -1, 0, 0, 0, 0 };
++
++static struct list devices = LIST_INIT( devices );
++static CRITICAL_SECTION devices_cs;
++static CRITICAL_SECTION_DEBUG devices_cs_debug =
++{
++    0, 0, &devices_cs,
++    { &devices_cs_debug.ProcessLocksList, &devices_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": devices_cs") }
++};
++static CRITICAL_SECTION devices_cs = { &devices_cs_debug, -1, 0, 0, 0, 0 };
++
++#define MAX_STARTS 64   /* that a device's thread looks at */
++#define KEEP_STARTS 16  /* those before the last ones are forgotten when they have no handle */
++
++static void set_news( struct func_device *fdo )
++{
++    InterlockedExchange( &fdo->news, TRUE );
++    KeSetEvent( &fdo->news_event, IO_NO_INCREMENT, FALSE );
++}
++
++static void controllers_changed(void)
++{
++    struct func_device *fdo;
++
++    EnterCriticalSection( &devices_cs );
++    LIST_FOR_EACH_ENTRY( fdo, &devices, struct func_device, entry ) set_news( fdo );
++    LeaveCriticalSection( &devices_cs );
++}
++
++void controllers_add_device( struct func_device *fdo )
++{
++    EnterCriticalSection( &devices_cs );
++    list_add_tail( &devices, &fdo->entry );
++    LeaveCriticalSection( &devices_cs );
++}
++
++void controllers_remove_device( struct func_device *fdo )
++{
++    EnterCriticalSection( &devices_cs );
++    if (fdo->entry.next) list_remove( &fdo->entry );
++    fdo->entry.next = NULL;
++    LeaveCriticalSection( &devices_cs );
++}
++
++static BOOL ask( struct phys_device *pdo, struct hid_client *client )
++{
++    IO_STATUS_BLOCK io = {{0}};
++
++    client->changed = controllers_changed;
++    call_minidriver( IOCTL_HID_WINE_CONTROLLER_CLIENT, pdo->parent_fdo, NULL, 0, client, sizeof(*client), &io );
++    return !io.Status && client->id;   /* else a device that isn't winebus.sys's, or a program that has every controller */
++}
++
++/* ---- the reports of a controller that a game doesn't have, or has just got ---- */
++
++static struct hid_value_caps *get_input_caps( struct phys_device *pdo, struct hid_value_caps **end )
++{
++    struct hid_preparsed_data *preparsed = (struct hid_preparsed_data *)pdo->collection_desc->PreparsedData;
++
++    *end = preparsed->value_caps + preparsed->input_caps_end;
++    return preparsed->value_caps + preparsed->input_caps_start;
++}
++
++/* the bits of a report that are buttons */
++static void get_buttons( struct phys_device *pdo, BYTE id, BYTE *buttons, ULONG len )
++{
++    struct hid_value_caps *caps, *end;
++    ULONG bit, i;
++
++    memset( buttons, 0, len );
++    for (caps = get_input_caps( pdo, &end ); caps < end; caps++)
++    {
++        if (caps->report_id != id || !(caps->flags & HID_VALUE_CAPS_IS_BUTTON) || HID_VALUE_CAPS_IS_ARRAY( caps )) continue;
++        for (i = 0; i < caps->total_bits; i++)
++        {
++            bit = caps->start_byte * 8 + caps->start_bit + i;
++            if (bit / 8 < len) buttons[bit / 8] |= 1 << (bit % 8);
++        }
++    }
++}
++
++/* the report that has the sticks, or the first one */
++static BYTE get_main_report_id( struct phys_device *pdo )
++{
++    struct hid_value_caps *caps, *end, *first = get_input_caps( pdo, &end );
++
++    for (caps = first; caps < end; caps++)
++        if (caps->usage_page == HID_USAGE_PAGE_GENERIC && caps->usage_min <= HID_USAGE_GENERIC_X && caps->usage_max >= HID_USAGE_GENERIC_X)
++            return caps->report_id;
++    return first < end ? first->report_id : 0;
++}
++
++/* a report like the last one, with nothing pressed. pdo->lock must be held */
++static struct hid_report *create_rest_report( struct phys_device *pdo )
++{
++    BOOL is_sony = pdo->information.VendorID == 0x054c, is_xinput = !IsEqualGUID( pdo->base.class_guid, &GUID_DEVINTERFACE_HID );
++    PHIDP_PREPARSED_DATA preparsed = pdo->collection_desc->PreparsedData;
++    ULONG i, value, len = pdo->collection_desc->InputLength;
++    BYTE *buttons, id = get_main_report_id( pdo );
++    HIDP_VALUE_CAPS caps[32];
++    struct hid_report *report;
++    USHORT count = ARRAY_SIZE(caps);
++
++    if (pdo->last_report) report = hid_report_create( pdo->last_report->buffer, pdo->last_report->length, max( len, pdo->last_report->length ) );
++    else if ((report = hid_report_create( &id, min( len, 1 ), len ))) HidP_InitializeReportForID( HidP_Input, id, preparsed, (char *)report->buffer, len );
++    if (!report) return NULL;
++
++    if ((buttons = malloc( len )))
++    {
++        get_buttons( pdo, id, buttons, len );
++        for (i = 0; i < len; i++) report->buffer[i] &= ~buttons[i];
++        free( buttons );
++    }
++
++    if (HidP_GetValueCaps( HidP_Input, caps, &count, preparsed ) != HIDP_STATUS_SUCCESS) return report;
++    for (i = 0; i < count; i++)
++    {
++        USAGE usage = caps[i].IsRange ? caps[i].Range.UsageMin : caps[i].NotRange.Usage;
++        LONG min = caps[i].LogicalMin, max = caps[i].LogicalMax;
++
++        if (caps[i].ReportID != id || caps[i].UsagePage != HID_USAGE_PAGE_GENERIC) continue;
++        if (max < min && caps[i].BitSize < 32) max &= (1u << caps[i].BitSize) - 1;  /* 16-bit axes that say 0 to -1 */
++
++        if (usage == HID_USAGE_GENERIC_HATSWITCH) value = caps[i].HasNull ? (min > 0 ? min - 1 : max + 1) : min;
++        else if (usage < HID_USAGE_GENERIC_X || usage > HID_USAGE_GENERIC_RZ) continue;
++        else if (is_xinput && (usage == HID_USAGE_GENERIC_Z || usage == HID_USAGE_GENERIC_RZ)) value = min;     /* triggers */
++        else if (is_sony && (usage == HID_USAGE_GENERIC_RX || usage == HID_USAGE_GENERIC_RY)) value = min;      /* triggers */
++        else if (is_sony || is_xinput || wcsstr( pdo->base.device_id, L"&IG_" ) || !pdo->first_report ||
++                 /* pedals and throttles aren't at rest in the middle: as it was at first */
++                 HidP_GetUsageValue( HidP_Input, HID_USAGE_PAGE_GENERIC, 0, usage, &value, preparsed,
++                                     (char *)pdo->first_report->buffer, len ) != HIDP_STATUS_SUCCESS)
++            value = min < 0 ? 0 : min + (max - min + 1) / 2;
++        HidP_SetUsageValue( HidP_Input, HID_USAGE_PAGE_GENERIC, 0, usage, value, preparsed, (char *)report->buffer, len );
++    }
++
++    /* no finger on the touch pad, which the descriptor doesn't tell of */
++    if (is_sony && id == 1 && len == 64)
++    {
++        BOOL dualsense = pdo->information.ProductID == 0x0ce6 || pdo->information.ProductID == 0x0df2;
++        report->buffer[dualsense ? 33 : 35] |= 0x80;
++        report->buffer[dualsense ? 37 : 39] |= 0x80;
++    }
++    return report;
++}
++
++struct hid_report *controllers_rest_report( struct phys_device *pdo )
++{
++    struct hid_report *report;
++    KIRQL irql;
++
++    KeAcquireSpinLock( &pdo->lock, &irql );
++    report = create_rest_report( pdo );
++    KeReleaseSpinLock( &pdo->lock, irql );
++    return report;
++}
++
++static BOOL is_main_report( struct phys_device *pdo, struct hid_report *report )
++{
++    return report->length == pdo->collection_desc->InputLength && report->buffer[0] == get_main_report_id( pdo );
++}
++
++/* the report as a start gets it: without the buttons that are still down since before it had the controller */
++static struct hid_report *get_start_report( struct phys_device *pdo, struct hid_start *start, struct hid_report *report )
++{
++    struct hid_report *copy;
++    BYTE any = 0;
++    ULONG i;
++
++    if (start->held && is_main_report( pdo, report ))
++    {
++        for (i = 0; i < report->length; i++) any |= start->held[i] &= report->buffer[i];
++        if (any && (copy = hid_report_create( report->buffer, report->length, report->length )))
++        {
++            for (i = 0; i < copy->length; i++) copy->buffer[i] &= ~start->held[i];
++            return copy;
++        }
++        free( start->held );
++        start->held = NULL;
++    }
++    InterlockedIncrement( &report->ref );
++    return report;
++}
++
++/* a report has come: what each start gets of it, and raw input. Then the queues are given theirs, and controllers_input_done */
++void controllers_input( struct phys_device *pdo, struct hid_report *report )
++{
++    struct { UINT32 ids[2]; struct hid_report *report; } own[8];
++    UINT32 ids[MAX_STARTS + 1] = {0}, count = 1, own_count = 0, i;
++    struct hid_report *old = NULL;
++    struct hid_start *start;
++    KIRQL irql;
++
++    KeAcquireSpinLock( &pdo->lock, &irql );
++    if (is_main_report( pdo, report ))
++    {
++        old = pdo->last_report;
++        InterlockedIncrement( &report->ref );
++        pdo->last_report = report;
++        if (!pdo->first_report)
++        {
++            InterlockedIncrement( &report->ref );
++            pdo->first_report = report;
++        }
++    }
++    LIST_FOR_EACH_ENTRY( start, &pdo->starts, struct hid_start, entry )
++    {
++        hid_report_decref( start->report );
++        start->report = NULL;
++        if (start->client.answer == CONTROLLER_YES)
++        {
++            start->report = get_start_report( pdo, start, report );
++            if (start->client.given) ids[0] = start->client.id;
++            if (start->report == report) continue;
++            if (own_count < ARRAY_SIZE(own))
++            {
++                own[own_count].ids[0] = start->client.given ? start->client.id : 0;
++                own[own_count].ids[1] = start->client.id;
++                InterlockedIncrement( &start->report->ref );
++                own[own_count++].report = start->report;
++            }
++        }
++        if (count < ARRAY_SIZE(ids)) ids[count++] = start->client.id;
++    }
++    KeReleaseSpinLock( &pdo->lock, irql );
++    hid_report_decref( old );
++
++    send_rawinput( pdo, WM_INPUT, RIM_INPUT, report->buffer, report->length, ids, count > 1 || ids[0] ? count : 0, FALSE );
++    for (i = 0; i < own_count; i++)
++    {
++        send_rawinput( pdo, WM_INPUT, RIM_INPUT, own[i].report->buffer, own[i].report->length, own[i].ids, 2, TRUE );
++        hid_report_decref( own[i].report );
++    }
++}
++
++/* pdo->lock must be held */
++void controllers_input_done( struct phys_device *pdo )
++{
++    struct hid_start *start;
++
++    LIST_FOR_EACH_ENTRY( start, &pdo->starts, struct hid_start, entry )
++    {
++        hid_report_decref( start->report );
++        start->report = NULL;
++    }
++}
++
++/* ---- the starts of a device ---- */
++
++static void free_start( struct hid_start *start )
++{
++    list_remove( &start->entry );
++    hid_report_decref( start->report );
++    free( start->held );
++    free( start );
++}
++
++/* the device goes away */
++void controllers_free_starts( struct phys_device *pdo )
++{
++    struct func_device *fdo = fdo_from_DEVICE_OBJECT( pdo->parent_fdo );
++    struct hid_start *start, *next;
++    KIRQL irql;
++
++    EnterCriticalSection( &controllers_cs );
++    fdo->removing = TRUE;   /* its thread doesn't look at this one again */
++    KeAcquireSpinLock( &pdo->lock, &irql );
++    LIST_FOR_EACH_ENTRY_SAFE( start, next, &pdo->starts, struct hid_start, entry ) free_start( start );
++    hid_report_decref( pdo->first_report );
++    hid_report_decref( pdo->last_report );
++    pdo->first_report = pdo->last_report = NULL;
++    KeReleaseSpinLock( &pdo->lock, irql );
++    LeaveCriticalSection( &controllers_cs );
++}
++
++/* a program opens the device */
++NTSTATUS controllers_open( struct phys_device *pdo, struct hid_start **ret )
++{
++    struct hid_client client = {.tid = HandleToUlong( PsGetCurrentThreadId() )};
++    struct hid_start *start, *new_start;
++    BOOL found = FALSE;
++    KIRQL irql;
++
++    *ret = NULL;
++    if (!ask( pdo, &client )) return STATUS_SUCCESS;
++    TRACE( "pdo %p for %s: %u\n", pdo, debugstr_a(client.start), client.answer );
++
++    if (!(new_start = calloc( 1, sizeof(*new_start) ))) return STATUS_NO_MEMORY;
++    new_start->client = client;
++
++    KeAcquireSpinLock( &pdo->lock, &irql );
++    LIST_FOR_EACH_ENTRY( start, &pdo->starts, struct hid_start, entry )
++        if ((found = start->client.id == client.id)) break;
++    if (!found) list_add_head( &pdo->starts, &(start = new_start)->entry );
++    if (client.answer == CONTROLLER_ELSEWHERE) start->refused = TRUE;
++    else
++    {
++        if (!start->handles) start->client = client;
++        start->handles++;
++    }
++    KeReleaseSpinLock( &pdo->lock, irql );
++
++    if (found) free( new_start );
++    set_news( fdo_from_DEVICE_OBJECT( pdo->parent_fdo ) );  /* the answer may have changed before it was in the list */
++    if (client.answer == CONTROLLER_ELSEWHERE) return STATUS_DEVICE_NOT_CONNECTED;
++    *ret = start;
++    return STATUS_SUCCESS;
++}
++
++void controllers_close( struct phys_device *pdo, struct hid_start *start )
++{
++    KIRQL irql;
++
++    if (!start) return;
++    KeAcquireSpinLock( &pdo->lock, &irql );
++    start->handles--;
++    KeReleaseSpinLock( &pdo->lock, irql );
++}
++
++static void queue_report( struct hid_queue *queue, struct hid_report *report, LIST_ENTRY *completed )
++{
++    IRP *irp;
++
++    hid_queue_push_report( queue, report );
++    if (!(irp = hid_queue_pop_irp( queue ))) return;
++    if ((report = hid_queue_pop_report( queue )))
++    {
++        memcpy( irp->AssociatedIrp.SystemBuffer, report->buffer, report->length );
++        irp->IoStatus.Information = report->length;
++        hid_report_decref( report );
++    }
++    irp->IoStatus.Status = STATUS_SUCCESS;
++    InsertTailList( completed, &irp->Tail.Overlay.ListEntry );
++}
++
++/* a start that found the device unplugged may open it now: its programs look at the ones that are plugged in, once more */
++static void announce_device( struct phys_device *pdo, const struct hid_client *client )
++{
++    UINT32 ids[2] = {client->given ? client->id : 0, client->id};
++
++    send_rawinput( pdo, WM_INPUT_DEVICE_CHANGE, GIDC_ARRIVAL, NULL, 0, ids, 2, TRUE );
++    IoSetDeviceInterfaceState( &pdo->link_name, WINE_DEVICE_INTERFACE_ANNOUNCE );
++}
++
++/* a start has the controller now, or no longer */
++static void change_start( struct phys_device *pdo, struct hid_start *start, const struct hid_client *client )
++{
++    ULONG len = pdo->collection_desc->InputLength, i;
++    UINT32 ids[2] = {client->given ? client->id : 0, client->id};
++    struct hid_report *report = NULL, *old_report;
++    struct hid_client old;
++    struct hid_queue *queue;
++    LIST_ENTRY completed, *entry;
++    BOOL announce;
++    KIRQL irql;
++    IRP *irp;
++
++    InitializeListHead( &completed );
++
++    KeAcquireSpinLock( &pdo->lock, &irql );
++    old = start->client;
++    start->client = *client;
++    announce = client->answer != CONTROLLER_ELSEWHERE && (start->refused || old.answer == CONTROLLER_ELSEWHERE);
++    if (announce) start->refused = FALSE;
++    if (old.answer == client->answer)
++    {
++        KeReleaseSpinLock( &pdo->lock, irql );
++        if (announce) announce_device( pdo, client );
++        return;
++    }
++
++    free( start->held );
++    start->held = NULL;
++    if (client->answer == CONTROLLER_YES)
++    {
++        if (pdo->last_report && (start->held = malloc( len )))
++        {
++            get_buttons( pdo, get_main_report_id( pdo ), start->held, len );
++            for (i = 0; i < len; i++) start->held[i] &= pdo->last_report->buffer[i];
++            report = get_start_report( pdo, start, pdo->last_report );
++        }
++    }
++    else if (old.answer == CONTROLLER_YES) report = create_rest_report( pdo );
++
++    LIST_FOR_EACH_ENTRY( queue, &pdo->queues, struct hid_queue, entry )
++    {
++        if (queue->start != start) continue;
++        if (client->answer != CONTROLLER_YES)
++            while ((old_report = hid_queue_pop_report( queue ))) hid_report_decref( old_report );
++        if (client->answer != CONTROLLER_ELSEWHERE)
++        {
++            if (report) queue_report( queue, report, &completed );
++            continue;
++        }
++        while ((irp = hid_queue_pop_irp( queue )))
++        {
++            irp->IoStatus.Information = 0;
++            irp->IoStatus.Status = STATUS_DEVICE_NOT_CONNECTED;
++            InsertTailList( &completed, &irp->Tail.Overlay.ListEntry );
++        }
++    }
++    KeReleaseSpinLock( &pdo->lock, irql );
++
++    TRACE( "pdo %p for %s: %u -> %u%s\n", pdo, debugstr_a(client->start), old.answer, client->answer, announce ? ", announced" : "" );
++
++    while ((entry = RemoveHeadList( &completed )) != &completed)
++        IoCompleteRequest( CONTAINING_RECORD( entry, IRP, Tail.Overlay.ListEntry ), IO_NO_INCREMENT );
++
++    if (report) send_rawinput( pdo, WM_INPUT, RIM_INPUT, report->buffer, report->length, ids, 2, TRUE );
++    hid_report_decref( report );
++
++    if (announce) announce_device( pdo, client );
++}
++
++static void update_starts( struct phys_device *pdo )
++{
++    struct hid_start *starts[MAX_STARTS], *start, *next;
++    struct hid_client clients[MAX_STARTS];
++    ULONG i, count = 0;
++    KIRQL irql;
++
++    KeAcquireSpinLock( &pdo->lock, &irql );
++    LIST_FOR_EACH_ENTRY_SAFE( start, next, &pdo->starts, struct hid_start, entry )
++    {
++        if (count >= KEEP_STARTS && !start->handles) free_start( start );
++        else if (count < ARRAY_SIZE(starts)) starts[count++] = start;
++    }
++    KeReleaseSpinLock( &pdo->lock, irql );
++
++    /* Only this thread frees them, and controllers_free_starts, which waits for controllers_cs. First the ones that lose it */
++    for (i = 0; i < count; i++)
++    {
++        clients[i] = starts[i]->client;
++        if (!ask( pdo, &clients[i] )) starts[i] = NULL;
++        else if (clients[i].answer != CONTROLLER_YES) change_start( pdo, starts[i], &clients[i] );
++    }
++    for (i = 0; i < count; i++)
++        if (starts[i] && clients[i].answer == CONTROLLER_YES) change_start( pdo, starts[i], &clients[i] );
++}
++
++/* in the device's own thread */
++void controllers_update( struct func_device *fdo )
++{
++    UINT i;
++
++    EnterCriticalSection( &controllers_cs );
++    for (i = 0; i < fdo->child_count && !fdo->removing; i++) update_starts( pdo_from_DEVICE_OBJECT( fdo->child_pdos[i] ) );
++    LeaveCriticalSection( &controllers_cs );
++}
+diff --git a/dlls/hidclass.sys/device.c b/dlls/hidclass.sys/device.c
+--- a/dlls/hidclass.sys/device.c
++++ b/dlls/hidclass.sys/device.c
+@@ -53,7 +53,7 @@
+     IoCompleteRequest(irp, IO_NO_INCREMENT);
+ }
+ 
+-static struct hid_report *hid_report_create( HID_XFER_PACKET *packet, ULONG length )
++struct hid_report *hid_report_create( const BYTE *data, ULONG data_len, ULONG length )
+ {
+     struct hid_report *report;
+ 
+@@ -61,8 +61,8 @@
+         return NULL;
+     report->ref = 1;
+     report->length = length;
+-    memcpy( report->buffer, packet->reportBuffer, packet->reportBufferLen );
+-    memset( report->buffer + packet->reportBufferLen, 0, length - packet->reportBufferLen );
++    memcpy( report->buffer, data, data_len );
++    memset( report->buffer + data_len, 0, length - data_len );
+ 
+     return report;
+ }
+@@ -72,7 +72,7 @@
+     InterlockedIncrement( &report->ref );
+ }
+ 
+-static void hid_report_decref( struct hid_report *report )
++void hid_report_decref( struct hid_report *report )
+ {
+     if (!report) return;
+     if (InterlockedDecrement( &report->ref ) == 0) free( report );
+@@ -93,7 +93,7 @@
+     return queue;
+ }
+ 
+-static IRP *hid_queue_pop_irp( struct hid_queue *queue )
++IRP *hid_queue_pop_irp( struct hid_queue *queue )
+ {
+     LIST_ENTRY *entry;
+     IRP *irp = NULL;
+@@ -179,7 +179,7 @@
+     return STATUS_PENDING;
+ }
+ 
+-static void hid_queue_push_report( struct hid_queue *queue, struct hid_report *report )
++void hid_queue_push_report( struct hid_queue *queue, struct hid_report *report )
+ {
+     ULONG i = queue->write_idx, next = i + 1;
+     struct hid_report *prev;
+@@ -199,7 +199,7 @@
+     queue->write_idx = next;
+ }
+ 
+-static struct hid_report *hid_queue_pop_report( struct hid_queue *queue )
++struct hid_report *hid_queue_pop_report( struct hid_queue *queue )
+ {
+     ULONG i = queue->read_idx, next = i + 1;
+     struct hid_report *report;
+@@ -219,8 +219,8 @@
+ static void hid_device_queue_input( struct phys_device *pdo, HID_XFER_PACKET *packet, BOOL polled )
+ {
+     HIDP_COLLECTION_DESC *desc = pdo->collection_desc;
+-    ULONG size, report_len = polled ? packet->reportBufferLen : desc->InputLength;
+-    struct hid_report *last_report, *report;
++    ULONG report_len = polled ? packet->reportBufferLen : desc->InputLength;
++    struct hid_report *last_report, *next_report, *report;
+     struct hid_queue *queue;
+     LIST_ENTRY completed, *entry;
+     KIRQL irql;
+@@ -228,51 +228,29 @@
+ 
+     TRACE( "pdo %p, packet %p\n", pdo, packet );
+ 
+-    if (IsEqualGUID( pdo->base.class_guid, &GUID_DEVINTERFACE_HID ))
+-    {
+-        struct hid_packet *hid;
+-
+-        size = offsetof( struct hid_packet, data[report_len] );
+-        if (!(hid = malloc( size ))) ERR( "Failed to allocate rawinput data!\n" );
+-        else
+-        {
+-            INPUT input = {.type = INPUT_HARDWARE};
+-
+-            input.hi.uMsg = WM_INPUT;
+-            input.hi.wParamH = HIWORD(RIM_INPUT);
+-            input.hi.wParamL = LOWORD(RIM_INPUT);
+-
+-            hid->head.device = pdo->rawinput_handle;
+-            hid->head.usage = MAKELONG(desc->Usage, desc->UsagePage);
+-
+-            hid->head.count = 1;
+-            hid->head.length = report_len;
+-            memcpy( hid->data, packet->reportBuffer, packet->reportBufferLen );
+-            memset( hid->data + packet->reportBufferLen, 0, report_len - packet->reportBufferLen );
+-            NtUserSendHardwareInput( 0, 0, &input, (LPARAM)hid );
+-
+-            free( hid );
+-        }
+-    }
+-
+-    if (!(last_report = hid_report_create( packet, report_len )))
++    if (!(last_report = hid_report_create( packet->reportBuffer, packet->reportBufferLen, report_len )))
+     {
+         ERR( "Failed to allocate hid_report!\n" );
+         return;
+     }
+ 
++    controllers_input( pdo, last_report );
++
+     InitializeListHead( &completed );
+ 
+     KeAcquireSpinLock( &pdo->lock, &irql );
+     if (pdo->removed) WARN( "Device has been removed, dropping report\n" );
+     else LIST_FOR_EACH_ENTRY( queue, &pdo->queues, struct hid_queue, entry )
+     {
+-        if (!polled) hid_queue_push_report( queue, last_report );
++        if (!queue->start) next_report = last_report;
++        else if (!(next_report = queue->start->report)) continue;  /* it doesn't have the controller now */
++
++        if (!polled) hid_queue_push_report( queue, next_report );
+ 
+         do
+         {
+             if (!(irp = hid_queue_pop_irp( queue ))) break;
+-            if (!(report = hid_queue_pop_report( queue ))) hid_report_incref( (report = last_report) );
++            if (!(report = hid_queue_pop_report( queue ))) hid_report_incref( (report = next_report) );
+ 
+             memcpy( irp->AssociatedIrp.SystemBuffer, report->buffer, report->length );
+             irp->IoStatus.Information = report->length;
+@@ -283,6 +261,7 @@
+         }
+         while (polled);
+     }
++    controllers_input_done( pdo );
+     KeReleaseSpinLock( &pdo->lock, irql );
+ 
+     while ((entry = RemoveHeadList( &completed )) != &completed)
+@@ -333,12 +312,14 @@
+         }
+ 
+         KeInitializeEvent( io_event, NotificationEvent, FALSE );
++        if (InterlockedExchange( &fdo->news, FALSE )) controllers_update( fdo );
+         fdo->io_irp = IoBuildDeviceIoControlRequest( IOCTL_HID_READ_REPORT, device, NULL, 0, packet.reportBuffer,
+                                                      packet.reportBufferLen, TRUE, io_event, io );
+         if (IoCallDriver( device, fdo->io_irp ) == STATUS_PENDING)
+         {
+-            void *events[2] = {io_event, &fdo->halt_event};
+-            status = KeWaitForMultipleObjects( 2, events, WaitAny, Executive, KernelMode, FALSE, NULL, NULL );
++            void *events[3] = {io_event, &fdo->halt_event, &fdo->news_event};
++            while ((status = KeWaitForMultipleObjects( 3, events, WaitAny, Executive, KernelMode, FALSE, NULL, NULL )) == 2)
++                if (InterlockedExchange( &fdo->news, FALSE )) controllers_update( fdo );
+             if (status) break;
+         }
+         fdo->io_irp = NULL;
+@@ -525,6 +506,8 @@
+ {
+     IO_STACK_LOCATION *irpsp = IoGetCurrentIrpStackLocation( irp );
+     struct phys_device *pdo = pdo_from_DEVICE_OBJECT( device );
++    struct hid_queue *caller;
++    UINT32 answer;
+     NTSTATUS status = irp->IoStatus.Status;
+     ULONG code, index;
+     const WCHAR *str;
+@@ -546,6 +529,9 @@
+         return STATUS_DELETE_PENDING;
+     }
+ 
++    caller = irp->Tail.Overlay.OriginalFileObject->FsContext;
++    answer = caller && caller->start ? caller->start->client.answer : CONTROLLER_YES;
++
+     switch ((code = irpsp->Parameters.DeviceIoControl.IoControlCode))
+     {
+         case IOCTL_HID_GET_POLL_FREQUENCY_MSEC:
+@@ -657,7 +643,37 @@
+         case IOCTL_HID_SET_FEATURE:
+         case IOCTL_HID_GET_INPUT_REPORT:
+         case IOCTL_HID_SET_OUTPUT_REPORT:
+-            status = hid_device_xfer_report( pdo, code, irp );
++            if (answer == CONTROLLER_ELSEWHERE)
++                status = STATUS_DEVICE_NOT_CONNECTED;
++            else if (answer == CONTROLLER_AT_REST && code == IOCTL_HID_SET_OUTPUT_REPORT)
++                status = STATUS_SUCCESS;
++            else if (answer == CONTROLLER_AT_REST && code == IOCTL_HID_GET_INPUT_REPORT)
++            {
++                ULONG len = irpsp->Parameters.DeviceIoControl.OutputBufferLength;
++                struct hid_report *rest;
++
++                if (!irp->MdlAddress || !(rest = controllers_rest_report( pdo ))) status = STATUS_DEVICE_NOT_CONNECTED;
++                else
++                {
++                    len = min( len, rest->length );
++                    memcpy( MmGetSystemAddressForMdlSafe( irp->MdlAddress, NormalPagePriority ), rest->buffer, len );
++                    irp->IoStatus.Information = len;
++                    hid_report_decref( rest );
++                    status = STATUS_SUCCESS;
++                }
++            }
++            else status = hid_device_xfer_report( pdo, code, irp );
++            break;
++
++        case IOCTL_HID_GET_WINE_GIVEN:
++            if (irpsp->Parameters.DeviceIoControl.OutputBufferLength < sizeof(ULONG))
++                status = STATUS_BUFFER_OVERFLOW;
++            else
++            {
++                *(ULONG *)irp->AssociatedIrp.SystemBuffer = caller && caller->start && caller->start->client.given;
++                irp->IoStatus.Information = sizeof(ULONG);
++                status = STATUS_SUCCESS;
++            }
+             break;
+ 
+         case IOCTL_HID_GET_WINE_RAWINPUT_HANDLE:
+@@ -710,6 +726,13 @@
+         return STATUS_DELETE_PENDING;
+     }
+ 
++    if (queue->start && queue->start->client.answer == CONTROLLER_ELSEWHERE)
++    {
++        irp->IoStatus.Status = STATUS_DEVICE_NOT_CONNECTED;
++        IoCompleteRequest( irp, IO_NO_INCREMENT );
++        return STATUS_DEVICE_NOT_CONNECTED;
++    }
++
+     if (irpsp->Parameters.Read.Length < desc->InputLength)
+     {
+         irp->IoStatus.Status = STATUS_INVALID_BUFFER_SIZE;
+@@ -736,7 +759,18 @@
+ NTSTATUS WINAPI pdo_write( DEVICE_OBJECT *device, IRP *irp )
+ {
+     struct phys_device *pdo = pdo_from_DEVICE_OBJECT( device );
+-    NTSTATUS status = hid_device_xfer_report( pdo, IOCTL_HID_WRITE_REPORT, irp );
++    struct hid_queue *queue = irp->Tail.Overlay.OriginalFileObject->FsContext;
++    NTSTATUS status;
++
++    if (pdo->removed || !queue->start || queue->start->client.answer == CONTROLLER_YES)
++        status = hid_device_xfer_report( pdo, IOCTL_HID_WRITE_REPORT, irp );
++    else if (queue->start->client.answer == CONTROLLER_AT_REST)
++    {
++        irp->IoStatus.Information = IoGetCurrentIrpStackLocation( irp )->Parameters.Write.Length;
++        status = STATUS_SUCCESS;
++    }
++    else status = STATUS_DEVICE_NOT_CONNECTED;
++
+     if (status != STATUS_PENDING)
+     {
+         irp->IoStatus.Status = status;
+@@ -748,7 +782,9 @@
+ NTSTATUS WINAPI pdo_create( DEVICE_OBJECT *device, IRP *irp )
+ {
+     struct phys_device *pdo = pdo_from_DEVICE_OBJECT( device );
++    struct hid_start *start;
+     struct hid_queue *queue;
++    NTSTATUS status;
+     BOOL removed;
+     KIRQL irql;
+ 
+@@ -765,9 +801,21 @@
+         return STATUS_DELETE_PENDING;
+     }
+ 
+-    if (!(queue = hid_queue_create())) irp->IoStatus.Status = STATUS_NO_MEMORY;
++    if ((status = controllers_open( pdo, &start )))
++    {
++        irp->IoStatus.Status = status;
++        IoCompleteRequest( irp, IO_NO_INCREMENT );
++        return status;
++    }
++
++    if (!(queue = hid_queue_create()))
++    {
++        controllers_close( pdo, start );
++        irp->IoStatus.Status = STATUS_NO_MEMORY;
++    }
+     else
+     {
++        queue->start = start;
+         KeAcquireSpinLock( &pdo->lock, &irql );
+         list_add_tail( &pdo->queues, &queue->entry );
+         KeReleaseSpinLock( &pdo->lock, irql );
+@@ -805,6 +853,7 @@
+         KeAcquireSpinLock( &pdo->lock, &irql );
+         list_remove( &queue->entry );
+         KeReleaseSpinLock( &pdo->lock, irql );
++        controllers_close( pdo, queue->start );
+         hid_queue_destroy( queue );
+     }
+ 
+diff --git a/dlls/hidclass.sys/hid.h b/dlls/hidclass.sys/hid.h
+--- a/dlls/hidclass.sys/hid.h
++++ b/dlls/hidclass.sys/hid.h
+@@ -31,6 +31,7 @@
+ #include "cfgmgr32.h"
+ #include "wine/list.h"
+ #include "wine/hid.h"
++#include "wine/controllers.h"
+ 
+ #define DEFAULT_POLL_INTERVAL 200
+ #define MAX_POLL_INTERVAL_MSEC 10000
+@@ -66,6 +67,22 @@
+ 
+     DEVICE_OBJECT **child_pdos;
+     UINT child_count;
++
++    struct list entry;      /* in the devices that are told of controllers_changed */
++    KEVENT news_event;
++    LONG news;              /* whether a program has the controller has to be asked again */
++    BOOL removing;
++};
++
++/* a start of a game whose programs opened the device, or tried to (controllers.c) */
++struct hid_start
++{
++    struct list entry;
++    struct hid_client client;
++    LONG handles;
++    BOOL refused;           /* it is told when it may have the device after all */
++    BYTE *held;             /* buttons that were down as it got the controller: not its presses */
++    struct hid_report *report;  /* what its queues get of the one that has just come */
+ };
+ 
+ struct phys_device
+@@ -83,6 +100,9 @@
+     struct list queues;
+     BOOL removed;
+ 
++    struct list starts;
++    struct hid_report *first_report, *last_report;
++
+     BOOL is_mouse;
+     UNICODE_STRING mouse_link_name;
+     BOOL is_keyboard;
+@@ -118,6 +138,7 @@
+     ULONG              write_idx;
+     struct hid_report *reports[512];
+     LIST_ENTRY         irp_queue;
++    struct hid_start  *start;   /* NULL: a program that has every controller */
+ };
+ 
+ typedef struct _minidriver
+@@ -137,6 +158,25 @@
+ HIDP_REPORT_IDS *find_report_with_type_and_id( HIDP_DEVICE_DESC *desc, UCHAR collection,
+                                                BYTE type, BYTE id, BOOL any_id );
+ 
++/* controllers.c */
++void controllers_add_device( struct func_device *fdo );
++void controllers_remove_device( struct func_device *fdo );
++void controllers_free_starts( struct phys_device *pdo );
++NTSTATUS controllers_open( struct phys_device *pdo, struct hid_start **ret );
++void controllers_close( struct phys_device *pdo, struct hid_start *start );
++void controllers_update( struct func_device *fdo );
++void controllers_input( struct phys_device *pdo, struct hid_report *report );
++void controllers_input_done( struct phys_device *pdo );
++struct hid_report *controllers_rest_report( struct phys_device *pdo );
++
++void send_rawinput( struct phys_device *pdo, UINT msg, UINT wparam, const BYTE *data, ULONG len, const UINT32 *starts,
++                    UINT32 count, BOOL only );
++struct hid_report *hid_report_create( const BYTE *data, ULONG data_len, ULONG length );
++void hid_report_decref( struct hid_report *report );
++void hid_queue_push_report( struct hid_queue *queue, struct hid_report *report );
++struct hid_report *hid_queue_pop_report( struct hid_queue *queue );
++IRP *hid_queue_pop_irp( struct hid_queue *queue );
++
+ /* Internal device functions */
+ DWORD CALLBACK hid_device_thread(void *args);
+ void hid_queue_remove_pending_irps( struct hid_queue *queue );
+diff --git a/dlls/hidclass.sys/pnp.c b/dlls/hidclass.sys/pnp.c
+--- a/dlls/hidclass.sys/pnp.c
++++ b/dlls/hidclass.sys/pnp.c
+@@ -83,23 +83,36 @@
+ /* make sure bRawData can hold UsagePage and Usage without requiring additional allocation */
+ C_ASSERT(offsetof(RAWINPUT, data.hid.bRawData[2 * sizeof(USAGE)]) < sizeof(RAWINPUT));
+ 
+-static void send_wm_input_device_change( struct phys_device *pdo, LPARAM param )
++/* reports, or that the device came or went, for the programs that asked for raw input: see struct hid_packet for starts */
++void send_rawinput( struct phys_device *pdo, UINT msg, UINT wparam, const BYTE *data, ULONG len, const UINT32 *starts,
++                    UINT32 count, BOOL only )
+ {
+     HIDP_COLLECTION_DESC *desc = pdo->collection_desc;
+     INPUT input = {.type = INPUT_HARDWARE};
+-    struct hid_packet hid = {0};
+-
+-    TRACE( "pdo %p, lparam %p\n", pdo, (void *)param );
++    struct hid_packet *hid;
+ 
+     if (!IsEqualGUID( pdo->base.class_guid, &GUID_DEVINTERFACE_HID )) return;
++    if (!(hid = malloc( offsetof( struct hid_packet, data[len + count * sizeof(*starts)] ) )))
++    {
++        ERR( "Failed to allocate rawinput data!\n" );
++        return;
++    }
++
++    input.hi.uMsg = msg;
++    input.hi.wParamH = HIWORD(wparam);
++    input.hi.wParamL = LOWORD(wparam);
++
++    hid->head.device = pdo->rawinput_handle;
++    hid->head.usage = MAKELONG(desc->Usage, desc->UsagePage);
++    hid->head.count = len ? 1 : 0;
++    hid->head.length = len;
++    hid->starts = count;
++    hid->only = only;
++    if (len) memcpy( hid->data, data, len );
++    if (count) memcpy( hid->data + len, starts, count * sizeof(*starts) );
++    NtUserSendHardwareInput( 0, 0, &input, (LPARAM)hid );
+ 
+-    input.hi.uMsg = WM_INPUT_DEVICE_CHANGE;
+-    input.hi.wParamH = HIWORD(param);
+-    input.hi.wParamL = LOWORD(param);
+-
+-    hid.head.device = pdo->rawinput_handle;
+-    hid.head.usage = MAKELONG(desc->Usage, desc->UsagePage);
+-    NtUserSendHardwareInput(0, 0, &input, (LPARAM)&hid);
++    free( hid );
+ }
+ 
+ static NTSTATUS WINAPI driver_add_device(DRIVER_OBJECT *driver, DEVICE_OBJECT *bus_pdo)
+@@ -212,6 +225,7 @@
+ 
+     fdo->poll_interval = minidriver->minidriver.DevicesArePolled ? DEFAULT_POLL_INTERVAL : 0;
+     KeInitializeEvent( &fdo->halt_event, NotificationEvent, FALSE );
++    KeInitializeEvent( &fdo->news_event, SynchronizationEvent, FALSE );
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -240,6 +254,7 @@
+         pdo->base.hid = fdo->base.hid;
+         pdo->parent_fdo = device;
+         list_init( &pdo->queues );
++        list_init( &pdo->starts );
+         KeInitializeSpinLock( &pdo->lock );
+ 
+         pdo->collection_desc = fdo->device_desc.CollectionDesc + i;
+@@ -297,6 +312,7 @@
+     fdo->io_packet->reportBuffer = (BYTE *)(fdo->io_packet + 1);
+     fdo->io_packet->reportBufferLen = input_length;
+ 
++    controllers_add_device( fdo );
+     if (!(fdo->thread = CreateThread( NULL, 0, hid_device_thread, device, 0, NULL ))) return STATUS_UNSUCCESSFUL;
+     return STATUS_SUCCESS;
+ }
+@@ -348,6 +364,7 @@
+             return status;
+ 
+         case IRP_MN_REMOVE_DEVICE:
++            controllers_remove_device( fdo );
+             if (fdo->thread)
+             {
+                 KeSetEvent( &fdo->halt_event, IO_NO_INCREMENT, FALSE );
+@@ -497,7 +514,7 @@
+         }
+ 
+         case IRP_MN_START_DEVICE:
+-            send_wm_input_device_change( pdo, GIDC_ARRIVAL );
++            send_rawinput( pdo, WM_INPUT_DEVICE_CHANGE, GIDC_ARRIVAL, NULL, 0, NULL, 0, FALSE );
+ 
+             if ((status = IoRegisterDeviceInterface( device, pdo->base.class_guid, NULL, &pdo->link_name )))
+             {
+@@ -545,7 +562,7 @@
+             break;
+ 
+         case IRP_MN_REMOVE_DEVICE:
+-            send_wm_input_device_change( pdo, GIDC_REMOVAL );
++            send_rawinput( pdo, WM_INPUT_DEVICE_CHANGE, GIDC_REMOVAL, NULL, 0, NULL, 0, FALSE );
+ 
+             IoSetDeviceInterfaceState( &pdo->link_name, FALSE );
+             if (pdo->is_mouse) IoSetDeviceInterfaceState( &pdo->mouse_link_name, FALSE );
+@@ -556,6 +573,7 @@
+                 hid_queue_destroy( queue );
+             KeReleaseSpinLock( &pdo->lock, irql );
+ 
++            controllers_free_starts( pdo );
+             RtlFreeUnicodeString( &pdo->link_name );
+ 
+             irp->IoStatus.Status = STATUS_SUCCESS;
+diff --git a/dlls/ntoskrnl.exe/pnp.c b/dlls/ntoskrnl.exe/pnp.c
+--- a/dlls/ntoskrnl.exe/pnp.c
++++ b/dlls/ntoskrnl.exe/pnp.c
+@@ -69,6 +69,18 @@
+ }
+ 
+ static struct wine_rb_tree device_interfaces = { interface_rb_compare };
++static SRWLOCK device_interfaces_lock = SRWLOCK_INIT;
++
++/* a device's own thread may ask while another device comes. They are never freed */
++static struct wine_rb_entry *find_device_interface( const UNICODE_STRING *name )
++{
++    struct wine_rb_entry *entry;
++
++    AcquireSRWLockShared( &device_interfaces_lock );
++    entry = wine_rb_get( &device_interfaces, name );
++    ReleaseSRWLockShared( &device_interfaces_lock );
++    return entry;
++}
+ 
+ static NTSTATUS get_device_id( DEVICE_OBJECT *device, BUS_QUERY_ID_TYPE type, WCHAR **id )
+ {
+@@ -1179,7 +1191,7 @@
+ 
+     if (lcid != LOCALE_NEUTRAL) FIXME( "only LOCALE_NEUTRAL is supported\n" );
+ 
+-    if (!(entry = wine_rb_get( &device_interfaces, name )))
++    if (!(entry = find_device_interface( name )))
+         return STATUS_OBJECT_NAME_NOT_FOUND;
+ 
+     swprintf( device_path, ARRAY_SIZE( device_path ), L"\\\\%s", &name->Buffer[2] );
+@@ -1243,7 +1255,7 @@
+     TRACE( "name %s, key %s, lcid %#lx, flags %#lx, size %lu, buf %p, required %p, type %p\n",
+            debugstr_us( name ), debugstr_propkey( key ), lcid, flags, size, buf, required, type );
+ 
+-    if (!(entry = wine_rb_get( &device_interfaces, name )))
++    if (!(entry = find_device_interface( name )))
+         return STATUS_OBJECT_NAME_NOT_FOUND;
+ 
+     swprintf( device_path, ARRAY_SIZE( device_path ), L"\\\\%s", &name->Buffer[2] );
+@@ -1306,13 +1318,14 @@
+     UNICODE_STRING linked = RTL_CONSTANT_STRING( L"Linked" );
+     WCHAR *path, *refstr, *p;
+     UNICODE_STRING string;
+-    DWORD data = enable;
++    BOOL announce = enable == WINE_DEVICE_INTERFACE_ANNOUNCE;
++    DWORD data = !!enable;
+     NTSTATUS ret;
+     ULONG len;
+ 
+     TRACE("device %s, enable %u.\n", debugstr_us(name), enable);
+ 
+-    entry = wine_rb_get( &device_interfaces, name );
++    entry = find_device_interface( name );
+     if (!entry)
+         return STATUS_OBJECT_NAME_NOT_FOUND;
+ 
+@@ -1321,9 +1334,12 @@
+     if (!enable && !iface->enabled)
+         return STATUS_OBJECT_NAME_NOT_FOUND;
+ 
+-    if (enable && iface->enabled)
++    if (enable && iface->enabled && !announce)
+         return STATUS_OBJECT_NAME_EXISTS;
+ 
++    if (announce && !iface->enabled)
++        return STATUS_OBJECT_NAME_NOT_FOUND;
++
+     for (p = name->Buffer + 4, refstr = NULL; p < name->Buffer + namelen; p++)
+         if (*p == '\\') refstr = p;
+     if (!refstr) refstr = p;
+@@ -1366,7 +1382,9 @@
+         return ret;
+     }
+ 
+-    if (enable)
++    if (announce)
++        ret = STATUS_SUCCESS;
++    else if (enable)
+         ret = create_device_symlink( iface->device, name );
+     else
+         ret = IoDeleteSymbolicLink( name );
+@@ -1377,7 +1395,7 @@
+         return ret;
+     }
+ 
+-    iface->enabled = enable;
++    iface->enabled = !!enable;
+ 
+     len = offsetof(DEV_BROADCAST_DEVICEINTERFACE_W, dbcc_name[namelen + 1]);
+ 
+@@ -1504,7 +1522,7 @@
+ 
+     TRACE("Returning path %s.\n", debugstr_us(&device_path));
+ 
+-    entry = wine_rb_get( &device_interfaces, &device_path );
++    entry = find_device_interface( &device_path );
+     if (entry)
+     {
+         iface = WINE_RB_ENTRY_VALUE( entry, struct device_interface, entry );
+@@ -1515,8 +1533,10 @@
+     {
+         iface = calloc( 1, sizeof(struct device_interface) );
+         RtlDuplicateUnicodeString( 1, &device_path, &iface->symbolic_link );
++        AcquireSRWLockExclusive( &device_interfaces_lock );
+         if (wine_rb_put( &device_interfaces, &iface->symbolic_link, &iface->entry ))
+             ERR("Failed to insert interface %s into tree.\n", debugstr_us(&iface->symbolic_link));
++        ReleaseSRWLockExclusive( &device_interfaces_lock );
+     }
+ 
+     iface->device = device;
+diff --git a/dlls/winebus.sys/Makefile.in b/dlls/winebus.sys/Makefile.in
+--- a/dlls/winebus.sys/Makefile.in
++++ b/dlls/winebus.sys/Makefile.in
+@@ -10,6 +10,7 @@
+ 	bus_iohid.c \
+ 	bus_sdl.c \
+ 	bus_udev.c \
++	controllers.c \
+ 	hid.c \
+ 	main.c \
+ 	unixlib.c \
+diff --git a/dlls/winebus.sys/bus_sdl.c b/dlls/winebus.sys/bus_sdl.c
+--- a/dlls/winebus.sys/bus_sdl.c
++++ b/dlls/winebus.sys/bus_sdl.c
+@@ -123,6 +123,7 @@
+ static Uint16 (*pSDL_JoystickGetVendor)(SDL_Joystick * joystick);
+ static SDL_JoystickType (*pSDL_JoystickGetType)(SDL_Joystick * joystick);
+ static const char *(*pSDL_JoystickGetSerial)(SDL_Joystick * joystick);
++static const char *(*pSDL_JoystickPath)(SDL_Joystick * joystick);
+ 
+ /* internal bits for extended rumble support, SDL_Haptic types are 16-bits */
+ #define WINE_SDL_JOYSTICK_RUMBLE  0x40000000 /* using SDL_JoystickRumble API */
+@@ -1004,6 +1005,9 @@
+     if (pSDL_JoystickGetSerial && (sdl_serial = pSDL_JoystickGetSerial(joystick)))
+         ntdll_umbstowcs(sdl_serial, strlen(sdl_serial) + 1, desc.serialnumber, ARRAY_SIZE(desc.serialnumber));
+ 
++    if (pSDL_JoystickPath && pSDL_JoystickPath(joystick))
++        snprintf(desc.devnode, sizeof(desc.devnode), "%s", pSDL_JoystickPath(joystick));
++
+     if (controller)
+     {
+         desc.is_gamepad = TRUE;
+@@ -1175,6 +1179,7 @@
+     pSDL_JoystickGetVendor = dlsym(sdl_handle, "SDL_JoystickGetVendor");
+     pSDL_JoystickGetType = dlsym(sdl_handle, "SDL_JoystickGetType");
+     pSDL_JoystickGetSerial = dlsym(sdl_handle, "SDL_JoystickGetSerial");
++    pSDL_JoystickPath = dlsym(sdl_handle, "SDL_JoystickPath");
+ 
+     /* SDL_QUIT does not stop winedevice; keep the existing signal handlers. */
+     pSDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
+diff --git a/dlls/winebus.sys/bus_udev.c b/dlls/winebus.sys/bus_udev.c
+--- a/dlls/winebus.sys/bus_udev.c
++++ b/dlls/winebus.sys/bus_udev.c
+@@ -1402,6 +1402,7 @@
+ 
+     TRACE("udev %s syspath %s\n", debugstr_a(devnode), udev_device_get_syspath(dev));
+ 
++    snprintf(desc.devnode, sizeof(desc.devnode), "%s", devnode);
+     if (!(subsystem = udev_device_get_subsystem(dev))) goto failed;
+     ntdll_umbstowcs(subsystem, strlen(subsystem) + 1, desc.parent, ARRAY_SIZE(desc.parent));
+     if ((tmp = udev_device_get_sysnum(dev))) sscanf(tmp, "%u", &desc.index);
+diff --git a/dlls/winebus.sys/controllers.c b/dlls/winebus.sys/controllers.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/winebus.sys/controllers.c
+@@ -0,0 +1,196 @@
++/*
++ * Which programs a controller is for
++ *
++ * Copyright 2026 Geoff Woollams
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 3 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <pthread.h>
++#include <unistd.h>
++
++#include "ntstatus.h"
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++#include "winioctl.h"
++#include "hidusage.h"
++#include "ddk/wdm.h"
++#include "ddk/hidclass.h"
++
++#include "wine/controllers.h"
++#include "wine/debug.h"
++#include "wine/hid.h"
++#include "wine/server.h"
++#include "wine/unixlib.h"
++
++#include "unix_private.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(hid);
++
++/* the in-game menu, one for all the games of a prefix: no start has this name */
++#define MENU "*"
++
++/* the starts whose programs opened a controller here, the last ones, for the menu */
++static pthread_mutex_t starts_lock = PTHREAD_MUTEX_INITIALIZER;
++static char starts[32][ARRAY_SIZE(((struct hid_client *)0)->start)];
++static unsigned int next_start;
++
++static void add_start(const char *start)
++{
++    unsigned int i;
++
++    pthread_mutex_lock(&starts_lock);
++    for (i = 0; i < ARRAY_SIZE(starts); i++) if (!strcmp(starts[i], start)) break;
++    if (i == ARRAY_SIZE(starts)) strcpy(starts[next_start++ % ARRAY_SIZE(starts)], start);
++    pthread_mutex_unlock(&starts_lock);
++}
++
++static int get_unix_pid(UINT tid)
++{
++    HANDLE thread = 0;
++    int pid = -1;
++
++    SERVER_START_REQ(open_thread)
++    {
++        req->tid = tid;
++        req->access = THREAD_QUERY_INFORMATION;
++        if (!wine_server_call(req)) thread = wine_server_ptr_handle(reply->handle);
++    }
++    SERVER_END_REQ;
++    if (!thread) return -1;
++    SERVER_START_REQ(get_thread_times)
++    {
++        req->handle = wine_server_obj_handle(thread);
++        if (!wine_server_call(req)) pid = reply->unix_pid;
++    }
++    SERVER_END_REQ;
++    NtClose(thread);
++    return pid;
++}
++
++/* The start a program belongs to, from its Unix environment, which a game that makes a new environment for another of its
++ * programs doesn't change. Its id stays 0 when it wasn't started with any of this. */
++static void get_client_start(struct hid_client *client)
++{
++    static const char start_var[] = "POGUE_START=", rule_var[] = "POGUE_CONTROLLERS=";
++    char path[64], name[16] = {0}, *line = NULL;
++    int pid = get_unix_pid(client->tid);
++    BOOL rule = FALSE;
++    size_t len = 0;
++    FILE *file;
++
++    if (pid == -1) return;
++    snprintf(path, sizeof(path), "/proc/%d/environ", pid);
++    if (!(file = fopen(path, "re"))) return;
++    while (getdelim(&line, &len, 0, file) > 0)
++    {
++        if (!strncmp(line, rule_var, sizeof(rule_var) - 1)) rule = TRUE;
++        if (strncmp(line, start_var, sizeof(start_var) - 1)) continue;
++        snprintf(client->start, sizeof(client->start), "%s", line + sizeof(start_var) - 1);
++        rule = TRUE;
++    }
++    free(line);
++    fclose(file);
++    if (!rule) return;
++    if (*client->start) add_start(client->start);
++
++    snprintf(path, sizeof(path), "/proc/%d/comm", pid);
++    if ((file = fopen(path, "re")))
++    {
++        if (fgets(name, sizeof(name), file) && !strncmp(name, "pogueoverlay", 12)) strcpy(client->start, MENU);
++        fclose(file);
++    }
++    client->id = hid_start_id(client->start);
++}
++
++static UINT ask_for_menu(const char *device)
++{
++    UINT i, count = 0, answer, best = CONTROLLER_ELSEWHERE;
++
++    pthread_mutex_lock(&starts_lock);
++    for (i = 0; i < ARRAY_SIZE(starts) && best != CONTROLLER_YES; i++)
++    {
++        if (!starts[i][0]) continue;
++        answer = wine_controllers_ask(starts[i], device);
++        best = max(best, answer);
++        count++;
++    }
++    pthread_mutex_unlock(&starts_lock);
++    return count ? best : wine_controllers_ask("", device);
++}
++
++NTSTATUS controllers_client(void *args)
++{
++    struct controllers_client_params *params = args;
++    struct unix_device *iface = (struct unix_device *)(UINT_PTR)params->device;
++    struct hid_client *client = params->client;
++    UINT before = client->answer;
++
++    if (client->tid)
++    {
++        if (*params->devnode) get_client_start(client);
++        client->tid = 0;
++        before = CONTROLLER_ELSEWHERE;
++    }
++    client->answer = CONTROLLER_YES;
++    client->given = FALSE;
++    if (!client->id) return STATUS_SUCCESS;
++
++    if (!strcmp(client->start, MENU)) client->answer = ask_for_menu(params->devnode);
++    else
++    {
++        client->answer = wine_controllers_ask(client->start, params->devnode);
++        client->given = client->answer == CONTROLLER_YES && *client->start &&
++                        wine_controllers_ask("", params->devnode) == CONTROLLER_ELSEWHERE;
++    }
++    TRACE("%s for %s: %u -> %u%s\n", debugstr_a(params->devnode), debugstr_a(client->start), before, client->answer,
++          client->given ? ", given" : "");
++
++    /* the game that lost it can't stop what it started */
++    if (before == CONTROLLER_YES && client->answer != CONTROLLER_YES) hid_device_stop_effects(iface);
++    return STATUS_SUCCESS;
++}
++
++static pthread_once_t stop_once = PTHREAD_ONCE_INIT;
++static int stop_pipe[2] = {-1, -1};
++
++static void create_stop_pipe(void)
++{
++    if (pipe(stop_pipe) == -1) stop_pipe[0] = stop_pipe[1] = -1;
++}
++
++NTSTATUS controllers_wait(void *args)
++{
++    pthread_once(&stop_once, create_stop_pipe);
++    return wine_controllers_wait(stop_pipe[0]) ? STATUS_PENDING : STATUS_SUCCESS;
++}
++
++NTSTATUS controllers_stop(void *args)
++{
++    pthread_once(&stop_once, create_stop_pipe);
++    close(stop_pipe[1]);
++    return STATUS_SUCCESS;
++}
+diff --git a/dlls/winebus.sys/hid.c b/dlls/winebus.sys/hid.c
+--- a/dlls/winebus.sys/hid.c
++++ b/dlls/winebus.sys/hid.c
+@@ -1468,6 +1468,14 @@
+     hid_device_set_feature_report,
+ };
+ 
++/* rumble and force feedback, for a game that no longer has the controller */
++void hid_device_stop_effects(struct unix_device *iface)
++{
++    if (iface->vtbl != &raw_device_vtbl) return;
++    if (iface->hid_haptics.intensity_report) iface->hid_vtbl->haptics_stop(iface);
++    if (iface->hid_physical.device_control_report) iface->hid_vtbl->physical_device_control(iface, PID_USAGE_DC_STOP_ALL_EFFECTS);
++}
++
+ void *hid_device_create(const struct hid_device_vtbl *vtbl, SIZE_T size)
+ {
+     struct unix_device *impl;
+diff --git a/dlls/winebus.sys/main.c b/dlls/winebus.sys/main.c
+--- a/dlls/winebus.sys/main.c
++++ b/dlls/winebus.sys/main.c
+@@ -35,6 +35,7 @@
+ #include "ddk/hidpddi.h"
+ #include "wine/asm.h"
+ #include "wine/debug.h"
++#include "wine/hid.h"
+ #include "wine/list.h"
+ #include "wine/unixlib.h"
+ 
+@@ -956,6 +957,34 @@
+     return usages;
+ }
+ 
++/* Which game a controller is for: hidclass.sys asks for each program that opens one, and again when it is told here that
++ * the answers may be others. Until a program asks that was started with POGUE_START or POGUE_CONTROLLERS, nothing waits. */
++static void (*controllers_changed)(void);
++static HANDLE controllers_thread;
++
++static DWORD CALLBACK controllers_thread_proc(void *arg)
++{
++    while (winebus_call(unix_controllers_wait, NULL) == STATUS_PENDING) controllers_changed();
++    return 0;
++}
++
++static NTSTATUS ask_controllers(struct device_extension *ext, struct hid_client *client)
++{
++    struct controllers_client_params params = {.device = ext->unix_device, .devnode = ext->desc.devnode, .client = client};
++    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
++    NTSTATUS status;
++    BOOL pending;
++
++    if ((status = winebus_call(unix_controllers_client, &params)) || !client->id) return status;
++    if (InitOnceBeginInitialize(&once, 0, &pending, NULL) && pending)
++    {
++        controllers_changed = client->changed;
++        controllers_thread = CreateThread(NULL, 0, controllers_thread_proc, NULL, 0, NULL);
++        InitOnceComplete(&once, 0, NULL);
++    }
++    return STATUS_SUCCESS;
++}
++
+ static DWORD bus_count;
+ static HANDLE bus_thread[16];
+ 
+@@ -1349,6 +1378,12 @@
+ 
+         WaitForMultipleObjects(bus_count, bus_thread, TRUE, INFINITE);
+         while (bus_count--) CloseHandle(bus_thread[bus_count]);
++        if (controllers_thread)
++        {
++            winebus_call(unix_controllers_stop, NULL);
++            WaitForSingleObject(controllers_thread, INFINITE);
++            CloseHandle(controllers_thread);
++        }
+ 
+         irp->IoStatus.Status = STATUS_SUCCESS;
+         IoSkipCurrentIrpStackLocation(irp);
+@@ -1577,6 +1612,12 @@
+             irp->IoStatus.Information = sizeof(*attr);
+             break;
+         }
++        case IOCTL_HID_WINE_CONTROLLER_CLIENT:
++        {
++            irp->IoStatus.Status = ask_controllers(ext, irp->UserBuffer);
++            irp->IoStatus.Information = sizeof(struct hid_client);
++            break;
++        }
+         case IOCTL_HID_GET_DEVICE_DESCRIPTOR:
+         {
+             HID_DESCRIPTOR *descriptor = (HID_DESCRIPTOR *)irp->UserBuffer;
+diff --git a/dlls/winebus.sys/unix_private.h b/dlls/winebus.sys/unix_private.h
+--- a/dlls/winebus.sys/unix_private.h
++++ b/dlls/winebus.sys/unix_private.h
+@@ -222,6 +222,9 @@
+ extern void *raw_device_create(const struct raw_device_vtbl *vtbl, SIZE_T size);
+ extern void *hid_device_create(const struct hid_device_vtbl *vtbl, SIZE_T size);
+ 
++extern NTSTATUS controllers_client(void *);
++extern NTSTATUS controllers_wait(void *);
++extern NTSTATUS controllers_stop(void *);
+ extern NTSTATUS sdl_bus_init(void *);
+ extern NTSTATUS sdl_bus_wait(void *);
+ extern NTSTATUS sdl_bus_stop(void *);
+@@ -266,6 +269,7 @@
+ 
+ extern BOOL hid_device_sync_report(struct unix_device *iface);
+ extern void hid_device_drop_report(struct unix_device *iface);
++extern void hid_device_stop_effects(struct unix_device *iface);
+ 
+ extern void hid_device_set_effect_state(struct unix_device *iface, BYTE index, BYTE flags);
+ 
+diff --git a/dlls/winebus.sys/unixlib.c b/dlls/winebus.sys/unixlib.c
+--- a/dlls/winebus.sys/unixlib.c
++++ b/dlls/winebus.sys/unixlib.c
+@@ -324,6 +324,9 @@
+     unix_device_set_output_report,
+     unix_device_get_feature_report,
+     unix_device_set_feature_report,
++    controllers_client,
++    controllers_wait,
++    controllers_stop,
+ };
+ 
+ C_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count);
+diff --git a/dlls/winebus.sys/unixlib.h b/dlls/winebus.sys/unixlib.h
+--- a/dlls/winebus.sys/unixlib.h
++++ b/dlls/winebus.sys/unixlib.h
+@@ -48,6 +48,7 @@
+     WCHAR manufacturer[MAX_PATH];
+     WCHAR product[MAX_PATH];
+     WCHAR serialnumber[MAX_PATH];
++    char devnode[128];      /* the controller as pogue_controllers.h has it, or empty */
+ };
+ 
+ struct device_options
+@@ -112,6 +113,14 @@
+     UINT64 device;
+ };
+ 
++struct hid_client;
++struct controllers_client_params
++{
++    UINT64 device;
++    const char *devnode;
++    struct hid_client *client;
++};
++
+ struct device_remove_params
+ {
+     UINT64 device;
+@@ -156,6 +165,9 @@
+     device_set_output_report,
+     device_get_feature_report,
+     device_set_feature_report,
++    unix_controllers_client,
++    unix_controllers_wait,
++    unix_controllers_stop,
+     unix_funcs_count,
+ };
+ 
+diff --git a/dlls/winehid.sys/main.c b/dlls/winehid.sys/main.c
+--- a/dlls/winehid.sys/main.c
++++ b/dlls/winehid.sys/main.c
+@@ -28,6 +28,7 @@
+ #include "ddk/wdm.h"
+ #include "ddk/hidport.h"
+ #include "wine/debug.h"
++#include "wine/hid.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(hid);
+ 
+@@ -42,6 +43,7 @@
+     case IOCTL_GET_PHYSICAL_DESCRIPTOR:
+     case IOCTL_HID_ACTIVATE_DEVICE:
+     case IOCTL_HID_DEACTIVATE_DEVICE:
++    case IOCTL_HID_WINE_CONTROLLER_CLIENT:
+     case IOCTL_HID_GET_INDEXED_STRING:
+     case IOCTL_HID_GET_DEVICE_ATTRIBUTES:
+     case IOCTL_HID_GET_DEVICE_DESCRIPTOR:
+diff --git a/include/ddk/wdm.h b/include/ddk/wdm.h
+--- a/include/ddk/wdm.h
++++ b/include/ddk/wdm.h
+@@ -1958,6 +1958,9 @@
+ void      WINAPI IoReuseIrp(IRP*,NTSTATUS);
+ NTSTATUS  WINAPI IoSetDeviceInterfacePropertyData(UNICODE_STRING*,const DEVPROPKEY*,LCID,ULONG,DEVPROPTYPE,ULONG,void*);
+ NTSTATUS  WINAPI IoSetDeviceInterfaceState(UNICODE_STRING*,BOOLEAN);
++#ifdef __WINESRC__
++#define WINE_DEVICE_INTERFACE_ANNOUNCE 2  /* tell of an enabled interface as if it had just come */
++#endif
+ NTSTATUS  WINAPI IoSetDevicePropertyData(DEVICE_OBJECT*,const DEVPROPKEY*,LCID,ULONG,DEVPROPTYPE,ULONG,void*);
+ NTSTATUS  WINAPI IoWMIRegistrationControl(PDEVICE_OBJECT,ULONG);
+ 

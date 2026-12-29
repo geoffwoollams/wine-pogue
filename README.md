@@ -56,7 +56,7 @@ Everything here is built into wine-pogue; nothing in a game's own files is chang
 - **WinUI 2.** The `Microsoft.UI.Xaml` library's styles and controls on wine-pogue's XAML, for the Store apps built on it.
 - **WinUI 3.** Windows App SDK apps start on the Windows App Runtime and draw; in progress.
 - **GDK games.** The game runtime GDK games reach everything through (`xgameruntime.dll`: the signed-in Xbox user, licence, saves, networking) and GameInput for keyboard, mouse and controllers. Minecraft for Windows' GDK builds play; see the [tested apps](https://github.com/geoffwoollams/wine-pogue/wiki/Tested-apps#gdk-games-microsoft-game-development-kit) for adding one.
-- **Controller support.** Xbox, PlayStation and Switch controllers work in every kind of game: Store and phone games, DOS and Windows 3.x games, file dialogs, and old games that only know the keyboard and mouse (`WINE_PAD_INPUT=1`), with layouts per game in Pogue. A controller's gyro (DualSense, DualShock 4, Switch Pro and Joy-Con) becomes the motion sensors of games that steer by tilting.
+- **Controller support.** Xbox, PlayStation and Switch controllers work in every kind of game: Store and phone games, DOS and Windows 3.x games, file dialogs, and old games that only know the keyboard and mouse (`WINE_PAD_INPUT=1`), with layouts per game in Pogue. With several games open, a controller plays the one used last, or the one it was given to in Pogue, so two people can play two games side by side. A controller's gyro (DualSense, DualShock 4, Switch Pro and Joy-Con) becomes the motion sensors of games that steer by tilting.
 
 ### Speed
 
