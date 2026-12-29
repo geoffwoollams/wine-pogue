@@ -6,7 +6,7 @@
 #   and a .sha256 next to each archive, and dist/NOTES.md for the release notes
 #   With OLD_RUNNER_NAME=1 (common.sh) the x86_64 one also as dist/wine-pogue-runner-gecko-x86_64.tar.xz, for Pogue 0.8
 #   and older (a hard link of the same file, with its own .sha256)
-# Usage: scripts/package-release.sh [--no-arm64] [version]   (default: RELEASE_VERSION from common.sh, e.g. 12.0-rc3-pogue21)
+# Usage: scripts/package-release.sh [--no-arm64] [version]   (default: RELEASE_VERSION from common.sh, e.g. 12.0-rc3-pogue22)
 # It ends with the gh release create command for exactly the files it wrote. DIST_DIR writes them elsewhere (to try it out).
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
