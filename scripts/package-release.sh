@@ -79,6 +79,7 @@ release's "Source code" archive). The source for each part:
   configured without its GPL parts) and dav1d (BSD 2-clause), linked in statically: commit $FFMPEG_COMMIT of
   https://github.com/FFmpeg/FFmpeg and commit $DAV1D_COMMIT of https://code.videolan.org/videolan/dav1d, unmodified.
   Build recipe: scripts/build-ffmpeg.sh and docker/Dockerfile.ffmpeg.
+* bin/wine-pogue: scripts/wine-pogue.c with third_party/pogue-overlay (LGPL 3 or later), built by scripts/make-runner.sh.
 * share/wine/electron/: Electron $ELECTRON_VERSION with Chromium (MIT, BSD and others: its LICENSE and LICENSES.chromium.html are there), the
   unmodified build from $ELECTRON_URL/v$ELECTRON_VERSION; its libffmpeg.so is FFmpeg (LGPL 2.1 or later).
   Source: tag v$ELECTRON_VERSION of https://github.com/electron/electron, whose DEPS file names every other part's.
@@ -102,6 +103,10 @@ pack_runner() {   # pack_runner ASSET FOLDER OBJDUMP [make-runner.sh options]
         mkdir "$RUNNER_STAGE/$folder/share/wine/gecko"
         echo "Empty: Pogue 0.8 and older look for this folder to tell that web pages work. Electron shows them." > "$RUNNER_STAGE/$folder/share/wine/gecko/README.txt"
     fi
+    # bin/wine-pogue update tells by it which files are the release's, and which the player's
+    : > "$RUNNER_STAGE/$folder/share/wine/uwp/files"
+    (cd "$RUNNER_STAGE/$folder" && find . ! -type d -printf '%P\n' | LC_ALL=C sort) > "$STAGE/files"
+    cp "$STAGE/files" "$RUNNER_STAGE/$folder/share/wine/uwp/files"
     if find "$RUNNER_STAGE/$folder" -path '*-windows/*' -name '*.dll' -exec "$objdump" -h {} + 2>/dev/null | grep '\.debug_' > /dev/null; then   # (not -q: stopping early fails the pipe, and hides the sections)
         die "the runner's PE DLLs still have debug sections after stripping"
     fi

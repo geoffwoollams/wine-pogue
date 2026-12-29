@@ -52,6 +52,14 @@ rm -f "$OUT"/lib/*.a "$OUT"/lib/wine/*/*.a
 for tool in function_grep.pl widl winebuild winecpp winedump wineg++ winegcc winemaker wmc wrc; do rm -f "$OUT/bin/$tool"; done
 rm -f "$OUT/share/wine/electron/.pinned"
 
+info "Building bin/wine-pogue (its update)"
+image=wine-pogue-build dockerfile=Dockerfile.wine cc=gcc
+[ "$HOST" = aarch64 ] && { image=wine-pogue-build-arm64 dockerfile=Dockerfile.wine-arm64 cc=aarch64-linux-gnu-gcc; }
+docker build -q -t "$image" -f "$REPO/docker/$dockerfile" "$REPO/docker" >/dev/null
+docker run --rm --network none -u "$(id -u):$(id -g)" -v "$REPO:/src:ro" -v "$OUT/bin:/out" -w /src "$image" \
+    "$cc" -std=c11 -O2 -Wall -DWINE_POGUE_VERSION="\"$RELEASE_VERSION\"" -Ithird_party/pogue-overlay \
+    -o /out/wine-pogue scripts/wine-pogue.c third_party/pogue-overlay/pogue_update.c || die "bin/wine-pogue did not build"
+
 # the graphics DLLs in place of Wine's own: Wine loads them as its builtin ones, and uwp.c keeps a launcher's DXVK
 # or vkd3d (no CoreWindow swap chain) from replacing them for a UWP app
 place() {   # place SRC DEST_DIR NAME
@@ -165,6 +173,9 @@ Frameworks (Microsoft.VCLibs, .NET Native, WinUI) are not included: Wine looks f
 C:\\Program Files\\WindowsApps, and fetches the public ones there itself the first time (with python3). A newer Electron than
 share/wine/electron, when wine-pogue's list of downloads names one, goes into ~/.local/share/wine-pogue/electron.
 WINE_NO_RUNTIME_DOWNLOADS=1 turns that off, and the downloads of the Windows 3.x runtimes, drivers and DOSBox-X.
+
+To update it: bin/wine-pogue update, in this folder, with no game running. It gets the newest release and puts it in place of this
+one. The folder keeps its name, so the games that use it go on doing so; bin/wine-pogue version says which release is in it.
 
 Everything here is free software: Wine $WINE_TAG (LGPL 2.1 or later) with wine-pogue's patches (LGPL 3 or later, so the
 build is under the LGPL 3 or later), DXVK (zlib), OpenAL Soft (LGPL 2 or later), vkd3d-proton and GE-Proton's windows.storage and wintypes (LGPL 2.1 or

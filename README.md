@@ -155,7 +155,7 @@ The Flatpak version of Heroic uses `~/.var/app/com.heroicgameslauncher.hgl/confi
 WINEPREFIX=~/Games/prefixes/my-game ~/path/to/wine-<version>/bin/wine /path/to/Game/Game.exe
 ```
 
-**Updating**: extract the new release beside the old one (each has its own version in its folder name), pick it in the game's settings, then delete the old folder.
+**Updating**: `~/path/to/wine-<version>/bin/wine-pogue update`, with no game running, gets the newest release and puts it in place of the old one; games, prefixes and settings stay as they are. The folder keeps its name, so the games that use it go on doing so, and `bin/wine-pogue version` says which release is in it. Or extract the new release beside the old one (each has its own version in its folder name), pick it in the game's settings, then delete the old folder. Pogue updates the copy it has by itself.
 
 Notes:
 
