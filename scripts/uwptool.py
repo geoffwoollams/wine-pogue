@@ -69,6 +69,7 @@
 """
 import base64
 import contextlib
+import errno
 import functools
 import hashlib
 import html
@@ -299,7 +300,7 @@ def import_one(source, store):
                 os.makedirs(os.path.dirname(target), exist_ok=True)
                 with z.open(info) as src, open(target, "wb") as out:
                     shutil.copyfileobj(src, out)
-    os.replace(tmp, dest)
+    move(tmp, dest)
     return folder
 
 
@@ -2031,6 +2032,26 @@ def winmd_namespaces(data):
     return found
 
 
+def move(src, dest):
+    """rename a file or folder. Where files lie in a layer over others (overlayfs), a folder that was there before can't
+    be renamed, though it is on the same disk: it is copied then, and dest is there only once all of it is"""
+    try:
+        os.rename(src, dest)
+        return
+    except OSError as e:
+        if e.errno != errno.EXDEV or os.path.islink(src) or not os.path.isdir(src):
+            raise
+    part = "%s.moving-%d" % (dest, os.getpid())
+    shutil.rmtree(part, ignore_errors=True)
+    try:
+        shutil.copytree(src, part, symlinks=True)
+        os.rename(part, dest)
+    except BaseException:
+        shutil.rmtree(part, ignore_errors=True)
+        raise
+    shutil.rmtree(src)
+
+
 def metadata_folder(metadata):
     """make System32\\WinMetaData one folder: Wine's setup makes it as "winmetadata" for its own .winmd files and Windows
     sees both names as one, but Linux doesn't, so a prefix could have two, each hiding the other's files from Wine"""
@@ -2042,7 +2063,7 @@ def metadata_folder(metadata):
     for other in others:
         src = os.path.join(parent, other)
         if not os.path.exists(metadata):
-            os.rename(src, metadata)
+            move(src, metadata)
             continue
         for entry in os.listdir(src):
             dest = os.path.join(metadata, entry)
@@ -2050,7 +2071,7 @@ def metadata_folder(metadata):
                 shutil.rmtree(dest)
             elif os.path.lexists(dest):
                 os.remove(dest)
-            os.rename(os.path.join(src, entry), dest)
+            move(os.path.join(src, entry), dest)
         os.rmdir(src)
 
 
@@ -2347,7 +2368,7 @@ def remove_old_electrons(arch, store, newest):
                 if electron_in_use(folder):
                     continue
                 gone = os.path.join(store, ".old-%s-%d" % (name, os.getpid()))
-                os.rename(folder, gone)   # out of the way at once: nothing finds it half removed
+                move(folder, gone)   # out of the way at once: nothing finds it half removed
                 shutil.rmtree(gone, ignore_errors=True)
         except OSError:
             continue
@@ -2421,7 +2442,7 @@ def fetch_electron(store=None, arch=None):
                         pass
                     dest = os.path.join(store, "%s-%s" % (version, arch))
                     shutil.rmtree(dest, ignore_errors=True)   # only one that isn't valid can be there
-                    os.rename(new, dest)
+                    move(new, dest)
                     have, downloaded = (version, dest), True
                     break
                 except Exception as e:
@@ -4414,7 +4435,7 @@ def xap_install(source, root):
         xap_copy_host(tmp, arch)
     shutil.rmtree(dest, ignore_errors=True)
     os.makedirs(root, exist_ok=True)
-    os.replace(tmp, dest)
+    move(tmp, dest)
     print(dest)
 
 
@@ -4632,7 +4653,7 @@ def gdk_install(source, root):
             f.write(gdk_appx_manifest(d))
     shutil.rmtree(dest, ignore_errors=True)
     os.makedirs(root, exist_ok=True)
-    os.replace(tmp, dest)
+    move(tmp, dest)
     print(dest)
 
 
@@ -4749,7 +4770,7 @@ def extract_package(source, root):
         extract_resource_package(source, outer, member, rid, tmp, folders, root)
     shutil.rmtree(dest, ignore_errors=True)
     os.makedirs(root, exist_ok=True)
-    os.replace(tmp, dest)
+    move(tmp, dest)
     print(dest)
 
 

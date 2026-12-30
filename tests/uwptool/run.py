@@ -109,5 +109,33 @@ with tempfile.TemporaryDirectory() as top:
     check("a name for another place is not", os.path.islink(os.path.join(links, "..%2f..%2fvictim%2flink.txt")))
     check("nothing else was touched", snapshot() == before, snapshot())
 
+    # in a layer over other files (overlayfs), where the folders below can't be renamed
+    layer = os.path.join(top, "in", "layer")
+    system32 = os.path.join(layer, "low", "whole")
+    for folder in ("low/whole/winmetadata/Sub", "low/both/winmetadata/Sub", "low/both/WinMetaData/Sub", "up", "work", "seen"):
+        os.makedirs(os.path.join(layer, folder))
+    for name, data in (("whole/winmetadata/a.winmd", "a"), ("whole/winmetadata/Sub/b.winmd", "b"), ("both/winmetadata/Sub/b.winmd", "new"),
+                       ("both/WinMetaData/Sub/b.winmd", "old"), ("both/WinMetaData/c.winmd", "c")):
+        with open(os.path.join(layer, "low", name), "w") as f:
+            f.write(data)
+    os.symlink("a.winmd", os.path.join(system32, "winmetadata", "link.winmd"))
+    code = ("import importlib.util, os, sys\nspec = importlib.util.spec_from_file_location('uwptool', sys.argv[1])\n"
+            "tool = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(tool)\n"
+            "for d in ('whole', 'both'):\n    tool.metadata_folder(os.path.join('seen', d, 'WinMetaData'))\n"
+            "for t, dirs, files in sorted(os.walk('seen')):\n"
+            "    for f in sorted(files):\n        p = os.path.join(t, f)\n"
+            "        print(os.path.relpath(p, 'seen'), os.path.islink(p), open(p).read())\n")
+    inside = ["unshare", "-Urm", "sh", "-c"]
+    mount = "mount -t overlay overlay -o userxattr,lowerdir=low,upperdir=up,workdir=work seen"
+    if subprocess.run(inside + [mount], cwd=layer, capture_output=True).returncode:
+        print("  (not tried: a layer, which needs user namespaces)")
+    else:
+        r = subprocess.run(inside + [mount + ' && exec "$@"', "sh", sys.executable, "-I", "-c", code, os.path.abspath(TOOL)],
+                           cwd=layer, capture_output=True, text=True)
+        check("folders in a layer get their names", r.stdout.splitlines() == [
+            "both/WinMetaData/c.winmd False c", "both/WinMetaData/Sub/b.winmd False new", "whole/WinMetaData/a.winmd False a",
+            "whole/WinMetaData/link.winmd True a", "whole/WinMetaData/Sub/b.winmd False b"], r.stdout + r.stderr[-600:])
+        check("what is below the layer stays", sorted(os.listdir(system32)) == ["winmetadata"])
+
 print("%d failed" % failed if failed else "all passed")
 sys.exit(bool(failed))
