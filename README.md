@@ -190,7 +190,7 @@ Many UWP games have no Exit or Quit in their menus: on Windows you close them wi
 
   While the menu is open nothing reaches the game: no mouse, keyboard, touch or controller input, whether the game is paused or left running; the pointer always shows, and the game's own pointer clip is lifted and put back as the menu closes.
 
-  The game never gets that B. Esc, B or Start goes back to the game. The menu works in every game wine-pogue runs, from any launcher; in Steam's game mode on a Steam Deck it opens over the game as Steam's own does. A game started by Pogue shows Pogue's logo and its own name and icon; Pogue, with an older wine-pogue runner, quits the game when View and B are held for 2 seconds instead.
+  The game never gets that B. Esc, B or Start goes back to the game. The menu works in every game wine-pogue runs, from any launcher; in Steam's game mode on a Steam Deck it opens over the game as Steam's own does. Holding View and B for 5 seconds quits the game. A game started by Pogue shows Pogue's logo and its own name and icon.
 - In Pogue, a running game's **Play** button turns into **Stop** (also in the game's menu), which closes it too. A game that hasn't closed after 10 seconds is killed. From a terminal or a launcher, `pogue --stop <package name>` does the same.
 
 The bar hides again once the mouse leaves it. You can also drag its name to move a windowed game, or drag a full screen game down to put it in a window.
