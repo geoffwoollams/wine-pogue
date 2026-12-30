@@ -4,6 +4,7 @@
 #   dist/wine-pogue-x86_64.tar.xz    64-bit, 32-bit and ARM apps, with Electron for web pages
 #   dist/wine-pogue-aarch64.tar.xz   the same for ARM64 Linux
 #   and a .sha256 next to each archive, and dist/NOTES.md for the release notes
+#   dist/wine-pogue-x86_64.from-<tag>.delta    what changed since the release before (the newest on GitHub), and dist/SHA256SUMS
 #   With OLD_RUNNER_NAME=1 (common.sh) the x86_64 one also as dist/wine-pogue-runner-gecko-x86_64.tar.xz, for Pogue 0.8
 #   and older (a hard link of the same file, with its own .sha256)
 # Usage: scripts/package-release.sh [--no-arm64] [version]   (default: RELEASE_VERSION from common.sh, e.g. 12.0-rc3-pogue22)
@@ -134,6 +135,9 @@ if [ "$OLD_RUNNER_NAME" = 1 ]; then
 
 \`$OLD_RUNNER_ASSET\` is the same archive as \`$RUNNER_ASSET\`, under the name Pogue 0.8 and older look for."
 fi
+info "Making the deltas from the release before"
+"$REPO/third_party/pogue-overlay/release_deltas.py" "${RELEASE_REPO#*/}" "$VERSION" "$DIST" "$RUNNER_ASSET" $([ "$WITH_ARM64" = 0 ] || echo "$RUNNER_ARM64_ASSET") \
+    --only $([ "$OLD_RUNNER_NAME" != 1 ] || echo "$OLD_RUNNER_ASSET")
 ARM64_ROW="" ARM64_LIST=""
 if [ "$WITH_ARM64" = 1 ]; then
     ARM64_ROW="
@@ -174,4 +178,5 @@ Licences and source information are in \`SOURCE.txt\` and \`licenses/\` inside e
 EOT
 files=""
 for asset in "${ASSETS[@]}"; do cat "$DIST/$asset.sha256"; files+=" $DIST/$asset $DIST/$asset.sha256"; done
+for delta in $(sed -n 's/^[0-9a-f]*  \(.*\.delta\)$/\1/p' "$DIST/SHA256SUMS") SHA256SUMS; do files+=" $DIST/$delta"; done
 info "To publish it: gh release create $VERSION --title wine-$VERSION$files --notes-file <notes>"
