@@ -9,7 +9,7 @@ LGPL 3 and GPL 3 texts.
 - D3D10/11: dxvk.txt. D3D12 and GE-Proton's WinRT DLLs: vkd3d-proton.txt, ge-proton.txt
 - Audio and video decoding (winedmo.so): ffmpeg.txt, dav1d.txt
 - The in-game menu's fonts, built into pogueoverlay.exe (cut-down Noto Sans): noto-fonts.txt
-- Which game a controller is for (in ntdll.so), and bin/wine-pogue: pogue-overlay.txt
+- Which game a controller is for (in ntdll.so), and bin/wine-pogue: pogue-overlay.txt, and zstd.txt (its decoder, for the updates)
 - Web pages in apps: electron.txt (Electron and the Chromium in it, share/wine/electron, whose own folder also has them)
 - ARM apps (wowarmhw.dll): dynarmic, xbyak, mcl, fmt, robin-map, boost; on ARM64 hosts also oaknut and llvm.txt (the
   libc++, libc++abi, libunwind and compiler-rt built into it by llvm-mingw)
