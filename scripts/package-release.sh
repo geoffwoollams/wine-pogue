@@ -16,9 +16,8 @@ WITH_ARM64=1
 [ "${1:-}" = "--no-arm64" ] && { WITH_ARM64=0; shift; }
 case "${1:-}" in -*) die "unknown option $1" ;; esac
 VERSION="${1:-$RELEASE_VERSION}"
-for f in release_deltas.py make_delta.py apply_delta.c pogue_update.c pogue_update.h zstddeclib.c; do
-    [ -e "$REPO/third_party/pogue-overlay/$f" ] || die "third_party/pogue-overlay is too old: it has no $f"
-done
+[ -x "$REPO/third_party/pogue-overlay/release_deltas.py" ] || die "third_party/pogue-overlay is too old: it has no release_deltas.py"
+"$REPO/third_party/pogue-overlay/release_deltas.py" --check || exit 1
 built="$("$WINE_ROOT/bin/wine" --version 2>/dev/null || true)"
 [ "$built" = "wine-$RELEASE_VERSION" ] || die "the Wine build says it is $built, not wine-$RELEASE_VERSION: rebuild with scripts/build-wine.sh after changing POGUE_VERSION"
 [ -x "$WINE_ROOT/bin/wine" ] || die "no Wine build in $WINE_ROOT: run scripts/build-wine.sh"
