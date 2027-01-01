@@ -101,7 +101,11 @@ pack_runner() {   # pack_runner ASSET FOLDER OBJDUMP [make-runner.sh options]
     local asset="$1" folder="$2" objdump="$3"
     shift 3
     info "Making the runner $asset ($folder)"
-    "$REPO/scripts/make-runner.sh" "$@" "$RUNNER_STAGE" "$folder"
+    # the unstripped files are kept by make-runner.sh (DIST_DIR, a try-out, keeps them there too)
+    local symbols="${DIST_DIR:+$DIST/unstripped}"
+    symbols="${symbols:-$REPO/unstripped}"
+    [ "$asset" != "$RUNNER_ARM64_ASSET" ] || symbols+=/aarch64
+    KEEP_UNSTRIPPED="$VERSION" UNSTRIPPED_DIR="${UNSTRIPPED_DIR:-$symbols}" "$REPO/scripts/make-runner.sh" "$@" "$RUNNER_STAGE" "$folder"
     cp "$STAGE/SOURCE.txt" "$RUNNER_STAGE/$folder/"
     if [ "$OLD_RUNNER_NAME" = 1 ] && [ "$asset" = "$RUNNER_ASSET" ]; then
         mkdir "$RUNNER_STAGE/$folder/share/wine/gecko"

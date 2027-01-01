@@ -125,6 +125,17 @@ for d in sys.argv[1:]:
         sys.exit("%s: its own name isn't in it" % p)
 PY
 
+# for resolving crash reports later, while they still have their symbols: ours, not Electron or GE-Proton's ready-made ones
+if [ -n "${KEEP_UNSTRIPPED:-}" ]; then
+    openal=()   # OpenAL Soft is stripped where it is built (build-openal.sh), which keeps a copy from before
+    if [ "$HOST" = x86_64 ]; then
+        [ ! -f "$OPENAL64/openal32-unstripped.dll" ] || openal+=("$OPENAL64/openal32-unstripped.dll=openal/x86_64/openal32.dll")
+        [ ! -f "$OPENAL32/openal32-unstripped.dll" ] || openal+=("$OPENAL32/openal32-unstripped.dll=openal/i386/openal32.dll")
+    fi
+    "$REPO/scripts/keep-unstripped.sh" -x 'share/wine/electron/*' -x '*-windows/d3d12.dll' -x '*-windows/d3d12core.dll' \
+        -x '*-windows/windows.storage.dll' -x '*-windows/uwp-wintypes.dll' -x '*/libarm64ecfex.*' -x '*/libwow64fex.*' \
+        "$KEEP_UNSTRIPPED" "$OUT=." ${openal[@]+"${openal[@]}"}
+fi
 info "Stripping (Linux libraries: unneeded symbols; Windows DLLs: debug information; Electron stays as its makers built it)"
 find "$OUT" -path "$OUT/share/wine/electron" -prune -o -type f \( -name '*.so' -o -name '*.so.*' \) -exec "$STRIP" --strip-unneeded {} + 2>/dev/null || true
 find "$OUT/bin" -type f -exec sh -c 'file -b "$2" | grep -q ELF && "$1" --strip-unneeded "$2"' _ "$STRIP" {} \; 2>/dev/null || true

@@ -82,8 +82,9 @@ docker run --rm -u "$(id -u):$(id -g)" -v "$BUILD:/build" wine-pogue-openal-buil
             -DCMAKE_SHARED_LINKER_FLAGS='-static-libgcc -static-libstdc++ -static -Wl,-Bstatic,--whole-archive -lwinpthread -Wl,--no-whole-archive' \\
             > /build/obj-openal-cmake\$bits.log 2>&1 || { tail -30 /build/obj-openal-cmake\$bits.log; exit 1; }
         ninja -C \$dir > /build/obj-openal-ninja\$bits.log 2>&1 || { tail -30 /build/obj-openal-ninja\$bits.log; exit 1; }
-        \$host-strip --strip-unneeded \$dir/OpenAL32.dll
         mkdir -p \$out
+        cp \$dir/OpenAL32.dll \$out/openal32-unstripped.dll   # (for make-runner.sh to keep, to resolve crash reports)
+        \$host-strip --strip-unneeded \$dir/OpenAL32.dll
         cp \$dir/OpenAL32.dll \$out/openal32.dll
     done"
 cp "$SRC/openal-soft-$OPENAL_VERSION/COPYING" "$OPENAL64/COPYING-OpenAL-Soft.txt"
