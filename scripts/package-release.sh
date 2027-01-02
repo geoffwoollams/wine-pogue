@@ -83,7 +83,7 @@ release's "Source code" archive). The source for each part:
   https://github.com/FFmpeg/FFmpeg and commit $DAV1D_COMMIT of https://code.videolan.org/videolan/dav1d, unmodified.
   Build recipe: scripts/build-ffmpeg.sh and docker/Dockerfile.ffmpeg.
 * bin/wine-pogue: scripts/wine-pogue.c with third_party/pogue-overlay (LGPL 3 or later) and, in it, the decoder of
-  Zstandard 1.5.7 (BSD 3-clause), built by scripts/make-runner.sh.
+  Zstandard 1.5.7 (BSD 3-clause) and TweetNaCl 20140427 (public domain), built by scripts/make-runner.sh.
 * share/wine/electron/: Electron $ELECTRON_VERSION with Chromium (MIT, BSD and others: its LICENSE and LICENSES.chromium.html are there), the
   unmodified build from $ELECTRON_URL/v$ELECTRON_VERSION; its libffmpeg.so is FFmpeg (LGPL 2.1 or later).
   Source: tag v$ELECTRON_VERSION of https://github.com/electron/electron, whose DEPS file names every other part's.
