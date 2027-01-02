@@ -63,15 +63,15 @@ DYNARMIC_EXTERNALS="fmt:7b273fbb541c7c9058800bc613f4291274b2d26e mcl:5fc4beaf331
 OPENAL_VERSION="1.25.2"
 OPENAL_URL="https://openal-soft.org/openal-releases/openal-soft-$OPENAL_VERSION.tar.bz2"
 OPENAL_SHA256="1dbaac44e7579d5bc8847ca8db4b2e8b9fd3961041f35ee20def4958301e1089"
-GE_PROTON_VERSION="GE-Proton11-19"
+GE_PROTON_VERSION="GE-Proton11-20"
 # Web pages in apps (WebView, WebView2, WebBrowser, Internet Explorer's control): Electron's official builds, whole and
 # unmodified, run off-screen by Wine. In the runners' share/wine/electron; downloads.txt's electron/ lines can name a
 # newer one, which uwptool.py fetch-electron puts into ~/.local/share/wine-pogue/electron/<version>-<arch>. Raised by
 # scripts/update-electron.sh only (here, in downloads.txt and in uwptool.py together, after the web tests)
-ELECTRON_VERSION="45.8.2"
+ELECTRON_VERSION="45.8.3"
 ELECTRON_URL="https://github.com/electron/electron/releases/download"   # <this>/v<version>/electron-v<version>-linux-<arch>.zip
-ELECTRON_SHA256_x64="fac4e412c83c71d4fe78c098aba46486db84e76e7511bce28dfe914ee2c737a3"
-ELECTRON_SHA256_arm64="95495383472fad0dd0ad369db46ec53b59ec74b47ce44efc3f67011b8b31eecc"
+ELECTRON_SHA256_x64="274b637d90afc70e027efac2423161769b4ccc953c3af248d0287af6e6fe5d4c"
+ELECTRON_SHA256_arm64="25f49e194042f771abd72b5524ed4750112d4da7101a3ee35f788c8ddbe1f447"
 # DOS games: wine-pogue's DOSBox-X, built and published by the dosbox-x-pogue repository as its release DOSBOX_X_RELEASE.
 # win16rt downloads it into ~/.local/share/wine-pogue/dosbox-x; the build it knows is in its patch, and downloads.txt's
 # dosbox-x line names the current one (players get a changed line within a day).

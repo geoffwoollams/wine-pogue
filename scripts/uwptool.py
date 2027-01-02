@@ -2259,10 +2259,10 @@ def fetch_frameworks(store):
 # newer one, kept in ~/.local/share/wine-pogue/electron/<version>-<arch>, so its security updates need no new
 # wine-pogue. Raised with scripts/common.sh's pins by scripts/update-electron.sh.
 ELECTRON_DOWNLOADS = {
-    "x64": ("45.8.2", "https://github.com/electron/electron/releases/download/v45.8.2/electron-v45.8.2-linux-x64.zip",
-            "fac4e412c83c71d4fe78c098aba46486db84e76e7511bce28dfe914ee2c737a3"),
-    "arm64": ("45.8.2", "https://github.com/electron/electron/releases/download/v45.8.2/electron-v45.8.2-linux-arm64.zip",
-              "95495383472fad0dd0ad369db46ec53b59ec74b47ce44efc3f67011b8b31eecc"),
+    "x64": ("45.8.3", "https://github.com/electron/electron/releases/download/v45.8.3/electron-v45.8.3-linux-x64.zip",
+            "274b637d90afc70e027efac2423161769b4ccc953c3af248d0287af6e6fe5d4c"),
+    "arm64": ("45.8.3", "https://github.com/electron/electron/releases/download/v45.8.3/electron-v45.8.3-linux-arm64.zip",
+              "25f49e194042f771abd72b5524ed4750112d4da7101a3ee35f788c8ddbe1f447"),
 }
 ELECTRON_LOCK = ".pogue-lock"   # in each fetched copy: Wine holds it (shared) while its Electron runs
 
